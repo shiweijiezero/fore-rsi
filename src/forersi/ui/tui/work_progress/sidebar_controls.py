@@ -586,7 +586,7 @@ def render_masthead_session_status(
     line = Text(no_wrap=True)
     for index, part in enumerate(segments):
         if index:
-            line.append("  ·  ", style="dim")
+            line.append("   ", style="dim")
         line.append_text(part)
     status_widget.update(line)
     status_widget.tooltip = Text("\n\n".join(details)) if details else None

@@ -706,7 +706,7 @@ def extract_revision_units_and_deploy(rev_path: Path) -> tuple[dict[str, str], s
                     bits.append(f"{k}: {v}")
                 if len(bits) >= 2:
                     break
-            deploy_summary = " · ".join(bits)
+            deploy_summary = ", ".join(bits)
     elif isinstance(dep_res, str):
         deploy_summary = " ".join(dep_res.split())
     return units_out, deploy_summary

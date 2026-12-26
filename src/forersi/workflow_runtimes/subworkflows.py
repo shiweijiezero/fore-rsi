@@ -450,7 +450,7 @@ def summarize_subworkflow_outcome(session_directory: Path, fallback_reason: str 
     if kb_total > 0:
         bits.append(f"{kb_total} knowledge entries")
     if bits:
-        return " · ".join(bits)
+        return ", ".join(bits)
     return fallback_reason.strip()[:160]
 
 

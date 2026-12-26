@@ -539,11 +539,15 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     key, item, status=status, status_label=raw_label, glyph=glyph
                 )
             elif item is not None:
-                left_rail_budget = cell_width(header_left) + 5
-                owner_tag = compact_node_owner_badge(
-                    self.app,
-                    item,
-                    max_cells=max(10, card_width - left_rail_budget - 4),
+                rail_budget = card_width - cell_width(header_left) - 9
+                owner_tag = (
+                    compact_node_owner_badge(
+                        self.app,
+                        item,
+                        max_cells=rail_budget,
+                    )
+                    if rail_budget >= 5
+                    else ""
                 )
                 if owner_tag:
                     header_right = owner_tag

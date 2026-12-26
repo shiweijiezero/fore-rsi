@@ -701,6 +701,30 @@ def select_card_measurements(
 
 _LEADING_CJK_PUNCT: frozenset[str] = frozenset("（《【「『“‘")
 _TRAILING_CJK_PUNCT: frozenset[str] = frozenset("，、。；：！？）》】」』”’…")
+_CJK_ADJACENT_SPACE_RE = re.compile(
+    r"(?<=[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af])"
+    r"\s+"
+    r"(?=[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af])"
+)
+
+
+def _is_cjk_ideograph(ch: str) -> bool:
+    """Return whether `ch` is a CJK ideograph, Kana, or Hangul glyph that joins without spaces."""
+    code = ord(ch)
+    return (
+        0x2E80 <= code <= 0x9FFF
+        or 0xF900 <= code <= 0xFAFF
+        or 0x3040 <= code <= 0x30FF
+        or 0xAC00 <= code <= 0xD7AF
+    )
+
+
+def _normalize_card_title(title: str) -> str:
+    """Collapse title whitespace while joining adjacent CJK glyphs without artificial spaces."""
+    collapsed = " ".join(title.split())
+    if not collapsed:
+        return ""
+    return _CJK_ADJACENT_SPACE_RE.sub("", collapsed)
 
 
 def _is_ascii_title_word_char(ch: str) -> bool:
@@ -731,16 +755,31 @@ def _tokenize_title_units(clean_title: str) -> list[tuple[str, bool]]:
                 idx += 1
         while idx < n and clean_title[idx] in _TRAILING_CJK_PUNCT:
             idx += 1
-        units.append((clean_title[start:idx], need_space and bool(units)))
+        tok = clean_title[start:idx]
+        prev_tok = units[-1][0] if units else ""
+        keep_space = (
+            need_space
+            and bool(prev_tok)
+            and not (_is_cjk_ideograph(prev_tok[-1]) and _is_cjk_ideograph(tok[0]))
+        )
+        units.append((tok, keep_space))
         need_space = False
     return units
 
 
 def _join_title_units(units: Sequence[tuple[str, bool]]) -> str:
-    """Rejoin `(token, space_before)` units preserving original inter-word spaces only."""
-    return "".join(
-        (" " + tok if (idx > 0 and sp) else tok) for idx, (tok, sp) in enumerate(units)
-    )
+    """Rejoin `(token, space_before)` units, keeping spaces strictly on non-CJK word boundaries."""
+    parts: list[str] = []
+    for idx, (tok, sp) in enumerate(units):
+        if (
+            idx > 0
+            and sp
+            and parts
+            and not (_is_cjk_ideograph(parts[-1][-1]) and _is_cjk_ideograph(tok[0]))
+        ):
+            parts.append(" ")
+        parts.append(tok)
+    return "".join(parts)
 
 
 def _split_oversized_title_units(
@@ -810,7 +849,7 @@ def wrap_card_title(
     max_lines: int = 2,
 ) -> tuple[str, ...]:
     """Wrap `title` naturally across `1..max_lines` full-width lines within `inner_width` cells."""
-    clean = " ".join(title.split())
+    clean = _normalize_card_title(title)
     if not clean:
         return ("",)
     safe_inner = max(8, inner_width)
@@ -844,7 +883,7 @@ def measure_card_natural_width(
     header_left: str = "",
 ) -> int:
     """Return the outer card width needed for untruncated rows, clamped to `[min_width, max_width]`."""
-    clean_title = " ".join(title.split())
+    clean_title = _normalize_card_title(title)
     title_label = f"{id_prefix} {clean_title}".strip() if id_prefix else clean_title
     title_cells = cell_width(title_label)
     max_inner = max(8, max_width - 4)
@@ -1085,13 +1124,13 @@ def combine_zh_metric_stat(stem: str, stat: str | None) -> str:
     short_cjk = stem[-2:] if has_cjk and len(stem) > 2 else stem
     if stat in QUANTILE_TOKENS:
         q = stat.upper()
-        return f"{q}{short_cjk}" if has_cjk else f"{q}·{stem}"
+        return f"{q}{short_cjk}" if has_cjk else f"{q} {stem}"
     if stat in ("avg", "mean"):
         if has_cjk and len(stem) > 2:
             return stem
         return f"{stem}均"
     prefix = {"median": "中位", "max": "峰值", "min": "最低"}.get(stat, stat.upper())
-    return f"{prefix}{short_cjk}" if has_cjk else f"{prefix}·{stem}"
+    return f"{prefix}{short_cjk}" if has_cjk else f"{prefix} {stem}"
 
 
 def combine_en_metric_stat(stem: str, stat: str | None, *, stat_was_prefix: bool) -> str:
@@ -1301,7 +1340,7 @@ def format_node_sessions_card_row(
 def bake_node_card(card: RenderedCard) -> BakedCometBox:
     """Pre-bake static and animated frames for an `ExplorationGraph` card with multi-row metrics."""
     if card.mini:
-        clean_title = " ".join((card.title or card.status_label).split())
+        clean_title = _normalize_card_title(card.title or card.status_label)
         title_style = "bold" if card.selected else ("dim" if card.muted else "")
         mini_row = padded_card_line(Text(clean_title, style=title_style, no_wrap=True), card.width)
 
@@ -1358,7 +1397,7 @@ def format_title_row(
     show_prefix: bool = True,
 ) -> Text:
     """Build one left-aligned node title row inside `card.width`."""
-    clean_title = " ".join((card.title if line_text is None else line_text).split())
+    clean_title = _normalize_card_title(card.title if line_text is None else line_text)
     row = Text(no_wrap=True)
     if show_prefix and card.id_prefix:
         badge_style = (
@@ -1402,7 +1441,7 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
         total_style = (
             "dim" if (card.muted and not card.selected) else ("bold" if card.selected else "")
         )
-        left.append(" · ", style="dim")
+        left.append("  ")
         left.append(card.status_total_label, style=total_style)
 
     tag_style = (

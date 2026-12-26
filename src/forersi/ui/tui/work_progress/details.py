@@ -681,7 +681,7 @@ class ProgressDetails(Vertical):
                 )
             if files_tag:
                 badge_bits.append(files_tag)
-            badge = " · ".join(badge_bits)
+            badge = "  ".join(badge_bits)
             parts.append(
                 self.collapsible_header(
                     entry.title,
@@ -805,13 +805,13 @@ class ProgressDetails(Vertical):
                 wg_name = localize_workgroup_name(
                     group.removeprefix("workgroup:"), self.app.language
                 )
-                heading = self.app.tr("Workgroup · {name}").format(name=wg_name)
+                heading = self.app.tr("Workgroup {name}").format(name=wg_name)
             elif group == "messages (direct)":
                 heading = self.app.tr("Direct messages")
             elif folder_key := folder_label_keys.get(group):
                 heading = self.app.tr(folder_key)
             elif self.app.language == "zh":
-                heading = self.app.tr("Shared module · {name}").format(name=group)
+                heading = self.app.tr("Shared module {name}").format(name=group)
             else:
                 heading = group
             group_heading, group_expanded = self.collapsible_section_heading(
@@ -876,7 +876,7 @@ class ProgressDetails(Vertical):
         return Group(*parts)
 
     def render_disclosed_message_channel(self, path: Path, *, fallback: str) -> RenderableType:
-        """Format an expanded message channel newest-first with localized `sender → target · time` headers."""
+        """Format an expanded message channel newest-first with localized `sender → target   time` headers."""
         cached = self.file_cache.get(path)
         raw_source = cached[2] if (cached is not None and cached[3] is not None) else ""
         if not raw_source.strip():
@@ -900,7 +900,7 @@ class ProgressDetails(Vertical):
             body_start = match.end()
             body_end = matches[idx + 1].start() if idx + 1 < total else len(source)
             body = source[body_start:body_end].strip()
-            header = f"#### {sender} → {target}  ·  {stamp}"
+            header = f"#### {sender} → {target}   {stamp}"
             formatted_messages.append(f"{header}\n\n{body}" if body else header)
 
         formatted_messages.reverse()
@@ -1261,7 +1261,7 @@ def format_shared_entry_title(details: ProgressDetails, entry: SharedDocEntry) -
 def format_shared_entry_badge(details: ProgressDetails, entry: SharedDocEntry) -> str:
     """Build a concise `Message space` metadata badge with file-type tags and message timestamps."""
     app = details.app
-    size_part = entry.badge.rpartition(" · ")[2].strip() or entry.badge
+    size_part = entry.badge.rpartition("  ")[2].strip() or entry.badge
     bits: list[str] = []
     if entry.is_message_channel:
         if entry.message_count > 0:
@@ -1279,4 +1279,4 @@ def format_shared_entry_badge(details: ProgressDetails, entry: SharedDocEntry) -
             bits.append(entry.key)
     if size_part:
         bits.append(size_part)
-    return " · ".join(bits)
+    return "  ".join(bits)

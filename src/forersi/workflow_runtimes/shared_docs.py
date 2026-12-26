@@ -274,7 +274,7 @@ class SharedDocs:
                     cached_entry = build_shared_entry(
                         key=f"shared/{rel_posix}",
                         group=group,
-                        badge=f"{scope_tag} · shared/{rel_posix} · {format_byte_size(st.st_size)}",
+                        badge=f"{scope_tag}  shared/{rel_posix}  {format_byte_size(st.st_size)}",
                         path=resolved,
                         root=self.directory,
                         scope=scope,
@@ -425,7 +425,7 @@ def build_shared_entry(
             if body_lines:
                 summary = " ".join(body_lines)
             elif h2_titles:
-                summary = " · ".join(h2_titles)
+                summary = ", ".join(h2_titles)
             else:
                 summary = " ".join(fallback_lines)
     elif head:

@@ -375,7 +375,7 @@ def format_subworkflow_progress_text(
     mature_count: int,
     knowledge_count: int,
 ) -> str:
-    """Format localized `<state> · <N> nodes (<M> mature) · <K> articles` subworkflow summary."""
+    """Format localized `<state>  <N> nodes (<M> mature)  <K> articles` subworkflow summary."""
     state_labels = {
         "running": tr("Running"),
         "stopped": tr("Paused"),
@@ -394,7 +394,7 @@ def format_subworkflow_progress_text(
         progress_parts.append(counts_text)
     if knowledge_count > 0:
         progress_parts.append(tr("{count} articles").format(count=knowledge_count))
-    return " · ".join(progress_parts)
+    return "  ".join(progress_parts)
 
 
 def build_measurement_color_legend(tr: Callable[[str], str]) -> Text:
@@ -494,7 +494,7 @@ def render_inner_experiment_pulse(
         for row in pulse.frontier_metrics:
             unit_short = compact_metric_unit(row.unit) or row.unit
             unit_suffix = f" {unit_short}" if unit_short else ""
-            label_txt = f"{row.condition} · {row.metric}" if row.condition else row.metric
+            label_txt = f"{row.condition} / {row.metric}" if row.condition else row.metric
             base_str = (
                 f"{format_overview_number(row.baseline_value)}{unit_suffix}"
                 if row.baseline_value is not None
@@ -514,7 +514,7 @@ def render_inner_experiment_pulse(
                 if row.best_new_item_id and row.best_new_value is not None:
                     mark = "✓" if row.best_new_mature else "◌"
                     new_val = format_overview_number(row.best_new_value)
-                    node_cell.append(" · ", style="dim")
+                    node_cell.append("  ", style="dim")
                     node_cell.append(
                         f"{app.tr('new')} {mark} #{row.best_new_item_id} ({new_val})",
                         style=Style(
@@ -590,7 +590,7 @@ def render_inner_experiment_pulse(
             if feed.owner:
                 meta_bits.append(feed.owner)
             if meta_bits:
-                line.append(f" ({' · '.join(meta_bits)})", style="dim")
+                line.append(f" ({', '.join(meta_bits)})", style="dim")
             line.append("  ")
             rem = max(12, avail_w - display_cell_len(line.plain))
             title_snip, _ = summarize_lead_text(" ".join(feed.name.split()), rem)
@@ -1540,7 +1540,7 @@ def render_overview_explorations(
     exp_heading, exp_expanded = details.collapsible_section_heading(
         app.tr("Explorations"),
         section_key="overview:explorations",
-        subtitle=" · ".join(subtitle_parts),
+        subtitle="  ".join(subtitle_parts),
     )
     blocks: list[RenderableType] = [exp_heading]
     if not exp_expanded:
@@ -1581,7 +1581,7 @@ def render_overview_explorations(
         row = ProseText("  ")
         row.append("◌ ", style=COLOR_BLUE)
         row.append(actor, style=f"bold {COLOR_BLUE}")
-        row.append(f"  ·  {activity}", style="dim")
+        row.append(f"   {activity}", style="dim")
         blocks.append(MaxWidthBlock(row, max_width=PROSE_MAX_WIDTH))
 
     return blocks
@@ -1678,7 +1678,7 @@ def append_overview_branch_rows(
         phase_qualifier = ""
         if status == "experimenting":
             if timings.estimated_experiment_seconds and not has_body:
-                phase_qualifier = app.tr("Running · est. {duration}").format(
+                phase_qualifier = app.tr("Running (est. {duration})").format(
                     duration=format_minute_duration(timings.estimated_experiment_seconds)
                 )
             else:
@@ -1693,7 +1693,7 @@ def append_overview_branch_rows(
         row.append("   ", style="dim")
         for idx, part in enumerate(meta_parts):
             if idx > 0:
-                row.append(" · ", style="dim")
+                row.append("  ", style="dim")
             if isinstance(part, Text):
                 row.append_text(part)
             else:
@@ -1743,7 +1743,7 @@ def format_overview_item_summary(
     if raw_note:
         snippet, truncated = summarize_lead_text(raw_note, OVERVIEW_NOTE_CELLS)
         if summary:
-            summary.append(" · ", style="dim")
+            summary.append("  ", style="dim")
         summary.append(snippet, style="dim" if muted else "")
         if truncated:
             summary.append("  ")
@@ -1768,7 +1768,7 @@ def format_overview_item_summary(
             strip_markdown_inline(item.branch_stop_reason), OVERVIEW_NOTE_CELLS
         )
         if summary:
-            summary.append(" · ", style="dim")
+            summary.append("  ", style="dim")
         summary.append(snippet, style="dim")
         return summary
     return summary if summary else None

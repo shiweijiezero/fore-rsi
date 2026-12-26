@@ -1191,7 +1191,7 @@ class ProgressChartsView(Static):
             kind_candidates.append(
                 make_pair(
                     full_labels,
-                    prefix=app.tr("Inner experiments · {name}").format(name=delegated_inner)
+                    prefix=app.tr("Inner experiments ({name})").format(name=delegated_inner)
                     + "   ",
                 )
             )

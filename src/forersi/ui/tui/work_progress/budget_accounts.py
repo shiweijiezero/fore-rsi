@@ -601,7 +601,7 @@ def render_harness_account_summary(
     )
     if harness_usage.total_tokens > 0 or harness_usage.cost_usd > 0:
         status_text.append(
-            f"   {format_usd(harness_usage.cost_usd)} · {format_token_count(harness_usage.total_tokens)}",
+            f"   {format_usd(harness_usage.cost_usd)}  {format_token_count(harness_usage.total_tokens)}",
             style="dim",
         )
     return status_text
@@ -887,7 +887,7 @@ def probe_harness_account_status(
         ):
             tag = "部分限流，已接力" if is_zh else "partial quota, failover active"
             detail = (
-                f" ({mask_email_short(snapshot.identity)} · {tag})"
+                f" ({mask_email_short(snapshot.identity)}, {tag})"
                 if (snapshot.identity and not healthy_session_keys)
                 else f" ({tag})"
             )
@@ -992,7 +992,7 @@ async def run_login_flow(
     badge = display_harness_badge(harness_name)
     clean_provider = (provider or "").strip() or None
     clean_label = (label or "").strip() or None
-    target_suffix = f" · {clean_label}" if clean_label else ""
+    target_suffix = f", {clean_label}" if clean_label else ""
     banner = (
         f"── 账号登录 / 添加 ({badge}{target_suffix}) ──\n按 Ctrl+C 可随时取消。\n"
         if is_zh

@@ -152,7 +152,7 @@ ACTIVE_STATUSES: frozenset[DisplayStatus] = frozenset(
 STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
     "pending_confirmation": ("Pending confirmation", COLOR_SKY),
     "approved": ("Approved", COLOR_GREEN),
-    "rejected": ("Rejected", COLOR_ROSE),
+    "rejected": ("Rejected", "default"),
     "exploring": ("Exploring", COLOR_BLUE),
     "queued_for_experiment": ("Queued", COLOR_AMBER),
     "experimenting": ("Experimenting", COLOR_SKY),
@@ -217,10 +217,34 @@ MODEL_BADGE_ALIASES: dict[str, str] = {
     "gemini-3-flash-preview": "gemini-3-flash",
 }
 
+AUTHOR_STEM_ALIASES: dict[str, str] = {
+    "explorer": "exp",
+    "explorers": "exp",
+    "experimenter": "eval",
+    "experimenters": "eval",
+    "coordinator": "coord",
+    "supervisor": "sup",
+    "supervisors": "sup",
+    "watchdog": "wd",
+    "watchdogs": "wd",
+    "checker": "chk",
+    "checkers": "chk",
+    "maintainer": "maint",
+    "maintainers": "maint",
+    "auditor": "aud",
+    "auditors": "aud",
+    "verifier": "ver",
+    "verifiers": "ver",
+    "designer": "des",
+    "designers": "des",
+    "knowledge": "kb",
+    "knowledges": "kb",
+}
+
 BASELINE_SNAPSHOT_SUMMARY_RE = re.compile(r"^Baseline workflow snapshot \((.+)\)\.?$")
 DEPLOYED_INNER_SUMMARY_RE = re.compile(r"^Deployed onto inner session `?([^`.]+?)`?\.?$")
 AUDITING_NODES_SUMMARY_RE = re.compile(r"^Auditing (\d+) node\(s\) in `?([^`.]+?)`?\.?$")
-MEMBER_INDEX_SUFFIX_RE = re.compile(r"^(.+?)([-_]\d+)$")
+MEMBER_INDEX_SUFFIX_RE = re.compile(r"^(.+?)((?:[-_]\d+)+)$")
 AUTO_WORKGROUP_RE = re.compile(r"^workgroup-\d+$")
 _FAULT_BRANCH_SPLIT_RE = re.compile(r"(?m)^(?=\[\d+/\d+\]\s)")
 ACTOR_MEMBER_TOKEN_RE = re.compile(
@@ -352,17 +376,17 @@ def resolve_node_display_color(
     baselines: Mapping[ComparisonKey, MeasuredBaseline],
     items_by_id: Mapping[str, ExplorationItem],
 ) -> str:
-    """Resolve card/badge color: `COLOR_GREEN` when advancing over parent(s), `COLOR_LIME` when baseline-only."""
+    """Resolve card/badge color strictly from lifecycle adoption status (`COLOR_GREEN`/`COLOR_LIME` only when adopted)."""
     if item is None or status is None:
         return "default"
     if item.exploration_id == BASELINE_ID and status in ("mature", "approved"):
         return "default"
-    if status not in ("mature", "approved", "retired"):
+    if status not in ("mature", "approved"):
         return STATUS_STYLES[status][1]
 
     valid_all = [m for m in item.measurements if m.status == "valid" and m.value is not None]
     if not valid_all:
-        return COLOR_GREEN if status in ("mature", "approved") else "default"
+        return COLOR_GREEN
 
     adopted = set(item.adopted_conditions)
     scoped = [m for m in valid_all if not adopted or m.condition in adopted]
@@ -406,17 +430,24 @@ def format_model_effort_badge(
     *,
     max_cells: int | None = None,
 ) -> str:
-    """Format `model · effort` without duplicate effort tokens, compacting cleanly when tight."""
+    """Format `model  effort` without duplicate effort tokens, compacting cleanly when tight."""
     model, effort = normalize_model_and_effort(raw_model, raw_effort)
     if not model and not effort:
         return ""
     if not model:
         return effort if max_cells is None else _truncate_badge_cells(effort, max_cells)
-    full = f"{model} · {effort}" if effort else model
+    full = f"{model}  {effort}" if effort else model
     if max_cells is None or cell_len(full) <= max_cells:
         return full
+    single_gap = f"{model} {effort}" if effort else model
+    if cell_len(single_gap) <= max_cells:
+        return single_gap
     short_model = compact_model_badge(model, max_cells=max_cells)
-    compact = f"{short_model} · {effort}" if effort else short_model
+    for sep in ("  ", " "):
+        cand = f"{short_model}{sep}{effort}" if effort else short_model
+        if cell_len(cand) <= max_cells:
+            return cand
+    compact = f"{short_model} {effort}" if effort else short_model
     return _truncate_badge_cells(compact, max_cells)
 
 
@@ -477,20 +508,34 @@ def compact_node_owner_badge(
     *,
     max_cells: int = 28,
 ) -> str:
-    """Format a workflow-neutral `author · model` badge (`explorer-1 · neon`, `supervisor · gpt-5.4`)."""
+    """Format a workflow-neutral `author  model` badge (`explorer-1  carbon`, `exp-8-2 carbon`)."""
+    if max_cells <= 0:
+        return ""
     author = resolve_node_author_name(item)
     raw_model = resolve_node_role_model(app, item, "explorer")
     model_tag = compact_model_badge(raw_model, max_cells=min(16, max(6, max_cells)))
     if author and model_tag:
-        full = f"{author} · {model_tag}"
-        if cell_len(full) <= max_cells:
-            return full
-        if max_cells >= 11:
-            model_budget = min(cell_len(model_tag), max(6, (max_cells - 3) // 2))
+        for sep in ("  ", " "):
+            full = f"{author}{sep}{model_tag}"
+            if cell_len(full) <= max_cells:
+                return full
+        semantic_author = _semantic_short_author(author)
+        if semantic_author != author:
+            for sep in ("  ", " "):
+                cand = f"{semantic_author}{sep}{model_tag}"
+                if cell_len(cand) <= max_cells:
+                    return cand
+        if max_cells >= 9:
+            author_ref = semantic_author if cell_len(semantic_author) < cell_len(author) else author
+            min_author = min(cell_len(author_ref), 5)
+            model_budget = min(cell_len(model_tag), max(4, max_cells - 1 - min_author))
             short_model = compact_model_badge(raw_model, max_cells=model_budget)
-            author_budget = max(4, max_cells - 3 - cell_len(short_model))
+            author_budget = max(3, max_cells - 1 - cell_len(short_model))
             short_author = compact_author_badge(author, max_cells=author_budget)
-            return f"{short_author} · {short_model}"
+            if short_author and short_model and cell_len(f"{short_author} {short_model}") <= max_cells:
+                return f"{short_author} {short_model}"
+        if cell_len(semantic_author) <= max_cells:
+            return semantic_author
         return compact_author_badge(author, max_cells=max_cells)
     if author:
         return compact_author_badge(author, max_cells=max_cells)
@@ -643,7 +688,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Message space": "消息空间",
     "Global shared": "全局共享",
     "Global messages": "全局消息",
-    "Workgroup · {name}": "同组可见 · {name}",
+    "Workgroup {name}": "同组可见：{name}",
     "Direct messages": "定向消息",
     "Shared benchmarks": "基准与验证",
     "Shared profiles": "性能画像",
@@ -651,7 +696,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Shared simulators": "模拟与重放",
     "Shared scripts": "运行脚本",
     "Shared fixtures": "测试样本",
-    "Shared module · {name}": "共享模块 · {name}",
+    "Shared module {name}": "共享模块：{name}",
     "Team broadcast": "全局广播",
     "Group channel": "组内频道",
     "{count} msgs": "{count} 条消息",
@@ -722,7 +767,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Experiment": "实验",
     "Review": "审查",
     "Reviewing": "审查中",
-    "Running · est. {duration}": "实验中 · 预计 {duration}",
+    "Running (est. {duration})": "实验中（预计 {duration}）",
     "estimated {duration}": "预计 {duration}",
     "actual {duration}": "实际 {duration}",
     "Adopted conditions": "采纳工况",
@@ -885,11 +930,11 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Partial quota": "部分模型限流",
     "Failover active": "已自动接力",
     "Compute slots": "实验资源",
-    "{online} online · {busy} in use ({total} total)": "已申请 {online} · 使用中 {busy}（共 {total}）",
-    "{online} online · {busy} in use": "已申请 {online} · 使用中 {busy}",
+    "{online} online, {busy} in use ({total} total)": "已申请 {online}，使用中 {busy}（共 {total}）",
+    "{online} online, {busy} in use": "已申请 {online}，使用中 {busy}",
     "Local host": "本机资源",
     "Remote host ({host})": "远端主机（{host}）",
-    "{cores} cores{ram} · {free:.1f} GiB free": "{cores} 核{ram} · 磁盘可用 {free:.1f} GiB",
+    "{cores} cores{ram}, {free:.1f} GiB free": "{cores} 核{ram}，磁盘可用 {free:.1f} GiB",
     "{cores} cores{ram}": "{cores} 核{ram}",
     "Compute & local resources": "实验与本机资源",
     "Compute & remote resources": "实验与远端资源",
@@ -923,7 +968,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Awaiting review": "已测待审",
     "Slots {busy}/{online} ({total})": "槽位 {busy}/{online}（共 {total}）",
     "Slots {busy}/{online}": "槽位 {busy}/{online}",
-    "Inner experiments · {name}": "内层实验 ({name})",
+    "Inner experiments ({name})": "内层实验 ({name})",
     "Compacted {count}x (press R to refresh)": "已压缩 {count} 次（按 R 刷新）",
     "Refresh {agent} conversation ({count} compactions)?": "原位刷新 {agent} 对话会话（已压缩 {count} 次）？",
     "Replaces the degraded context window in place while deterministically carrying over all verbatim user prompts, recent visible replies, and live session ledgers.": (
@@ -1360,14 +1405,28 @@ def clean_model_label(raw_model: str | None) -> str:
 
 
 def _truncate_badge_cells(text: str, max_cells: int) -> str:
-    """Truncate `text` cleanly to at most `max_cells` terminal display columns without splitting wide glyphs."""
+    """Truncate `text` to `max_cells` display columns without splitting wide glyphs or leaving dangling `-`/`.`."""
     if cell_len(text) <= max_cells:
         return text
     if max_cells <= 1:
         return "…" if max_cells == 1 else ""
     fitted = Text(text, no_wrap=True)
     fitted.truncate(max_cells, overflow="ellipsis")
-    return fitted.plain
+    plain = fitted.plain
+    if plain.endswith("…"):
+        stem = plain[:-1].rstrip("-_./ ")
+        return f"{stem}…" if stem else "…"
+    return plain.rstrip("-_./ ")
+
+
+def _semantic_short_author(cleaned_author: str) -> str:
+    """Abbreviate known role stems while keeping full `-<seat>-<gen>` suffixes ellipsis-free."""
+    if (match := MEMBER_INDEX_SUFFIX_RE.match(cleaned_author)) is not None:
+        stem, suffix = match.group(1), match.group(2)
+        short_stem = AUTHOR_STEM_ALIASES.get(stem.lower())
+        if short_stem:
+            return f"{short_stem}{suffix}"
+    return AUTHOR_STEM_ALIASES.get(cleaned_author.lower(), cleaned_author)
 
 
 def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
@@ -1375,12 +1434,17 @@ def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
     cleaned = clean_model_label(raw_model)
     if not cleaned:
         return ""
-    short = MODEL_BADGE_ALIASES.get(cleaned.lower(), cleaned)
+    lower = cleaned.lower()
+    short = MODEL_BADGE_ALIASES.get(lower) or cleaned.removesuffix("-preview")
+    if cell_len(short) > max_cells and short.lower().startswith("gemini-"):
+        gem_short = "gem-" + short[7:]
+        if cell_len(gem_short) <= max_cells or max_cells < 10:
+            short = gem_short
     return _truncate_badge_cells(short, max_cells)
 
 
 def compact_author_badge(raw_author: str | None, *, max_cells: int = 16) -> str:
-    """Shorten a node author member or workgroup name while preserving any trailing `-<N>` index."""
+    """Shorten a node author member or workgroup name while preserving full `-<seat>-<gen>` indices."""
     if not raw_author:
         return ""
     cleaned = raw_author.strip()
@@ -1388,13 +1452,23 @@ def compact_author_badge(raw_author: str | None, *, max_cells: int = 16) -> str:
         return cleaned
     if max_cells <= 1:
         return "…" if max_cells == 1 else ""
+    semantic = _semantic_short_author(cleaned)
+    if cell_len(semantic) <= max_cells:
+        return semantic
     if (match := MEMBER_INDEX_SUFFIX_RE.match(cleaned)) is not None:
         stem, suffix = match.group(1), match.group(2)
+        short_stem = AUTHOR_STEM_ALIASES.get(stem.lower(), stem)
         suffix_cells = cell_len(suffix)
-        if suffix_cells + 2 <= max_cells:
-            trimmed_stem = _truncate_badge_cells(stem, max_cells - suffix_cells)
-            return f"{trimmed_stem}{suffix}"
-    return _truncate_badge_cells(cleaned, max_cells)
+        if suffix_cells + 1 <= max_cells:
+            stem_budget = max_cells - suffix_cells
+            if cell_len(short_stem) <= stem_budget:
+                return f"{short_stem}{suffix}"
+            if short_stem and short_stem[0].isascii():
+                return f"{short_stem[0]}{suffix}"
+        bare_digits = suffix.lstrip("-_")
+        if cell_len(bare_digits) <= max_cells:
+            return bare_digits
+    return _truncate_badge_cells(semantic, max_cells)
 
 
 def resolve_node_author_name(item: ExplorationItem | None) -> str:
