@@ -21,7 +21,7 @@ Open with a two-to-four-sentence mental model before introducing equations, defi
 
 ## Method and Implementation
 
-State module integration boundaries, hard correctness invariants, and a concise core interface skeleton (up to roughly 60-80 lines) without dumping multi-hundred-line production source files or raw file-path tables into this article. Store structured code coordinates in `./<slug>/code_refs.md` (pinned commit, relative path, and symbols on public packages; project/workspace-relative paths, digests, and symbols on private or session packages), add optional standalone `< 15 s` probes such as `./<slug>/verify_probe.py` or kernels under `./<slug>/` when executable verification adds real value (never forcing filler stubs or OS symlinks), and place private local companion overlays under Git-ignored `local/knowledge/<pkg>/<category>/<slug>/` when pairing local code with a public card.
+State module integration boundaries, hard correctness invariants, and a concise core interface skeleton of roughly 60 to 80 lines without dumping multi-hundred-line production source files or long file-path tables into this article. Store structured code coordinates in `./<slug>/code_refs.md` with pinned commits, relative paths, and symbol names on public packages, or workspace-relative paths and digests on private or session packages. Add standalone probes under 15 seconds such as `./<slug>/verify_probe.py` on demand when executable checks add real value rather than filler stubs or OS symlinks, and place private local companion files for a public card under Git-ignored `local/knowledge/<pkg>/<category>/<slug>/`.
 
 ```python
 def tiled_prefix_sum(values: list[float], tile_size: int) -> list[float]:

@@ -9,7 +9,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ForeRSI 在顶层 `knowledge/` 与 Git 忽略的 `local/knowledge/` 下按领域存放可复用的只读知识包。传入 `--knowledge` 会将指定知识包或 `<pkg>/<category>` 子专题切片快照至 `<session>/runtime/knowledge/`。单场任务运行期间，`sidecar-knowledge-live` 将经实验与盲审确认的新发现写入 `<output-dir>/<session>/knowledge/`，把跨场输入与单场产出清晰隔开；需要跨会话长期复用时，再通过 `sidecar-knowledge-distill` 去单场偶然参数并合入目标持久知识包。
 
-一线角色将一切知识条目都当作绑定在特定实验前提下的可证伪先验假设，从不把既有卡片当作免检定论。借鉴正面方案前，角色会先核对卡片记录的实验环境与失效边界是否匹配当前软硬件、负载分布与父节点主瓶颈，并在当前源码上用 `< 15 s` 本地探针验证；遇到前人记录的负面死路时，只要当初导致失败的物理前提已经改变，就会重新用秒级探针检验突破，并在实验推翻旧结论时记录一手反证，交由 `Knowledge`（`knowledge-1`）原地修订或删除过时卡片。
+一线角色将一切知识条目都当作绑定在特定实验前提下的可证伪先验假设，从不把既有卡片当作免检定论。借鉴正面方案前，角色会先核对卡片记录的实验环境与失效边界是否匹配当前软硬件、负载分布与父节点主瓶颈，并在当前源码上用 15 秒以内的本地探针验证；遇到前人记录的负面死路时，只要当初导致失败的物理前提已经改变，就会重新用秒级探针检验突破，并在实验推翻旧结论时记录一手反证，交由 `Knowledge`（`knowledge-1`）原地修订或删除过时卡片。
 
 ## 公共与私有知识包查找优先级
 
@@ -21,11 +21,11 @@ ForeRSI 在顶层 `knowledge/` 与 Git 忽略的 `local/knowledge/` 下按领域
 4. 用户全局私有目录 `~/.config/forersi/knowledge/<pkg>/`（Windows 为 `%APPDATA%\forersi\knowledge`）
 5. ForeRSI 随包发行的内置目录 `knowledge/<pkg>/`（安装至 `share/forersi/knowledge/`）
 
-运行 `sidecar-knowledge-distill` 或 `sidecar-knowledge-survey` 产出持久知识包时，`Coordinator` 通过 `submit_task(output_dir=...)` 显式写入目标路径（支持显式路径、`local/knowledge/<pkg>/`、`knowledge/<pkg>/`、`~/.config/forersi/knowledge/<pkg>/` 或 `<session>/knowledge/`）。
+运行提纯或外部调研知识边车产出持久知识包时，`Coordinator` 通过 `submit_task(output_dir=...)` 显式写入上述任一可写路径或当前会话 `knowledge/` 目录。
 
 ## 扁平九小节 Markdown 与独立配套文件结构
 
-每个知识包与会话 `<session>/knowledge/` 统一采用零 YAML Frontmatter、零操作系统软链接的扁平结构（指向 `cache/repos/` 或 `workspaces/` 的 `ln -s` 软链接在跨机 `--ssh` 同步、缓存回收与节点工作区清理后会变成死链）：根目录放置 `<root>/index.md`，下一级存放纯认知 `<category>/<slug>.md` 主文章，同名 `<category>/<slug>/` 目录存放代码定位文件 `code_refs.md` 以及按需选配的可运行探针与算子文件：
+每个知识包与会话知识目录统一采用零 YAML Frontmatter、零操作系统软链接的扁平结构。指向 `cache/repos/` 或节点工作区的操作系统软链接在跨机 `--ssh` 镜像、缓存回收与工作区清理后会断成死链。目录根部放置 `index.md`，下一级存放纯认知 `<category>/<slug>.md` 主文章，同名配套目录按需存放代码坐标文件与可运行探针：
 
 ```text
 knowledge/inference/
@@ -57,7 +57,7 @@ local/knowledge/inference/
 | 8 | `## Related Work` | `## 相关工作与知识关联` | 与外部相近路线的取舍对比，并用 `../<category>/<slug>.md` 相对链接织成包内知识网 |
 | 9 | `## References` | `## 参考资料` | 带连字符的 `- [1] ...` 编号列表，公开来源附完整出处与可点击 `https://...` 链接，并在正文引用处自然标引 `[1]` |
 
-主文档 `<category>/<slug>.md` 只保留纯认知推演、公式、实验边界与极简接口骨架，不在主文档内混塞几百行业务源码或长串文件路径表。同名配套目录 `<category>/<slug>/` 存放独立的代码定位文件 `code_refs.md`，并在确有独立验证价值时按需选配单文件不超过 2 MiB 的 `< 15 s` 探针脚本（如 `verify_probe.py`）、算子源码或测试向量，无需为每张卡片硬凑空壳脚本。在 `Work progress` 的知识标签页点开卡片时，界面只先展开九小节 `.md` 正文，底下的配套文件列表默认全部折叠为附带来源标签、行数与字节数的单行可点击标题，展开的文件与卡片末尾均提供一键收起并平顺复位视口的操作按钮。
+主文档 `<category>/<slug>.md` 只保留纯认知推演、公式、实验边界与极简接口骨架，不在主文档内混塞几百行业务源码或长串文件路径表。同名配套目录存放独立的代码定位文件 `code_refs.md`，并在确有独立验证价值时按需选配单文件不超过 2 MiB、运行在 15 秒以内的探针脚本 `verify_probe.py`、算子源码或测试向量，无需为每张卡片硬凑空壳脚本。在 `Work progress` 的知识标签页点开卡片时，界面只先展开九小节主文档正文，底下的配套文件列表默认全部折叠为附带来源标签、行数与字节数的单行可点击标题，展开的文件与卡片末尾均提供一键收起并平顺复位视口的操作按钮。
 
 ### 五种公私组合、本地叠加层与场内知识场景
 
@@ -67,11 +67,11 @@ local/knowledge/inference/
 | --- | --- | --- |
 | 文档公开 + 配套公开 | `knowledge/<pkg>/<cat>/<slug>{.md,/}` | `code_refs.md` 记录固定 commit 公开链接、仓内相对路径与核心符号；公开脚本带 Apache-2.0 头；校验器拦截 `/Users/...` 等本机或私有路径 |
 | 文档私有 + 配套私有 | `local/knowledge/<pkg>/<cat>/<slug>{.md,/}` | 受 `.gitignore` 保护；`code_refs.md` 与第 9 节可直接记录私有仓库、容器或项目相对路径、版本摘要与函数符号，无需公开网址 |
-| 文档私有 + 配套公开 | `local/knowledge/<pkg>/<cat>/<slug>.md` | 私有文档与 `code_refs.md` 直接引用公开上游 commit 链接或 `knowledge/<public_pkg>/` 配套资产，免去重复拷贝公开代码 |
+| 文档私有 + 配套公开 | `local/knowledge/<pkg>/<cat>/<slug>.md` | 私有文档引用公开上游 `https://...` 链接，或在 `code_refs.md` 中以普通行内代码记录 `knowledge/<public_pkg>/...` 仓内相对路径坐标，免去重复拷贝公开代码 |
 | 文档公开 + 配套本地私有叠加 | `knowledge/<pkg>/<cat>/<slug>.md` + `local/knowledge/<pkg>/<cat>/<slug>/` | 无需建 `index.md` 或分叉公开 `.md`，直接在 `local/knowledge/<pkg>/<cat>/<slug>/` 放置 `local_code_refs.md` 或私有探针；自动合并快照至 `runtime/knowledge/` 并标注本地私有，公开 Git 仓零触碰 |
 | 场内实时知识与提纯 | `<session>/knowledge/<cat>/<slug>{.md,/}` | `sidecar-knowledge-live` 在 `code_refs.md` 记录本场成熟节点相对路径、符号与提交或树指纹；`sidecar-knowledge-distill` 按目标公私作用域自动对齐校验规则 |
 
-`validate_knowledge_tree` 与 `validate_companion_overlay_tree` 会在 3 ms 内完成目录树与本地叠加层校验：九个二级小节均非空、正文不含双星号粗体墙与行内反引号胶囊串、所有 `../<category>/<slug>.md` 与 `./<slug>/...` 相对链接均指向真实非软链接文件，且每个配套目录或本地叠加目录都对应已收录的 `<slug>.md` 卡片。
+`validate_knowledge_tree` 与 `validate_companion_overlay_tree` 会在 3 ms 内完成目录树与本地叠加层校验。九个二级小节必须非空，正文不含双星号粗体墙与行内反引号胶囊串，包内相对链接必须指向真实非软链接文件，且每个配套目录或本地叠加目录都对应已收录的 `<slug>.md` 卡片。
 
 ## 挂载知识包与子专题切片
 
@@ -102,7 +102,7 @@ ForeRSI 在 `knowledge/` 下按领域主题内置四套知识包：
 
 | 知识包名 | 默认挂载工作流 | 核心内容 |
 | --- | --- | --- |
-| `general` | `task-default`、`task-inference` | 可证伪先验与 `< 15 s` 判别探针、多源一手文献与 Git 考古、单一所有者深模块、结构化并发与事务持久化、零泄漏交叉验证及清晰技术写作 |
+| `general` | `task-default`、`task-inference` | 可证伪先验与 15 秒判别探针、多源一手文献与 Git 考古、单一所有者深模块、结构化并发与事务持久化、零泄漏交叉验证及清晰技术写作 |
 | `inference` | `task-inference` | 进程内绑定半径热替换、静态图分桶与池生命周期、吸收式 MLA 与分块线性注意力、MoE 与块量化、分层 KV 预取、投机解码及分离式预填充解码 |
 | `quantum` | 按需挂载（`--knowledge quantum`） | ZX 演算相位传送与 Clifford 奇偶提取、Cartan KAK 与量子香农酉矩阵综合、SABRE 双向路由与对易 DAG 化简、等价图饱和与相位多项式 `T` 门消减 |
 | `workflows` | `rsi-default`、`forersi-maintain` | 自包含候选工作流目录契约、`WorkflowOverlay` 钩子委托与 `< 1 ms` 故障回滚、在线热切换与停机恢复及干净重开决策边界 |

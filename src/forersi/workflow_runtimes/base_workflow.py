@@ -781,6 +781,7 @@ class BaseWorkflow(ABC):
                             entry_count=snap_kb.entry_count,
                             source_directory=snap_kb.directory,
                             origin=snap_kb.origin,
+                            local_overlay_files=snap_kb.local_overlay_files,
                         )
                     )
         if inherited_kbs:

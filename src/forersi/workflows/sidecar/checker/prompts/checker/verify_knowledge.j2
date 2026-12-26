@@ -11,7 +11,8 @@ Please run a fresh, zero-context blind verification on a `knowledge-1` (`{{ mode
 
 ### In-Place Knowledge Turn Footprint & Raw Primary Evidence (Inspect First)
 - Target knowledge directory: `{{ target_knowledge_dir }}` (auto-rebuilt index: `{{ target_knowledge_dir }}/index.md`)
-- Unified turn diff (`before_files -> after_files`): `{{ diff_file_path }}`
+{% if overlay_knowledge_dir %}- Paired local companion overlay directory (`@local/` entries in diff): `{{ overlay_knowledge_dir }}`
+{% endif %}- Unified turn diff (`before_files -> after_files`): `{{ diff_file_path }}`
 - Added files ({{ added_paths | length }}): {{ added_paths | human_list(empty="none", code=true) }}
 - Modified files ({{ modified_paths | length }}): {{ modified_paths | human_list(empty="none", code=true) }}
 - Deleted files ({{ deleted_paths | length }}): {{ deleted_paths | human_list(empty="none", code=true) }}

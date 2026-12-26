@@ -149,7 +149,6 @@ class ProgressDetails(Vertical):
         self.section_states: dict[str, bool] = {}
         self.expanded_knowledge_keys: set[str] = set()
         self.expanded_knowledge_asset_keys: set[str] = set()
-        self.companion_stat_cache: dict[Path, tuple[int, int, int | None]] = {}
         self.expanded_shared_keys: set[str] = set()
         self.toggled_shared_keys: set[str] = set()
         self.file_cache: dict[Path, tuple[int, int, str, RenderableType | None]] = {}
@@ -473,9 +472,9 @@ class ProgressDetails(Vertical):
                             asset_key in self.expanded_knowledge_asset_keys,
                             self.file_cache.get(asset.path, (0, 0))[:2]
                             if asset_key in self.expanded_knowledge_asset_keys
-                            else self.companion_stat_cache.get(asset.path, (0, 0, None))[:2],
+                            else (asset.mtime_ns, asset.size_bytes),
                         )
-                        for asset in entry.list_companion_assets()
+                        for asset in entry.companion_assets
                         for asset_key in (companion_asset_key(key, asset.relative_path),)
                     ),
                 )
@@ -692,7 +691,7 @@ class ProgressDetails(Vertical):
                 parts.append(Text(""))
             entry_key = entry.unique_key
             expanded = entry_key in self.expanded_knowledge_keys
-            companion_assets = entry.list_companion_assets()
+            companion_assets = entry.companion_assets
             local_asset_count = sum(1 for asset in companion_assets if asset.origin == "local")
             if not companion_assets:
                 files_tag = ""
@@ -754,9 +753,7 @@ class ProgressDetails(Vertical):
                     for asset in companion_assets:
                         asset_key = companion_asset_key(entry_key, asset.relative_path)
                         asset_expanded = asset_key in self.expanded_knowledge_asset_keys
-                        origin_lbl, stats_lbl, st_mtime, st_size = self.companion_asset_meta_badge(
-                            asset
-                        )
+                        origin_lbl, stats_lbl = self.companion_asset_meta_badge(asset)
                         expanded_blocks.append(
                             self.render_companion_asset_header(
                                 asset.relative_path,
@@ -771,7 +768,21 @@ class ProgressDetails(Vertical):
                             cached_asset = self.file_cache.get(asset.path)
                             is_md_asset = asset.path.suffix.lower() in (".md", ".markdown")
                             asset_max_w = PROSE_MAX_WIDTH if is_md_asset else TABLE_MAX_WIDTH
-                            if cached_asset is not None and cached_asset[3] is not None:
+                            if cached_asset is None:
+                                asset_sigs.append(
+                                    (
+                                        asset.relative_path,
+                                        asset.origin,
+                                        True,
+                                        asset.mtime_ns,
+                                        asset.size_bytes,
+                                    )
+                                )
+                                asset_preview: RenderableType = Text(
+                                    self.app.tr("Loading file…"),
+                                    style="dim",
+                                )
+                            elif cached_asset[3] is None:
                                 asset_sigs.append(
                                     (
                                         asset.relative_path,
@@ -781,15 +792,21 @@ class ProgressDetails(Vertical):
                                         cached_asset[1],
                                     )
                                 )
-                                asset_preview: RenderableType = cached_asset[3]
-                            else:
-                                asset_sigs.append(
-                                    (asset.relative_path, asset.origin, True, st_mtime, st_size)
-                                )
                                 asset_preview = Text(
-                                    self.app.tr("Loading report…"),
+                                    f"({self.app.tr('Empty file')})",
                                     style="dim",
                                 )
+                            else:
+                                asset_sigs.append(
+                                    (
+                                        asset.relative_path,
+                                        asset.origin,
+                                        True,
+                                        cached_asset[0],
+                                        cached_asset[1],
+                                    )
+                                )
+                                asset_preview = cached_asset[3]
                             collapse_file_btn = format_action_button(
                                 f"▲ {self.app.tr('Collapse file')}",
                                 action=f"app.collapse_knowledge_asset({asset_key!r})",
@@ -803,7 +820,13 @@ class ProgressDetails(Vertical):
                             )
                         else:
                             asset_sigs.append(
-                                (asset.relative_path, asset.origin, False, st_mtime, st_size)
+                                (
+                                    asset.relative_path,
+                                    asset.origin,
+                                    False,
+                                    asset.mtime_ns,
+                                    asset.size_bytes,
+                                )
                             )
                 expanded_blocks.append(Text(""))
                 expanded_blocks.append(
@@ -836,36 +859,20 @@ class ProgressDetails(Vertical):
                     )
                 )
 
-    def companion_asset_meta_badge(
-        self,
-        asset: CompanionAsset,
-    ) -> tuple[str, str, int, int]:
-        """Return `(origin_label, stats_label, mtime_ns, size_bytes)` for a companion file row."""
+    def companion_asset_meta_badge(self, asset: CompanionAsset) -> tuple[str, str]:
+        """Format `(origin_label, stats_label)` purely from off-thread `CompanionAsset` fields."""
         origin_label = self.app.tr(asset.origin)
-        try:
-            st = asset.path.stat()
-            mtime_ns, size_bytes = st.st_mtime_ns, st.st_size
-        except OSError:
-            return (origin_label, "0 B", 0, 0)
-
-        cached = self.companion_stat_cache.get(asset.path)
-        if cached is not None and cached[:2] == (mtime_ns, size_bytes):
-            line_count = cached[2]
-        else:
-            line_count = _count_companion_file_lines(asset.path, size_bytes=size_bytes)
-            self.companion_stat_cache[asset.path] = (mtime_ns, size_bytes, line_count)
-
-        size_str = _format_companion_byte_size(size_bytes)
-        if line_count is None:
+        size_str = _format_companion_byte_size(asset.size_bytes)
+        if asset.line_count is None:
             stats_label = self.app.tr("binary ({size})").format(size=size_str)
-        elif line_count == 1:
+        elif asset.line_count == 1:
             stats_label = self.app.tr("1 line ({size})").format(size=size_str)
         else:
             stats_label = self.app.tr("{count} lines ({size})").format(
-                count=line_count,
+                count=asset.line_count,
                 size=size_str,
             )
-        return (origin_label, stats_label, mtime_ns, size_bytes)
+        return (origin_label, stats_label)
 
     def render_companion_asset_header(
         self,
@@ -876,12 +883,12 @@ class ProgressDetails(Vertical):
         origin_label: str,
         is_local: bool,
         stats_label: str,
-    ) -> Text:
+    ) -> ProseText:
         """Build a clean single-line `▸ code_refs.md  公开  28 行 (1.1 KB)` disclosure header."""
         click_meta = {"@click": action}
         link_style = Style(color=COLOR_BLUE, bold=expanded, meta=click_meta)
         icon = "▾" if expanded else "▸"
-        header = Text()
+        header = ProseText(justify="left")
         header.append(f"{icon} {relative_path}", style=link_style)
         origin_style = (
             Style(color=COLOR_AMBER, bold=True, meta=click_meta)
@@ -997,12 +1004,12 @@ class ProgressDetails(Vertical):
                     if entry.is_message_channel:
                         body = self.render_disclosed_message_channel(
                             entry.path,
-                            fallback=self.app.tr("Loading report…"),
+                            fallback=self.app.tr("Loading file…"),
                         )
                     else:
                         body = self.render_disclosed_document(
                             entry.path,
-                            fallback=self.app.tr("Loading report…"),
+                            fallback=self.app.tr("Loading file…"),
                             title=entry.title if entry.is_markdown else None,
                         )
                     max_w = PROSE_MAX_WIDTH if entry.is_markdown else TABLE_MAX_WIDTH
@@ -1069,8 +1076,14 @@ class ProgressDetails(Vertical):
     ) -> RenderableType:
         """Render a cached preview, omitting a leading Markdown heading that repeats the title."""
         cached = self.file_cache.get(path)
-        if cached is None or cached[3] is None:
+        if cached is None:
             return Text(fallback, style="dim")
+        if cached[3] is None:
+            return (
+                Text(fallback, style="dim")
+                if fallback and fallback != self.app.tr("Loading file…")
+                else Text(f"({self.app.tr('Empty file')})", style="dim")
+            )
         if title is None:
             return cached[3]
 
@@ -1142,7 +1155,7 @@ class ProgressDetails(Vertical):
         default_expanded: bool = True,
         indent: str = "",
         action: str | None = None,
-    ) -> tuple[Text, bool]:
+    ) -> tuple[ProseText, bool]:
         """Build a clickable `▍ ▾/▸ Title   subtitle` major section header and return `(heading, expanded)`."""
         expanded = self.is_section_expanded(section_key, default=default_expanded)
         resolved_action = (
@@ -1152,7 +1165,7 @@ class ProgressDetails(Vertical):
         )
         icon = "▾" if expanded else "▸"
         clean_title = clean_inline_latex(title.replace("`", ""))
-        heading = ProseText(indent)
+        heading = ProseText(indent, justify="left")
         if not indent:
             heading.append(
                 "▍ ",
@@ -1187,12 +1200,12 @@ class ProgressDetails(Vertical):
         action: str,
         badge: str = "",
         indent: str = "",
-    ) -> Text:
+    ) -> ProseText:
         """Build a clean minimal `▸/▾ Title  badge` clickable disclosure header."""
         link_style = Style(color=COLOR_BLUE, bold=expanded, meta={"@click": action})
         code_style = Style(color=COLOR_BLUE, bold=True, meta={"@click": action})
         icon = "▾" if expanded else "▸"
-        header = ProseText(indent)
+        header = ProseText(indent, justify="left")
         header.append(f"{icon} ", style=link_style)
         header.append_text(
             format_inline_code_title(title, base_style=link_style, code_style=code_style)
@@ -1361,7 +1374,7 @@ class ProgressDetails(Vertical):
             entry_root = entry.path.parent.parent.resolve()
             changed, _ = await self.cache_markdown_file(entry.path, entry_root)
             updated = updated or changed
-            for asset in entry.list_companion_assets():
+            for asset in entry.companion_assets:
                 asset_key = companion_asset_key(entry_key, asset.relative_path)
                 if asset_key not in self.expanded_knowledge_asset_keys:
                     continue
@@ -1432,20 +1445,6 @@ def _format_companion_byte_size(size_bytes: int) -> str:
     if size_bytes < 1024 * 1024:
         return f"{size_bytes / 1024:.1f} KB"
     return f"{size_bytes / (1024 * 1024):.1f} MB"
-
-
-def _count_companion_file_lines(path: Path, *, size_bytes: int) -> int | None:
-    """Return text line count for `path`, or `None` when binary."""
-    if size_bytes == 0:
-        return 0
-    try:
-        with path.open("rb") as stream:
-            sample = stream.read(min(size_bytes, 2 * 1024 * 1024))
-    except OSError:
-        return 0
-    if b"\x00" in sample[:8192]:
-        return None
-    return len(sample.splitlines())
 
 
 def format_shared_entry_badge(details: ProgressDetails, entry: SharedDocEntry) -> str:

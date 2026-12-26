@@ -33,8 +33,10 @@ from forersi.workflow_runtimes.knowledge_store import (
     diff_knowledge_snapshots,
     initialize_empty_knowledge_tree,
     knowledge_template_path,
+    locate_public_knowledge_anchor,
     rebuild_knowledge_index,
     resolve_sibling_local_overlay_dir,
+    resolve_sibling_local_overlay_path,
     restore_knowledge_files,
     snapshot_knowledge_files,
     validate_companion_overlay_tree,
@@ -643,12 +645,14 @@ class KnowledgeWorkflowBase[
                 )
         target_kb = self.resolve_target_knowledge_dir()
         dirs.append(target_kb if target_kb.is_dir() else target_kb.parent)
-        if target_kb.parent.name == KNOWLEDGE_DIR_NAME and target_kb.parent.parent.name not in (
-            "local",
-            "runtime",
-        ):
-            paired_local_root = target_kb.parent.parent / "local"
-            if (target_kb.parent.parent / ".git").exists() or paired_local_root.is_dir():
+        if anchor := locate_public_knowledge_anchor(target_kb):
+            base_dir, _ = anchor
+            paired_local_root = base_dir / "local"
+            if (
+                (base_dir / ".git").exists()
+                or (base_dir / "pyproject.toml").is_file()
+                or paired_local_root.is_dir()
+            ):
                 dirs.append(paired_local_root)
         return prune_covered_directories(dirs)
 
@@ -767,9 +771,14 @@ class KnowledgeWorkflowBase[
         target_dir = self.resolve_target_knowledge_dir()
         if not target_dir.is_dir():
             await asyncio.to_thread(initialize_empty_knowledge_tree, target_dir)
+        paired_overlay_dir = resolve_sibling_local_overlay_path(target_dir)
         agent.refresh_system_prompt()
         agent.sync_accessible_directories()
-        before_files = await asyncio.to_thread(snapshot_knowledge_files, target_dir)
+        before_files = await asyncio.to_thread(
+            snapshot_knowledge_files,
+            target_dir,
+            overlay_root=paired_overlay_dir,
+        )
 
         turn_num = self.checkpoint.curation_turn_number + 1
         compacted_now = agent.reanchor_due
@@ -850,7 +859,11 @@ class KnowledgeWorkflowBase[
                     step=active_gate.step,
                 )
             submission = agent.pending_turn_submission
-            after_files = await asyncio.to_thread(snapshot_knowledge_files, target_dir)
+            after_files = await asyncio.to_thread(
+                snapshot_knowledge_files,
+                target_dir,
+                overlay_root=paired_overlay_dir,
+            )
             turn_diff = diff_knowledge_snapshots(before_files, after_files)
 
             if not turn_diff.has_changes:
@@ -868,6 +881,7 @@ class KnowledgeWorkflowBase[
                 KnowledgeReviewSpec(
                     mode=self.knowledge_review_mode,
                     target_knowledge_dir=target_dir,
+                    overlay_knowledge_dir=paired_overlay_dir,
                     turn_diff=turn_diff,
                     author_summary=submission.summary,
                     evidence_paths=tuple(evidence_paths),
@@ -911,7 +925,11 @@ class KnowledgeWorkflowBase[
                 if not rework_ok or agent.pending_turn_submission is None:
                     break
                 submission = agent.pending_turn_submission
-                rework_after = await asyncio.to_thread(snapshot_knowledge_files, target_dir)
+                rework_after = await asyncio.to_thread(
+                    snapshot_knowledge_files,
+                    target_dir,
+                    overlay_root=paired_overlay_dir,
+                )
                 turn_diff = diff_knowledge_snapshots(before_files, rework_after)
                 if not turn_diff.has_changes:
                     committed_cleanly = True
@@ -926,6 +944,7 @@ class KnowledgeWorkflowBase[
                     KnowledgeReviewSpec(
                         mode=self.knowledge_review_mode,
                         target_knowledge_dir=target_dir,
+                        overlay_knowledge_dir=paired_overlay_dir,
                         turn_diff=turn_diff,
                         author_summary=submission.summary,
                         evidence_paths=tuple(evidence_paths),
@@ -944,7 +963,12 @@ class KnowledgeWorkflowBase[
                         checker_reason=verdict.reason,
                     )
 
-            await asyncio.to_thread(restore_knowledge_files, target_dir, before_files)
+            await asyncio.to_thread(
+                restore_knowledge_files,
+                target_dir,
+                before_files,
+                overlay_root=paired_overlay_dir,
+            )
             committed_cleanly = True
             logger.warning(
                 "Rolled back unapproved knowledge turn on {} in <1ms from memory snapshot: {}",
@@ -962,7 +986,12 @@ class KnowledgeWorkflowBase[
             agent.active_target_knowledge_dir = None
             if not committed_cleanly:
                 with suppress(OSError):
-                    await asyncio.to_thread(restore_knowledge_files, target_dir, before_files)
+                    await asyncio.to_thread(
+                        restore_knowledge_files,
+                        target_dir,
+                        before_files,
+                        overlay_root=paired_overlay_dir,
+                    )
 
     def _refresh_mounted_knowledge_stores(self) -> None:
         """Refresh session `KnowledgeStore` views after an approved knowledge turn."""
