@@ -75,6 +75,12 @@ __all__ = [
     "PoolChangeMonitor",
 ]
 
+type _DatabaseFileIdentity = tuple[
+    tuple[int, int] | None,
+    tuple[int, int] | None,
+    tuple[int, int] | None,
+]
+
 
 class PoolChangeMonitor:
     """Self-healing read-only SQLite change monitor combining commit tokens with `PRAGMA data_version`.
@@ -86,8 +92,8 @@ class PoolChangeMonitor:
 
     Polling & self-healing flow:
         poll() --> lock `_lock` --> read stateless `database_commit_token(db + -wal + -shm)`
-            +-- DB missing           --> close connection, return True once on disappearance
-            +-- inode changed / none --> reopen read-only SQLite connection
+            +-- DB missing                       --> close connection, return True once on disappearance
+            +-- DB / -wal / -shm inode changed   --> close stale FD/mmap & reopen read-only connection
             +-- query `PRAGMA data_version`
                 +-- token or data_version changed, or `_dirty_retry` latched --> return True
                 +-- unchanged                                                --> return False
@@ -100,7 +106,7 @@ class PoolChangeMonitor:
         self._lock = threading.Lock()
         self._closed = False
         self._connection: sqlite3.Connection | None = None
-        self._db_identity: tuple[object, object] | None = None
+        self._db_identity: _DatabaseFileIdentity | None = None
         self._last_data_version: int | None = None
         self._last_commit_token: tuple[object, ...] | None = None
         self._had_database = False
@@ -129,7 +135,8 @@ class PoolChangeMonitor:
             if self._closed:
                 return False
             try:
-                token = database_commit_token(self._pool.database_path)
+                db_path = self._pool.database_path
+                token = database_commit_token(db_path)
                 if token is None:
                     self._close_connection_locked()
                     changed = self._had_database or self._dirty_retry
@@ -138,10 +145,15 @@ class PoolChangeMonitor:
                     self._dirty_retry = False
                     return changed
 
-                identity = (token[0], token[1])
-                if self._connection is None or self._db_identity != identity:
+                identity = _database_file_identity(db_path)
+                if identity[0] is None:
                     self._close_connection_locked()
-                    uri = f"{self._pool.database_path.resolve().as_uri()}?mode=ro"
+                    self._dirty_retry = True
+                    return False
+                reopened = self._connection is None or self._db_identity != identity
+                if reopened:
+                    self._close_connection_locked()
+                    uri = f"{db_path.resolve().as_uri()}?mode=ro"
                     self._connection = sqlite3.connect(
                         uri,
                         uri=True,
@@ -151,6 +163,7 @@ class PoolChangeMonitor:
                     self._db_identity = identity
                     self._last_data_version = None
 
+                assert self._connection is not None
                 cursor = self._connection.execute("PRAGMA data_version")
                 try:
                     row = cursor.fetchone()
@@ -158,6 +171,12 @@ class PoolChangeMonitor:
                     cursor.close()
                 if row is None:
                     raise sqlite3.DatabaseError("PRAGMA data_version returned no row")
+                if reopened and (identity[1] is None or identity[2] is None):
+                    # Opening a WAL-mode DB when `-wal`/`-shm` were absent materializes them on first
+                    # query; record the materialized inodes so the next idle poll skips reconnecting.
+                    post_identity = _database_file_identity(db_path)
+                    if post_identity[0] == identity[0]:
+                        self._db_identity = post_identity
                 data_version = int(row[0])
                 changed = (
                     not self._had_database
@@ -1730,3 +1749,21 @@ class ExplorationPool:
                 text = progress_markdown(item_from_row(row))
                 if not path.exists() or path.read_text(encoding="utf-8") != text:
                     write_private_text(path, text)
+
+
+def _stat_file_inode(path: Path) -> tuple[int, int] | None:
+    """Return `(st_dev, st_ino)` for `path`, or `None` when absent."""
+    try:
+        stat_result = path.stat()
+    except OSError:
+        return None
+    return (stat_result.st_dev, stat_result.st_ino)
+
+
+def _database_file_identity(database_path: Path) -> _DatabaseFileIdentity:
+    """Return `(db, -wal, -shm)` `(st_dev, st_ino)` identities without `mtime` or `size`."""
+    return (
+        _stat_file_inode(database_path),
+        _stat_file_inode(database_path.with_name(f"{database_path.name}-wal")),
+        _stat_file_inode(database_path.with_name(f"{database_path.name}-shm")),
+    )

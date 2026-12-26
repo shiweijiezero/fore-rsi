@@ -198,7 +198,7 @@ ForeRSI 按以下五级顺序查找 `--knowledge` 目标（扁平零 Frontmatter
 | 存放位置 | Git 跟踪策略 | 典型用途 |
 | --- | --- | --- |
 | 显式路径（`./my-kb` 或 `/abs/path/to/kb`） | 由调用方管理 | 直接挂载本地知识包目录 |
-| `local/knowledge/` | 已由 `.gitignore` 忽略 | 存放完整私有知识包（含 `index.md` 时覆盖同名公开包），或在不建 `index.md`、不分叉公开 `.md` 的前提下在 `local/knowledge/<pkg>/<cat>/<slug>/` 叠加本地私有配套文件 |
+| `local/knowledge/` | 已由 `.gitignore` 忽略 | 存放完整私有知识包（含 `index.md` 时覆盖同名公开包），或在不建 `index.md`、不分叉公开 `.md` 的前提下在 `<pkg>/<cat>/<slug>/` 叠加本地私有配套文件 |
 | 项目 `knowledge/` | 由调用方管理 | 在自有项目仓库内共享团队公共知识包 |
 | `~/.config/forersi/knowledge/`（Windows 为 `%APPDATA%\forersi\knowledge`） | 仓库外部 | 在同一台机器的多个项目间复用个人或团队私有知识包 |
 | 随包内置 `knowledge/` | 随仓库或安装包发行 | ForeRSI 内置的 `general`、`inference`、`quantum` 与 `workflows` 四套领域知识包 |
