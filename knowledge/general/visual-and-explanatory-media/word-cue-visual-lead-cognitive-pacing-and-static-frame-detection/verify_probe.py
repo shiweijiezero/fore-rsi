@@ -119,6 +119,45 @@ def run_probe() -> None:
     )
     assert 450 < dict(en_phrase_resolved.cue_audio_ms)["refract"] < 1100
 
+    # Latin word-boundary guard + explicit `char_start` offset: TTS normalizing `"2"` -> `"two"` must
+    # never false-match `"two"` inside `"network"` (`"Compute 2 [net]network layers"` -> `900ms`, not `500ms`),
+    # and duplicate `[cue]` tags in the same beat raise `ValueError`.
+    norm_resolved = resolve_beat_cues_and_lead_frames(
+        "Compute 2 [net]network layers",
+        beat_start_ms=0,
+        beat_duration_ms=2200,
+        fps=30,
+        visual_lead_ms=150,
+        alignments=(
+            WordAlignment("Compute", 0, 500),
+            WordAlignment("two", 500, 900),
+            WordAlignment("network", 900, 1450),
+            WordAlignment("layers", 1450, 2000),
+        ),
+    )
+    assert dict(norm_resolved.cue_audio_ms)["net"] == 900
+
+    explicit_span_resolved = resolve_beat_cues_and_lead_frames(
+        "Compute 2 [net]network layers",
+        beat_start_ms=0,
+        beat_duration_ms=2200,
+        fps=30,
+        visual_lead_ms=150,
+        alignments=(
+            WordAlignment("Compute", 0, 500, char_start=0, char_end=7),
+            WordAlignment("two", 500, 900, char_start=8, char_end=9),
+            WordAlignment("network", 900, 1450, char_start=10, char_end=17),
+        ),
+    )
+    assert dict(explicit_span_resolved.cue_audio_ms)["net"] == 900
+
+    raised_dup_cue = False
+    try:
+        extract_cues_and_clean_text("First [dup] ray and second [dup] ray")
+    except ValueError:
+        raised_dup_cue = True
+    assert raised_dup_cue, "Expected ValueError on duplicate [cue] tag"
+
     # Graceful fallback when backup TTS provider omits WordBoundary items.
     fallback_resolved = resolve_beat_cues_and_lead_frames(
         raw_script,
@@ -156,6 +195,31 @@ def run_probe() -> None:
     bilingual_report = audit_beat_cognitive_pacing(bilingual_beat)
     assert bilingual_report.is_well_paced, bilingual_report.violations
     assert bilingual_report.stage_text_ratio <= 0.22
+
+    # Rapid Japanese Hiragana/Katakana narration (38 morae crammed into 2.0s = 19.0 chars/s >> 5.8)
+    # and CJK Extension-B Han ideographs must be counted per character rather than treated as 1 `\w` word.
+    fast_japanese_mutant = BeatPacingSpec(
+        spoken_text="これはとても速いナレーションで画面の切り替えが追いつかないテストケースです",
+        on_stage_visible_text="θ",
+        beat_duration_ms=2000,
+        last_motion_settle_ms=1500,
+        concurrent_visual_transients=1,
+    )
+    fast_jp_report = audit_beat_cognitive_pacing(fast_japanese_mutant)
+    assert not fast_jp_report.is_well_paced
+    assert "excessive_spoken_syllable_density" in fast_jp_report.violations
+    assert fast_jp_report.units_per_second > 15.0
+
+    ext_b_report = audit_beat_cognitive_pacing(
+        BeatPacingSpec(
+            spoken_text="𠀀𠀁𠀂𠀃𠀄𠀅𠀆𠀇𠀈𠀉𠀊𠀋𠀌𠀍",
+            on_stage_visible_text="x",
+            beat_duration_ms=2000,
+            last_motion_settle_ms=1500,
+        )
+    )
+    assert not ext_b_report.is_well_paced
+    assert "excessive_spoken_syllable_density" in ext_b_report.violations
 
     overloaded_zero_hold_mutant = BeatPacingSpec(
         spoken_text="观察水面交点折射光线向远离法线方向偏折而且入射角继续增大时会发生全反射现象全部能量反射回水中",

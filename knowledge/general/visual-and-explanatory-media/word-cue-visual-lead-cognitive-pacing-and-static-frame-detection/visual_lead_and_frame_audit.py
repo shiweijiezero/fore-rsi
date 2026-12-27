@@ -33,25 +33,44 @@ __all__ = [
 ]
 
 _CUE_TAG_RE = re.compile(r"\[([a-zA-Z][a-zA-Z0-9_-]{0,31})\]")
-_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
-_NON_CJK_WORD_RE = re.compile(
-    r"[^\W\u3400-\u4dbf\u4e00-\u9fff]+(?:['’_-][^\W\u3400-\u4dbf\u4e00-\u9fff]+)*",
-    re.UNICODE,
+# Unspaced character/mora scripts: Hiragana, Katakana (including prolonged sound mark `ー` and
+# halfwidth Katakana, excluding middle dot `・`), CJK Unified + Compatibility + Extensions A..I.
+_CJK_MORA_CHAR_RE = re.compile(
+    r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff"
+    r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f"
+    r"\U00020000-\U000323af]"
 )
+_WORD_TOKEN_RE = re.compile(r"[^\W_]+(?:['’_-][^\W_]+)*", re.UNICODE)
 
 
 @dataclass(frozen=True, slots=True)
 class WordAlignment:
-    """One spoken word/token alignment interval in milliseconds relative to beat start (`0..beat_ms`)."""
+    """One spoken word/token alignment interval in milliseconds relative to beat start (`0..beat_ms`).
+
+    Optional `char_start` and `char_end` carry explicit clean-text character offsets (such as Edge TTS
+    `WordBoundary` `text_offset`); when omitted, tokens match sequentially with Latin word-boundary guards.
+    """
 
     text: str
     start_ms: int
     end_ms: int
+    char_start: int | None = None
+    char_end: int | None = None
 
     def __post_init__(self) -> None:
         if self.start_ms < 0 or self.end_ms < self.start_ms:
             raise ValueError(
                 f"Invalid WordAlignment interval [{self.start_ms}, {self.end_ms}] for {self.text!r}"
+            )
+        if self.char_start is not None and self.char_start < 0:
+            raise ValueError(f"char_start must be >= 0, got {self.char_start}")
+        if (
+            self.char_end is not None
+            and self.char_start is not None
+            and self.char_end < self.char_start
+        ):
+            raise ValueError(
+                f"Invalid WordAlignment char span [{self.char_start}, {self.char_end}]"
             )
 
 
@@ -103,10 +122,10 @@ class MotionAuditReport:
 
 
 def extract_cues_and_clean_text(marked_text: str) -> tuple[str, dict[str, int]]:
-    """Strip inline `[cue_name]` tags before TTS synthesis and map each cue to clean char offset.
+    """Strip inline `[cue_name]` tags before TTS synthesis and map each unique cue to clean char offset.
 
-    Collapses duplicate horizontal spaces (`' '` / `'\\t'`) created at tag splice boundaries so
-    spaced prose such as `'Observe how [refract] the ray bends'` cleans to `'Observe how the ray bends'`.
+    Collapses duplicate horizontal spaces (`' '` / `'\\t'`) created at tag splice boundaries and
+    raises `ValueError` on duplicate `[cue_name]` tags within the same beat.
     """
     cues: dict[str, int] = {}
     clean_parts: list[str] = []
@@ -114,13 +133,16 @@ def extract_cues_and_clean_text(marked_text: str) -> tuple[str, dict[str, int]]:
     cursor = 0
     after_tag = False
     for match in _CUE_TAG_RE.finditer(marked_text):
+        cue_name = match.group(1)
+        if cue_name in cues:
+            raise ValueError(f"Duplicate [cue] tag {cue_name!r} in marked_text.")
         segment = marked_text[cursor : match.start()]
         if after_tag and clean_parts and clean_parts[-1].endswith((" ", "\t")):
             segment = segment.lstrip(" \t")
         if segment:
             clean_parts.append(segment)
             clean_len += len(segment)
-        cues.setdefault(match.group(1), clean_len)
+        cues[cue_name] = clean_len
         cursor = match.end()
         after_tag = True
 
@@ -211,8 +233,9 @@ def audit_beat_cognitive_pacing(
 ) -> BeatPacingReport:
     """Audit one beat against Mayer modality/redundancy bounds and post-climax breathing window.
 
-    Segments mixed CJK-English technical narration into individual CJK morphosyllabic characters
-    (`max_cjk_chars_per_second = 5.8`) plus non-CJK word tokens (`max_words_per_second = 4.2`),
+    Segments multilingual narration into unspaced CJK Han ideographs (including Extensions A..I)
+    and Japanese Hiragana/Katakana morae (`max_cjk_chars_per_second = 5.8`) plus space-delimited
+    word tokens such as English and Korean Hangul `eojeol` (`max_words_per_second = 4.2`),
     evaluating additive normalized speaking load `(cjk / s) / 5.8 + (words / s) / 4.2 <= 1.0` and
     bounding on-stage semantic token ratio at `max_stage_text_ratio = 0.22` (`22%`).
     """
@@ -337,7 +360,8 @@ def audit_multi_frame_motion(
     adjacent steps and cumulative drift from the window anchor stay `< static_diff_threshold`)
     whose discrete upper-bound span exceeds `max_freeze_seconds`, any multi-second beat (`>=
     min_active_beat_seconds`) lacking `15% -> 70%` evolution, or clips with `< ceil(B / 2)` moving
-    beats (catching short-beat jump-cut static PPT decks), while permitting `<= 1.5 s` holds.
+    beats (catching short-beat jump-cut static PPT decks), while passing every pedagogical hold
+    `<= 2.4 s` (covering the `0.4 to 1.5 s` target window).
     """
     if not beat_intervals:
         raise ValueError("Provide at least one beat `(start_frame, duration_in_frames)` interval.")
@@ -435,9 +459,39 @@ def audit_multi_frame_motion(
 
 
 def _count_semantic_units(text: str) -> tuple[int, int]:
-    cjk_count = len(_CJK_CHAR_RE.findall(text))
-    non_cjk_words = len(_NON_CJK_WORD_RE.findall(text))
+    cjk_count = len(_CJK_MORA_CHAR_RE.findall(text))
+    without_cjk = _CJK_MORA_CHAR_RE.sub(" ", text)
+    non_cjk_words = len(_WORD_TOKEN_RE.findall(without_cjk))
     return cjk_count, non_cjk_words
+
+
+def _is_ascii_alnum(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum()
+
+
+def _find_token_with_word_boundary(lower_clean: str, token: str, start_cursor: int) -> int:
+    """Locate `token` from `start_cursor`, enforcing Latin word boundaries against interior substrings."""
+    need_left_boundary = _is_ascii_alnum(token[0])
+    need_right_boundary = _is_ascii_alnum(token[-1])
+    search_from = start_cursor
+    n_clean = len(lower_clean)
+    while search_from <= n_clean - len(token):
+        pos = lower_clean.find(token, search_from)
+        if pos < 0:
+            return -1
+        end_pos = pos + len(token)
+        left_ok = (
+            (not need_left_boundary) or pos == 0 or (not _is_ascii_alnum(lower_clean[pos - 1]))
+        )
+        right_ok = (
+            (not need_right_boundary)
+            or end_pos == n_clean
+            or (not _is_ascii_alnum(lower_clean[end_pos]))
+        )
+        if left_ok and right_ok:
+            return pos
+        search_from = pos + 1
+    return -1
 
 
 def _match_word_alignment_spans(
@@ -449,16 +503,30 @@ def _match_word_alignment_spans(
         return ()
     spans: list[tuple[int, int, int, int]] = []
     cursor = 0
+    n_clean = len(clean_text)
     lower_clean = clean_text.lower()
     for item in alignments:
+        start_ms = min(beat_duration_ms, item.start_ms)
+        end_ms = min(beat_duration_ms, max(start_ms, item.end_ms))
+        if item.char_start is not None:
+            c_start = min(n_clean, max(cursor, item.char_start))
+            raw_end = (
+                item.char_end
+                if item.char_end is not None
+                else (item.char_start + len(item.text.strip()))
+            )
+            c_end = min(n_clean, max(c_start, raw_end))
+            if c_end > c_start:
+                spans.append((c_start, c_end, start_ms, end_ms))
+                cursor = c_end
+            continue
+
         token = item.text.strip().lower()
         if not token:
             continue
-        pos = lower_clean.find(token, cursor)
+        pos = _find_token_with_word_boundary(lower_clean, token, cursor)
         if pos >= 0:
             end_pos = pos + len(token)
-            start_ms = min(beat_duration_ms, item.start_ms)
-            end_ms = min(beat_duration_ms, max(start_ms, item.end_ms))
             spans.append((pos, end_pos, start_ms, end_ms))
             cursor = end_pos
     return tuple(spans)

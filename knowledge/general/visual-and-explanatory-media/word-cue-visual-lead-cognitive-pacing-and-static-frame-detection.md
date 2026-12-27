@@ -28,7 +28,7 @@ Spoken script with [cue] tags --> Strip tags -> TTS synthesis -> WordBoundary in
 ```
 
 1. Cross-engine universal invariants: audio-first timeline sizing, inline `[cue]` bookmark stripping prior to TTS synthesis [3], reactive-saccade visual lead $\Delta t_{\text{lead}} \in [120, 200]\text{ ms}$ [1, 2], post-climax breathing holds $\Delta t_{\text{hold}} \in [350, 600]\text{ ms}$ [5], dual-channel separation (concise visual symbols on stage, full spoken caption outside the canvas [1]), and tri-phase (15%, 70%, and 92%) inter-frame motion verification apply across Remotion, Motion Canvas, Revideo, Manim, and HTML5 Canvas players.
-2. Sub-15-second probe recalibration parameters: frame-integer offsets $\Delta F_{\text{lead}} = \mathrm{round}(\Delta t_{\text{lead}} \cdot \mathrm{fps} / 1000)$ scale linearly with frame rate (4 to 6 frames at 30 fps, or 8 to 12 frames at 60 fps), and comfortable speech density ranges (2.2 to 3.6 English words/s or 3.2 to 5.2 CJK chars/s, with hard overload ceilings at 4.2 words/s and 5.8 CJK chars/s) combine additively on mixed bilingual scripts.
+2. Sub-15-second probe recalibration parameters: frame-integer offsets $\Delta F_{\text{lead}} = \mathrm{round}(\Delta t_{\text{lead}} \cdot \mathrm{fps} / 1000)$ scale linearly with frame rate (4 to 6 frames at 30 fps, or 8 to 12 frames at 60 fps), and comfortable speech density ranges combine additively across unspaced character/mora scripts (Chinese Han ideographs including Extensions A to I and Japanese Hiragana/Katakana at 3.2 to 5.2 chars/s, ceiling 5.8 chars/s) versus space-delimited word scripts (English and Korean Hangul `eojeol` words at 2.2 to 3.6 words/s, ceiling 4.2 words/s).
 3. Provider-specific timestamp fallbacks: neural TTS streams such as Edge TTS emit exact 100-nanosecond `WordBoundary` ticks, whereas providers returning raw audio bytes without word alignments require punctuation-weighted character-offset linear interpolation over the measured MP3 beat duration [3].
 
 ## Principles and Analysis
@@ -43,7 +43,7 @@ $$
 t_{\text{vis}} = \max\!\bigl(t_{\text{beat,start}},\; t_{\text{word}} - \Delta t_{\text{lead}}\bigr), \qquad \Delta t_{\text{lead}} \in [120, 200]\text{ ms}
 $$
 
-When the TTS engine returns ordered word alignments $\{(c_{k,\text{start}}, c_{k,\text{end}}, t_{k,\text{start}}, t_{k,\text{end}})\}_{k=0}^{M-1}$ pairing clean-text character spans $[c_{k,\text{start}}, c_{k,\text{end}})$ with audio intervals $[t_{k,\text{start}}, t_{k,\text{end}}]$, let $k$ be the first token with $c^* < c_{k,\text{end}}$. Any bookmark `[name]` placed at token onset, after leading beat silence, or across an inter-word prosodic pause ($c^* \le c_{k,\text{start}}$) resolves directly to $t_{k,\text{start}}$, whereas bookmarks strictly inside a compound multi-character token ($c_{k,\text{start}} < c^* < c_{k,\text{end}}$) interpolate linearly (`TimeInterpolator` [3]):
+When the TTS engine returns ordered word alignments $\{(c_{k,\text{start}}, c_{k,\text{end}}, t_{k,\text{start}}, t_{k,\text{end}})\}_{k=0}^{M-1}$ pairing clean-text character spans $[c_{k,\text{start}}, c_{k,\text{end}})$ (either directly via provider `text_offset` fields or via sequential word-boundary matching so normalized tokens such as "two" never false-match inside "network") with audio intervals $[t_{k,\text{start}}, t_{k,\text{end}}]$, let $k$ be the first token with $c^* < c_{k,\text{end}}$. Any bookmark `[name]` placed at token onset, after leading beat silence, or across an inter-word prosodic pause ($c^* \le c_{k,\text{start}}$) resolves directly to $t_{k,\text{start}}$, whereas bookmarks strictly inside a compound multi-character token ($c_{k,\text{start}} < c^* < c_{k,\text{end}}$) interpolate linearly (`TimeInterpolator` [3]):
 
 $$
 \hat{t}(c^*) = \begin{cases} t_{k,\text{start}}, & c^* \le c_{k,\text{start}} \\[4pt] t_{k,\text{start}} + \dfrac{c^* - c_{k,\text{start}}}{c_{k,\text{end}} - c_{k,\text{start}}} \bigl(t_{k,\text{end}} - t_{k,\text{start}}\bigr), & c_{k,\text{start}} < c^* < c_{k,\text{end}} \end{cases}
@@ -56,7 +56,7 @@ When a fallback TTS provider omits word boundaries ($M = 0$), weighting characte
 Working memory requires an explicit consolidation pause after an equation transformation or geometric climax lands [1, 5]. For a beat spanning $[t_{\text{start}}, t_{\text{end}}]$ with duration $D_b = t_{\text{end}} - t_{\text{start}}$, let $t_{\text{settle}}$ denote the timestamp when the final primary motion or camera pan in that beat reaches its settled pose. Enforce two temporal pacing invariants:
 
 1. Post-climax breathing window: $D_{\text{hold}} = t_{\text{end}} - t_{\text{settle}} \ge \Delta t_{\text{hold,min}}$ with $\Delta t_{\text{hold,min}} \in [350, 600]\text{ ms}$ (at least 11 to 18 frames at 30 fps), and extend total clip frames by $+450\text{ ms}$ beyond the final audio sample so trailing syllables and final visual state never clip abruptly.
-2. Dual-channel cognitive density bound: keep simultaneously active uncoordinated visual transients $K_{\text{trans}} \le 2$, segment mixed CJK-English text into individual CJK characters $N_{\text{cjk}}$ plus non-CJK word tokens $N_{\text{word}}$ so on-stage semantic token ratio stays $\le 0.22$ (`22%` once stage text exceeds 4 tokens, delegating verbatim captions to an external subtitle bar [1, 4]), and enforce additive speaking-pace load $(N_{\text{cjk}} / D_b) / 5.8 + (N_{\text{word}} / D_b) / 4.2 \le 1.0$.
+2. Dual-channel cognitive density bound: keep simultaneously active uncoordinated visual transients $K_{\text{trans}} \le 2$, segment multilingual text into unspaced CJK/Kana characters $N_{\text{cjk}}$ (Chinese Han ideographs and Japanese Hiragana/Katakana) plus space-delimited word tokens $N_{\text{word}}$ (such as English and Korean Hangul) so on-stage semantic token ratio stays $\le 0.22$ (`22%` once stage text exceeds 4 tokens, delegating verbatim captions to an external subtitle bar [1, 4]), and enforce additive speaking-pace load $(N_{\text{cjk}} / D_b) / 5.8 + (N_{\text{word}} / D_b) / 4.2 \le 1.0$.
 
 ### Tri-Phase Per-Beat Sampling and Frozen Fake-Video Detection
 
@@ -91,28 +91,33 @@ _CUE_TAG_RE = re.compile(r"\[([a-zA-Z][a-zA-Z0-9_-]{0,31})\]")
 
 @dataclass(frozen=True, slots=True)
 class WordAlignment:
-    """Word-boundary timestamp interval in milliseconds relative to beat audio start."""
+    """Word-boundary timestamp interval in ms relative to beat start (with optional char span)."""
 
     text: str
     start_ms: int
     end_ms: int
+    char_start: int | None = None
+    char_end: int | None = None
 
 
 def extract_cues_and_clean_text(marked_text: str) -> tuple[str, dict[str, int]]:
-    """Strip inline `[cue]` tags (collapsing tag-splice double spaces) and record clean offsets."""
+    """Strip unique inline `[cue]` tags (collapsing splice double spaces) and record clean offsets."""
     cues: dict[str, int] = {}
     clean_parts: list[str] = []
     clean_len = 0
     cursor = 0
     after_tag = False
     for match in _CUE_TAG_RE.finditer(marked_text):
+        cue_name = match.group(1)
+        if cue_name in cues:
+            raise ValueError(f"Duplicate [cue] tag {cue_name!r} in marked_text.")
         segment = marked_text[cursor : match.start()]
         if after_tag and clean_parts and clean_parts[-1].endswith((" ", "\t")):
             segment = segment.lstrip(" \t")
         if segment:
             clean_parts.append(segment)
             clean_len += len(segment)
-        cues.setdefault(match.group(1), clean_len)
+        cues[cue_name] = clean_len
         cursor = match.end()
         after_tag = True
     tail = marked_text[cursor:]

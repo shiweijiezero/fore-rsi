@@ -24,7 +24,6 @@ __all__ = [
     "SpringSpec",
     "audit_palette_hierarchy",
     "audit_stage_layout",
-    "compute_min_arc_lift_px",
     "compute_track_arc_lift_px",
     "exponential_decay_step",
     "perceptual_camera_zoom",
@@ -79,11 +78,6 @@ class SpringSpec:
             raise ValueError(f"damping must be finite and >= 0, got {self.damping}")
 
     @property
-    def natural_frequency(self) -> float:
-        """Return undamped angular natural frequency `omega_n = sqrt(k / m)`."""
-        return math.sqrt(self.stiffness / self.mass)
-
-    @property
     def damping_ratio(self) -> float:
         """Return dimensionless damping ratio `zeta = c / (2 * sqrt(m * k))`."""
         return self.damping / (2.0 * math.sqrt(self.mass * self.stiffness))
@@ -113,14 +107,6 @@ class BoundingBox2D:
     def __post_init__(self) -> None:
         if self.right < self.left or self.bottom < self.top:
             raise ValueError(f"Invalid BoundingBox2D bounds for {self.label!r}")
-
-    @property
-    def width(self) -> float:
-        return self.right - self.left
-
-    @property
-    def height(self) -> float:
-        return self.bottom - self.top
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,25 +216,6 @@ def perceptual_camera_zoom(z_start: float, z_end: float, eased_progress: float) 
     return z_start * math.pow(z_end / z_start, u)
 
 
-def compute_min_arc_lift_px(
-    moving_height: float,
-    obstacle_height: float,
-    *,
-    gutter_px: float = 4.0,
-    shoulder_u: float = 0.15,
-    safety_pad_px: float = 1.0,
-) -> float:
-    """Compute minimum sinusoidal arc amplitude `h_arc` clearing an inline obstacle across `[shoulder_u, 1 - shoulder_u]`."""
-    if moving_height <= 0.0 or obstacle_height <= 0.0:
-        raise ValueError("Term heights must be strictly positive.")
-    if not (0.005 <= shoulder_u <= 0.5):
-        raise ValueError(f"shoulder_u must lie in [0.005, 0.5], got {shoulder_u}")
-    vertical_clearance = (
-        0.5 * (moving_height + obstacle_height) + max(0.0, gutter_px) + max(0.0, safety_pad_px)
-    )
-    return vertical_clearance / math.sin(math.pi * shoulder_u)
-
-
 def resolve_morph_track_arc_lifts(
     tracks: Sequence[MorphTermTrack],
     *,
@@ -258,13 +225,13 @@ def resolve_morph_track_arc_lifts(
     stage_height: float = 450.0,
     safe_margin_y: float = 36.0,
 ) -> tuple[MorphTermTrack, ...]:
-    """Coordinate signed `arc_lift_px` across all conserved tracks for pairwise 2D AABB non-overlap.
+    """Coordinate signed `arc_lift_px` across all conserved tracks for in-margin 2D AABB non-overlap.
 
     Preserves any pre-assigned `arc_lift_px != 0.0` as fixed anchors and locks un-lifted conserved
     tracks in descending travel-distance order against all concurrently visible obstacles. For each
-    track, computes every obstacle's exact open forbidden lift interval `(U_j, L_j)` over the full
-    horizontal-and-visibility overlap `[u_x0, u_x1]` via convex endpoint bounds, raising `ValueError`
-    when topological endpoint constraints eliminate both bypass directions.
+    track, computes every obstacle's exact open forbidden lift interval `(U_j, L_j)` over `[u_x0, u_x1]`
+    via convex endpoint bounds, raising `ValueError` whenever topological endpoint pins or vertical
+    stage margins `[safe_margin_y, stage_height - safe_margin_y]` eliminate both bypass directions.
     """
     working = list(tracks)
     solve_indices = [
@@ -768,25 +735,22 @@ def _solve_single_track_lift(
         return 0.0
 
     lo, hi = blocking
-    if not math.isfinite(lo) and not math.isfinite(hi):
-        raise ValueError(
-            f"Track {moving.key!r} has no collision-free single-axis vertical arc across obstacles."
+    in_margin_candidates = [
+        cand
+        for cand in (lo, hi)
+        if math.isfinite(cand)
+        and _arc_stays_within_vertical_margins(
+            moving, cand, stage_height=stage_height, safe_margin_y=safe_margin_y
         )
-    if not math.isfinite(lo):
-        return hi
-    if not math.isfinite(hi):
-        return lo
-
-    lo_ok = _arc_stays_within_vertical_margins(
-        moving, lo, stage_height=stage_height, safe_margin_y=safe_margin_y
-    )
-    hi_ok = _arc_stays_within_vertical_margins(
-        moving, hi, stage_height=stage_height, safe_margin_y=safe_margin_y
-    )
-    if hi_ok and not lo_ok:
-        return hi
-    if lo_ok and not hi_ok:
-        return lo
+    ]
+    if not in_margin_candidates:
+        raise ValueError(
+            f"Track {moving.key!r} has no in-margin collision-free single-axis vertical arc "
+            f"(blocked interval=({lo}, {hi}), safe_y=[{safe_margin_y}, {stage_height - safe_margin_y}]); "
+            "use rigid group shift or camera zoom."
+        )
+    if len(in_margin_candidates) == 1:
+        return in_margin_candidates[0]
 
     dx = moving.end_center[0] - moving.start_center[0]
     if abs(abs(hi) - abs(lo)) <= 1e-6:

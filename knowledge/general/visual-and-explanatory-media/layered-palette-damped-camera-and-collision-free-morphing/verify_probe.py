@@ -15,7 +15,6 @@ from choreography_and_layout import (
     SpringSpec,
     audit_palette_hierarchy,
     audit_stage_layout,
-    compute_min_arc_lift_px,
     compute_track_arc_lift_px,
     exponential_decay_step,
     perceptual_camera_zoom,
@@ -119,7 +118,7 @@ def run_probe() -> None:
     )
     safe_arc_lift = compute_track_arc_lift_px("b_term", unpadded_tracks, gutter_px=4.0)
     # Dominant shoulder is `b_term` crossing `equals`: |(-63) + 201*u| < 35 => u_enter = 28/201 (~0.1393).
-    expected_eq_lift = compute_min_arc_lift_px(32.0, 28.0, gutter_px=4.0, shoulder_u=28.0 / 201.0)
+    expected_eq_lift = (0.5 * (32.0 + 28.0) + 4.0 + 1.0) / math.sin(math.pi * (28.0 / 201.0))
     assert math.isclose(safe_arc_lift, expected_eq_lift, rel_tol=1e-9)
 
     equation_tracks = tuple(
@@ -267,8 +266,9 @@ def run_probe() -> None:
         )
         assert diag_rep.is_collision_free, f"Diagonal 2D crossing collided at p={p:.3f}: {diag_rep}"
 
-    # 7. Topologically infeasible full-width vertical crossing (`u_x in [0, 1]` from top to bottom)
-    # must raise `ValueError` rather than silently returning a colliding trajectory.
+    # 7. Infeasible vertical arcs raise `ValueError`: both (a) topologically impossible full-width
+    # vertical crossings (`u_x in [0, 1]`) and (b) tracks whose upper and lower bypass arcs both clip
+    # `[safe_margin_y, stage_height - safe_margin_y]` fail loudly instead of emitting out-of-margin frames.
     infeasible_vertical_tracks = (
         MorphTermTrack("frac_box", "conserved", (400.0, 225.0), (400.0, 225.0), (120.0, 30.0)),
         MorphTermTrack("a", "conserved", (350.0, 165.0), (450.0, 285.0), (34.0, 30.0)),
@@ -279,6 +279,19 @@ def run_probe() -> None:
     except ValueError:
         raised_infeasible = True
     assert raised_infeasible, "Expected ValueError on topologically infeasible full-width crossing"
+
+    margin_blocked_tracks = (
+        MorphTermTrack("t0", "conserved", (274.15, 225.0), (505.02, 225.0), (32.82, 33.60)),
+        MorphTermTrack("t1", "conserved", (483.16, 225.0), (467.06, 255.0), (29.96, 27.58)),
+    )
+    raised_margin_infeasible = False
+    try:
+        resolve_morph_track_arc_lifts(margin_blocked_tracks)
+    except ValueError:
+        raised_margin_infeasible = True
+    assert raised_margin_infeasible, (
+        "Expected ValueError when both bypass directions clip safe margins"
+    )
 
     # 8. Same-direction multi-track overtaking (`a: 260 -> 500` overtakes `b: 330 -> 430` across `eq: 380`):
     # Both parallel `compute_track_arc_lift_px` and batch `resolve_morph_track_arc_lifts` route `a` and `b`

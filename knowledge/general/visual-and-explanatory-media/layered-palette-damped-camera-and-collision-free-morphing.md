@@ -84,7 +84,7 @@ $$
 N_\sigma(u) - c_\sigma \sin(\pi u) \le 0 \quad \forall u \in [u_{x0}, u_{x1}], \qquad N_\sigma(u) = H_{\text{clear}} + \sigma \Delta y_{\text{lin}}(u), \quad c_\sigma = \sigma(h_A - h_B)
 $$
 
-When $c_\sigma \ge 0$, $N_\sigma(u) - c_\sigma \sin(\pi u)$ has second derivative $c_\sigma \pi^2 \sin(\pi u) \ge 0$ and is convex on $[u_{x0}, u_{x1}]$, so endpoint evaluation at $u_{x0}$ and $u_{x1}$ is both necessary and sufficient: any endpoint $u_e \in \{0, 1\}$ with $N_\sigma(u_e) > 0$ makes direction $\sigma$ topologically infeasible (if both $\sigma = \pm 1$ fail, no single-axis vertical arc can cross a full-width obstacle), whereas interior endpoints give $c_{\sigma,\min} = \max_{u_e \in \{u_{x0}, u_{x1}\} \cap (0, 1)} N_\sigma(u_e) / \sin(\pi u_e)$ (and when $N_\sigma \le 0$ across $[u_{x0}, u_{x1}]$, $c_{\sigma,\min} = -\inf_{[u_{x0}, u_{x1}]} (-N_\sigma(u)) / \sin(\pi u) \le 0$). Each obstacle carves out one open forbidden lift interval $(h_B - c_{-1,\min},\; h_B + c_{+1,\min})$; locking conserved tracks in descending travel-distance order and selecting the smallest-magnitude in-margin boundary outside the union of forbidden intervals handles multi-row fractions, diagonal extractions, counter-moving swaps, and same-direction overtakings without secondary mid-air collisions.
+When $c_\sigma \ge 0$, $N_\sigma(u) - c_\sigma \sin(\pi u)$ has second derivative $c_\sigma \pi^2 \sin(\pi u) \ge 0$ and is convex on $[u_{x0}, u_{x1}]$, so endpoint evaluation at $u_{x0}$ and $u_{x1}$ is both necessary and sufficient: any endpoint $u_e \in \{0, 1\}$ with $N_\sigma(u_e) > 0$ makes direction $\sigma$ topologically infeasible, whereas interior endpoints give $c_{\sigma,\min} = \max_{u_e \in \{u_{x0}, u_{x1}\} \cap (0, 1)} N_\sigma(u_e) / \sin(\pi u_e)$ (and when $N_\sigma \le 0$ across $[u_{x0}, u_{x1}]$, $c_{\sigma,\min} = -\inf_{[u_{x0}, u_{x1}]} (-N_\sigma(u)) / \sin(\pi u) \le 0$). Each obstacle carves out one open forbidden lift interval $(h_B - c_{-1,\min},\; h_B + c_{+1,\min})$. Locking conserved tracks in descending travel-distance order and selecting the smallest-magnitude boundary outside the union of forbidden intervals that stays within vertical stage margins $[M_y, H - M_y]$ (raising an explicit infeasibility error whenever topological pins or safe margins eliminate both directions, signaling a switch to group shift or camera zoom) handles multi-row fractions, diagonal extractions, counter-moving swaps, and same-direction overtakings without secondary collisions.
 
 At every sampled keyframe, every visible text label and primary callout box $B_i = (x_{i,\min}, y_{i,\min}, x_{i,\max}, y_{i,\max})$ padded by gutter $g \ge 4\text{ px}$ must lie inside the stage safe rectangle $[M_x, W - M_x] \times [M_y, H - M_y]$ and satisfy $\mathrm{area}(B_i \cap B_j) = 0$ for all $i \ne j$ [6, 7].
 
@@ -168,13 +168,15 @@ def staggered_arc_morph_state(
                 (min(1.0, max(0.0, (p - 0.75) / 0.25)) if staggered else p),
                 item.end_center,
             )
-        else:
+        elif item.role == "conserved":
             raw_u = min(1.0, max(0.0, (p - 0.20) / 0.60)) if staggered else p
             u = raw_u * raw_u * (3.0 - 2.0 * raw_u) if staggered else raw_u
             lift = item.arc_lift_px * math.sin(math.pi * u) if staggered else 0.0
             cx = item.start_center[0] + (item.end_center[0] - item.start_center[0]) * u
             cy = item.start_center[1] + (item.end_center[1] - item.start_center[1]) * u - lift
             alpha = 1.0
+        else:
+            raise ValueError(f"Unknown MorphTermTrack role {item.role!r}")
         if alpha >= 0.15:
             boxes.append(
                 BoundingBox2D(
@@ -192,7 +194,7 @@ PYTHONDONTWRITEBYTECODE=1 uv run --no-sync python -B knowledge/general/visual-an
 
 ## Experimental Setup
 
-Upstream architectural provenance and quantitative baselines come from five primary systems and benchmarks:
+Upstream architectural provenance and quantitative baselines draw from four provenance tiers spanning production engines, verification benchmarks, and local probe execution:
 
 1. Production mathematical scenes in 3Blue1Brown (`blocks.py` collision state tracking and 5-shade mineral/botanical color ramps [1]) alongside Manim Community `TransformMatchingTex` [2].
 2. Motion Canvas 2D runtime (`SVG.tweenSvg` three-phase staggered choreography, orthographic camera staging, and Hooke's-law spring presets [3]) alongside Remotion 4.0.551 (`perceptual-scale` interpolation and container-scale DOM measurement compensation [4]).
