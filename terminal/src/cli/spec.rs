@@ -152,6 +152,7 @@ fn api_command() -> Command {
     Command::new("api")
         .about("Inspect live runtime state over the socket API")
         .subcommand(Command::new("snapshot").about("Print the live session snapshot"))
+        .subcommand(Command::new("call").about("Send a JSON-RPC request read from stdin"))
 }
 
 fn workspace_command() -> Command {

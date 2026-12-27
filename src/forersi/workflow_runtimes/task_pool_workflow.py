@@ -167,6 +167,7 @@ __all__ = [
     "coordinator_events_path",
     "coordinator_transcript_paths",
     "enqueue_coordinator_event",
+    "is_task_charter_intent_source",
     "operator_intent_digest",
     "operator_intent_file_path",
     "record_operator_intent",
@@ -2863,6 +2864,36 @@ def split_operator_intent_document(raw_text: str) -> tuple[str, list[tuple[str, 
     return preamble, blocks
 
 
+_TASK_CHARTER_INTENT_SOURCE_PREFIXES: tuple[str, ...] = (
+    "Task requirements (revision #",
+    "Active task requirements (revision #",
+    "Consolidated active task requirements (revisions #",
+    "Coordinator expanded task charter (revision #",
+    "Task revision #",
+)
+_SINGLE_SLOT_INTENT_SOURCES: frozenset[str] = frozenset(
+    {
+        "Coordinator closeout follow-up",
+    }
+)
+
+
+def is_task_charter_intent_source(source_title: str) -> bool:
+    """Return whether `source_title` denotes a synthesized task-charter or revision-update block."""
+    return source_title.strip().startswith(_TASK_CHARTER_INTENT_SOURCE_PREFIXES)
+
+
+def _extract_block_user_request_text(body_text: str) -> str:
+    """Extract normalized `### User request` body text from a persisted `operator_intent.md` block."""
+    marker = "### User request"
+    if marker not in body_text:
+        return " ".join(body_text.split())
+    after = body_text.split(marker, 1)[1]
+    next_heading = re.search(r"(?m)^###\s+", after)
+    core = after[: next_heading.start()] if next_heading is not None else after
+    return " ".join(core.split())
+
+
 def record_operator_intent(
     session_directory: Path,
     *,
@@ -2871,7 +2902,7 @@ def record_operator_intent(
     interpreted_intent: str | None = None,
     expanded_checks: Sequence[str] | None = None,
 ) -> Path | None:
-    """Write or update one clean entry per real revision in `shared/operator_intent.md`."""
+    """Write or update `shared/operator_intent.md` in place without stacking multi-revision essays."""
     cleaned = note.strip()
     if not cleaned:
         return None
@@ -2880,9 +2911,10 @@ def record_operator_intent(
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
     header = (
         "# Task Requirements & Verification Notes\n\n"
-        "Durable log of user requests, underlying goals, and expanded acceptance checks across "
-        "sibling surfaces. `Coordinator`, `Supervisor`, `Watchdog`, and blind `Checker` keep "
-        "every requirement verified against primary on-disk evidence across revisions."
+        "Single-truth active task charter and durable user directives across sibling surfaces "
+        "(historical `submit_task` revisions are archived under `runtime/task/revision_*.json`). "
+        "`Coordinator`, `Supervisor`, `Watchdog`, and blind `Checker` keep every requirement "
+        "verified against primary on-disk evidence."
     )
     existing = ""
     if target.is_file():
@@ -2913,17 +2945,29 @@ def record_operator_intent(
     normalized_body = " ".join(joined_sections.split())
     new_block = f"## [{stamp}] {clean_source}\n\n{joined_sections}"
 
-    # Skip pure duplicate appends whose body already exists verbatim (ignoring timestamp).
-    if any(" ".join(prev_body.split()) == normalized_body for _, _, prev_body in existing_blocks):
+    is_charter_revision = is_task_charter_intent_source(clean_source)
+    is_single_slot = clean_source in _SINGLE_SLOT_INTENT_SOURCES
+    if not is_charter_revision and any(
+        " ".join(prev_body.split()) == normalized_body for _, _, prev_body in existing_blocks
+    ):
         return target
 
-    is_task_revision = clean_source.startswith(
-        ("Task requirements (revision #", "Coordinator expanded task charter (revision #")
-    )
     kept_blocks: list[str] = []
     replaced = False
-    for full_block, prev_source, _ in existing_blocks:
-        if is_task_revision and prev_source == clean_source:
+    for full_block, prev_source, prev_body in existing_blocks:
+        if is_charter_revision and is_task_charter_intent_source(prev_source):
+            if not replaced:
+                kept_blocks.append(new_block)
+                replaced = True
+            continue
+        if is_charter_revision and prev_source in (
+            "User direction request (`Coordinator`)",
+            "Task requirement clarification",
+        ):
+            prior_req = _extract_block_user_request_text(prev_body)
+            if prior_req and prior_req in normalized_body:
+                continue
+        if is_single_slot and prev_source == clean_source:
             if not replaced:
                 kept_blocks.append(new_block)
                 replaced = True
@@ -2931,6 +2975,13 @@ def record_operator_intent(
         kept_blocks.append(full_block)
     if not replaced:
         kept_blocks.append(new_block)
+
+    if len(kept_blocks) == len(existing_blocks) and all(
+        " ".join(new_blk.split("\n", 1)[-1].split()) == " ".join(old_body.split())
+        and new_blk.split("\n", 1)[0].partition("] ")[2].strip() == old_source
+        for new_blk, (_, old_source, old_body) in zip(kept_blocks, existing_blocks, strict=False)
+    ):
+        return target
 
     rendered = "\n\n".join([preamble, *kept_blocks]).rstrip() + "\n"
     with suppress(OSError):
@@ -3027,6 +3078,27 @@ def _raw_comment_items(raw_comments: Sequence[str] | str | None) -> list[str]:
     ]
 
 
+def _uncovered_source_task_clauses(
+    raw_task_text: str,
+    *,
+    covered_text: str,
+) -> str:
+    """Return verbatim paragraphs from `raw_task_text` not already present in `covered_text`."""
+    normalized_covered = " ".join(covered_text.split())
+    uncovered_paragraphs: list[str] = []
+    seen_norm: set[str] = set()
+    for paragraph in re.split(r"\n\s*\n", raw_task_text.strip()):
+        cleaned = paragraph.strip()
+        if not cleaned:
+            continue
+        norm_para = " ".join(cleaned.split())
+        if not norm_para or norm_para in seen_norm or norm_para in normalized_covered:
+            continue
+        seen_norm.add(norm_para)
+        uncovered_paragraphs.append(cleaned)
+    return "\n\n".join(uncovered_paragraphs).strip()
+
+
 def record_task_submission_intent(
     session_directory: Path,
     previous: TaskRevision | None,
@@ -3034,96 +3106,85 @@ def record_task_submission_intent(
     *,
     task_file: Path | None = None,
 ) -> None:
-    """Persist verbatim task requirements, user notes, and revision deltas into `shared/operator_intent.md`.
+    """Synthesize one active single-truth task charter in `shared/operator_intent.md`.
 
-    Preserves 100% of historical user wording untouched while omitting verbatim duplicates of
-    already-recorded `Original task file`, `goal`, or cumulative `task_comments` items across revisions.
+    Replaces prior `Task requirements (revision #...)` / `Task revision #...` blocks in place so
+    multi-wave revisions (`revision_1..N`, archived in `runtime/task/revision_*.json`) never stack
+    duplicate multi-version essays into `shared/operator_intent.md`, while retaining any verbatim
+    `--task` clauses not already covered in `goal` or `task_comments` for blind `Checker` audits.
     """
-    intent_path = operator_intent_file_path(session_directory)
-    existing_text = ""
-    if intent_path.is_file():
-        with suppress(OSError, UnicodeDecodeError):
-            existing_text = intent_path.read_text(encoding="utf-8", errors="replace")
-
     submission = current.task_submission
-    current_comment_items = _raw_comment_items(submission.task_comments)
-    if previous is None:
-        raw_parts: list[str] = []
-        if task_file is not None and task_file.expanduser().is_file():
-            with suppress(OSError, UnicodeDecodeError):
-                raw_task_text = (
-                    task_file.expanduser().read_text(encoding="utf-8", errors="replace").strip()
-                )
-                if raw_task_text and raw_task_text not in existing_text:
-                    raw_parts.append(f"Original task file (`{task_file.name}`):\n{raw_task_text}")
-        goal_text = submission.goal.strip()
-        if goal_text and goal_text not in existing_text:
-            raw_parts.append(f"Goal:\n{goal_text}")
-        new_initial_comments = [c for c in current_comment_items if c not in existing_text]
-        comments = format_task_comments(new_initial_comments)
-        interpreted_parts: list[str] = []
-        if comments:
-            interpreted_parts.append(comments)
-        if submission.constraints.stop_conditions:
-            stop_line = f"Stop conditions: {list(submission.constraints.stop_conditions)}"
-            if stop_line not in existing_text:
-                interpreted_parts.append(stop_line)
-        if submission.constraints.common_constraints:
-            common_line = f"Common invariants: {dict(submission.constraints.common_constraints)}"
-            if common_line not in existing_text:
-                interpreted_parts.append(common_line)
-        if raw_parts or interpreted_parts:
-            record_operator_intent(
-                session_directory,
-                source=f"Task requirements (revision #{current.revision_number})",
-                note="\n\n".join(raw_parts) if raw_parts else (goal_text or comments),
-                interpreted_intent="\n".join(interpreted_parts) if interpreted_parts else None,
-            )
-        return
+    current_comment_items = list(dict.fromkeys(_raw_comment_items(submission.task_comments)))
+    if previous is not None:
+        prev_sub = previous.task_submission
+        prev_comment_items = list(dict.fromkeys(_raw_comment_items(prev_sub.task_comments)))
+        if (
+            submission.goal.strip() == prev_sub.goal.strip()
+            and current_comment_items == prev_comment_items
+            and list(submission.constraints.stop_conditions)
+            == list(prev_sub.constraints.stop_conditions)
+            and dict(submission.constraints.common_constraints)
+            == dict(prev_sub.constraints.common_constraints)
+        ):
+            return
 
-    previous_submission = previous.task_submission
-    prior_comment_set = set(_raw_comment_items(previous_submission.task_comments))
-    added_comment_items = [
-        item
-        for item in current_comment_items
-        if item not in prior_comment_set and item not in existing_text
+    goal_text = submission.goal.strip()
+    normalized_goal = " ".join(goal_text.split())
+    deduped_comments = [
+        item for item in current_comment_items if " ".join(item.split()) not in normalized_goal
     ]
-    deltas: list[str] = []
-    goal_now = submission.goal.strip()
-    if goal_now and goal_now != previous_submission.goal.strip() and goal_now not in existing_text:
-        deltas.append(f"- Updated `goal`: {goal_now}")
-    if added_comment_items:
-        deltas.append(f"Task notes (`task_comments`):\n{format_task_comments(added_comment_items)}")
-    if submission.constraints.stop_conditions != previous_submission.constraints.stop_conditions:
-        prev_stops = list(previous_submission.constraints.stop_conditions)
-        curr_stops = list(submission.constraints.stop_conditions)
-        added_stops = [s for s in curr_stops if s not in prev_stops]
-        removed_stops = [s for s in prev_stops if s not in curr_stops]
-        if added_stops:
-            deltas.append(f"- Added `stop_conditions`: {added_stops}")
-        if removed_stops:
-            deltas.append(f"- Removed `stop_conditions`: {removed_stops}")
-        if not added_stops and not removed_stops:
-            deltas.append(f"- Reordered `stop_conditions`: {curr_stops}")
-    if (
-        submission.constraints.common_constraints
-        != previous_submission.constraints.common_constraints
-    ):
-        prev_cc = dict(previous_submission.constraints.common_constraints)
-        curr_cc = dict(submission.constraints.common_constraints)
-        for key, val in curr_cc.items():
-            if key not in prev_cc:
-                deltas.append(f"- Added `common_constraints[{key!r}]`: {val}")
-            elif prev_cc[key] != val:
-                deltas.append(f"- Updated `common_constraints[{key!r}]`: {val}")
-        for key in prev_cc:
-            if key not in curr_cc:
-                deltas.append(f"- Removed `common_constraints[{key!r}]`")
-    if deltas:
+    comments_markdown = format_task_comments(deduped_comments)
+    covered_charter_text = "\n\n".join(part for part in (goal_text, comments_markdown) if part)
+
+    source_candidates: list[tuple[str, Path]] = []
+    if task_file is not None:
+        expanded_task_file = task_file.expanduser()
+        source_candidates.append((expanded_task_file.name, expanded_task_file))
+    portable_source = (
+        WorkflowRunner.runtime_directory(session_directory) / "task" / "source_task.md"
+    )
+    source_candidates.append((portable_source.name, portable_source))
+
+    uncovered_source_label = ""
+    uncovered_source_text = ""
+    for label, candidate_path in source_candidates:
+        if not candidate_path.is_file():
+            continue
+        with suppress(OSError, UnicodeDecodeError):
+            raw_task_text = candidate_path.read_text(encoding="utf-8", errors="replace").strip()
+            if raw_task_text:
+                uncovered_source_label = label
+                uncovered_source_text = _uncovered_source_task_clauses(
+                    raw_task_text,
+                    covered_text=covered_charter_text,
+                )
+                break
+
+    raw_parts: list[str] = []
+    if goal_text:
+        raw_parts.append(f"Goal:\n{goal_text}")
+    if uncovered_source_text:
+        raw_parts.append(
+            f"Original task file clauses (`{uncovered_source_label}`):\n{uncovered_source_text}"
+        )
+
+    interpreted_parts: list[str] = []
+    if comments_markdown:
+        interpreted_parts.append(comments_markdown)
+    if submission.constraints.stop_conditions:
+        interpreted_parts.append(
+            f"Stop conditions: {list(submission.constraints.stop_conditions)}"
+        )
+    if submission.constraints.common_constraints:
+        interpreted_parts.append(
+            f"Common invariants: {dict(submission.constraints.common_constraints)}"
+        )
+    if raw_parts or interpreted_parts:
         record_operator_intent(
             session_directory,
-            source=f"Task revision #{current.revision_number} update",
-            note="\n".join(deltas),
+            source=f"Task requirements (revision #{current.revision_number})",
+            note="\n\n".join(raw_parts) if raw_parts else (goal_text or comments_markdown),
+            interpreted_intent="\n".join(interpreted_parts) if interpreted_parts else None,
         )
 
 

@@ -64,6 +64,7 @@ from forersi.workflow_runtimes.task import Task, TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
     bump_operator_intent_revision,
     enqueue_coordinator_event,
+    is_task_charter_intent_source,
     operator_intent_file_path,
     split_operator_intent_document,
 )
@@ -1066,38 +1067,61 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     continue
                 existing_inner = inner_intent_path.read_text(encoding="utf-8")
                 inner_preamble, inner_parsed = split_operator_intent_document(existing_inner)
-                existing_bodies = {" ".join(body.split()) for _, _, body in inner_parsed}
-                revision_prefixes = (
-                    "Task requirements (revision #",
-                    "Coordinator expanded task charter (revision #",
+                outer_charter_block = next(
+                    (
+                        (full_blk, src, body)
+                        for full_blk, src, body in reversed(outer_parsed)
+                        if is_task_charter_intent_source(src)
+                    ),
+                    None,
                 )
-                existing_revision_sources = {
-                    src for _, src, _ in inner_parsed if src.startswith(revision_prefixes)
+                merged_entries: list[str] = []
+                charter_changed = False
+                replaced_charter = False
+                for full_blk, inner_src, inner_body in inner_parsed:
+                    if outer_charter_block is not None and is_task_charter_intent_source(inner_src):
+                        if not replaced_charter:
+                            merged_entries.append(outer_charter_block[0])
+                            replaced_charter = True
+                            if " ".join(inner_body.split()) != " ".join(
+                                outer_charter_block[2].split()
+                            ):
+                                charter_changed = True
+                        else:
+                            charter_changed = True
+                        continue
+                    merged_entries.append(full_blk)
+                if outer_charter_block is not None and not replaced_charter:
+                    merged_entries.insert(0, outer_charter_block[0])
+                    charter_changed = True
+
+                existing_bodies = {
+                    " ".join(blk.split("\n", 1)[-1].split()) for blk in merged_entries
                 }
                 missing_blocks: list[str] = []
                 for full_block, outer_source, outer_body in outer_parsed:
+                    if is_task_charter_intent_source(outer_source):
+                        continue
                     norm_body = " ".join(outer_body.split())
                     if norm_body in existing_bodies:
                         continue
-                    if (
-                        outer_source.startswith(revision_prefixes)
-                        and outer_source in existing_revision_sources
-                    ):
-                        continue
                     missing_blocks.append(full_block)
                     existing_bodies.add(norm_body)
-                if missing_blocks:
+                if charter_changed or missing_blocks:
                     preamble = inner_preamble or outer_preamble
-                    merged_blocks = [blk for blk, _, _ in inner_parsed] + missing_blocks
+                    all_blocks = [*merged_entries, *missing_blocks]
                     merged = (
-                        "\n\n".join(
-                            [preamble, *merged_blocks] if preamble else merged_blocks
-                        ).rstrip()
+                        "\n\n".join([preamble, *all_blocks] if preamble else all_blocks).rstrip()
                         + "\n"
                     )
                     write_private_text(inner_intent_path, merged)
                     bump_operator_intent_revision(target_inner)
-                    latest_preview = "\n\n".join(missing_blocks)[-900:]
+                    preview_blocks = (
+                        missing_blocks
+                        if missing_blocks
+                        else ([outer_charter_block[0]] if outer_charter_block is not None else [])
+                    )
+                    latest_preview = "\n\n".join(preview_blocks)[-900:]
                     enqueue_coordinator_event(
                         target_inner,
                         kind="intent_notice",

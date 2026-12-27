@@ -44,7 +44,13 @@ if TYPE_CHECKING:
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import append_unique_lines, write_private_text
-from forersi.utils.terminal import run_terminal
+from forersi.utils.terminal import (
+    read_terminal_agent,
+    remove_terminal_pane,
+    send_terminal_agent_keys,
+    submit_terminal_agent_prompt,
+    wait_terminal_agent,
+)
 from forersi.workflow_runtimes.session_location import is_isolated_session_cwd
 
 from .auth_gate import (
@@ -472,10 +478,10 @@ class AntigravityAgentRuntime(AgentRuntime):
                     raise RuntimeError("Antigravity exited before loading ForeRSI MCP tools.")
                 if now >= next_mcp_nudge and remaining > 5.0:
                     if opened_overlay:
-                        await run_terminal(
-                            ["agent", "send-keys", target, "esc"],
+                        await send_terminal_agent_keys(
                             self.terminal_session_name,
-                            capture_output=True,
+                            target=target,
+                            keys=("esc",),
                         )
                         await asyncio.sleep(0.35)
                     with suppress(RuntimeError, TimeoutError):
@@ -489,10 +495,10 @@ class AntigravityAgentRuntime(AgentRuntime):
             await asyncio.sleep(0.2)
         finally:
             if opened_overlay:
-                await run_terminal(
-                    ["agent", "send-keys", target, "esc"],
+                await send_terminal_agent_keys(
                     self.terminal_session_name,
-                    capture_output=True,
+                    target=target,
+                    keys=("esc",),
                 )
                 await asyncio.sleep(0.25)
         async with self.changed:
@@ -535,10 +541,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                         f"(state={self.agent_state!r})."
                     )
             try:
-                await run_terminal(
-                    ["agent", "prompt", target, prompt_text, "--require-idle"],
+                await submit_terminal_agent_prompt(
                     self.terminal_session_name,
-                    capture_output=True,
+                    target=target,
+                    text=prompt_text,
+                    require_idle=True,
                 )
                 return
             except subprocess.CalledProcessError as error:
@@ -1048,10 +1055,10 @@ class AntigravityAgentRuntime(AgentRuntime):
                 return
             self.completed_step_cancelled = True
             target = self.terminal_id
-        await run_terminal(
-            ["agent", "send-keys", target, "esc"],
+        await send_terminal_agent_keys(
             self.terminal_session_name,
-            capture_output=True,
+            target=target,
+            keys=("esc",),
         )
 
     async def stop_agent_runtime(self, *, fast: bool = False) -> None:
@@ -1086,26 +1093,27 @@ class AntigravityAgentRuntime(AgentRuntime):
                 cleanup_agy_mcp_server_caches((self.server_name,))
             return
         target = str(agent["terminal_id"])
-        await run_terminal(
-            ["agent", "send-keys", target, "esc", "ctrl+d", "ctrl+d"],
+        await send_terminal_agent_keys(
             self.terminal_session_name,
-            capture_output=True,
+            target=target,
+            keys=("esc", "ctrl+d", "ctrl+d"),
         )
-        timeout_ms = "1500" if fast else "30000"
+        timeout_ms = 1500 if fast else 30000
         try:
-            await run_terminal(
-                ["agent", "wait", target, "--until-stopped", "--timeout", timeout_ms],
+            await wait_terminal_agent(
                 self.terminal_session_name,
-                capture_output=True,
+                target=target,
+                until_stopped=True,
+                timeout_ms=timeout_ms,
             )
         except subprocess.CalledProcessError:
             if not fast:
                 raise
             with suppress(subprocess.CalledProcessError):
-                await run_terminal(
-                    ["pane", "remove", "--key", self.pane_key, "--terminal-id", target],
+                await remove_terminal_pane(
                     self.terminal_session_name,
-                    capture_output=True,
+                    key=self.pane_key,
+                    terminal_id=target,
                 )
         self.sync_owned_conversations()
         if self.closed and self.server_name:
@@ -1314,10 +1322,10 @@ class AntigravityAgentRuntime(AgentRuntime):
 
             if steering and preempt_esc:
                 with suppress(OSError, subprocess.CalledProcessError):
-                    await run_terminal(
-                        ["agent", "send-keys", target, "esc"],
+                    await send_terminal_agent_keys(
                         self.terminal_session_name,
-                        capture_output=True,
+                        target=target,
+                        keys=("esc",),
                     )
                 esc_deadline = time.monotonic() + 1.0
                 while time.monotonic() < esc_deadline and not self.closed:
@@ -1326,13 +1334,16 @@ class AntigravityAgentRuntime(AgentRuntime):
                         break
                     await asyncio.sleep(0.05)
 
-            # The PTY can synchronously call back into a hook that needs self.changed.
-            args = ["agent", "prompt", target, sanitize_composer_prompt(raw_message)]
-            if not steering:
-                args.append("--require-idle")
+            # The PTY can synchronously call back into a hook that needs self.changed; deliver
+            # over pooled persistent JSON-RPC (or stdin JSON-RPC fallback) with zero argv limit.
             try:
-                await run_terminal(args, self.terminal_session_name, capture_output=True)
-            except (OSError, subprocess.CalledProcessError) as error:
+                await submit_terminal_agent_prompt(
+                    self.terminal_session_name,
+                    target=target,
+                    text=sanitize_composer_prompt(raw_message),
+                    require_idle=not steering,
+                )
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
                 detail = str(error)
                 if isinstance(error, subprocess.CalledProcessError):
                     detail = f"{error.stdout or ''}\n{error.stderr or ''}".strip() or detail
@@ -1376,14 +1387,16 @@ class AntigravityAgentRuntime(AgentRuntime):
         if not self.is_entry_pane:
             return False
         try:
-            result = await run_terminal(
-                ["agent", "read", target, "--source", "visible", "--lines", "14", "--ansi"],
+            raw_stdout = await read_terminal_agent(
                 self.terminal_session_name,
-                capture_output=True,
+                target=target,
+                source="visible",
+                lines=14,
+                ansi=True,
             )
-        except (OSError, subprocess.CalledProcessError):
+        except (OSError, ValueError, subprocess.CalledProcessError):
             return False
-        raw_lines = (result.stdout or "").splitlines()
+        raw_lines = raw_stdout.splitlines()
         plain_lines = [ANSI_ESCAPE_RE.sub("", line).strip() for line in raw_lines]
         for idx in range(len(plain_lines) - 1, 1, -1):
             if plain_lines[idx] and set(plain_lines[idx]) == {"─"}:

@@ -221,6 +221,7 @@ def build_zero_prose_telemetry_header(
     principle_reanchor_paths: Sequence[str] = (),
     companion_session_directory: Path | None = None,
     review_tree_delta: Mapping[str, object] | None = None,
+    already_reviewed_settled_ids: Sequence[str] | set[str] | frozenset[str] = (),
     include_spend: bool = True,
     verification_workspaces: Mapping[str, Path] | None = None,
 ) -> str:
@@ -239,12 +240,15 @@ def build_zero_prose_telemetry_header(
         _full_eval_p50=full_p50,
     )
     show_eval = ctx.uses_eval_pool
+    if include_spend and not pulses:
+        pulses = _OWNER_READ_MONITOR.sample_session(ctx.session_dir, items=ctx.items)
     frontier = (
         summarize_frontier_ledger(
             ctx.items,
             landmarks=ctx.landmarks,
             session_directory=ctx.session_dir,
             latest_revision=ctx.latest_revision,
+            max_inline_series=(16 if include_spend else 24),
         )
         if show_eval
         else _FrontierSummary([], {}, False)
@@ -323,7 +327,7 @@ def build_zero_prose_telemetry_header(
                 f"node(s) ({non_base} non-baseline), {since_ev}s since last evaluation, {since_mat}.{launch_txt}"
             )
         if include_spend:
-            lines.extend(_build_eval_pipeline_lines(ctx, frontier=frontier))
+            lines.extend(_build_eval_pipeline_lines(ctx, frontier=frontier, pulses=pulses))
 
     if ctx.workflow_summary_lines:
         lines.extend(ctx.workflow_summary_lines)
@@ -549,6 +553,7 @@ def build_zero_prose_telemetry_header(
             show_eval_pool=show_eval,
             include_spend=include_spend,
             pulses=pulses,
+            already_reviewed_settled_ids=already_reviewed_settled_ids,
             verification_workspaces=verification_workspaces,
         )
     )
@@ -647,12 +652,18 @@ def build_global_situation_snapshot(
         f"- Exploration tree: {counts_txt}; {kb_n} session knowledge article(s){pkg_txt}; {len(WatchdogReports(sdir).list())} Watchdog review(s) logged.",
     ]
     show_eval_snap = ctx.uses_eval_pool
+    snap_pulses = (
+        _OWNER_READ_MONITOR.sample_session(sdir, items=ctx.items)
+        if include_spend and show_eval_snap
+        else ()
+    )
     frontier_snap = (
         summarize_frontier_ledger(
             ctx.items,
             landmarks=ctx.landmarks,
             session_directory=sdir,
             latest_revision=ctx.latest_revision,
+            max_inline_series=16,
         )
         if show_eval_snap
         else _FrontierSummary([], {}, False)
@@ -664,7 +675,7 @@ def build_global_situation_snapshot(
         exec_eff = pool_mod.summarize_execution_efficiency(ctx.items)
         if exec_eff.total_runs > 0:
             lines.append(f"- Evaluation launch & warm/hot reuse: {exec_eff.format_summary()}.")
-        lines.extend(_build_eval_pipeline_lines(ctx, frontier=frontier_snap))
+        lines.extend(_build_eval_pipeline_lines(ctx, frontier=frontier_snap, pulses=snap_pulses))
     if skill_diag := _build_skills_and_diagnostic_artifacts_line(ctx):
         lines.append(skill_diag)
 
@@ -930,6 +941,7 @@ def collect_session_telemetry_metrics(
         "free_experiment_units": q_stats["free_units"],
         "oldest_queued_wait_seconds": q_stats["oldest_wait_seconds"],
         "idle_units_with_queue_seconds": q_stats["idle_gap_seconds"],
+        "idle_hardware_empty_queue_seconds": q_stats["idle_empty_queue_seconds"],
         "estimated_queue_drain_seconds": q_stats["estimated_drain_seconds"],
         "settled_nodes": settled_n,
         "hardware_settled_nodes": sum(
@@ -1496,6 +1508,7 @@ def _summarize_evaluation_queue_backlog(
     oldest_fit_s = max((r[5] for r in fit_non_def if r[5] is not None), default=0)
 
     idle_gap_s = 0
+    idle_empty_q_s = 0
     if fit_non_def and free_units > 0 and not leased_units and not experimenting_ids:
         if ctx.last_hardware_busy_epoch is not None:
             idle_gap_s = max(0, round(now - ctx.last_hardware_busy_epoch))
@@ -1503,6 +1516,11 @@ def _summarize_evaluation_queue_backlog(
                 idle_gap_s = min(idle_gap_s, oldest_fit_s)
         elif not any(it.measurements or it.prior_stage_evaluations for it in ctx.items):
             idle_gap_s = oldest_fit_s
+    elif not non_def and total_units > 0 and free_units > 0 and not leased_units and not experimenting_ids:
+        if ctx.last_hardware_busy_epoch is not None:
+            idle_empty_q_s = max(0, round(now - ctx.last_hardware_busy_epoch))
+        else:
+            idle_empty_q_s = max(0, round(cur_elapsed))
 
     rec_secs = [
         int(it.experiment_duration_seconds)
@@ -1531,6 +1549,7 @@ def _summarize_evaluation_queue_backlog(
         "free_units": free_units,
         "oldest_wait_seconds": oldest_wait_s,
         "idle_gap_seconds": idle_gap_s,
+        "idle_empty_queue_seconds": idle_empty_q_s,
         "estimated_drain_seconds": est_drain_s,
     }
     det_sched = (
@@ -1628,10 +1647,19 @@ def _format_synthesis_policy_line(ctx: _SessionTelemetryContext, *, label: str) 
 
 
 def _build_eval_pipeline_lines(
-    ctx: _SessionTelemetryContext, *, frontier: _FrontierSummary
+    ctx: _SessionTelemetryContext,
+    *,
+    frontier: _FrontierSummary,
+    pulses: Sequence[MemberInFlightPulse] = (),
 ) -> list[str]:
-    """Assemble shared evaluation queue backlog, turnaround economics, node velocity/ROI, expected ambition, longitudinal accuracy, and unabsorbed node lines."""
+    """Assemble shared evaluation queue backlog, idle-hardware Explorer grind alert, turnaround economics, node velocity/ROI, expected ambition, longitudinal accuracy, and unabsorbed node lines."""
     q_stats, q_line = _summarize_evaluation_queue_backlog(ctx)
+    idle_grind_line = _build_idle_hardware_explorer_grind_line(
+        ctx,
+        q_stats=q_stats,
+        frontier=frontier,
+        pulses=pulses,
+    )
     turnaround = summarize_evaluation_turnaround_telemetry(
         ctx.items, oldest_queued_wait_seconds=int(q_stats.get("oldest_wait_seconds") or 0)
     )
@@ -1646,6 +1674,7 @@ def _build_eval_pipeline_lines(
     )
     candidates = (
         q_line,
+        idle_grind_line,
         f"- Evaluation turnaround economics: {turnaround}." if turnaround else "",
         _build_node_velocity_and_token_roi_line(ctx, frontier=frontier),
         _build_inflight_expected_ambition_line(ctx, frontier=frontier),
@@ -1657,6 +1686,122 @@ def _build_eval_pipeline_lines(
         _build_unabsorbed_adoptable_nodes_line(ctx),
     )
     return [ln for ln in candidates if ln]
+
+
+def _build_idle_hardware_explorer_grind_line(
+    ctx: _SessionTelemetryContext,
+    *,
+    q_stats: Mapping[str, int],
+    frontier: _FrontierSummary,
+    pulses: Sequence[MemberInFlightPulse] = (),
+) -> str:
+    """Surface free evaluation units with an empty queue alongside per-Explorer step duration, micro-slice ratio, probes, and expected net gain."""
+    total_u = int(q_stats.get("total_units") or 0)
+    free_u = int(q_stats.get("free_units") or 0)
+    non_def_q = int(q_stats.get("non_deferred_queued_nodes") or 0)
+    if total_u <= 0 or free_u <= 0 or non_def_q > 0:
+        return ""
+
+    cur_elapsed = float(ctx.eff_budget.effective_elapsed_seconds or ctx.usage.active_seconds or 0.0)
+    pulse_by_member = {p.member: p for p in pulses}
+    explorer_rows: list[str] = []
+    flagged_grind = False
+
+    member_order: list[str] = []
+    for p in pulses:
+        if (p.role or "").strip() == "Explorer" and p.state == "running":
+            member_order.append(p.member)
+    for m_key, m_entry in ctx.agent_states.items():
+        if (
+            m_key not in member_order
+            and m_entry.get("role") == "Explorer"
+            and m_entry.get("state") == "running"
+        ):
+            member_order.append(m_key)
+    if not member_order:
+        return ""
+
+    for m_key in member_order:
+        p = pulse_by_member.get(m_key)
+        st_entry = ctx.agent_states.get(m_key, {})
+        step_name = (p.step if p and p.step else str(st_entry.get("step") or "active_turn")).strip()
+        raw_ts = (
+            p.turn_started_at_seconds
+            if (p is not None and p.turn_started_at_seconds is not None)
+            else st_entry.get("turn_started_at_seconds")
+        )
+        step_age = (
+            max(0, round(cur_elapsed - float(raw_ts)))
+            if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool)
+            else None
+        )
+        raw_ids = (
+            list(p.item_ids)
+            if p is not None and p.item_ids
+            else (
+                [str(x).strip() for x in ids if str(x).strip()]
+                if isinstance(ids := st_entry.get("item_ids"), list)
+                else []
+            )
+        )
+        bound_id = raw_ids[0] if raw_ids else ""
+        bound_item = ctx.items_by_id.get(bound_id) if bound_id else None
+        exp_clause = "unbound direction selection"
+        if bound_item is not None:
+            exp_txt = mc.format_declared_expected_vs_parents(
+                bound_item,
+                ctx.items_by_id,
+                frontier.baselines_by_key,
+                evaluation_mode=_resolve_inflight_item_eval_mode(ctx, bound_id),
+                include_role_tag=False,
+            )
+            exp_clause = f"`#{bound_id}`, expected {exp_txt}" if exp_txt else f"`#{bound_id}`"
+        elif bound_id:
+            exp_clause = f"`#{bound_id}`"
+
+        age_txt = (
+            f"step elapsed {_format_brief_node_seconds(step_age)}"
+            if step_age is not None
+            else "running"
+        )
+        if p is not None:
+            slice_pct = (
+                round(100.0 * p.turn_micro_slice_reads / p.turn_read_calls)
+                if p.turn_read_calls > 0
+                else 0
+            )
+            if (
+                (step_age is not None and step_age >= 600)
+                or p.turn_tool_calls >= 24
+                or p.turn_micro_slice_reads >= 8
+            ):
+                flagged_grind = True
+            explorer_rows.append(
+                f"`{m_key}` on `{step_name}` ({exp_clause}; {age_txt}, "
+                f"{p.turn_tool_calls} turn tool call(s), "
+                f"<=120L micro-slices {p.turn_micro_slice_reads}/{p.turn_read_calls} [{slice_pct}%], "
+                f"probes/execs={p.turn_exec_calls}, "
+                f"{format_token_count(p.active_tokens)} tok / {format_usd(p.active_cost_usd)})"
+            )
+        else:
+            if step_age is not None and step_age >= 600:
+                flagged_grind = True
+            explorer_rows.append(f"`{m_key}` on `{step_name}` ({exp_clause}; {age_txt})")
+
+    idle_empty_s = int(q_stats.get("idle_empty_queue_seconds") or 0)
+    if free_u == total_u and idle_empty_s > 0:
+        cap_txt = (
+            f"{free_u}/{total_u} evaluation unit(s) free with 0 queued runs "
+            f"(100% of hardware idle for {_format_brief_node_seconds(idle_empty_s)})"
+        )
+    else:
+        cap_txt = f"{free_u}/{total_u} evaluation unit(s) free with 0 queued runs"
+    alert_tag = (
+        "IDLE EVALUATION CAPACITY & LONG-TURN GRIND ALERT"
+        if (flagged_grind or (free_u == total_u and idle_empty_s >= 600))
+        else "Idle evaluation capacity & in-flight Explorer step pacing"
+    )
+    return f"- {alert_tag}: {cap_txt}; active Explorer seat(s): {'; '.join(explorer_rows)}."
 
 
 def _format_brief_node_seconds(seconds: float) -> str:
@@ -2432,6 +2577,7 @@ def summarize_frontier_ledger(
     landmarks: Sequence[ReferenceLandmark] = (),
     session_directory: Path | None = None,
     latest_revision: Mapping[str, object] | None = None,
+    max_inline_series: int | None = None,
 ) -> _FrontierSummary:
     """Build `#0` vs best vs external floor/target rows, best gains, baselines, and unmet-milestone flag."""
     item_list = list(items)
@@ -2451,11 +2597,22 @@ def summarize_frontier_ledger(
         if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
     ]
     n_set = len(settled_nb)
-    rows, heads_up = [], []
+    primary_pairs: set[tuple[str, str]] = set()
+    adopted_conds: set[str] = set()
+    for it in item_list:
+        if it.status in pool_mod.ACTIVE_EXPLORATION_STATUSES or it.status == "mature":
+            for tm in it.target_metrics:
+                primary_pairs.add((tm.condition, tm.metric))
+        if it.status == "mature":
+            adopted_conds.update(it.adopted_conditions)
+
+    ranked_rows: list[tuple[tuple[int, int, int], str]] = []
+    heads_up: list[str] = []
     baselines: dict[ComparisonKey, MeasuredBaseline] = {}
     has_unmet = False
+    adopted_cond_seen: dict[str, int] = {}
 
-    for key, observations in groups.items():
+    for idx, (key, observations) in enumerate(groups.items()):
         valid_only = [
             o
             for o in observations
@@ -2504,7 +2661,19 @@ def summarize_frontier_ledger(
             f"current best is {mc.format_landmark_number(best_val)}{usuf} on #{best_obs.exploration_id}{ref_tag}{gain_txt}",
             *(_format_anchor_delta(d, floor_source=True) for d in gaps.all_deltas),
         ]
-        rows.append(f"- `{cond}` / `{metric}` ({direction} is better): {'; '.join(clauses)}.")
+        row_text = f"- `{cond}` / `{metric}` ({direction} is better): {'; '.join(clauses)}."
+        is_adopted_lead = False
+        if cond in adopted_conds and adopted_cond_seen.get(cond, 0) < 2:
+            adopted_cond_seen[cond] = adopted_cond_seen.get(cond, 0) + 1
+            is_adopted_lead = True
+        if gaps.matched_landmarks or (cond, metric) in primary_pairs or is_adopted_lead:
+            tier = 0
+        elif base is not None:
+            tier = 1
+        else:
+            tier = 2
+        advanced_rank = 0 if best_obs.exploration_id != BASELINE_ID else 1
+        ranked_rows.append(((tier, advanced_rank, idx), row_text))
 
         if gaps.vs_floor is not None and gaps.vs_floor.is_behind:
             flm = gaps.vs_floor.anchor
@@ -2532,6 +2701,27 @@ def summarize_frontier_ledger(
                 f"  - Heads-up (unmet_leaderboard_target on `{cond} / {metric}`): best node #{best_obs.exploration_id} "
                 f"({mc.format_landmark_number(best_val)}{usuf}) trails {len(unmet_t)} leaderboard target(s): {t_txt}."
             )
+
+    if max_inline_series is not None and max_inline_series > 0 and len(ranked_rows) > max_inline_series:
+        tier0_count = sum(1 for (t, _, _), _ in ranked_rows if t == 0)
+        keep_limit = max(max_inline_series, tier0_count)
+        if len(ranked_rows) > keep_limit:
+            selected = sorted(ranked_rows, key=lambda r: r[0])[:keep_limit]
+            selected.sort(key=lambda r: r[0][2])
+            omitted_n = len(ranked_rows) - len(selected)
+            brief_lbl = (
+                f"`{(session_directory / pool_mod.EXPLORATIONS_DIR_NAME / mc.FRONTIER_BRIEF_FILENAME).resolve()}`"
+                if session_directory is not None
+                else f"`{pool_mod.EXPLORATIONS_DIR_NAME}/{mc.FRONTIER_BRIEF_FILENAME}`"
+            )
+            rows = [txt for _, txt in selected]
+            rows.append(
+                f"- (+{omitted_n} secondary diagnostic `(condition, metric)` series recorded in {brief_lbl})"
+            )
+        else:
+            rows = [txt for _, txt in ranked_rows]
+    else:
+        rows = [txt for _, txt in ranked_rows]
 
     rows.extend(heads_up)
     if (
@@ -2637,19 +2827,36 @@ def _build_inspected_nodes_lines(
     show_eval_pool: bool,
     include_spend: bool,
     pulses: Sequence[MemberInFlightPulse] = (),
+    already_reviewed_settled_ids: Sequence[str] | set[str] | frozenset[str] = (),
     verification_workspaces: Mapping[str, Path] | None = None,
 ) -> list[str]:
     """Render per-node spend (when included), multi-anchor measurements, parent diffs, and `#0` cumulative diffs."""
     if ctx.pool is None:
         return []
     targets = {str(cid).strip() for cid in candidate_ids if str(cid).strip()}
-    tail_ids, active_st = {id(it) for it in ctx.items[-4:]}, pool_mod.ACTIVE_EXPLORATION_STATUSES
-    inspected = (
-        [it for it in ctx.items if it.exploration_id in targets]
-        if targets
-        else [it for it in ctx.items if it.status in active_st or id(it) in tail_ids]
+    reviewed_settled = (
+        {str(cid).strip() for cid in already_reviewed_settled_ids if str(cid).strip()}
+        if not targets
+        else set()
     )
-    if not inspected:
+    tail_ids, active_st = {id(it) for it in ctx.items[-4:]}, pool_mod.ACTIVE_EXPLORATION_STATUSES
+    skipped_reviewed_tail: list[ExplorationItem] = []
+    if targets:
+        inspected = [it for it in ctx.items if it.exploration_id in targets]
+    else:
+        inspected = []
+        for it in ctx.items:
+            eid = (it.exploration_id or "").strip()
+            if it.status in active_st or (
+                eid and reviewed_settled and eid not in reviewed_settled
+            ):
+                inspected.append(it)
+            elif id(it) in tail_ids:
+                if eid and eid in reviewed_settled:
+                    skipped_reviewed_tail.append(it)
+                else:
+                    inspected.append(it)
+    if not inspected and not skipped_reviewed_tail:
         return []
 
     pulse_by_item = {iid: p for p in pulses for iid in p.item_ids}
@@ -2843,7 +3050,8 @@ def _build_inspected_nodes_lines(
                 f"  - cumulative `#0 -> #{eid}` workspace manifest ({basis_lbl}, {len(cum_deltas)} file(s), +{c_add}/-{c_rem} lines): {shown}{more}"
             )
         elif (
-            root_base is not None
+            not reviewed_settled
+            and root_base is not None
             and not (
                 (p_item := ledger_mod.resolve_parent_exploration_item(item, ctx.items_by_id))
                 and p_item.exploration_id == BASELINE_ID
@@ -2868,6 +3076,16 @@ def _build_inspected_nodes_lines(
                     workspace_override=ws_ovr,
                 )
             )
+    if skipped_reviewed_tail:
+        compact_prev = ", ".join(
+            f"`#{it.exploration_id}` (`{it.status}`)"
+            for it in skipped_reviewed_tail
+            if it.exploration_id
+        )
+        out.append(
+            f"- Previously reviewed settled tail node(s) unchanged on disk: {compact_prev} "
+            f"(open `{ctx.pool.directory}/` directly if re-checking earlier settled blocks)."
+        )
     return out
 
 

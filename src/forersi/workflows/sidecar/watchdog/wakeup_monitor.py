@@ -313,7 +313,7 @@ async def wait_for_watchdog_anomaly(
             settled_delta = len(hardware_settled_candidates) - ckpt.seen_settled_candidate_count
             effective_batch = (
                 max(policy.settle_batch_size, 2)
-                if target_slots >= 6
+                if (target_slots >= 3 and ckpt.initial_checkin_done) or target_slots >= 6
                 else max(1, policy.settle_batch_size)
             )
             if settled_delta >= effective_batch and not in_quiet_window:
@@ -762,6 +762,45 @@ def _evaluate_queue_circuit_breakers(
             )
     elif non_def_q <= 1:
         ckpt.seen_queue_backlog_watermark = 0
+
+    total_u = int(q_metrics.get("experiment_resource_units") or 0)
+    foundation_ready = bool(ckpt.seen_baseline_settled or ckpt.seen_target_profile_ready)
+    if non_def_q == 0 and total_u > 0 and free_u > 0 and foundation_ready:
+        crit = build_inflight_criteria(ckpt.wake_policy)
+        idle_churn_stride = max(24, (crit.step_churn_tool_calls or 64) // 2)
+        idle_slice_stride = max(8, (crit.max_turn_micro_slice_reads or 16) // 2)
+        live_grind_keys: set[str] = set()
+        for p in pulses:
+            if (p.role or "").strip() != "Explorer" or p.state != "running":
+                continue
+            step_low = (p.step or "").strip().lower()
+            if step_low not in ("select_direction", "implement_and_probe"):
+                continue
+            wm_key = f"{p.member}|{step_low}|{','.join(p.item_ids)}"
+            live_grind_keys.add(wm_key)
+            churn_mult = p.turn_tool_calls // idle_churn_stride if idle_churn_stride > 0 else 0
+            slice_mult = (
+                p.turn_micro_slice_reads // idle_slice_stride if idle_slice_stride > 0 else 0
+            )
+            grind_level = max(churn_mult, slice_mult)
+            prev_level = ckpt.seen_idle_explorer_grind_watermarks.get(wm_key, 0)
+            if grind_level >= 1 and grind_level > prev_level:
+                ckpt.seen_idle_explorer_grind_watermarks[wm_key] = grind_level
+                ckpt.snoozed_member_steps.pop(p.member, None)
+                ckpt.snoozed_member_steps.pop(p.member.rsplit("/", 1)[-1], None)
+                reasons.append(
+                    f"idle_units_with_inflight_explorer_grind("
+                    f"member={p.member},step={p.step or step_low},free_units={free_u}/{total_u},"
+                    f"turn_tool_calls={p.turn_tool_calls},"
+                    f"turn_micro_slices={p.turn_micro_slice_reads},"
+                    f"turn_execs={p.turn_exec_calls})"
+                )
+        for stale_k in [
+            k for k in ckpt.seen_idle_explorer_grind_watermarks if k not in live_grind_keys
+        ]:
+            ckpt.seen_idle_explorer_grind_watermarks.pop(stale_k, None)
+    else:
+        ckpt.seen_idle_explorer_grind_watermarks.clear()
     return reasons
 
 
