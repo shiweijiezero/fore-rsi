@@ -1,0 +1,207 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
+# Layered Mineral Palettes, Critically Damped Camera Staging, and Staggered Arc Morphing Eliminate Wireframe Clutter in Programmatic Animations
+
+Programmatic explanatory animations degenerate into bare monochrome wireframes or garish neon collisions whenever authors bind geometric primitives to uncoordinated keyframes, linear zoom ramps, simultaneous equation cross-fades, and unverified label coordinates. Driving visual layers from a single analytical state kernel with multi-shade tonal fills, critically damped logarithmic camera staging, three-phase arc-lifted formula morphing, and bounding-box collision checks produces readable, visually rich frames across desktop and mobile viewports.
+
+## Motivation
+
+Code-driven animation engines such as Manim [1, 2], Motion Canvas [3], and React with Remotion [4] decouple vector geometry from manual timeline dragging, yet LLM-authored and first-draft programmatic videos routinely fail on four perceptual and spatial bottlenecks:
+
+1. Bare wireframe emptiness versus neon overload: scripts either draw thin 1 px black outlines with `fill="none"` over stark white backgrounds (leaving over 85% of pixels empty and flat) or pile six to eight saturated RGB neon hues onto pure black with glowing shadows on every minor label.
+2. Nauseating camera bounce and high-zoom speed distortion: applying underdamped UI springs ($\zeta < 0.5$) to viewport pans causes the entire coordinate grid to oscillate, while interpolating camera scale linearly from $1\times$ to $4\times$ makes early frames rush and high-magnification frames crawl.
+3. Mid-transition glyph ink-blobs: fading or translating all terms of equation $A$ into equation $B$ over the same $[0, 1]$ interval causes deleted terms, conserved variables, and newly inserted operators to pile atop the equals sign at $p = 0.5$ [2, 3].
+4. Silent exit-0 spatial collisions: across 26 programmatic video benchmarks surveyed by Tang et al. [8], syntax-clean scripts that exit with status 0 still exhibit over 40% label-to-label overlap, line-pierced text, or viewport margin clipping [6, 7].
+
+Addressing all four bottlenecks together turns raw API calls into a deterministic visual choreography pipeline.
+
+## Applicability
+
+Stratify programmatic choreography invariants across three portability tiers:
+
+```text
+Analytical state kernel --> 5-layer mineral/botanical tonal hierarchy (WCAG >= 4.5:1 text)
+                        --> Damped camera staging (zeta in [0.95, 1.25], log-scale zoom)
+                        --> 3-phase arc morph [0..0.35, 0.20..0.80, 0.65..1.00] + AABB guard
+```
+
+1. Cross-engine universal invariants: single-source analytical state mapping $V = f(t, \text{state})$, variable-to-color conservation across geometric and algebraic views [1], second-order harmonic damping ratios $\zeta$, logarithmic perceptual zoom $z_0 (z_1 / z_0)^u$ [3, 4], three-phase staggered morph windows [3], and axis-aligned bounding-box (AABB) non-overlap constraints [6, 7] hold identically across Manim, Motion Canvas, Remotion, D3, Canvas 2D, and Three.js.
+2. Parameters requiring sub-15-second probe recalibration: minimum stage font pixel sizes, stroke halo widths, and safe edge margins depend on target aspect ratio (`16:9` landscape versus `375 px` mobile portrait cards) and CJK versus Latin glyph metrics; recalibrate via a local headless frame render or AABB layout probe before publishing.
+3. Engine-specific runtime constraints: Remotion scales responsive player containers via CSS transforms, so DOM `getBoundingClientRect()` readings must divide by `useCurrentScale()` [4]; Motion Canvas evaluates generator timelines sequentially from scene entry [3]; Manim `TransformMatchingTex` requires explicit double-brace substring token boundaries [2].
+
+## Principles and Analysis
+
+### Five-Layer Tonal Depth and Semantic Variable Conservation
+
+Think of an explanatory frame as an editorial scientific plate rather than a slide deck or a cyberpunk HUD. Visual richness without clutter emerges from five distinct luminance and opacity planes anchored on warm paper (`#FAF8F4`) or deep optical slate (`#0F1218`) [1, 5]:
+
+| Visual Plane | Luminance / Opacity Role | Quantitative Contract |
+| --- | --- | --- |
+| 1. Tinted ground and reference grid | Absorbs pure-white glare and anchors spatial scale | Ground `#FAF8F4` ($Y \approx 0.92$) or `#0F1218` ($Y \approx 0.012$); grid lines at `6%` to `10%` alpha |
+| 2. Translucent volumetric body | Gives physical media, wells, and phase regions tactile mass | Multi-stop tonal ramp [1] filled at `14%` to `28%` alpha plus radial focus halo (`28% -> 0%`) |
+| 3. Conserved primary strokes | Maps 2 to 3 active domain variables across views (`t2c` [1]) | 2 to 3 mineral/botanical hues; graphical contrast $\ge 3.0:1$ against ground, stroke `2.5` to `3.5 px` |
+| 4. De-emphasized historical context | Preserves prior equations or reference trajectories without noise | Dimmed smoothly to opacity $\alpha_{\text{dim}} \in [0.20, 0.28]$ or docked to corner at `0.68x` scale [1] |
+| 5. Halo-protected foreground labels | Guarantees legible typography over gridlines and vectors | WCAG contrast $\ge 4.5:1$ (`>= 18 px` in `800x450` space) with `5 px` ground-colored stroke halo |
+
+For sRGB channels $c \in \{R, G, B\}$ normalized to $[0, 1]$, linearized channel intensity is $C_{\text{lin}} = c / 12.92$ when $c \le 0.04045$ and $((c + 0.055) / 1.055)^{2.4}$ otherwise [5]. Relative luminance $Y = 0.2126 R_{\text{lin}} + 0.7152 G_{\text{lin}} + 0.0722 B_{\text{lin}}$ determines the WCAG contrast ratio $(Y_{\text{bright}} + 0.05) / (Y_{\text{dark}} + 0.05)$. Requiring at least one translucent volumetric fill layer alongside 2 to 3 conserved mid-chroma hues eliminates bare wireframe austerity while capping active high-chroma families at 3 blocks rainbow neon chaos.
+
+### Damping Ratio Stratification and Logarithmic Perceptual Zoom
+
+Model inertial motion around target $x^*$ via the second-order harmonic oscillator $m \ddot{x} + c \dot{x} + k (x - x^*) = 0$, where $m > 0$ is mass, $k > 0$ is stiffness, and $c \ge 0$ is viscous damping [3]. The natural angular frequency $\omega_n$ and dimensionless damping ratio $\zeta$ are:
+
+$$
+\omega_n = \sqrt{\frac{k}{m}}, \qquad \zeta = \frac{c}{2 \sqrt{m k}}
+$$
+
+When $0 < \zeta < 1$ (underdamped), the step response overshoots $x^*$ with fractional peak overshoot $M_p(\zeta)$:
+
+$$
+M_p(\zeta) = \exp\!\left(\frac{-\pi \zeta}{\sqrt{1 - \zeta^2}}\right)
+$$
+
+Camera pans, viewport zooms, and corner docking must hold $\zeta \in [0.95, 1.25]$ ($M_p < 0.5\%$) so the reference frame settles without oscillation. Discrete token arrivals, collision markers, and callout boxes benefit from lightly underdamped springs $\zeta \in [0.68, 0.82]$ ($M_p \in [1.2\%, 5.6\%]$), whereas $\zeta < 0.45$ ($M_p > 20\%$) produces distracting rubbery bounce. When tracking a moving target continuously across variable timestep $\Delta t$, replace frame-rate-dependent recursive `lerp` with exact exponential decay $x(t + \Delta t) = x^* + (x(t) - x^*) e^{-\lambda \Delta t}$ for decay rate $\lambda > 0$.
+
+During a camera zoom from magnification $z_0 > 0$ to $z_1 > 0$ over eased progress $u \in [0, 1]$, linear interpolation $z_{\text{lin}}(u) = z_0 + (z_1 - z_0) u$ makes relative screen-space velocity $\dot{z} / z$ drop as $1 / z$. Interpolating in logarithmic perceptual scale keeps relative expansion uniform [4]:
+
+$$
+z_{\text{log}}(u) = z_0 \cdot \left(\frac{z_1}{z_0}\right)^{u}
+$$
+
+### Three-Phase Staggered Arc Morphing and AABB Collision Bounds
+
+Directly cross-fading or linearly sliding algebraic terms between step $k$ and step $k+1$ causes opposing horizontal paths to collide across the central relation symbol. Following Motion Canvas `SVG.tweenSvg` [3] and Manim `TransformMatchingTex` [2], partition normalized morph progress $p \in [0, 1]$ into three staggered windows with normal arc lift $h_{\text{arc}} > 0$:
+
+1. Cancellation exit $p \in [0.00, 0.35]$: unmatched source terms fade out $\alpha_{\text{out}}(p) = \max(0, 1 - p / 0.35)$ in place to clear visual lanes early.
+2. Conserved-term arc migration $p \in [0.20, 0.80]$: matched terms remap $u = \mathrm{smoothstep}(\mathrm{clamp}((p - 0.20) / 0.60, 0, 1))$ and translate along $\mathbf{r}(u) = (1 - u)\mathbf{r}_0 + u\mathbf{r}_1 + \mathbf{n}_{\perp} h_{\text{arc}} \sin(\pi u)$, lifting conserved variables over stationary or counter-moving neighbors. To clear an inline obstacle of combined half-height plus gutter $H_{\text{clear}} = \frac{1}{2}(h_{\text{move}} + h_{\text{obs}}) + g$ whose horizontal overlap begins at normalized shoulder $u_{\text{sh}} \in (0, 0.5]$, choose $h_{\text{arc}} > H_{\text{clear}} / \sin(\pi u_{\text{sh}})$.
+3. Insertion arrival $p \in [0.65, 1.00]$: newly introduced terms fade in $\alpha_{\text{in}}(p) = \mathrm{clamp}((p - 0.65) / 0.35, 0, 1)$ once conserved terms near their destinations.
+
+At every sampled keyframe, every visible text label and primary callout box $B_i = (x_{i,\min}, y_{i,\min}, x_{i,\max}, y_{i,\max})$ padded by gutter $g \ge 4\text{ px}$ must lie inside the stage safe rectangle $[M_x, W - M_x] \times [M_y, H - M_y]$ and satisfy $\mathrm{area}(B_i \cap B_j) = 0$ for all $i \ne j$ [6, 7].
+
+## Method and Implementation
+
+The companion directory provides the palette hierarchy auditor, spring damping and perceptual camera calculator, three-phase arc-morph evaluator, and AABB layout verifier in [choreography_and_layout.py](./layered-palette-damped-camera-and-collision-free-morphing/choreography_and_layout.py), pinned upstream repository coordinates in [code_refs.md](./layered-palette-damped-camera-and-collision-free-morphing/code_refs.md), and a sub-second falsification probe in [verify_probe.py](./layered-palette-damped-camera-and-collision-free-morphing/verify_probe.py):
+
+```python
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class SpringSpec:
+    """Second-order harmonic spring parameters (`mass`, `stiffness`, `damping`)."""
+
+    mass: float
+    stiffness: float
+    damping: float
+
+    @property
+    def damping_ratio(self) -> float:
+        return self.damping / (2.0 * math.sqrt(self.mass * self.stiffness))
+
+    @property
+    def peak_overshoot(self) -> float:
+        zeta = self.damping_ratio
+        if zeta >= 1.0:
+            return 0.0
+        return math.exp((-math.pi * zeta) / math.sqrt(1.0 - zeta * zeta))
+
+
+def perceptual_camera_zoom(z_start: float, z_end: float, eased_progress: float) -> float:
+    """Interpolate camera zoom logarithmically so relative pixel velocity stays constant."""
+    u = min(1.0, max(0.0, eased_progress))
+    return z_start * math.pow(z_end / z_start, u)
+
+
+def staggered_arc_morph_state(
+    start_xy: tuple[float, float],
+    end_xy: tuple[float, float],
+    progress: float,
+    *,
+    arc_lift_px: float = 24.0,
+) -> tuple[float, tuple[float, float], float]:
+    """Return `(removed_alpha, conserved_xy, added_alpha)` across 3 staggered windows."""
+    p = min(1.0, max(0.0, progress))
+    removed_alpha = max(0.0, 1.0 - p / 0.35)
+    raw_u = min(1.0, max(0.0, (p - 0.20) / 0.60))
+    u = raw_u * raw_u * (3.0 - 2.0 * raw_u)
+    x = start_xy[0] + (end_xy[0] - start_xy[0]) * u
+    y = start_xy[1] + (end_xy[1] - start_xy[1]) * u - arc_lift_px * math.sin(math.pi * u)
+    added_alpha = min(1.0, max(0.0, (p - 0.65) / 0.35))
+    return removed_alpha, (x, y), added_alpha
+```
+
+Run the standalone falsification probe under zero-bytecode mode to confirm that valid mineral-palette, critically damped, arc-lifted scenes pass while underdamped camera wobble, linear mid-morph equation collisions, bare monochrome wireframes, and 8-hue neon clutter are deterministically rejected in under 50 milliseconds:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 knowledge/general/visual-and-explanatory-media/layered-palette-damped-camera-and-collision-free-morphing/verify_probe.py
+```
+
+## Experimental Setup
+
+Upstream architectural provenance and quantitative baselines come from five primary systems and benchmarks:
+
+1. Production mathematical scenes in 3Blue1Brown (`blocks.py` collision state tracking and 5-shade mineral/botanical color ramps [1]) alongside Manim Community `TransformMatchingTex` [2].
+2. Motion Canvas 2D runtime (`SVG.tweenSvg` three-phase staggered choreography, orthographic camera staging, and Hooke's-law spring presets [3]) alongside Remotion 4.0.551 (`perceptual-scale` interpolation and container-scale DOM measurement compensation [4]).
+3. Code2Video (`MMMC` educational video benchmark across 117 multi-discipline topics with 6-by-6 visual anchor Critic refinement [6]) and MoVer / MotionGraphicsBench (SIGGRAPH 2025 first-order spatio-temporal predicate verification over rendered SVG/HTML trajectories [7]), contextualized by the 287-paper Code-to-Video survey [8].
+4. Local companion falsification probe executed on Python 3.13 (macOS arm64, CPU-only, under 15 ms wall time) testing palette contrast/richness invariants, harmonic oscillator overshoot equations, logarithmic zoom constancy, and mid-morph AABB overlap detection.
+
+## Results and Boundaries
+
+Combining layered tonal palettes, stratified spring damping, staggered arc morphing, and deterministic AABB verification closes the dominant visual failure modes reported across programmatic animation benchmarks:
+
+| Mechanism Layer | Naive Baseline Defect | Grounded Choreography Result | Quantitative Bound or Benchmark Gain |
+| --- | --- | --- | --- |
+| Spatial & temporal predicate verification [7] | Exit-0 scripts pass $>40\%$ overlapping or clipped labels [8] | Deterministic AABB + motion predicates catch spatial/order bugs | 93.3% human agreement in MoVer (+4.4 to +12.8 pts over pure VLM judges) [7] |
+| Visual anchor layout refinement [6] | Unconstrained coordinates drift off-screen or block equations | Anchor-guided spatial critique + single-truth coordinates | Lifts `TeachQuiz` knowledge recovery and layout aesthetics across `MMMC` [6] |
+| 3-phase arc equation morph [2, 3] | Linear `[0..1]` cross-slide collides terms over `=` at $p = 0.50$ | Staggered windows + normal arc lift $h_{\text{arc}} \ge 22\text{ px}$ | 0 px pairwise AABB overlap across all $p \in [0, 1]$ in companion probe |
+| Log-scale camera + $\zeta \ge 1.0$ spring [3, 4] | $\zeta = 0.30$ camera overshoots by $37.2\%$; linear $1\to 4\times$ zoom stalls | $\zeta \in [1.0, 1.2]$ yields $0.0\%$ camera overshoot; uniform $\dot{z}/z$ | Constant relative magnification rate $\ln(z_1/z_0)$ across zoom span |
+
+### Parameter Recalibration and Breakdown Boundaries
+
+1. Viewport and script density recalibration: on 800-by-450 (16:9) stages viewed inside 375 px mobile portrait containers (effective scale $375 / 800 = 0.46875$), stage font sizes below 16 px shrink below 7.5 px physical CSS pixels. Enforce stage body labels $\ge 18\text{ px}$ and primary equations $\ge 24\text{ px}$.
+2. High-cardinality discrete structures: when animating arrays, trees, or token matrices exceeding 16 nodes simultaneously, individual arc-lifted trajectories cross one another visually. Switch from individual arc flights to rigid group column/row shifts or hierarchical camera zoom into the active 3-to-5-node window.
+
+## Pitfalls and Troubleshooting
+
+### Unscaled `getBoundingClientRect` Coordinates Inside Responsive Players
+
+Measuring KaTeX spans or SVG nodes via `getBoundingClientRect()` inside a scaled Remotion player without dividing by `useCurrentScale()` offsets callout arrows and FLIP morph targets by the container shrink factor (often 0.45x to 0.85x) [4]. Always normalize measured pixel widths, heights, and deltas by `useCurrentScale()`.
+
+### Applying Underdamped Bounce Springs to Camera Frames or Reference Axes
+
+Using a playful UI badge spring (`stiffness = 300, damping = 14`, $\zeta \approx 0.40$, $M_p \approx 25\%$) on a camera pan shakes the entire coordinate system and makes moving text unreadable. Restrict underdamped springs ($\zeta \in [0.68, 0.80]$) strictly to isolated foreground callouts or physical collision markers, keeping cameras at $\zeta \ge 1.0$.
+
+### Mistaking Decorative Floating Particles for Visual Richness
+
+Adding random drifting dots or glowing violet blobs to cure an empty wireframe frame lowers signal-to-noise ratio without explaining the domain mechanism. Cure emptiness structurally: enlarge the primary physical diagram to occupy at least 38% of stage height (at least 170 px in an 800-by-450 canvas), add a 16% to 24% tonal medium fill, and trace an analytic comet trail behind the true moving state point [1].
+
+### Accumulating Mutable `dt` State Across Scrubbed Video Frames
+
+Appending trail points to a mutable array inside a component render body breaks deterministic frame scrubbing (`seekTo(frame)`) and headless multi-frame inspection, causing trails to vanish or teleport when jumping directly to frame 90 [4]. Sample trails analytically over $[t - \Delta W, t]$ from the closed-form state kernel on every frame.
+
+## Related Work
+
+Grant Sanderson's Manim engine [1] and Manim Community [2] pioneered programmatic mathematical storytelling, semantic `t2c` variable coloring, and `TransformMatchingTex`. Motion Canvas [3] formalized three-phase SVG diff choreography and orthographic camera nodes in TypeScript, while Remotion [4] brought pure functional $O(1)$ frame rendering and `perceptual-scale` interpolation to standard React and Web ecosystems. Code2Video [6] and MoVer [7] demonstrated that pairing programmatic rendering with explicit spatial-temporal verification outperforms pixel diffusion models on structured educational content [8].
+
+Within `knowledge/general/`, pair this spatial and visual choreography card with:
+
+- Word-level `[cue]` audio-visual synchronization, cognitive breathing windows, and static fake-video detection in [word-cue-visual-lead-cognitive-pacing-and-static-frame-detection](../visual-and-explanatory-media/word-cue-visual-lead-cognitive-pacing-and-static-frame-detection.md).
+- Perceptual accuracy hierarchies, zero-anchored quantitative axes, and colorblind-safe data series defaults in [honest-quantitative-figures-and-executable-docs](../technical-writing/honest-quantitative-figures-and-executable-docs.md).
+- Single-owner state encapsulation for deterministic physics and math kernels in [single-owner-deep-modules](../architecture-and-code/single-owner-deep-modules.md).
+- Severe sub-15-second falsification probe design in [epistemic-foraging-and-cross-disciplinary-domain-mastery](../research-and-learning/epistemic-foraging-and-cross-disciplinary-domain-mastery.md).
+
+## References
+
+- [1] Grant Sanderson (3Blue1Brown), "ManimGL Default Color Ramps and Lesson Source Code (`manimlib/default_config.yml` and `_2025/colliding_blocks_v2/blocks.py`)," GitHub Repositories. [3b1b/manim@fafa083a (manimlib/default_config.yml)](https://github.com/3b1b/manim/blob/fafa083a4fb274bba9cabde0b6e2f50ba6da0622/manimlib/default_config.yml); [3b1b/videos@c2ecb90a (_2025/colliding_blocks_v2/blocks.py)](https://github.com/3b1b/videos/blob/c2ecb90a4a5c1138b9483de3b5153dab96b47d41/_2025/colliding_blocks_v2/blocks.py)
+- [2] The Manim Community Developers, "Manim Community Edition: Sub-Expression Matching and Equation Morphing (`TransformMatchingTex`)," GitHub Repository. [ManimCommunity/manim@7c11535b (manim/animation/transform_matching_parts.py)](https://github.com/ManimCommunity/manim/blob/7c11535be64c452971bb05706e64eaa3f23dde8f/manim/animation/transform_matching_parts.py)
+- [3] Motion Canvas Contributors, "Motion Canvas 2D Components and Spring Physics (`SVG.tweenSvg`, Orthographic Camera, and Harmonic Springs)," GitHub Repository. [motion-canvas/motion-canvas@7b91435c (packages/2d/src/lib/components/SVG.ts)](https://github.com/motion-canvas/motion-canvas/blob/7b91435c301d530351dcf5ebb91dd139c002e405/packages/2d/src/lib/components/SVG.ts)
+- [4] Remotion Developers, "Remotion Official Best Practices (Perceptual Scale Interpolation and `useCurrentScale` DOM Measurement)," GitHub Repository. [remotion-dev/skills@2d814248 (skills/remotion-best-practices/remotion-markup/REFERENCE.md)](https://github.com/remotion-dev/skills/blob/2d814248b8204fd4ee081ec67a8d334f020a3b88/skills/remotion-best-practices/remotion-markup/REFERENCE.md)
+- [5] Bartosz Ciechanowski, "Color Spaces and Interactive Physical Shading (`sRGB` linearization and luminance math)," Interactive Technical Essay. [ciechanow.ski/color-spaces](https://ciechanow.ski/color-spaces/)
+- [6] Yanzhe Chen, Kevin Qinghong Lin, and Mike Zheng Shou, "Code2Video: A Code-centric Paradigm for Educational Video Generation," ICML (2026), Visual Anchor Critic (`prompts/stage4.py`). [arXiv:2510.01174](https://arxiv.org/abs/2510.01174); [showlab/Code2Video@63750929 (prompts/stage4.py)](https://github.com/showlab/Code2Video/blob/637509294e936b231d220bb555cf74eeedcb9dfd/prompts/stage4.py)
+- [7] Jiaju Ma and Maneesh Agrawala, "MoVer: Motion Verification for Motion Graphics Animations," ACM Transactions on Graphics / SIGGRAPH, Vol. 44, No. 4 (2025). [arXiv:2502.13372](https://arxiv.org/abs/2502.13372); [jama1017/MoVer@dcd904b4 (src/mover/dsl/fol_domain.py)](https://github.com/jama1017/MoVer/blob/dcd904b4ecea318e357176afd66b36d046f1cf82/src/mover/dsl/fol_domain.py)
+- [8] Jiaqi Tang et al., "Code-to-Video Generation: Paradigms, Agents, Systems, and Evaluation," Survey Index of 287 Papers and 26 Benchmarks (2026). [jqtangust/Awesome-Code2Video@a1cbbc01](https://github.com/jqtangust/Awesome-Code2Video/tree/a1cbbc0198850173affaade9c78e2cef78001d46)
