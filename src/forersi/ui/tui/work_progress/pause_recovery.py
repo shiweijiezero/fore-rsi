@@ -26,6 +26,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
+from forersi.agent_runtimes.account_profiles import classify_harness_model_quota_family
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     normalize_harness_usage_map,
@@ -57,6 +58,7 @@ from .detail_widgets import (
     SelectableBody,
     display_cell_len,
     format_action_button,
+    format_inline_disclosure_button,
     summarize_lead_text,
 )
 from .i18n import (
@@ -588,6 +590,29 @@ async def extend_paused_session_budget(
     return None
 
 
+def _pool_can_relay_quota_notice(
+    pool: OAuthPoolSummarySnapshot,
+    notice: QuotaNoticeSnapshot,
+) -> bool:
+    """Return `True` when `pool` has healthy relay accounts for every model family in `notice`."""
+    if (
+        pool.enabled_count < 2
+        or pool.healthy_count <= 0
+        or pool.has_starved_family
+        or notice.whole_harness
+    ):
+        return False
+    if not pool.family_pools:
+        return True
+    by_family = {fp.family: fp for fp in pool.family_pools}
+    for model_name in notice.models:
+        fam = classify_harness_model_quota_family(pool.harness, model_name)
+        matched = by_family.get(fam)
+        if matched is not None and matched.healthy_count <= 0:
+            return False
+    return True
+
+
 def resolve_sidebar_budget_attention(
     *,
     root_diag: PauseDiagnostic | None,
@@ -617,13 +642,10 @@ def resolve_sidebar_budget_attention(
             ),
             None,
         )
-        if (
-            pool is not None
-            and pool.enabled_count >= 2
-            and pool.healthy_count > 0
-            and not notice.whole_harness
-        ):
+        if pool is not None and _pool_can_relay_quota_notice(pool, notice):
             continue
+        return "action"
+    if any(p.enabled_count >= 2 and p.has_starved_family for p in oauth_pools):
         return "action"
     return ""
 
@@ -1061,11 +1083,12 @@ def render_overview_pause_card(
 
     actions: list[Text] = []
     if is_long:
-        toggle_lbl = f"▾ {app.tr('Collapse')}" if show_full else f"▸ {app.tr('Show full reason')}"
         default_flag = "True" if diagnostic.kind == "fault" else "False"
         actions.append(
-            format_action_button(
-                toggle_lbl,
+            format_inline_disclosure_button(
+                expanded=show_full,
+                expand_label=app.tr("Expand"),
+                collapse_label=app.tr("Collapse"),
                 action=f"app.toggle_section('overview:pause_diag_full', {default_flag})",
                 color=accent,
             )

@@ -745,6 +745,16 @@ class AgentRuntime(ABC):
                 self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
                 get_pane_activation_manager(self.terminal_session_name).register(self)
                 return
+            if (
+                self.has_pending_credential_reload()
+                and (self.has_saved_conversation() or bool(self.conversation_files()))
+                and not await asyncio.to_thread(self.has_substantive_conversation_work)
+            ):
+                async with self.message_lock:
+                    await self.prepare_for_conversation_reset()
+                    await self.purge_unsettled_conversation_files()
+                    self.last_prompt_accepted = False
+                    self._pushed_dormant_signature = None
             await self.attach_live_pane_runtime()
 
     async def suspend_if_idle(self) -> None:
@@ -854,6 +864,48 @@ class AgentRuntime(ABC):
     async def archive_active_conversation(self) -> bool:
         """Archive the active member session/thread record into history before opening a clean session."""
         return False
+
+    def has_substantive_conversation_work(self) -> bool:
+        """Return `True` when this member's saved or active transcripts contain real model/tool work."""
+        from forersi.agent_runtimes.saved_transcript import has_substantive_saved_member_work
+
+        return has_substantive_saved_member_work(
+            self.workflow_directory,
+            self.workgroup_name,
+            self.agent_name,
+            extra_files=self.conversation_files(),
+        )
+
+    async def purge_unsettled_conversation_files(self) -> bool:
+        """Delete an unsettled zero-progress Turn-1 session binding without recording history."""
+        return False
+
+    async def discard_unsettled_conversation(self, *, rebind_entry_pane: bool = True) -> bool:
+        """Stop active CLI processes and purge a zero-progress Turn-1 stub without archiving.
+
+        When `rebind_entry_pane=True` (the default) and this runtime was an active interactive
+        entry pane (`was_live_entry`), reattaches the live entry pane on the current target
+        credentials immediately so interactive entry seats are never stranded in `dormant=True`.
+        """
+        async with self.lifecycle:
+            was_live_entry = (
+                bool(self.workspace_id)
+                and self.is_entry_pane
+                and not self.dormant
+                and self.has_live_pane_process()
+                and not self.closed
+                and self.current_pane_state not in STANDBY_ENTRY_PANE_STATES
+            )
+            async with self.message_lock:
+                await self.prepare_for_conversation_reset()
+                purged = await self.purge_unsettled_conversation_files()
+                self.last_prompt_accepted = False
+                self._pushed_dormant_signature = None
+                if self.workspace_id is not None and (purged or not self.dormant):
+                    await self.suspend_to_dormant_pane()
+            if rebind_entry_pane and was_live_entry:
+                await self.rebind_live_entry_pane(focus=False)
+            return purged
 
     async def reset_conversation(self) -> bool:
         """Archive the active native conversation so the next turn starts from clean zero context.

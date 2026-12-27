@@ -44,22 +44,26 @@ from forersi.agent_runtimes.account_profiles import (
     SavedAccountProfile,
     active_account_profile_id,
     candidate_session_harness_dirs,
+    classify_harness_model_quota_family,
     default_harness_config_dir,
     describe_session_auth,
     deterministic_member_slot_index,
     earliest_profile_quota_reset,
     format_compact_eta_seconds,
+    harness_model_matches_quota_key,
     infer_enclosing_session_dir,
+    is_profile_model_exhausted,
     isolated_profiles_directory,
     list_account_profiles,
     match_seat_assignment,
-    models_match_quota_key,
     mutate_locked_private_json,
     normalize_member_base_seat,
     parse_member_seat_and_generation,
     pi_profile_model_tier,
+    profile_exhausted_models,
     read_cached_private_json,
     read_json_dict,
+    resolve_effective_harness_model,
     resolve_host_home,
     resolve_owning_pool_session_dir,
     session_harness_dir,
@@ -79,6 +83,7 @@ from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 __all__ = [
     "SESSION_OAUTH_PROFILES_FILENAME",
+    "OAuthPoolFamilyHealth",
     "SeatAccountBinding",
     "SeatProfileLease",
     "SessionOAuthPoolHealth",
@@ -86,6 +91,7 @@ __all__ = [
     "apply_cli_session_account_profiles",
     "bind_member_session_oauth_lease",
     "clear_session_seat_assignments",
+    "collect_session_active_harness_models",
     "configure_session_oauth_profiles",
     "describe_session_oauth_pool",
     "discover_session_seat_bindings",
@@ -166,6 +172,17 @@ class SessionOAuthPoolSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class OAuthPoolFamilyHealth:
+    """Per-quota-family availability inside a session OAuth pool when multiple families are active."""
+
+    family: str
+    enabled_count: int
+    healthy_count: int
+    cooling_count: int
+    earliest_reset_eta: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SessionOAuthPoolHealth:
     """Non-secret pool concurrency and per-account cooldown/relay health for one backend."""
 
@@ -176,6 +193,14 @@ class SessionOAuthPoolHealth:
     cooling_count: int
     earliest_reset_eta: str | None = None
     enabled_labels: tuple[str, ...] = ()
+    family_pools: tuple[OAuthPoolFamilyHealth, ...] = ()
+
+    @property
+    def has_starved_family(self) -> bool:
+        """Return `True` when any active model family in an enabled pool has `0` healthy accounts."""
+        return self.enabled_count > 0 and (
+            self.healthy_count <= 0 or any(fp.healthy_count <= 0 for fp in self.family_pools)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,7 +343,18 @@ def ordered_session_oauth_profiles_for_auth(
         sorted(
             pool.enabled_profiles,
             key=lambda prof: (
-                any(models_match_quota_key(model, k) for k, _ in prof.exhausted_models),
+                any(
+                    harness_model_matches_quota_key(
+                        normalized,
+                        model,
+                        k,
+                        profile_id=prof.profile_id,
+                        profile_dir=prof.config_directory,
+                        is_default_profile=(prof.profile_id == "default"),
+                        home=home,
+                    )
+                    for k, _ in prof.exhausted_models
+                ),
                 (tier := pi_profile_model_tier(prof, model) if normalized == "pi" else 0) is None,
                 tier if tier is not None else 99,
                 not prof.is_active,
@@ -563,16 +599,16 @@ def summarize_session_oauth_pool_health(
     *,
     model: str | None = None,
     active_models: Sequence[str | None] | None = None,
+    members: Sequence[Mapping[str, object]] = (),
     live_members: Sequence[Mapping[str, object]] | None = None,
     home: Path | None = None,
     now: float | None = None,
 ) -> SessionOAuthPoolHealth:
     """Summarize enabled pool concurrency, healthy relay capacity, and cooling accounts.
 
-    When `model` is omitted on a live or persisted session, scopes quota-window evaluation to the
-    model families actually configured or running on `harness_key` in `session_directory` (and any
-    coupled inner/companion runs) so depleted unrelated buckets (such as `3p-weekly == 0%` during a
-    pure Gemini session) never deflate `healthy_count` or trigger false partial-cooldown notices.
+    Evaluates quota windows and recorded model exhaustions strictly against the physical quota
+    buckets active in `session_directory` (and coupled inner/companion runs) so unrelated depleted
+    buckets (such as `3p-weekly == 0%` during a pure Gemini session) never pollute healthy counts.
     """
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
@@ -589,70 +625,137 @@ def summarize_session_oauth_pool_health(
     if not pool.enabled_profiles:
         return SessionOAuthPoolHealth(normalized, 0, len(all_saved), 0, 0, None, ())
 
+    effective_members = tuple(live_members) if live_members is not None else members
     if model is not None:
-        target_models: tuple[str | None, ...] = (model,)
+        resolved_models: tuple[str | None, ...] = (model,)
     elif active_models is not None:
-        target_models = tuple(active_models) or (None,)
+        resolved_models = tuple(active_models) or (None,)
     else:
-        target_models = _resolve_session_active_models_for_harness(
+        discovered_models = collect_session_active_harness_models(
             normalized,
             session_directory,
-            live_members=live_members,
+            members=effective_members,
         )
-    healthy_count = 0
-    cooling_count = 0
-    future_resets: list[float] = []
-    for prof in pool.enabled_profiles:
-        usable = any(
-            is_profile_quota_healthy(
-                normalized,
-                prof,
-                model=target_model,
-                home=home,
-                now=base_now,
+        resolved_models = discovered_models if discovered_models else (None,)
+
+    primary_prof = next(
+        (p for p in pool.enabled_profiles if p.is_active),
+        pool.enabled_profiles[0],
+    )
+    models_by_family: OrderedDict[str, list[str | None]] = OrderedDict()
+    for candidate_model in resolved_models:
+        family_name = classify_harness_model_quota_family(
+            normalized,
+            candidate_model,
+            profile_id=primary_prof.profile_id,
+            profile_dir=primary_prof.config_directory,
+            is_default_profile=(primary_prof.profile_id == "default"),
+            home=home,
+        )
+        bucket = models_by_family.setdefault(family_name, [])
+        if candidate_model not in bucket:
+            bucket.append(candidate_model)
+
+    enabled_total = len(pool.enabled_profiles)
+    profile_ids = [p.profile_id for p in pool.enabled_profiles]
+    family_summaries: list[OAuthPoolFamilyHealth] = []
+    all_future_resets: list[float] = []
+    starved_family_resets: list[float] = []
+    any_cooling_profiles: set[str] = set()
+
+    for family_name, family_models in models_by_family.items():
+        healthy_counts_by_model: list[int] = []
+        fam_cooling_profiles: set[str] = set()
+        fam_resets: list[float] = []
+        for fam_model in family_models:
+            model_healthy = 0
+            for prof in pool.enabled_profiles:
+                usable = is_profile_quota_healthy(
+                    normalized,
+                    prof,
+                    model=fam_model,
+                    home=home,
+                    now=base_now,
+                )
+                has_bucket_cooldown = _profile_has_any_depleted_bucket(
+                    normalized,
+                    prof,
+                    model=fam_model,
+                    home=home,
+                    now=base_now,
+                    future_resets_out=fam_resets,
+                )
+                if usable and not has_bucket_cooldown:
+                    model_healthy += 1
+                else:
+                    fam_cooling_profiles.add(prof.profile_id)
+            healthy_counts_by_model.append(model_healthy)
+        fam_healthy = min(healthy_counts_by_model) if healthy_counts_by_model else 0
+        fam_cooling = len(fam_cooling_profiles)
+        any_cooling_profiles.update(fam_cooling_profiles)
+
+        fam_eta: str | None = None
+        if fam_resets:
+            all_future_resets.extend(fam_resets)
+            if fam_healthy == 0:
+                starved_family_resets.extend(fam_resets)
+            earliest_fam_ts = min(fam_resets)
+            if earliest_fam_ts > base_now:
+                fam_eta = format_compact_eta_seconds(earliest_fam_ts - base_now)
+        elif fam_cooling > 0:
+            fam_fallback_ts: list[float] = []
+            for fam_model in family_models:
+                pair = earliest_profile_quota_reset(
+                    normalized,
+                    model=fam_model,
+                    max_exhausted_at=base_now,
+                    profile_ids=profile_ids,
+                    home=home,
+                )
+                if pair is not None and pair[1] > base_now:
+                    fam_fallback_ts.append(pair[1])
+            if fam_fallback_ts:
+                all_future_resets.extend(fam_fallback_ts)
+                if fam_healthy == 0:
+                    starved_family_resets.extend(fam_fallback_ts)
+                fam_eta = format_compact_eta_seconds(min(fam_fallback_ts) - base_now)
+
+        family_summaries.append(
+            OAuthPoolFamilyHealth(
+                family=family_name,
+                enabled_count=enabled_total,
+                healthy_count=fam_healthy,
+                cooling_count=fam_cooling,
+                earliest_reset_eta=fam_eta,
             )
-            for target_model in target_models
         )
-        has_bucket_cooldown = _profile_has_any_depleted_bucket(
-            normalized,
-            prof,
-            target_models=target_models,
-            home=home,
-            now=base_now,
-            future_resets_out=future_resets,
-        )
-        if usable and not has_bucket_cooldown:
-            healthy_count += 1
-        if not usable or has_bucket_cooldown:
-            cooling_count += 1
 
-    if healthy_count + cooling_count > len(pool.enabled_profiles):
-        cooling_count = len(pool.enabled_profiles) - healthy_count
-
-    reset_eta: str | None = None
-    if future_resets:
-        earliest_ts = min(future_resets)
-        if earliest_ts > base_now:
-            reset_eta = format_compact_eta_seconds(earliest_ts - base_now)
-    elif cooling_count > 0:
-        earliest_pair = earliest_profile_quota_reset(
-            normalized,
-            candidate_models=target_models,
-            max_exhausted_at=base_now,
-            profile_ids=[p.profile_id for p in pool.enabled_profiles],
-            home=home,
-        )
-        if earliest_pair is not None and earliest_pair[1] > base_now:
-            reset_eta = format_compact_eta_seconds(earliest_pair[1] - base_now)
+    if len(family_summaries) == 1:
+        only = family_summaries[0]
+        healthy_count = only.healthy_count
+        cooling_count = only.cooling_count
+        reset_eta = only.earliest_reset_eta
+        exposed_families: tuple[OAuthPoolFamilyHealth, ...] = ()
+    else:
+        cooling_count = len(any_cooling_profiles)
+        healthy_count = min(fp.healthy_count for fp in family_summaries)
+        reset_eta = None
+        priority_resets = starved_family_resets if starved_family_resets else all_future_resets
+        if priority_resets:
+            earliest_ts = min(priority_resets)
+            if earliest_ts > base_now:
+                reset_eta = format_compact_eta_seconds(earliest_ts - base_now)
+        exposed_families = tuple(family_summaries)
 
     return SessionOAuthPoolHealth(
         harness=normalized,
-        enabled_count=len(pool.enabled_profiles),
+        enabled_count=enabled_total,
         total_saved_count=len(all_saved),
         healthy_count=healthy_count,
         cooling_count=cooling_count,
         earliest_reset_eta=reset_eta,
         enabled_labels=tuple(p.label or p.profile_id for p in pool.enabled_profiles),
+        family_pools=exposed_families,
     )
 
 
@@ -2704,139 +2807,223 @@ def _mirror_enabled_profiles_to_session(
         payload["updated_at"] = now
 
 
-def _resolve_session_active_models_for_harness(
-    normalized_harness: str,
+def collect_session_active_harness_models(
+    harness_key: str,
     session_directory: Path | None,
     *,
-    live_members: Sequence[Mapping[str, object]] | None = None,
+    members: Sequence[Mapping[str, object]] = (),
 ) -> tuple[str | None, ...]:
-    """Return active non-retired model slugs used on `normalized_harness` across coupled scopes."""
-    if session_directory is None:
-        return (None,)
-    resolved_caller_dir = session_directory.resolve()
-    owning_dir = resolve_owning_pool_session_dir(
-        normalized_harness,
-        session_directory,
-        filenames=(SESSION_OAUTH_PROFILES_FILENAME,),
-        prefer_enclosing_root=True,
-    )
-    coupled_dirs = _resolve_coupled_oauth_session_dirs(owning_dir)
-    if owning_dir not in coupled_dirs:
-        coupled_dirs = (owning_dir, *coupled_dirs)
+    """Collect active non-retired models running on `harness_key` across the session and sidecars."""
+    normalized = normalize_budget_harness_key(harness_key)
+    collected: list[str | None] = []
+    seen: set[str | None] = set()
 
-    collected: list[str] = []
-    saw_untyped_slot = False
-    for scope_dir in coupled_dirs:
-        wf_record = read_json_dict(
-            scope_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    def _record_model(raw_model: object, fallback_model: str | None = None) -> None:
+        m_str = (
+            str(raw_model).strip()
+            if isinstance(raw_model, str) and raw_model.strip()
+            else fallback_model
         )
-        default_harness = normalize_budget_harness_key(
-            str(wf_record.get("harness") or normalized_harness)
-        )
-        default_model = str(wf_record["model"]).strip() if wf_record.get("model") else ""
-        for target_dir in _iter_active_companion_state_dirs(scope_dir, normalized_harness):
-            if live_members is not None and target_dir.resolve() == resolved_caller_dir:
-                raw_members: Sequence[object] | None = live_members
-            else:
-                loaded_states = read_cached_private_json(
-                    target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
-                )
-                disk_members = (
-                    loaded_states.get("members") if isinstance(loaded_states, Mapping) else None
-                )
-                raw_members = disk_members if isinstance(disk_members, list) else None
-            if raw_members is not None:
-                for entry in raw_members:
-                    if not isinstance(entry, Mapping):
-                        continue
-                    st_val = str(entry.get("state") or "ready").strip().lower()
-                    if st_val in ("retired", "failed"):
-                        continue
-                    raw_h = str(entry.get("harness") or "").strip()
-                    member_h = normalize_budget_harness_key(raw_h) if raw_h else default_harness
-                    if member_h != normalized_harness:
-                        continue
-                    m_str = str(entry["model"]).strip() if entry.get("model") else default_model
-                    if m_str:
-                        if m_str not in collected:
-                            collected.append(m_str)
-                    else:
-                        saw_untyped_slot = True
+        key = m_str.lower() if m_str is not None else None
+        if key not in seen:
+            seen.add(key)
+            collected.append(m_str)
 
-            rev_dict = _read_latest_task_revision_dict(target_dir)
-            sub_dict = (
-                rev_dict.get("task_submission") if isinstance(rev_dict, Mapping) else rev_dict
-            )
-            team_dict = sub_dict.get("agent_team") if isinstance(sub_dict, Mapping) else None
-            roles_dict = team_dict.get("roles") if isinstance(team_dict, Mapping) else None
-            if isinstance(roles_dict, Mapping):
-                for raw_allocs in roles_dict.values():
-                    if not isinstance(raw_allocs, list):
-                        continue
-                    for alloc in raw_allocs:
-                        if not isinstance(alloc, Mapping) or alloc.get("quota", 1) == 0:
+    default_root_harness = normalized
+    default_root_model: str | None = None
+    resolved_caller_dir: Path | None = None
+    if session_directory is not None:
+        with suppress(OSError):
+            resolved_caller_dir = session_directory.resolve()
+        wf_rec = read_json_dict(
+            session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        raw_def_h = str(wf_rec.get("harness") or "").strip()
+        if raw_def_h:
+            default_root_harness = normalize_budget_harness_key(raw_def_h)
+        raw_def_m = str(wf_rec.get("model") or "").strip()
+        if raw_def_m:
+            default_root_model = raw_def_m
+
+    for entry in members:
+        st_val = str(entry.get("state") or "ready").strip().lower()
+        if st_val in ("retired", "failed"):
+            continue
+        raw_h = str(entry.get("harness") or "").strip()
+        member_h = normalize_budget_harness_key(raw_h) if raw_h else default_root_harness
+        if member_h == normalized:
+            _record_model(entry.get("model"), default_root_model)
+
+    if session_directory is not None and session_directory.is_dir():
+        owning_dir = resolve_owning_pool_session_dir(
+            normalized,
+            session_directory,
+            filenames=(SESSION_OAUTH_PROFILES_FILENAME,),
+            prefer_enclosing_root=True,
+        )
+        coupled_dirs = _resolve_coupled_oauth_session_dirs(owning_dir)
+        if owning_dir not in coupled_dirs and owning_dir.is_dir():
+            coupled_dirs = (owning_dir, *coupled_dirs)
+        for scope_dir in coupled_dirs:
+            for target_dir in _iter_active_companion_state_dirs(scope_dir, normalized):
+                is_sidecar = target_dir != scope_dir
+                wf_record = read_json_dict(
+                    target_dir
+                    / WorkflowConfig.RUNTIME_DIR_NAME
+                    / WorkflowConfig.SESSION_RECORD_NAME
+                )
+                scope_default_h = normalize_budget_harness_key(
+                    str(wf_record.get("harness") or normalized)
+                )
+                raw_scope_m = str(wf_record.get("model") or "").strip()
+                scope_default_m = raw_scope_m or None
+                has_live_coordinator = False
+                use_caller_members = bool(
+                    members
+                    and resolved_caller_dir is not None
+                    and target_dir.resolve() == resolved_caller_dir
+                )
+                raw_state_members: Sequence[object] | None
+                if use_caller_members:
+                    raw_state_members = members
+                else:
+                    loaded_states = read_cached_private_json(
+                        target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+                    )
+                    disk_members = (
+                        loaded_states.get("members") if isinstance(loaded_states, Mapping) else None
+                    )
+                    raw_state_members = disk_members if isinstance(disk_members, list) else None
+                if raw_state_members is not None:
+                    for m_entry in raw_state_members:
+                        if not isinstance(m_entry, Mapping):
                             continue
-                        alloc_h = normalize_budget_harness_key(
-                            str(alloc.get("harness") or default_harness)
+                        ag_raw = str(m_entry.get("agent") or "").strip()
+                        role_raw = str(m_entry.get("role") or "").strip()
+                        if is_sidecar and (ag_raw == "coordinator" or role_raw == "Coordinator"):
+                            continue
+                        st_val = str(m_entry.get("state") or "ready").strip().lower()
+                        if st_val in ("retired", "failed"):
+                            continue
+                        if ag_raw == "coordinator" or role_raw == "Coordinator":
+                            has_live_coordinator = True
+                        raw_mh = str(m_entry.get("harness") or "").strip()
+                        member_h = (
+                            normalize_budget_harness_key(raw_mh) if raw_mh else scope_default_h
                         )
-                        if alloc_h != normalized_harness:
+                        if member_h == normalized:
+                            _record_model(m_entry.get("model"), scope_default_m)
+
+                rev_dict = _read_latest_task_revision_dict(target_dir)
+                sub_dict = (
+                    rev_dict.get("task_submission")
+                    if isinstance(rev_dict, Mapping)
+                    and isinstance(rev_dict.get("task_submission"), Mapping)
+                    else rev_dict
+                )
+                team_dict = sub_dict.get("agent_team") if isinstance(sub_dict, Mapping) else None
+                roles_dict = team_dict.get("roles") if isinstance(team_dict, Mapping) else None
+                if isinstance(roles_dict, Mapping):
+                    for role_key, raw_allocs in roles_dict.items():
+                        if not isinstance(role_key, str) or not isinstance(raw_allocs, list):
                             continue
-                        m_str = str(alloc["model"]).strip() if alloc.get("model") else default_model
-                        if m_str:
-                            if m_str not in collected:
-                                collected.append(m_str)
-                        else:
-                            saw_untyped_slot = True
+                        if is_sidecar and role_key.strip().lower() == "coordinator":
+                            continue
+                        for alloc in raw_allocs:
+                            if not isinstance(alloc, Mapping) or alloc.get("quota", 1) == 0:
+                                continue
+                            raw_ah = str(alloc.get("harness") or "").strip()
+                            alloc_h = (
+                                normalize_budget_harness_key(raw_ah) if raw_ah else scope_default_h
+                            )
+                            if alloc_h == normalized:
+                                _record_model(alloc.get("model"), scope_default_m)
 
-        if (
-            not collected
-            and not saw_untyped_slot
-            and default_harness == normalized_harness
-            and default_model
-        ):
-            collected.append(default_model)
+                if not is_sidecar and not has_live_coordinator and scope_default_h == normalized:
+                    if wf_record.get("entry_model"):
+                        _record_model(wf_record.get("entry_model"))
+                    elif scope_default_m:
+                        _record_model(scope_default_m)
+                    elif not collected:
+                        _record_model(None)
 
-    if collected:
-        return (*collected, None) if saw_untyped_slot else tuple(collected)
-    return (None,)
+    return tuple(collected)
 
 
 def _profile_has_any_depleted_bucket(
     normalized_harness: str,
     profile: SavedAccountProfile,
     *,
-    target_models: Sequence[str | None],
+    model: str | None,
     home: Path | None,
     now: float,
     future_resets_out: list[float],
 ) -> bool:
-    """Return `True` when `profile` has an exhausted model bucket or `<= 0.5%` window matching `target_models`."""
-    depleted = False
-    for recorded_key, reset_ts in profile.exhausted_models:
-        if any(models_match_quota_key(target_m, recorded_key) for target_m in target_models):
+    """Return `True` when `profile` has an exhausted model bucket or `<= 0.5%` window for `model`."""
+    is_def_prof = profile.profile_id == "default"
+    effective_model = resolve_effective_harness_model(
+        normalized_harness,
+        model,
+        profile_id=profile.profile_id,
+        profile_dir=profile.config_directory,
+        is_default_profile=is_def_prof,
+        home=home,
+    )
+    depleted = is_profile_model_exhausted(
+        normalized_harness,
+        profile.profile_id,
+        effective_model,
+        now=now,
+        home=home,
+    )
+    combined_exhausted = dict(profile.exhausted_models)
+    for rec_k, rec_ts in profile_exhausted_models(
+        normalized_harness,
+        profile.profile_id,
+        now=now,
+        home=home,
+    ):
+        prior_ts = combined_exhausted.get(rec_k)
+        if rec_k not in combined_exhausted or (
+            rec_ts is not None and (prior_ts is None or rec_ts > prior_ts)
+        ):
+            combined_exhausted[rec_k] = rec_ts
+    for recorded_key, reset_ts in combined_exhausted.items():
+        if harness_model_matches_quota_key(
+            normalized_harness,
+            effective_model,
+            recorded_key,
+            profile_id=profile.profile_id,
+            profile_dir=profile.config_directory,
+            is_default_profile=is_def_prof,
+            home=home,
+        ):
             depleted = True
             if reset_ts is not None and reset_ts > now:
                 future_resets_out.append(reset_ts)
-    cached = peek_cached_account_quota(normalized_harness, profile_id=profile.profile_id, home=home)
+    cached = peek_cached_account_quota(
+        normalized_harness,
+        profile_id=profile.profile_id,
+        home=home,
+        now=now,
+    )
     if cached is not None and cached.readings:
         for row in cached.readings:
             if row.resets_at is not None and row.resets_at <= now:
                 continue
             if row.unit == "%":
-                if not any(
-                    quota_pool_matches_model(row.pool, target_m, harness=normalized_harness)
-                    for target_m in target_models
+                if not quota_pool_matches_model(
+                    row.pool,
+                    effective_model,
+                    harness=normalized_harness,
                 ):
                     continue
                 is_zero = row.remaining <= 0.5
             else:
-                if not any(
-                    currency_pool_matches_model(
-                        row.pool,
-                        target_m,
-                        profile_dir=profile.config_directory,
-                    )
-                    for target_m in target_models
+                if not currency_pool_matches_model(
+                    row.pool,
+                    effective_model,
+                    profile_dir=profile.config_directory,
                 ):
                     continue
                 is_zero = row.remaining <= 0.0

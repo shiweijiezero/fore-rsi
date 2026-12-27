@@ -1275,9 +1275,18 @@ class LeadCheckerPoolWorkflow[
                     prior_name,
                 )
             )
-            had_saved_history = prior_name in workgroup.agents or bool(prior_files)
+            had_saved_history = await asyncio.to_thread(
+                exhausted_agent.has_substantive_work_history
+            )
             if not had_saved_history:
                 successor_name = prior_name
+                if (
+                    prior_name
+                    and prior_name not in workgroup.saved_member_names
+                    and self.saved_lead_agent_name != prior_name
+                    and self.checkpoint.checker_name != prior_name
+                ):
+                    workgroup.saved_member_names.append(prior_name)
                 return
             workgroup.consume_saved_member_name(prior_name)
             if prior_name not in workgroup.agents and prior_files:

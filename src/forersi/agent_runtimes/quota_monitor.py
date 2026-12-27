@@ -43,11 +43,13 @@ from forersi.agent_runtimes.account_profiles import (
     default_harness_config_dir,
     find_claude_cli,
     find_pi_cli,
+    harness_model_matches_quota_key,
     is_offline_verification_sandbox,
+    is_profile_model_exhausted,
     isolated_profiles_directory,
-    models_match_quota_key,
     profile_exhausted_models,
     read_json_dict,
+    resolve_effective_harness_model,
     resolve_profile_config_dir,
     state_root_for_home,
 )
@@ -96,6 +98,11 @@ _MAX_SNAPSHOT_CACHE_ENTRIES = 256
 _GENERIC_POOL_TOKENS: frozenset[str] = frozenset(
     {"weekly", "5h", "daily", "session", "all", "claude", "code", "codex", "3p", "gemini"}
 )
+_POOL_GOVERNED_BUCKET_PROBES: dict[str, tuple[str, ...]] = {
+    "antigravity": ("gemini-pro", "gemini-4-hydrogen", "claude-opus-4-6", "gpt-oss-120b"),
+    "codex": ("gpt-5.4", "gpt-5.3-codex-spark"),
+    "claude": ("claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"),
+}
 
 _SNAPSHOT_CACHE_LOCK = threading.RLock()
 _SNAPSHOT_FILE_CACHE: OrderedDict[Path, tuple[int, int, AccountQuota]] = OrderedDict()
@@ -231,27 +238,54 @@ def quota_pool_matches_model(
 ) -> bool:
     """Return whether a native quota window `pool` governs `model` without cross-tier false positives."""
     pool_lower = pool.lower().strip()
-    if pool_lower in ("codex", "claude"):
-        return True
     normalized_harness = normalize_budget_harness_key(harness) if harness else ""
-    pool_tokens = set(re.findall(r"[a-z0-9]+", pool_lower))
-    model_clean = (model or "").lower().removesuffix("[1m]").strip()
+    effective_raw = (model or "").strip()
+    if not effective_raw and normalized_harness:
+        effective_raw = resolve_effective_harness_model(normalized_harness, None)
+    model_clean = effective_raw.lower().removesuffix("[1m]").strip()
     model_tokens = set(re.findall(r"[a-z0-9]+", model_clean))
+    if "bengalfox" in model_tokens:
+        model_tokens = (model_tokens - {"bengalfox"}) | {"spark"}
+
+    if pool_lower == "codex":
+        return (
+            not model_tokens
+            or not normalized_harness
+            or normalized_harness in ("codex", "pi")
+            or bool(model_tokens & {"codex", "gpt", "spark", "o1", "o3", "o4"})
+        )
+    if pool_lower == "claude":
+        return (
+            not model_tokens
+            or not normalized_harness
+            or normalized_harness == "claude"
+            or "claude" in model_tokens
+            or model_clean == AGY_3P_POOL_KEY
+        )
+
+    pool_tokens = set(re.findall(r"[a-z0-9]+", pool_lower))
+    if "bengalfox" in pool_tokens:
+        pool_tokens = (pool_tokens - {"bengalfox"}) | {"spark"}
+
     if not model_tokens:
         if pool_lower == "3p" or pool_lower.startswith(("3p-", "3p_")):
             return False
-        if normalized_harness == "claude" or (
-            normalized_harness != "antigravity"
-            and "claude" in pool_tokens
-            and "code" in pool_tokens
-        ):
-            return "gemini" not in pool_tokens and "3p" not in pool_tokens
+        if "spark" in pool_tokens or bool(pool_tokens & {"opus", "haiku"}):
+            return False
         if pool_lower.startswith(("claude-", "claude_")):
             return False
         if pool_lower == "gemini" or pool_lower.startswith(("gemini-", "gemini_")):
             extra_tiers = pool_tokens - _GENERIC_POOL_TOKENS
             return not extra_tiers or "pro" in extra_tiers
         return not bool(pool_tokens - _GENERIC_POOL_TOKENS)
+
+    if "spark" in pool_tokens:
+        return "spark" in model_tokens
+    if claude_tiers := (pool_tokens & {"opus", "sonnet", "haiku"}):
+        if "gemini" in model_tokens or "gemma" in model_tokens:
+            return False
+        return model_clean == AGY_3P_POOL_KEY or bool(claude_tiers & model_tokens)
+
     if pool_lower == "gemini" or pool_lower.startswith(("gemini-", "gemini_")):
         if "gemini" not in model_tokens and "gemma" not in model_tokens:
             return False
@@ -427,7 +461,33 @@ def evaluate_profile_runway_slack(
     """Evaluate `profile`'s compatibility, runway `slack_seconds`, and lazy-countdown ignition state."""
     normalized = normalize_budget_harness_key(harness_key)
     base_now = time() if now is None else now
-    if any(models_match_quota_key(model, key) for key, _ in profile.exhausted_models):
+    is_def_prof = profile.profile_id == "default"
+    effective_model = resolve_effective_harness_model(
+        normalized,
+        model,
+        profile_id=profile.profile_id,
+        profile_dir=profile.config_directory,
+        is_default_profile=is_def_prof,
+        home=home,
+    )
+    if any(
+        harness_model_matches_quota_key(
+            normalized,
+            effective_model,
+            key,
+            profile_id=profile.profile_id,
+            profile_dir=profile.config_directory,
+            is_default_profile=is_def_prof,
+            home=home,
+        )
+        for key, _ in profile.exhausted_models
+    ) or is_profile_model_exhausted(
+        normalized,
+        profile.profile_id,
+        effective_model,
+        now=base_now,
+        home=home,
+    ):
         return None
     pi_tier = pi_profile_model_tier(profile, model) if normalized == "pi" else 0
     if pi_tier is None:
@@ -464,12 +524,12 @@ def evaluate_profile_runway_slack(
             if row.unit != "%":
                 if row.remaining <= 0.0 and currency_pool_matches_model(
                     row.pool,
-                    model,
+                    effective_model,
                     profile_dir=profile.config_directory,
                 ):
                     return None
                 continue
-            if not quota_pool_matches_model(row.pool, model, harness=normalized):
+            if not quota_pool_matches_model(row.pool, effective_model, harness=normalized):
                 continue
             if row.resets_at is None or row.resets_at > base_now:
                 active_pct_windows.append(row)
@@ -819,7 +879,17 @@ async def ensure_session_pool_quotas_fresh(
         for profile in profiles:
             if target_filter is not None and profile.profile_id not in target_filter:
                 continue
-            if any(models_match_quota_key(model, key) for key, _ in profile.exhausted_models):
+            if any(
+                harness_model_matches_quota_key(
+                    normalized,
+                    model,
+                    key,
+                    profile_id=profile.profile_id,
+                    profile_dir=profile.config_directory,
+                    is_default_profile=(profile.profile_id == "default"),
+                )
+                for key, _ in profile.exhausted_models
+            ):
                 continue
             now = time()
             raw_snapshot = await asyncio.to_thread(
@@ -1134,7 +1204,13 @@ def _overlay_recorded_exhaustion(
     home: Path | None = None,
     now: float,
 ) -> AccountQuota:
-    """Overlay active `quota_state.json` `429` exhaustion timestamps onto cached `QuotaReading`s."""
+    """Overlay active `quota_state.json` `429` exhaustion timestamps onto cached `QuotaReading`s.
+
+    Umbrella subscription windows (`gemini-5h`, `claude`, `codex`, `3p-5h`) govern multiple
+    sub-model quota buckets one-way. Only zeroes an umbrella `QuotaReading` when an account-wide
+    `*` exhaustion is recorded or every sub-bucket governed by `row.pool` is exhausted, so a
+    sub-bucket `429` never bleeds backward into sibling model families on the same account.
+    """
     if not snapshot.readings:
         return snapshot
     effective_id = resolve_effective_profile_id(normalized, profile_id, home)
@@ -1144,33 +1220,105 @@ def _overlay_recorded_exhaustion(
     if not exhausted:
         return snapshot
 
+    wildcard_resets = [reset_ts for rec_key, reset_ts in exhausted if rec_key == "*"]
+    probe_models = _POOL_GOVERNED_BUCKET_PROBES.get(normalized, ())
     updated_readings: list[QuotaReading] = []
     changed = False
     for row in snapshot.readings:
-        matching_resets: list[float | None] = []
-        for recorded_key, reset_ts in exhausted:
-            if (
-                row.unit == "%"
-                and (
-                    recorded_key == "*"
-                    or quota_pool_matches_model(row.pool, recorded_key, harness=normalized)
+        overlaid_reset = row.resets_at
+        row_depleted = False
+        if wildcard_resets:
+            row_depleted = True
+            known_wild = [int(ts) for ts in wildcard_resets if ts is not None and ts > now]
+            if known_wild or (row.resets_at and row.resets_at > now):
+                overlaid_reset = max(
+                    [
+                        *([row.resets_at] if row.resets_at and row.resets_at > now else []),
+                        *known_wild,
+                    ]
                 )
-            ) or (
-                row.unit != "%"
-                and (recorded_key == "*" or currency_pool_matches_model(row.pool, recorded_key))
-            ):
-                matching_resets.append(reset_ts)
-        if not matching_resets:
+        elif row.unit != "%":
+            matching_resets = [
+                reset_ts
+                for rec_key, reset_ts in exhausted
+                if currency_pool_matches_model(row.pool, rec_key)
+            ]
+            if matching_resets:
+                row_depleted = True
+                known_resets = [int(ts) for ts in matching_resets if ts is not None and ts > now]
+                if known_resets or (row.resets_at and row.resets_at > now):
+                    overlaid_reset = max(
+                        [
+                            *([row.resets_at] if row.resets_at and row.resets_at > now else []),
+                            *known_resets,
+                        ]
+                    )
+        else:
+            governed_probes = [
+                rep
+                for rep in probe_models
+                if quota_pool_matches_model(row.pool, rep, harness=normalized)
+            ]
+            if governed_probes:
+                per_probe_unlock: list[int] = []
+                all_governed_exhausted = True
+                for rep in governed_probes:
+                    rep_matches = [
+                        reset_ts
+                        for rec_key, reset_ts in exhausted
+                        if harness_model_matches_quota_key(
+                            normalized,
+                            rep,
+                            rec_key,
+                            profile_id=effective_id,
+                            home=home,
+                        )
+                    ]
+                    if not rep_matches:
+                        all_governed_exhausted = False
+                        break
+                    known_rep = [int(ts) for ts in rep_matches if ts is not None and ts > now]
+                    if known_rep:
+                        per_probe_unlock.append(max(known_rep))
+                if all_governed_exhausted:
+                    row_depleted = True
+                    unlock_ts = min(per_probe_unlock) if per_probe_unlock else None
+                    if unlock_ts is not None or (row.resets_at and row.resets_at > now):
+                        overlaid_reset = max(
+                            [
+                                *([row.resets_at] if row.resets_at and row.resets_at > now else []),
+                                *([unlock_ts] if unlock_ts is not None else []),
+                            ]
+                        )
+            else:
+                pool_tokens = set(re.findall(r"[a-z0-9]+", row.pool.lower()))
+                is_specific_pool = bool(pool_tokens - _GENERIC_POOL_TOKENS)
+                if is_specific_pool:
+                    matching_resets = [
+                        reset_ts
+                        for rec_key, reset_ts in exhausted
+                        if quota_pool_matches_model(row.pool, rec_key, harness=normalized)
+                    ]
+                    if matching_resets:
+                        row_depleted = True
+                        known_resets = [
+                            int(ts) for ts in matching_resets if ts is not None and ts > now
+                        ]
+                        if known_resets or (row.resets_at and row.resets_at > now):
+                            overlaid_reset = max(
+                                [
+                                    *(
+                                        [row.resets_at]
+                                        if row.resets_at and row.resets_at > now
+                                        else []
+                                    ),
+                                    *known_resets,
+                                ]
+                            )
+
+        if not row_depleted:
             updated_readings.append(row)
             continue
-        known_resets = [int(ts) for ts in matching_resets if ts is not None and ts > now]
-        overlaid_reset = (
-            max(
-                [*([row.resets_at] if row.resets_at and row.resets_at > now else []), *known_resets]
-            )
-            if (known_resets or (row.resets_at and row.resets_at > now))
-            else row.resets_at
-        )
         if row.remaining > 0.0 or overlaid_reset != row.resets_at:
             updated_readings.append(
                 row.model_copy(update={"remaining": 0.0, "resets_at": overlaid_reset})

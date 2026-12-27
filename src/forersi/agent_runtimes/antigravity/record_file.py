@@ -36,6 +36,7 @@ __all__ = [
     "is_link_or_junction",
     "iter_unlinked_agy_profile_brain_dirs",
     "link_directory",
+    "purge_agy_unsettled_conversation",
     "read_agy_foreign_host_ids",
     "reconcile_agy_relocated_storage",
     "remove_agy_brain_entry",
@@ -530,6 +531,68 @@ def remove_agy_brain_entry(brain_entry: Path) -> None:
         return
     if brain_entry.exists():
         remove_directory_tree(brain_entry, ignore_errors=True)
+
+
+def purge_agy_unsettled_conversation(
+    member_id_file: Path,
+    conversation_id: str | None,
+) -> bool:
+    """Delete a zero-progress Turn-1 `conversations/<member>/<uuid>` stub, links, and store rows."""
+    from .ephemeral import delete_agy_conversations
+
+    if not conversation_id or not conversation_id.strip():
+        return False
+    try:
+        valid_uuid = str(UUID(conversation_id.strip()))
+    except ValueError:
+        return False
+    agy_dir = member_id_file.parent.resolve()
+    session_root = agy_dir.parent.parent.parent.resolve()
+    native_root = resolve_host_home() / ".gemini"
+    if not owns_native_harness_storage(session_root) or is_agy_brain_owned_outside_workflow(
+        valid_uuid,
+        session_root,
+        native_root,
+        foreign_host_ids=read_agy_foreign_host_ids(agy_dir),
+    ):
+        return False
+    member_conv_root = agy_member_conversations_dir(member_id_file)
+    owned = member_conv_root / valid_uuid
+    profiles_root = isolated_profiles_directory("antigravity")
+    isolated_store_dirs: list[Path] = []
+    if profiles_root.is_dir():
+        with suppress(OSError):
+            isolated_store_dirs = [
+                p
+                for p in sorted(profiles_root.iterdir())
+                if p.is_dir() and not is_link_or_junction(p)
+            ]
+    candidate_stores = [
+        *(native_root / store_name for store_name in AGY_BRAIN_STORES),
+        *isolated_store_dirs,
+    ]
+    removed = owned.exists() or is_link_or_junction(owned)
+    if not removed:
+        for st_root in candidate_stores:
+            brain_cand = st_root / "brain" / valid_uuid
+            if (
+                brain_cand.exists()
+                or is_link_or_junction(brain_cand)
+                or any(
+                    (st_root / "conversations" / f"{valid_uuid}{sfx}").is_file()
+                    for sfx in (".pb", ".db", ".db-wal", ".db-shm")
+                )
+            ):
+                removed = True
+                break
+    delete_agy_conversations((valid_uuid,), agy_dir=agy_dir)
+    if owned.exists() or is_link_or_junction(owned):
+        remove_agy_brain_entry(owned)
+        removed = True
+    with suppress(OSError):
+        if member_conv_root.is_dir() and not any(member_conv_root.iterdir()):
+            member_conv_root.rmdir()
+    return removed
 
 
 def mirror_agy_brain_logs(native_brain: Path, owned_brain: Path) -> None:

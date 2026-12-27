@@ -3791,7 +3791,10 @@ class ExperimentLeaseTable:
                     prior_short,
                 )
             )
-            had_saved_history = prior_short in workgroup.agents or bool(prior_files)
+            has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
+            had_saved_history = has_owned or await asyncio.to_thread(
+                target_agent.has_substantive_work_history
+            )
             cfg = target_agent.agent_runtime.agent_config
             prior_slot = self.workflow.agent_scheduler.active_agents.get(target_agent)
             prior_settings: ModelSettings = (
@@ -3799,7 +3802,6 @@ class ExperimentLeaseTable:
                 if prior_slot is not None
                 else (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
             )
-            has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
             if had_saved_history or has_owned:
                 failover_briefing = (
                     self._build_lease_handoff_briefing(target_agent)

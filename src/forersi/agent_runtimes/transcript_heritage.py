@@ -398,7 +398,7 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
             assistant_parts.append(cleaned)
 
     for rec in entries:
-        if rec.get("isMeta"):
+        if rec.get("isMeta") or _is_synthetic_api_error_record(rec):
             continue
         rtype = rec.get("type")
         payload = rec.get("payload")
@@ -648,6 +648,71 @@ def is_subagent_record(rec: Mapping[str, object]) -> bool:
     return bool(
         rec.get("isSidechain") or rec.get("parent_tool_use_id") or rec.get("parentToolUseID")
     )
+
+
+def _extract_record_output_tokens(
+    rec: Mapping[str, object],
+    msg: Mapping[str, object],
+) -> int | None:
+    """Return integer output token count reported on `rec` or `msg.usage`, or `None` if absent."""
+    raw_top = rec.get("output_tokens")
+    if isinstance(raw_top, int) and not isinstance(raw_top, bool):
+        return raw_top
+    usage = msg.get("usage")
+    if isinstance(usage, Mapping):
+        for key in ("output_tokens", "output"):
+            val = usage.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+    return None
+
+
+def _is_synthetic_api_error_record(rec: Mapping[str, object]) -> bool:
+    """Return `True` when `rec` is a CLI-synthesized API/quota/auth rejection rather than model work."""
+    if rec.get("isApiErrorMessage") or rec.get("is_error") is True:
+        return True
+    rtype = rec.get("type")
+    if rtype in ("error", "ERROR", "ERROR_MESSAGE", "api_error"):
+        return True
+    has_tools = any(True for _ in iter_record_tool_calls(rec))
+    if rtype == "PLANNER_RESPONSE":
+        status = str(rec.get("status") or "").strip().upper()
+        if status in ("ERROR", "FAILED") and not has_tools:
+            out_tok = _extract_record_output_tokens(rec, rec)
+            if out_tok is None or out_tok <= 0:
+                return True
+        return False
+    if rtype == "response_item" and isinstance(payload := rec.get("payload"), Mapping):
+        if payload.get("type") == "message" and payload.get("role") in ("assistant", "agent"):
+            p_stop = (
+                str(payload.get("stop_reason") or payload.get("stopReason") or "").strip().lower()
+            )
+            if payload.get("is_error") is True or p_stop == "error" or bool(payload.get("error")):
+                return True
+        return False
+    msg = raw_msg if isinstance(raw_msg := rec.get("message"), Mapping) else rec
+    if str(msg.get("model") or "").strip().lower() == "<synthetic>":
+        return True
+    role = msg.get("role") or rtype
+    if role in ("assistant", "agent") and not has_tools:
+        stop_reason = (
+            str(
+                msg.get("stopReason")
+                or msg.get("stop_reason")
+                or rec.get("stopReason")
+                or rec.get("stop_reason")
+                or ""
+            )
+            .strip()
+            .lower()
+        )
+        if stop_reason == "error":
+            return True
+        if bool(rec.get("error") or msg.get("error") or msg.get("errorMessage")):
+            out_tok = _extract_record_output_tokens(rec, msg)
+            if out_tok is None or out_tok <= 0:
+                return True
+    return False
 
 
 def normalize_path_key(raw_path: str | Path) -> str:

@@ -675,7 +675,11 @@ class AttachedCheckerSidecar:
                                 prior_name,
                             )
                         )
-                        if prior_name not in checker_group.agents and not prior_files:
+                        if not await asyncio.to_thread(target_checker.has_substantive_work_history):
+                            if prior_name and prior_name not in checker_group.saved_member_names:
+                                checker_group.saved_member_names.append(prior_name)
+                            if sub_wf.checkpoint.checker_name is None:
+                                sub_wf.checkpoint.checker_name = prior_name
                             return
                         checker_group.consume_saved_member_name(prior_name)
                         if prior_name not in checker_group.agents and prior_files:

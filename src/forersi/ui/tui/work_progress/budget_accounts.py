@@ -38,12 +38,12 @@ from forersi.agent_runtimes.account_profiles import (
     configure_session_oauth_mode,
     delete_account_profile,
     describe_session_auth,
+    harness_model_matches_quota_key,
     has_explicit_env_credentials,
     import_desktop_agy_account,
     inspect_desktop_agy_account,
     inspect_local_harness_account,
     list_account_profiles,
-    models_match_quota_key,
     parse_member_seat_and_generation,
     profile_exhausted_models,
 )
@@ -818,8 +818,16 @@ class SavedProfileRow(Vertical):
             (
                 assigned_prof is not None
                 and any(
-                    models_match_quota_key(seat.model, key) and (reset_at is None or reset_at > now)
-                    for key, reset_at in assigned_prof.exhausted_models
+                    harness_model_matches_quota_key(
+                        seat.harness,
+                        seat.model,
+                        rec_key,
+                        profile_id=assigned_prof.profile_id,
+                        profile_dir=assigned_prof.config_directory,
+                        is_default_profile=(assigned_prof.profile_id == "default"),
+                    )
+                    and (reset_at is None or reset_at > now)
+                    for rec_key, reset_at in assigned_prof.exhausted_models
                 )
             )
             or (
@@ -1577,7 +1585,10 @@ def probe_harness_account_status(
             ) and has_rotated:
                 notice_models = effective_notice.models or (None,)
                 if not any(
-                    any(models_match_quota_key(m, k) for k, _ in active_exhausted)
+                    any(
+                        harness_model_matches_quota_key(normalized, m, k)
+                        for k, _ in active_exhausted
+                    )
                     for m in notice_models
                 ):
                     effective_notice = None
@@ -1625,17 +1636,44 @@ def probe_harness_account_status(
                 elif len(pool.enabled_profiles) == 1 and pool.restrict_profiles:
                     display_identity = pool.enabled_profiles[0].label or display_identity
             pool_label = ""
+            has_starved_family = bool(pool_health is not None and pool_health.has_starved_family)
             if pool_count > 1:
-                if (
+                has_all_healthy = bool(
+                    pool_health is not None
+                    and pool_health.healthy_count > 0
+                    and not has_starved_family
+                )
+                if pool_health is not None and has_starved_family and not effective_paused:
+                    if len(pool_health.family_pools) >= 2:
+                        counts_txt = ", ".join(
+                            f"{fp.family} {fp.healthy_count}/{fp.enabled_count}"
+                            for fp in pool_health.family_pools
+                        )
+                    else:
+                        counts_txt = f"0/{pool_count} 可用" if is_zh else f"0/{pool_count} active"
+                    pool_label = (
+                        f"{pool_count} 号并发，{counts_txt}"
+                        if is_zh
+                        else f"{pool_count} pooled, {counts_txt}"
+                    )
+                elif (
                     pool_health is not None
                     and pool_health.cooling_count > 0
-                    and pool_health.healthy_count > 0
+                    and has_all_healthy
                     and not effective_paused
                 ):
+                    counts_txt = (
+                        ", ".join(
+                            f"{fp.family} {fp.healthy_count}/{fp.enabled_count}"
+                            for fp in pool_health.family_pools
+                        )
+                        if len(pool_health.family_pools) >= 2
+                        else f"{pool_health.healthy_count}/{pool_count}"
+                    )
                     pool_label = (
-                        f"{pool_count} 号并发，{pool_health.healthy_count}/{pool_count} 可用已接力"
+                        f"{pool_count} 号并发，{counts_txt} 可用已接力"
                         if is_zh
-                        else f"{pool_count} pooled, {pool_health.healthy_count}/{pool_count} relaying"
+                        else f"{pool_count} pooled, {counts_txt} relaying"
                     )
                 else:
                     pool_label = f"{pool_count} 号并发" if is_zh else f"{pool_count} pooled"
@@ -1651,15 +1689,19 @@ def probe_harness_account_status(
             and pool_health is not None
             and pool_health.enabled_count >= 2
             and pool_health.healthy_count > 0
+            and not has_starved_family
             and not effective_paused
         )
-        if (effective_notice is None and not effective_paused) or has_healthy_pool_relay:
+        if (
+            effective_notice is None and not effective_paused and not has_starved_family
+        ) or has_healthy_pool_relay:
             badge, color = f"{base}{email_suffix}", COLOR_GREEN
         elif (
             effective_notice
             and not effective_notice.whole_harness
             and effective_notice.active_fallbacks
             and not effective_paused
+            and not has_starved_family
         ):
             tag = "部分限流，已接力" if is_zh else "partial quota, failover active"
             sep = "，" if is_zh else ", "
@@ -1669,6 +1711,15 @@ def probe_harness_account_status(
                 else f" ({tag})"
             )
             badge, color = f"{base}{detail}", COLOR_GREEN
+        elif (
+            has_starved_family
+            and effective_notice
+            and not effective_notice.whole_harness
+            and effective_notice.active_fallbacks
+            and not effective_paused
+        ):
+            tag = "部分额度用尽，已切备选模型" if is_zh else "partial quota out, fallback active"
+            badge, color = f"{base}{email_suffix} ({tag})", COLOR_AMBER
         else:
             tag = "额度用尽，需处理" if is_zh else "quota out, action needed"
             badge, color = f"{base}{email_suffix} ({tag})", COLOR_AMBER

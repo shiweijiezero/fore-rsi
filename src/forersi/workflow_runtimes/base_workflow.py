@@ -2429,8 +2429,9 @@ class BaseWorkflow(ABC):
                                   save checkpoint, publish states, return `True`
         """
         reported_agent = error.agent or agent
-        if reported_agent is not None:
+        if reported_agent is not None and not error.quota_reported:
             await self.agent_scheduler.report_quota_exhausted(reported_agent, reason=str(error))
+            error.quota_reported = True
         if sync_target_scheduler is not None:
             await sync_target_scheduler.sync_exhaustion_from(self.agent_scheduler)
         if reported_agent is not None:
@@ -2443,10 +2444,17 @@ class BaseWorkflow(ABC):
             )
             if same_model_healthy and live_member_reusable:
                 if agent is not None:
-                    agent.agent_runtime.profile_reload_pending = True
-                    with suppress(OSError, RuntimeError, ValueError, CalledProcessError):
-                        await agent.agent_runtime.try_reload_mid_turn_credentials()
-                    self.set_harness_auth_required(agent.agent_runtime.harness_name, False)
+                    had_work = await asyncio.to_thread(agent.has_substantive_work_history)
+                    rt = agent.agent_runtime
+                    if not had_work:
+                        with suppress(OSError, RuntimeError, ValueError, CalledProcessError):
+                            await rt.discard_unsettled_conversation(rebind_entry_pane=True)
+                        agent.clear_prompt_observation_state()
+                    if had_work or rt.dormant or rt.has_pending_credential_reload():
+                        rt.profile_reload_pending = True
+                        with suppress(OSError, RuntimeError, ValueError, CalledProcessError):
+                            await rt.try_reload_mid_turn_credentials()
+                    self.set_harness_auth_required(rt.harness_name, False)
                     if agent.state == AgentState.QUOTA_EXHAUSTED:
                         await agent.set_state(agent.idle_state)
                 self.save_checkpoint()
@@ -2461,12 +2469,23 @@ class BaseWorkflow(ABC):
             self.save_checkpoint()
             self.publish_agent_states()
             return False
+        had_substantive_work = (
+            await asyncio.to_thread(agent.has_substantive_work_history)
+            if agent is not None
+            else True
+        )
+        if agent is not None and not had_substantive_work:
+            await agent.agent_runtime.discard_unsettled_conversation(rebind_entry_pane=False)
         if before_replace is not None:
             maybe_coro = before_replace()
             if inspect.isawaitable(maybe_coro):
                 await maybe_coro
         if agent is not None:
-            await agent.workgroup.discard_member(agent, forget_saved_name=True)
+            await agent.workgroup.discard_member(
+                agent,
+                forget_saved_name=had_substantive_work,
+                record_retired=had_substantive_work,
+            )
         self.save_checkpoint()
         self.publish_agent_states()
         return True

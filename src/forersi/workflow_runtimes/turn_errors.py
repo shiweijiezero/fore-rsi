@@ -223,10 +223,17 @@ class AgentStepSubmissionError(AgentTurnError):
 class AgentQuotaExhaustedError(AgentTurnError):
     """Raised immediately (without blind retries) when model quota, credits, or auth are exhausted."""
 
-    def __init__(self, message: str, *, agent: BaseAgent | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        agent: BaseAgent | None = None,
+        quota_reported: bool = False,
+    ) -> None:
         """Record `message` and the exhausted `agent` instance for role-slot failover."""
         super().__init__(message)
         self.agent = agent
+        self.quota_reported = quota_reported
 
 
 class AgentKickedTurnError(AgentTurnError):
@@ -463,18 +470,31 @@ async def isolate_local_worker_fault(
     from forersi.workflow_runtimes.base_agent import AgentState
     from forersi.workflow_runtimes.turn1_briefing import write_pending_turn1_briefing
 
+    had_substantive_work = await asyncio.to_thread(agent.has_substantive_work_history)
     bound_nodes = agent.active_usage_node_ids() or agent.temporary_bound_node_ids
-    with suppress(OSError, ValueError, sqlite3.Error):
-        agent.base_workflow.record_member_turn_usage(agent, node_ids=bound_nodes)
+    if had_substantive_work:
+        with suppress(OSError, ValueError, sqlite3.Error):
+            agent.base_workflow.record_member_turn_usage(agent, node_ids=bound_nodes)
     if agent.state == AgentState.FAILED and not agent.agent_runtime.closed:
-        agent.state = AgentState.READY
+        await agent.set_state(AgentState.READY)
     reset_ok = False
     with suppress(*TURN_RUNTIME_EXCEPTIONS):
-        reset_ok = await agent.reset_conversation()
-    with suppress(OSError, ValueError, sqlite3.Error):
-        agent.base_workflow.record_member_turn_usage(agent, node_ids=bound_nodes)
+        if had_substantive_work:
+            reset_ok = await agent.reset_conversation()
+        else:
+            reset_ok = await agent.agent_runtime.discard_unsettled_conversation(
+                rebind_entry_pane=True
+            )
+    if had_substantive_work:
+        with suppress(OSError, ValueError, sqlite3.Error):
+            agent.base_workflow.record_member_turn_usage(agent, node_ids=bound_nodes)
     agent.clear_prompt_observation_state()
-    if arm_turn1_briefing and agent.role_name != "Checker" and not agent.agent_runtime.closed:
+    if (
+        had_substantive_work
+        and arm_turn1_briefing
+        and agent.role_name != "Checker"
+        and not agent.agent_runtime.closed
+    ):
         write_pending_turn1_briefing(
             agent.base_workflow.workflow_runtime_directory,
             agent.get_full_name(),

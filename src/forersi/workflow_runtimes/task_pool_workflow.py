@@ -2265,6 +2265,11 @@ class BaseCoordinatorAgent(BaseAgent):
                 if await self.try_recover_coordinator_quota(error):
                     continue
                 if first_recoverable_fault(error) is not None:
+                    if not await asyncio.to_thread(self.has_substantive_work_history):
+                        with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                            await self.agent_runtime.discard_unsettled_conversation(
+                                rebind_entry_pane=False
+                            )
                     self.workflow.shutting_down = True
                 raise
         if not submitted:
@@ -2284,7 +2289,9 @@ class BaseCoordinatorAgent(BaseAgent):
         scheduler = self.workflow.agent_scheduler
         agent_config = self.agent_runtime.agent_config
         harness = canonical_harness_name(agent_config.harness)
-        await scheduler.report_quota_exhausted(self, reason=str(quota_errors[0]))
+        if not quota_errors[0].quota_reported:
+            await scheduler.report_quota_exhausted(self, reason=str(quota_errors[0]))
+            quota_errors[0].quota_reported = True
         if scheduler.is_pair_exhausted(harness, agent_config.model):
             return False
         if self.state in (

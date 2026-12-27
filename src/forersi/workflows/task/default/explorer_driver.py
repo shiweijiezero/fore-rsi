@@ -3613,7 +3613,9 @@ class ExplorerPoolDriver:
                     prior_short,
                 )
             )
-            had_saved_history = prior_short in workgroup.agents or bool(prior_files)
+            had_saved_history = slot.active_item_id is not None or await asyncio.to_thread(
+                agent.has_substantive_work_history
+            )
             if slot.active_item_id is not None:
                 failover_briefing = await asyncio.to_thread(
                     self.build_quota_failover_briefing,
