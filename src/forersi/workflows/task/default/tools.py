@@ -915,7 +915,8 @@ class ExplorerAgent(BaseAgent):
                 self.workflow.experiments.notify_queue()
                 self.step_next_state = ExplorerStep.CONCLUDE_EXPLORATION
             self.workflow.explorers.wake_all()
-            self.workflow.notify_knowledge_curation_progress()
+            if self.workflow.target_profile_path.is_file():
+                self.workflow.notify_knowledge_curation_progress()
             return {"exploration_id": eid, "status": initial_status}
 
         has_parent_source = (

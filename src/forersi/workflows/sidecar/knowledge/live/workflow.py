@@ -416,7 +416,8 @@ def evaluate_proactive_scout_plan(
     curation_turn_number: int = 0,
     processed_node_ids: Sequence[str] = (),
     has_configured_references: bool | None = None,
-    reference_adoption_resolved: bool = False,
+    reference_adoption_resolved: bool | None = None,
+    primary_study_in_progress: bool = False,
     workflow_name: str = "",
     allow_automatic_triggers: bool = True,
 ) -> ProactiveScoutPlan:
@@ -429,13 +430,15 @@ def evaluate_proactive_scout_plan(
            `interval > 0`, `network_reachability == "open"`, and
            `not read_no_external_benchmarks_confirmed(...)`:
            - Trigger S1 (`opening_profile`): fires at most once per Task-layer session right in
-             parallel with the opening `Explorer` wave as soon as opening context is ready
-             (`shared/target_profile.md` exists or baseline `#0` is registered, after any
-             `--reference` adoption step finishes so `_import_reference_knowledge` never races
-             the knowledge turn snapshot) and while this session has zero prior curation turns
-             and zero own settled empirical nodes (`reused_from` imported `--reference` nodes do
-             not suppress the new session's opening scout, whereas `--resume` on a session with
-             prior turns or settled in-session nodes never re-triggers).
+             parallel with the opening `Explorer` wave as soon as upstream foundation profiling
+             settles (`shared/target_profile.md` exists on disk, `STUDY_PRIMARY` is not mid-round,
+             cold-start `shared/reference_landmarks.json` has settled `no_external_benchmarks`,
+             and any `--reference` adoption commit has finished so `_import_reference_knowledge`
+             never races the knowledge turn snapshot) and while this session has zero prior
+             curation turns and zero own settled empirical nodes (`reused_from` imported
+             `--reference` nodes do not suppress the new session's opening scout, whereas
+             `--resume` on a session with prior turns or settled in-session nodes never
+             re-triggers).
            - Trigger S2 (`impasse:...` / `closed_door:...`): fires at most once per layer-aligned
              stagnation or closed-door streak bucket relative to the active mature anchor count.
     """
@@ -486,22 +489,29 @@ def evaluate_proactive_scout_plan(
         if has_configured_references is None
         else bool(has_configured_references)
     )
-    pending_reference_adoption = (
-        configured_refs and not has_baseline_node and not reference_adoption_resolved
+    landmarks_ready = (
+        configured_refs or (resolved_session / "shared" / "reference_landmarks.json").is_file()
     )
+    if not configured_refs:
+        pending_reference_adoption = False
+    elif reference_adoption_resolved is not None:
+        pending_reference_adoption = not reference_adoption_resolved
+    else:
+        pending_reference_adoption = not (profile_ready and has_baseline_node)
     if (
         resolved_wf not in ("forersi-maintain", "rsi-default")
         and OPENING_PROFILE_SCOUT_SIGNATURE not in seen_sigs
         and OPENING_PROFILE_SCOUT_SIGNATURE not in signatures
         and not has_prior_progress
         and not pending_reference_adoption
-        and (profile_ready or has_baseline_node)
+        and not primary_study_in_progress
+        and profile_ready
+        and landmarks_ready
     ):
         signatures.append(OPENING_PROFILE_SCOUT_SIGNATURE)
         descriptions.append(
             "opening knowledge blind-spot scout ("
-            f"target_profile={'ready' if profile_ready else 'in_flight'}, "
-            f"baseline={'#0' if has_baseline_node else 'in_flight'}"
+            f"target_profile=ready, baseline={'#0' if has_baseline_node else 'in_flight'}"
             ")"
         )
 
