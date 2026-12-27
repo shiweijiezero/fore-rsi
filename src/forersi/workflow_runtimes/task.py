@@ -785,7 +785,16 @@ class Task:
         return out
 
     def reload_external_revisions(self) -> TaskRevision | None:
-        """Load any new `revision_<N>.json` written externally by TUI controls and wake observers."""
+        """Sync externally written `revision_<N>.json` files and `stop.json` removals from disk.
+
+        Called by `TaskPoolWorkflow` revision polling/activation, `WorkflowRunner.write_session_record`,
+        and `update_runtime_preferences` to reconcile external TUI or `--ssh` mirror edits.
+        Returns the newest newly loaded `TaskRevision`, or `None` when no new `revision_<N>.json`
+        exists. Even when returning `None`, an external `stop.json` deletion clears `recorded_stop`,
+        resumes the active clock (when `auto_start_clock` is enabled), and wakes `changed` observers;
+        when a new revision arrives while a budget/deadline `stop.json` remains on disk, `clear_stop()`
+        unlinks it once global time, token, and cost caps all have headroom.
+        """
         next_num = len(self.task_revisions) + 1
         loaded: TaskRevision | None = None
         while (path := self.directory / f"revision_{next_num}.json").is_file():
@@ -812,7 +821,7 @@ class Task:
             time_ok = c.time_budget is None or self.elapsed_seconds < c.time_budget
             tok_ok = c.token_budget is None or self.used_tokens < c.token_budget
             cost_ok = c.cost_budget is None or self.used_cost_usd < c.cost_budget
-            if time_ok and tok_ok and cost_ok and not self.exhausted_harness_budgets():
+            if time_ok and tok_ok and cost_ok:
                 self.clear_stop()
         if self.auto_start_clock and self.recorded_stop is None:
             self.start_clock()
