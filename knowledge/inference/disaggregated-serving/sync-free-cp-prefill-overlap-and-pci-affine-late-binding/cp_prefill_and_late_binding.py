@@ -62,8 +62,11 @@ def verify_cp_planar_permutation_invariance(
     w_down: np.ndarray,
     *,
     cp_size: int = 8,
+    num_moe_layers: int = 42,
+    num_dense_layers: int = 3,
+    num_linear_attn_layers: int = 34,
 ) -> tuple[float, int]:
-    """Verify `RS(FFN(P X)) == RS(P FFN(X))` and return `(max_abs_err, saved_hbm_bytes_45_layers)`."""
+    """Verify `RS(FFN(P X)) == RS(P FFN(X))` and return `(max_abs_err, saved_hbm_bytes_per_bucket)`."""
     num_tokens, hidden_dim = x_seq.shape
     if num_tokens % cp_size != 0:
         raise ValueError("num_tokens must be divisible by cp_size.")
@@ -75,7 +78,7 @@ def verify_cp_planar_permutation_invariance(
 
     def _swiglu_ffn(mat: np.ndarray) -> np.ndarray:
         up = mat @ w_up.T
-        act = (up / (1.0 + np.exp(-up)))
+        act = up / (1.0 + np.exp(-up))
         return act @ w_down.T
 
     x_planar = x_seq[seq_to_planar]
@@ -85,13 +88,11 @@ def verify_cp_planar_permutation_invariance(
     direct_planar = _swiglu_ffn(x_planar)
     max_err = float(np.max(np.abs(direct_planar - seq_ffn_planar)))
 
-    # 42 MoE + 3 dense pre-quantized INT8 pack/unpack (7.65 GB) + 34 BF16 KDA interleave_rows (10.27 GB)
-    moe_meta = 80
-    ffn_bytes = 42 * (2 * (m_local + num_tokens) * hidden_dim) + 3 * (
+    ffn_bytes = num_moe_layers * (2 * (m_local + num_tokens) * hidden_dim) + num_dense_layers * (
         2 * (m_local + num_tokens) * (hidden_dim + 16)
-    ) + 42 * 0 * moe_meta
-    kda_interleave_bytes = 34 * 2 * (num_tokens * hidden_dim * 2)
-    return max_err, ffn_bytes + kda_interleave_bytes
+    )
+    linear_attn_bytes = num_linear_attn_layers * 2 * (num_tokens * hidden_dim * 2)
+    return max_err, ffn_bytes + linear_attn_bytes
 
 
 def select_war_barrier_mode(static_num_tokens: int, *, saturation_threshold: int = 15360) -> str:
@@ -185,8 +186,19 @@ def simulate_island_interleaved_late_dispatch(
     island_size: int = 4,
     snapshot_staleness_burst: int = 4,
     interleave_islands: bool = True,
+    rotate_cursor: bool = True,
 ) -> np.ndarray:
-    """Simulate burst dispatch across cached decode load snapshots."""
+    """Simulate burst dispatch over cached decode load snapshots without artificial rank offsets.
+
+    Under identical min-load snapshot tie-breaking:
+        - `rotate_cursor=False` scans `order[0..R_D-1]` from index 0 on every request, stacking an
+          entire stale-snapshot burst onto a single rank.
+        - `rotate_cursor=True, interleave_islands=False` rotates across linear `0..R_D-1` ranks,
+          spreading a `G_island`-request burst across ranks yet concentrating 100% of that burst
+          inside one P2P island (`{0, ..., G_island - 1}`).
+        - `rotate_cursor=True, interleave_islands=True` rotates across `(i % N_islands) * G_island +
+          (i // N_islands)`, fanning every burst evenly across distinct P2P islands and ranks.
+    """
     loads = np.zeros(num_ranks, dtype=np.int64)
     order = (
         build_island_interleaved_rank_order(num_ranks, island_size)
@@ -199,22 +211,15 @@ def simulate_island_interleaved_late_dispatch(
         snapshot = loads.copy()
         burst = min(snapshot_staleness_burst, num_requests - req_idx)
         for _ in range(burst):
-            if interleave_islands:
-                # Monotonic rotating cursor over island-interleaved order breaks snapshot ties evenly
-                best_pos = min(
-                    range(num_ranks),
-                    key=lambda offset: int(snapshot[order[(cursor + offset) % num_ranks]]),
-                )
-                chosen = order[(cursor + best_pos) % num_ranks]
-                cursor = (cursor + best_pos + 1) % num_ranks
-            else:
-                # Naive linear tie-break without live snapshot increment stacks bursts onto island heads
-                island_start = ((req_idx // snapshot_staleness_burst) * island_size) % num_ranks
-                chosen = min(
-                    range(num_ranks),
-                    key=lambda off: int(snapshot[(island_start + off) % num_ranks]),
-                )
-                chosen = (island_start + chosen) % num_ranks
+            start = cursor if rotate_cursor else 0
+            best_offset = min(
+                range(num_ranks),
+                key=lambda offset: int(snapshot[order[(start + offset) % num_ranks]]),
+            )
+            chosen_pos = (start + best_offset) % num_ranks
+            chosen = order[chosen_pos]
+            if rotate_cursor:
+                cursor = (chosen_pos + 1) % num_ranks
             loads[chosen] += 1
             req_idx += 1
     return loads

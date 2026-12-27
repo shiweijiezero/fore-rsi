@@ -245,7 +245,7 @@ def loop_hoisted_biased_topk(
 
     Returns `(topk_ids, normalized_weights, reductions_per_row, use_dual_row_shared_bias)`.
     """
-    num_tokens, num_experts = logits_fp32.shape
+    num_tokens, _ = logits_fp32.shape
     scores = 1.0 / (1.0 + np.exp(-logits_fp32.astype(np.float32)))
     biased = scores + correction_bias.astype(np.float32)[None, :]
     topk_ids = np.empty((num_tokens, top_k), dtype=np.int64)

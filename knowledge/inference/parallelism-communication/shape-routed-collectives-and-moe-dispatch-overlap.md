@@ -11,9 +11,9 @@ Routing small decode tensor-parallel or head-island collectives through multi-ho
 
 Multi-GPU LLM inference executes 60 to 120 tensor-parallel (TP), head-island, or expert-parallel (EP) communication steps inside every speculative decode cycle. Three physical bottlenecks govern communication latency and compute overlap once single-GPU kernels are tuned:
 
-- Small-payload ring latency vs large-payload coherence-snoop thrashing: ring collectives spend 18 to 35 $\mu$s in $2(R - 1)$ hops at $S \le 128\text{ KiB}$ [3, 4], whereas scaling remote P2P push CTAs to 32+ on multi-hundred-kilobyte island commits floods cross-die coherence directories.
-- Exposed EP serialization, cooperative drains, and doorbell starvation: across 47 MoE calls per speculative cycle (42 target layers plus 5 draft steps [1, 2]), leaving `cudaLaunchAttributeCooperative` active drains concurrent streams, batching RDMA doorbells by 4 starves sparse peers, and oversized communication grids steal GEMM CUs.
-- Cross-stream CUDA Graph memory-pool hazards: unrecorded cross-stream metadata corrupts 0.37 MiB per-token quantization scales (`0x3e7f302e` float garbage), whereas calling `record_stream` on 91.125 MiB receive activation slabs across 42 layers leaks 3.65 GiB of HBM per rank.
+- Small-payload ring vs P2P snoop limits: ring collectives spend 18 to 35 $\mu$s in $2(R - 1)$ hops at $S \le 128\text{ KiB}$ [3, 4], whereas scaling remote P2P push CTAs to 32+ on multi-hundred-kilobyte island commits floods cross-die coherence directories.
+- Exposed EP drains and doorbell starvation: across 47 MoE calls per speculative cycle (42 target layers plus 5 draft steps [1, 2]), leaving `cudaLaunchAttributeCooperative` active drains concurrent streams, batching RDMA doorbells by 4 starves sparse peers, and oversized communication grids steal GEMM CUs.
+- Cross-stream graph memory-pool hazards: unrecorded cross-stream metadata corrupts 0.37 MiB per-token quantization scales (`0x3e7f302e` float garbage), whereas calling `record_stream` on 91.125 MiB receive activation slabs across 42 layers leaks 3.65 GiB of HBM per rank.
 
 ## Applicability
 
@@ -34,7 +34,7 @@ MoE Dual-Stream EP Layer (47 layers/cycle: 42 verify + 5 draft)
 ### Three-Tier Cross-Platform Applicability Scope
 
 - Tier 1 universal core: $\alpha$-$\beta$ P2P crossovers [3], decoupled remote-push vs local-pull CTAs, `__threadfence_system()` flag ordering, 1-CTA/expert receive rows, non-cooperative `comm_stream` CU caps, immediate/batched IBGDA doorbells, and tiered graph-pool tracking hold across CUDA, ROCm, MACA, SGLang, vLLM, and TensorRT-LLM.
-- Tier 2 recalibrated parameters: probe peer bandwidth $\text{BW}_{\text{peer}}$ and barrier latency $\alpha_{\text{ipc}}$ for 1-CTA, 8-CTA, and split push-pull cutoffs (4 KiB and 192..384 KiB), compute-unit count $N_{\text{CU}}$ for the $\le 0.47 \, N_{\text{CU}}$ `comm_stream` ceiling, cacheline width (64 B vs 128 B), and phase-constant `LowLatencyLayout` strides (72 verify / 16 draft).
+- Tier 2 recalibrated parameters: probe peer bandwidth $\text{BW}_{\text{peer}}$ and barrier latency $\alpha_{\text{ipc}}$ for 1-CTA, 8-CTA, and split push-pull cutoffs (4 KiB and 192..384 KiB), compute-unit count $N_{\text{CU}}$ for the $\le 0.47 \, N_{\text{CU}}$ `comm_stream` ceiling, cacheline width (64 B vs 128 B), and phase-constant low-latency buffer strides of 72 verify and 16 draft rows.
 - Tier 3 transport specifics: strip spurious `cudaLaunchAttributeCooperative = 1` flags from 1-stage RDMA kernels, allocate `num_rc_per_pe >= E_local` exclusive RC Queue Pairs when removing warp QP locks, and use copy-in IPC buffers during hot graph recapture.
 
 ## Principles and Analysis
@@ -49,9 +49,9 @@ $$
 
 For $R = 2$, $(R - 1) = 2(R - 1)/R = 1$, so 1-stage IPC moves identical byte volume in half the barriers and strictly dominates 2-stage IPC. Within a direct 4-GPU P2P island ($R = 4$), CTA topology itself must route across three payload regimes:
 
-- Micro payloads ($S \le 4\text{ KiB}$, 256 or fewer 128-bit words): a 1-CTA inline push-pull kernel removes cross-CTA arrival atomics, and `slots_in = None` sets `bs_per_rank = 0` with zero slot-ring writes or extra fences.
-- Medium payloads ($4\text{ KiB} < S < 192\text{..}384\text{ KiB}$): an 8-CTA inline push-pull kernel tracks arrivals in one 64-byte L2-cached `Mx1LocalSyncState` line and reserves extended mailbox slots via `atomicAdd < 64` before clearing counters so bursts above 64 pulls or 512 slots fall back safely.
-- Large payloads ($S \ge 192\text{ KiB}$ gather or $384\text{ KiB}$ reduce): cap cross-GPU non-temporal push at 8 CTAs to prevent coherence-snoop storms, while fanning pure-local cached receive-ring gather or rank-ordered 0-ULP reduction across $N_{\text{CU}} / 4$ (26) or $N_{\text{CU}} / 2$ (52) local CTAs under `__threadfence_system()` visibility.
+- Micro payloads up to 4 KiB: for $S \le 4\text{ KiB}$ (256 or fewer 128-bit words), a 1-CTA inline push-pull kernel removes cross-CTA arrival atomics, and omitting optional slot-ring index inputs disables per-rank slot-ring writes and extra fences.
+- Medium payloads from 4 KiB to 384 KiB: for $4\text{ KiB} < S < 192\text{..}384\text{ KiB}$, an 8-CTA inline push-pull kernel tracks arrivals in one 64-byte L2-cached local sync-state cache line and reserves extended mailbox slots via `atomicAdd < 64` before clearing counters so bursts above 64 pulls or 512 slots fall back safely.
+- Large payloads at or above 192 to 384 KiB: for $S \ge 192\text{ KiB}$ gather or $384\text{ KiB}$ reduce, cap cross-GPU non-temporal push at 8 CTAs to prevent coherence-snoop storms, while fanning pure-local cached receive-ring gather or rank-ordered 0-ULP reduction across $N_{\text{CU}} / 4$ (26) or $N_{\text{CU}} / 2$ (52) local CTAs under `__threadfence_system()` visibility.
 
 ### Non-Cooperative Dual-Stream CU Budgets and IBGDA Doorbell Pacing
 
@@ -61,15 +61,15 @@ $$
 T_{\text{MoE}} = \max\!\big(T_{\text{dispatch}}^{\text{INT8/FP8}},\, T_{\text{shared,stage1}}\big) + T_{\text{routed}}(M k) + \max\!\big(T_{\text{combine}}^{\text{BF16}},\, T_{\text{shared,stage2}}\big) + \tau_{\text{event}}
 $$
 
-Removing `cudaLaunchAttributeCooperative` enables true dual-stream concurrency when adaptive single-pass send grids (37 CTAs at $M \le 36$, 49 at $37..48$, 73 at $49..72$, plus 18 combine-send CTAs) keep `comm_stream` at or below $0.47 \, N_{\text{CU}}$ during normal decode ($M \le 48$) so at least 53% of chip CUs serve main-stream shared-expert GEMMs. Expanding background communication to a constant 72 CTAs (69.2% of 104 CUs) with 2-D multi-block combine-receive duplicate flag polling slows single-sequence and mean TPOT. Front-loading stage-2 shared-expert `down_proj` (12.5 MiB weights/layer) into dispatch or splitting $M \ge 12$ routed projections into two serial 9+9 halves likewise adds 84 launches per step and contends with 1.41 to 1.52 TB/s HBM weight reads, dropping batch-8 decode throughput from 523.3 to 474.6 tok/s.
+Removing `cudaLaunchAttributeCooperative` enables true dual-stream concurrency when adaptive single-pass send grids keep `comm_stream` at or below $0.47 \, N_{\text{CU}}$ during normal decode ($M \le 48$) so at least 53% of chip CUs serve main-stream shared-expert GEMMs. Concretely, dispatch scales across 37 CTAs at $M \le 36$, 49 CTAs at $M \in [37, 48]$, and 73 CTAs at $M \in [49, 72]$, paired with 18 combine-send CTAs. Expanding background communication to a constant 72 CTAs (69.2% of 104 CUs) with 2-D multi-block combine-receive duplicate flag polling slows single-sequence and mean TPOT. Front-loading stage-2 shared-expert `down_proj` (12.5 MiB weights/layer) into dispatch or splitting $M \ge 12$ routed projections into two serial 9+9 halves likewise adds 84 launches per step and contends with 1.41 to 1.52 TB/s HBM weight reads, dropping batch-8 decode throughput from 523.3 to 474.6 tok/s.
 
-On the RDMA wire path, replacing `kNumRequestInBatch = 4` doorbell batching with immediate per-packet dispatch doorbells eliminates tail starvation on sparse under-4-token peer routes. In combine-send, reserving $n$ contiguous WQEs in one warp atomic and ringing a single BlueFlame doorbell per exclusive per-expert RC QP (`num_rc_per_pe >= E_local`) cuts global atomics by 78.9% to 85.6% and memory fences by 25.1% to 57.1%.
+On the RDMA wire path, replacing 4-packet doorbell batching with immediate per-packet dispatch doorbells eliminates tail starvation on sparse under-4-token peer routes. In combine-send, reserving $n$ contiguous WQEs in one warp atomic and ringing a single BlueFlame doorbell per exclusive per-expert RC QP (`num_rc_per_pe >= E_local`) cuts global atomics by 78.9% to 85.6% and memory fences by 25.1% to 57.1%.
 
 ### Deterministic Single-Reader Counter Zero-Fill and Tiered $O(1)$ Graph-Pool Reuse
 
-Keeping one CTA per local expert in `dispatch_recv` preserves bit-deterministic token arrival order into Grouped GEMM, whereas cross-CTA `atomicAdd` row packing reorders tokens non-deterministically and spikes 3-step KL above 11. Because the receive kernel is the sole reader of `rdma_recv_count`, zero-filling `buffers[0]` in place right after acquire loads removes 47 foreground clean kernels per cycle. Draining the combine flag buffer asynchronously on `comm_stream` after completion and joining idempotently via `join_pending_combine_drain()` before closing CUDA Graph capture removes the remaining 47 clean launches.
+Keeping one CTA per local expert in dispatch receive preserves bit-deterministic token arrival order into Grouped GEMM, whereas cross-CTA `atomicAdd` row packing reorders tokens non-deterministically and spikes 3-step KL above 11. Because the receive kernel is the sole reader of the per-expert receive-count buffer, zero-filling the counter slot in place right after acquire loads removes 47 foreground clean kernels per cycle. Draining the combine flag buffer asynchronously on `comm_stream` after completion and joining any pending flag-drain work idempotently on the main stream before closing CUDA Graph capture removes the remaining 47 clean launches.
 
-For cross-stream CUDA Graph memory pools, calling `record_stream(comm_stream)` strictly on small 0.37 MiB metadata and scale tensors prevents mid-flight aliasing. Holding C++ strong references on large 91.125 MiB `packed_recv_x` slabs until `ev_comm_done_` without stream recording allows all 42 layers to reuse a single slab, saving 3.65 GiB of HBM per GPU.
+For cross-stream CUDA Graph memory pools, calling `record_stream(comm_stream)` strictly on small 0.37 MiB metadata and scale tensors prevents mid-flight aliasing. Holding C++ strong references on large 91.125 MiB receive activation slabs until the communication completion event fires without stream recording allows all 42 layers to reuse a single slab, saving 3.65 GiB of HBM per GPU.
 
 ## Method and Implementation
 
@@ -132,7 +132,7 @@ Shape-routed P2P collectives & non-cooperative dual-stream MoE overlap probe pas
 
 ## Experimental Setup
 
-Pre-quantized AllToAll overlap and `IBGDA` warp-specialized RDMA kernels were introduced in DeepSeek-V3 [1] and DeepEP [2], alongside 1-stage and 2-stage custom P2P IPC AllReduce in SGLang [3]. Three-regime snoop-free 4-GPU P2P island scaling, non-cooperative 37/49/73 single-pass dual-stream overlap, immediate and warp-batched IBGDA doorbells on exclusive RC QPs, in-place receive counter zero-fill across 47 MoE calls/cycle, phase-constant 72/16 `LowLatencyLayout` strides (`per_ep_rank_max_reqs <= 12`), and tiered stream-recording graph-pool management were validated on a 24-GPU $3 \times 8$ 1P2D serving cluster. Two 8-GPU decode nodes ran TP16/EP16/DP16 across dual 4-GPU direct P2P islands and four 200 Gbps RoCEv2 NICs per node on 64 GiB 104-CU GPUs, serving a 42-MoE-layer W8A8 hybrid model with 5-step speculative decoding on 30-problem 5-shot GSM8K and 1,792 single-turn 3,072-input / 1,024-output requests.
+Pre-quantized AllToAll overlap and `IBGDA` warp-specialized RDMA kernels were introduced in DeepSeek-V3 [1] and DeepEP [2], alongside 1-stage and 2-stage custom P2P IPC AllReduce in SGLang [3]. Three-regime snoop-free 4-GPU P2P island scaling, non-cooperative 37/49/73 single-pass dual-stream overlap, immediate and warp-batched IBGDA doorbells on exclusive RC QPs, in-place receive counter zero-fill across 47 MoE calls/cycle, phase-constant 72/16 low-latency buffer strides under a 12-request per-rank decode cap, and tiered stream-recording graph-pool management were validated on a 24-GPU $3 \times 8$ 1P2D serving cluster. Two 8-GPU decode nodes ran TP16/EP16/DP16 across dual 4-GPU direct P2P islands and four 200 Gbps RoCEv2 NICs per node on 64 GiB 104-CU GPUs, serving a 42-MoE-layer W8A8 hybrid model with 5-step speculative decoding on 30-problem 5-shot GSM8K and 1,792 single-turn 3,072-input / 1,024-output requests.
 
 ## Results and Boundaries
 
@@ -143,15 +143,15 @@ Matching P2P CTA topology to payload size and keeping non-cooperative `comm_stre
 | TP=8 P2P IPC AllReduce (64 KiB / 512 KiB) [3] | Ring 20..24 us [4]; TP=2 2-stage waste | 1-stage 3.6 us (-82%); 2-stage 9.0 us (-59%) | Exact $\alpha$-$\beta$ crossover; 1-stage dominates TP=2 |
 | 3-regime 4-GPU P2P island (1 / 8 / 8 push + 26..52 pull) | Fixed 8 CTAs on large vectorized state commits | 8 push + 26..52 local pull + lock-free 64-pull mailbox | c=32/64/128 3,043.13 / 4,719.89 / 6,419.56 tok/s; mean TPOT 8.93 / 11.02 / 13.41 ms (-0.39 ms at c=128) |
 | Non-coop 37/49 dual-stream + immediate/batched IBGDA + 0-fill | Coop flag (0% overlap) + batched-4 doorbell + 94 clean kernels | 47 MoE calls/cycle overlapped, 0-ULP shared residual add | c=32 3,052.80 tok/s (8.9589 ms TPOT), c=128 6,417.00 tok/s, `k3_kl_max` 3.3503 |
-| Tiered `record_stream` (0.37 MiB) + C++ ref (91.1 MiB) | Unrecorded (`0x3e7f302e` scale fault) or full `record_stream` (+3.65 GiB) | Metadata recorded; `packed_recv_x` held until `ev_comm_done_` | 0 scale corruption, saves 3.65 GiB HBM/GPU across 42 layers |
+| Tiered `record_stream` (0.37 MiB) + C++ ref (91.1 MiB) | Unrecorded (`0x3e7f302e` scale fault) or full `record_stream` (+3.65 GiB) | Metadata recorded; receive activation slab held until comm event completes | 0 scale corruption, saves 3.65 GiB HBM/GPU across 42 layers |
 | Constant 72-CTA `comm_stream` or 9+9 `down_proj` split (falsified) | 37/49 `comm_stream` + stage-1/2 shared split across dispatch/combine | 72 CTAs slow c=1 by +0.13 ms; 9+9 split drops bs=8 from 523.3 to 474.6 tok/s | Above 0.47 $N_{\text{CU}}$ steals GEMM CUs; front-loading stage-2 contends with dispatch |
 | Device-scope `__threadfence()` or `atomicAdd` recv rows (falsified) | `__threadfence_system()` + 1-CTA/expert deterministic row order | Spikes `k3_kl_max` above 11 and collapses speculative acceptance | Device fence misses PCIe RDMA writes; row reorder alters GEMM rounding |
 
 ### Three-Tier Boundary Summary
 
 - Tier 1 universal crossovers: reserve two-microbatch ping-pong [1] for $B_{\text{rank}} \ge 48$; at interactive decode ($B_{\text{rank}} \le 16$), overlap stage-1/2 shared experts across dispatch and combine with `comm_stream` below $0.5 \, N_{\text{CU}}$, `__threadfence_system()` flag polls, and 1-CTA/expert receive ordering.
-- Tier 2 hardware recalibration: cap cross-GPU peer-write CTAs at the snoop-saturation ceiling (8 CTAs per 4-GPU island) while scaling local HBM pull CTAs to $N_{\text{CU}} / 4$..$N_{\text{CU}} / 2$, and bind 72/16 `LowLatencyLayout` strides to `per_ep_rank_max_reqs <= 12`.
-- Tier 3 graph capture bounds: invoke idempotent `join_pending_combine_drain()` on the main stream before `cudaStreamEndCapture` so trailing flag-drain kernels never orphan outside captured CUDA Graphs.
+- Tier 2 hardware recalibration: cap cross-GPU peer-write CTAs at the snoop-saturation ceiling (8 CTAs per 4-GPU island) while scaling local HBM pull CTAs to $N_{\text{CU}} / 4$..$N_{\text{CU}} / 2$, and bind 72/16 low-latency buffer strides to a 12-request per-rank decode cap.
+- Tier 3 graph capture bounds: join any pending combine-flag drain idempotently on the main stream before `cudaStreamEndCapture` so trailing flag-drain kernels never orphan outside captured CUDA Graphs.
 
 ## Pitfalls and Troubleshooting
 
@@ -161,15 +161,15 @@ Setting `cudaLaunchAttributeCooperative = 1` on dispatch or combine kernels that
 
 ### Downgrading PCIe/RDMA Poll Fences to `__threadfence()` or Using `atomicAdd` Row Packing
 
-Replacing `__threadfence_system()` with device-scope `__threadfence()` inside RDMA or cross-GPU P2P spin loops allows cached reads to observe stale payload lines written over PCIe. Packing `dispatch_recv` tokens across multiple CTAs per expert via `atomicAdd` likewise randomizes Grouped-GEMM accumulation order; both shortcuts spike 3-step KL above 11 and degrade multi-step speculative acceptance.
+Replacing `__threadfence_system()` with device-scope `__threadfence()` inside RDMA or cross-GPU P2P spin loops allows cached reads to observe stale payload lines written over PCIe. Packing dispatch-receive tokens across multiple CTAs per expert via `atomicAdd` likewise randomizes Grouped-GEMM accumulation order; both shortcuts spike 3-step KL above 11 and degrade multi-step speculative acceptance.
 
 ### Oversubscribing `comm_stream` to 72 CTAs or Front-Loading Stage-2 Shared Experts
 
 Expanding `comm_stream` to 72 CTAs on a 104-CU GPU leaves only 32 CUs for concurrent shared-expert GEMMs and wastes 78% to 94% of wavefronts spinning on empty draft slots. Moving stage-2 shared-expert `down_proj` into the dispatch window similarly saturates HBM bandwidth against incoming RDMA writes and leaves the combine wire window idle; keep `comm_stream` shape-adaptive (37 or 49 CTAs) and split shared-expert stages 1 and 2 across dispatch and combine.
 
-### Freezing Host Barrier Integers or Leaking `packed_recv_x` Across Graph Pools
+### Freezing Host Barrier Integers or Leaking Large Receive Slabs Across Graph Pools
 
-Incrementing Python host barrier counters during graph capture deadlocks on the second replay [3], while calling `record_stream(comm_stream)` on 91.125 MiB `packed_recv_x` slabs prevents pool reuse across layers (+3.65 GiB). Keep barrier counters in device IPC memory and restrict stream recording to sub-megabyte metadata tensors paired with C++ event-bounded strong references on large receive buffers.
+Incrementing Python host barrier counters during graph capture deadlocks on the second replay [3], while calling `record_stream(comm_stream)` on 91.125 MiB receive activation slabs prevents pool reuse across layers (+3.65 GiB). Keep barrier counters in device IPC memory and restrict stream recording to sub-megabyte metadata tensors paired with C++ event-bounded strong references on large receive buffers.
 
 ## Related Work
 
@@ -180,6 +180,6 @@ Within `knowledge/inference/`, pair dual-stream EP overlap with BF16-parity fuse
 ## References
 
 - [1] DeepSeek-AI, "DeepSeek-V3 Technical Report" (2024), Section 3.2 DualPipe and cross-node AllToAll communication overlap. [arXiv:2412.19437](https://arxiv.org/abs/2412.19437)
-- [2] DeepSeek-AI DeepEP Expert-Parallel Intranode NVLink and Internode Low-Latency IBGDA RDMA Communication Library (`internode_ll.cu`). [deepseek-ai/DeepEP@009ee50a](https://github.com/deepseek-ai/DeepEP/tree/009ee50a)
+- [2] DeepSeek-AI DeepEP Expert-Parallel Intranode NVLink and Internode Low-Latency IBGDA RDMA Communication Library (`dispatch.cuh` and `combine.cuh`). [deepseek-ai/DeepEP@009ee50a (dispatch.cuh)](https://github.com/deepseek-ai/DeepEP/blob/009ee50a/deep_ep/include/deep_ep/impls/ep/dispatch.cuh); [deepseek-ai/DeepEP@009ee50a (combine.cuh)](https://github.com/deepseek-ai/DeepEP/blob/009ee50a/deep_ep/include/deep_ep/impls/ep/combine.cuh)
 - [3] SGLang 1-Stage and 2-Stage Custom P2P IPC AllReduce and MoE DeepEP Token Dispatcher (`custom_all_reduce.cuh`, `deepep.py`). [sgl-project/sglang@75fada63 (custom_all_reduce.cuh)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/kernels/aot/csrc/allreduce/custom_all_reduce.cuh); [sgl-project/sglang@75fada63 (deepep.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/srt/layers/moe/token_dispatcher/deepep.py)
 - [4] Pitch Patarasuk and Xin Yuan, "Bandwidth optimal all-reduce algorithms for clusters of workstations," Journal of Parallel and Distributed Computing, Vol. 69, No. 2, pp. 117-124 (2009). [DOI: 10.1016/j.jpdc.2008.09.002](https://doi.org/10.1016/j.jpdc.2008.09.002)

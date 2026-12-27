@@ -11,10 +11,10 @@ Launching $K$ separate Python host steps, projecting hidden states across a 152,
 
 Lightweight single-layer speculative drafters such as EAGLE-3 [2] and DeepSeek Multi-Token Prediction / NextN [4] shrink the draft backbone from over 40 to 60 layers down to 1 decoder layer. Once the draft layer itself takes only 0.15 to 0.35 ms, four structural sinks and correctness hazards dominate multi-step ($K = 4$ or $K = 5$) speculative serving [1, 5]:
 
-- Host step bubbles and lazy glue-graph freezes: Python draft loops add inter-step launch gaps [5], while lazy mid-traffic `MetadataGlueGraph` captures stall streams for 27 to 52 ms and exhaust driver HBM if `empty_cache()` is omitted.
-- Vocabulary projection and cross-bridge collective traffic: an unsharded 152,064-token BF16 head streams 1.24 GiB per step [1], whereas DP-grouped `all_reduce` doubles ring bytes, crosses slow dual-root host bridges at $G = 8$, and deadlocks if 0-row ranks skip the call.
-- Rejected-draft MoE batch perturbation from seed overwrites: overwriting 4 historical sparse-attention seed columns on $\ge 2048$-token sequences passes teacher-forced mean KL (0.0209) yet alters rejected-draft MoE routing and Grouped-GEMM batch counts $|\mathcal{T}_e|$, truncating greedy chains.
-- Non-associative 64-bit argmax keys and divergent SIMT loops: full-word float XOR (`^ 0xFFFFFFFF`) inverts exponent bit 30 across 2.0, and unbounded data-dependent `while` loops can hang 64-lane wavefront reconvergence.
+- Host bubbles and lazy glue-graph stalls: Python draft loops add inter-step launch gaps [5], while lazy mid-traffic `MetadataGlueGraph` captures stall streams for 27 to 52 ms and exhaust driver HBM if `empty_cache()` is omitted.
+- Vocabulary head and collective traffic: an unsharded 152,064-token BF16 head streams 1.24 GiB per step [1], whereas DP-grouped `all_reduce` doubles ring bytes, crosses slow dual-root host bridges at $G = 8$, and deadlocks if 0-row ranks skip the call.
+- Sparse-seed overwrites perturbing MoE: overwriting 4 historical sparse-attention seed columns on $\ge 2048$-token sequences passes teacher-forced mean KL (0.0209) yet alters rejected-draft MoE routing and Grouped-GEMM batch counts $|\mathcal{T}_e|$, truncating greedy chains.
+- Broken 64-bit argmax masks and SIMT loops: XORing negative 32-bit float bits with `0xFFFFFFFF` instead of `0x7FFFFFFF` clears IEEE-754 sign bit 31 and ranks negative logits above positive logits, while unbounded data-dependent SIMT loops can hang 64-lane wavefront reconvergence.
 
 ## Applicability
 
@@ -30,7 +30,7 @@ Target verify    --> Grouped s_q = K + 1 pass (100% distribution-exact / 0-ULP g
 
 ### Three-Tier Cross-Platform Applicability Scope
 
-- Tier 1 universal core: lossless pruned-vocabulary rejection sampling [1, 3], in-graph pointer advancement [5], read-only historical sparse seeds, `dp_is_equal_padded` lockstep all-gather, signed 64-bit argmax packing, and post-precapture `empty_cache()` hold across CUDA, ROCm, MACA, SGLang, vLLM, and TensorRT-LLM.
+- Tier 1 universal core: lossless pruned-vocabulary rejection sampling [1, 3], in-graph pointer advancement [5], read-only historical sparse seeds, group-uniform padded lockstep all-gather, signed 64-bit argmax packing, and post-precapture `empty_cache()` hold across CUDA, ROCm, MACA, SGLang, vLLM, and TensorRT-LLM.
 - Tier 2 recalibrated parameters: probe Zipf coverage $c(V')$ for $V_{\text{draft}}$ (16K..32K chat vs 32K..48K code [1]), host-bridge vs P2P bandwidth for `lm_head` group size $G$ (4 on dual-root PCIe vs 8 on NVSwitch), and compute-unit count $N_{\text{CU}}$ for the $G m > \lfloor N_{\text{CU}} / 10 \rfloor$ argmax split threshold.
 - Tier 3 compiler and runtime specifics: replace data-dependent Triton `while` loops with pre-counted scalar-bound loops on 64-lane wavefront backends, and route same-node DP control broadcasts over local `ipc://` Unix domain sockets.
 
@@ -48,7 +48,7 @@ On unsharded draft heads ($V = 152\,064$), slicing to top-32,768 tokens retains 
 
 ### Lockstep Island-Aligned LM-Head Gathers and Signed 64-Bit Argmax Keys
 
-When vocabulary-parallel sharding is active across $G$-GPU DP groups (`--enable-dp-lm-head`), each rank already holds $V / G$ rows across all 6 projections per cycle (1 verify plus 5 draft). Dispatching `all_gather_into_tensor` strictly on group-uniform `dp_is_equal_padded` while 0-row idle ranks pad zeros locally prevents collective-split deadlocks and halves ring traffic from $2 \frac{G - 1}{G} S$ in all-reduce down to $\frac{G - 1}{G} S$. Aligning $G = 4$ with physical 4-GPU P2P islands avoids traversing slow 33.2 GB/s cross-socket host bridges.
+When vocabulary-parallel sharding is active across $G$-GPU DP groups (`--enable-dp-lm-head`), each rank already holds $V / G$ rows across all 6 projections per cycle (1 verify plus 5 draft). Dispatching `all_gather_into_tensor` strictly on a group-uniform padded batch predicate while 0-row idle ranks pad zeros locally prevents collective-split deadlocks and halves ring traffic from $2 \frac{G - 1}{G} S$ in all-reduce down to $\frac{G - 1}{G} S$. Aligning $G = 4$ with physical 4-GPU P2P islands avoids traversing slow 33.2 GB/s cross-socket host bridges.
 
 To extract the exact minimum-index tie-broken argmax across vocabulary shards in one associative `int64` reduction, map IEEE-754 binary32 float bits (`int32` view) and global vocabulary index into a signed 64-bit integer:
 
@@ -56,7 +56,7 @@ $$
 \mathrm{key}(x, \mathrm{idx}) = \Big(\big(\mathrm{bits}(x) \oplus (0\text{x7FFFFFFF} \cdot \mathbb{I}[\mathrm{bits}(x) < 0])\big) \ll 32\Big) \;\Big|\; \big((\sim \mathrm{idx}) \ \& \ 0\text{xFFFFFFFF}\big)
 $$
 
-XORing negative sign-magnitude floats solely with `0x7FFFFFFF` preserves sign bit 31 while inverting magnitude bits 30..0 so larger negative floats map to less-negative integers; wrongly XORing with `0xFFFFFFFF` flips exponent bit 30 on positive floats as well, ranking $1.5 > 2.5$. Switching column-split factor $S_{\text{split}}$ from 10 tiles of 4,096 columns to 5 tiles of 8,192 columns once $G \cdot m_{\max} > \lfloor N_{\text{CU}} / 10 \rfloor$ (10 rows on 104 CUs, 13 rows on 132 SMs) halves cross-shard winner gather payloads without tail-wave serialization.
+XORing negative sign-magnitude 32-bit floats solely with `0x7FFFFFFF` preserves sign bit 31 while inverting magnitude bits 30..0 so larger negative floats map to less-negative signed integers. Wrongly XORing negative 32-bit float bits with `0xFFFFFFFF` clears sign bit 31 from 1 to 0, mapping $-0.25$ (`0xBE800000`) to positive integer $+1\,098\,907\,647$ and ranking $-0.25 > 2.5$ ($+1\,075\,838\,976$). Switching column-split factor $S_{\text{split}}$ from 10 tiles of 4,096 columns to 5 tiles of 8,192 columns once $G \cdot m_{\max} > \lfloor N_{\text{CU}} / 10 \rfloor$ (10 rows on 104 CUs, 13 rows on 132 SMs) halves cross-shard winner gather payloads without tail-wave serialization.
 
 ### Read-Only Sparse-Seed Invariance and Post-Precapture Driver Memory Headroom
 
@@ -66,7 +66,7 @@ Precapturing all 90 verification and 24 draft-extend `MetadataGlueGraph` batch s
 
 ## Method and Implementation
 
-Upstream module coordinates are documented in [code_refs.md](./device-cycle-graphs-and-draft-vocabulary-pruning/code_refs.md). The companion module [draft_cycle_vocab.py](./device-cycle-graphs-and-draft-vocabulary-pruning/draft_cycle_vocab.py) and sub-second probe [verify_probe.py](./device-cycle-graphs-and-draft-vocabulary-pruning/verify_probe.py) verify Zipf vocabulary-pruning optimization, lossless residual rejection sampling, order-preserving `0x7FFFFFFF` signed 64-bit argmax packing versus the `0xFFFFFFFF` exponent-inversion bug, 4-GPU P2P versus 8-GPU cross-bridge LM-head gather latency, and read-only sparse-seed protection:
+Upstream module coordinates are documented in [code_refs.md](./device-cycle-graphs-and-draft-vocabulary-pruning/code_refs.md). The companion module [draft_cycle_vocab.py](./device-cycle-graphs-and-draft-vocabulary-pruning/draft_cycle_vocab.py) and sub-second probe [verify_probe.py](./device-cycle-graphs-and-draft-vocabulary-pruning/verify_probe.py) verify Zipf vocabulary-pruning optimization, lossless residual rejection sampling, order-preserving `0x7FFFFFFF` signed 64-bit argmax packing versus the `0xFFFFFFFF` sign-bit-31 inversion bug, 4-GPU P2P versus 8-GPU cross-bridge LM-head gather latency, and read-only sparse-seed protection:
 
 ```python
 from __future__ import annotations
@@ -81,12 +81,9 @@ def pack_order_preserving_f32_argmax_i64(
     use_buggy_full_xor: bool = False,
 ) -> np.ndarray:
     """Pack `(float32, index)` into associative signed `int64` keys breaking ties to lowest index."""
-    bits = values_f32.astype(np.float32).view(np.int32).astype(np.int64)
-    if use_buggy_full_xor:
-        # Counterexample bug: flipping bit 30 on positive floats inverts order across 2.0
-        ordered_hi = np.where(bits < 0, bits ^ -1, bits ^ np.int64(0x40000000))
-    else:
-        ordered_hi = np.where(bits < 0, bits ^ np.int64(0x7FFFFFFF), bits)
+    bits_i32 = values_f32.astype(np.float32).view(np.int32)
+    neg_mask = np.int32(-1) if use_buggy_full_xor else np.int32(0x7FFFFFFF)
+    ordered_hi = np.where(bits_i32 < 0, bits_i32 ^ neg_mask, bits_i32).astype(np.int64)
     tie_lo = (~indices_i32.astype(np.int64)) & np.int64(0xFFFFFFFF)
     return (ordered_hi << np.int64(32)) | tie_lo
 
@@ -113,7 +110,7 @@ Run the standalone falsification probe in under 1 second:
 python3 -B knowledge/inference/speculative-decoding/device-cycle-graphs-and-draft-vocabulary-pruning/verify_probe.py
 ```
 
-Expected output confirms the 32K/152K Zipf speedup sweet spot, heavy-tail rare-token sign flip, lossless marginal recovery, signed `int64` argmax monotonicity across negative, zero, and 2.0 boundaries, and read-only sparse-seed MoE batch invariance:
+Expected output confirms the 32K/152K Zipf speedup sweet spot, heavy-tail rare-token sign flip, lossless marginal recovery, signed `int64` argmax monotonicity across negative, zero, and positive boundaries (versus the `0xFFFFFFFF` sign-bit-31 inversion ranking $-0.25 > 2.5$), and read-only sparse-seed MoE batch invariance:
 
 ```text
 Device-cycle draft graph, FR-Spec pruning & lockstep LM-head argmax probe passed
@@ -140,7 +137,7 @@ Combining device-cycle draft graph unrolling, vocabulary pruning or island-align
 
 - Tier 1 universal crossovers: deploy FR-Spec vocabulary slicing on unsharded single-GPU or DP draft heads ($B \le 32$), whereas under vocabulary-parallel sharding (`--enable-dp-lm-head` or TP $\ge 4$, $V / G \le 38\text{K}$ rows) retain 100% full-vocabulary coverage via lockstep `all_gather_into_tensor` and 64-bit argmax.
 - Tier 2 hardware recalibration: match `lm_head` DP group size $G$ to intra-island high-bandwidth P2P domains ($G = 4$ on dual-root PCIe, $G = 8$ on full-bisection switches), switch argmax split tiles at $G m_{\max} = \lfloor N_{\text{CU}} / 10 \rfloor$, and warm `vocab_map` histograms on domain CJK or code tokens.
-- Tier 3 graph lifecycle bounds: recapture `EagleDraftCudaGraphRunner` and `MetadataGlueGraph` in lockstep during hot-reload transactions ([in-process-binding-radius-hot-reload](../compiler-runtime/in-process-binding-radius-hot-reload.md)). Call `torch.cuda.empty_cache()` right after boot capture when static memory fraction is 0.82 or higher.
+- Tier 3 graph lifecycle bounds: recapture `EAGLEDraftCudaGraphRunner` and `MetadataGlueGraph` in lockstep during hot-reload transactions ([in-process-binding-radius-hot-reload](../compiler-runtime/in-process-binding-radius-hot-reload.md)). Call `torch.cuda.empty_cache()` right after boot capture when static memory fraction is 0.82 or higher.
 
 ## Pitfalls and Troubleshooting
 
@@ -148,9 +145,9 @@ Combining device-cycle draft graph unrolling, vocabulary pruning or island-align
 
 Mutating 4 historical sparse-attention seed columns on $\ge 2048$-token sequences during drafting passes teacher-forced mean KL checks (0.0209) because teacher forcing never feeds rejected draft tokens into a grouped MoE verification step. In live greedy speculative decoding, altered rejected-draft routing changes Grouped-GEMM per-expert token counts $|\mathcal{T}_e|$ on accepted tokens, truncating reasoning chains and dropping 30-problem GSM8K from 96.7% to 93.3%. Keep historical seeds strictly read-only during draft steps.
 
-### Branching Collective Dispatch on Rank-Local `m == 0` or Flipping Exponent Bit 30 in `int64` Argmax
+### Branching Collective Dispatch on Rank-Local `m == 0` or Clearing Sign Bit 31 in `int64` Argmax
 
-Dispatching LM-head all-gather on local row count `m > 0` instead of group-uniform `dp_is_equal_padded` causes idle DP ranks to skip the collective while busy peers block forever. Equally, XORing floats with `0xFFFFFFFF` instead of negative-only `0x7FFFFFFF` when packing logit and inverted-index pairs into 64-bit integers inverts exponent bit 30 across 2.0, picking wrong tokens whenever logits straddle 2.0.
+Dispatching LM-head all-gather on local row count `m > 0` instead of a group-uniform padded batch predicate causes idle DP ranks to skip the collective while busy peers block forever. Equally, XORing negative 32-bit float views with `0xFFFFFFFF` instead of `0x7FFFFFFF` when packing logit and inverted-index pairs into signed 64-bit integers clears IEEE-754 sign bit 31 from 1 to 0, mapping negative floats into large positive integers and ranking negative logits such as $-0.25$ above positive logits such as $2.5$.
 
 ### Omitting `vocab_map` Translation or Post-Rejection KV Write-Slot Rollback
 

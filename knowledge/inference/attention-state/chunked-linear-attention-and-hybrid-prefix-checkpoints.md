@@ -129,16 +129,18 @@ def asymmetric_wy_verify_and_compact_commit(
 
     dec0 = np.exp(cum_g)[:, None].astype(np.float32)
     p_mat = np.concatenate([(k_verify * dec0).T, (q_verify * dec0).T], axis=1).astype(np.float32)
-    y_mat = sum(h0_bf16.astype(np.float32) @ p_term for p_term in ozaki_bf16_split(p_mat, num_terms=ozaki_terms))
+    h0_q = ozaki_bf16_split(h0_bf16, num_terms=1)[0]
+    y_mat = sum((h0_q @ p_term).astype(np.float32) for p_term in ozaki_bf16_split(p_mat, num_terms=ozaki_terms))
 
+    m_scaled = m_wy * beta_verify[None, :].astype(np.float32)
     t_upper = np.zeros((2 * sq, 2 * sq), dtype=np.float32)
-    t_upper[:sq, :sq] = (np.diag(beta_verify).astype(np.float32) @ m_wy).T
-    t_upper[:sq, sq:] = (a_mat @ m_wy @ np.diag(beta_verify)).T
+    t_upper[:sq, :sq] = m_scaled.T
+    t_upper[:sq, sq:] = (a_mat @ m_scaled).T
     t_upper[sq:, sq:] = np.eye(sq, dtype=np.float32)
     z_mat = np.concatenate([v_verify.T.astype(np.float32) - y_mat[:, :sq], y_mat[:, sq:]], axis=1)
-    uo_mat = z_mat @ t_upper  # Native IEEE FP32 narrow contraction
+    uo_mat = (z_mat @ t_upper).astype(np.float32)  # Native IEEE FP32 narrow contraction
 
-    h_commit = h0_bf16.astype(np.float32, copy=True)
+    h_commit = h0_q.copy()
     for t in range(accepted_draft_count + 1):
         d_t = float(np.exp(log_decay_verify[t]))
         h_commit = h_commit * d_t + np.outer(uo_mat[:, t], k_verify[t].astype(np.float32))

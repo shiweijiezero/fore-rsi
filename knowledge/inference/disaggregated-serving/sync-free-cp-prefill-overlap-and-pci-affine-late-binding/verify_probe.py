@@ -10,6 +10,7 @@ import time
 import numpy as np
 from cp_prefill_and_late_binding import (
     PciDeviceEntry,
+    build_island_interleaved_rank_order,
     discover_bmc_filtered_pcie_nic_map,
     evaluate_saturation_gated_war_coalescing,
     select_war_barrier_mode,
@@ -71,9 +72,44 @@ def run_falsification_probe() -> None:
     assert clean_map[3] == ("mlx5_0", "mlx5_1") and clean_map[4] == ("mlx5_2", "mlx5_3")
     assert unfiltered_map[0] == () and unfiltered_map[4] == ("mlx5_0", "mlx5_1")  # Off-by-1 bug!
 
-    # 5) Island-interleaved late dispatch removes 4x island-head stacking in a 16-req snapshot window
-    even_loads = simulate_island_interleaved_late_dispatch(16, interleave_islands=True)
-    skewed_loads = simulate_island_interleaved_late_dispatch(16, interleave_islands=False)
+    # 5) Island-interleaved late dispatch across square (16, 4) and non-square (8, 4) & (32, 4) topologies
+    order_8_4 = build_island_interleaved_rank_order(num_ranks=8, island_size=4)
+    assert order_8_4 == [0, 4, 1, 5, 2, 6, 3, 7]
+    for step in range(0, 8, 2):
+        assert (order_8_4[step] // 4) != (order_8_4[step + 1] // 4)
+
+    order_32_4 = build_island_interleaved_rank_order(num_ranks=32, island_size=4)
+    assert order_32_4[:8] == [0, 4, 8, 12, 16, 20, 24, 28]
+    assert len({r // 4 for r in order_32_4[:8]}) == 8
+
+    # Single 4-request burst: rotated linear stacks all 4 requests onto Island 0, whereas rotated
+    # island-interleaved fans out 1 request per island on R_D in {16, 32} and 2 per island on R_D=8.
+    linear_burst16 = simulate_island_interleaved_late_dispatch(
+        4, num_ranks=16, island_size=4, interleave_islands=False, rotate_cursor=True
+    )
+    interleaved_burst16 = simulate_island_interleaved_late_dispatch(
+        4, num_ranks=16, island_size=4, interleave_islands=True, rotate_cursor=True
+    )
+    assert list(linear_burst16.reshape(4, 4).sum(axis=1)) == [4, 0, 0, 0]
+    assert list(interleaved_burst16.reshape(4, 4).sum(axis=1)) == [1, 1, 1, 1]
+
+    interleaved_burst8 = simulate_island_interleaved_late_dispatch(
+        4, num_ranks=8, island_size=4, interleave_islands=True, rotate_cursor=True
+    )
+    assert list(interleaved_burst8.reshape(2, 4).sum(axis=1)) == [2, 2]
+
+    interleaved_burst32 = simulate_island_interleaved_late_dispatch(
+        8, num_ranks=32, island_size=4, snapshot_staleness_burst=8, interleave_islands=True, rotate_cursor=True
+    )
+    assert list(interleaved_burst32.reshape(8, 4).sum(axis=1)) == [1] * 8
+
+    # Full 16-request wave: rotated island-interleaved achieves 1 req/rank vs 4x stacking without cursor
+    even_loads = simulate_island_interleaved_late_dispatch(
+        16, interleave_islands=True, rotate_cursor=True
+    )
+    skewed_loads = simulate_island_interleaved_late_dispatch(
+        16, interleave_islands=False, rotate_cursor=False
+    )
     assert int(np.max(even_loads)) == 1 and int(np.min(even_loads)) == 1
     assert int(np.max(skewed_loads)) == 4 and int(np.sum(skewed_loads == 0)) == 12
 

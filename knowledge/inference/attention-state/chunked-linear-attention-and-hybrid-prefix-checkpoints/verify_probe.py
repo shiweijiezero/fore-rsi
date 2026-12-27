@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import re
 import time
+from pathlib import Path
 
 import numpy as np
 from chunked_wy_delta import (
@@ -49,22 +51,30 @@ def run_falsification_probe() -> None:
     assert np.allclose(rolled_back_s, ring_slots[2], atol=1e-12)
 
     # 2) Asymmetric 3-term BF16 Ozaki H_0@P + IEEE FP32 Z@T vs 2-term BF16 truncation cliff
+    beta_nonuniform = np.array([0.12, 1.58, 0.27, 1.44, 0.19, 1.63], dtype=np.float64)
     h0_bf16 = ozaki_bf16_split(s0.T.astype(np.float32) * 18.0, num_terms=1)[0]
-    ref6_out, ref3_s = sequential_gated_delta_reference(
-        q[:6], k[:6], v[:6], beta[:6], log_decay[:6], init_state=h0_bf16.T
+    ref6_out, _ = sequential_gated_delta_reference(
+        q[:6], k[:6], v[:6], beta_nonuniform, log_decay[:6], init_state=h0_bf16.T
     )
     _, ref4_s = sequential_gated_delta_reference(
-        q[:4], k[:4], v[:4], beta[:4], log_decay[:4], init_state=h0_bf16.T
+        q[:4], k[:4], v[:4], beta_nonuniform[:4], log_decay[:4], init_state=h0_bf16.T
     )
     asym3_out, asym3_h, compact_bytes = asymmetric_wy_verify_and_compact_commit(
-        h0_bf16, q[:6], k[:6], v[:6], beta[:6], log_decay[:6], accepted_draft_count=3, ozaki_terms=3
+        h0_bf16,
+        q[:6],
+        k[:6],
+        v[:6],
+        beta_nonuniform,
+        log_decay[:6],
+        accepted_draft_count=3,
+        ozaki_terms=3,
     )
     trunc1_out, _, _ = asymmetric_wy_verify_and_compact_commit(
         h0_bf16,
         q[:6],
         k[:6],
         v[:6],
-        beta[:6],
+        beta_nonuniform,
         log_decay[:6],
         accepted_draft_count=3,
         ozaki_terms=1,
@@ -75,7 +85,7 @@ def run_falsification_probe() -> None:
         q[:6],
         k[:6],
         v[:6],
-        beta[:6],
+        beta_nonuniform,
         log_decay[:6],
         accepted_draft_count=3,
         ozaki_terms=2,
@@ -84,12 +94,45 @@ def run_falsification_probe() -> None:
     err_asym3 = float(np.max(np.abs(asym3_out - ref6_out)))
     err_trunc2 = float(np.max(np.abs(trunc2_out - ref6_out)))
     err_trunc1 = float(np.max(np.abs(trunc1_out - ref6_out)))
+    err_h_commit = float(np.max(np.abs(asym3_h - ref4_s.T)))
     assert err_asym3 < 5e-5
     assert err_trunc2 > err_asym3 * 25.0
     assert err_trunc1 > 1e-2
-    assert np.allclose(asym3_h, ref4_s.T, atol=2e-5)
+    assert err_h_commit < 1e-5
     full_snapshots_bytes = 6 * d_v * d_k * 4
     assert compact_bytes < full_snapshots_bytes // 4
+
+    # Directly execute the Section 4 embedded snippet from the companion Markdown card on non-uniform beta_t
+    card_path = Path(__file__).resolve().parent.parent / (
+        "chunked-linear-attention-and-hybrid-prefix-checkpoints.md"
+    )
+    py_blocks = re.findall(r"```python\n(.*?)```", card_path.read_text(encoding="utf-8"), flags=re.S)
+    assert py_blocks, "Missing embedded Python code block in Section 4."
+    md_ns: dict[str, object] = {}
+    exec(py_blocks[0], md_ns)
+    md_verify_fn = md_ns["asymmetric_wy_verify_and_compact_commit"]
+    assert callable(md_verify_fn)
+    for accepted in range(6):
+        _, ref_step_s = sequential_gated_delta_reference(
+            q[: accepted + 1],
+            k[: accepted + 1],
+            v[: accepted + 1],
+            beta_nonuniform[: accepted + 1],
+            log_decay[: accepted + 1],
+            init_state=h0_bf16.T,
+        )
+        md_out, md_h_commit = md_verify_fn(
+            h0_bf16,
+            q[:6].astype(np.float32),
+            k[:6].astype(np.float32),
+            v[:6].astype(np.float32),
+            beta_nonuniform.astype(np.float32),
+            log_decay[:6].astype(np.float32),
+            accepted_draft_count=accepted,
+            ozaki_terms=3,
+        )
+        assert float(np.max(np.abs(md_out - ref6_out))) < 5e-5
+        assert float(np.max(np.abs(md_h_commit - ref_step_s.T))) < 1e-5
 
     # 3) Division-free `W_conv - 1 == 3` row count identity
     for rows in (0, 128, 2048, 6144, 18432):

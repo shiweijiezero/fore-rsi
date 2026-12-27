@@ -189,7 +189,7 @@ def evaluate_occupancy_and_l2_spill_working_set(
     resident_ctas = max(1, min(ctas_by_reg, ctas_by_lds))
     active_threads = num_compute_units * resident_ctas * threads_per_cta
     active_spill = active_threads * max(0, spill_bytes_per_thread)
-    split_v_gate = int(round(3.6923 * num_compute_units / 16.0)) * 16
+    split_v_gate = round(3.6923 * num_compute_units / 16.0) * 16
     return KernelResidencyReport(
         resident_ctas_per_cu=resident_ctas,
         concurrent_ctas_chipwide=num_compute_units * resident_ctas,

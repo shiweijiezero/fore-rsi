@@ -160,11 +160,9 @@ def pack_order_preserving_f32_argmax_i64(
     use_buggy_full_xor: bool = False,
 ) -> np.ndarray:
     """Map `(float32, vocab_idx)` into associative signed `int64` keys breaking ties to lowest ID."""
-    bits = values_f32.astype(np.float32).view(np.int32).astype(np.int64)
-    if use_buggy_full_xor:
-        ordered_hi = np.where(bits < 0, bits ^ -1, bits ^ np.int64(0x40000000))
-    else:
-        ordered_hi = np.where(bits < 0, bits ^ np.int64(0x7FFFFFFF), bits)
+    bits_i32 = values_f32.astype(np.float32).view(np.int32)
+    neg_mask = np.int32(-1) if use_buggy_full_xor else np.int32(0x7FFFFFFF)
+    ordered_hi = np.where(bits_i32 < 0, bits_i32 ^ neg_mask, bits_i32).astype(np.int64)
     tie_lo = (~indices_i32.astype(np.int64)) & np.int64(0xFFFFFFFF)
     return (ordered_hi << np.int64(32)) | tie_lo
 

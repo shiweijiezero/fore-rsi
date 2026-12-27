@@ -11,9 +11,9 @@ Executing interleaved context-parallel prefill with sequence-order pack and unpa
 
 Separating prefill and decode pools ([prefill-decode-separation-and-balanced-kv-handoff](../disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff.md)) removes cross-phase decode jitter, yet three intra-prefill and handoff bottlenecks still dominate Time to First Token (TTFT) and saturation throughput on long prompts:
 
-- Interleaved Context-Parallel (CP) layout thrashing: converting hidden states between rank-major `AllGather` slabs and sequence order around every MoE/FFN block and linear-attention projection moves 17.91 GB of redundant HBM traffic per 18,432-token bucket.
-- Piecewise graph host stalls and coalescing inversion: leaving `StreamSynchronize` in host batch loading stalls CPU prep, whereas removing it without request-slot alignment corrupts batch slots 4..7 and early barrier release on partial buckets fragments mid-concurrency batching.
-- PCIe-root NIC shifts and island-head routing skew: enumerating Linux PCI display devices without excluding motherboard Baseboard Management Controller (BMC) chips mis-binds GPUs across PCIe roots, while linear 0..15 rank scans stack 3x to 4x bursts onto island heads.
+- Interleaved CP layout thrashing: converting Context-Parallel (CP) hidden states between rank-major `AllGather` slabs and sequence order around every MoE/FFN block and linear-attention projection moves 17.91 GB of redundant HBM traffic per 18,432-token bucket.
+- Graph host stalls and coalescing loss: leaving `StreamSynchronize` in host batch loading stalls CPU prep, whereas removing it without request-slot alignment corrupts batch slots 4..7 and early barrier release on partial buckets fragments mid-concurrency batching.
+- PCIe NIC shifts and island-head skew: enumerating Linux PCI display devices without excluding motherboard Baseboard Management Controller (BMC) chips mis-binds GPUs across PCIe roots, while linear 0..15 rank scans stack 3x to 4x bursts onto island heads.
 
 ## Applicability
 
@@ -44,7 +44,7 @@ $$
 \mathrm{ReduceScatter}_P\!\big(\mathcal{F}(P X_{\text{seq}})\big) = \mathrm{ReduceScatter}_P\!\big(P \, \mathcal{F}(X_{\text{seq}})\big), \qquad (P X_{\text{seq}}) W_{\text{local}}^\top = P (X_{\text{seq}} W_{\text{local}}^\top)
 $$
 
-Evaluating MoE and dense FFNs directly on $X_{\text{planar}}$ before `ReduceScatter` saves 7.65 GB of INT8 pack and unpack copies per 18,432-token bucket. Keeping linear-attention inbound projections in planar order and indexing circular 3-row causal convolution buffers directly via $r(t)$ saves another 10.27 GB of BF16 `interleave_rows` copies (17.91 GB saved in total at 0-ULP algebraic equivalence). In hybrid sparse-attention layers whose top-$k$ selector activates beyond $K_{\text{sparse}} = 2048$ tokens [3], tokens at causal positions $t_{\text{pos}} < 2051$ execute dense causal attention without reading `wq_b`, so filtering active rows upfront and passing zero-clone `out=output[:n]` slices eliminates 66.7% of projection rows on 3,072-token prompts (831.6 MB saved).
+Evaluating MoE and dense FFNs directly on $X_{\text{planar}}$ before `ReduceScatter` saves 7.65 GB of INT8 pack and unpack copies per 18,432-token bucket. Keeping linear-attention inbound projections in planar order and indexing circular 3-row causal convolution buffers directly via $r(t)$ saves another 10.27 GB of BF16 `interleave_rows` copies, eliminating 17.91 GB of HBM traffic per bucket at 0-ULP algebraic equivalence. In hybrid sparse-attention layers whose top-$k$ selector activates beyond $K_{\text{sparse}} = 2048$ tokens [3], tokens at causal positions $t_{\text{pos}} < 2051$ execute dense causal attention without reading `wq_b`, so filtering active rows upfront and passing zero-clone `out=output[:n]` slices eliminates 66.7% of projection rows on 3,072-token prompts and saves another 831.6 MB.
 
 To overlap replicated dense or shared-expert compute (~100 CUs on `alt_stream`) behind CP AllGather (~4 CUs on the main stream) inside a piecewise `BreakableCudaGraph` [3], capture stream dependencies in main-trunk-first order:
 
@@ -65,11 +65,11 @@ Eliminating the host `StreamSynchronize` inside `BreakableCudaGraph.load_batch` 
 
 ### PCIe-Affine RDMA, Island-Interleaved Late Binding, and Pinned-Ring Lifetimes
 
-In a closed-loop benchmark at fixed concurrency $C$ with cluster throughput $X$ requests/s, Little's law [4] fixes total in-flight requests $N_{\text{prefill}} + N_{\text{decode}} = C$ and mean $\mathrm{TTFT} \approx N_{\text{prefill}} / X$. Accelerating decode TPOT alone shifts steady-state occupancy from $N_{\text{decode}}$ into $N_{\text{prefill}}$, raising apparent mean TTFT unless decode admission caps (`per_ep_rank_max_reqs * R_D`) and balanced handoffs drain the prefill queue.
+In a closed-loop benchmark at fixed concurrency $C$ with cluster throughput $X$ requests/s, Little's law [4] fixes total in-flight requests $N_{\text{prefill}} + N_{\text{decode}} = C$ and mean $\mathrm{TTFT} \approx N_{\text{prefill}} / X$. Accelerating decode TPOT alone shifts steady-state occupancy from $N_{\text{decode}}$ into $N_{\text{prefill}}$, raising apparent mean TTFT unless per-rank decode admission caps across $R_D$ ranks and balanced handoffs drain the prefill queue.
 
 Excluding BMC VGA vendor IDs (`0x1a03` and `0x102b`) aligns GPUs 0..3 and 4..7 to their local dual-root RoCEv2 NIC pairs [2, 3]. Under data-parallel attention (`attn_tp_size == 1`), 4-NIC RDMA transfers of 6 MLA prompts finish in 20 to 35 ms, occupying under 1/25 of an 860 ms prefill forward pass. A single `batch_transfer_sync` thread per GPU drains inside the forward shadow with minimal GPUDirect RDMA and Python GIL contention against next-bucket CP collectives, measuring 866.08 ms at 1 queue versus 866.96 ms at 2 queues and 915.50 ms at 16 queues. Shard across `(endpoint, dst_port, session_id)` queues only when transfer time approaches forward compute.
 
-At the router and decode admission boundary, deferring rank selection until prefill launch (`late binding`) with post-forward optimistic-handshake reconciliation clears stale in-flight reservation counts. Ordering candidate ranks across islands via $\pi(i) = (i \bmod G_{\text{island}}) \cdot (R_D / G_{\text{island}}) + \lfloor i / G_{\text{island}} \rfloor$ (0, 4, 8, 12, 1, 5, ... for $R_D = 16, G_{\text{island}} = 4$) with a rotating tie-break cursor removes the 3x to 4x island-head concentration caused by linear 0..15 scans over cached load snapshots. Finally, staging CPU sparse-attention seeds through a per-stream 64-slot H2D pinned ring with device-side `loc != 0` remapping achieves 100% non-blocking admission safely. Conversely, routing general `async_d2h` outputs into an uncounted 256-slot pinned ring wraps around and overwrites live unread `seq_lens_cpu` views, spiking 3-step KL to 14.625 and dropping GSM8K to 93.33%.
+At the router and decode admission boundary, deferring rank selection until prefill launch (`late binding`) with post-forward optimistic-handshake reconciliation clears stale in-flight reservation counts. Partitioning $R_D$ decode ranks into $N_{\text{islands}} = R_D / G_{\text{island}}$ contiguous P2P islands of width $G_{\text{island}}$ and ordering candidate ranks via $\pi(i) = (i \bmod N_{\text{islands}}) \cdot G_{\text{island}} + \lfloor i / N_{\text{islands}} \rfloor$ visits one rank per island before advancing intra-island offsets, yielding `0, 4, 8, 12, 1, 5, ...` at $R_D = 16, G_{\text{island}} = 4$ and `0, 4, 1, 5, 2, 6, 3, 7` on non-square $R_D = 8, G_{\text{island}} = 4$ nodes. Pairing $\pi(i)$ with a rotating tie-break cursor removes the 3x to 4x island-head concentration caused by linear scans over cached load snapshots. Finally, staging CPU sparse-attention seeds through a per-stream 64-slot H2D pinned ring with device-side `loc != 0` remapping achieves 100% non-blocking admission safely. Conversely, routing general `async_d2h` outputs into an uncounted 256-slot pinned ring wraps around and overwrites live unread `seq_lens_cpu` views, spiking 3-step KL to 14.625 and dropping GSM8K to 93.33%.
 
 ## Method and Implementation
 
@@ -83,28 +83,36 @@ import numpy as np
 
 def verify_cp_planar_permutation_invariance(
     x_seq: np.ndarray,
-    w_proj: np.ndarray,
+    w_up: np.ndarray,
+    w_down: np.ndarray,
     *,
     cp_size: int = 8,
+    num_moe_layers: int = 42,
+    num_dense_layers: int = 3,
+    num_linear_attn_layers: int = 34,
 ) -> tuple[float, int]:
-    """Verify `(P X) W^T == P (X W^T)` and return `(max_abs_err, saved_hbm_bytes_per_bucket)`."""
+    """Verify `RS(FFN(P X)) == RS(P FFN(X))` and return `(max_abs_err, saved_hbm_bytes_per_bucket)`."""
     num_tokens, hidden_dim = x_seq.shape
     m_local = num_tokens // cp_size
-    planar_idx = np.array(
+    planar_to_seq = np.array(
         [(t % cp_size) * m_local + (t // cp_size) for t in range(num_tokens)], dtype=np.int64
     )
-    inv_planar_idx = np.argsort(planar_idx)
+    seq_to_planar = np.argsort(planar_to_seq)
 
-    x_planar = x_seq[inv_planar_idx]
-    baseline_out = (x_planar[planar_idx] @ w_proj.T)[inv_planar_idx]
-    planar_out = x_planar @ w_proj.T
-    max_err = float(np.max(np.abs(planar_out - baseline_out)))
+    def _swiglu_ffn(mat: np.ndarray) -> np.ndarray:
+        up = mat @ w_up.T
+        return (up / (1.0 + np.exp(-up))) @ w_down.T
 
-    ffn_bytes = 42 * (2 * (m_local + num_tokens) * hidden_dim) + 3 * (
+    x_planar = x_seq[seq_to_planar]
+    seq_ffn_planar = _swiglu_ffn(x_planar[planar_to_seq])[seq_to_planar]
+    direct_planar = _swiglu_ffn(x_planar)
+    max_err = float(np.max(np.abs(direct_planar - seq_ffn_planar)))
+
+    ffn_bytes = num_moe_layers * (2 * (m_local + num_tokens) * hidden_dim) + num_dense_layers * (
         2 * (m_local + num_tokens) * (hidden_dim + 16)
     )
-    kda_interleave_bytes = 34 * 2 * (num_tokens * hidden_dim * 2)
-    return max_err, ffn_bytes + kda_interleave_bytes
+    linear_attn_bytes = num_linear_attn_layers * 2 * (num_tokens * hidden_dim * 2)
+    return max_err, ffn_bytes + linear_attn_bytes
 
 
 def build_island_interleaved_rank_order(num_ranks: int = 16, island_size: int = 4) -> list[int]:
@@ -144,7 +152,7 @@ Combining planar CP prefill, main-trunk-first graph overlap, saturation-gated do
 | Main-trunk-first `BreakableCudaGraph` shared-expert overlap | Sequential `AllGather` (+28 ms); side-stream `AllGather` (+2.42 GB, +5.48 ms) | -27.4 to -29.8 ms/bucket, 0 B graph-pool bloat | Main-stream `AllGather` (~4 CUs) hides ~100-CU `alt_stream` MLP |
 | Sync-free double-buffered replay + >=15,360 `POST_REPLAY` gate | Sync `load_batch` (866.00 ms); ungated `POST_REPLAY` (c=32 -1.66%) | 18,432 median 859.66 ms, 3,072 219.82 ms, 3,046.75 / 4,768.76 / 6,465.21 tok/s | Overlaps saturated host prep while preserving <15,360 arrival coalescing |
 | BMC-filtered dual-root 4-NIC + 1-queue RDMA pacing | BMC off-by-1 cross-root NICs; 16-queue contention (915.50 ms) | 1-queue 866.08 ms vs 2-queue 866.96 ms vs 16-queue 915.50 ms | 20..35 ms 4-NIC transfer hides inside 860 ms forward with minimum RDMA contention |
-| Island-interleaved late binding + optimistic reconcile + H2D seed ring | Initial c=32/64 TTFT 1,555.91 / 1,867.40 ms; 0% non-blocking H2D | c=32/64 TTFT 912.65 / 1,511.41 -> 913.23 / 1,474.59 ms (-94.59 ms c=64); 100% async H2D (c=64 4,476.05 tok/s, c=128 TPOT 13.30 ms) | Uniform 4-island fan-out, 0 stale optimistic reqs, and `loc != 0` seed remap |
+| Island-interleaved late binding + optimistic reconcile + H2D seed ring | Initial c=32/64 TTFT 1,555.91 / 1,867.40 ms; 0% non-blocking H2D | c=32/64 TTFT drops from 912.65 / 1,511.41 ms to 913.23 / 1,474.59 ms (-94.59 ms at c=64); 100% async H2D (c=64 4,476.05 tok/s, c=128 TPOT 13.30 ms) | Uniform 4-island fan-out, 0 stale optimistic reqs, and `loc != 0` seed remap |
 | Manual 2-stage cross-root `AllGather` or uncounted D2H ring (falsified) | Native 8-GPU ring `AllGather`; dedicated D2H buffers | 2-stage slower by +39.5..44.1 ms; D2H ring wraps (`k3_kl_max` 14.625) | Native pipelined ring beats 2-hop staging; uncounted D2H overwrites live CPU views |
 
 ### Three-Tier Boundary Summary

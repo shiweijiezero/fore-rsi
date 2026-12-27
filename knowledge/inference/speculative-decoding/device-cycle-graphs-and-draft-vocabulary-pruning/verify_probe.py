@@ -60,7 +60,7 @@ def run_falsification_probe() -> None:
     q_pruned = rng.dirichlet(np.ones(48))
     assert np.max(np.abs(verify_pruned_draft_lossless(p_target, q_pruned, vocab_map) - p_target)) < 1e-13
 
-    # 3) Order-preserving 0x7FFFFFFF signed int64 argmax vs 0xFFFFFFFF exponent-bit-30 bug across 2.0
+    # 3) Order-preserving 0x7FFFFFFF signed int64 argmax vs 0xFFFFFFFF sign-bit-31 bug (-0.25 > 2.5)
     logits = np.array([-12.5, -0.25, -0.0, 0.0, 1.5, 2.5, 2.5, 9.75], dtype=np.float32)
     ids = np.array([100, 101, 102, 103, 104, 50, 12, 88], dtype=np.int32)
     keys_ok = pack_order_preserving_f32_argmax_i64(logits, ids, use_buggy_full_xor=False)
@@ -68,9 +68,11 @@ def run_falsification_probe() -> None:
     assert int(ids[int(np.argmax(keys_ok[:7]))]) == 12  # Tie at 2.5 broken to lowest token ID 12!
 
     keys_bug = pack_order_preserving_f32_argmax_i64(
-        np.array([1.5, 2.5], dtype=np.float32), np.array([10, 20], dtype=np.int32), use_buggy_full_xor=True
+        np.array([-0.25, 2.5], dtype=np.float32),
+        np.array([10, 20], dtype=np.int32),
+        use_buggy_full_xor=True,
     )
-    assert keys_bug[0] > keys_bug[1]  # Confirms exponent bit-30 inversion bug across 2.0!
+    assert keys_bug[0] > keys_bug[1]  # 0xFFFFFFFF clears sign bit 31 on -0.25, ranking -0.25 > +2.5!
 
     # 4) Lockstep 4-GPU P2P vs 8-GPU dual-root bridge (33.2 GB/s) & 8-GPU NVSwitch (400 GB/s) crossover
     ok_p2p, lat_p2p4 = evaluate_lockstep_lmhead_gather_us([6, 0, 6, 1], group_size=4)
