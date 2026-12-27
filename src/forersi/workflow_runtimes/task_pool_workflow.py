@@ -283,6 +283,22 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.report_outcome = self.report_outcome or stop_reason
         self.save_checkpoint()
 
+    def clear_collateral_host_stop_state(self) -> None:
+        """Clear collateral teardown errors from `stop_reason` and `report_outcome` on explicit host stop."""
+        if self.standby:
+            return
+        super().clear_collateral_host_stop_state()
+        if not self.report_outcome or self.task.recorded_stop is not None:
+            return
+        from forersi.workflow_runtimes.quota_recovery import is_controlled_operator_stop_reason
+
+        if not is_controlled_operator_stop_reason(
+            self.report_outcome
+        ) and not self.report_outcome.strip().lower().startswith(
+            "workflow paused before completion"
+        ):
+            self.report_outcome = None
+
     async def after_run_teardown(self) -> None:
         """Flush `<session>/report.md` or `<session>/runtime/usage.json` after member sessions close."""
         if self.standby or self.storage_abandoned:

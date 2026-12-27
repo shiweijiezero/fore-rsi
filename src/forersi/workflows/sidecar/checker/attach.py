@@ -640,6 +640,10 @@ class AttachedCheckerSidecar:
                 result: T = await run_fn(checker)
                 return checker, result
             except AgentTransientTurnError as transient_err:
+                if self._is_stopping() or sub_wf.is_operator_host_stopping():
+                    raise asyncio.CancelledError(
+                        "`sidecar-checker` turn interrupted because session is stopping."
+                    ) from None
                 attempts += 1
                 if checker is not None and (
                     checker.agent_runtime.closed or checker.state.is_terminal
@@ -729,6 +733,10 @@ class AttachedCheckerSidecar:
                     raise
                 await sub_wf.record_active_checker_seats()
             except RuntimeError as rt_err:
+                if self._is_stopping() or sub_wf.is_operator_host_stopping():
+                    raise asyncio.CancelledError(
+                        "`sidecar-checker` turn interrupted because session is stopping."
+                    ) from None
                 workflow_stopping = (
                     self.closing or sub_wf.shutting_down or sub_wf.stop_requested.is_set()
                 )

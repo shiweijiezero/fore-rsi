@@ -645,7 +645,7 @@ class BaseWorkflow(ABC):
                 child_workflow.mark_host_cancelled()
 
     def is_operator_host_stopping(self) -> bool:
-        """Return `True` when this host or its enclosing parent is tearing down on explicit operator stop."""
+        """Return `True` when this host or its root/enclosing parent is tearing down on explicit operator stop."""
         if self.host_cancelled:
             return True
         if (
@@ -653,10 +653,25 @@ class BaseWorkflow(ABC):
             and self.enclosing_parent_workflow.is_operator_host_stopping()
         ):
             return True
-        stop_marker = (
-            self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{os.getpid()}"
+        stop_name = f".stop-{os.getpid()}"
+        if (self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / stop_name).is_file():
+            return True
+        from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
+
+        root_dir = resolve_root_owning_session_dir(self.session_directory)
+        return (
+            root_dir != self.session_directory
+            and (root_dir / WorkflowConfig.RUNTIME_DIR_NAME / stop_name).is_file()
         )
-        return stop_marker.is_file()
+
+    def clear_collateral_host_stop_state(self) -> None:
+        """Clear non-operator collateral teardown errors before reports or session records flush."""
+        if self.standby or not self.stop_reason:
+            return
+        from forersi.workflow_runtimes.quota_recovery import is_controlled_operator_stop_reason
+
+        if not is_controlled_operator_stop_reason(self.stop_reason):
+            self.stop_reason = None
 
     def on_turn_fault_pause(self, stop_reason: str) -> None:
         """Persist resumable checkpoint state before closing members when a turn fault pauses execution."""
@@ -702,6 +717,8 @@ class BaseWorkflow(ABC):
                         and not isinstance(error, asyncio.CancelledError)
                     ):
                         self.stop_reason = self.describe_unhandled_failure(error)
+                    if host_stopping and not isinstance(error, asyncio.CancelledError):
+                        raise asyncio.CancelledError() from None
                     raise
                 finally:
                     self.shutting_down = True
@@ -717,29 +734,46 @@ class BaseWorkflow(ABC):
                     await self.close_workflow()
         except BaseException as error:
             host_stopping = self.is_operator_host_stopping()
-            if host_stopping and not self.host_cancelled:
-                self.mark_host_cancelled()
-            self.shutting_down = True
-            if (
-                not self.stop_reason
-                and not host_stopping
-                and not isinstance(error, asyncio.CancelledError)
-            ):
-                self.stop_reason = self.describe_unhandled_failure(error)
-            turn_faults = [] if host_stopping else extract_turn_faults(error)
-            if turn_faults:
+            if host_stopping:
+                if not self.host_cancelled:
+                    self.mark_host_cancelled()
+                self.shutting_down = True
                 failed = False
-                paused_on_fault = True
+                paused_on_fault = False
                 outcome = WorkflowState.STOPPED
-                if not self.stop_reason:
-                    self.stop_reason = str(turn_faults[0])
-                logger.error("Workflow paused on runtime/quota fault: {}", self.stop_reason)
-                self.on_turn_fault_pause(self.stop_reason)
+                if not isinstance(error, asyncio.CancelledError):
+                    logger.debug(
+                        "Suppressed collateral teardown exception during operator host stop: {}",
+                        error,
+                    )
             else:
-                failed = not host_stopping
-                raise
+                self.shutting_down = True
+                if not self.stop_reason and not isinstance(error, asyncio.CancelledError):
+                    self.stop_reason = self.describe_unhandled_failure(error)
+                turn_faults = extract_turn_faults(error)
+                if turn_faults:
+                    failed = False
+                    paused_on_fault = True
+                    outcome = WorkflowState.STOPPED
+                    if not self.stop_reason:
+                        self.stop_reason = str(turn_faults[0])
+                    logger.error("Workflow paused on runtime/quota fault: {}", self.stop_reason)
+                    self.on_turn_fault_pause(self.stop_reason)
+                else:
+                    failed = True
+                    raise
         finally:
             self.shutting_down = True
+            current_task = asyncio.current_task()
+            if current_task is not None and current_task.cancelling() > 0:
+                with suppress(asyncio.CancelledError):
+                    await asyncio.sleep(0)
+            if self.is_operator_host_stopping():
+                if not self.host_cancelled:
+                    self.mark_host_cancelled()
+                self.clear_collateral_host_stop_state()
+                if not self.standby:
+                    outcome = WorkflowState.STOPPED
             self.flush_pending_usage()
             final_paused = (
                 failed
@@ -752,6 +786,7 @@ class BaseWorkflow(ABC):
             if final_paused:
                 self.mark_session_stopping_mode("pause")
                 self.publish_agent_states(paused_all=True)
+            deferred_cancel: asyncio.CancelledError | None = None
             if self.workgroups:
                 results = await asyncio.gather(
                     *(
@@ -762,8 +797,8 @@ class BaseWorkflow(ABC):
                 )
                 for result in results:
                     if isinstance(result, asyncio.CancelledError):
-                        raise result
-                    if isinstance(result, BaseException):
+                        deferred_cancel = deferred_cancel or result
+                    elif isinstance(result, BaseException):
                         logger.warning(
                             "Workgroup member cleanup failed during shutdown: {}", result
                         )
@@ -793,6 +828,10 @@ class BaseWorkflow(ABC):
                     )
                 await self.mount_post_run_transcript_panes(workspace_id, paused=final_paused)
             await self.after_run_teardown()
+            if deferred_cancel is not None and not failed:
+                raise deferred_cancel
+        if current_task is not None and current_task.cancelling() > 0:
+            raise asyncio.CancelledError()
         return outcome or WorkflowState.COMPLETED
 
     async def start_entry_agent(
@@ -2987,10 +3026,16 @@ class BaseWorkflow(ABC):
         enforcement, and publishes `<session>/runtime/subworkflows.json` so `Work progress`
         displays the run directly with 1-click drill-down.
         """
+        if self.is_operator_host_stopping():
+            raise asyncio.CancelledError(
+                "Aborted subworkflow launch because parent host is stopping."
+            )
+
         from forersi.workflow_runtimes.subworkflows import (
             SubworkflowBinding,
             build_subworkflow_result,
             materialize_subworkflow_task,
+            reclaim_disabled_subworkflow_if_empty,
             resolve_resumable_subworkflow_name,
             resolve_subworkflow_target,
             subworkflows_directory,
@@ -3011,6 +3056,9 @@ class BaseWorkflow(ABC):
             resume=resume,
         )
         sub_dir = (sub_root / sub_name).resolve()
+        had_existing_record = (
+            sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        ).is_file()
         digest_file = sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "subworkflow_task.sha256"
         previous_task_digest = (
             digest_file.read_text(encoding="utf-8").strip() if digest_file.is_file() else None
@@ -3049,6 +3097,16 @@ class BaseWorkflow(ABC):
             parent_node_id=clean_node_id,
             override_references=bool(child_config.references),
         )
+        if self.is_operator_host_stopping():
+            runner.workflow.mark_host_cancelled()
+            if not had_existing_record and not runner.record_path.is_file():
+                await reclaim_disabled_subworkflow_if_empty(
+                    self.session_directory,
+                    sub_name,
+                )
+            raise asyncio.CancelledError(
+                f"Aborted subworkflow `{sub_name}` launch because parent host is stopping."
+            )
         child_task_store = getattr(runner.workflow, "task", None)
         if should_resume:
             if isinstance(child_task_store, Task) and child_task_store.recorded_stop is not None:
@@ -3073,6 +3131,17 @@ class BaseWorkflow(ABC):
         runner.workflow.enclosing_parent_workflow = self
         if configure_workflow is not None:
             configure_workflow(runner.workflow)
+        if self.is_operator_host_stopping():
+            runner.workflow.mark_host_cancelled()
+            runner.workflow.enclosing_parent_workflow = None
+            if not had_existing_record and not runner.record_path.is_file():
+                await reclaim_disabled_subworkflow_if_empty(
+                    self.session_directory,
+                    sub_name,
+                )
+            raise asyncio.CancelledError(
+                f"Aborted subworkflow `{sub_name}` launch because parent host is stopping."
+            )
         runner.workflow.parent_usage_listener = self.refresh_from_subworkflow_usage
         runner.workflow.parent_auth_listener = self.set_harness_auth_required
         if not self.storage_abandoned:
@@ -3098,12 +3167,6 @@ class BaseWorkflow(ABC):
         )
         self.active_subworkflows[sub_name] = runner.workflow
         try:
-            if self.is_operator_host_stopping():
-                runner.host_cancelled = True
-                runner.workflow.mark_host_cancelled()
-                raise asyncio.CancelledError(
-                    f"Aborted subworkflow `{sub_name}` launch because parent host is stopping."
-                )
             child_workspace_id = (
                 self.active_workspace_id if self.subworkflow_pane_prefix is None else ""
             )
@@ -3111,17 +3174,31 @@ class BaseWorkflow(ABC):
                 runner.workflow.terminal_session_name = self.terminal_session_name
                 runner.workflow.subworkflow_pane_prefix = sub_name
             final_state = await runner.run(child_workspace_id)
-        except asyncio.CancelledError:
+        except BaseException as error:
             current_task = asyncio.current_task()
-            if self.is_operator_host_stopping() or (
-                current_task is not None and current_task.cancelling() > 0
-            ):
-                runner.host_cancelled = True
-                runner.workflow.mark_host_cancelled()
+            host_stopping = (
+                self.is_operator_host_stopping()
+                or runner.workflow.is_operator_host_stopping()
+                or (
+                    isinstance(error, asyncio.CancelledError)
+                    and current_task is not None
+                    and current_task.cancelling() > 0
+                )
+            )
             if self.storage_abandoned:
                 runner.workflow.storage_abandoned = True
-            final_state = WorkflowState.STOPPED
-            raise
+            if host_stopping:
+                runner.workflow.mark_host_cancelled()
+                runner.workflow.clear_collateral_host_stop_state()
+                final_state = WorkflowState.STOPPED
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                if current_task is not None and current_task.cancelling() > 0:
+                    raise asyncio.CancelledError() from None
+            else:
+                if isinstance(error, asyncio.CancelledError):
+                    final_state = WorkflowState.STOPPED
+                raise
         finally:
             self.active_subworkflows.pop(sub_name, None)
             runner.workflow.enclosing_parent_workflow = None

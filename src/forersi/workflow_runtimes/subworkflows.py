@@ -83,12 +83,15 @@ class AttachedSubworkflowParent(Protocol):
     """Structural parent-workflow lifecycle contract for resident attached subworkflows."""
 
     shutting_down: bool
-    host_cancelled: bool
     stop_requested: asyncio.Event
 
     @property
     def task(self) -> AttachedSubworkflowTaskStore:
         """Return the parent session's `Task` store."""
+        ...
+
+    def is_operator_host_stopping(self) -> bool:
+        """Return `True` when this host or its root parent is tearing down on explicit operator stop."""
         ...
 
 
@@ -98,6 +101,10 @@ class AttachedResidentSubworkflow(Protocol):
     shutting_down: bool
     stop_requested: asyncio.Event
     attached_close_event: asyncio.Event
+
+    def is_operator_host_stopping(self) -> bool:
+        """Return `True` when this subworkflow or its enclosing host is tearing down on operator stop."""
+        ...
 
     def notify_operator_interrupt(self) -> None:
         """Wake the resident loop into natural completion when the parent concludes."""
@@ -430,10 +437,10 @@ async def reclaim_disabled_subworkflow_if_empty(
 
 
 def is_attached_parent_stopping(parent: AttachedSubworkflowParent) -> bool:
-    """Return `True` when `parent` is shutting down, host-cancelled, or stopping on `Task` / UI signal."""
+    """Return `True` when `parent` is shutting down, host-stopping, or stopping on `Task` / UI signal."""
     return bool(
         parent.shutting_down
-        or parent.host_cancelled
+        or parent.is_operator_host_stopping()
         or parent.stop_requested.is_set()
         or parent.task.should_stop
     )
@@ -451,8 +458,10 @@ async def stop_attached_subworkflow_task(
 
     Called by `AttachedCheckerSidecar` and `AttachedKnowledgeLiveSidecar` during normal `close()`,
     role-disable reclamation, and aborted startups. Cancels `runner_task` immediately when the
-    caller task itself is already cancelling (`SIGTERM` / `forersi stop`) or `timeout_seconds <= 0`.
+    caller task is cancelling, the enclosing host is tearing down on explicit operator stop, or
+    `timeout_seconds <= 0`.
     """
+    host_stopping = bool(subworkflow is not None and subworkflow.is_operator_host_stopping())
     if subworkflow is not None:
         subworkflow.attached_close_event.set()
         if completed:
@@ -463,7 +472,7 @@ async def stop_attached_subworkflow_task(
         return
     current = asyncio.current_task()
     caller_cancelling = current is not None and current.cancelling() > 0
-    if (completed or not caller_cancelling) and timeout_seconds > 0.0:
+    if (completed or (not caller_cancelling and not host_stopping)) and timeout_seconds > 0.0:
         with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
             await asyncio.wait_for(
                 asyncio.shield(runner_task) if completed else runner_task,
