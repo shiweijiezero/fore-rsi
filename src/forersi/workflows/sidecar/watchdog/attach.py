@@ -251,6 +251,7 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                 mark_running(running=False)
             if not stop_watcher.done():
                 stop_watcher.cancel()
+            await asyncio.gather(stop_watcher, return_exceptions=True)
             if not run_task.done():
                 await stop_attached_subworkflow_task(
                     mounted[0] if mounted else None,

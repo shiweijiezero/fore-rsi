@@ -346,6 +346,7 @@ class BaseWorkflow(ABC):
         self._saved_tool_calls_warmed = False
         self.shutting_down = False
         self.host_cancelled = False
+        self._primary_settlement: Literal["completed", "paused", "failed"] | None = None
         self.pausing_on_shutdown = False
         self.storage_abandoned = False
         self.stop_reason: str | None = None
@@ -670,9 +671,14 @@ class BaseWorkflow(ABC):
             and (root_dir / WorkflowConfig.RUNTIME_DIR_NAME / stop_name).is_file()
         )
 
+    @property
+    def primary_settlement(self) -> Literal["completed", "paused", "failed"] | None:
+        """Return the terminal primary-execution disposition latched before teardown, if any."""
+        return self._primary_settlement
+
     def clear_collateral_host_stop_state(self) -> None:
         """Clear non-operator collateral teardown errors before reports or session records flush."""
-        if self.standby or not self.stop_reason:
+        if self.standby or self._primary_settlement is not None or not self.stop_reason:
             return
         from forersi.workflow_runtimes.quota_recovery import is_controlled_operator_stop_reason
 
@@ -697,6 +703,8 @@ class BaseWorkflow(ABC):
         outcome: WorkflowState | None = None
         failed = False
         paused_on_fault = False
+        host_stopping_at_primary_exit = False
+        self._primary_settlement = None
         self.pausing_on_shutdown = False
         self.active_workspace_id = workspace_id
         if not self.standby:
@@ -707,29 +715,75 @@ class BaseWorkflow(ABC):
         if self.resume or self.standby:
             with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
                 await self.refresh_member_tool_calls(include_saved=True)
+
+        def _settle_primary_exception(exc: BaseException) -> bool:
+            """Classify `exc` into a resumable turn/quota pause (`True`) or unhandled failure (`False`)."""
+            nonlocal failed, paused_on_fault, outcome
+            if isinstance(exc, asyncio.CancelledError):
+                failed = False
+                return False
+            if not self.stop_reason:
+                self.stop_reason = self.describe_unhandled_failure(exc)
+            turn_faults = extract_turn_faults(exc)
+            if turn_faults:
+                failed = False
+                paused_on_fault = True
+                outcome = WorkflowState.STOPPED
+                self._primary_settlement = "paused"
+                if not self.stop_reason:
+                    self.stop_reason = str(turn_faults[0])
+                logger.error("Workflow paused on runtime/quota fault: {}", self.stop_reason)
+                self.on_turn_fault_pause(self.stop_reason)
+                return True
+            failed = True
+            self._primary_settlement = "failed"
+            self.stop_reason = self.describe_unhandled_failure(exc)
+            return False
+
         try:
             async with self.subflow_tasks:
                 try:
                     outcome = await self.run_workflow(workspace_id)
                 except BaseException as error:
-                    host_stopping = self.is_operator_host_stopping()
-                    if host_stopping and not self.host_cancelled:
-                        self.mark_host_cancelled()
-                    failed = not host_stopping
+                    host_stopping_at_primary_exit = (
+                        self._primary_settlement is None and self.is_operator_host_stopping()
+                    )
+                    if host_stopping_at_primary_exit:
+                        if not self.host_cancelled:
+                            self.mark_host_cancelled()
+                        failed = False
+                        self.shutting_down = True
+                        if not isinstance(error, asyncio.CancelledError):
+                            raise asyncio.CancelledError() from None
+                        raise
                     self.shutting_down = True
-                    if (
-                        not self.stop_reason
-                        and not host_stopping
-                        and not isinstance(error, asyncio.CancelledError)
-                    ):
-                        self.stop_reason = self.describe_unhandled_failure(error)
-                    if host_stopping and not isinstance(error, asyncio.CancelledError):
-                        raise asyncio.CancelledError() from None
+                    _settle_primary_exception(error)
                     raise
+                else:
+                    host_stopping_at_primary_exit = (
+                        self._primary_settlement is None and self.is_operator_host_stopping()
+                    )
+                    if host_stopping_at_primary_exit:
+                        if not self.host_cancelled:
+                            self.mark_host_cancelled()
+                        if not self.standby:
+                            outcome = WorkflowState.STOPPED
+                    elif (
+                        not self.standby
+                        and not self.storage_abandoned
+                        and self._primary_settlement is None
+                    ):
+                        if outcome == WorkflowState.STOPPED or bool(self.stop_reason):
+                            outcome = WorkflowState.STOPPED
+                            self._primary_settlement = "paused"
+                        else:
+                            outcome = WorkflowState.COMPLETED
+                            self._primary_settlement = "completed"
                 finally:
                     self.shutting_down = True
-                    self.pausing_on_shutdown = (
+                    self.pausing_on_shutdown = self._primary_settlement != "completed" and (
                         failed
+                        or paused_on_fault
                         or self.host_cancelled
                         or outcome == WorkflowState.STOPPED
                         or bool(self.stop_reason)
@@ -739,35 +793,46 @@ class BaseWorkflow(ABC):
                         self.publish_agent_states(paused_all=True)
                     await self.close_workflow()
         except BaseException as error:
-            host_stopping = self.is_operator_host_stopping()
-            if host_stopping:
+            self.shutting_down = True
+            if self._primary_settlement == "failed":
+                failed = True
+                raise
+            if self._primary_settlement == "paused":
+                if paused_on_fault or self.is_operator_host_stopping():
+                    if self.is_operator_host_stopping() and not self.host_cancelled:
+                        self.mark_host_cancelled()
+                    failed = False
+                    outcome = WorkflowState.STOPPED
+                elif not _settle_primary_exception(error):
+                    raise
+            elif self._primary_settlement == "completed":
+                if self.is_operator_host_stopping():
+                    if not self.host_cancelled:
+                        self.mark_host_cancelled()
+                    failed = False
+                    outcome = WorkflowState.COMPLETED
+                elif not _settle_primary_exception(error):
+                    raise
+            elif not host_stopping_at_primary_exit and not isinstance(
+                error, asyncio.CancelledError
+            ):
+                if not _settle_primary_exception(error):
+                    raise
+            elif host_stopping_at_primary_exit or self.is_operator_host_stopping():
                 if not self.host_cancelled:
                     self.mark_host_cancelled()
-                self.shutting_down = True
                 failed = False
                 paused_on_fault = False
-                outcome = WorkflowState.STOPPED
+                if not self.standby:
+                    outcome = WorkflowState.STOPPED
                 if not isinstance(error, asyncio.CancelledError):
                     logger.debug(
                         "Suppressed collateral teardown exception during operator host stop: {}",
                         error,
                     )
             else:
-                self.shutting_down = True
-                if not self.stop_reason and not isinstance(error, asyncio.CancelledError):
-                    self.stop_reason = self.describe_unhandled_failure(error)
-                turn_faults = extract_turn_faults(error)
-                if turn_faults:
-                    failed = False
-                    paused_on_fault = True
-                    outcome = WorkflowState.STOPPED
-                    if not self.stop_reason:
-                        self.stop_reason = str(turn_faults[0])
-                    logger.error("Workflow paused on runtime/quota fault: {}", self.stop_reason)
-                    self.on_turn_fault_pause(self.stop_reason)
-                else:
-                    failed = True
-                    raise
+                failed = not isinstance(error, asyncio.CancelledError)
+                raise
         finally:
             self.shutting_down = True
             current_task = asyncio.current_task()
@@ -778,11 +843,12 @@ class BaseWorkflow(ABC):
                 if self.is_operator_host_stopping():
                     if not self.host_cancelled:
                         self.mark_host_cancelled()
-                    self.clear_collateral_host_stop_state()
-                    if not self.standby:
-                        outcome = WorkflowState.STOPPED
+                    if self._primary_settlement is None:
+                        self.clear_collateral_host_stop_state()
+                        if not self.standby:
+                            outcome = WorkflowState.STOPPED
                 self.flush_pending_usage()
-                final_paused = (
+                final_paused = self._primary_settlement != "completed" and (
                     failed
                     or self.host_cancelled
                     or paused_on_fault
@@ -812,11 +878,12 @@ class BaseWorkflow(ABC):
                 if self.is_operator_host_stopping():
                     if not self.host_cancelled:
                         self.mark_host_cancelled()
-                    self.clear_collateral_host_stop_state()
-                    if not self.standby:
-                        outcome = WorkflowState.STOPPED
-                        final_paused = True
-                        self.pausing_on_shutdown = True
+                    if self._primary_settlement is None:
+                        self.clear_collateral_host_stop_state()
+                        if not self.standby:
+                            outcome = WorkflowState.STOPPED
+                            final_paused = True
+                            self.pausing_on_shutdown = True
                 if not final_paused and not self.standby and not self.storage_abandoned:
                     self.publish_agent_states(completed_all=True)
                 if not self.standby and not self.storage_abandoned:
@@ -856,11 +923,14 @@ class BaseWorkflow(ABC):
                     task_was_cancelling = True
                     if self.is_operator_host_stopping() and not self.host_cancelled:
                         self.mark_host_cancelled()
+                    if self._primary_settlement is None and self.host_cancelled:
                         self.clear_collateral_host_stop_state()
             deferred_cancel = await teardown_task
-            if deferred_cancel is not None and not failed:
+            if deferred_cancel is not None and not failed and self._primary_settlement is None:
                 raise deferred_cancel
-        if task_was_cancelling or (current_task is not None and current_task.cancelling() > 0):
+        if current_task is not None and current_task.cancelling() > 0:
+            raise asyncio.CancelledError()
+        if task_was_cancelling and self._primary_settlement is None:
             raise asyncio.CancelledError()
         return outcome or WorkflowState.COMPLETED
 
@@ -3208,6 +3278,7 @@ class BaseWorkflow(ABC):
             final_state = await runner.run(child_workspace_id)
         except BaseException as error:
             current_task = asyncio.current_task()
+            child_settlement = runner.workflow.primary_settlement
             host_stopping = (
                 self.is_operator_host_stopping()
                 or runner.workflow.is_operator_host_stopping()
@@ -3219,7 +3290,20 @@ class BaseWorkflow(ABC):
             )
             if self.storage_abandoned:
                 runner.workflow.storage_abandoned = True
-            if host_stopping:
+            if child_settlement == "failed":
+                final_state = WorkflowState.FAILED
+                raise
+            if child_settlement in ("completed", "paused"):
+                final_state = (
+                    WorkflowState.COMPLETED
+                    if child_settlement == "completed"
+                    else WorkflowState.STOPPED
+                )
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                if current_task is not None and current_task.cancelling() > 0:
+                    raise asyncio.CancelledError() from None
+            elif host_stopping:
                 runner.workflow.mark_host_cancelled()
                 runner.workflow.clear_collateral_host_stop_state()
                 final_state = WorkflowState.STOPPED

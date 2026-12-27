@@ -285,10 +285,14 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     def clear_collateral_host_stop_state(self) -> None:
         """Clear collateral teardown errors from `stop_reason` and `report_outcome` on explicit host stop."""
-        if self.standby:
+        if (
+            self.standby
+            or self._primary_settlement is not None
+            or self.task.recorded_stop is not None
+        ):
             return
         super().clear_collateral_host_stop_state()
-        if not self.report_outcome or self.task.recorded_stop is not None:
+        if not self.report_outcome:
             return
         from forersi.workflow_runtimes.quota_recovery import is_controlled_operator_stop_reason
 
@@ -1556,6 +1560,8 @@ class TaskPoolWorkflow(BaseWorkflow):
             )
             self.operator_pause_reason = self.stop_reason
             self.report_outcome = self.stop_reason
+            if not self.is_operator_host_stopping() and self._primary_settlement is None:
+                self._primary_settlement = "paused"
             self.shutting_down = True
             self.task.close_submissions()
             self.stop_requested.set()

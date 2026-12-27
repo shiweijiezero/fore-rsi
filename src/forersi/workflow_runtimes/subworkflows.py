@@ -471,26 +471,40 @@ async def stop_attached_subworkflow_task(
             subworkflow.notify_operator_interrupt()
         else:
             subworkflow.request_operator_stop(reason)
-    if runner_task is None or runner_task.done():
+    if runner_task is None:
+        return
+    if runner_task.done():
+        if not runner_task.cancelled():
+            _ = runner_task.exception()
         return
     current = asyncio.current_task()
-    caller_cancelling = current is not None and current.cancelling() > 0
+    initial_cancelling = current.cancelling() if current is not None else 0
+    caller_cancelling = initial_cancelling > 0
+    caller_cancelled_during_stop = False
     if (completed or (not caller_cancelling and not host_stopping)) and timeout_seconds > 0.0:
-        with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
+        try:
             await asyncio.wait_for(
                 asyncio.shield(runner_task) if completed else runner_task,
                 timeout=timeout_seconds,
             )
+        except asyncio.CancelledError:
+            if current is not None and current.cancelling() > initial_cancelling:
+                caller_cancelled_during_stop = True
+        except (TimeoutError, Exception, BaseExceptionGroup):
+            pass
     if not runner_task.done():
         runner_task.cancel()
-        caller_cancelled_during_drain = False
         while not runner_task.done():
             try:
                 await asyncio.wait((runner_task,))
             except asyncio.CancelledError:
-                caller_cancelled_during_drain = True
-        if caller_cancelled_during_drain:
-            raise asyncio.CancelledError()
+                caller_cancelled_during_stop = True
+    if runner_task.done() and not runner_task.cancelled():
+        _ = runner_task.exception()
+    if caller_cancelled_during_stop or (
+        current is not None and current.cancelling() > initial_cancelling
+    ):
+        raise asyncio.CancelledError()
 
 
 async def await_attached_subworkflow_startup[SubworkflowT: _AttachedResidentSubworkflow](
