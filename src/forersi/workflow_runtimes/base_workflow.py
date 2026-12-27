@@ -344,6 +344,7 @@ class BaseWorkflow(ABC):
         self.member_tool_call_counts: dict[str, int] = self._load_persisted_member_tool_calls()
         self._saved_tool_calls_warmed = False
         self.shutting_down = False
+        self.host_cancelled = False
         self.pausing_on_shutdown = False
         self.storage_abandoned = False
         self.stop_reason: str | None = None
@@ -631,6 +632,32 @@ class BaseWorkflow(ABC):
     async def close_workflow(self) -> None:
         """Optional hook invoked as `run_workflow` exits, before awaiting `subflow_tasks`."""
 
+    def notify_host_cancellation(self) -> None:
+        """Wake workflow event loops immediately when the host receives `.stop-<pid>` or `SIGTERM`."""
+
+    def mark_host_cancelled(self) -> None:
+        """Latch explicit operator/host cancellation and cascade it to active in-process subworkflows."""
+        self.host_cancelled = True
+        self.shutting_down = True
+        self.notify_host_cancellation()
+        for child_workflow in tuple(self.active_subworkflows.values()):
+            if not child_workflow.host_cancelled:
+                child_workflow.mark_host_cancelled()
+
+    def is_operator_host_stopping(self) -> bool:
+        """Return `True` when this host or its enclosing parent is tearing down on explicit operator stop."""
+        if self.host_cancelled:
+            return True
+        if (
+            self.enclosing_parent_workflow is not None
+            and self.enclosing_parent_workflow.is_operator_host_stopping()
+        ):
+            return True
+        stop_marker = (
+            self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{os.getpid()}"
+        )
+        return stop_marker.is_file()
+
     def on_turn_fault_pause(self, stop_reason: str) -> None:
         """Persist resumable checkpoint state before closing members when a turn fault pauses execution."""
         _ = stop_reason
@@ -664,25 +691,42 @@ class BaseWorkflow(ABC):
                 try:
                     outcome = await self.run_workflow(workspace_id)
                 except BaseException as error:
-                    failed = True
+                    host_stopping = self.is_operator_host_stopping()
+                    if host_stopping and not self.host_cancelled:
+                        self.mark_host_cancelled()
+                    failed = not host_stopping
                     self.shutting_down = True
-                    if not self.stop_reason and not isinstance(error, asyncio.CancelledError):
+                    if (
+                        not self.stop_reason
+                        and not host_stopping
+                        and not isinstance(error, asyncio.CancelledError)
+                    ):
                         self.stop_reason = self.describe_unhandled_failure(error)
                     raise
                 finally:
                     self.shutting_down = True
                     self.pausing_on_shutdown = (
-                        failed or outcome == WorkflowState.STOPPED or bool(self.stop_reason)
+                        failed
+                        or self.host_cancelled
+                        or outcome == WorkflowState.STOPPED
+                        or bool(self.stop_reason)
                     )
                     if self.pausing_on_shutdown:
                         self.mark_session_stopping_mode("pause")
                         self.publish_agent_states(paused_all=True)
                     await self.close_workflow()
         except BaseException as error:
+            host_stopping = self.is_operator_host_stopping()
+            if host_stopping and not self.host_cancelled:
+                self.mark_host_cancelled()
             self.shutting_down = True
-            if not self.stop_reason and not isinstance(error, asyncio.CancelledError):
+            if (
+                not self.stop_reason
+                and not host_stopping
+                and not isinstance(error, asyncio.CancelledError)
+            ):
                 self.stop_reason = self.describe_unhandled_failure(error)
-            turn_faults = extract_turn_faults(error)
+            turn_faults = [] if host_stopping else extract_turn_faults(error)
             if turn_faults:
                 failed = False
                 paused_on_fault = True
@@ -692,13 +736,14 @@ class BaseWorkflow(ABC):
                 logger.error("Workflow paused on runtime/quota fault: {}", self.stop_reason)
                 self.on_turn_fault_pause(self.stop_reason)
             else:
-                failed = True
+                failed = not host_stopping
                 raise
         finally:
             self.shutting_down = True
             self.flush_pending_usage()
             final_paused = (
                 failed
+                or self.host_cancelled
                 or paused_on_fault
                 or outcome == WorkflowState.STOPPED
                 or bool(self.stop_reason)
@@ -3053,6 +3098,12 @@ class BaseWorkflow(ABC):
         )
         self.active_subworkflows[sub_name] = runner.workflow
         try:
+            if self.is_operator_host_stopping():
+                runner.host_cancelled = True
+                runner.workflow.mark_host_cancelled()
+                raise asyncio.CancelledError(
+                    f"Aborted subworkflow `{sub_name}` launch because parent host is stopping."
+                )
             child_workspace_id = (
                 self.active_workspace_id if self.subworkflow_pane_prefix is None else ""
             )
@@ -3061,6 +3112,12 @@ class BaseWorkflow(ABC):
                 runner.workflow.subworkflow_pane_prefix = sub_name
             final_state = await runner.run(child_workspace_id)
         except asyncio.CancelledError:
+            current_task = asyncio.current_task()
+            if self.is_operator_host_stopping() or (
+                current_task is not None and current_task.cancelling() > 0
+            ):
+                runner.host_cancelled = True
+                runner.workflow.mark_host_cancelled()
             if self.storage_abandoned:
                 runner.workflow.storage_abandoned = True
             final_state = WorkflowState.STOPPED

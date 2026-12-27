@@ -31,7 +31,10 @@ from forersi.workflow_runtimes.seat_roster import (
 )
 from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import (
+    await_attached_subworkflow_startup,
+    is_attached_parent_stopping,
     reclaim_disabled_subworkflow_if_empty,
+    stop_attached_subworkflow_task,
     subworkflows_directory,
 )
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
@@ -101,6 +104,15 @@ class AttachedCheckerSidecar:
         self.verification_seq = 0
         self.fast_approval_streak = 0
         self.closing = False
+        self._closing_event = asyncio.Event()
+
+    def _is_stopping(self) -> bool:
+        """Return `True` when this sidecar or `self.parent` is shutting down or stopping."""
+        return (
+            self.closing
+            or self._closing_event.is_set()
+            or is_attached_parent_stopping(self.parent)
+        )
 
     # ------------------------------------------------------------------
     # Primary public review and shutdown entry points
@@ -199,19 +211,15 @@ class AttachedCheckerSidecar:
     async def close(self, *, completed: bool = False) -> None:
         """Shut down the resident `SidecarCheckerWorkflow` cleanly when parent exits."""
         self.closing = True
-        sub_wf = self.subworkflow
-        if sub_wf is not None:
-            sub_wf.attached_close_event.set()
-            if completed:
-                sub_wf.notify_operator_interrupt()
-            else:
-                sub_wf.request_operator_stop("Parent session closing")
-        if self.runner_task is not None and not self.runner_task.done():
-            with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
-                await asyncio.wait_for(self.runner_task, timeout=10.0)
-            if not self.runner_task.done():
-                self.runner_task.cancel()
-                await asyncio.gather(self.runner_task, return_exceptions=True)
+        self._closing_event.set()
+        async with self.pool_condition:
+            self.pool_condition.notify_all()
+        await stop_attached_subworkflow_task(
+            self.subworkflow,
+            self.runner_task,
+            reason="Parent session closing",
+            completed=completed,
+        )
         self.runner_task = None
         self.subworkflow = None
 
@@ -243,13 +251,7 @@ class AttachedCheckerSidecar:
         left sidebar without spawning any LLM CLI process until a blind review is requested.
         """
         active_rev = revision or self.parent.task.current_task
-        if (
-            active_rev is None
-            or self.closing
-            or self.parent.shutting_down
-            or self.parent.stop_requested.is_set()
-            or self.parent.task.should_stop
-        ):
+        if active_rev is None or self._is_stopping():
             return None
         submission = build_checker_sidecar_submission(self.parent, active_rev)
         if not any(
@@ -262,7 +264,13 @@ class AttachedCheckerSidecar:
                     reason="Checker role disabled on parent session"
                 )
             return None
-        return await self.ensure_started()
+        try:
+            return await self.ensure_started()
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() == 0 and self._is_stopping():
+                return None
+            raise
 
     async def _stop_and_reclaim_if_disabled(self, *, reason: str) -> None:
         """Stop an idle attached `SidecarCheckerWorkflow` on zero quota and reclaim empty shells."""
@@ -270,17 +278,11 @@ class AttachedCheckerSidecar:
             async with self.pool_condition:
                 if self.busy_checkers or self._unconstructed_spawns > 0:
                     return
-            sub_wf = self.subworkflow
-            runner_task = self.runner_task
-            if sub_wf is not None:
-                sub_wf.attached_close_event.set()
-                sub_wf.request_operator_stop(reason)
-            if runner_task is not None and not runner_task.done():
-                with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
-                    await asyncio.wait_for(runner_task, timeout=10.0)
-                if not runner_task.done():
-                    runner_task.cancel()
-                    await asyncio.gather(runner_task, return_exceptions=True)
+            await stop_attached_subworkflow_task(
+                self.subworkflow,
+                self.runner_task,
+                reason=reason,
+            )
             self.runner_task = None
             self.subworkflow = None
             self.synced_revision_number = -1
@@ -297,6 +299,10 @@ class AttachedCheckerSidecar:
     async def ensure_started(self) -> SidecarCheckerWorkflow:
         """Start or reuse `<session>/subworkflows/sidecar-checker/` at 0 idle LLM tokens."""
         async with self.start_lock:
+            if self._is_stopping():
+                raise asyncio.CancelledError(
+                    "Aborted `sidecar-checker` startup because parent session is stopping."
+                )
             revision = self.parent.task.current_task
             if revision is None:
                 raise RuntimeError("Cannot start `sidecar-checker` before a TaskRevision exists.")
@@ -309,13 +315,14 @@ class AttachedCheckerSidecar:
                 await self.sync_with_parent(revision)
                 return self.subworkflow
 
-            self.closing = False
             submission = build_checker_sidecar_submission(self.parent, revision)
             prompts_dirs = self.resolve_parent_prompts()
+            ready_event = asyncio.Event()
 
             def configure(sub_base: BaseWorkflow) -> None:
                 assert isinstance(sub_base, SidecarCheckerWorkflow)
                 sub_base.attached_parent = self.parent
+                sub_base.attached_ready = ready_event
                 sub_base.cached_standby_targets = self.parent.cached_standby_targets
                 sub_base.parent_prompts_dirs = prompts_dirs
                 self.subworkflow = sub_base
@@ -326,7 +333,7 @@ class AttachedCheckerSidecar:
                 / WorkflowConfig.RUNTIME_DIR_NAME
                 / WorkflowConfig.SESSION_RECORD_NAME
             )
-            self.runner_task = asyncio.create_task(
+            runner_task = asyncio.create_task(
                 self.parent.run_subworkflow(
                     SidecarCheckerWorkflow,
                     task=submission,
@@ -335,26 +342,29 @@ class AttachedCheckerSidecar:
                     configure_workflow=configure,
                 )
             )
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + 30.0
-            while True:
-                if self.subworkflow is not None and self.subworkflow.attached_ready.is_set():
-                    break
-                if self.runner_task.done():
-                    self.runner_task.result()
-                    raise RuntimeError("`sidecar-checker` exited before becoming ready.")
-                if loop.time() >= deadline:
-                    raise TimeoutError("Timed out waiting for `sidecar-checker` startup.")
-                await asyncio.sleep(0.02)
+            self.runner_task = runner_task
+            try:
+                started_subworkflow = await await_attached_subworkflow_startup(
+                    sidecar_name=ATTACHED_SIDECAR_NAME,
+                    parent=self.parent,
+                    runner_task=runner_task,
+                    ready_event=ready_event,
+                    closing_event=self._closing_event,
+                    subworkflow_getter=lambda: self.subworkflow,
+                )
+            except BaseException:
+                if self.runner_task is runner_task:
+                    self.runner_task = None
+                    self.subworkflow = None
+                raise
 
-            assert self.subworkflow is not None
             self.synced_revision_number = revision.revision_number
             self.synced_checker_allocations = tuple(
                 submission.agent_team.roles.get(CheckerAgent.role_name, ())
             )
             self.synced_prompts_dirs = prompts_dirs
             await self.sync_with_parent(revision)
-            return self.subworkflow
+            return started_subworkflow
 
     async def sync_with_parent(self, revision: TaskRevision | None = None) -> None:
         """Synchronize `TaskRevision`, role quotas, model exhaustion, and overlay prompts."""
@@ -442,10 +452,18 @@ class AttachedCheckerSidecar:
 
         group = sub_wf.workgroups.ensure(sub_wf.checker_workgroup_name)
         while True:
+            if self._is_stopping() or sub_wf.shutting_down or sub_wf.stop_requested.is_set():
+                raise asyncio.CancelledError(
+                    "`sidecar-checker` is stopping while acquiring a Checker seat."
+                )
             await group.reactivate_members(sub_wf)
             await self._retire_over_quota_idle_checkers(sub_wf, group)
             evict_same_family: CheckerAgent | None = None
             async with self.pool_condition:
+                if self._is_stopping() or sub_wf.shutting_down or sub_wf.stop_requested.is_set():
+                    raise asyncio.CancelledError(
+                        "`sidecar-checker` is stopping while acquiring a Checker seat."
+                    )
                 candidates = [
                     m
                     for m in group.members_of_role(CheckerAgent)

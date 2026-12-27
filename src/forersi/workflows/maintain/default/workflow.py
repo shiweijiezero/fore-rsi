@@ -139,8 +139,7 @@ class ForersiMaintainWorkflow(
             for bg_task in (watchdog_task, knowledge_task):
                 if not bg_task.done():
                     bg_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await bg_task
+            await asyncio.gather(watchdog_task, knowledge_task, return_exceptions=True)
 
     async def close_workflow(self) -> None:
         """Wake and close attached `Watchdog` and `Knowledge` sidecars before releasing workflow resources."""

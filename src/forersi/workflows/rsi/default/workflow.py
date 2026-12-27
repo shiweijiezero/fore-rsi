@@ -193,8 +193,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             for bg_task in (watchdog_task, knowledge_task):
                 if not bg_task.done():
                     bg_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await bg_task
+            await asyncio.gather(watchdog_task, knowledge_task, return_exceptions=True)
 
     async def after_lead_subflow(self) -> None:
         """Pause or stop managed detached inner sessions on exit and write graduation handoff."""

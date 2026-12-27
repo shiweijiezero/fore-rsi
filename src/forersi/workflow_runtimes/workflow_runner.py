@@ -311,19 +311,29 @@ class WorkflowRunner:
                     on_started()
                 outcome = await self.run_supervised_workflow(workspace_id, process, stop_request)
         except BaseException as error:
-            if isinstance(error, asyncio.CancelledError):
-                self.host_cancelled = True
+            if (
+                self.host_cancelled
+                or isinstance(error, asyncio.CancelledError)
+                or stop_request.is_file()
+            ):
+                self._latch_host_cancellation()
             # Invariant: never recreate `runtime/workflow.json` if the session directory was deleted
             # or superseded by another host while this process was shutting down.
             if not self.workflow.storage_abandoned and self.record_path.is_file():
                 if self.workflow.standby and self.prior_state is not None:
                     self.write_session_record(self.prior_state, None)
-                elif isinstance(error, asyncio.CancelledError):
+                elif self.host_cancelled:
+                    self._clear_collateral_host_stop_reason()
                     self.write_session_record(WorkflowState.STOPPED, process)
                 else:
                     self.write_session_record(WorkflowState.FAILED, process)
             raise
         else:
+            if stop_request.is_file():
+                self._latch_host_cancellation()
+            if self.host_cancelled and not self.workflow.standby:
+                self._clear_collateral_host_stop_reason()
+                outcome = WorkflowState.STOPPED
             can_persist = not self.workflow.storage_abandoned and self.record_path.is_file()
             if self.workflow.standby and self.prior_state is not None:
                 if can_persist:
@@ -1606,6 +1616,20 @@ class WorkflowRunner:
             except (OSError, ValueError):
                 continue
 
+    def _latch_host_cancellation(self) -> None:
+        """Mark this runner and its workflow hierarchy as tearing down on explicit host stop."""
+        self.host_cancelled = True
+        self.workflow.mark_host_cancelled()
+
+    def _clear_collateral_host_stop_reason(self) -> None:
+        """Clear non-operator teardown exceptions so explicit `forersi stop` never saves fault alerts."""
+        if self.workflow.standby or not self.workflow.stop_reason:
+            return
+        from forersi.workflow_runtimes.quota_recovery import is_controlled_operator_stop_reason
+
+        if not is_controlled_operator_stop_reason(self.workflow.stop_reason):
+            self.workflow.stop_reason = None
+
     async def run_supervised_workflow(
         self,
         workspace_id: str,
@@ -1626,7 +1650,8 @@ class WorkflowRunner:
                 ownership_deadline = monotonic() + 2.0
                 while True:
                     await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
-                    if os.name == "nt" and stop_request.exists():
+                    if stop_request.is_file():
+                        self._latch_host_cancellation()
                         if not workflow.cancelling():
                             workflow.cancel()
                         return
@@ -1652,7 +1677,7 @@ class WorkflowRunner:
                             host_pid,
                             self.session_name,
                         )
-                        self.workflow.shutting_down = True
+                        self._latch_host_cancellation()
                         if not workflow.cancelling():
                             workflow.cancel()
                         return
@@ -1662,10 +1687,26 @@ class WorkflowRunner:
             watcher = tasks.create_task(watch_host_lifecycle())
             try:
                 await asyncio.wait((workflow,))
+            except asyncio.CancelledError:
+                workflow_failed_on_its_own = (
+                    workflow.done()
+                    and not workflow.cancelled()
+                    and workflow.exception() is not None
+                )
+                current_task = asyncio.current_task()
+                if stop_request.is_file() or (
+                    not workflow_failed_on_its_own
+                    and current_task is not None
+                    and current_task.cancelling() > 0
+                ):
+                    self._latch_host_cancellation()
+                if not workflow.done() and not workflow.cancelling():
+                    workflow.cancel()
+                raise
             finally:
                 watcher.cancel()
-        if workflow.cancelled():
-            self.host_cancelled = True
+        if workflow.cancelled() or stop_request.is_file():
+            self._latch_host_cancellation()
             return WorkflowState.STOPPED
         return workflow.result()
 

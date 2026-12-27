@@ -1155,6 +1155,14 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.after_operator_stop(finish_task=finish_task)
         return mode
 
+    def notify_host_cancellation(self) -> None:
+        """Wake active pool, sidecar, and Coordinator waiters immediately on host cancellation."""
+        self.task.close_submissions()
+        self.stop_requested.set()
+        self.coordinator_wake_event.set()
+        self.active_event.set()
+        self.report_requested.set()
+
     async def close_workflow(self) -> None:
         """Close `Task` submission intake, drain single-flight workspace reclamation, and wake monitors."""
         self.task.close_submissions()

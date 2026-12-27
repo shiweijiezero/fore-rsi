@@ -16,7 +16,9 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.subworkflows import (
+    is_attached_parent_stopping,
     reclaim_disabled_subworkflow_if_empty,
+    stop_attached_subworkflow_task,
     subworkflows_directory,
 )
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
@@ -120,11 +122,7 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             +-> [Watchdog quota >= 1] --> parent.run_subworkflow(SidecarWatchdogWorkflow)
                                               --> stop cleanly on parent stop or await quota change
     """
-    while (
-        not parent.shutting_down
-        and not parent.task.should_stop
-        and not parent.stop_requested.is_set()
-    ):
+    while not is_attached_parent_stopping(parent):
         revision = parent.task.current_task
         submission = (
             build_watchdog_sidecar_submission(parent, revision) if revision is not None else None
@@ -194,20 +192,19 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if stop_watcher in done and not run_task.done():
-                parent_completed = parent.is_concluding_as_completed()
-                _signal_mounted_watchdog_stop(mounted, completed=parent_completed)
-                await (asyncio.shield(run_task) if parent_completed else run_task)
+                await stop_attached_subworkflow_task(
+                    mounted[0] if mounted else None,
+                    run_task,
+                    reason="Parent session stopping",
+                    completed=parent.is_concluding_as_completed(),
+                )
             elif run_task in done:
                 try:
                     await run_task
                 except Exception as sidecar_err:
                     if callable(mark_running):
                         mark_running(running=False)
-                    if (
-                        parent.shutting_down
-                        or parent.task.should_stop
-                        or parent.stop_requested.is_set()
-                    ):
+                    if is_attached_parent_stopping(parent):
                         return
                     logger.warning(
                         "Attached sidecar-watchdog exited with fault ({}); cooling down 30s without interrupting parent workers.",
@@ -225,12 +222,7 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                 if callable(mark_running):
                     mark_running(running=False)
                 disabled_by_parent = bool(mounted and mounted[0].attached_close_event.is_set())
-                if (
-                    disabled_by_parent
-                    and not parent.shutting_down
-                    and not parent.task.should_stop
-                    and not parent.stop_requested.is_set()
-                ):
+                if disabled_by_parent and not is_attached_parent_stopping(parent):
                     await reclaim_disabled_subworkflow_if_empty(
                         parent.session_directory,
                         ATTACHED_WATCHDOG_SIDECAR_NAME,
@@ -239,19 +231,20 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                         ),
                     )
                     continue
-                if not parent.shutting_down and not parent.task.should_stop:
+                if not is_attached_parent_stopping(parent):
                     await parent.wait_for_first_signal(
                         parent.agent_scheduler.quota_changed.wait(),
                         parent.stop_requested.wait(),
                         parent.task.wait_for_stop(),
                     )
         except asyncio.CancelledError:
-            parent_completed = parent.is_concluding_as_completed()
             if not run_task.done():
-                _signal_mounted_watchdog_stop(mounted, completed=parent_completed)
-                if parent_completed:
-                    with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
-                        await asyncio.wait_for(asyncio.shield(run_task), timeout=10.0)
+                await stop_attached_subworkflow_task(
+                    mounted[0] if mounted else None,
+                    run_task,
+                    reason="Parent session stopping",
+                    completed=parent.is_concluding_as_completed(),
+                )
             raise
         finally:
             if callable(mark_running):
@@ -259,26 +252,13 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             if not stop_watcher.done():
                 stop_watcher.cancel()
             if not run_task.done():
-                _signal_mounted_watchdog_stop(
-                    mounted, completed=parent.is_concluding_as_completed()
+                await stop_attached_subworkflow_task(
+                    mounted[0] if mounted else None,
+                    run_task,
+                    reason="Parent session stopping",
+                    completed=parent.is_concluding_as_completed(),
+                    timeout_seconds=0.0,
                 )
-                run_task.cancel()
-                await asyncio.gather(run_task, return_exceptions=True)
-
-
-def _signal_mounted_watchdog_stop(
-    mounted: Sequence[SidecarWatchdogWorkflow],
-    *,
-    completed: bool,
-) -> None:
-    """Wake an attached `SidecarWatchdogWorkflow` into natural completion or operator pause."""
-    if not mounted:
-        return
-    mounted[0].attached_close_event.set()
-    if completed:
-        mounted[0].notify_operator_interrupt()
-    else:
-        mounted[0].request_operator_stop("Parent session stopping")
 
 
 def build_watchdog_sidecar_submission(

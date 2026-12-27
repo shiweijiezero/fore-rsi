@@ -415,15 +415,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self._active_pool_workspace_id = workspace_id
         self._pool_tasks.clear()
         self._pool_tasks_changed.clear()
-        self.ensure_worker_pool_capacity()
-        self.publish_agent_states()
-        await sync_workflow_sidebar_panes(self)
-        await self.checker_sidecar.ensure_ready_if_enabled(revision)
-        self.spawn_pool_worker_task(run_attached_watchdog_sidecar(self))
-        self.spawn_pool_worker_task(self.knowledge_live_sidecar.run())
-        for extra_coro in self.extra_subflow_workers(workspace_id, revision):
-            self.spawn_pool_worker_task(extra_coro)
-
         stop_waiter = asyncio.create_task(
             self.wait_for_first_signal(
                 self.task.wait_for_stop(),
@@ -431,7 +422,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             )
         )
         try:
-            while not stop_waiter.done() and self._pool_tasks:
+            self.ensure_worker_pool_capacity()
+            self.publish_agent_states()
+            await sync_workflow_sidebar_panes(self)
+            await self.checker_sidecar.ensure_ready_if_enabled(revision)
+            if not self.should_stop_execution():
+                self.spawn_pool_worker_task(run_attached_watchdog_sidecar(self))
+                self.spawn_pool_worker_task(self.knowledge_live_sidecar.run())
+                for extra_coro in self.extra_subflow_workers(workspace_id, revision):
+                    self.spawn_pool_worker_task(extra_coro)
+
+            while not stop_waiter.done() and not self.should_stop_execution() and self._pool_tasks:
                 self._pool_tasks_changed.clear()
                 change_waiter = asyncio.create_task(self._pool_tasks_changed.wait())
                 try:
@@ -573,7 +574,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return WorkflowState.STOPPED if task_stop.cause == "operator" else None
 
     async def close_workflow(self) -> None:
-        """Close `Task` submission intake, wake pool monitors, and drain overlay/hook tasks."""
+        """Close `Task` submission intake, wake pool monitors, and drain sidecars/overlay/hook tasks."""
+        self.watchdog_wake.set()
+        await self.knowledge_live_sidecar.close()
+        await self.checker_sidecar.close()
         await super().close_workflow()
         if self.overlay_resync_task is not None and not self.overlay_resync_task.done():
             self.overlay_resync_task.cancel()
