@@ -144,7 +144,6 @@ class TeamContextCard:
 
     column: Literal["upstream", "downstream"]
     group_title: str
-    card_id: str
     title: str
     header_left: str = ""
     header_right: str = ""
@@ -822,7 +821,6 @@ class SidecarGraphPollCache:
             TeamContextCard(
                 column="upstream",
                 group_title="Upstream input",
-                card_id="kb-upstream",
                 title=src_title,
                 header_left=src_header_left,
                 header_right=src_header_right,
@@ -835,7 +833,6 @@ class SidecarGraphPollCache:
             TeamContextCard(
                 column="downstream",
                 group_title="Verification & cards",
-                card_id="kb-downstream",
                 title=out_title,
                 header_left="✓ Checker" if card_nodes else translate("Knowledge", language),
                 header_right=out_header_right,
@@ -1119,7 +1116,6 @@ class SidecarGraphPollCache:
             TeamContextCard(
                 column="upstream",
                 group_title="Pending review queue",
-                card_id="chk-queue",
                 title=target_name or translate("Candidate queue", language),
                 header_left=translate("Node verification", language),
                 header_right=(
@@ -1141,7 +1137,6 @@ class SidecarGraphPollCache:
                 TeamContextCard(
                     column="upstream",
                     group_title="Pending review queue",
-                    card_id="chk-kb-queue",
                     title="本场九小节知识校验" if is_zh else "9-section knowledge review",
                     header_left=translate("Knowledge", language),
                     header_right=f"{len(session_kb)} 篇" if is_zh else f"{len(session_kb)} cards",
@@ -1165,7 +1160,6 @@ class SidecarGraphPollCache:
                 TeamContextCard(
                     column="downstream",
                     group_title="Verification & cards",
-                    card_id="chk-standalone-reports",
                     title="独立盲审裁决报告" if is_zh else "Blind verification reports",
                     header_left=translate("Review report", language),
                     header_right=f"#{latest_verif}",
@@ -1360,7 +1354,7 @@ class SidecarGraphPollCache:
             else (
                 f"干预 {interv_count}/{len(audit_nodes)}"
                 if is_zh
-                else f"{interv_count}/{len(audit_nodes)} active"
+                else f"act {interv_count}/{len(audit_nodes)}"
             )
         )
 
@@ -1368,7 +1362,6 @@ class SidecarGraphPollCache:
             TeamContextCard(
                 column="downstream",
                 group_title="Monitored target session",
-                card_id="wd-target-frontier",
                 title=pulse_title,
                 header_left=translate("Frontier & seats", language),
                 header_right=f"#{latest_num}" if latest_num > 0 else "",
@@ -1380,7 +1373,6 @@ class SidecarGraphPollCache:
             TeamContextCard(
                 column="downstream",
                 group_title="Monitored target session",
-                card_id="wd-target-queue",
                 title=(
                     ", ".join(lease_units[:1])
                     if lease_units
@@ -1401,7 +1393,6 @@ class SidecarGraphPollCache:
             TeamContextCard(
                 column="downstream",
                 group_title="Monitored target session",
-                card_id="wd-target-cadence",
                 title=(
                     audit_nodes[-1].headline
                     if audit_nodes

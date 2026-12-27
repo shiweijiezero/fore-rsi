@@ -30,6 +30,10 @@ from textual.geometry import Offset, Region
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
+from forersi.agent_runtimes.base_runtime import (
+    PAUSED_PANE_STATES,
+    TERMINAL_PANE_STATES,
+)
 from forersi.agent_runtimes.usage_store import (
     infer_role_name,
     parse_member_seat_and_generation,
@@ -62,8 +66,6 @@ from .i18n import (
     format_model_effort_badge,
 )
 from .team_snapshot import (
-    PAUSED_PANE_STATES,
-    TERMINAL_PANE_STATES,
     AgentMemberSnapshot,
     AgentTeamSnapshot,
     count_working_members,
@@ -267,13 +269,13 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             + (1 if downstream_ctx else 0)
         )
         is_four_col_medium = not is_compact and total_col_count >= 4 and 0 < view_w < 168
-        ctrl_w = 27 if is_compact else (32 if is_four_col_medium else 33)
+        ctrl_w = 27 if is_compact else 32
         author_w = 34 if is_compact else (39 if is_four_col_medium else 41)
-        exp_stage_w = 31 if is_compact else (41 if is_four_col_medium else 43)
-        stage_w = 29 if is_compact else (31 if is_four_col_medium else 33)
+        exp_stage_w = 31 if is_compact else (41 if is_four_col_medium else 47)
+        stage_w = 29 if is_compact else 31
         ctx_w = 32 if is_compact else (42 if total_col_count <= 2 else 39)
-        bus_w = 6 if (is_compact or is_four_col_medium) else 8
-        ctrl_gap = 3 if (is_compact or is_four_col_medium) else 4
+        bus_w = 6 if (is_compact or is_four_col_medium) else (7 if total_col_count >= 4 else 8)
+        ctrl_gap = 3 if (is_compact or total_col_count >= 4) else 4
 
         columns: list[_TeamColumnSpec] = []
         if upstream_ctx:
@@ -929,17 +931,8 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         else:
             base_title = pool_name
 
-        cell = Text(base_title, style="bold dim", no_wrap=True)
-        if ready_conclusion_ids:
-            r_str = ", ".join(f"#{rid}" for rid in ready_conclusion_ids[:2])
-            if len(ready_conclusion_ids) > 2:
-                r_str += "…"
-            cell.append(f"  {self.app.tr('To conclude')} {r_str}", style=COLOR_SKY)
-        if queued_tokens:
-            q_str = ", ".join(str(tok) for tok in queued_tokens[:2])
-            if len(queued_tokens) > 2:
-                q_str += "…"
-            cell.append(f"  {self.app.tr('Queued')} {q_str}", style=COLOR_AMBER)
+        slot_txt = ""
+        slot_style = "dim"
         if workgroup == "experimenters":
             res_snap = getattr(self.app, "resource_telemetry", None)
             if res_snap is not None and res_snap.configured_count > 0:
@@ -957,7 +950,36 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     )
                 )
                 slot_style = COLOR_GREEN if busy_slots > 0 else "dim"
-                cell.append(f"  {slot_txt}", style=slot_style)
+
+        cell = Text(base_title, style="bold dim", no_wrap=True)
+        reserved_slot_w = (2 + cell_len(slot_txt)) if slot_txt else 0
+        if ready_conclusion_ids:
+            r_str = ", ".join(f"#{rid}" for rid in ready_conclusion_ids[:2])
+            if len(ready_conclusion_ids) > 2:
+                r_str += f" +{len(ready_conclusion_ids) - 2}"
+            cell.append(f"  {self.app.tr('To conclude')} {r_str}", style=COLOR_SKY)
+        if queued_tokens:
+            q_lbl = self.app.tr("Queued")
+            q_two = ", ".join(str(tok) for tok in queued_tokens[:2]) + (
+                f" +{len(queued_tokens) - 2}" if len(queued_tokens) > 2 else ""
+            )
+            q_one = str(queued_tokens[0]) + (
+                f" +{len(queued_tokens) - 1}" if len(queued_tokens) > 1 else ""
+            )
+            q_candidates = [
+                f"  {q_lbl} {q_two}",
+                f"  {q_lbl} {q_one}",
+                f"  {q_lbl} {len(queued_tokens)}",
+            ]
+            avail_q_w = max(0, width - cell.cell_len - reserved_slot_w)
+            chosen_q = next(
+                (cand for cand in q_candidates if cell_len(cand) <= avail_q_w),
+                q_candidates[-1] if avail_q_w >= 6 else "",
+            )
+            if chosen_q:
+                cell.append(chosen_q, style=COLOR_AMBER)
+        if slot_txt:
+            cell.append(f"  {slot_txt}", style=slot_style)
         cell.truncate(width, overflow="ellipsis", pad=True)
         return cell
 

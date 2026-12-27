@@ -35,6 +35,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     parse_exploration_record,
 )
 
+from .dag_layout import STATUS_GLYPHS
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
     TABLE_MAX_WIDTH,
@@ -42,11 +43,11 @@ from .detail_widgets import (
     MaxWidthBlock,
     ProseText,
     clean_inline_latex,
+    display_cell_len,
     format_action_button,
     format_overview_number,
     split_balanced_chunks,
 )
-from .exploration_graph import STATUS_GLYPHS
 from .i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
@@ -921,7 +922,13 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
     meas_bar = Table.grid(expand=True)
     meas_bar.add_column(no_wrap=True)
     meas_bar.add_column(justify="right", no_wrap=True)
-    meas_bar.add_row(meas_heading, build_measurement_color_legend(app.tr))
+    meas_bar.add_row(
+        meas_heading,
+        build_measurement_color_legend(
+            app.tr,
+            max_width=max(16, avail_width - display_cell_len(meas_heading.plain) - 2),
+        ),
+    )
     val_header = app.tr("Value" if avail_width < 56 else "Measured value")
     headers = [
         Text(app.tr("Metric"), style="bold dim", no_wrap=True),

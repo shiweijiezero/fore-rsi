@@ -63,6 +63,7 @@ from .brand_logo import EmptyBrandState
 from .budget_modal import BudgetHarnessModal, BudgetModalOutcome
 from .canvas_view import HORIZONTAL_WHEEL_CELLS, CanvasPanScrollView
 from .charts_view import ProgressChartsView, client_ssh_active, hide_charts_overlay
+from .dag_layout import GraphNode, nodes_equal
 from .detail_widgets import (
     WORK_PROGRESS_APP_CSS,
     ProgressDivider,
@@ -72,11 +73,7 @@ from .detail_widgets import (
     set_active_syntax_light_theme,
 )
 from .details import SESSION_TABS, ProgressDetails
-from .exploration_graph import (
-    ExplorationGraph,
-    GraphNode,
-    nodes_equal,
-)
+from .exploration_graph import ExplorationGraph
 from .i18n import (
     ACTIVE_STATUSES,
     COLOR_BLUE,

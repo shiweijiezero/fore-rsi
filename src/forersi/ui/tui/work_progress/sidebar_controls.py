@@ -18,11 +18,16 @@ from rich.text import Text
 from textual.containers import Horizontal
 from textual.widgets import Button, Static
 
+from forersi.agent_runtimes.base_runtime import (
+    PAUSED_PANE_STATES,
+    TERMINAL_PANE_STATES,
+)
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     format_token_count,
     format_usd,
 )
+from forersi.agent_runtimes.usage_store import localize_role_noun
 from forersi.config import Config, UiLanguage, WorkflowConfig
 from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
 from forersi.utils.paths import write_private_text
@@ -57,7 +62,6 @@ from .i18n import (
     COLOR_LAVENDER,
     COLOR_SKY,
     PauseDiagnostic,
-    localize_role_noun,
     translate,
 )
 from .pause_recovery import (
@@ -72,8 +76,6 @@ from .subworkflow_sessions import (
     format_inner_session_catalog_token,
 )
 from .team_snapshot import (
-    PAUSED_PANE_STATES,
-    TERMINAL_PANE_STATES,
     AgentMemberSnapshot,
     AgentTeamSnapshot,
 )
@@ -83,7 +85,6 @@ __all__ = [
     "build_budget_settings_modal",
     "build_coordinator_refresh_modal",
     "consume_sidebar_request_file",
-    "effective_session_auto_resume",
     "find_rotatable_coordinator_member",
     "focus_team_member_pane",
     "format_sidebar_workflow_status",
@@ -207,7 +208,7 @@ def find_rotatable_coordinator_member(
     return None
 
 
-def effective_session_auto_resume(
+def _effective_session_auto_resume(
     root_session_directory: Path,
     root_inner_sessions: Sequence[InnerSessionSummary],
     target_directory: Path,
@@ -542,7 +543,7 @@ async def build_budget_settings_modal(
         target_notices = team_snapshot.quota_notices if viewed_live_progress else ()
     else:
         target_auto_resume = await asyncio.to_thread(
-            effective_session_auto_resume,
+            _effective_session_auto_resume,
             root_session_directory,
             root_inner_sessions,
             resolved_target,

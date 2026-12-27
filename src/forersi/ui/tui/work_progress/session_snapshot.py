@@ -337,9 +337,15 @@ class SessionPollCache:
                         )
 
         raw_ckpt = read_json_file_dict(self.checkpoint_path)
+        raw_wf_name = (
+            str(workflow.get("workflow_name") or "").strip()
+            if isinstance(workflow, Mapping)
+            else ""
+        )
         resolved_watchdog_dir = _resolve_watchdog_reports_directory(
             self.session_directory,
             raw_ckpt,
+            workflow_name=raw_wf_name,
         )
         if resolved_watchdog_dir / "watchdog" != self.watchdog_reports.directory:
             self.watchdog_reports = WatchdogReports(resolved_watchdog_dir)
@@ -913,18 +919,26 @@ def _resolve_running_stopping_mode(
 def _resolve_watchdog_reports_directory(
     session_dir: Path,
     raw_ckpt: Mapping[str, object] | None = None,
+    *,
+    workflow_name: str = "",
 ) -> Path:
-    """Resolve the session directory owning `watchdog/published.json` for root and `sidecar-watchdog` views."""
+    """Resolve the session directory owning `watchdog/published.json` without cross-sidecar leaks."""
     resolved = session_dir.resolve()
     if (resolved / "watchdog" / "published.json").is_file():
         return resolved
+    wf_token = workflow_name.strip().lower()
+    is_watchdog_sidecar = wf_token.startswith("sidecar-watchdog") or (
+        not wf_token and resolved.name.lower().startswith("sidecar-watchdog")
+    )
+    if not is_watchdog_sidecar:
+        return resolved
     if raw_ckpt is not None:
-        raw_target = raw_ckpt.get("target_session")
+        raw_target = raw_ckpt.get("target_session") or raw_ckpt.get("target_session_dir")
         if isinstance(raw_target, str) and raw_target.strip():
             target_path = Path(raw_target.strip()).expanduser()
             if (target_path / "watchdog" / "published.json").is_file():
                 return target_path.resolve()
-    if resolved.parent.name == "subworkflows" and resolved.name.startswith("sidecar-watchdog"):
+    if resolved.parent.name == "subworkflows":
         parent_session = resolved.parent.parent
         if (parent_session / "watchdog" / "published.json").is_file():
             return parent_session

@@ -11,11 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from forersi.agent_runtimes.base_runtime import (
-    PAUSED_PANE_STATES,
-    TERMINAL_PANE_STATES,
-    resolve_inactive_member_state,
-)
+from forersi.agent_runtimes.base_runtime import resolve_inactive_member_state
 from forersi.agent_runtimes.usage_store import (
     infer_role_name,
     parse_member_seat_and_generation,
@@ -32,8 +28,6 @@ if TYPE_CHECKING:
     from .sidecar_graphs import CompanionSidecarBundle, TeamContextCard
 
 __all__ = [
-    "PAUSED_PANE_STATES",
-    "TERMINAL_PANE_STATES",
     "AgentMemberSnapshot",
     "AgentTeamSnapshot",
     "QuotaNoticeSnapshot",
@@ -107,7 +101,6 @@ class AgentTeamSnapshot:
     queued_experiment_ids: tuple[str, ...] = ()
     pending_conclusion_ids: tuple[str, ...] = ()
     experiment_authors: tuple[tuple[str, str], ...] = ()
-    authored_workgroups: tuple[str, ...] = ()
     watchdog_review_count: int = 0
     reports_by_agent: tuple[tuple[str, int], ...] = ()
     control_pools: tuple[str, ...] = ()
@@ -351,7 +344,6 @@ def build_agent_team_snapshot(
 
     queued_ids: list[str] = []
     experiment_authors: dict[str, str] = {}
-    authored_workgroups: list[str] = []
     checker_active_items: dict[str, tuple[int, str]] = {}
     authored_deliveries_by_agent: dict[str, int] = defaultdict(int)
     measured_by_experimenter: dict[str, int] = defaultdict(int)
@@ -369,8 +361,6 @@ def build_agent_team_snapshot(
         eid = item.exploration_id
         if eid is None:
             continue
-        if item.workgroup_name and item.workgroup_name not in authored_workgroups:
-            authored_workgroups.append(item.workgroup_name)
         _, bare_explorer = split_member_reference(item.explorer_name)
         _, bare_experimenter = split_member_reference(item.experimenter_name)
         _, bare_checker = split_member_reference(item.checker_name)
@@ -704,7 +694,6 @@ def build_agent_team_snapshot(
         queued_experiment_ids=tuple(queued_ids),
         pending_conclusion_ids=tuple(pending_conclusion_ids),
         experiment_authors=tuple(normalized_authors.items()),
-        authored_workgroups=tuple(authored_workgroups),
         watchdog_review_count=watchdog_review_count,
         reports_by_agent=tuple(consolidated_reports.items()),
         control_pools=tuple(control_pools),
@@ -823,11 +812,21 @@ def _consolidate_logical_seats(
             (m.effort for m, _, _ in reversed(group) if m.effort),
             None,
         )
+        inherited_acct_profile = incumbent.account_profile or next(
+            (m.account_profile for m, _, _ in reversed(group) if m.account_profile),
+            None,
+        )
+        inherited_acct_label = incumbent.account_label or next(
+            (m.account_label for m, _, _ in reversed(group) if m.account_label),
+            None,
+        )
         consolidated.append(
             replace(
                 incumbent,
                 model=inherited_model,
                 effort=inherited_effort,
+                account_profile=inherited_acct_profile,
+                account_label=inherited_acct_label,
                 generation=max_gen,
                 prior_agents=prior_agents,
                 delivered_count=delivered,
