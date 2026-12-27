@@ -1043,14 +1043,12 @@ class BaseAgent:
                 else self.get_full_name()
             )
             rotated_expired_auth = False
-            if SESSION_AUTH_EXPIRED_RE.search(detail):
+            if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
                 rotated_expired_auth = await self.try_rotate_expired_auth_profile(detail)
                 if not rotated_expired_auth:
                     self.base_workflow.set_harness_auth_required(
                         self.agent_runtime.harness_name, True
                     )
-            elif INVALID_API_KEY_RE.search(detail):
-                self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
             post_submit_quota_error: AgentQuotaExhaustedError | None = None
             if not rotated_expired_auth:
                 typed_error, _ = classify_turn_error(

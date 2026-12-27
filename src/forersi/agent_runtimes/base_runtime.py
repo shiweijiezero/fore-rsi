@@ -30,6 +30,7 @@ from forersi.agent_runtimes.account_profiles import (
     active_account_profile_id,
     active_account_profile_stamp,
     classify_profile_quota_or_auth_fault,
+    clear_profile_quota_exhaustion,
     describe_session_auth,
     extract_quota_reset_timestamp,
     harness_launch_environment_overrides,
@@ -39,6 +40,7 @@ from forersi.agent_runtimes.account_profiles import (
     probe_session_api_key_pool,
     record_profile_quota_exhausted,
     resolve_profile_config_dir,
+    resolve_quota_exhaustion_key,
     select_member_session_api_key,
     session_key_launch_overrides,
     session_member_credential_tag,
@@ -2417,6 +2419,7 @@ class AgentRuntime(ABC):
             )
         started_at = time.monotonic()
         tried_profiles: set[str] = set()
+        auth_expired_records: list[tuple[str, float]] = []
         burst_retries = 0
         key_failover_retries = 0
         harness_name = cls.harness_name
@@ -2640,41 +2643,71 @@ class AgentRuntime(ABC):
                             key_failover_retries += 1
                             tried_profiles.discard(current_profile)
                             continue
-                if supports_profiles and (is_quota_fault or is_auth_fault):
-                    now = time.time()
-                    live_model = (
-                        prior_usage.model
-                        if prior_usage is not None and prior_usage.model
-                        else (resolved_model or model)
-                    )
-                    await asyncio.to_thread(
-                        record_profile_quota_exhausted,
-                        harness_key,
-                        current_profile,
-                        model=None if is_auth_fault else model,
-                        runtime_model=live_model,
-                        reason=detail,
-                        resets_at=(
-                            None
-                            if is_auth_fault
-                            else extract_quota_reset_timestamp(detail, now=now)
-                        ),
-                        now=now,
-                    )
-                    next_profile = select_ephemeral_session_oauth_profile(
-                        harness_key,
-                        (context_scope_root, cwd, *extra_directories),
-                        shard_seed=shard_seed,
-                        default_model=model,
-                        exclude_profile_ids=tried_profiles,
-                        now=now,
-                    )[0]
                     if (
-                        next_profile
-                        and next_profile != SIGNED_OUT_PROFILE_ID
-                        and next_profile not in tried_profiles
+                        supports_profiles
+                        and session_snap.mode != "api_key"
+                        and current_profile != SIGNED_OUT_PROFILE_ID
                     ):
-                        continue
+                        now = time.time()
+                        live_model = (
+                            prior_usage.model
+                            if prior_usage is not None and prior_usage.model
+                            else (resolved_model or model)
+                        )
+                        await asyncio.to_thread(
+                            record_profile_quota_exhausted,
+                            harness_key,
+                            current_profile,
+                            model=None if is_auth_fault else model,
+                            runtime_model=None if is_auth_fault else live_model,
+                            reason=detail,
+                            resets_at=(
+                                None
+                                if is_auth_fault
+                                else extract_quota_reset_timestamp(detail, now=now)
+                            ),
+                            auth_expired=is_auth_fault,
+                            now=now,
+                        )
+                        if is_auth_fault:
+                            auth_expired_records.append((current_profile, now))
+                            target_model = live_model or model
+                        else:
+                            exhausted_key = resolve_quota_exhaustion_key(
+                                harness_key,
+                                model,
+                                runtime_model=live_model,
+                                reason=detail,
+                            )
+                            target_model = (
+                                live_model
+                                or model
+                                or (exhausted_key if exhausted_key != "*" else None)
+                            )
+                        next_profile = select_ephemeral_session_oauth_profile(
+                            harness_key,
+                            (context_scope_root, cwd, *extra_directories),
+                            shard_seed=shard_seed,
+                            default_model=target_model,
+                            exclude_profile_ids=tried_profiles,
+                            allow_unassessed_fallback=False,
+                            now=now,
+                        )[0]
+                        if (
+                            next_profile
+                            and next_profile != SIGNED_OUT_PROFILE_ID
+                            and next_profile not in tried_profiles
+                        ):
+                            continue
+                        for expired_pid, recorded_now in auth_expired_records:
+                            await asyncio.to_thread(
+                                clear_profile_quota_exhaustion,
+                                harness_key,
+                                expired_pid,
+                                exact_key="*",
+                                max_exhausted_at=recorded_now,
+                                now=recorded_now,
+                            )
                 raise
 
 

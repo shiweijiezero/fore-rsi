@@ -5,7 +5,6 @@
 
 import asyncio
 import random
-import re
 import time
 from collections import Counter, deque
 from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
@@ -20,7 +19,6 @@ from pydantic import BaseModel, Field, NonNegativeInt
 from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
 from forersi.agent_runtimes.account_profiles import (
     AGY_GEMINI_PRO_POOL_KEY,
-    GEMINI_FLASH_TIER_TOKENS,
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     clear_profile_quota_exhaustion,
@@ -1386,7 +1384,7 @@ class AgentScheduler:
         *,
         raw_reason: str,
     ) -> tuple[CanonicalHarness, str | None, str | None, str]:
-        """Resolve `(exhausted_harness, exhausted_model, effective_runtime_model, quota_key)` for `agent`."""
+        """Resolve `(exhausted_harness, exhausted_model, runtime_model, quota_key)` for `agent`."""
         slot = self.active_agents.get(agent)
         if slot is not None:
             exhausted_harness, exhausted_model = slot[1][0], slot[1][1]
@@ -1394,27 +1392,13 @@ class AgentScheduler:
             cfg = agent.agent_runtime.agent_config
             exhausted_harness, exhausted_model = canonical_harness_name(cfg.harness), cfg.model
         runtime_model = agent.agent_runtime.model_selection()[0]
-        effective_runtime_model = runtime_model
-        if (
-            exhausted_harness == "antigravity"
-            and exhausted_model is None
-            and effective_runtime_model is None
-        ):
-            lowered = raw_reason.lower()
-            reason_tokens = set(re.findall(r"[a-z0-9]+", lowered))
-            if "claude" in lowered:
-                effective_runtime_model = "claude-sonnet-4-6"
-            elif reason_tokens & GEMINI_FLASH_TIER_TOKENS:
-                effective_runtime_model = "gemini-3.5-flash"
-            else:
-                effective_runtime_model = "gemini-4-carbon"
         exhausted_quota_key = resolve_quota_exhaustion_key(
             exhausted_harness,
             exhausted_model,
-            runtime_model=effective_runtime_model,
+            runtime_model=runtime_model,
             reason=raw_reason,
         )
-        return (exhausted_harness, exhausted_model, effective_runtime_model, exhausted_quota_key)
+        return (exhausted_harness, exhausted_model, runtime_model, exhausted_quota_key)
 
     async def try_failover_member_account_in_place(
         self,
@@ -1434,10 +1418,15 @@ class AgentScheduler:
         (
             exhausted_harness,
             exhausted_model,
-            effective_runtime_model,
+            runtime_model,
             exhausted_quota_key,
         ) = self._resolve_agent_exhaustion_target(agent, raw_reason=raw_reason)
         exhausted_pair = (exhausted_harness, exhausted_model)
+        target_model_check = (
+            runtime_model
+            or exhausted_model
+            or (exhausted_quota_key if exhausted_quota_key != "*" else None)
+        )
         now = time.time()
         deterministic_reset = extract_quota_reset_timestamp(raw_reason, now=now)
         launched_stamp = agent.agent_runtime.launched_profile_stamp
@@ -1470,7 +1459,7 @@ class AgentScheduler:
                 agent.agent_runtime.workflow_directory,
                 exhausted_harness,
                 current_profile_id,
-                model=effective_runtime_model or exhausted_model,
+                model=target_model_check,
             )
 
         session_dir = self.session_directory or agent.agent_runtime.workflow_directory
@@ -1481,7 +1470,7 @@ class AgentScheduler:
                 exhausted_harness,
                 current_profile_id,
                 model=exhausted_model,
-                runtime_model=effective_runtime_model,
+                runtime_model=runtime_model,
                 reason=raw_reason,
                 resets_at=deterministic_reset,
                 now=now,
@@ -1494,7 +1483,6 @@ class AgentScheduler:
         ):
             return None
 
-        target_model_check = effective_runtime_model or exhausted_model
         backup = await asyncio.to_thread(
             failover_member_oauth_profile,
             exhausted_harness,
@@ -1524,7 +1512,7 @@ class AgentScheduler:
                 agent.get_full_name(),
                 current_profile_id,
                 target_profile_id,
-                effective_runtime_model or exhausted_model or exhausted_harness,
+                target_model_check or exhausted_harness,
             )
             self.notify_quota_state_changed()
             return target_profile_id

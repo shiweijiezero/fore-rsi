@@ -622,33 +622,14 @@ def stage_merged_codex_home(
         "hooks.json",
         "herdr-agent-state.sh",
     }
-    linked_home = source_home
     with os.scandir(merged_home) as entries:
         for member in entries:
-            if member.name in reserved_names:
+            if member.name in reserved_names or member.name in source_entries:
                 continue
             member_path = Path(member.path)
             if is_link_or_junction(member_path):
-                if member.name not in source_entries:
-                    unlink_link_or_junction(member_path)
-                    continue
-                target = (
-                    Path(os.readlink(member.path))
-                    if member.is_symlink()
-                    else member_path.resolve()
-                )
-                if (
-                    not target.is_absolute()
-                    or target.name != member.name
-                    or target.parent == linked_home
-                ):
-                    continue
-                with suppress(FileNotFoundError):
-                    if target.parent.samefile(source_home):
-                        linked_home = target.parent
-                        continue
                 unlink_link_or_junction(member_path)
-            elif member.name in prior_mirrored and member.name not in source_entries:
+            elif member.name in prior_mirrored:
                 with suppress(OSError):
                     if member_path.is_dir():
                         remove_directory_tree(member_path, ignore_errors=True)
@@ -669,29 +650,53 @@ def stage_merged_codex_home(
             _link_or_copy_codex_entry(entry, merged_home / entry_name)
     with suppress(OSError):
         if source_entries:
-            write_private_text(manifest_path, "\n".join(sorted(source_entries)) + "\n")
+            expected_manifest = "\n".join(sorted(source_entries)) + "\n"
+            if (
+                not manifest_path.is_file()
+                or manifest_path.is_symlink()
+                or manifest_path.read_text(encoding="utf-8", errors="replace") != expected_manifest
+            ):
+                write_private_text(manifest_path, expected_manifest)
         else:
             manifest_path.unlink(missing_ok=True)
 
     merged_skills = merged_home / "skills"
     if is_link_or_junction(merged_skills):
         unlink_link_or_junction(merged_skills)
-    elif merged_skills.exists():
-        if merged_skills.is_file():
-            merged_skills.unlink(missing_ok=True)
-        else:
-            remove_directory_tree(merged_skills, ignore_errors=True)
+    elif merged_skills.is_file():
+        merged_skills.unlink(missing_ok=True)
     merged_skills.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    desired_skills: dict[str, Path] = {}
     if not isolate_skills:
         source_skills = source_home / "skills"
         if source_skills.is_dir():
             with suppress(OSError):
-                for entry in source_skills.iterdir():
-                    _link_or_copy_codex_entry(entry, merged_skills / entry.name)
+                for entry in sorted(source_skills.iterdir(), key=lambda p: p.name):
+                    desired_skills[entry.name] = entry
 
     used_slugs = _assign_unique_skill_slugs(resolved_dirs) if resolved_dirs else ()
     for skill_dir, slug in zip(resolved_dirs, used_slugs, strict=True):
-        _link_or_copy_codex_entry(skill_dir, merged_skills / slug)
+        desired_skills[slug] = skill_dir
+
+    for slug, skill_source in desired_skills.items():
+        dest = merged_skills / slug
+        with suppress(OSError):
+            if skill_source.is_dir() and not is_link_or_junction(dest) and dest.is_dir():
+                remove_directory_tree(dest, ignore_errors=True)
+            _link_or_copy_codex_entry(skill_source, dest)
+
+    with suppress(OSError), os.scandir(merged_skills) as existing_skills:
+        for member in existing_skills:
+            if member.name in desired_skills:
+                continue
+            member_path = Path(member.path)
+            if is_link_or_junction(member_path):
+                unlink_link_or_junction(member_path)
+            elif member_path.is_dir():
+                remove_directory_tree(member_path, ignore_errors=True)
+            else:
+                member_path.unlink(missing_ok=True)
 
     return merged_home
 

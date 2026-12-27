@@ -300,15 +300,18 @@ def resolve_quota_exhaustion_key(
     *,
     runtime_model: str | None = None,
     reason: str = "",
+    auth_expired: bool = False,
 ) -> str:
     """Resolve the persisted per-profile exhaustion key from configured/live model and error text.
 
     Separates independent model-family quota pools on multi-family subscriptions (`antigravity`
     Gemini Pro `gemini-pro-*` vs Gemini Flash `gemini-flash-*` vs third-party Claude `3p-*`, and
     `pi` `google-ai-ultra/*` vs other providers) so hitting one bucket cools only that account's
-    matching bucket without cross-blocking sibling buckets. Uses `WILD_MODEL_KEY` (`'*'`) strictly
-    when neither `model` nor `runtime_model` is supplied (such as whole-account OAuth expiration).
+    matching bucket without cross-blocking sibling buckets. Maps `auth_expired=True` unconditionally
+    to `WILD_MODEL_KEY` (`'*'`) so expired OAuth grants rotate all seats sharing that account.
     """
+    if auth_expired:
+        return WILD_MODEL_KEY
     normalized = normalize_budget_harness_key(harness_key)
     configured_key = normalize_quota_model_key(model)
     live_key = normalize_quota_model_key(runtime_model) if runtime_model else ""
@@ -317,7 +320,15 @@ def resolve_quota_exhaustion_key(
         if (configured_key == WILD_MODEL_KEY and live_key and live_key != WILD_MODEL_KEY)
         else configured_key
     )
-    if normalized == "antigravity" and effective_key != WILD_MODEL_KEY:
+    if normalized == "antigravity":
+        if effective_key == WILD_MODEL_KEY:
+            lowered_reason = reason.lower()
+            reason_tokens = set(re.findall(r"[a-z0-9]+", lowered_reason))
+            if "claude" in lowered_reason or "anthropic" in lowered_reason or "3p" in reason_tokens:
+                return AGY_3P_POOL_KEY
+            if reason_tokens & GEMINI_FLASH_TIER_TOKENS:
+                return AGY_GEMINI_FLASH_POOL_KEY
+            return AGY_GEMINI_PRO_POOL_KEY
         if _is_agy_3p_model_key(effective_key):
             return AGY_3P_POOL_KEY
         if "gemini" in effective_key or "gemma" in effective_key:
@@ -470,6 +481,7 @@ def record_profile_quota_exhausted(
         model,
         runtime_model=runtime_model,
         reason=reason,
+        auth_expired=auth_expired,
     )
     prior_reset = (bucket.get(model_key) or {}).get("resets_at")
     valid_reset = valid_epoch(resets_at, after=base_now) or valid_epoch(prior_reset, after=base_now)
@@ -488,7 +500,7 @@ def record_profile_quota_exhausted(
     if resolved_identity:
         entry["identity"] = resolved_identity
     bucket[model_key] = entry
-    if model is not None and not models_match_quota_key(model, model_key):
+    if not auth_expired and model is not None and not models_match_quota_key(model, model_key):
         bucket[normalize_quota_model_key(model)] = dict(entry)
     persist_quota_state(normalized, state, home=home)
     return valid_reset
@@ -502,6 +514,7 @@ def clear_profile_quota_exhaustion(
     exact_key: str | None = None,
     only_unknown_reset: bool = False,
     only_expired_reset: bool = False,
+    preserve_auth_expired: bool = False,
     max_exhausted_at: float | None = None,
     home: Path | None = None,
     now: float | None = None,
@@ -516,7 +529,8 @@ def clear_profile_quota_exhaustion(
             raw_reset = bucket[key].get("resets_at")
             exhausted_epoch = valid_epoch(bucket[key].get("exhausted_at"))
             if (
-                (exact_key is not None and key != exact_key)
+                (preserve_auth_expired and bucket[key].get("auth_expired") is True)
+                or (exact_key is not None and key != exact_key)
                 or (model is not None and not models_match_quota_key(model, key))
                 or (only_unknown_reset and raw_reset is not None)
                 or (
@@ -547,6 +561,7 @@ def profile_exhausted_models(
     harness_key: str,
     profile_id: str,
     *,
+    include_auth_expired: bool = True,
     now: float | None = None,
     home: Path | None = None,
 ) -> tuple[tuple[str, float | None], ...]:
@@ -560,8 +575,11 @@ def profile_exhausted_models(
     return tuple(
         (key, None if raw_reset is None else reset_epoch)
         for key in sorted(bucket)
-        if (raw_reset := bucket[key].get("resets_at")) is None
-        or (reset_epoch := valid_epoch(raw_reset, after=base_now)) is not None
+        if (include_auth_expired or bucket[key].get("auth_expired") is not True)
+        and (
+            (raw_reset := bucket[key].get("resets_at")) is None
+            or (reset_epoch := valid_epoch(raw_reset, after=base_now)) is not None
+        )
     )
 
 

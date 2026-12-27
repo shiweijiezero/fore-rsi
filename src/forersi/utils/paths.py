@@ -21,7 +21,6 @@ __all__ = [
     "link_directory",
     "link_or_copy_shared_file",
     "merge_and_link_shared_subdir",
-    "merge_directory_contents",
     "prune_covered_directories",
     "read_unique_lines",
     "remove_directory_tree",
@@ -209,8 +208,20 @@ def link_directory(
             if link_path.resolve() == resolved_target:
                 return
         if replace_stale:
+            if os.name != "nt" and link_path.is_symlink():
+                temp_link: Path | None = None
+                try:
+                    temp_link = link_path.parent / f".{link_path.name}.{secrets.token_hex(6)}.tmp"
+                    temp_link.symlink_to(resolved_target, target_is_directory=True)
+                    replace_path(temp_link, link_path)
+                    temp_link = None
+                    return
+                finally:
+                    if temp_link is not None:
+                        with suppress(OSError):
+                            temp_link.unlink(missing_ok=True)
             unlink_link_or_junction(link_path)
-    if replace_stale and link_path.exists():
+    elif replace_stale and link_path.exists():
         return
     try:
         link_path.symlink_to(resolved_target, target_is_directory=True)
@@ -265,7 +276,7 @@ def link_or_copy_shared_file(link_path: Path, source_file: Path) -> None:
     write_private_bytes(link_path, source_bytes)
 
 
-def merge_directory_contents(source_dir: Path, target_dir: Path) -> None:
+def _merge_directory_contents(source_dir: Path, target_dir: Path) -> None:
     """Non-destructively merge entries from `source_dir` into `target_dir` before linking."""
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     for child in list(source_dir.iterdir()):
@@ -280,7 +291,7 @@ def merge_directory_contents(source_dir: Path, target_dir: Path) -> None:
                 shutil.move(str(child), str(dest))
             else:
                 if dest.is_dir():
-                    merge_directory_contents(child, dest)
+                    _merge_directory_contents(child, dest)
                 remove_directory_tree(child, ignore_errors=True)
         else:
             if not dest.exists() and not is_link_or_junction(dest):
@@ -301,9 +312,8 @@ def merge_and_link_shared_subdir(profile_subdir: Path, canonical_dir: Path) -> N
         with suppress(OSError):
             if profile_subdir.resolve() == resolved_canonical:
                 return
-        unlink_link_or_junction(profile_subdir)
     elif profile_subdir.is_dir():
-        merge_directory_contents(profile_subdir, resolved_canonical)
+        _merge_directory_contents(profile_subdir, resolved_canonical)
         remove_directory_tree(profile_subdir, ignore_errors=True)
     elif profile_subdir.exists():
         profile_subdir.unlink(missing_ok=True)

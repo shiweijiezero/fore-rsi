@@ -227,7 +227,7 @@ def resolve_profile_config_dir(
     if normalized in ISOLATED_PROFILE_HARNESSES:
         effective_id = resolve_effective_profile_id(normalized, profile_id, home)
         if effective_id == SIGNED_OUT_PROFILE_ID:
-            return ensure_signed_out_directory(normalized, home=home)
+            return _ensure_signed_out_directory(normalized, home=home)
         isolated_dir = isolated_profiles_directory(normalized, home=home) / effective_id
         if effective_id != "default" and is_promoted_profile_dir(isolated_dir):
             resolved_isolated = isolated_dir.resolve()
@@ -273,7 +273,7 @@ def harness_launch_environment_overrides(
             return {env_var: ambient}
         return {env_var: None} if normalized == "claude" else {env_var: str(default_dir)}
     target_dir = (
-        ensure_signed_out_directory(normalized, home=resolved_home)
+        _ensure_signed_out_directory(normalized, home=resolved_home)
         if effective_id == SIGNED_OUT_PROFILE_ID
         else resolve_profile_config_dir(normalized, effective_id, home=resolved_home)
     )
@@ -398,11 +398,9 @@ def ensure_agy_onboarding_complete(profile_dir: Path) -> None:
     `onboarding.json` untouched.
     """
     onboarding_path = profile_dir / "cache" / "onboarding.json"
-    if onboarding_path.is_file():
+    if onboarding_path.is_file() and not onboarding_path.is_symlink():
         return
     with suppress(OSError):
-        if onboarding_path.is_symlink():
-            onboarding_path.unlink(missing_ok=True)
         write_private_text(
             onboarding_path,
             json.dumps({"onboardingComplete": True}, indent=2) + "\n",
@@ -497,7 +495,7 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
                     default_dir / conv_subdir,
                 )
         shared_dirs = ("builtin", "plugin_bin", "plugin_cli_shims", "plugin_data")
-        sync_sanitized_agy_settings(profile_dir / "settings.json", default_dir / "settings.json")
+        _sync_sanitized_agy_settings(profile_dir / "settings.json", default_dir / "settings.json")
         ensure_agy_onboarding_complete(profile_dir)
     elif harness_key == "codex":
         for session_subdir in ("sessions", "archived_sessions"):
@@ -508,14 +506,16 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
                 )
         shared_dirs = ("skills", "rules", "memories", "memories_v2", "plugins", "packages")
         shared_files = ("AGENTS.md", "hooks.json", "herdr-agent-state.sh")
-        sync_codex_config_toml(profile_dir / "config.toml", default_dir / "config.toml")
+        _sync_codex_config_toml(profile_dir / "config.toml", default_dir / "config.toml")
     elif harness_key == "pi":
         shared_dirs = ("bin", "skills", "extensions", "prompts")
         shared_files = ("settings.json", "models.json", "models-store.json", "trust.json")
     elif harness_key == "claude":
         shared_dirs = ("skills", "hooks", "plugins", "agents", "commands")
         shared_files = ("CLAUDE.md",)
-        sync_sanitized_claude_settings(profile_dir / "settings.json", default_dir / "settings.json")
+        _sync_sanitized_claude_settings(
+            profile_dir / "settings.json", default_dir / "settings.json"
+        )
     for name in shared_dirs:
         if (default_dir / name).is_dir():
             with suppress(OSError):
@@ -526,7 +526,7 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
                 link_or_copy_shared_file(profile_dir / name, default_dir / name)
 
 
-def sync_sanitized_agy_settings(target_path: Path, source_path: Path) -> None:
+def _sync_sanitized_agy_settings(target_path: Path, source_path: Path) -> None:
     """Mirror non-API-key Antigravity `settings.json` keys so isolated OAuth profiles stay active."""
     if not (parsed := read_json_dict(source_path)):
         with suppress(OSError):
@@ -539,13 +539,15 @@ def sync_sanitized_agy_settings(target_path: Path, source_path: Path) -> None:
     }
     formatted = json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n"
     with suppress(OSError):
-        if target_path.is_symlink():
-            target_path.unlink(missing_ok=True)
-        if not target_path.is_file() or target_path.read_text(encoding="utf-8") != formatted:
+        if (
+            not target_path.is_file()
+            or target_path.is_symlink()
+            or target_path.read_text(encoding="utf-8") != formatted
+        ):
             write_private_text(target_path, formatted)
 
 
-def sync_codex_config_toml(target_path: Path, source_path: Path) -> None:
+def _sync_codex_config_toml(target_path: Path, source_path: Path) -> None:
     """Link `config.toml`, or keep a fresh file-store override when `source_path` uses `keyring`/`auto`."""
     if not source_path.is_file():
         with suppress(OSError):
@@ -554,21 +556,23 @@ def sync_codex_config_toml(target_path: Path, source_path: Path) -> None:
     with suppress(OSError, UnicodeError, tomllib.TOMLDecodeError):
         raw_toml = source_path.read_text(encoding="utf-8")
         if tomllib.loads(raw_toml).get("cli_auth_credentials_store") in ("keyring", "auto"):
-            if target_path.is_symlink():
-                target_path.unlink(missing_ok=True)
             rewritten = re.sub(
                 r'(?m)^(\s*cli_auth_credentials_store\s*=\s*)["\'](?:keyring|auto)["\']',
                 r'\1"file"',
                 raw_toml,
             )
-            if not target_path.is_file() or target_path.read_text(encoding="utf-8") != rewritten:
+            if (
+                not target_path.is_file()
+                or target_path.is_symlink()
+                or target_path.read_text(encoding="utf-8") != rewritten
+            ):
                 write_private_text(target_path, rewritten)
             return
     with suppress(OSError):
         link_or_copy_shared_file(target_path, source_path)
 
 
-def sync_sanitized_claude_settings(target_path: Path, source_path: Path) -> None:
+def _sync_sanitized_claude_settings(target_path: Path, source_path: Path) -> None:
     """Mirror non-secret Claude `settings.json` keys so isolated OAuth profiles are not shadowed."""
     if not (parsed := read_json_dict(source_path)):
         with suppress(OSError):
@@ -585,9 +589,11 @@ def sync_sanitized_claude_settings(target_path: Path, source_path: Path) -> None
             sanitized.pop("env", None)
     formatted = json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n"
     with suppress(OSError):
-        if target_path.is_symlink():
-            target_path.unlink(missing_ok=True)
-        if not target_path.is_file() or target_path.read_text(encoding="utf-8") != formatted:
+        if (
+            not target_path.is_file()
+            or target_path.is_symlink()
+            or target_path.read_text(encoding="utf-8") != formatted
+        ):
             write_private_text(target_path, formatted)
 
 
@@ -598,7 +604,7 @@ def harness_profiles_root(harness_key: str, *, home: Path | None = None) -> Path
     )
 
 
-def ensure_signed_out_directory(
+def _ensure_signed_out_directory(
     normalized_harness: str,
     *,
     home: Path | None = None,
@@ -653,7 +659,7 @@ def _agy_launch_environment_overrides(
         return overrides
 
     target_dir = (
-        ensure_signed_out_directory("antigravity", home=host_home)
+        _ensure_signed_out_directory("antigravity", home=host_home)
         if effective_id == SIGNED_OUT_PROFILE_ID
         else resolve_profile_config_dir("antigravity", effective_id, home=host_home)
     )

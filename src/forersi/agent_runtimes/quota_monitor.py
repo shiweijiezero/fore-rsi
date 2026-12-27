@@ -1378,7 +1378,9 @@ def _readings_prove_key_recovered(
         row
         for row in readings
         if row.unit == "%"
-        and (recorded_key == "*" or quota_pool_matches_model(row.pool, recorded_key, harness=harness))
+        and (
+            recorded_key == "*" or quota_pool_matches_model(row.pool, recorded_key, harness=harness)
+        )
     ]
     if pct_matches:
         return all(row.remaining > _DEPLETED_PERCENT_THRESHOLD for row in pct_matches)
@@ -1386,7 +1388,8 @@ def _readings_prove_key_recovered(
         row
         for row in readings
         if row.unit != "%"
-        and (recorded_key == "*" or currency_pool_matches_model(row.pool, recorded_key))
+        and recorded_key != "*"
+        and currency_pool_matches_model(row.pool, recorded_key)
     ]
     if bal_matches:
         return all(row.remaining > 0.0 for row in bal_matches)
@@ -1439,12 +1442,19 @@ def _reconcile_quota_state_from_readings(
                         target_ids.append(entry_dir.name)
 
     for target_pid in target_ids:
-        for recorded_key, _ in profile_exhausted_models(normalized, target_pid, now=quota.checked):
+        exhausted = profile_exhausted_models(
+            normalized,
+            target_pid,
+            include_auth_expired=False,
+            now=quota.checked,
+        )
+        for recorded_key, _ in exhausted:
             if _readings_prove_key_recovered(quota.readings, recorded_key, harness=normalized):
                 clear_profile_quota_exhaustion(
                     normalized,
                     target_pid,
                     exact_key=recorded_key,
+                    preserve_auth_expired=True,
                     max_exhausted_at=quota.checked,
                     now=quota.checked,
                 )

@@ -769,6 +769,7 @@ def select_ephemeral_session_oauth_profile(
     shard_seed: str,
     default_model: str | None = None,
     exclude_profile_ids: Collection[str] = (),
+    allow_unassessed_fallback: bool = True,
     home: Path | None = None,
     now: float | None = None,
 ) -> tuple[str, Path | None]:
@@ -805,7 +806,10 @@ def select_ephemeral_session_oauth_profile(
     if not assessments:
         fallback = (
             SIGNED_OUT_PROFILE_ID
-            if (session_dir is not None and pool.restrict_profiles)
+            if (
+                not allow_unassessed_fallback
+                or (session_dir is not None and pool.restrict_profiles)
+            )
             else active_account_profile_id(normalized, home=home)
         )
         return (fallback, session_dir)
