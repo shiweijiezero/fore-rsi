@@ -3,11 +3,10 @@
 
 """Polymorphic vendor KV/prefix-cache retention profiles, empirical calibration, and window lifecycle.
 
-Models distinct prefix-cache physics across cloud providers and self-hosted inference engines
-without hardcoded universal wall-clock timers, calibrates each live session's effective cache
-horizon from `(idle_gap_seconds, cache_read_ratio)` observations recorded in `UsageStore`, and
-compares expected wake-up input cost against opening a lean hot-index context at clean node or
-long-wait boundaries:
+Models prefix-cache retention across cloud providers and self-hosted inference engines for sticky
+zero-PTY daemon keepalives, calibrates each live endpoint's effective cache horizon from
+`(idle_gap_seconds, cache_read_ratio)` observations recorded in `UsageStore`, and owns the single
+repository-wide conversation window rotation watermark:
 
     (harness, model, provider/base_url)
         --> `resolve_vendor_cache_profile()`
@@ -17,11 +16,15 @@ long-wait boundaries:
             +-- `deepseek_disk_prefix`   (`distributed_disk_prefix`: multi-hour..multi-day disk cache)
             +-- `self_hosted_radix_apc`  (`vram_eviction_pool`: SGLang RadixCache / vLLM APC capacity pool)
         + `UsageStore` `CacheGapSample(idle_gap_seconds, cache_read_ratio, prompt_tokens)`
-        --> `calibrate_effective_cache_horizon()`
+        --> `calibrate_effective_cache_horizon()` (sticky daemon retention horizon)
+
+    (latest_prompt_tokens, compaction_events, auto_compact_tokens)
         --> `evaluate_window_lifecycle()`
-            +-- lean window & warm expected cache --> retain active conversation (reuse warm KV cache)
-            +-- multi-node historical bloat OR (wait >> calibrated horizon & lean wake << expired wake)
-                --> archive lossless 4D disk heritage and switch to a lightweight hot-index window
+            +-- uncompacted below `auto_compact_tokens` (512K) or post-compaction below 55%
+                --> retain active conversation window
+            +-- post-compaction (`compactions >= 1`) refilled to >= 55% of `auto_compact_tokens`
+                OR `< 3` compactions above 115% overflow safety ceiling
+                --> archive lossless 4D disk heritage and rotate at a clean step boundary
 """
 
 from __future__ import annotations
@@ -35,7 +38,6 @@ from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
 from forersi.agent_runtimes.account_profiles.key_probes import resolve_runtime_endpoint_hints
-from forersi.agent_runtimes.pricing import resolve_model_pricing
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.account_profiles.session_keys import SessionApiKeyEntry
@@ -62,20 +64,12 @@ __all__ = [
 
 _MAX_ENDPOINT_CACHE_SAMPLES = 64
 
-_DEFAULT_LEAN_WAKE_PROMPT_TOKENS = 16_000
 _MIN_CALIBRATED_PROMPT_TOKENS = 2_048
 _MIN_COLD_CONTRACTION_GAP_SECONDS = 5.0
 _TIMESCALE_EVIDENCE_RATIO = 0.85
-_MIN_UNLOAD_WINDOW_TOKENS = 48_000
 _WARM_HIT_RATIO_FLOOR = 0.45
 _COLD_MISS_RATIO_CEILING = 0.20
-_WAIT_HORIZON_CLEAR_MARGIN = 1.15
-_LEAN_WAKE_COST_SAVINGS_RATIO = 0.55
-_NODE_BOUNDARY_REUSE_BUDGET_RATIO = 0.42
-_NODE_BOUNDARY_COMPACTED_BUDGET_RATIO = 0.30
-_NODE_BOUNDARY_MIN_BLOAT_TOKENS = 140_000
-_EVICTION_PRESSURE_BLOAT_TOKENS = 96_000
-_ROTATION_PROMPT_BUDGET_RATIO = 0.85
+_POST_COMPACTION_ROTATION_RATIO = 0.55
 _UNCOMPACTED_ROTATION_RATIO = 1.15
 
 _LOCAL_HOST_SUFFIXES = (
@@ -272,14 +266,10 @@ class _CalibratedCacheHorizon:
 
 @dataclass(frozen=True, slots=True)
 class WindowLifecycleDecision:
-    """Outcome of evaluating whether an agent conversation should retain warm cache or recycle cleanly."""
+    """Outcome of evaluating whether an agent conversation window has reached its rotation watermark."""
 
     should_recycle: bool
     reason: str | None
-    effective_horizon_seconds: float
-    predicted_hit_ratio: float
-    keep_wake_cost_units: float
-    lean_wake_cost_units: float
 
 
 # ------------------------------------------------------------------
@@ -576,31 +566,8 @@ def calibrate_effective_cache_horizon(
     )
 
 
-def _predict_cache_hit_ratio_after_wait(
-    expected_wait_seconds: float,
-    calibration: _CalibratedCacheHorizon,
-) -> float:
-    """Predict expected `cache_read_ratio` in `[0.0, 1.0]` when waking after `expected_wait_seconds`."""
-    wait = max(0.0, float(expected_wait_seconds))
-    horizon = max(1.0, calibration.effective_horizon_seconds)
-    warm_ceiling = (
-        0.15 if calibration.eviction_pressure_detected else calibration.recent_warm_hit_ratio
-    )
-    if wait <= 0.0:
-        return warm_ceiling
-    safe_band = 0.75 * horizon
-    if wait <= safe_band:
-        return warm_ceiling
-    cliff_band = 1.25 * horizon
-    floor_ratio = 0.0 if calibration.profile.mechanism == "ephemeral_ttl" else 0.05
-    if wait >= cliff_band:
-        return floor_ratio
-    progress = (wait - safe_band) / max(1.0, cliff_band - safe_band)
-    return round(max(floor_ratio, warm_ceiling * (1.0 - progress) + floor_ratio * progress), 4)
-
-
 # ------------------------------------------------------------------
-# Cost-and-footprint window lifecycle decision engine
+# Single-owner conversation window rotation watermark
 # ------------------------------------------------------------------
 
 
@@ -609,164 +576,48 @@ def evaluate_window_lifecycle(
     latest_prompt_tokens: int,
     compaction_events: int,
     auto_compact_tokens: int,
-    profile: VendorCacheProfile | None = None,
-    samples: Sequence[CacheGapSample] = (),
-    model: str | None = None,
-    expected_wait_seconds: float = 0.0,
-    at_node_boundary: bool = False,
-    completed_nodes_in_window: int = 0,
-    lean_wake_prompt_tokens: int = _DEFAULT_LEAN_WAKE_PROMPT_TOKENS,
 ) -> WindowLifecycleDecision:
-    """Decide whether to keep a warm conversation window or archive and open a lean hot-index window.
+    """Decide whether an active conversation window should rotate at a clean step boundary.
 
-    Single repository-wide owner for conversation window lifecycle across all roles (`Coordinator`,
+    Single repository-wide owner for conversation window rotation across all roles (`Coordinator`,
     `Explorer`, `Experimenter`, `Supervisor`, `Watchdog`, `Knowledge`, `Maintainer`, and host CLI
-    pulses). Evaluates three strictly separated conditions:
-      1. Hard context degradation ceiling (`compactions >= 3` at `85%` budget or `0` compactions
-         above `115%` budget): always recycle to prevent attention collapse.
-      2. Clean unit/node-settlement boundary (`at_node_boundary=True`, `completed_nodes_in_window >= 1`):
-         keeps lean warm conversations alive across consecutive fast units, recycling only when
-         accumulated multi-unit build/probe history exceeds the healthy reuse ceiling (or when
-         active VRAM eviction pressure already forfeits cache hits on a heavy window).
-      3. Pre-wait evaluation or monitoring boundary (`expected_wait_seconds > 0`): recycles before
-         sleeping strictly when `expected_wait_seconds` clearly exceeds the backend's calibrated
-         cache lifetime AND opening a lean Turn-1 context costs at least 45% less in rate-weighted
-         input spend than waking the expired window.
+    pulses). Keeps uncompacted windows alive up to `auto_compact_tokens` (`512K`) so warm prefix
+    caches and in-window context are never discarded prematurely, and rotates at clean step
+    settlement boundaries under two conditions:
+      1. Post-compaction 55% watermark (`compaction_events >= 1` and active `prompt_tokens`
+         refilled to `55%` of `auto_compact_tokens`, 281,600 tokens at `512K`), consuming the
+         low-cost post-compaction window while rotating before attention degrades in the 400K+ tail.
+      2. Overflow safety ceiling (`compaction_events < 3` and `prompt_tokens >= 115%` of
+         `auto_compact_tokens`), preventing context-window overflow if native compaction did not
+         trigger.
     """
-    eff_profile = profile or _DEFAULT_NEUTRAL_PROFILE
-    calibration = calibrate_effective_cache_horizon(eff_profile, samples)
-    horizon = calibration.effective_horizon_seconds
-    hit_ratio = _predict_cache_hit_ratio_after_wait(expected_wait_seconds, calibration)
-
     cur_tokens = max(0, int(latest_prompt_tokens))
-    lean_tokens = max(4_096, int(lean_wake_prompt_tokens))
-    keep_in_rate, keep_read_rate, keep_write_rate = _resolve_relative_token_rates(
-        model,
-        eff_profile,
-        prompt_tokens=cur_tokens,
-    )
-    lean_in_rate, lean_read_rate, lean_write_rate = _resolve_relative_token_rates(
-        model,
-        eff_profile,
-        prompt_tokens=lean_tokens,
-    )
-    keep_cost = _estimate_post_wait_input_cost(
-        prompt_tokens=cur_tokens,
-        first_call_hit_ratio=hit_ratio,
-        followup_hit_ratio=(
-            0.15 if calibration.eviction_pressure_detected else calibration.recent_warm_hit_ratio
-        ),
-        input_rate=keep_in_rate,
-        cache_read_rate=keep_read_rate,
-        cache_write_rate=keep_write_rate,
-        re_writes_ephemeral=(eff_profile.mechanism == "ephemeral_ttl" and hit_ratio < 0.25),
-    )
-    lean_cost = _estimate_post_wait_input_cost(
-        prompt_tokens=lean_tokens,
-        first_call_hit_ratio=0.0,
-        followup_hit_ratio=(0.15 if calibration.eviction_pressure_detected else 0.80),
-        input_rate=lean_in_rate,
-        cache_read_rate=lean_read_rate,
-        cache_write_rate=lean_write_rate,
-        re_writes_ephemeral=(eff_profile.mechanism == "ephemeral_ttl"),
-    )
-
-    # 1. Hard context degradation watermark.
-    if auto_compact_tokens > 0:
-        refill_ceiling = max(1, int(auto_compact_tokens * _ROTATION_PROMPT_BUDGET_RATIO))
-        if compaction_events >= 3 and cur_tokens >= refill_ceiling:
+    compactions = max(0, int(compaction_events))
+    budget = int(auto_compact_tokens)
+    if budget > 0:
+        refill_ceiling = max(1, int(budget * _POST_COMPACTION_ROTATION_RATIO))
+        if compactions >= 1 and cur_tokens >= refill_ceiling:
             return WindowLifecycleDecision(
                 should_recycle=True,
-                reason=f"compactions={compaction_events},prompt_tokens={cur_tokens}/{auto_compact_tokens}",
-                effective_horizon_seconds=horizon,
-                predicted_hit_ratio=hit_ratio,
-                keep_wake_cost_units=keep_cost,
-                lean_wake_cost_units=lean_cost,
+                reason=f"compactions={compactions},prompt_tokens={cur_tokens}/{budget}",
             )
         uncompacted_ceiling = max(
-            auto_compact_tokens + 1,
-            int(auto_compact_tokens * _UNCOMPACTED_ROTATION_RATIO),
+            budget + 1,
+            int(budget * _UNCOMPACTED_ROTATION_RATIO),
         )
-        if compaction_events == 0 and cur_tokens >= uncompacted_ceiling:
+        if compactions < 3 and cur_tokens >= uncompacted_ceiling:
             return WindowLifecycleDecision(
                 should_recycle=True,
-                reason=f"prompt_tokens={cur_tokens}/{auto_compact_tokens}",
-                effective_horizon_seconds=horizon,
-                predicted_hit_ratio=hit_ratio,
-                keep_wake_cost_units=keep_cost,
-                lean_wake_cost_units=lean_cost,
+                reason=f"prompt_tokens={cur_tokens}/{budget}",
             )
-
-    # 2. Clean inter-unit boundary (`at_node_boundary=True` after settling >= 1 unit in this window).
-    if at_node_boundary and completed_nodes_in_window >= 1 and auto_compact_tokens > 0:
-        node_bloat_ceiling = max(
-            _NODE_BOUNDARY_MIN_BLOAT_TOKENS,
-            int(auto_compact_tokens * _NODE_BOUNDARY_REUSE_BUDGET_RATIO),
-        )
-        compacted_node_ceiling = max(
-            _EVICTION_PRESSURE_BLOAT_TOKENS,
-            int(auto_compact_tokens * _NODE_BOUNDARY_COMPACTED_BUDGET_RATIO),
-        )
-        if cur_tokens >= node_bloat_ceiling or (
-            compaction_events >= 1 and cur_tokens >= compacted_node_ceiling
-        ):
-            return WindowLifecycleDecision(
-                should_recycle=True,
-                reason=(
-                    f"node_boundary_bloat(prompt_tokens={cur_tokens},settled_nodes="
-                    f"{completed_nodes_in_window},compactions={compaction_events})"
-                ),
-                effective_horizon_seconds=horizon,
-                predicted_hit_ratio=hit_ratio,
-                keep_wake_cost_units=keep_cost,
-                lean_wake_cost_units=lean_cost,
-            )
-        if calibration.eviction_pressure_detected and cur_tokens >= _EVICTION_PRESSURE_BLOAT_TOKENS:
-            return WindowLifecycleDecision(
-                should_recycle=True,
-                reason=(
-                    f"node_boundary_eviction_pressure(vendor={eff_profile.vendor_family},"
-                    f"horizon={int(horizon)}s,prompt_tokens={cur_tokens})"
-                ),
-                effective_horizon_seconds=horizon,
-                predicted_hit_ratio=hit_ratio,
-                keep_wake_cost_units=keep_cost,
-                lean_wake_cost_units=lean_cost,
-            )
-
-    # 3. Pre-wait unload check (`AWAIT_EXPERIMENT`, `CHECK_EXPERIMENTS` wait, or outer sleep).
-    if (
-        profile is not None
-        and expected_wait_seconds > horizon * _WAIT_HORIZON_CLEAR_MARGIN
-        and cur_tokens >= _MIN_UNLOAD_WINDOW_TOKENS
-        and keep_cost > 0.0
-        and lean_cost <= keep_cost * _LEAN_WAKE_COST_SAVINGS_RATIO
-    ):
-        return WindowLifecycleDecision(
-            should_recycle=True,
-            reason=(
-                f"pre_wait_cache_expiry(vendor={eff_profile.vendor_family},"
-                f"expected_wait={int(expected_wait_seconds)}s>horizon={int(horizon)}s,"
-                f"prompt_tokens={cur_tokens},hit_pred={hit_ratio:.2f})"
-            ),
-            effective_horizon_seconds=horizon,
-            predicted_hit_ratio=hit_ratio,
-            keep_wake_cost_units=keep_cost,
-            lean_wake_cost_units=lean_cost,
-        )
-
     return WindowLifecycleDecision(
         should_recycle=False,
         reason=None,
-        effective_horizon_seconds=horizon,
-        predicted_hit_ratio=hit_ratio,
-        keep_wake_cost_units=keep_cost,
-        lean_wake_cost_units=lean_cost,
     )
 
 
 # ------------------------------------------------------------------
-# Module-private endpoint & cost helpers
+# Module-private endpoint helpers
 # ------------------------------------------------------------------
 
 
@@ -798,54 +649,3 @@ def _is_self_hosted_endpoint(base_url: str, provider: str, raw_model: str) -> bo
     except ValueError:
         return "." not in host
     return bool(addr.is_loopback or addr.is_private or addr.is_link_local)
-
-
-def _resolve_relative_token_rates(
-    model: str | None,
-    profile: VendorCacheProfile,
-    *,
-    prompt_tokens: int,
-) -> tuple[float, float, float]:
-    """Return `(uncached_input_rate, cache_read_rate, cache_write_rate)` per MTok for `prompt_tokens`."""
-    pricing = resolve_model_pricing(model) if model else None
-    if pricing is not None:
-        in_rate, _, raw_read_rate, raw_write_rate = pricing.rate_for_input(max(0, prompt_tokens))
-        if in_rate > 0.0:
-            read_rate = (
-                raw_read_rate
-                if raw_read_rate > 0.0
-                else in_rate * profile.default_cached_read_discount
-            )
-            write_rate = (
-                raw_write_rate
-                if raw_write_rate > 0.0
-                else in_rate * (1.0 + profile.write_surcharge_ratio)
-            )
-            return (in_rate, read_rate, write_rate)
-    in_rate = 1.0
-    read_rate = profile.default_cached_read_discount
-    write_rate = 1.0 + profile.write_surcharge_ratio
-    return (in_rate, read_rate, write_rate)
-
-
-def _estimate_post_wait_input_cost(
-    *,
-    prompt_tokens: int,
-    first_call_hit_ratio: float,
-    followup_hit_ratio: float,
-    input_rate: float,
-    cache_read_rate: float,
-    cache_write_rate: float,
-    re_writes_ephemeral: bool,
-) -> float:
-    """Estimate rate-weighted prompt cost across a 2-call post-wait settlement turn (`read` + `submit`)."""
-    if prompt_tokens <= 0:
-        return 0.0
-    mtok = prompt_tokens / 1_000_000.0
-    hit1 = max(0.0, min(1.0, first_call_hit_ratio))
-    miss_rate_first = cache_write_rate if re_writes_ephemeral else input_rate
-    call1 = mtok * (hit1 * cache_read_rate + (1.0 - hit1) * miss_rate_first)
-    mtok2 = (prompt_tokens + 3_500) / 1_000_000.0
-    hit2 = max(0.0, min(1.0, followup_hit_ratio))
-    call2 = mtok2 * (hit2 * cache_read_rate + (1.0 - hit2) * input_rate)
-    return round(call1 + call2, 6)

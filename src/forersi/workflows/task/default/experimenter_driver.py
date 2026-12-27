@@ -339,8 +339,6 @@ class ExperimentLeaseTable:
                         )
                     self.runbook_ready = self.workflow.runbook_path.is_file()
                     assert agent is not None
-                    if self.runbook_ready:
-                        agent.note_unit_settled_in_window()
                     self.deterministic.ensure_wave_supervisor()
                     self.notify_queue()
                     self.workflow.explorers.wake_all()
@@ -351,7 +349,6 @@ class ExperimentLeaseTable:
                     agent = await self._rotate_worker_agent_if_needed(
                         worker_index,
                         agent,
-                        at_node_boundary=True,
                     )
                 finally:
                     self.study_in_progress = False
@@ -467,11 +464,9 @@ class ExperimentLeaseTable:
                         )
                         self.notify_queue()
                         assert agent is not None
-                        agent.note_unit_settled_in_window()
                         agent = await self._rotate_worker_agent_if_needed(
                             worker_index,
                             agent,
-                            at_node_boundary=True,
                         )
                     finally:
                         self.study_in_progress = False
@@ -686,8 +681,6 @@ class ExperimentLeaseTable:
                                 self.proactive_infra_settled_eval_count
                             )
                             self.workflow.save_checkpoint()
-                            if infra_settled:
-                                agent.note_unit_settled_in_window()
                             EXPERIMENTER_STATE_GRAPH.validate_transition(
                                 ExperimenterStep.STUDY_ENVIRONMENT,
                                 ExperimenterStep.AWAIT_QUEUE,
@@ -695,7 +688,6 @@ class ExperimentLeaseTable:
                             agent = await self._rotate_worker_agent_if_needed(
                                 worker_index,
                                 agent,
-                                at_node_boundary=True,
                             )
                         finally:
                             self._proactive_infra_agent = None
@@ -1076,8 +1068,6 @@ class ExperimentLeaseTable:
                         self._release_untracked_turn_claims(agent)
                         self._requeue_unreported_runs_for_owner(agent.agent_name)
 
-                if agent.settled_in_turn:
-                    agent.note_unit_settled_in_window()
                 self._requeue_unreported_runs_for_owner(agent.agent_name)
                 fault_guard.reset()
                 still_owned = [
@@ -1094,27 +1084,9 @@ class ExperimentLeaseTable:
                 state = next_state
                 if still_owned:
                     self.workflow.save_checkpoint()
-                expected_wait = 0.0
-                if still_owned and not self.has_claimable_queued_experiment(
-                    worker_index=worker_index
-                ):
-                    now_mono = time.monotonic()
-                    due_deltas = [
-                        (
-                            max(0.0, lease.due_at_monotonic - now_mono)
-                            if lease.due_at_monotonic > 0.0
-                            else max(0.0, float(lease.check_after_seconds))
-                        )
-                        for eid in still_owned
-                        if (lease := self.active_leases.get(eid)) is not None
-                    ]
-                    if due_deltas:
-                        expected_wait = min(due_deltas)
                 agent = await self._rotate_worker_agent_if_needed(
                     worker_index,
                     agent,
-                    expected_wait_seconds=expected_wait,
-                    at_node_boundary=(not still_owned),
                 )
             except AgentKickedTurnError:
                 self._requeue_unreported_runs_for_owner(agent.agent_name)
@@ -3351,7 +3323,7 @@ class ExperimentLeaseTable:
         for row in incoming:
             note_lines.append(
                 f"- `{row.condition} / {row.metric}`: {row.value} {row.unit} "
-                f"({row.direction} is better; `reference`) — `{row.evidence}`"
+                f"({row.direction} is better; `reference`): `{row.evidence}`"
             )
         self.workflow.exploration_pool.update(
             BASELINE_ID,
@@ -3502,16 +3474,9 @@ class ExperimentLeaseTable:
         self,
         worker_index: int,
         agent: ExperimenterAgent,
-        *,
-        expected_wait_seconds: float = 0.0,
-        at_node_boundary: bool = False,
     ) -> ExperimenterAgent | None:
-        """Retire a degraded or pre-wait expired `ExperimenterAgent` onto `experimenter-N-2`."""
-        reason = check_boundary_rotation_due(
-            agent,
-            expected_wait_seconds=expected_wait_seconds,
-            at_node_boundary=at_node_boundary,
-        )
+        """Retire `ExperimenterAgent` onto `experimenter-N-2` when post-compaction active context reaches 55% of `auto_compact_tokens`."""
+        reason = check_boundary_rotation_due(agent)
         if reason is None:
             return agent
         async with self._worker_lock(worker_index):
@@ -3791,7 +3756,12 @@ class ExperimentLeaseTable:
                     prior_short,
                 )
             )
-            had_saved_history = prior_short in workgroup.agents or bool(prior_files)
+            has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
+            had_saved_history = has_owned or await asyncio.to_thread(
+                target_agent.has_substantive_work_history
+            )
+            if not had_saved_history and prior_short not in workgroup.agents:
+                await target_agent.discard_unsettled_conversation()
             cfg = target_agent.agent_runtime.agent_config
             prior_slot = self.workflow.agent_scheduler.active_agents.get(target_agent)
             prior_settings: ModelSettings = (
@@ -3799,7 +3769,6 @@ class ExperimentLeaseTable:
                 if prior_slot is not None
                 else (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
             )
-            has_owned = any(lease.owner == prior_short for lease in self.active_leases.values())
             if had_saved_history or has_owned:
                 failover_briefing = (
                     self._build_lease_handoff_briefing(target_agent)

@@ -223,10 +223,17 @@ class AgentStepSubmissionError(AgentTurnError):
 class AgentQuotaExhaustedError(AgentTurnError):
     """Raised immediately (without blind retries) when model quota, credits, or auth are exhausted."""
 
-    def __init__(self, message: str, *, agent: BaseAgent | None = None) -> None:
-        """Record `message` and the exhausted `agent` instance for role-slot failover."""
+    def __init__(
+        self,
+        message: str,
+        *,
+        agent: BaseAgent | None = None,
+        quota_reported: bool = False,
+    ) -> None:
+        """Record `message`, the exhausted `agent` instance, and whether quota state was recorded."""
         super().__init__(message)
         self.agent = agent
+        self.quota_reported = quota_reported
 
 
 class AgentKickedTurnError(AgentTurnError):
@@ -479,7 +486,7 @@ async def isolate_local_worker_fault(
             agent.base_workflow.workflow_runtime_directory,
             agent.get_full_name(),
             kind="boundary",
-            reason=reason[:200],
+            reason=reason.strip(),
             role=agent.role_name,
             planned=False,
         )

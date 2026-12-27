@@ -196,7 +196,7 @@ def build_live_member_state_entry(
     rotation_due = (not inactive_all) and (
         agent.evaluate_window_lifecycle_decision().should_recycle
         if runtime.operator_chat_owned
-        else (check_boundary_rotation_due(agent, at_node_boundary=True) is not None)
+        else (check_boundary_rotation_due(agent) is not None)
     )
     tracker = agent.active_turn_work
     turn_started = (

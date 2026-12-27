@@ -37,7 +37,10 @@ from forersi.workflow_runtimes.turn_errors import (
     AgentTransientTurnError,
     is_closed_runtime_turn_race,
 )
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
+from forersi.workflow_runtimes.working_register import (
+    append_working_register_reminder,
+    archive_and_clear_seat_scratchpad,
+)
 from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
@@ -196,7 +199,6 @@ async def run_maintenance_subflow(
                 workspace_id=workspace_id,
                 maintainer=maintainer,
             )
-            maintainer.note_unit_settled_in_window()
             completed_turn = True
         except AgentKickedTurnError:
             workflow.mark_prenode_cycle_settled()
@@ -555,12 +557,7 @@ async def run_maintainer_graph_cycle(
                             for s in latest_planned
                             if s.slice_id not in workflow.checkpoint.completed_slice_ids
                         ]
-                        if execution.completed_slice_ids:
-                            maintainer.note_unit_settled_in_window()
-                        rotation_reason = check_boundary_rotation_due(
-                            maintainer,
-                            at_node_boundary=True,
-                        )
+                        rotation_reason = check_boundary_rotation_due(maintainer)
                         if (
                             rotation_reason is not None
                             and still_remaining
@@ -849,7 +846,12 @@ async def execute_maintenance_decision(
                     ),
                 )
                 if maintainer is not None:
-                    await maintainer.reset_conversation()
+                    archive_and_clear_seat_scratchpad(
+                        workflow.session_directory,
+                        maintainer.get_full_name(),
+                        reason=f"Blind Checker premise/bloat reset on #{decision.candidate_id}",
+                    )
+                    await maintainer.reset_conversation(preserve_heritage=False)
                 reason_lines = [
                     line.rstrip() for line in verdict.reason.strip().splitlines() if line.strip()
                 ][:16]

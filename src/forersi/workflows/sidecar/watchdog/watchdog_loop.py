@@ -45,7 +45,10 @@ from forersi.workflow_runtimes.turn_errors import (
 )
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
+from forersi.workflow_runtimes.working_register import (
+    append_working_register_reminder,
+    archive_and_clear_seat_scratchpad,
+)
 from forersi.workflow_runtimes.workspace_change_ledger import compute_session_tree_review_digest
 from forersi.workflows.principles import resolve_principle_paths
 
@@ -567,12 +570,10 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 horizon_seconds=resolved_horizon,
                 wake_reasons=wake_reasons,
             )
-            auditor.note_unit_settled_in_window()
             workflow.save_checkpoint()
             await workflow.rotate_lead_if_needed(
                 auditor,
                 allow_active_worktree_relay=True,
-                expected_wait_seconds=float(resolved_horizon or 0.0),
             )
         finally:
             if not decision_applied and not suppress_watermark_rollback:
@@ -625,13 +626,19 @@ async def maybe_rotate_watchdog_causally(
             faults.append(
                 DeadEndAutopsy(
                     attempted_route="Previous Watchdog oversight posture flagged by outer RSI Supervisor.",
-                    physical_falsification=note[:400],
+                    physical_falsification=note,
                 )
             )
 
     if reset_reasons:
         workflow.checkpoint.reset_for_causal_replacement()
-        await auditor.reset_conversation()
+        joined_reasons = ", ".join(reset_reasons)
+        archive_and_clear_seat_scratchpad(
+            workflow.session_directory,
+            auditor.get_full_name(),
+            reason=joined_reasons,
+        )
+        await auditor.reset_conversation(preserve_heritage=False)
         principle_facts = tuple(
             VerifiedFact(
                 source=str(path),

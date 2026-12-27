@@ -41,6 +41,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.turn1_briefing import BRIEFINGS_DIR_NAME
 from forersi.workflow_runtimes.working_register import (
+    SEAT_SCRATCHPAD_HEADING,
     build_and_persist_working_register,
     read_task_goal_and_constraints,
     working_register_path,
@@ -65,6 +66,7 @@ __all__ = [
     "lineage_heritage_path",
     "live_heritage_path",
     "persist_rotation_seat_heritage",
+    "read_latest_live_heritage_summary",
     "refresh_seat_live_heritage",
     "session_briefings_directory",
     "session_live_heritage_directory",
@@ -81,6 +83,7 @@ class SeatHeritageBundle:
     live_file: Path | None = None
     register_file: Path | None = None
     generation_count: int = 0
+    falsified_count: int = 0
 
 
 def session_briefings_directory(session_directory: Path) -> Path:
@@ -140,16 +143,19 @@ def persist_rotation_seat_heritage(
     *,
     predecessor_member: str | None = None,
     target_agent_name: str | None = None,
+    extra_transcript_files: Sequence[Path] = (),
 ) -> SeatHeritageBundle:
     """Persist 4D rotation heritage files (`shift`, `lineage`, `live`, `register`) for healthy shifts.
 
     Accepts optional `target_agent_name` (such as `watchdog-1-2`) so pre-spawn successor handoffs
-    write `<successor>_shift_heritage.md` directly after `discard_member` archives the predecessor.
+    write `<successor>_shift_heritage.md` directly after `discard_member` archives the predecessor,
+    plus `extra_transcript_files` captured right before in-place conversation resets.
     """
     return _persist_seat_heritage(
         agent,
         predecessor_member=predecessor_member,
         target_agent_name=target_agent_name,
+        extra_transcript_files=extra_transcript_files,
         write_rotation_files=True,
         write_live_file=True,
     )
@@ -159,19 +165,38 @@ def refresh_seat_live_heritage(
     agent: BaseAgent,
     *,
     predecessor_member: str | None = None,
+    extra_transcript_files: Sequence[Path] = (),
 ) -> Path | None:
-    """Refresh `<workgroup>--<seat_base>_live_heritage.md` on intra-seat `512K` compaction.
+    """Refresh `<workgroup>--<seat_base>_live_heritage.md` on intra-seat `512K` compaction or reset.
 
-    Called off the event loop (`asyncio.to_thread`) by `BaseAgent` before post-compaction prompts.
-    Strictly returns `None` for zero-context blind `Checker`.
+    Called off the event loop (`asyncio.to_thread`) by `BaseAgent` before post-compaction prompts
+    and non-kick conversation resets. Strictly returns `None` for zero-context blind `Checker`.
     """
     return _persist_seat_heritage(
         agent,
         predecessor_member=predecessor_member,
         target_agent_name=None,
+        extra_transcript_files=extra_transcript_files,
         write_rotation_files=False,
         write_live_file=True,
     ).live_file
+
+
+def read_latest_live_heritage_summary(
+    session_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
+) -> str:
+    """Return the latest uncapped settled step conclusion from `<seat>_live_heritage.md` or shift archive."""
+    for candidate in (
+        live_heritage_path(session_directory, workgroup_name, agent_name),
+        shift_heritage_path(session_directory, workgroup_name, agent_name),
+    ):
+        if candidate.is_file():
+            _, _, summary = _extract_final_shift_entry(candidate)
+            if summary:
+                return summary
+    return ""
 
 
 def _persist_seat_heritage(
@@ -179,6 +204,7 @@ def _persist_seat_heritage(
     *,
     predecessor_member: str | None,
     target_agent_name: str | None,
+    extra_transcript_files: Sequence[Path] = (),
     write_rotation_files: bool,
     write_live_file: bool,
 ) -> SeatHeritageBundle:
@@ -238,7 +264,9 @@ def _persist_seat_heritage(
     runtime_live_files: tuple[Path, ...] = ()
     with suppress(OSError):
         runtime_live_files = tuple(
-            resolve_heritage_transcript_paths(agent.agent_runtime.conversation_files())
+            resolve_heritage_transcript_paths(
+                (*extra_transcript_files, *agent.agent_runtime.conversation_files())
+            )
         )
     if runtime_live_files and source_label != current_label:
         src_idx = next(
@@ -366,7 +394,7 @@ def _persist_seat_heritage(
             doc.extend(node_lineage_lines)
         if falsified_lines:
             doc.append("\n## 3. Verified Falsified Dead Ends Across Session Lineage")
-            doc.extend(falsified_lines[-24:])
+            doc.extend(falsified_lines)
         if prior_gen_order:
             doc.append(
                 "\n## 4. Chronological Cross-Generation & Live Pre-Compaction Record (100% Uncapped, Tool Noise Stripped)"
@@ -426,6 +454,7 @@ def _persist_seat_heritage(
         live_file=written_live,
         register_file=register_file,
         generation_count=len(prior_gen_order),
+        falsified_count=len(falsified_lines),
     )
 
 
@@ -554,7 +583,7 @@ def _collect_pool_lineage_context(
                         and (eid, " ".join(item.name.split()).lower()) not in seen_falsified_keys
                     ):
                         seen_falsified_keys.add((eid, " ".join(item.name.split()).lower()))
-                        falsified_lines.append(f"- `#{eid}` ({item.name}): {why[:320]}")
+                        falsified_lines.append(f"- `#{eid}` ({item.name}): {why}")
     return node_lines, falsified_lines
 
 
@@ -599,17 +628,26 @@ def build_seat_heritage_handoff_lines(bundle: SeatHeritageBundle) -> tuple[str, 
             )
 
     if bundle.lineage_file is not None and bundle.lineage_file.is_file():
-        lin_lines, lin_bytes, gen_spans = _inspect_lineage_generation_spans(bundle.lineage_file)
+        lin_lines, lin_bytes, gen_spans, dead_end_count = _inspect_lineage_generation_spans(
+            bundle.lineage_file
+        )
+        effective_dead_ends = max(bundle.falsified_count, dead_end_count)
+        dead_end_clause = (
+            f"; {effective_dead_ends} verified dead end(s) uncapped in Section 3"
+            if effective_dead_ends > 0
+            else ""
+        )
         span_clause = f"; generation spans: {', '.join(gen_spans)}" if gen_spans else ""
         rows.append(
             f"- Dimension 2 (Cumulative Multi-Generation Lineage Archive across "
             f"{max(1, bundle.generation_count)} shift(s), {lin_lines} lines, {lin_bytes:,} bytes"
-            f"{span_clause}): `{bundle.lineage_file}`"
+            f"{dead_end_clause}{span_clause}): `{bundle.lineage_file}`"
         )
 
     if bundle.register_file is not None and bundle.register_file.is_file():
         rows.append(
-            f"- Dimension 3 (Seat-Persistent Live Working Register on disk): `{bundle.register_file}`"
+            f"- Dimension 3 (Seat-Persistent Live Working Register & protected bottom "
+            f"`{SEAT_SCRATCHPAD_HEADING}` scratchpad on disk): `{bundle.register_file}`"
         )
 
     return tuple(rows)
@@ -662,8 +700,15 @@ def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
         live_file if live_file.is_file() else (lineage_file if lineage_file.is_file() else None)
     )
     if span_source is not None:
-        lin_lines, lin_bytes, gen_spans = _inspect_lineage_generation_spans(span_source)
+        lin_lines, lin_bytes, gen_spans, dead_end_count = _inspect_lineage_generation_spans(
+            span_source
+        )
         if gen_spans or lineage_file.is_file():
+            dead_end_clause = (
+                f"; {dead_end_count} verified dead end(s) uncapped in Section 3"
+                if dead_end_count > 0
+                else ""
+            )
             span_clause = f"; generation spans: {', '.join(gen_spans)}" if gen_spans else ""
             extra_lineage = (
                 f" (cumulative shift archive: `{lineage_file}`)"
@@ -672,14 +717,16 @@ def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
             )
             rows.append(
                 f"- Dimension 2 (Cross-Generation & Intra-Seat Lineage Archive on disk, "
-                f"{lin_lines} lines, {lin_bytes:,} bytes{span_clause}): "
+                f"{lin_lines} lines, {lin_bytes:,} bytes{dead_end_clause}{span_clause}): "
                 f"`{span_source}`{extra_lineage}"
             )
 
     reg_file = agent.persistent_register_path()
     if reg_file is not None and reg_file.is_file():
         rows.append(
-            f"- Dimension 3 (Seat-Persistent Live Working Register on disk, also included in full below): `{reg_file}`"
+            f"- Dimension 3 (Seat-Persistent Live Working Register & protected bottom "
+            f"`{SEAT_SCRATCHPAD_HEADING}` scratchpad on disk, also included in full below): "
+            f"`{reg_file}`"
         )
 
     ecosystem_paths: list[Path] = []
@@ -740,17 +787,25 @@ def _extract_final_shift_entry(shift_file: Path) -> tuple[int, int, str]:
     return len(lines), len(raw_bytes), clean_tail("\n".join(body_lines))
 
 
-def _inspect_lineage_generation_spans(lineage_file: Path) -> tuple[int, int, list[str]]:
-    """Return `(line_count, byte_size, ['gen@Lstart-Lend', ...])` from `lineage_file`."""
+def _inspect_lineage_generation_spans(lineage_file: Path) -> tuple[int, int, list[str], int]:
+    """Return `(line_count, byte_size, ['gen@Lstart-Lend', ...], dead_end_count)` from `lineage_file`."""
     try:
         raw_bytes = lineage_file.read_bytes()
     except OSError:
-        return 0, 0, []
+        return 0, 0, [], 0
     lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
     starts: dict[str, int] = {}
     spans: list[tuple[str, int, int]] = []
+    in_dead_ends = False
+    dead_end_count = 0
     for lineno, raw_line in enumerate(lines, 1):
         stripped = raw_line.strip()
+        if stripped.startswith("## "):
+            in_dead_ends = stripped.startswith(
+                "## 3. Verified Falsified Dead Ends Across Session Lineage"
+            )
+        elif in_dead_ends and stripped.startswith("- `#"):
+            dead_end_count += 1
         if stripped.startswith("<!-- FORERSI_GEN_START:") and stripped.endswith("-->"):
             gen = stripped.removeprefix("<!-- FORERSI_GEN_START:").removesuffix("-->").strip()
             if gen:
@@ -763,4 +818,4 @@ def _inspect_lineage_generation_spans(lineage_file: Path) -> tuple[int, int, lis
     formatted = [f"`{gen.rsplit('/', 1)[-1]}` `L{s}-L{e}`" for gen, s, e in shown]
     if len(spans) > len(shown):
         formatted.insert(0, f"+{len(spans) - len(shown)} earlier")
-    return len(lines), len(raw_bytes), formatted
+    return len(lines), len(raw_bytes), formatted, dead_end_count

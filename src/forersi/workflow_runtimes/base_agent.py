@@ -34,7 +34,10 @@ from forersi.agent_runtimes.cache_lifecycle import (
     WindowLifecycleDecision,
     evaluate_window_lifecycle,
 )
-from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
+from forersi.agent_runtimes.saved_transcript import (
+    has_substantive_saved_member_work,
+    list_saved_member_transcript_files,
+)
 from forersi.agent_runtimes.session_profiles import (
     bind_member_session_oauth_lease,
     failover_member_oauth_profile,
@@ -50,6 +53,7 @@ from forersi.config import AgentConfig
 from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
 from forersi.workflow_runtimes.seat_heritage import (
     live_heritage_path,
+    persist_rotation_seat_heritage,
     refresh_seat_live_heritage,
 )
 from forersi.workflow_runtimes.step_tools import (
@@ -102,6 +106,7 @@ from forersi.workflow_runtimes.turn_errors import (
 from forersi.workflow_runtimes.types import RoleActivityKind
 from forersi.workflow_runtimes.working_register import (
     append_working_register_reminder,
+    archive_and_clear_seat_scratchpad,
     clear_operator_intent_delivery,
     format_operator_intent_context_block,
     format_operator_intent_delta_block,
@@ -232,7 +237,6 @@ class BaseAgent:
         self.observed_call_count: int = 0
         self.dispatched_step_turns: int = 0
         self.observed_conversation_key: str = ""
-        self.completed_units_in_window: int = 0
         self._turns_settled_in_window: int = 0
         self.compaction_detected_since_last_step: bool = False
         self.last_dispatched_compaction_reanchor: bool = False
@@ -804,7 +808,7 @@ class BaseAgent:
         expected: ExpectedToolCalls,
         *,
         max_attempts: int | None = None,
-        retry_prompt: str | None = None,
+        retry_prompt: str | Callable[[], str | None] | None = None,
         is_step_complete: Callable[[], bool] | None = None,
         post_turn_check: Callable[[], Awaitable[None]] | None = None,
         turn_timeout_seconds: float | None = None,
@@ -849,7 +853,7 @@ class BaseAgent:
         expected: ExpectedToolCalls,
         *,
         limit: int,
-        retry_prompt: str | None = None,
+        retry_prompt: str | Callable[[], str | None] | None = None,
         is_step_complete: Callable[[], bool] | None = None,
         post_turn_check: Callable[[], Awaitable[None]] | None = None,
         turn_timeout_seconds: float | None = None,
@@ -947,9 +951,30 @@ class BaseAgent:
                             self,
                             node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                         )
+                    if not self.base_workflow.storage_abandoned and not self.agent_runtime.closed:
+                        from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
+
+                        with suppress(OSError, ValueError):
+                            live_steps = await asyncio.to_thread(
+                                count_member_tool_calls,
+                                self.base_workflow.session_directory,
+                                self.workgroup.workgroup_name,
+                                self.agent_name,
+                                active_files=self.agent_runtime.conversation_files(),
+                            )
+                            self.agent_runtime.desired_pane_tool_calls = live_steps
+                            self.base_workflow.member_tool_call_counts[self.get_full_name()] = (
+                                live_steps
+                            )
+                    current_ws_sig = await asyncio.to_thread(
+                        self.active_workspace_progress_signature
+                    )
                     if post_turn_check is not None:
                         await post_turn_check()
-                    status = self.tool_submission_status(max_attempts=effective_limit)
+                    status = self.tool_submission_status(
+                        max_attempts=effective_limit,
+                        current_workspace_sig=current_ws_sig,
+                    )
                     self.log_step_attempt(
                         expected,
                         status=status,
@@ -959,11 +984,30 @@ class BaseAgent:
                     )
                     if status == "not_submitted":
                         # Never re-send the full initial `prompt` into a conversation that already settled it.
-                        next_prompt = (
-                            retry_prompt
-                            if retry_prompt is not None
-                            else build_step_retry_prompt(expected, self.step_tool_calls)
-                        )
+                        if retry_prompt is None:
+                            resolved_retry: str | None = None
+                        elif isinstance(retry_prompt, str):
+                            resolved_retry = retry_prompt
+                        else:
+                            resolved_retry = retry_prompt()
+                        if resolved_retry:
+                            unrecovered = (
+                                self.step_tool_calls.unrecovered_tool_error
+                                if self.step_tool_calls is not None
+                                else None
+                            )
+                            if unrecovered is not None:
+                                last_tool, last_error = unrecovered
+                                next_prompt = (
+                                    f"Your previous `{last_tool}` call returned an error "
+                                    f"({last_error}). {resolved_retry}"
+                                    if last_error not in resolved_retry
+                                    else resolved_retry
+                                )
+                            else:
+                                next_prompt = resolved_retry
+                        else:
+                            next_prompt = build_step_retry_prompt(expected, self.step_tool_calls)
                         settled_prompt_after_turn = next_prompt
                         prompt_accepted = False
                         active_prompt = next_prompt
@@ -1493,6 +1537,7 @@ class BaseAgent:
                     idle_attempts = previous_step_tool_calls.idle_attempts
                     continuation_grants = previous_step_tool_calls.continuation_grants
                     preserved_tools = set(previous_step_tool_calls.successful_tools)
+            baseline_ws_sig = await asyncio.to_thread(self.active_workspace_progress_signature)
             self.step_tool_calls = StepToolCalls(
                 expected_tool_calls,
                 attempt_number,
@@ -1501,6 +1546,11 @@ class BaseAgent:
                 idle_attempts=idle_attempts,
                 continuation_grants=continuation_grants,
                 attempt_baseline_calls=self.observed_call_count,
+                attempt_baseline_member_tools=max(
+                    0,
+                    self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0),
+                ),
+                attempt_baseline_workspace_sig=baseline_ws_sig,
                 attempt_baseline_conversation=self.observed_conversation_key,
                 attempt_baseline_tools=len(preserved_tools),
             )
@@ -1781,7 +1831,6 @@ class BaseAgent:
         """Refresh incremental token/USD billing mid-turn whenever live transcript bytes advance."""
         last_activity = 0.0
         last_mtime = 0.0
-        emergency_compaction_steered = False
         while not self.base_workflow.shutting_down:
             await asyncio.sleep(self.INFLIGHT_USAGE_REFRESH_SECONDS)
             current_activity = self.agent_runtime.last_stream_activity_at
@@ -1798,21 +1847,6 @@ class BaseAgent:
                     self,
                     node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                 )
-            if (
-                not emergency_compaction_steered
-                and not self.agent_runtime.operator_chat_owned
-                and self.observed_compaction_events >= 3
-                and not self.agent_runtime.step_completed
-            ):
-                emergency_compaction_steered = True
-                with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                    await self.agent_runtime.send_message(
-                        "This turn has gone through 3+ context compactions. Wrap up your current "
-                        "edit, run its fast probe, and submit the active step tool so we can "
-                        "continue in a fresh conversation window.",
-                        mode="steer",
-                        sender="workflow",
-                    )
 
     # ------------------------------------------------------------------
     # Out-of-band preemption, kick-and-respawn, and error recovery
@@ -1964,6 +1998,14 @@ class BaseAgent:
 
             self.clear_pending_inbox()
             self.clear_prompt_observation_state()
+            if not self.base_workflow.storage_abandoned and self.role_name != "Checker":
+                with suppress(OSError):
+                    await asyncio.to_thread(
+                        archive_and_clear_seat_scratchpad,
+                        self.base_workflow.session_directory,
+                        self.get_full_name(),
+                        reason=directive.reason,
+                    )
             write_pending_turn1_briefing(
                 self.base_workflow.workflow_runtime_directory,
                 self.get_full_name(),
@@ -2119,12 +2161,50 @@ class BaseAgent:
             self.state = AgentState.READY
             return attempt, False
 
+    def has_substantive_work_history(self) -> bool:
+        """Return `True` when this member has executed tools, settled turns, or produced replies."""
+        if self._turns_settled_in_window > 0 or self.observed_call_count > 0:
+            return True
+        if self.step_tool_calls is not None and (
+            bool(self.step_tool_calls.successful_tools)
+            or self.step_tool_calls.successful_mcp_calls_in_attempt > 0
+        ):
+            return True
+        if self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0) > 0:
+            return True
+        return has_substantive_saved_member_work(
+            self.base_workflow.session_directory,
+            self.workgroup.workgroup_name,
+            self.agent_name,
+            extra_files=self.agent_runtime.conversation_files(),
+        )
+
+    def active_workspace_progress_signature(self) -> str:
+        """Return a fast fingerprint of the active bound candidate workspace, or `''` when unbound."""
+        from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
+
+        bound_ids = tuple(nid for nid in self.resolved_active_work_node_ids() if nid)
+        if not bound_ids:
+            return ""
+        pool = getattr(self.base_workflow, "exploration_pool", None)
+        if pool is None:
+            return ""
+        parts: list[str] = []
+        for nid in bound_ids[:2]:
+            with suppress(OSError, ValueError, FileNotFoundError, sqlite3.Error):
+                item = pool.get(nid)
+                if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                    fp = compute_workspace_fingerprint(Path(item.code_workspace_path))
+                    if fp:
+                        parts.append(f"{nid}:{fp}")
+        return "|".join(parts)
+
     async def try_switch_quota_exhausted_account_in_place(self, reason: str) -> bool:
         """Cool the exhausted account bucket and switch `self` in place onto another healthy pool account.
 
         Preserves `self.agent_name` and the native `conversation_id` / `session_id` / `thread_id`
-        100% intact across all four CLI backends so same-model multi-account pools never retire
-        seats onto `-2/-3` generations or discard multi-turn conversation context.
+        100% intact across all four CLI backends once work has begun, while purging 0-step Turn-1
+        synthetic error stubs so the fresh account receives the full initial Turn-1 prompt.
         """
         if (
             self.base_workflow.shutting_down
@@ -2132,6 +2212,7 @@ class BaseAgent:
             or self.state in (AgentState.RETIRED, AgentState.FAILED)
         ):
             return False
+        had_work = await asyncio.to_thread(self.has_substantive_work_history)
         target_profile_id = await self.agent_scheduler.try_failover_member_account_in_place(
             self,
             reason=reason,
@@ -2141,6 +2222,10 @@ class BaseAgent:
             await attached_parent.agent_scheduler.sync_exhaustion_from(self.agent_scheduler)
         if target_profile_id is None:
             return False
+        if not had_work:
+            with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                await self.agent_runtime.discard_unsettled_conversation()
+            self.clear_prompt_observation_state()
         self.agent_runtime.profile_reload_pending = True
         try:
             reloaded = await self.agent_runtime.try_reload_mid_turn_credentials()
@@ -2702,17 +2787,8 @@ class BaseAgent:
         self.compaction_detected_since_last_step = False
         return was_compacted
 
-    def note_unit_settled_in_window(self) -> None:
-        """Record that one logical exploration node or work unit settled in the current window."""
-        self.completed_units_in_window += 1
-
-    def evaluate_window_lifecycle_decision(
-        self,
-        *,
-        expected_wait_seconds: float = 0.0,
-        at_node_boundary: bool = False,
-    ) -> WindowLifecycleDecision:
-        """Evaluate vendor-aware and empirically calibrated KV-cache retention vs. lean recycling."""
+    def evaluate_window_lifecycle_decision(self) -> WindowLifecycleDecision:
+        """Evaluate whether this conversation window has reached the 55% post-compaction watermark."""
         rt = self.agent_runtime
         self.base_workflow.ensure_endpoint_cache_samples_hydrated()
         if (
@@ -2723,29 +2799,14 @@ class BaseAgent:
         ):
             self.base_workflow.hydrate_member_prompt_trace(self)
         return evaluate_window_lifecycle(
-            profile=rt.vendor_cache_profile(),
-            samples=rt.cache_gap_samples(),
-            model=rt.active_model_identifier(),
             latest_prompt_tokens=self.last_observed_prompt_tokens,
             compaction_events=self.observed_compaction_events,
             auto_compact_tokens=rt.effective_auto_compact_tokens(),
-            expected_wait_seconds=expected_wait_seconds,
-            at_node_boundary=at_node_boundary,
-            completed_nodes_in_window=self.completed_units_in_window,
         )
 
-    async def rotate_conversation_if_needed(
-        self,
-        *,
-        expected_wait_seconds: float = 0.0,
-        at_node_boundary: bool = False,
-    ) -> bool:
+    async def rotate_conversation_if_needed(self) -> bool:
         """Rotate to a fresh conversation with an on-disk handoff card when thresholds are met."""
-        return await rotate_agent_conversation(
-            self,
-            expected_wait_seconds=expected_wait_seconds,
-            at_node_boundary=at_node_boundary,
-        )
+        return await rotate_agent_conversation(self)
 
     def can_retire_if_over_quota(self) -> bool:
         """Return whether this agent is idle, non-entry, and over its current scheduler quota."""
@@ -2825,8 +2886,13 @@ class BaseAgent:
         if (state_changed or auth_changed) and self.on_entry_activated is not None:
             self.on_entry_activated()
 
-    async def reset_conversation(self, *, allow_operator_chat_reset: bool = False) -> bool:
-        """Archive and reset this member's native conversation at a clean unit-of-work boundary."""
+    async def reset_conversation(
+        self,
+        *,
+        allow_operator_chat_reset: bool = False,
+        preserve_heritage: bool = True,
+    ) -> bool:
+        """Archive and reset this member's native conversation, flushing 4D heritage on non-kick resets."""
         self.pending_tool_refresh = False
         if (
             self.state in (AgentState.RETIRED, AgentState.FAILED)
@@ -2834,7 +2900,21 @@ class BaseAgent:
             or self.agent_runtime.closed
         ):
             return False
+        pre_reset_files = self.agent_runtime.conversation_files()
         reset = await self.agent_runtime.reset_conversation()
+        if (
+            (reset or pre_reset_files)
+            and preserve_heritage
+            and self.pending_kick is None
+            and self.role_name != "Checker"
+            and not self.base_workflow.storage_abandoned
+        ):
+            with suppress(OSError, sqlite3.Error, ValueError):
+                await asyncio.to_thread(
+                    persist_rotation_seat_heritage,
+                    self,
+                    extra_transcript_files=pre_reset_files,
+                )
         self.collect_undelivered_messages()
         if reset:
             if self.pending_kick is None:
@@ -2849,6 +2929,15 @@ class BaseAgent:
             if reset and not switched:
                 self.base_workflow.publish_agent_states()
         return reset
+
+    async def discard_unsettled_conversation(self) -> bool:
+        """Purge a zero-step Turn-1 synthetic API error conversation without recording history."""
+        discarded = False
+        with suppress(*TURN_RUNTIME_EXCEPTIONS):
+            discarded = await self.agent_runtime.discard_unsettled_conversation()
+        self.clear_prompt_observation_state()
+        self.agent_runtime.live_model_selection = None
+        return discarded
 
     def _commit_delivered_operator_intent(self) -> None:
         """Latch and persist accepted `operator_intent.md` digest and block signatures on disk."""
@@ -2905,7 +2994,6 @@ class BaseAgent:
         self.observed_call_count = 0
         self.dispatched_step_turns = 0
         self.observed_conversation_key = ""
-        self.completed_units_in_window = 0
         self._turns_settled_in_window = 0
         self.compaction_detected_since_last_step = False
         self.last_dispatched_compaction_reanchor = False
@@ -3234,14 +3322,19 @@ class BaseAgent:
         pending, self.inbox = self.inbox, []
         return pending
 
-    def tool_submission_status(self, *, max_attempts: int) -> ToolSubmissionStatus:
+    def tool_submission_status(
+        self,
+        *,
+        max_attempts: int,
+        current_workspace_sig: str = "",
+    ) -> ToolSubmissionStatus:
         """Evaluate and latch the tool-submission outcome after a native turn settles.
 
         Resets `calls.idle_attempts` (up to `MAX_PROGRESS_CONTINUATION_GRANTS`) whenever an
-        attempt executed real multi-call native tool work without MCP tool errors before settling
-        on plain-language analysis, so a background-task wakeup summary receives a normal
-        `build_step_retry_prompt` continuation nudge while consecutive zero-tool loops still hit
-        `exceed_limit_try` deterministically.
+        attempt executed real native/MCP tool work or modified active workspace files relative to
+        its baseline (clearing earlier recovered `ToolError`s), so plain-language causal analysis
+        before editing or after a probe pivot receives a natural single-turn continuation prompt
+        while consecutive zero-progress loops still hit `exceed_limit_try` deterministically.
         """
         calls = self.step_tool_calls
         if calls is None:
@@ -3257,12 +3350,39 @@ class BaseAgent:
                 )
                 baseline_calls = calls.attempt_baseline_calls if same_or_fresh_conv else 0
                 call_delta = max(0, self.observed_call_count - baseline_calls)
+                current_member_tools = max(
+                    0,
+                    self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0),
+                )
+                member_tool_delta = max(
+                    0,
+                    current_member_tools - calls.attempt_baseline_member_tools,
+                )
+                mcp_progress = (
+                    calls.successful_mcp_calls_in_attempt > 0
+                    or len(calls.successful_tools) > calls.attempt_baseline_tools
+                )
+                workspace_changed = bool(
+                    calls.attempt_baseline_workspace_sig
+                    and current_workspace_sig
+                    and current_workspace_sig != calls.attempt_baseline_workspace_sig
+                )
+                error_count = len(calls.tool_errors)
+                if calls.unrecovered_tool_error is not None and (
+                    mcp_progress
+                    or workspace_changed
+                    or member_tool_delta > error_count
+                    or call_delta > 1 + error_count
+                ):
+                    calls.unrecovered_tool_error = None
                 made_tool_progress = (
                     max_attempts >= 2
-                    and not calls.tool_errors
+                    and calls.unrecovered_tool_error is None
                     and (
                         call_delta >= 2
-                        or len(calls.successful_tools) > calls.attempt_baseline_tools
+                        or member_tool_delta >= 1
+                        or mcp_progress
+                        or workspace_changed
                     )
                 )
                 if (
@@ -3319,16 +3439,23 @@ class BaseAgent:
                     error=error,
                 )
                 if step_tool_calls is not None and step_tool_calls.outcome is None:
-                    step_tool_calls.tool_errors.append((tool.__name__, str(error)))
+                    err_pair = (tool.__name__, str(error))
+                    step_tool_calls.tool_errors.append(err_pair)
+                    step_tool_calls.unrecovered_tool_error = err_pair
                 raise
             except Exception as error:
                 detail = f"{tool.__name__}: {type(error).__name__}: {error}"
                 self.last_unexpected_tool_error = detail
                 if step_tool_calls is not None and step_tool_calls.outcome is None:
-                    step_tool_calls.tool_errors.append((tool.__name__, detail))
+                    err_pair = (tool.__name__, detail)
+                    step_tool_calls.tool_errors.append(err_pair)
+                    step_tool_calls.unrecovered_tool_error = err_pair
                 raise
             finally:
                 self.sync_turn_active_work_bindings()
+            if step_tool_calls is not None and step_tool_calls.outcome is None:
+                step_tool_calls.successful_mcp_calls_in_attempt += 1
+                step_tool_calls.unrecovered_tool_error = None
             if (
                 step_tool_calls is not None
                 and step_tool_calls.outcome is None
@@ -3379,7 +3506,7 @@ class BaseAgent:
                         **folded_result,
                         "context_rotation_notice": (
                             f"Heads-up ({rotation_reason}): your Coordinator conversation has "
-                            "gone through multiple context compactions. After answering the "
+                            "passed the 55% post-compaction context watermark. After answering the "
                             "user's current request, ask naturally in one plain sentence whether "
                             "they would like to refresh the Coordinator conversation now "
                             "(preserving all verbatim user prompts, recent visible dialogue, and "

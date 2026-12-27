@@ -57,6 +57,7 @@ from forersi.agent_runtimes.claude_code.record_file import (
     prepare_claude_session,
     reconcile_claude_relocated_storage,
     remove_claude_workflow_storage,
+    remove_project_link,
     session_directory,
     snapshot_claude_member_transcript,
     snapshot_claude_portable_storage,
@@ -711,6 +712,35 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 parsed = json.loads(session_file.read_text(encoding="utf-8"))
                 if isinstance(parsed, dict) and parsed.get("id"):
                     self.record_session_history(parsed)
+        session_file.unlink(missing_ok=True)
+        self.conversation_id = None
+        return had_session
+
+    async def purge_unsettled_conversation_files(self) -> bool:
+        """Delete a zero-progress Turn-1 `.session` binding without recording `.history-sessions`."""
+        session_file = self.get_agent_file_path(".session")
+        had_session = session_file.is_file()
+        conv_id = self.native_session_id()
+        owned_dir = session_directory(self.get_agent_file_path(""))
+        if had_session:
+            with suppress(OSError, ValueError):
+                parsed = json.loads(session_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    raw_id = parsed.get("id")
+                    if isinstance(raw_id, str) and raw_id.strip():
+                        conv_id = raw_id.strip()
+                    if conv_id:
+                        owned = owned_dir / f"{conv_id}.jsonl"
+                        raw_link = parsed.get("transcript_link")
+                        if isinstance(raw_link, str) and raw_link:
+                            remove_project_link(Path(raw_link), owned)
+                        raw_prev = parsed.get("previous_transcript_links")
+                        if isinstance(raw_prev, list):
+                            for prev_item in raw_prev:
+                                if isinstance(prev_item, str) and prev_item:
+                                    remove_project_link(Path(prev_item), owned)
+        if conv_id:
+            (owned_dir / f"{conv_id}.jsonl").unlink(missing_ok=True)
         session_file.unlink(missing_ok=True)
         self.conversation_id = None
         return had_session

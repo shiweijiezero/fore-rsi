@@ -536,6 +536,15 @@ class PiAgentRuntime(AgentRuntime):
         await asyncio.to_thread(replace_path, record, archive_path)
         return True
 
+    async def purge_unsettled_conversation_files(self) -> bool:
+        """Delete a zero-progress Turn-1 `session.jsonl` stub without creating `archive-*.jsonl`."""
+        self.session_id = None
+        self.live_auto_compact_tokens = None
+        record = self.session_directory / "session.jsonl"
+        had_record = record.is_file()
+        record.unlink(missing_ok=True)
+        return had_record
+
     async def preempt_and_steer(
         self,
         message: str,

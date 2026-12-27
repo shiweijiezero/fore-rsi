@@ -637,7 +637,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         RsiStep.DIAGNOSE_INNER, RsiStep.SLEEP_MONITOR_INNER
                     )
                     state = RsiStep.SLEEP_MONITOR_INNER
-                    supervisor.note_unit_settled_in_window()
                     workflow.mark_prenode_cycle_settled()
                     workflow.checkpoint.current_stage = state.value
                     workflow.save_checkpoint()
@@ -646,9 +645,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         allow_active_worktree_relay=True,
                         relay_briefing=build_supervisor_observe_briefing(
                             workflow, inner_dir=inner_dir
-                        ),
-                        expected_wait_seconds=float(
-                            workflow.checkpoint.next_check_after_seconds or 0.0
                         ),
                     )
                     continue
@@ -813,7 +809,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             feedback = None
             RSI_STATE_GRAPH.validate_transition(state, RsiStep.SLEEP_MONITOR_INNER)
             state = RsiStep.SLEEP_MONITOR_INNER
-            supervisor.note_unit_settled_in_window()
             workflow.mark_prenode_cycle_settled()
             workflow.checkpoint.current_stage = state.value
             workflow.save_checkpoint()
@@ -821,7 +816,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 supervisor,
                 allow_active_worktree_relay=True,
                 relay_briefing=build_supervisor_observe_briefing(workflow, inner_dir=inner_dir),
-                expected_wait_seconds=float(workflow.checkpoint.next_check_after_seconds or 0.0),
             )
             continue
 
@@ -847,18 +841,10 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             )
             RSI_STATE_GRAPH.validate_transition(state, next_s)
             state = next_s
-            supervisor.note_unit_settled_in_window()
             workflow.mark_prenode_cycle_settled()
             workflow.checkpoint.current_stage = state.value
             workflow.save_checkpoint()
-            await workflow.rotate_lead_if_needed(
-                supervisor,
-                expected_wait_seconds=(
-                    float(workflow.checkpoint.next_check_after_seconds or 0.0)
-                    if next_s == RsiStep.SLEEP_MONITOR_INNER
-                    else 0.0
-                ),
-            )
+            await workflow.rotate_lead_if_needed(supervisor)
             continue
 
         # Stage: `promote_candidate` or `finish` -> 2-pass blind `Checker` verification.
@@ -990,13 +976,9 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             feedback = None
             RSI_STATE_GRAPH.validate_transition(RsiStep.BLIND_CHECK, RsiStep.SLEEP_MONITOR_INNER)
             state = RsiStep.SLEEP_MONITOR_INNER
-            supervisor.note_unit_settled_in_window()
             workflow.checkpoint.current_stage = state.value
             workflow.save_checkpoint()
-            await workflow.rotate_lead_if_needed(
-                supervisor,
-                expected_wait_seconds=float(workflow.checkpoint.next_check_after_seconds or 0.0),
-            )
+            await workflow.rotate_lead_if_needed(supervisor)
             continue
 
         if cid and cid != BASELINE_ID and verdict.rejection_kind == "premise_or_bloat":

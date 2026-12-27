@@ -1382,16 +1382,12 @@ class KnowledgeWorkflowBase[
         consumed_feedback: str | None,
         turn_num: int,
     ) -> None:
-        """Advance `curation_turn_number`, note settled window progress, and clear consumed steering blocks under `_steering_lock`."""
+        """Advance `curation_turn_number` and clear consumed steering blocks under `_steering_lock`."""
         async with self._steering_lock:
             self.checkpoint.curation_turn_number = max(
                 self.checkpoint.curation_turn_number,
                 turn_num,
             )
-            lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-            if lead_group is not None:
-                for member in lead_group.members_of_role(self.lead_role_cls):
-                    member.note_unit_settled_in_window()
             self.consume_pending_feedback_blocks(consumed_feedback)
             self.save_checkpoint()
 

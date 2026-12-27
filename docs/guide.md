@@ -281,7 +281,7 @@ To connect `pi` to a self-hosted OpenAI-compatible gateway (such as an internal 
 }
 ```
 
-Team members begin auto-compacting earlier conversation history at 512,000 tokens by default (or near the model's physical ceiling on smaller-context models). You can adjust the compaction token threshold in your task description or by messaging the Coordinator.
+Team members begin auto-compacting earlier conversation history at 512,000 tokens by default (or near the model's physical ceiling on smaller-context models), keeping warm uncompacted sessions open across steps and rotating cleanly onto a fresh window at the next step boundary only after a compacted session's active context climbs back to 55% of the compaction threshold. You can adjust the compaction token threshold in your task description or by messaging the Coordinator.
 
 If your session uses self-hosted or unlisted models alongside a USD cost budget, add per-1M-token USD rates in `~/.config/forersi/pricing.toml`:
 

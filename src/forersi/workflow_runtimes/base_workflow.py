@@ -172,10 +172,10 @@ class SharedCache:
     caches are reused across branches and future sessions instead of duplicated per run.
 
     Directory namespaces (created lazily by their consumers):
-        `<root>/repos/`              — shared base Git clones/mirrors backing candidate worktrees & external baselines
-        `<root>/literature/`         — shared unpacked full-text papers (LaTeX/HTML/PDF) and primary specs
-        `<root>/envs/`               — reusable native virtual environments and toolchains
-        `<root>/workflows/<name>/`   — isolated cross-session cache owned by workflow `<name>`
+        `<root>/repos/`: shared base Git clones/mirrors backing candidate worktrees & external baselines
+        `<root>/literature/`: shared unpacked full-text papers (LaTeX/HTML/PDF) and primary specs
+        `<root>/envs/`: reusable native virtual environments and toolchains
+        `<root>/workflows/<name>/`: isolated cross-session cache owned by workflow `<name>`
     """
 
     root: Path
@@ -226,11 +226,11 @@ class BaseWorkflow(ABC):
     and persistent `runtime/workflow.json` state tracking.
 
     Storage layout exposed to every workflow:
-        `self.session_directory`          — `<output-dir>/<session>/` (user-facing deliverables root)
-        `self.runtime_directory`          — `<session>/runtime/` (host, harness, and task state)
-        `self.workflow_runtime_directory` — `<session>/runtime/workflow/` (workflow checkpoints)
-        `self.cache_directory`            — `<cache-dir>/` (cross-session reusable cache root)
-        `self.shared_cache`               — typed `SharedCache` view over `self.cache_directory`
+        `self.session_directory`: `<output-dir>/<session>/` (user-facing deliverables root)
+        `self.runtime_directory`: `<session>/runtime/` (host, harness, and task state)
+        `self.workflow_runtime_directory`: `<session>/runtime/workflow/` (workflow checkpoints)
+        `self.cache_directory`: `<cache-dir>/` (cross-session reusable cache root)
+        `self.shared_cache`: typed `SharedCache` view over `self.cache_directory`
 
     Execution lifecycle:
         WorkflowRunner.run()
@@ -2429,8 +2429,9 @@ class BaseWorkflow(ABC):
                                   save checkpoint, publish states, return `True`
         """
         reported_agent = error.agent or agent
-        if reported_agent is not None:
+        if reported_agent is not None and not error.quota_reported:
             await self.agent_scheduler.report_quota_exhausted(reported_agent, reason=str(error))
+            error.quota_reported = True
         if sync_target_scheduler is not None:
             await sync_target_scheduler.sync_exhaustion_from(self.agent_scheduler)
         if reported_agent is not None:
@@ -2443,6 +2444,10 @@ class BaseWorkflow(ABC):
             )
             if same_model_healthy and live_member_reusable:
                 if agent is not None:
+                    if not await asyncio.to_thread(agent.has_substantive_work_history):
+                        with suppress(OSError, RuntimeError, ValueError, CalledProcessError):
+                            await agent.agent_runtime.discard_unsettled_conversation()
+                        agent.clear_prompt_observation_state()
                     agent.agent_runtime.profile_reload_pending = True
                     with suppress(OSError, RuntimeError, ValueError, CalledProcessError):
                         await agent.agent_runtime.try_reload_mid_turn_credentials()
@@ -2461,12 +2466,24 @@ class BaseWorkflow(ABC):
             self.save_checkpoint()
             self.publish_agent_states()
             return False
+        target_member = agent or reported_agent
+        had_substantive_work = (
+            await asyncio.to_thread(target_member.has_substantive_work_history)
+            if target_member is not None
+            else True
+        )
+        if target_member is not None and not had_substantive_work:
+            await target_member.discard_unsettled_conversation()
         if before_replace is not None:
             maybe_coro = before_replace()
             if inspect.isawaitable(maybe_coro):
                 await maybe_coro
         if agent is not None:
-            await agent.workgroup.discard_member(agent, forget_saved_name=True)
+            await agent.workgroup.discard_member(
+                agent,
+                forget_saved_name=had_substantive_work,
+                record_retired=had_substantive_work,
+            )
         self.save_checkpoint()
         self.publish_agent_states()
         return True

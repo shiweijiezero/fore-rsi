@@ -302,7 +302,7 @@ class LeadCheckerPoolWorkflow[
             cleaned_dirs = [d.strip() for d in followup_directions if d and d.strip()]
             dir_text = "\n".join(f"- {d}" for d in cleaned_dirs) if cleaned_dirs else f"- {summary}"
             feedback_text = (
-                f"Hold off on closing out the session yet — {summary}\n"
+                f"Hold off on closing out the session yet: {summary}\n"
                 f"Please finish these items before closing out:\n{dir_text}"
             )
             existing = (self.checkpoint.pending_feedback or "").strip()
@@ -1275,9 +1275,20 @@ class LeadCheckerPoolWorkflow[
                     prior_name,
                 )
             )
-            had_saved_history = prior_name in workgroup.agents or bool(prior_files)
+            had_saved_history = await asyncio.to_thread(
+                exhausted_agent.has_substantive_work_history
+            )
             if not had_saved_history:
+                if prior_name not in workgroup.agents:
+                    await exhausted_agent.discard_unsettled_conversation()
                 successor_name = prior_name
+                if (
+                    prior_name
+                    and prior_name not in workgroup.saved_member_names
+                    and self.saved_lead_agent_name != prior_name
+                    and self.checkpoint.checker_name != prior_name
+                ):
+                    workgroup.saved_member_names.append(prior_name)
                 return
             workgroup.consume_saved_member_name(prior_name)
             if prior_name not in workgroup.agents and prior_files:
@@ -1382,7 +1393,7 @@ class LeadCheckerPoolWorkflow[
                 transient_failures += 1
                 self.save_checkpoint()
                 if transient_failures >= self.config.max_attempts:
-                    if explicit_checker is None and local_respawns < 1:
+                    if explicit_checker is None and local_respawns < 2:
                         local_respawns += 1
                         transient_failures = 0
                         await self._retire_faulted_checker_member(
@@ -1412,7 +1423,7 @@ class LeadCheckerPoolWorkflow[
             except AgentTurnError as turn_error:
                 if (
                     explicit_checker is None
-                    and local_respawns < 1
+                    and local_respawns < 2
                     and is_conversation_local_turn_fault(turn_error)
                 ):
                     local_respawns += 1
@@ -1861,10 +1872,8 @@ class LeadCheckerPoolWorkflow[
         force_relay: bool = False,
         relay_reason: str = "",
         relay_briefing: Turn1Briefing | None = None,
-        expected_wait_seconds: float = 0.0,
-        at_node_boundary: bool = True,
     ) -> bool:
-        """Rotate `agent` at a settled cycle boundary, pre-wait sleep, or active-worktree slice relay."""
+        """Rotate `agent` at a settled cycle boundary or active-worktree slice relay."""
         if (
             agent is None
             or self.shutting_down
@@ -1892,11 +1901,7 @@ class LeadCheckerPoolWorkflow[
         if not force_relay:
             if not agent.agent_runtime.has_saved_conversation():
                 await agent.apply_pending_seat_account_switch()
-            detected_reason = check_boundary_rotation_due(
-                agent,
-                expected_wait_seconds=expected_wait_seconds,
-                at_node_boundary=at_node_boundary,
-            )
+            detected_reason = check_boundary_rotation_due(agent)
             if detected_reason is None:
                 return False
             effective_reason = effective_reason or detected_reason

@@ -386,7 +386,7 @@ def write_coordinator_register(
         "## Live State & Charter Anchors",
         f"- Coordinator state: `{active_state.value}`",
         f"- Updated at (UTC): `{datetime.now(UTC).isoformat()}`",
-        f"- Task revision: `{rev.revision_number if rev is not None else 0}` — {goal_line}",
+        f"- Task revision: `{rev.revision_number if rev is not None else 0}` ({goal_line})",
         f"- Stop conditions: {', '.join(f'`{c}`' for c in stop_conds) if stop_conds else '(open-ended deliverable closeout)'}",
         f"- Authoritative operator intent: `{intent_path}` ({'present' if intent_path.is_file() else 'missing'})",
         f"- Target profile / experiment runbook: `{profile_path.name}`={'ready' if profile_path.is_file() else 'pending'}, `{runbook_path.name}`={'ready' if runbook_path.is_file() else 'pending'}",
@@ -781,7 +781,7 @@ async def _maybe_auto_rotate_idle_coordinator(
     workflow: TaskPoolWorkflow,
     coordinator: BaseCoordinatorAgent,
 ) -> None:
-    """Losslessly rotate `Coordinator` after `>= 3` compactions refill 85% window during 60s operator idle."""
+    """Losslessly rotate `Coordinator` at the 55% post-compaction watermark during 60s operator idle."""
     await workflow.poll_operator_chat_lifecycle()
     trigger = coordinator.evaluate_window_lifecycle_decision().reason
     if trigger is None:

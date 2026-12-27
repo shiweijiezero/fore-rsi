@@ -36,6 +36,7 @@ __all__ = [
     "is_link_or_junction",
     "iter_unlinked_agy_profile_brain_dirs",
     "link_directory",
+    "purge_agy_unsettled_conversation",
     "read_agy_foreign_host_ids",
     "reconcile_agy_relocated_storage",
     "remove_agy_brain_entry",
@@ -530,6 +531,40 @@ def remove_agy_brain_entry(brain_entry: Path) -> None:
         return
     if brain_entry.exists():
         remove_directory_tree(brain_entry, ignore_errors=True)
+
+
+def purge_agy_unsettled_conversation(
+    member_id_file: Path,
+    conversation_id: str | None,
+) -> bool:
+    """Delete a zero-progress Turn-1 `conversations/<member>/<uuid>` stub and its symlinks."""
+    if not conversation_id or not conversation_id.strip():
+        return False
+    try:
+        valid_uuid = str(UUID(conversation_id.strip()))
+    except ValueError:
+        return False
+    member_conv_root = agy_member_conversations_dir(member_id_file)
+    owned = member_conv_root / valid_uuid
+    native_root = resolve_host_home() / ".gemini"
+    removed = False
+    candidate_brains = [
+        *(native_root / store_name / "brain" / valid_uuid for store_name in AGY_BRAIN_STORES),
+        *(brain_root / valid_uuid for brain_root in iter_unlinked_agy_profile_brain_dirs()),
+    ]
+    for native_brain in candidate_brains:
+        if is_link_or_junction(native_brain):
+            with suppress(OSError):
+                if not native_brain.exists() or native_brain.resolve() == owned.resolve():
+                    unlink_link_or_junction(native_brain)
+                    removed = True
+    if owned.exists() or is_link_or_junction(owned):
+        remove_agy_brain_entry(owned)
+        removed = True
+    with suppress(OSError):
+        if member_conv_root.is_dir() and not any(member_conv_root.iterdir()):
+            member_conv_root.rmdir()
+    return removed
 
 
 def mirror_agy_brain_logs(native_brain: Path, owned_brain: Path) -> None:

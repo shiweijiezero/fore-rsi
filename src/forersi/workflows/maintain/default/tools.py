@@ -829,7 +829,7 @@ def validate_slice_execution(
     has_verified_probe = any(
         not NOOP_REPRO_COMMAND_RE.search(cmd) and cmd in commands for cmd in probes
     )
-    rotation_due = check_boundary_rotation_due(maintainer, at_node_boundary=True) is not None
+    rotation_due = check_boundary_rotation_due(maintainer) is not None
 
     if report.action == "next_slice":
         if planned_ids and not remaining_slices:

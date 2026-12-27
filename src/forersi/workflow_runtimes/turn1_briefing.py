@@ -105,6 +105,7 @@ __all__ = [
     "KickDirective",
     "Turn1Briefing",
     "VerifiedFact",
+    "append_rotation_record",
     "build_agent_compaction_note",
     "build_default_boundary_briefing",
     "check_boundary_rotation_due",
@@ -501,13 +502,8 @@ def observe_agent_prompt_tokens(
     return False
 
 
-def check_boundary_rotation_due(
-    agent: BaseAgent,
-    *,
-    expected_wait_seconds: float = 0.0,
-    at_node_boundary: bool = False,
-) -> str | None:
-    """Return the trigger reason when `agent` warrants clean-boundary or pre-wait window recycling."""
+def check_boundary_rotation_due(agent: BaseAgent) -> str | None:
+    """Return the trigger reason when `agent` reaches the post-compaction window rotation watermark."""
     rt = agent.agent_runtime
     blocked = (
         rt.operator_chat_owned,
@@ -517,10 +513,7 @@ def check_boundary_rotation_due(
     )
     if agent.role_name == "Checker" or any(blocked) or agent.state.value in ("retired", "failed"):
         return None
-    decision = agent.evaluate_window_lifecycle_decision(
-        expected_wait_seconds=expected_wait_seconds,
-        at_node_boundary=at_node_boundary,
-    )
+    decision = agent.evaluate_window_lifecycle_decision()
     return decision.reason if decision.should_recycle else None
 
 
@@ -584,6 +577,15 @@ async def retire_agent_onto_successor_seat(
             briefing=effective_briefing,
             predecessor_member=prior_full,
             ledger_member=prior_full,
+        )
+    else:
+        append_rotation_record(
+            runtime_dir,
+            prior_full,
+            kind="boundary",
+            reason=reason,
+            planned=planned,
+            target_member=successor_full,
         )
     logger.info(
         "Retired {} at clean boundary ({}) onto successor seat {}{}.",
@@ -656,6 +658,12 @@ def retire_unspawned_member_onto_successor_seat(
         if workgroup.saved_agent_names.get(role_name) in (None, prior_short):
             workgroup.saved_agent_names[role_name] = next_short
 
+    if kind == "kick":
+        from forersi.workflow_runtimes.working_register import archive_and_clear_seat_scratchpad
+
+        with suppress(OSError):
+            archive_and_clear_seat_scratchpad(session_dir, prior_full, reason=reason)
+
     if role_name != "Checker":
         write_pending_turn1_briefing(
             workflow.workflow_runtime_directory,
@@ -663,26 +671,27 @@ def retire_unspawned_member_onto_successor_seat(
             kind=kind,
             reason=reason,
             role=role_name,
+            planned=(kind == "kick"),
             slot_reserved=True,
             briefing=briefing,
             predecessor_member=prior_full if next_short != prior_short else None,
             ledger_member=prior_full,
         )
+    else:
+        append_rotation_record(
+            workflow.workflow_runtime_directory,
+            prior_full,
+            kind=kind,
+            reason=reason,
+            planned=(kind == "kick"),
+            target_member=f"{wg_name}/{next_short}",
+        )
     return next_short
 
 
-async def rotate_agent_conversation(
-    agent: BaseAgent,
-    *,
-    expected_wait_seconds: float = 0.0,
-    at_node_boundary: bool = False,
-) -> bool:
+async def rotate_agent_conversation(agent: BaseAgent) -> bool:
     """Rotate `agent` to a fresh conversation and arm a Turn-1 briefing marker when warranted."""
-    reason = check_boundary_rotation_due(
-        agent,
-        expected_wait_seconds=expected_wait_seconds,
-        at_node_boundary=at_node_boundary,
-    )
+    reason = check_boundary_rotation_due(agent)
     if reason is None:
         return False
     from forersi.workflow_runtimes.turn_errors import TURN_RUNTIME_EXCEPTIONS
@@ -705,6 +714,33 @@ async def rotate_agent_conversation(
     return True
 
 
+def append_rotation_record(
+    runtime_dir: Path,
+    member: str,
+    *,
+    kind: BriefingKind = "boundary",
+    reason: str = "",
+    planned: bool = False,
+    target_member: str | None = None,
+) -> None:
+    """Append one structured window-rotation or kick event to `<runtime>/briefings/rotations.jsonl`."""
+    briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
+    briefings_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ledger = briefings_dir / "rotations.jsonl"
+    prior = ledger.read_text(encoding="utf-8") if ledger.is_file() else ""
+    recorded_member = member.strip().strip("/")
+    clean_target = (target_member or "").strip().strip("/")
+    row: dict[str, object] = {
+        "member": recorded_member,
+        "kind": kind,
+        "planned": bool(planned or kind == "kick"),
+        "reason": reason,
+    }
+    if clean_target and clean_target != recorded_member:
+        row["target_member"] = clean_target
+    write_private_text(ledger, f"{prior}{json.dumps(row, ensure_ascii=False)}\n")
+
+
 def write_pending_turn1_briefing(
     runtime_dir: Path,
     member: str,
@@ -718,17 +754,31 @@ def write_pending_turn1_briefing(
     predecessor_member: str | None = None,
     ledger_member: str | None = None,
 ) -> Path:
-    """Persist a crash-safe pending Turn-1 briefing marker on disk and record rotations/kicks."""
+    """Persist a crash-safe pending Turn-1 briefing marker on disk and record `rotations.jsonl`."""
     clean_member = member.strip().strip("/")
+    recorded_member = (ledger_member or clean_member).strip().strip("/")
     stem = SAFE_BRIEFING_TOKEN_RE.sub("--", clean_member) or "member"
     briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
     briefings_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     marker = briefings_dir / f"{stem}.pending.json"
+    already_logged_same_transition = False
+    if marker.is_file():
+        with suppress(OSError, json.JSONDecodeError, TypeError):
+            if isinstance(existing := json.loads(marker.read_text(encoding="utf-8")), dict):
+                prev_ledger_member = str(
+                    existing.get("predecessor_member") or existing.get("member") or ""
+                ).strip("/")
+                already_logged_same_transition = (
+                    existing.get("kind") == kind
+                    and str(existing.get("member") or "").strip("/") == clean_member
+                    and prev_ledger_member == recorded_member
+                )
     payload: dict[str, object] = {
         "kind": kind,
         "reason": reason,
         "member": clean_member,
         "role": role,
+        "planned": bool(planned or kind == "kick"),
     }
     if slot_reserved:
         payload["slot_reserved"] = True
@@ -737,12 +787,15 @@ def write_pending_turn1_briefing(
     if briefing is not None:
         payload["briefing"] = briefing.model_dump(mode="json")
     write_private_text(marker, json.dumps(payload, ensure_ascii=False) + "\n")
-    if planned or kind == "kick":
-        ledger = briefings_dir / "rotations.jsonl"
-        prior = ledger.read_text(encoding="utf-8") if ledger.is_file() else ""
-        recorded_member = (ledger_member or member).strip()
-        row = {"member": recorded_member, "kind": kind, "reason": reason}
-        write_private_text(ledger, f"{prior}{json.dumps(row, ensure_ascii=False)}\n")
+    if not already_logged_same_transition:
+        append_rotation_record(
+            runtime_dir,
+            recorded_member,
+            kind=kind,
+            reason=reason,
+            planned=planned,
+            target_member=clean_member,
+        )
     return marker
 
 
@@ -898,7 +951,11 @@ def clear_pending_turn1_briefing(runtime_dir: Path, member: str) -> None:
 
 def read_planned_rotation_counts(runtime_dir: Path) -> dict[str, int]:
     """Return planned clean-boundary rotation counts keyed by `<workgroup>/<agent>` from disk."""
-    return read_ledger_counts_by_kind(runtime_dir, include_kinds={"boundary"})
+    return read_ledger_counts_by_kind(
+        runtime_dir,
+        include_kinds={"boundary"},
+        planned_only=True,
+    )
 
 
 def read_kick_respawn_counts(runtime_dir: Path) -> dict[str, int]:
@@ -1362,6 +1419,7 @@ def read_ledger_counts_by_kind(
     runtime_dir: Path,
     *,
     include_kinds: set[str],
+    planned_only: bool = False,
 ) -> dict[str, int]:
     """Aggregate `rotations.jsonl` counts per `<workgroup>/<agent>` filtered by `include_kinds`."""
     ledger = runtime_dir / BRIEFINGS_DIR_NAME / "rotations.jsonl"
@@ -1374,6 +1432,8 @@ def read_ledger_counts_by_kind(
                         name := str(row.get("member") or "").strip()
                     ):
                         row_kind = str(row.get("kind") or "boundary")
+                        if planned_only and row.get("planned", True) is False:
+                            continue
                         if row_kind in include_kinds:
                             counts[name] = counts.get(name, 0) + 1
     return counts

@@ -71,6 +71,7 @@ from .native_status import (
 from .record_file import (
     agy_member_conversations_dir,
     bind_agy_member_conversations,
+    purge_agy_unsettled_conversation,
     reconcile_agy_relocated_storage,
     remove_agy_workflow_storage,
     snapshot_agy_active_conversation,
@@ -627,6 +628,23 @@ class AntigravityAgentRuntime(AgentRuntime):
     async def archive_active_conversation(self) -> bool:
         """Archive the active `.id` into `.history-ids` so the next turn opens a clean session."""
         return self.archive_active_id_file(self.native_session_id())
+
+    async def purge_unsettled_conversation_files(self) -> bool:
+        """Delete a zero-progress Turn-1 `.id` and its stub `conversations/<member>/<uuid>` tree."""
+        resolved_id = self.native_session_id()
+        had_binding = self.id_file.is_file() or resolved_id is not None
+        self.id_file.unlink(missing_ok=True)
+        self.status_file.unlink(missing_ok=True)
+        purged_dir = await asyncio.to_thread(
+            purge_agy_unsettled_conversation,
+            self.id_file,
+            resolved_id,
+        )
+        self.conversation_id = None
+        self.transcript_published = False
+        self.expected_launch_id = None
+        self.subagents.reset_watermark(self.conversation_files())
+        return had_binding or purged_dir
 
     def archive_active_id_file(self, current_id: str | None = None) -> bool:
         """Sync owned conversations, append `current_id` to `.history-ids`, and unlink `.id`."""

@@ -139,7 +139,7 @@ _GITHUB_REPO_URL_RE = re.compile(
     r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
     re.IGNORECASE,
 )
-_IGNORED_SHARED_READ_RELS = frozenset({"operator_intent.md", "working_register_notes.md"})
+_IGNORED_SHARED_READ_RELS = frozenset({"operator_intent.md"})
 _NON_PROSE_BLOCK_TYPES = frozenset(
     {
         "thinking",

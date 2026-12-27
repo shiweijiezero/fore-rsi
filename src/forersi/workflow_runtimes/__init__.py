@@ -154,7 +154,6 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
     from forersi.workflow_runtimes.working_register import (
         WORKING_REGISTER_FILENAME,
-        WORKING_REGISTER_NOTE_FILENAME,
         append_working_register_reminder,
         build_and_persist_working_register,
         format_working_register_reminder,
@@ -238,7 +237,6 @@ LAZY_EXPORTS = {
     "VerifiedFact": "forersi.workflow_runtimes.turn1_briefing:VerifiedFact",
     "WORKGROUPS_SHARED_DIR_NAME": "forersi.workflow_runtimes.shared_docs:WORKGROUPS_SHARED_DIR_NAME",
     "WORKING_REGISTER_FILENAME": "forersi.workflow_runtimes.working_register:WORKING_REGISTER_FILENAME",
-    "WORKING_REGISTER_NOTE_FILENAME": "forersi.workflow_runtimes.working_register:WORKING_REGISTER_NOTE_FILENAME",
     "WatchdogReports": "forersi.workflow_runtimes.watchdog_reports:WatchdogReports",
     "WaveCandidateDescriptor": "forersi.workflow_runtimes.deterministic_evaluator:WaveCandidateDescriptor",
     "WorkflowHygieneReport": "forersi.workflow_runtimes.hygiene:WorkflowHygieneReport",
@@ -295,7 +293,6 @@ __all__ = [
     "SHARED_DIR_NAME",
     "WORKGROUPS_SHARED_DIR_NAME",
     "WORKING_REGISTER_FILENAME",
-    "WORKING_REGISTER_NOTE_FILENAME",
     "AgentAllocation",
     "AgentKickedTurnError",
     "AgentScheduler",

@@ -40,6 +40,7 @@ __all__ = [
     "CodexThread",
     "archive_member_thread",
     "dir_tree_sig_matches",
+    "discard_member_thread",
     "find_codex_home_rollouts",
     "find_mirrored_codex_rollouts",
     "member_record_files",
@@ -188,6 +189,43 @@ def archive_member_thread(workflow: Path, record: Path) -> bool:
             pass
     record.unlink(missing_ok=True)
     return True
+
+
+def discard_member_thread(workflow: Path, record: Path) -> bool:
+    """Delete `(workflow, record.name)` from `codex_threads` without recording `codex_thread_history`."""
+    saved_id = ""
+    if record.is_file():
+        with suppress(OSError):
+            saved_id = record.read_text(encoding="utf-8", errors="replace").strip()
+    removed_row = False
+    with open_thread_index(write=True) as index:
+        with closing(
+            index.execute(
+                "SELECT thread_id FROM codex_threads WHERE workflow = ? AND member = ?",
+                (str(workflow), record.name),
+            )
+        ) as cursor:
+            row = cursor.fetchone()
+        if row is not None:
+            removed_row = True
+            if not saved_id and isinstance(row[0], str):
+                saved_id = row[0].strip()
+            with closing(
+                index.execute(
+                    "DELETE FROM codex_threads WHERE workflow = ? AND member = ?",
+                    (str(workflow), record.name),
+                )
+            ):
+                pass
+    had_file = record.is_file()
+    record.unlink(missing_ok=True)
+    if saved_id:
+        sessions_mirror = record.parent / "sessions"
+        if sessions_mirror.is_dir():
+            for mirrored in find_mirrored_codex_rollouts(sessions_mirror, (saved_id,)):
+                with suppress(OSError):
+                    mirrored.unlink(missing_ok=True)
+    return removed_row or had_file
 
 
 def register_subagent_thread(

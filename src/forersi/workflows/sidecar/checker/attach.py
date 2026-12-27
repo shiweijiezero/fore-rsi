@@ -70,7 +70,7 @@ ATTACHED_SIDECAR_NAME = "sidecar-checker"
 REVIEW_DURATIONS_FILENAME = "review_durations.jsonl"
 FAST_APPROVAL_SECONDS_THRESHOLD = 45.0
 FAST_APPROVAL_DRIFT_STREAK = 3
-MAX_FRESH_CHECKER_RESPAWNS = 1
+MAX_FRESH_CHECKER_RESPAWNS = 2
 
 
 class AttachedCheckerSidecar:
@@ -667,6 +667,16 @@ class AttachedCheckerSidecar:
                     ) -> None:
                         prior_name = target_checker.agent_name
                         checker_group = target_checker.workgroup
+                        if not await asyncio.to_thread(
+                            target_checker.has_substantive_work_history
+                        ):
+                            if prior_name not in checker_group.agents:
+                                await target_checker.discard_unsettled_conversation()
+                            if prior_name and prior_name not in checker_group.saved_member_names:
+                                checker_group.saved_member_names.append(prior_name)
+                            if sub_wf.checkpoint.checker_name is None and prior_name:
+                                sub_wf.checkpoint.checker_name = prior_name
+                            return
                         prior_files = target_checker.agent_runtime.conversation_files() or tuple(
                             await asyncio.to_thread(
                                 list_saved_member_transcript_files,

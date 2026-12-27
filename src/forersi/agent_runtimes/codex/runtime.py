@@ -537,6 +537,20 @@ class CodexAgentRuntime(AgentRuntime):
         self.launched_auto_compact_tokens = None
         return archived
 
+    async def purge_unsettled_conversation_files(self) -> bool:
+        """Delete a zero-progress Turn-1 Codex thread binding without recording history."""
+        from .threads import discard_member_thread
+
+        purged = await asyncio.to_thread(
+            discard_member_thread,
+            self.workflow_directory,
+            self.get_agent_file_path(".id"),
+        )
+        self.thread = None
+        self.saved_thread_id = None
+        self.launched_auto_compact_tokens = None
+        return purged
+
     async def preempt_and_steer(
         self,
         message: str,

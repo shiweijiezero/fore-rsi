@@ -855,6 +855,31 @@ class AgentRuntime(ABC):
         """Archive the active member session/thread record into history before opening a clean session."""
         return False
 
+    async def purge_unsettled_conversation_files(self) -> bool:
+        """Delete an unsettled zero-progress Turn-1 session binding without recording history."""
+        return False
+
+    async def discard_unsettled_conversation(self) -> bool:
+        """Stop active CLI processes and purge a zero-progress Turn-1 stub without archiving."""
+        async with self.lifecycle:
+            was_live_entry = (
+                bool(self.workspace_id)
+                and self.is_entry_pane
+                and self.has_live_pane_process()
+                and not self.closed
+                and self.current_pane_state not in STANDBY_ENTRY_PANE_STATES
+            )
+            async with self.message_lock:
+                await self.prepare_for_conversation_reset()
+                purged = await self.purge_unsettled_conversation_files()
+                self.last_prompt_accepted = False
+                self._pushed_dormant_signature = None
+                if self.workspace_id is not None and (purged or not self.dormant):
+                    await self.suspend_to_dormant_pane()
+            if was_live_entry and purged:
+                await self.rebind_live_entry_pane(focus=False)
+            return purged
+
     async def reset_conversation(self) -> bool:
         """Archive the active native conversation so the next turn starts from clean zero context.
 
