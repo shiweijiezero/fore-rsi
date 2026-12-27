@@ -65,8 +65,23 @@ def run_probe() -> None:
     )
     bad_neon = audit_palette_hierarchy(plastic_neon)
     assert not bad_neon.is_balanced_rich_palette
+    assert "stark_unshaded_ground" in bad_wireframe.violations
+    assert "stark_unshaded_ground" in bad_neon.violations
     assert "multi_hue_neon_overload" in bad_neon.violations
     assert "harsh_full_saturation_neon_primaries" in bad_neon.violations
+
+    # Pure #FFFFFF or #000000 ground triggers `stark_unshaded_ground` independently even when fills exist.
+    stark_white_with_fills = PaletteHierarchySpec(
+        background_hex="#FFFFFF",
+        primary_text_hex="#1C1917",
+        active_accent_hexes=("#0F766E", "#C2410C"),
+        volumetric_fill_alphas=(0.18, 0.24),
+        hero_height_ratio=0.44,
+        inactive_context_opacity=0.22,
+    )
+    stark_white_report = audit_palette_hierarchy(stark_white_with_fills)
+    assert not stark_white_report.is_balanced_rich_palette
+    assert stark_white_report.violations == ("stark_unshaded_ground",)
 
     # 2. Damping ratio stratification, frame-rate-independent exponential decay, and log perceptual zoom.
     critically_damped_camera = SpringSpec(mass=1.0, stiffness=144.0, damping=24.0)

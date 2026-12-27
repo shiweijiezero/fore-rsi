@@ -14,7 +14,7 @@ Code-driven animation engines such as Manim [1, 2], Motion Canvas [3], and React
 1. Bare wireframe emptiness versus neon overload: scripts either draw thin 1 px black outlines with `fill="none"` over stark white backgrounds (leaving over 85% of pixels empty and flat) or pile six to eight saturated RGB neon hues onto pure black with glowing shadows on every minor label.
 2. Camera bounce and linear-zoom distortion: applying underdamped UI springs ($\zeta < 0.5$) to viewport pans causes the entire coordinate grid to oscillate, while interpolating camera scale linearly from $1\times$ to $4\times$ makes early frames rush and high-magnification frames crawl.
 3. Mid-transition glyph ink-blobs: fading or translating all terms of equation $A$ into equation $B$ over the same $[0, 1]$ interval causes deleted terms, conserved variables, and newly inserted operators to collide across the central relation and neighboring slots [2, 3].
-4. Silent exit-0 spatial collisions: across 26 programmatic video benchmarks surveyed by Tang et al. [8], syntax-clean scripts that exit with status 0 still exhibit over 40% label-to-label overlap, line-pierced text, or viewport margin clipping [6, 7].
+4. Silent exit-0 spatial collisions: across programmatic video benchmarks [6, 7, 8], syntax-clean first-pass scripts that exit with status 0 frequently exhibit label-to-label overlap, line-pierced text, or viewport margin clipping that compilation checks alone never catch.
 
 Addressing all four bottlenecks together turns raw API calls into a deterministic visual choreography pipeline.
 
@@ -207,7 +207,7 @@ Combining layered tonal palettes, stratified spring damping, staggered arc morph
 
 | Mechanism Layer | Naive Baseline Defect | Grounded Choreography Result | Quantitative Bound or Benchmark Gain |
 | --- | --- | --- | --- |
-| Spatial & temporal predicate verification [7] | Exit-0 scripts pass $>40\%$ overlapping or clipped labels [8] | Deterministic AABB + motion predicates catch spatial/order bugs | 93.3% human agreement in MoVer (+4.4 to +12.8 pts over pure VLM judges) [7] |
+| Spatial & temporal predicate verification [7] | Exit-0 first-pass scripts admit overlapping or clipped labels [6, 7] | Deterministic AABB + motion predicates catch spatial/order bugs | 93.3% human agreement in MoVer (+4.4 to +12.8 pts over pure VLM judges) [7] |
 | Visual anchor layout refinement [6] | Unconstrained coordinates drift off-screen or block equations | Anchor-guided spatial critique + single-truth coordinates | Lifts `TeachQuiz` knowledge recovery and layout aesthetics across `MMMC` [6] |
 | 3-phase arc equation morph [2, 3] | Linear `[0..1]` slide collides over `=`, diagonal fractions, swaps, & overtaking tracks | Staggered windows + convex 2D forbidden-interval multi-track lift solver | 0 px pairwise AABB overlap across 201-step $p \in [0, 1]$ probe grids |
 | Log-scale camera + $\zeta \ge 1.0$ spring [3, 4] | $\zeta = 0.30$ camera overshoots by $37.2\%$; linear $1\to 4\times$ zoom stalls | $\zeta \in [1.0, 1.2]$ yields $0.0\%$ camera overshoot; uniform $\dot{z}/z$ | Constant relative magnification rate $\ln(z_1/z_0)$ across zoom span |
@@ -229,7 +229,7 @@ Using a playful UI badge spring (`stiffness = 300, damping = 14`, $\zeta \approx
 
 ### Mistaking Decorative Floating Particles for Visual Richness
 
-Adding random drifting dots or glowing violet blobs to cure an empty wireframe frame lowers signal-to-noise ratio without explaining the domain mechanism. Cure emptiness structurally: enlarge the primary physical diagram to occupy at least 38% of stage height (at least 170 px in an 800-by-450 canvas), add a 16% to 24% tonal medium fill, and trace an analytic comet trail behind the true moving state point [1].
+Adding random drifting dots or glowing violet blobs to cure an empty wireframe frame lowers signal-to-noise ratio without explaining the domain mechanism. Cure emptiness structurally: enlarge the primary physical diagram to occupy at least 38% of stage height (at least 171 px in an 800-by-450 canvas), add a 16% to 24% tonal medium fill, and trace an analytic comet trail behind the true moving state point [1].
 
 ### Accumulating Mutable `dt` State Across Scrubbed Video Frames
 

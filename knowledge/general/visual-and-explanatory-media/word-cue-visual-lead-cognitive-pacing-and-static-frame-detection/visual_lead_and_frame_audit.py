@@ -33,14 +33,17 @@ __all__ = [
 ]
 
 _CUE_TAG_RE = re.compile(r"\[([a-zA-Z][a-zA-Z0-9_-]{0,31})\]")
-# Unspaced character/mora scripts: Hiragana, Katakana (including prolonged sound mark `ー` and
-# halfwidth Katakana, excluding middle dot `・`), CJK Unified + Compatibility + Extensions A..I.
-_CJK_MORA_CHAR_RE = re.compile(
-    r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff"
-    r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f"
-    r"\U00020000-\U000323af]"
+# Separate unspaced Chinese/Kanji Han ideographs (including `々` U+3005, `〇` U+3007, `〻` U+303B,
+# CJK Unified, Compatibility, and Extensions A..I) from Japanese Hiragana/Katakana mora characters
+# (including prolonged sound mark `ー` and halfwidth Katakana, excluding middle dot `・`).
+_HAN_CHAR_RE = re.compile(
+    r"[\u3005\u3007\u303b\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]"
 )
-_WORD_TOKEN_RE = re.compile(r"[^\W_]+(?:['’_-][^\W_]+)*", re.UNICODE)
+_KANA_MORA_RE = re.compile(
+    r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff\uff66-\uff9f]"
+)
+_WORD_TOKEN_RE = re.compile(r"\d+(?:[.,:/]\d+)+|[^\W_]+(?:['’_-][^\W_]+)*", re.UNICODE)
+_MAX_TEXT_FALLBACK_SKIP_UNITS = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,8 +127,8 @@ class MotionAuditReport:
 def extract_cues_and_clean_text(marked_text: str) -> tuple[str, dict[str, int]]:
     """Strip inline `[cue_name]` tags before TTS synthesis and map each unique cue to clean char offset.
 
-    Collapses duplicate horizontal spaces (`' '` / `'\\t'`) created at tag splice boundaries and
-    raises `ValueError` on duplicate `[cue_name]` tags within the same beat.
+    Collapses horizontal spaces (`' '` / `'\\t'`) after any preceding whitespace (including newlines)
+    at tag splice boundaries and raises `ValueError` on duplicate `[cue_name]` tags within the same beat.
     """
     cues: dict[str, int] = {}
     clean_parts: list[str] = []
@@ -137,7 +140,7 @@ def extract_cues_and_clean_text(marked_text: str) -> tuple[str, dict[str, int]]:
         if cue_name in cues:
             raise ValueError(f"Duplicate [cue] tag {cue_name!r} in marked_text.")
         segment = marked_text[cursor : match.start()]
-        if after_tag and clean_parts and clean_parts[-1].endswith((" ", "\t")):
+        if after_tag and clean_parts and clean_parts[-1][-1].isspace():
             segment = segment.lstrip(" \t")
         if segment:
             clean_parts.append(segment)
@@ -147,7 +150,7 @@ def extract_cues_and_clean_text(marked_text: str) -> tuple[str, dict[str, int]]:
         after_tag = True
 
     tail = marked_text[cursor:]
-    if after_tag and clean_parts and clean_parts[-1].endswith((" ", "\t")):
+    if after_tag and clean_parts and clean_parts[-1][-1].isspace():
         tail = tail.lstrip(" \t")
     if tail:
         clean_parts.append(tail)
@@ -230,18 +233,23 @@ def audit_beat_cognitive_pacing(
     max_stage_text_ratio: float = 0.22,
     max_words_per_second: float = 4.2,
     max_cjk_chars_per_second: float = 5.8,
+    max_kana_moras_per_second: float = 8.0,
 ) -> BeatPacingReport:
     """Audit one beat against Mayer modality/redundancy bounds and post-climax breathing window.
 
-    Segments multilingual narration into unspaced CJK Han ideographs (including Extensions A..I)
-    and Japanese Hiragana/Katakana morae (`max_cjk_chars_per_second = 5.8`) plus space-delimited
-    word tokens such as English and Korean Hangul `eojeol` (`max_words_per_second = 4.2`),
-    evaluating additive normalized speaking load `(cjk / s) / 5.8 + (words / s) / 4.2 <= 1.0` and
-    bounding on-stage semantic token ratio at `max_stage_text_ratio = 0.22` (`22%`).
+    Segments multilingual narration into unspaced Chinese/Kanji Han ideographs (`max_cjk_chars_per_second
+    = 5.8`), Japanese Hiragana/Katakana moras (`max_kana_moras_per_second = 8.0`), and space-delimited
+    word tokens such as English and Korean Hangul `eojeol` (`max_words_per_second = 4.2`), evaluating
+    additive speaking load `(han / s) / 5.8 + (kana / s) / 8.0 + (words / s) / 4.2 <= 1.0` and bounding
+    on-stage semantic token ratio at `max_stage_text_ratio = 0.22` (`22%`).
     """
     if spec.beat_duration_ms <= 0:
         raise ValueError("beat_duration_ms must be > 0.")
-    if max_words_per_second <= 0.0 or max_cjk_chars_per_second <= 0.0:
+    if (
+        max_words_per_second <= 0.0
+        or max_cjk_chars_per_second <= 0.0
+        or max_kana_moras_per_second <= 0.0
+    ):
         raise ValueError("Speech density ceilings must be > 0.")
 
     violations: list[str] = []
@@ -250,22 +258,28 @@ def audit_beat_cognitive_pacing(
         violations.append("missing_post_climax_breathing_window")
 
     clean_spoken, _ = extract_cues_and_clean_text(spec.spoken_text)
-    cjk_chars, non_cjk_words = _count_semantic_units(clean_spoken)
+    han_chars, kana_moras, non_cjk_words = _count_semantic_units(clean_spoken)
     duration_s = spec.beat_duration_ms / 1000.0
-    cjk_rate = cjk_chars / duration_s
+    han_rate = han_chars / duration_s
+    kana_rate = kana_moras / duration_s
     word_rate = non_cjk_words / duration_s
-    units_per_s = (cjk_chars + non_cjk_words) / duration_s
-    pace_load_ratio = (cjk_rate / max_cjk_chars_per_second) + (word_rate / max_words_per_second)
+    total_spoken_units = han_chars + kana_moras + non_cjk_words
+    units_per_s = total_spoken_units / duration_s
+    pace_load_ratio = (
+        (han_rate / max_cjk_chars_per_second)
+        + (kana_rate / max_kana_moras_per_second)
+        + (word_rate / max_words_per_second)
+    )
     if pace_load_ratio > 1.0:
         violations.append(
             "excessive_spoken_syllable_density"
-            if cjk_chars >= non_cjk_words
+            if (han_chars + kana_moras) >= non_cjk_words
             else "excessive_spoken_word_density"
         )
 
-    spoken_units = max(1, cjk_chars + non_cjk_words)
-    stage_cjk, stage_words = _count_semantic_units(spec.on_stage_visible_text)
-    stage_units = stage_cjk + stage_words
+    spoken_units = max(1, total_spoken_units)
+    stage_han, stage_kana, stage_words = _count_semantic_units(spec.on_stage_visible_text)
+    stage_units = stage_han + stage_kana + stage_words
     stage_ratio = stage_units / float(spoken_units)
     if stage_units > 4 and stage_ratio > max_stage_text_ratio:
         violations.append("redundant_on_stage_transcript_wall")
@@ -288,9 +302,9 @@ def tri_phase_beat_frames(start_frame: int, duration_in_frames: int) -> tuple[in
         raise ValueError("Require start_frame >= 0 and duration_in_frames > 0.")
     last = start_frame + duration_in_frames - 1
     return (
-        min(last, start_frame + int(duration_in_frames * 0.15)),
-        min(last, start_frame + int(duration_in_frames * 0.70)),
-        min(last, start_frame + int(duration_in_frames * 0.92)),
+        min(last, start_frame + (duration_in_frames * 15) // 100),
+        min(last, start_frame + (duration_in_frames * 70) // 100),
+        min(last, start_frame + (duration_in_frames * 92) // 100),
     )
 
 
@@ -431,6 +445,8 @@ def audit_multi_frame_motion(
             )
             max_upper_freeze_frames = max(max_upper_freeze_frames, f_next - f_prev)
 
+        if end_idx == n_samples - 1:
+            break
         start_idx = (end_idx + 1) if hit_step_jump else (start_idx + 1)
 
     max_diff = max(diffs) if diffs else 0.0
@@ -458,11 +474,17 @@ def audit_multi_frame_motion(
     )
 
 
-def _count_semantic_units(text: str) -> tuple[int, int]:
-    cjk_count = len(_CJK_MORA_CHAR_RE.findall(text))
-    without_cjk = _CJK_MORA_CHAR_RE.sub(" ", text)
-    non_cjk_words = len(_WORD_TOKEN_RE.findall(without_cjk))
-    return cjk_count, non_cjk_words
+def _count_semantic_units(text: str) -> tuple[int, int, int]:
+    han_count = len(_HAN_CHAR_RE.findall(text))
+    kana_count = len(_KANA_MORA_RE.findall(text))
+    without_unspaced = _KANA_MORA_RE.sub(" ", _HAN_CHAR_RE.sub(" ", text))
+    non_cjk_words = len(_WORD_TOKEN_RE.findall(without_unspaced))
+    return han_count, kana_count, non_cjk_words
+
+
+def _count_unmatched_units(gap_text: str) -> int:
+    han_n, kana_n, word_n = _count_semantic_units(gap_text)
+    return han_n + kana_n + word_n
 
 
 def _is_ascii_alnum(ch: str) -> bool:
@@ -503,9 +525,10 @@ def _match_word_alignment_spans(
         return ()
     spans: list[tuple[int, int, int, int]] = []
     cursor = 0
+    unmatched_tokens = 0
     n_clean = len(clean_text)
     lower_clean = clean_text.lower()
-    for item in alignments:
+    for idx, item in enumerate(alignments):
         start_ms = min(beat_duration_ms, item.start_ms)
         end_ms = min(beat_duration_ms, max(start_ms, item.end_ms))
         if item.char_start is not None:
@@ -519,16 +542,45 @@ def _match_word_alignment_spans(
             if c_end > c_start:
                 spans.append((c_start, c_end, start_ms, end_ms))
                 cursor = c_end
+                unmatched_tokens = 0
             continue
 
         token = item.text.strip().lower()
         if not token:
             continue
         pos = _find_token_with_word_boundary(lower_clean, token, cursor)
-        if pos >= 0:
-            end_pos = pos + len(token)
-            spans.append((pos, end_pos, start_ms, end_ms))
-            cursor = end_pos
+        if pos < 0:
+            unmatched_tokens += 1
+            continue
+
+        skipped_units = _count_unmatched_units(clean_text[cursor:pos])
+        allowed_skip = min(_MAX_TEXT_FALLBACK_SKIP_UNITS, unmatched_tokens)
+        if skipped_units > allowed_skip:
+            unmatched_tokens += 1
+            continue
+
+        if skipped_units > 0:
+            next_claims_same_pos = False
+            for future in alignments[idx + 1 : idx + 3]:
+                if future.char_start is not None:
+                    if future.char_start == pos:
+                        next_claims_same_pos = True
+                    break
+                future_tok = future.text.strip().lower()
+                if not future_tok:
+                    continue
+                future_pos = _find_token_with_word_boundary(lower_clean, future_tok, cursor)
+                if future_pos == pos:
+                    next_claims_same_pos = True
+                break
+            if next_claims_same_pos:
+                unmatched_tokens += 1
+                continue
+
+        end_pos = pos + len(token)
+        spans.append((pos, end_pos, start_ms, end_ms))
+        cursor = end_pos
+        unmatched_tokens = 0
     return tuple(spans)
 
 

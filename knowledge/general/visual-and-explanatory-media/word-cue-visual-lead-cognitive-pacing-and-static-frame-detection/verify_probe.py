@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator, Sequence
+from typing import overload
 
 from visual_lead_and_frame_audit import (
     BeatPacingSpec,
@@ -100,11 +102,14 @@ def run_probe() -> None:
     assert pause_audio["tail_cue"] == 1000 + 2780
     assert pause_frames["tail_cue"] == round(((3780 - 150) / 1000.0) * 30)
 
-    # Space-delimited English script collapses tag-splice double spaces for clean subtitles and multi-word phrase alignment.
+    # Space-delimited English and multi-line scripts collapse tag-splice spaces (including after `\n`).
     en_script = "Observe how [refract] the ray bends"
     en_clean, en_offsets = extract_cues_and_clean_text(en_script)
     assert en_clean == "Observe how the ray bends"
     assert en_clean[en_offsets["refract"] : en_offsets["refract"] + 3] == "the"
+    nl_clean, nl_offsets = extract_cues_and_clean_text("line one\n[c] next")
+    assert nl_clean == "line one\nnext"
+    assert nl_clean[nl_offsets["c"] : nl_offsets["c"] + 4] == "next"
     en_phrase_resolved = resolve_beat_cues_and_lead_frames(
         en_script,
         beat_start_ms=0,
@@ -119,9 +124,9 @@ def run_probe() -> None:
     )
     assert 450 < dict(en_phrase_resolved.cue_audio_ms)["refract"] < 1100
 
-    # Latin word-boundary guard + explicit `char_start` offset: TTS normalizing `"2"` -> `"two"` must
-    # never false-match `"two"` inside `"network"` (`"Compute 2 [net]network layers"` -> `900ms`, not `500ms`),
-    # and duplicate `[cue]` tags in the same beat raise `ValueError`.
+    # Bounded-lookahead word-boundary guard + explicit `char_start` offset: TTS normalizing `"2"` ->
+    # `"two"` or `"二"` must neither match inside `"network"` nor jump across intervening tokens to a
+    # later standalone `"two"` or `"二叉树"`, while duplicate `[cue]` tags raise `ValueError`.
     norm_resolved = resolve_beat_cues_and_lead_frames(
         "Compute 2 [net]network layers",
         beat_start_ms=0,
@@ -136,6 +141,53 @@ def run_probe() -> None:
         ),
     )
     assert dict(norm_resolved.cue_audio_ms)["net"] == 900
+
+    later_dup_en_resolved = resolve_beat_cues_and_lead_frames(
+        "Compute 2 [net]networks with two layers",
+        beat_start_ms=0,
+        beat_duration_ms=2600,
+        fps=30,
+        visual_lead_ms=150,
+        alignments=(
+            WordAlignment("Compute", 0, 500),
+            WordAlignment("two", 500, 900),
+            WordAlignment("networks", 900, 1450),
+            WordAlignment("with", 1450, 1700),
+            WordAlignment("two", 1700, 1950),
+            WordAlignment("layers", 1950, 2350),
+        ),
+    )
+    assert dict(later_dup_en_resolved.cue_audio_ms)["net"] == 900
+
+    later_dup_zh_resolved = resolve_beat_cues_and_lead_frames(
+        "第2层[t]二叉树",
+        beat_start_ms=0,
+        beat_duration_ms=2200,
+        fps=30,
+        visual_lead_ms=150,
+        alignments=(
+            WordAlignment("第", 0, 200),
+            WordAlignment("二", 200, 550),
+            WordAlignment("层", 550, 900),
+            WordAlignment("二叉树", 1100, 1800),
+        ),
+    )
+    assert dict(later_dup_zh_resolved.cue_audio_ms)["t"] == 1100
+
+    adjacent_dup_zh_resolved = resolve_beat_cues_and_lead_frames(
+        "第2[t]二叉树",
+        beat_start_ms=0,
+        beat_duration_ms=2200,
+        fps=30,
+        visual_lead_ms=150,
+        alignments=(
+            WordAlignment("第", 0, 200),
+            WordAlignment("二", 200, 550),
+            WordAlignment("二", 1100, 1350),
+            WordAlignment("叉树", 1350, 1800),
+        ),
+    )
+    assert dict(adjacent_dup_zh_resolved.cue_audio_ms)["t"] == 1100
 
     explicit_span_resolved = resolve_beat_cues_and_lead_frames(
         "Compute 2 [net]network layers",
@@ -196,8 +248,31 @@ def run_probe() -> None:
     assert bilingual_report.is_well_paced, bilingual_report.violations
     assert bilingual_report.stage_text_ratio <= 0.22
 
-    # Rapid Japanese Hiragana/Katakana narration (38 morae crammed into 2.0s = 19.0 chars/s >> 5.8)
-    # and CJK Extension-B Han ideographs must be counted per character rather than treated as 1 `\w` word.
+    # Normal instructional Japanese narration (25 Kana moras in 4.0s = 6.25 moras/s <= 8.0, plus `々`/`〇`
+    # iteration and ideographic zero characters) passes, whereas rapid 37-character Japanese narration
+    # crammed into 2.0s (18.5 chars/s) and over-speed CJK Extension-B Han ideographs are rejected.
+    healthy_japanese_beat = BeatPacingSpec(
+        spoken_text="ひかりがみずのなかへすすむときにおおきくまがります",
+        on_stage_visible_text="θ₁",
+        beat_duration_ms=4000,
+        last_motion_settle_ms=3500,
+        concurrent_visual_transients=1,
+    )
+    healthy_jp_report = audit_beat_cognitive_pacing(healthy_japanese_beat)
+    assert healthy_jp_report.is_well_paced, healthy_jp_report.violations
+    assert 6.2 <= healthy_jp_report.units_per_second <= 6.3
+
+    iter_zero_jp_report = audit_beat_cognitive_pacing(
+        BeatPacingSpec(
+            spoken_text="人々は〇〇を見る",
+            on_stage_visible_text="x",
+            beat_duration_ms=2000,
+            last_motion_settle_ms=1500,
+        )
+    )
+    assert iter_zero_jp_report.is_well_paced, iter_zero_jp_report.violations
+    assert iter_zero_jp_report.units_per_second == 4.0
+
     fast_japanese_mutant = BeatPacingSpec(
         spoken_text="これはとても速いナレーションで画面の切り替えが追いつかないテストケースです",
         on_stage_visible_text="θ",
@@ -208,7 +283,7 @@ def run_probe() -> None:
     fast_jp_report = audit_beat_cognitive_pacing(fast_japanese_mutant)
     assert not fast_jp_report.is_well_paced
     assert "excessive_spoken_syllable_density" in fast_jp_report.violations
-    assert fast_jp_report.units_per_second > 15.0
+    assert fast_jp_report.units_per_second == 18.5
 
     ext_b_report = audit_beat_cognitive_pacing(
         BeatPacingSpec(
@@ -236,6 +311,9 @@ def run_probe() -> None:
     assert "split_attention_concurrent_transients" in bad_pacing.violations
 
     # 3. Tri-phase + boundary-anchored gap-bounded sampling & static "fake video PPT" interception.
+    # Exact integer floor division prevents `int(90 * 0.70) == 62` float drift at L = 90, 180, 360.
+    assert tri_phase_beat_frames(0, 90) == (13, 63, 82)
+    assert tri_phase_beat_frames(0, 180) == (27, 126, 165)
     beats = ((0, 120), (120, 120))
     assert tri_phase_beat_frames(0, 120) == (18, 84, 110)
     assert tri_phase_beat_frames(120, 120) == (138, 204, 230)
@@ -251,6 +329,39 @@ def run_probe() -> None:
     frozen_audit = audit_multi_frame_motion(beats, frozen_map, fps=30)
     assert not frozen_audit.is_genuine_motion
     assert frozen_audit.max_diff == 0.0
+
+    # Long 80-second fully frozen clip (`2400` frames at `30 fps`) must finish linearly in a few ms
+    # without O(R^2) tail re-scanning.
+    class _CountingRaster(Sequence[int]):
+        def __init__(self, data: tuple[int, ...]) -> None:
+            self._data = data
+            self.iter_reads = 0
+
+        @overload
+        def __getitem__(self, index: int) -> int: ...
+
+        @overload
+        def __getitem__(self, index: slice) -> Sequence[int]: ...
+
+        def __getitem__(self, index: int | slice) -> int | Sequence[int]:
+            return self._data[index]
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def __iter__(self) -> Iterator[int]:
+            self.iter_reads += 1
+            return iter(self._data)
+
+    long_80s_beats = tuple((i * 300, 300) for i in range(8))
+    long_80s_samples = plan_motion_sample_frames(long_80s_beats, fps=30, max_freeze_seconds=3.0)
+    counted_frozen = _CountingRaster(frozen_raster)
+    long_80s_audit = audit_multi_frame_motion(
+        long_80s_beats, {f: counted_frozen for f in long_80s_samples}, fps=30
+    )
+    assert not long_80s_audit.is_genuine_motion
+    # Each diff reads 2 rasters: active beat diffs (2 * 8) + step diffs (2 * (R - 1)) + 1 anchor loop (2 * (R - 2)).
+    assert counted_frozen.iter_reads <= 4 * len(long_80s_samples) + 20
 
     def _healthy_two_beat_progress(frame: int) -> float:
         # Beat 1 (0..120): evolves 0..84 (0.05 -> 0.62), then holds 84..119 (1.17s <= 1.5s breathing hold).

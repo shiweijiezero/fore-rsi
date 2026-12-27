@@ -12,7 +12,7 @@ Hardcoding animation frame numbers before speech synthesis or locking visual hig
 Explanatory video pipelines and multi-agent lecture generators [6, 7] frequently pass code compilation and TTS synthesis checks while delivering exhausting or deceptive viewer experiences due to three temporal defects:
 
 1. Audio-visual drift and backward visual lag: when a script hardcodes `[0, 90]` frame intervals before generating speech, natural TTS prosody shifts clause durations so formulas disappear mid-sentence [3, 4]. Even when locked to exact word onset ($0\text{ ms}$ offset), a newly appearing pointer or highlight lags the learner's gaze because human eyes require 150 to 200 milliseconds of reactive saccade latency to locate and foveate the signaled region [1, 2].
-2. Zero-hold cuts versus cognitive overload: animations that finish morphing an equation on the exact final frame of a beat (`100%`) cut away before working memory can register the result [1, 5], whereas packing continuous speech above 4.2 words per second (or 5.8 CJK characters per second) alongside on-canvas transcript walls violates Mayer's Modality and Redundancy principles [1].
+2. Zero-hold cuts versus cognitive overload: animations that finish morphing an equation on the exact final frame of a beat (`100%`) cut away before working memory can register the result [1, 5], whereas packing continuous speech above 4.2 words per second, 5.8 Chinese Han syllables per second, or 8.0 Japanese Kana moras per second [9, 10] alongside on-canvas transcript walls violates Mayer's Modality and Redundancy principles [1].
 3. Frozen "fake video PPT" slides: single-midpoint screenshot checks (`50%` of clip duration) pass static diagrams pasted inside a `<Player>` container that sit completely motionless across 15 seconds of voiceover [5, 8].
 
 Coupling audio-first word-boundary scheduling with tri-phase frame-difference verification resolves all three defects deterministically at zero VLM token cost.
@@ -28,8 +28,8 @@ Spoken script with [cue] tags --> Strip tags -> TTS synthesis -> WordBoundary in
 ```
 
 1. Cross-engine universal invariants: audio-first timeline sizing, inline `[cue]` bookmark stripping prior to TTS synthesis [3], reactive-saccade visual lead $\Delta t_{\text{lead}} \in [120, 200]\text{ ms}$ [1, 2], post-climax breathing holds $\Delta t_{\text{hold}} \in [350, 600]\text{ ms}$ [5], dual-channel separation (concise visual symbols on stage, full spoken caption outside the canvas [1]), and tri-phase (15%, 70%, and 92%) inter-frame motion verification apply across Remotion, Motion Canvas, Revideo, Manim, and HTML5 Canvas players.
-2. Sub-15-second probe recalibration parameters: frame-integer offsets $\Delta F_{\text{lead}} = \mathrm{round}(\Delta t_{\text{lead}} \cdot \mathrm{fps} / 1000)$ scale linearly with frame rate (4 to 6 frames at 30 fps, or 8 to 12 frames at 60 fps), and comfortable speech density ranges combine additively across unspaced character/mora scripts (Chinese Han ideographs including Extensions A to I and Japanese Hiragana/Katakana at 3.2 to 5.2 chars/s, ceiling 5.8 chars/s) versus space-delimited word scripts (English and Korean Hangul `eojeol` words at 2.2 to 3.6 words/s, ceiling 4.2 words/s).
-3. Provider-specific timestamp fallbacks: neural TTS streams such as Edge TTS emit exact 100-nanosecond `WordBoundary` ticks, whereas providers returning raw audio bytes without word alignments require punctuation-weighted character-offset linear interpolation over the measured MP3 beat duration [3].
+2. Sub-15-second probe recalibration parameters: frame-integer offsets $\Delta F_{\text{lead}} = \mathrm{round}(\Delta t_{\text{lead}} \cdot \mathrm{fps} / 1000)$ scale linearly with frame rate (4 to 6 frames at 30 fps, or 8 to 12 frames at 60 fps), and comfortable speech density ranges combine additively across Chinese Han ideographs (3.2 to 5.2 syllables/s, ceiling 5.8 syllables/s [9]), Japanese Hiragana/Katakana moras (5.3 to 7.5 moras/s across instructional and broadcast speech, ceiling 8.0 moras/s [9, 10]), and space-delimited word scripts such as English and Korean Hangul eojeol (2.2 to 3.6 words/s, ceiling 4.2 words/s).
+3. Provider-specific timestamp and normalization contracts: neural TTS streams such as Edge TTS emit 100-nanosecond WordBoundary events with explicit character offsets (`text_offset`), which should be passed directly whenever the synthesizer normalizes digits or abbreviations (especially in unspaced Chinese and Japanese text); providers returning raw audio bytes without word alignments fall back to punctuation-weighted character-offset interpolation over the measured beat duration [3].
 
 ## Principles and Analysis
 
@@ -43,20 +43,20 @@ $$
 t_{\text{vis}} = \max\!\bigl(t_{\text{beat,start}},\; t_{\text{word}} - \Delta t_{\text{lead}}\bigr), \qquad \Delta t_{\text{lead}} \in [120, 200]\text{ ms}
 $$
 
-When the TTS engine returns ordered word alignments $\{(c_{k,\text{start}}, c_{k,\text{end}}, t_{k,\text{start}}, t_{k,\text{end}})\}_{k=0}^{M-1}$ pairing clean-text character spans $[c_{k,\text{start}}, c_{k,\text{end}})$ (either directly via provider `text_offset` fields or via sequential word-boundary matching so normalized tokens such as "two" never false-match inside "network") with audio intervals $[t_{k,\text{start}}, t_{k,\text{end}}]$, let $k$ be the first token with $c^* < c_{k,\text{end}}$. Any bookmark `[name]` placed at token onset, after leading beat silence, or across an inter-word prosodic pause ($c^* \le c_{k,\text{start}}$) resolves directly to $t_{k,\text{start}}$, whereas bookmarks strictly inside a compound multi-character token ($c_{k,\text{start}} < c^* < c_{k,\text{end}}$) interpolate linearly (`TimeInterpolator` [3]):
+When the TTS engine returns ordered word alignments $\{(c_{k,\text{start}}, c_{k,\text{end}}, t_{k,\text{start}}, t_{k,\text{end}})\}_{k=0}^{M-1}$ pairing clean-text character spans $[c_{k,\text{start}}, c_{k,\text{end}})$ (either directly via provider `text_offset` fields or via bounded-lookahead word-boundary matching so normalized digits never jump ahead to later duplicate words) with audio intervals $[t_{k,\text{start}}, t_{k,\text{end}}]$, let $k$ be the first token with $c^* < c_{k,\text{end}}$. Any bookmark `[name]` placed at token onset, after leading beat silence, or across an inter-word prosodic pause ($c^* \le c_{k,\text{start}}$) resolves directly to $t_{k,\text{start}}$, whereas bookmarks strictly inside a compound multi-character token ($c_{k,\text{start}} < c^* < c_{k,\text{end}}$) interpolate linearly (`TimeInterpolator` [3]):
 
 $$
 \hat{t}(c^*) = \begin{cases} t_{k,\text{start}}, & c^* \le c_{k,\text{start}} \\[4pt] t_{k,\text{start}} + \dfrac{c^* - c_{k,\text{start}}}{c_{k,\text{end}} - c_{k,\text{start}}} \bigl(t_{k,\text{end}} - t_{k,\text{start}}\bigr), & c_{k,\text{start}} < c^* < c_{k,\text{end}} \end{cases}
 $$
 
-When a fallback TTS provider omits word boundaries ($M = 0$), weighting character spans by clause punctuation pauses ($+3.2$ character units for sentence stops, $+2.0$ for commas) estimates $\hat{t}(c^*)$ smoothly across `[t_beat,start, t_beat,end]` without crashing downstream frame functions [3].
+When a fallback TTS provider omits word boundaries ($M = 0$), assigning relative character weights of 3.2 to sentence-final stops, 2.0 to clause commas, 0.35 to whitespace, and 1.0 to lexical characters estimates $\hat{t}(c^*)$ smoothly across $[t_{\text{beat,start}}, t_{\text{beat,end}}]$ without crashing downstream frame functions [3].
 
 ### Cognitive Breathing Windows and Dual-Channel Load Bounds
 
 Working memory requires an explicit consolidation pause after an equation transformation or geometric climax lands [1, 5]. For a beat spanning $[t_{\text{start}}, t_{\text{end}}]$ with duration $D_b = t_{\text{end}} - t_{\text{start}}$, let $t_{\text{settle}}$ denote the timestamp when the final primary motion or camera pan in that beat reaches its settled pose. Enforce two temporal pacing invariants:
 
 1. Post-climax breathing window: $D_{\text{hold}} = t_{\text{end}} - t_{\text{settle}} \ge \Delta t_{\text{hold,min}}$ with $\Delta t_{\text{hold,min}} \in [350, 600]\text{ ms}$ (at least 11 to 18 frames at 30 fps), and extend total clip frames by $+450\text{ ms}$ beyond the final audio sample so trailing syllables and final visual state never clip abruptly.
-2. Dual-channel cognitive density bound: keep simultaneously active uncoordinated visual transients $K_{\text{trans}} \le 2$, segment multilingual text into unspaced CJK/Kana characters $N_{\text{cjk}}$ (Chinese Han ideographs and Japanese Hiragana/Katakana) plus space-delimited word tokens $N_{\text{word}}$ (such as English and Korean Hangul) so on-stage semantic token ratio stays $\le 0.22$ (`22%` once stage text exceeds 4 tokens, delegating verbatim captions to an external subtitle bar [1, 4]), and enforce additive speaking-pace load $(N_{\text{cjk}} / D_b) / 5.8 + (N_{\text{word}} / D_b) / 4.2 \le 1.0$.
+2. Dual-channel cognitive density bound: keep simultaneously active uncoordinated visual transients $K_{\text{trans}} \le 2$, segment multilingual text into Chinese Han ideographs $N_{\text{han}}$, Japanese Kana moras $N_{\text{kana}}$, and space-delimited word tokens $N_{\text{word}}$ (such as English and Korean Hangul) so on-stage semantic token ratio stays $\le 0.22$ (`22%` once stage text exceeds 4 tokens, delegating verbatim captions to an external subtitle bar [1, 4]), and enforce additive speaking-pace load $(N_{\text{han}} / D_b) / 5.8 + (N_{\text{kana}} / D_b) / 8.0 + (N_{\text{word}} / D_b) / 4.2 \le 1.0$ [9, 10].
 
 ### Tri-Phase Per-Beat Sampling and Frozen Fake-Video Detection
 
@@ -112,7 +112,7 @@ def extract_cues_and_clean_text(marked_text: str) -> tuple[str, dict[str, int]]:
         if cue_name in cues:
             raise ValueError(f"Duplicate [cue] tag {cue_name!r} in marked_text.")
         segment = marked_text[cursor : match.start()]
-        if after_tag and clean_parts and clean_parts[-1].endswith((" ", "\t")):
+        if after_tag and clean_parts and clean_parts[-1][-1].isspace():
             segment = segment.lstrip(" \t")
         if segment:
             clean_parts.append(segment)
@@ -121,7 +121,7 @@ def extract_cues_and_clean_text(marked_text: str) -> tuple[str, dict[str, int]]:
         cursor = match.end()
         after_tag = True
     tail = marked_text[cursor:]
-    if after_tag and clean_parts and clean_parts[-1].endswith((" ", "\t")):
+    if after_tag and clean_parts and clean_parts[-1][-1].isspace():
         tail = tail.lstrip(" \t")
     if tail:
         clean_parts.append(tail)
@@ -140,9 +140,9 @@ def tri_phase_beat_frames(start_frame: int, duration_in_frames: int) -> tuple[in
         raise ValueError("Require start_frame >= 0 and duration_in_frames > 0.")
     last = start_frame + duration_in_frames - 1
     return (
-        min(last, start_frame + int(duration_in_frames * 0.15)),
-        min(last, start_frame + int(duration_in_frames * 0.70)),
-        min(last, start_frame + int(duration_in_frames * 0.92)),
+        min(last, start_frame + (duration_in_frames * 15) // 100),
+        min(last, start_frame + (duration_in_frames * 70) // 100),
+        min(last, start_frame + (duration_in_frames * 92) // 100),
     )
 
 
@@ -173,7 +173,7 @@ def mean_normalized_frame_diff(frame_a: Sequence[int], frame_b: Sequence[int]) -
     return total / (255.0 * len(frame_a))
 ```
 
-Execute the standalone falsification probe under zero-bytecode mode to verify `[cue]` extraction, word-boundary interpolation, fallback alignment without word timestamps, visual-lead compensation, cognitive overload rejection, and static fake-video PPT interception in under 250 milliseconds:
+Execute the standalone falsification probe under zero-bytecode mode to verify `[cue]` extraction, word-boundary interpolation, fallback alignment without word timestamps, visual-lead compensation, cognitive overload rejection, and static fake-video PPT interception in sub-second wall time:
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 uv run --no-sync python -B knowledge/general/visual-and-explanatory-media/word-cue-visual-lead-cognitive-pacing-and-static-frame-detection/verify_probe.py
@@ -186,7 +186,7 @@ Empirical timing constants and verification architectures draw from four primary
 1. Human dual-channel multimedia experiments by Mayer [1] (Signaling, Temporal Contiguity, Modality, and Redundancy effect sizes across STEM animations) paired with reactive ocular saccade latency measurements ($150\text{ to }200\text{ ms}$) in human visuo-motor psychophysics [2].
 2. Programmatic voiceover alignment implementations in manim-voiceover (character-offset `TimeInterpolator` over 100-nanosecond word boundaries [3]), Motion Canvas `waitUntil` audio time events [4], and Remotion caption timing schemas [4].
 3. Empirical frame-by-frame motion-check postmortems on 44-to-47-shot Remotion explainer videos in `anything2explainer` (320-by-180 stage-only grayscale diff threshold, 3.0-second maximum freeze cap, and 30-frame post-settle hold rule [5]), alongside long-form theorem video evaluation in `TheoremExplainAgent` (240 STEM theorems [6]), Paper2Video [7], and MoVer [8].
-4. Local companion falsification probe executed on Python 3.13 (macOS arm64, CPU-only, under 250 ms wall time) testing CJK and English `[cue]` interpolation, provider fallback accuracy, pacing violations, and synthetic 8-bit raster freeze detection.
+4. Local companion falsification probe executed on Python 3.13 (CPU-only, sub-second wall time across macOS arm64 and x86_64 Linux) testing multilingual `[cue]` interpolation, provider fallback accuracy, pacing violations, and synthetic 8-bit raster freeze detection.
 
 ## Results and Boundaries
 
@@ -243,3 +243,5 @@ Within `knowledge/general/`, combine this temporal and audio-visual card with:
 - [6] Max Ku, Thomas Chong, Jonathan Leung, Krish Shah, Alvin Yu, and Wenhu Chen, "TheoremExplainAgent: Towards Video-based Multimodal Explanations for LLM Theorem Understanding," Proceedings of ACL (2025). [arXiv:2502.19400](https://arxiv.org/abs/2502.19400); [TIGER-AI-Lab/TheoremExplainAgent@e9ece5db](https://github.com/TIGER-AI-Lab/TheoremExplainAgent/tree/e9ece5db7756b6ded8a812eceeb936cfd02aae21)
 - [7] Zeyu Zhu, Kevin Qinghong Lin, and Mike Zheng Shou, "Paper2Video: Automatic Video Generation from Scientific Papers" (2025). [arXiv:2510.05096](https://arxiv.org/abs/2510.05096); [showlab/Paper2Video@47beb503](https://github.com/showlab/Paper2Video/tree/47beb503e24218f8f8b3075f5d2bed7844d199b4)
 - [8] Jiaju Ma and Maneesh Agrawala, "MoVer: Motion Verification for Motion Graphics Animations," SIGGRAPH (2025), `AnimationPipeline` Verification Loop (`src/mover/pipeline.py`). [arXiv:2502.13372](https://arxiv.org/abs/2502.13372); [jama1017/MoVer@dcd904b4 (src/mover/pipeline.py)](https://github.com/jama1017/MoVer/blob/dcd904b4ecea318e357176afd66b36d046f1cf82/src/mover/pipeline.py)
+- [9] Francois Pellegrino, Christophe Coupe, and Egidio Marsico, "A Cross-Language Perspective on Speech Information Rate," Language, Vol. 87, No. 3, pp. 539-558 (2011). [DOI: 10.1353/lan.2011.0057](https://doi.org/10.1353/lan.2011.0057)
+- [10] Hafiyan Prafiyanto, Takashi Nose, Yuya Chiba, and Akinori Ito, "Analysis of Preferred Speaking Rate and Pause in Spoken Easy Japanese for Non-Native Listeners," Acoustical Science and Technology, Vol. 39, No. 2, pp. 92-100 (2018). [DOI: 10.1250/ast.39.92](https://doi.org/10.1250/ast.39.92)

@@ -156,7 +156,7 @@ def audit_palette_hierarchy(spec: PaletteHierarchySpec) -> PaletteAuditReport:
     if text_contrast < 4.5:
         violations.append("low_primary_text_contrast")
 
-    if bg_rgb in ((255, 255, 255), (0, 0, 0)) and not spec.volumetric_fill_alphas:
+    if bg_rgb in ((255, 255, 255), (0, 0, 0)):
         violations.append("stark_unshaded_ground")
 
     if not spec.volumetric_fill_alphas or max(spec.volumetric_fill_alphas) < 0.08:
