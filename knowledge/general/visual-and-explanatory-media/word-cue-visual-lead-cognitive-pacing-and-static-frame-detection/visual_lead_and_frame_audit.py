@@ -44,6 +44,10 @@ _KANA_MORA_RE = re.compile(
     r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff\uff66-\uff9f]"
 )
 _WORD_TOKEN_RE = re.compile(r"\d+(?:[.,:/]\d+)+|[^\W_]+(?:['’_-][^\W_]+)*", re.UNICODE)
+_HARD_SPAN_DELIMS = frozenset('，。；：！？、…—–()[]{}<>"“”‘’（）【】《》「」『』')
+_NORMALIZED_NUM_SPAN_RE = re.compile(r"[$€¥£+-]?\d+(?:[.,:/]\d+)*(?:%|‰|°[CF]?|℃|℉)?")
+_NORMALIZED_ASCII_SPAN_RE = re.compile(r"[A-Za-z0-9]+(?:[.'’_-][A-Za-z0-9]+)*\.?")
+_ATTACHED_SCRIPT_MARK_RE = re.compile(r"[\u00b2\u00b3\u00b9\u2070-\u209f\u0300-\u036f]+")
 _MAX_TEXT_FALLBACK_SKIP_UNITS = 2
 
 
@@ -374,7 +378,9 @@ def audit_multi_frame_motion(
     whose discrete upper-bound span exceeds `max_freeze_seconds`, any multi-second beat (`>=
     min_active_beat_seconds`) lacking `15% -> 70%` evolution, or clips with `< ceil(B / 2)` moving
     beats (catching short-beat jump-cut static PPT decks), while passing every pedagogical hold
-    `<= 2.4 s` (covering the `0.4 to 1.5 s` target window) in `O(R)` linear raster comparisons.
+    `<= 2.4 s` (covering the `0.4 to 1.5 s` target window) in `O(R)` raster comparisons across
+    typical plateau, micro-noise, smoothstep, and swing-back stage trajectories (retaining an
+    `O(R^2)` worst-case L1 metric bound only on adversarial high-dimensional orthogonal rasters).
     """
     if not beat_intervals:
         raise ValueError("Provide at least one beat `(start_frame, duration_in_frames)` interval.")
@@ -487,12 +493,14 @@ def _max_static_window_spans(
     path_prefix: Sequence[int],
     threshold_sum: int,
 ) -> tuple[int, int]:
-    """Compute exact `(max_freeze_frames, max_upper_freeze_frames)` in `O(R)` metric comparisons.
+    """Compute exact `(max_freeze_frames, max_upper_freeze_frames)` via L1 metric pruning.
 
     Combines monotone right-endpoint dominance (`frontier_end` and segment-end span ceilings) with
-    exact integer L1 forward path-sum jumps, reverse triangle-inequality witness skips, and lazy
-    16-sample reference-pivot block maxima so plateaus followed by multi-step smoothstep ramps (with
-    or without sub-threshold micro-noise) never trigger `O(R^2)` re-scans.
+    exact integer L1 forward path-sum jumps, bounded MRU interior violation witnesses, reverse
+    triangle-inequality skips, and lazy 16-sample reference-pivot block maxima. Evaluates plateaus,
+    sub-threshold micro-noise, smoothstep ramps, and non-monotone swing-back trajectories in `O(R)`
+    raster comparisons, while arbitrary high-dimensional L1 inputs retain an `O(R^2)` worst-case
+    theoretical metric-comparison upper bound on adversarial orthogonal vectors.
     """
     n_samples = len(dedup_frames)
     if n_samples < 2:
@@ -507,6 +515,8 @@ def _max_static_window_spans(
     max_freeze_frames = 0
     max_upper_freeze_frames = 0
     block_size = 16
+    min_pivot_span = 2 * block_size
+    max_mid_witnesses = 8
 
     def _get_ref_dist(idx: int, pivot: int, cache: dict[int, int]) -> int:
         val = cache.get(idx)
@@ -514,6 +524,16 @@ def _max_static_window_spans(
             val = 0 if idx == pivot else _raw_l1_diff_sum(rasters[pivot], rasters[idx])
             cache[idx] = val
         return val
+
+    def _pair_dist(i: int, j: int, pivot: int, cache: dict[int, int]) -> int:
+        if i == j:
+            return 0
+        if pivot >= 0:
+            if i == pivot:
+                return _get_ref_dist(j, pivot, cache)
+            if j == pivot:
+                return _get_ref_dist(i, pivot, cache)
+        return _raw_l1_diff_sum(rasters[i], rasters[j])
 
     def _get_ref_block_max(
         blk: int,
@@ -526,10 +546,31 @@ def _max_static_window_spans(
         val = blk_cache.get(blk)
         if val is None:
             lo = max(lo_bound, blk * block_size)
-            hi = min(hi_bound, lo + block_size - 1)
-            val = max(_get_ref_dist(r, pivot, dist_cache) for r in range(lo, hi + 1))
+            hi = min(hi_bound, (blk + 1) * block_size - 1)
+            cur_max = 0
+            r = lo
+            while r <= hi:
+                d_r = _get_ref_dist(r, pivot, dist_cache)
+                if d_r > cur_max:
+                    cur_max = d_r
+                    r += 1
+                else:
+                    r = bisect.bisect_right(
+                        path_prefix,
+                        path_prefix[r] + (cur_max - d_r),
+                        lo=r + 1,
+                        hi=hi + 1,
+                    )
+            val = cur_max
             blk_cache[blk] = val
         return val
+
+    def _remember_mid_witness(mid_list: list[int], idx: int) -> None:
+        if idx in mid_list:
+            mid_list.remove(idx)
+        mid_list.insert(0, idx)
+        if len(mid_list) > max_mid_witnesses:
+            del mid_list[max_mid_witnesses:]
 
     seg_start = 0
     while seg_start < n_samples - 1:
@@ -550,7 +591,9 @@ def _max_static_window_spans(
 
         frontier_end = seg_start
         witness_anchor = -1
+        witness_target = -1
         witness_dist = 0
+        mid_witnesses: list[int] = []
         ref_idx = -1
         ref_dist: dict[int, int] = {}
         ref_block_max: dict[int, int] = {}
@@ -574,6 +617,7 @@ def _max_static_window_spans(
                 else:
                     if (
                         witness_anchor >= seg_start
+                        and a < witness_target
                         and path_prefix[a] - path_prefix[witness_anchor]
                         <= witness_dist - threshold_sum
                     ):
@@ -581,41 +625,96 @@ def _max_static_window_spans(
                             path_prefix,
                             path_prefix[witness_anchor] + (witness_dist - threshold_sum),
                             lo=a + 1,
-                            hi=frontier_end + 1,
+                            hi=witness_target,
                         )
                         continue
 
-                    if (
-                        ref_idx >= seg_start
-                        and a in ref_dist
-                        and _get_ref_dist(w, ref_idx, ref_dist) - ref_dist[a] >= threshold_sum
-                    ):
-                        a += 1
+                    if mid_witnesses:
+                        mid_witnesses = [m for m in mid_witnesses if a < m <= frontier_end]
+
+                    cached_ref_a = ref_dist.get(a) if ref_idx >= seg_start else None
+                    if cached_ref_a is not None:
+                        lb_w = abs(_get_ref_dist(w, ref_idx, ref_dist) - cached_ref_a)
+                        if lb_w >= threshold_sum:
+                            witness_anchor = a
+                            witness_target = w
+                            witness_dist = lb_w
+                            a = bisect.bisect_right(
+                                path_prefix,
+                                path_prefix[a] + (lb_w - threshold_sum),
+                                lo=a + 1,
+                                hi=w,
+                            )
+                            continue
+
+                    # Stage: Falsify against remembered interior swing-back witnesses before full scan.
+                    prechecked_dists: dict[int, int] = {a: 0}
+                    failed_cached_witness = False
+                    for m_idx in list(mid_witnesses):
+                        if path_prefix[m_idx] - path_prefix[a] < threshold_sum:
+                            continue
+                        if cached_ref_a is not None and m_idx in ref_dist:
+                            d_ref_m = ref_dist[m_idx]
+                            if cached_ref_a + d_ref_m < threshold_sum:
+                                continue
+                            lb_m = abs(d_ref_m - cached_ref_a)
+                            if lb_m >= threshold_sum:
+                                _remember_mid_witness(mid_witnesses, m_idx)
+                                witness_anchor = a
+                                witness_target = m_idx
+                                witness_dist = lb_m
+                                a = bisect.bisect_right(
+                                    path_prefix,
+                                    path_prefix[a] + (lb_m - threshold_sum),
+                                    lo=a + 1,
+                                    hi=m_idx,
+                                )
+                                failed_cached_witness = True
+                                break
+                        d_a_m = _pair_dist(a, m_idx, ref_idx, ref_dist)
+                        prechecked_dists[m_idx] = d_a_m
+                        if d_a_m >= threshold_sum:
+                            _remember_mid_witness(mid_witnesses, m_idx)
+                            witness_anchor = a
+                            witness_target = m_idx
+                            witness_dist = d_a_m
+                            a = bisect.bisect_right(
+                                path_prefix,
+                                path_prefix[a] + (d_a_m - threshold_sum),
+                                lo=a + 1,
+                                hi=m_idx,
+                            )
+                            failed_cached_witness = True
+                            break
+                    if failed_cached_witness:
                         continue
 
-                    d_a_w = _raw_l1_diff_sum(rasters[a], rasters[w])
-                    if ref_idx == a:
-                        ref_dist[w] = d_a_w
+                    d_a_w = _pair_dist(a, w, ref_idx, ref_dist)
+                    prechecked_dists[w] = d_a_w
                     if d_a_w >= threshold_sum:
                         witness_anchor = a
+                        witness_target = w
                         witness_dist = d_a_w
                         a = bisect.bisect_right(
                             path_prefix,
                             path_prefix[a] + (d_a_w - threshold_sum),
                             lo=a + 1,
-                            hi=frontier_end + 1,
+                            hi=w,
                         )
                         continue
 
                     if path_prefix[frontier_end] - path_prefix[a] >= threshold_sum:
-                        if (
-                            ref_idx < seg_start
-                            or _get_ref_dist(a, ref_idx, ref_dist) >= threshold_sum // 3
-                        ):
-                            new_ref_dist: dict[int, int] = {a: 0, w: d_a_w}
+                        use_block_pivot = (
+                            ref_idx >= seg_start
+                            and (frontier_end - a) >= min_pivot_span
+                            and _get_ref_dist(a, ref_idx, ref_dist) < threshold_sum // 3
+                        )
+                        if not use_block_pivot:
+                            new_ref_dist = dict(prechecked_dists)
                             u = a
                             d_a_u = 0
-                            failed_mid = False
+                            failed_mid_at = -1
+                            failed_mid_dist = 0
                             while True:
                                 next_r = bisect.bisect_left(
                                     path_prefix,
@@ -625,28 +724,39 @@ def _max_static_window_spans(
                                 )
                                 if next_r > frontier_end:
                                     break
-                                d_mid = (
-                                    d_a_w
-                                    if next_r == w
-                                    else _raw_l1_diff_sum(rasters[a], rasters[next_r])
-                                )
-                                new_ref_dist[next_r] = d_mid
+                                d_mid = new_ref_dist.get(next_r)
+                                if d_mid is None:
+                                    d_mid = _pair_dist(a, next_r, ref_idx, ref_dist)
+                                    new_ref_dist[next_r] = d_mid
                                 if d_mid >= threshold_sum:
-                                    failed_mid = True
+                                    failed_mid_at = next_r
+                                    failed_mid_dist = d_mid
                                     break
                                 u = next_r
                                 d_a_u = d_mid
-                            if failed_mid:
-                                a += 1
+                            if (frontier_end - a) >= min_pivot_span or ref_idx < seg_start:
+                                ref_idx = a
+                                ref_dist = new_ref_dist
+                                ref_block_max = {}
+                            if failed_mid_at >= 0:
+                                _remember_mid_witness(mid_witnesses, failed_mid_at)
+                                witness_anchor = a
+                                witness_target = failed_mid_at
+                                witness_dist = failed_mid_dist
+                                a = bisect.bisect_right(
+                                    path_prefix,
+                                    path_prefix[a] + (failed_mid_dist - threshold_sum),
+                                    lo=a + 1,
+                                    hi=failed_mid_at,
+                                )
                                 continue
-                            ref_idx = a
-                            ref_dist = new_ref_dist
-                            ref_block_max = {}
                         else:
                             d_ref_a = _get_ref_dist(a, ref_idx, ref_dist)
                             u = a
                             d_a_u = 0
-                            failed_mid = False
+                            tested_blk = -1
+                            failed_mid_at = -1
+                            failed_mid_dist = 0
                             while True:
                                 r = bisect.bisect_left(
                                     path_prefix,
@@ -658,8 +768,9 @@ def _max_static_window_spans(
                                     break
                                 blk = r // block_size
                                 blk_end = min(frontier_end, (blk + 1) * block_size - 1)
-                                blk_max = (
-                                    _get_ref_block_max(
+                                if blk != tested_blk and r < blk_end:
+                                    tested_blk = blk
+                                    blk_max = _get_ref_block_max(
                                         blk,
                                         ref_idx,
                                         seg_start,
@@ -667,34 +778,45 @@ def _max_static_window_spans(
                                         ref_dist,
                                         ref_block_max,
                                     )
-                                    if r == max(a + 1, blk * block_size)
-                                    else threshold_sum
-                                )
-                                if d_ref_a + blk_max < threshold_sum:
-                                    if blk_end >= frontier_end:
-                                        break
-                                    u = blk_end
-                                    d_a_u = d_ref_a + _get_ref_dist(blk_end, ref_idx, ref_dist)
-                                    continue
+                                    if d_ref_a + blk_max < threshold_sum:
+                                        if blk_end >= frontier_end:
+                                            break
+                                        u = blk_end
+                                        d_a_u = d_ref_a + _get_ref_dist(blk_end, ref_idx, ref_dist)
+                                        continue
                                 d_ref_r = _get_ref_dist(r, ref_idx, ref_dist)
                                 if d_ref_a + d_ref_r < threshold_sum:
                                     u = r
                                     d_a_u = d_ref_a + d_ref_r
                                     continue
-                                if d_ref_r - d_ref_a >= threshold_sum:
-                                    failed_mid = True
+                                lb_r = abs(d_ref_r - d_ref_a)
+                                if lb_r >= threshold_sum:
+                                    failed_mid_at = r
+                                    failed_mid_dist = lb_r
                                     break
-                                d_mid = _raw_l1_diff_sum(rasters[a], rasters[r])
+                                d_mid = prechecked_dists.get(r)
+                                if d_mid is None:
+                                    d_mid = _pair_dist(a, r, ref_idx, ref_dist)
                                 if d_mid >= threshold_sum:
-                                    failed_mid = True
+                                    failed_mid_at = r
+                                    failed_mid_dist = d_mid
                                     break
                                 u = r
                                 d_a_u = d_mid
-                            if failed_mid:
-                                a += 1
+                            if failed_mid_at >= 0:
+                                _remember_mid_witness(mid_witnesses, failed_mid_at)
+                                witness_anchor = a
+                                witness_target = failed_mid_at
+                                witness_dist = failed_mid_dist
+                                a = bisect.bisect_right(
+                                    path_prefix,
+                                    path_prefix[a] + (failed_mid_dist - threshold_sum),
+                                    lo=a + 1,
+                                    hi=failed_mid_at,
+                                )
                                 continue
                     else:
-                        cand_dists = {a: 0, w: d_a_w}
+                        cand_dists = prechecked_dists
 
                     u = w
                     d_a_u = d_a_w
@@ -717,14 +839,13 @@ def _max_static_window_spans(
                 if next_r > seg_end:
                     u = seg_end
                     break
-                d_next = _raw_l1_diff_sum(rasters[a], rasters[next_r])
-                if ref_idx == a:
-                    ref_dist[next_r] = d_next
-                elif cand_dists is not None:
+                d_next = _pair_dist(a, next_r, ref_idx, ref_dist)
+                if cand_dists is not None and ref_idx != a:
                     ext_dists[next_r] = d_next
                 if d_next >= threshold_sum:
                     u = next_r - 1
                     witness_anchor = a
+                    witness_target = next_r
                     witness_dist = d_next
                     break
                 u = next_r
@@ -790,11 +911,61 @@ def _find_token_with_word_boundary(lower_clean: str, token: str, start_cursor: i
     return -1
 
 
+def _bounded_source_token_len(slice_text: str) -> int:
+    """Return length of the source token starting at `slice_text[0]` before any separator."""
+    n = len(slice_text)
+    for i, ch in enumerate(slice_text):
+        if ch.isspace() or ch in _HARD_SPAN_DELIMS:
+            return max(1, i) if i == 0 and not ch.isspace() else i
+        if ch in ";!?":
+            return max(1, i)
+        if ch == "," and not (
+            0 < i < n - 1 and slice_text[i - 1].isdigit() and slice_text[i + 1].isdigit()
+        ):
+            return max(1, i)
+        if ch == ":" and not (
+            0 < i < n - 1 and slice_text[i - 1].isdigit() and slice_text[i + 1].isdigit()
+        ):
+            return max(1, i)
+        if ch == "." and not (i + 1 < n and slice_text[i + 1].isalnum()):
+            return max(1, i)
+    return n
+
+
+def _infer_unbounded_source_span_end(clean_text: str, c_start: int, upper_cap: int) -> int:
+    """Infer clean-text token end in `[c_start, upper_cap]` when no next `char_start` bounds it."""
+    slice_text = clean_text[c_start:upper_cap]
+    if not slice_text:
+        return c_start
+    lead_ws = len(slice_text) - len(slice_text.lstrip())
+    body = slice_text[lead_ws:]
+    if not body:
+        return c_start
+    base = c_start + lead_ws
+    num_match = _NORMALIZED_NUM_SPAN_RE.match(body)
+    if num_match is not None:
+        end_idx = base + num_match.end()
+    else:
+        ascii_match = _NORMALIZED_ASCII_SPAN_RE.match(body)
+        end_idx = base + ascii_match.end() if ascii_match is not None else base + 1
+    mark_match = _ATTACHED_SCRIPT_MARK_RE.match(clean_text, end_idx, upper_cap)
+    if mark_match is not None:
+        end_idx = mark_match.end()
+    return end_idx
+
+
 def _match_word_alignment_spans(
     clean_text: str,
     beat_duration_ms: int,
     alignments: Sequence[WordAlignment],
 ) -> tuple[tuple[int, int, int, int], ...]:
+    """Resolve `WordAlignment` items into non-overlapping `(c_start, c_end, start_ms, end_ms)` spans.
+
+    Merges consecutive spoken words sharing an identical `char_start` (such as `"100"` spoken as
+    `"one"` + `"hundred"` or `"3.5%"` spoken as `"百分之"` + `"三点五"`) and derives omitted
+    `char_end` boundaries from `clean_text` and the next aligned `char_start` rather than spoken
+    word string length so normalized expansions never overrun subsequent `[cue]` offsets.
+    """
     if not alignments:
         return ()
     spans: list[tuple[int, int, int, int]] = []
@@ -802,35 +973,112 @@ def _match_word_alignment_spans(
     unmatched_tokens = 0
     n_clean = len(clean_text)
     lower_clean = clean_text.lower()
-    for idx, item in enumerate(alignments):
+    idx = 0
+    n_align = len(alignments)
+    while idx < n_align:
+        item = alignments[idx]
         start_ms = min(beat_duration_ms, item.start_ms)
         end_ms = min(beat_duration_ms, max(start_ms, item.end_ms))
         if item.char_start is not None:
-            c_start = min(n_clean, max(cursor, item.char_start))
-            raw_end = (
-                item.char_end
-                if item.char_end is not None
-                else (item.char_start + len(item.text.strip()))
-            )
-            c_end = min(n_clean, max(c_start, raw_end))
+            raw_start = item.char_start
+            spoken = item.text.strip()
+            if item.char_end is None and not spoken:
+                idx += 1
+                continue
+            if item.char_end is not None and item.char_end <= raw_start:
+                idx += 1
+                continue
+
+            group_end = idx + 1
+            explicit_end = item.char_end
+            while group_end < n_align:
+                nxt = alignments[group_end]
+                if nxt.char_start != raw_start:
+                    break
+                nxt_spoken = nxt.text.strip()
+                if nxt.char_end is None and not nxt_spoken:
+                    group_end += 1
+                    continue
+                if nxt.char_end is not None and nxt.char_end <= raw_start:
+                    group_end += 1
+                    continue
+                nxt_s = min(beat_duration_ms, nxt.start_ms)
+                nxt_e = min(beat_duration_ms, max(nxt_s, nxt.end_ms))
+                start_ms = min(start_ms, nxt_s)
+                end_ms = max(end_ms, nxt_e)
+                if nxt.char_end is not None:
+                    explicit_end = (
+                        nxt.char_end if explicit_end is None else max(explicit_end, nxt.char_end)
+                    )
+                group_end += 1
+
+            c_start = min(n_clean, max(cursor, raw_start))
+            if explicit_end is not None:
+                c_end = min(n_clean, max(c_start, explicit_end))
+            else:
+                upper_cap = n_clean
+                has_immediate_next_char_bound = False
+                for fut_idx in range(group_end, n_align):
+                    fut = alignments[fut_idx]
+                    if (fut.char_end is None and not fut.text.strip()) or (
+                        fut.char_start is not None
+                        and fut.char_end is not None
+                        and fut.char_end <= fut.char_start
+                    ):
+                        continue
+                    if fut.char_start is not None and fut.char_start > raw_start:
+                        upper_cap = min(n_clean, fut.char_start)
+                        has_immediate_next_char_bound = True
+                    else:
+                        for later_idx in range(fut_idx + 1, n_align):
+                            later = alignments[later_idx]
+                            if later.char_start is not None and later.char_start > raw_start:
+                                upper_cap = min(n_clean, later.char_start)
+                                break
+                    break
+
+                upper_cap = max(c_start, upper_cap)
+                raw_slice = clean_text[c_start:upper_cap]
+                lead_ws = len(raw_slice) - len(raw_slice.lstrip())
+                c_start += lead_ws
+                slice_text = raw_slice[lead_ws:]
+                single_literal_match = (
+                    group_end == idx + 1
+                    and bool(spoken)
+                    and len(spoken) <= len(slice_text)
+                    and slice_text[: len(spoken)].lower() == spoken.lower()
+                )
+                if not slice_text:
+                    c_end = c_start
+                elif single_literal_match:
+                    c_end = c_start + len(spoken)
+                elif has_immediate_next_char_bound:
+                    c_end = c_start + _bounded_source_token_len(slice_text)
+                else:
+                    c_end = _infer_unbounded_source_span_end(clean_text, c_start, upper_cap)
+
             if c_end > c_start:
                 spans.append((c_start, c_end, start_ms, end_ms))
                 cursor = c_end
                 unmatched_tokens = 0
+            idx = group_end
             continue
 
         token = item.text.strip().lower()
         if not token:
+            idx += 1
             continue
         pos = _find_token_with_word_boundary(lower_clean, token, cursor)
         if pos < 0:
             unmatched_tokens += 1
+            idx += 1
             continue
 
         skipped_units = _count_unmatched_units(clean_text[cursor:pos])
         allowed_skip = min(_MAX_TEXT_FALLBACK_SKIP_UNITS, unmatched_tokens)
         if skipped_units > allowed_skip:
             unmatched_tokens += 1
+            idx += 1
             continue
 
         if skipped_units > 0:
@@ -849,12 +1097,14 @@ def _match_word_alignment_spans(
                 break
             if next_claims_same_pos:
                 unmatched_tokens += 1
+                idx += 1
                 continue
 
         end_pos = pos + len(token)
         spans.append((pos, end_pos, start_ms, end_ms))
         cursor = end_pos
         unmatched_tokens = 0
+        idx += 1
     return tuple(spans)
 
 

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Iterator, Sequence
 from typing import overload
@@ -202,6 +203,81 @@ def run_probe() -> None:
         ),
     )
     assert dict(explicit_span_resolved.cue_audio_ms)["net"] == 900
+
+    # `char_start`-only (`char_end=None`, Edge TTS `WordBoundary.text_offset`) normalization contracts:
+    # single-word expansion (`"2" -> "two"`, `"3" -> "three"`), multi-word same-offset expansion
+    # (`"100" -> "one", "hundred"`), inter-word pause cues (`"100[net] network"`), and unspaced Chinese
+    # percent/Greek-symbol/degree expansions (`"3.5%"`, `"θ₁"`, `"45°"`) must never overrun next cues.
+    char_start_only_en = resolve_beat_cues_and_lead_frames(
+        "Compute 2 [a]and [b]3 layers",
+        beat_start_ms=0,
+        beat_duration_ms=2500,
+        fps=30,
+        visual_lead_ms=150,
+        alignments=(
+            WordAlignment("Compute", 0, 400, char_start=0),
+            WordAlignment("two", 400, 800, char_start=8),
+            WordAlignment("and", 800, 1100, char_start=10),
+            WordAlignment("three", 1100, 1500, char_start=14),
+            WordAlignment("layers", 1500, 2100, char_start=16),
+        ),
+    )
+    assert dict(char_start_only_en.cue_audio_ms) == {"a": 800, "b": 1100}
+
+    char_start_multi_word = resolve_beat_cues_and_lead_frames(
+        "Compute 100[pause_cue] [net]network [tail]layers",
+        beat_start_ms=0,
+        beat_duration_ms=2500,
+        fps=30,
+        visual_lead_ms=150,
+        alignments=(
+            WordAlignment("Compute", 0, 400, char_start=0),
+            WordAlignment("one", 400, 650, char_start=8),
+            WordAlignment("hundred", 650, 1050, char_start=8),
+            WordAlignment(" ", 1050, 1120, char_start=11),
+            WordAlignment("network", 1120, 1650, char_start=12),
+        ),
+    )
+    multi_word_cues = dict(char_start_multi_word.cue_audio_ms)
+    assert multi_word_cues["pause_cue"] == 1120
+    assert multi_word_cues["net"] == 1120
+    assert 1650 <= multi_word_cues["tail"] <= 2500
+
+    char_start_zh_symbols = resolve_beat_cues_and_lead_frames(
+        "升温3.5%[c1]后，入射角θ₁[c2]达到45°[c3]稳定",
+        beat_start_ms=0,
+        beat_duration_ms=3200,
+        fps=30,
+        visual_lead_ms=150,
+        alignments=(
+            WordAlignment("升温", 0, 320, char_start=0),
+            WordAlignment("百分之", 320, 640, char_start=2),
+            WordAlignment("三点五", 640, 1060, char_start=2),
+            WordAlignment("后", 1060, 1280, char_start=6),
+            WordAlignment("入射角", 1420, 1820, char_start=8),
+            WordAlignment("theta", 1820, 2080, char_start=11),
+            WordAlignment("one", 2080, 2260, char_start=11),
+            WordAlignment("达到", 2260, 2540, char_start=13),
+            WordAlignment("四十五", 2540, 2820, char_start=15),
+            WordAlignment("度", 2820, 2960, char_start=15),
+            WordAlignment("稳定", 2960, 3160, char_start=18),
+        ),
+    )
+    assert dict(char_start_zh_symbols.cue_audio_ms) == {"c1": 1060, "c2": 2260, "c3": 2960}
+
+    char_start_silent_sep = resolve_beat_cues_and_lead_frames(
+        "见图(2[c_paren]) — [c_dash]折射率",
+        beat_start_ms=0,
+        beat_duration_ms=2000,
+        fps=30,
+        visual_lead_ms=150,
+        alignments=(
+            WordAlignment("见图", 0, 350, char_start=0),
+            WordAlignment("二", 350, 700, char_start=3),
+            WordAlignment("折射率", 1050, 1650, char_start=8),
+        ),
+    )
+    assert dict(char_start_silent_sep.cue_audio_ms) == {"c_paren": 1050, "c_dash": 1050}
 
     raised_dup_cue = False
     try:
@@ -404,6 +480,61 @@ def run_probe() -> None:
     assert not noisy_smooth_audit.is_genuine_motion
     assert 42.5 <= noisy_smooth_audit.max_freeze_duration_s <= 44.0
     assert noisy_smooth_reads <= read_cap
+
+    # Non-monotone swing-back (`R = 960`, unaligned segment start + noisy plateau + swing to `-0.6 T`
+    # and back past `+1.0 T`, plus 20-cycle sub-threshold pendulum wave) must cache interior witnesses,
+    # retain refreshed pivot caches, and stay strictly within the `4 * R + 20` linear read budget.
+    swing_beats = ((0, 960),)
+    swing_samples = plan_motion_sample_frames(swing_beats, fps=30, max_freeze_seconds=0.3)
+    assert len(swing_samples) == 960
+    swing_read_cap = 4 * len(swing_samples) + 20
+    swing_base = [128] * 240
+    plateau_swing_rasters: dict[int, _CountingRaster] = {}
+    for idx, frame in enumerate(swing_samples):
+        buf = list(swing_base)
+        if idx in (4, 9):
+            for p_idx in range(120):
+                buf[p_idx] += 2
+        else:
+            if idx == 10:
+                pos = 0
+            elif idx <= 480:
+                pos = 56
+            elif idx <= 485:
+                pos = max(-56, 56 - (idx - 480) * 24)
+            elif idx <= 492:
+                pos = min(104, -56 + (idx - 485) * 24)
+            else:
+                pos = 104
+            step_delta = 1 if pos >= 0 else -1
+            for p_idx in range(abs(pos)):
+                buf[p_idx] += step_delta
+            if 11 <= idx <= 480 and (idx % 2 == 1):
+                for p_idx in range(150, 164):
+                    buf[p_idx] += 1
+        plateau_swing_rasters[frame] = _CountingRaster(tuple(buf))
+    plateau_swing_audit = audit_multi_frame_motion(
+        swing_beats, plateau_swing_rasters, fps=30, max_freeze_seconds=0.3
+    )
+    plateau_swing_reads = sum(r.iter_reads for r in plateau_swing_rasters.values())
+    assert not plateau_swing_audit.is_genuine_motion
+    assert plateau_swing_audit.max_freeze_duration_s >= 15.5
+    assert plateau_swing_reads <= swing_read_cap
+
+    pendulum_rasters: dict[int, _CountingRaster] = {}
+    for idx, frame in enumerate(swing_samples):
+        buf = list(swing_base)
+        pos = int(62 * math.sin(idx * 0.22)) if idx < 940 else 110
+        step_delta = 1 if pos >= 0 else -1
+        for p_idx in range(abs(pos)):
+            buf[p_idx] += step_delta
+        pendulum_rasters[frame] = _CountingRaster(tuple(buf))
+    pendulum_audit = audit_multi_frame_motion(
+        swing_beats, pendulum_rasters, fps=30, max_freeze_seconds=0.3
+    )
+    pendulum_reads = sum(r.iter_reads for r in pendulum_rasters.values())
+    assert not pendulum_audit.is_genuine_motion
+    assert pendulum_reads <= swing_read_cap
 
     def _healthy_two_beat_progress(frame: int) -> float:
         # Beat 1 (0..120): evolves 0..84 (0.05 -> 0.62), then holds 84..119 (1.17s <= 1.5s breathing hold).
