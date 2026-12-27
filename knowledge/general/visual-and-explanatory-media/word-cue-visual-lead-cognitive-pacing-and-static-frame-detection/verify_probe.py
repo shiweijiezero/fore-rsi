@@ -13,6 +13,7 @@ from visual_lead_and_frame_audit import (
     audit_beat_cognitive_pacing,
     audit_multi_frame_motion,
     extract_cues_and_clean_text,
+    plan_motion_sample_frames,
     resolve_beat_cues_and_lead_frames,
     tri_phase_beat_frames,
 )
@@ -120,6 +121,19 @@ def run_probe() -> None:
     assert healthy_report.is_well_paced, healthy_report.violations
     assert healthy_report.breathing_hold_ms == 550
 
+    # Mixed CJK-English technical narration ("Transformer", "Softmax") counts English terms as word
+    # tokens rather than 18 separate CJK syllables, passing comfortably at 4.5s duration.
+    bilingual_beat = BeatPacingSpec(
+        spoken_text="当 Transformer 的 Softmax 注意力权重收敛时",
+        on_stage_visible_text="Softmax",
+        beat_duration_ms=4500,
+        last_motion_settle_ms=4000,
+        concurrent_visual_transients=1,
+    )
+    bilingual_report = audit_beat_cognitive_pacing(bilingual_beat)
+    assert bilingual_report.is_well_paced, bilingual_report.violations
+    assert bilingual_report.stage_text_ratio <= 0.22
+
     overloaded_zero_hold_mutant = BeatPacingSpec(
         spoken_text="观察水面交点折射光线向远离法线方向偏折而且入射角继续增大时会发生全反射现象全部能量反射回水中",
         on_stage_visible_text="观察水面交点折射光线向远离法线方向偏折而且入射角继续增大时发生全反射",
@@ -134,56 +148,88 @@ def run_probe() -> None:
     assert "redundant_on_stage_transcript_wall" in bad_pacing.violations
     assert "split_attention_concurrent_transients" in bad_pacing.violations
 
-    # 3. Tri-phase (15%, 70%, 92%) frame sampling & static "fake video PPT" interception.
+    # 3. Tri-phase + gap-bounded frame sampling & static "fake video PPT" interception.
     beats = ((0, 120), (120, 120))
     assert tri_phase_beat_frames(0, 120) == (18, 84, 110)
     assert tri_phase_beat_frames(120, 120) == (138, 204, 230)
+    planned_samples = plan_motion_sample_frames(beats, fps=30, max_freeze_seconds=3.0)
+    assert planned_samples == tuple(sorted(set(planned_samples)))
+    assert all(
+        planned_samples[i + 1] - planned_samples[i] <= 30 for i in range(len(planned_samples) - 1)
+    )
 
     frozen_raster = _render_synthetic_ray_raster(0.5)
-    frozen_map = {f: frozen_raster for b in beats for f in tri_phase_beat_frames(*b)}
+    frozen_map = {f: frozen_raster for f in planned_samples}
     frozen_audit = audit_multi_frame_motion(beats, frozen_map, fps=30)
     assert not frozen_audit.is_genuine_motion
     assert frozen_audit.max_diff == 0.0
 
+    def _healthy_two_beat_progress(frame: int) -> float:
+        # Beat 1 (0..120): evolves 0..84 (0.05 -> 0.62), then holds 84..119 for breathing window.
+        # Beat 2 (120..240): evolves 120..204 (0.62 -> 1.00), then holds 204..239 for breathing window.
+        if frame < 84:
+            return 0.05 + 0.57 * (frame / 84.0)
+        if frame < 120:
+            return 0.62
+        if frame < 204:
+            return 0.62 + 0.38 * ((frame - 120) / 84.0)
+        return 1.00
+
     evolving_map = {
-        18: _render_synthetic_ray_raster(0.18),
-        84: _render_synthetic_ray_raster(0.62),
-        110: _render_synthetic_ray_raster(
-            0.62
-        ),  # Healthy end-of-beat breathing hold (70% -> 92% steady)!
-        138: _render_synthetic_ray_raster(0.74),
-        204: _render_synthetic_ray_raster(1.00),
-        230: _render_synthetic_ray_raster(1.00),
+        f: _render_synthetic_ray_raster(_healthy_two_beat_progress(f)) for f in planned_samples
     }
     evolving_audit = audit_multi_frame_motion(beats, evolving_map, fps=30)
     assert evolving_audit.is_genuine_motion
     assert evolving_audit.active_beat_transitions_moving == 2
     assert evolving_audit.max_freeze_duration_s < 1.0
 
-    # Partial-clip freeze mutant: Beat 1 animates (`0..4 s`), then Beat 2 sits 100% frozen across `4..9 s`
-    # (`5.8 s` continuous freeze from frame 84 to frame 258). Must be rejected even though half of beats moved!
+    # Unsorted beat_intervals input must yield identical chronologically sorted frames and freeze duration.
     partial_freeze_beats = ((0, 120), (120, 150))
+    partial_samples = plan_motion_sample_frames(partial_freeze_beats, fps=30)
     partial_freeze_map = {
-        18: _render_synthetic_ray_raster(0.18),
-        84: _render_synthetic_ray_raster(0.62),
-        110: _render_synthetic_ray_raster(0.62),
-        142: _render_synthetic_ray_raster(0.62),
-        225: _render_synthetic_ray_raster(0.62),
-        258: _render_synthetic_ray_raster(0.62),
+        f: _render_synthetic_ray_raster(0.18 + 0.44 * min(1.0, f / 84.0)) for f in partial_samples
     }
     partial_freeze_audit = audit_multi_frame_motion(
         partial_freeze_beats, partial_freeze_map, fps=30
     )
+    unsorted_freeze_audit = audit_multi_frame_motion(
+        ((120, 150), (0, 120)), partial_freeze_map, fps=30
+    )
     assert not partial_freeze_audit.is_genuine_motion
     assert partial_freeze_audit.max_freeze_duration_s > 5.0
+    assert unsorted_freeze_audit == partial_freeze_audit
+
+    # Long 10-second `enter-and-freeze` mutant: animates during 0..1.8s (frames 0..54), then sits
+    # motionless across 1.8..10.0s (8.2s freeze). Gap-bounded sampling catches it cleanly.
+    long_beat = ((0, 300),)
+    long_samples = plan_motion_sample_frames(long_beat, fps=30, max_freeze_seconds=3.0)
+    long_enter_freeze_map = {
+        f: _render_synthetic_ray_raster(min(1.0, f / 54.0)) for f in long_samples
+    }
+    long_enter_freeze_audit = audit_multi_frame_motion(long_beat, long_enter_freeze_map, fps=30)
+    assert not long_enter_freeze_audit.is_genuine_motion
+    assert long_enter_freeze_audit.max_freeze_duration_s > 6.0
+
+    # Cross-beat `enter-and-freeze` mutant: freezes from frame 20 (0.67s) to frame 139 (4.63s, 3.97s > 3.0s).
+    cross_beat_freeze_map = {
+        f: _render_synthetic_ray_raster(
+            0.25 * (f / 20.0)
+            if f <= 20
+            else (0.25 if f <= 139 else 0.25 + 0.75 * min(1.0, (f - 139) / 65.0))
+        )
+        for f in planned_samples
+    }
+    cross_beat_audit = audit_multi_frame_motion(beats, cross_beat_freeze_map, fps=30)
+    assert not cross_beat_audit.is_genuine_motion
+    assert cross_beat_audit.max_freeze_duration_s > 3.0
 
     # Jump-cut PPT slide mutant: hard cut between two completely motionless 3.5-second slides must also fail.
     jump_cut_beats = ((0, 105), (105, 105))
     slide_a = _render_synthetic_ray_raster(0.25)
     slide_b = _render_synthetic_ray_raster(0.85)
     jump_cut_map = {
-        **{f: slide_a for f in tri_phase_beat_frames(0, 105)},
-        **{f: slide_b for f in tri_phase_beat_frames(105, 105)},
+        f: (slide_a if f < 105 else slide_b)
+        for f in plan_motion_sample_frames(jump_cut_beats, fps=30)
     }
     jump_cut_audit = audit_multi_frame_motion(jump_cut_beats, jump_cut_map, fps=30)
     assert not jump_cut_audit.is_genuine_motion

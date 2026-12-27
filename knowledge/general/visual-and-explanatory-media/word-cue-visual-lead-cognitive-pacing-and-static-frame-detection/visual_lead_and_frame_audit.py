@@ -6,14 +6,15 @@
 Scheduling & verification flow:
     marked_text + WordAlignment[] --> extract_cues_and_clean_text
                                   --> resolve_beat_cues_and_lead_frames (120-200 ms visual lead + fallback)
-                                  --> audit_beat_cognitive_pacing (breathing hold + modality density bounds)
-                                  --> tri_phase_beat_frames (15%, 70%, 92%) + audit_multi_frame_motion
+                                  --> audit_beat_cognitive_pacing (breathing hold + multilingual modality bounds)
+                                  --> plan_motion_sample_frames + audit_multi_frame_motion
 """
 
 from __future__ import annotations
 
+import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 __all__ = [
@@ -26,13 +27,17 @@ __all__ = [
     "audit_multi_frame_motion",
     "extract_cues_and_clean_text",
     "mean_normalized_frame_diff",
+    "plan_motion_sample_frames",
     "resolve_beat_cues_and_lead_frames",
     "tri_phase_beat_frames",
 ]
 
 _CUE_TAG_RE = re.compile(r"\[([a-zA-Z][a-zA-Z0-9_-]{0,31})\]")
-_SPOKEN_TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff]", re.UNICODE)
-_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+_NON_CJK_WORD_RE = re.compile(
+    r"[^\W\u3400-\u4dbf\u4e00-\u9fff]+(?:['’_-][^\W\u3400-\u4dbf\u4e00-\u9fff]+)*",
+    re.UNICODE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,11 +190,21 @@ def audit_beat_cognitive_pacing(
     *,
     min_breathing_hold_ms: int = 350,
     max_concurrent_transients: int = 2,
-    max_stage_text_ratio: float = 0.28,
+    max_stage_text_ratio: float = 0.22,
+    max_words_per_second: float = 4.2,
+    max_cjk_chars_per_second: float = 5.8,
 ) -> BeatPacingReport:
-    """Audit one beat against Mayer modality/redundancy bounds and post-climax breathing window."""
+    """Audit one beat against Mayer modality/redundancy bounds and post-climax breathing window.
+
+    Segments mixed CJK-English technical narration into individual CJK morphosyllabic characters
+    (`max_cjk_chars_per_second = 5.8`) plus non-CJK word tokens (`max_words_per_second = 4.2`),
+    evaluating additive normalized speaking load `(cjk / s) / 5.8 + (words / s) / 4.2 <= 1.0` and
+    bounding on-stage semantic token ratio at `max_stage_text_ratio = 0.22` (`22%`).
+    """
     if spec.beat_duration_ms <= 0:
         raise ValueError("beat_duration_ms must be > 0.")
+    if max_words_per_second <= 0.0 or max_cjk_chars_per_second <= 0.0:
+        raise ValueError("Speech density ceilings must be > 0.")
 
     violations: list[str] = []
     hold_ms = spec.beat_duration_ms - spec.last_motion_settle_ms
@@ -197,24 +212,24 @@ def audit_beat_cognitive_pacing(
         violations.append("missing_post_climax_breathing_window")
 
     clean_spoken, _ = extract_cues_and_clean_text(spec.spoken_text)
-    cjk_count = len(_CJK_CHAR_RE.findall(clean_spoken))
+    cjk_chars, non_cjk_words = _count_semantic_units(clean_spoken)
     duration_s = spec.beat_duration_ms / 1000.0
-    if cjk_count >= 4:
-        units = float(len(_SPOKEN_TOKEN_RE.findall(clean_spoken)))
-        units_per_s = units / duration_s
-        if units_per_s > 5.6:
-            violations.append("excessive_spoken_syllable_density")
-    else:
-        words = [w for w in re.split(r"\s+", clean_spoken.strip()) if w]
-        units = float(len(words))
-        units_per_s = units / duration_s
-        if units_per_s > 4.0:
-            violations.append("excessive_spoken_word_density")
+    cjk_rate = cjk_chars / duration_s
+    word_rate = non_cjk_words / duration_s
+    units_per_s = (cjk_chars + non_cjk_words) / duration_s
+    pace_load_ratio = (cjk_rate / max_cjk_chars_per_second) + (word_rate / max_words_per_second)
+    if pace_load_ratio > 1.0:
+        violations.append(
+            "excessive_spoken_syllable_density"
+            if cjk_chars >= non_cjk_words
+            else "excessive_spoken_word_density"
+        )
 
-    spoken_chars = max(1, len(_SPOKEN_TOKEN_RE.findall(clean_spoken)))
-    stage_chars = len(_SPOKEN_TOKEN_RE.findall(spec.on_stage_visible_text))
-    stage_ratio = stage_chars / float(spoken_chars)
-    if stage_chars > 18 and stage_ratio > max_stage_text_ratio:
+    spoken_units = max(1, cjk_chars + non_cjk_words)
+    stage_cjk, stage_words = _count_semantic_units(spec.on_stage_visible_text)
+    stage_units = stage_cjk + stage_words
+    stage_ratio = stage_units / float(spoken_units)
+    if stage_units > 4 and stage_ratio > max_stage_text_ratio:
         violations.append("redundant_on_stage_transcript_wall")
 
     if spec.concurrent_visual_transients > max_concurrent_transients:
@@ -241,6 +256,50 @@ def tri_phase_beat_frames(start_frame: int, duration_in_frames: int) -> tuple[in
     )
 
 
+def plan_motion_sample_frames(
+    beat_intervals: Sequence[tuple[int, int]],
+    *,
+    fps: int = 30,
+    max_freeze_seconds: float = 3.0,
+) -> tuple[int, ...]:
+    """Build a strictly ascending frame schedule subdividing long gaps to `<= max_freeze_seconds / 3`.
+
+    Anchors every beat's `(15%, 70%, 92%)` checkpoints (plus clip start/end when leading or trailing
+    margins exceed `max_gap_frames`) and subdivides any wider interval evenly so multi-second
+    `enter-and-freeze` plateaus cannot hide inside long `15% -> 70%` or cross-beat windows.
+    """
+    if not beat_intervals:
+        raise ValueError("Provide at least one beat `(start_frame, duration_in_frames)` interval.")
+    if fps <= 0 or max_freeze_seconds <= 0.0:
+        raise ValueError("Require fps > 0 and max_freeze_seconds > 0.")
+
+    max_gap_frames = max(1, int((max_freeze_seconds * fps) / 3.0))
+    raw_anchors: set[int] = set()
+    min_start = beat_intervals[0][0]
+    max_end = 0
+    for start_f, dur_f in beat_intervals:
+        f15, f70, f92 = tri_phase_beat_frames(start_f, dur_f)
+        raw_anchors.update((f15, f70, f92))
+        min_start = min(min_start, start_f)
+        max_end = max(max_end, start_f + dur_f)
+
+    sorted_anchors = sorted(raw_anchors)
+    if sorted_anchors[0] - min_start > max_gap_frames:
+        sorted_anchors.insert(0, min_start)
+    if (max_end - 1) - sorted_anchors[-1] > max_gap_frames:
+        sorted_anchors.append(max_end - 1)
+
+    densified: set[int] = set(sorted_anchors)
+    for idx in range(len(sorted_anchors) - 1):
+        fa, fb = sorted_anchors[idx], sorted_anchors[idx + 1]
+        gap = fb - fa
+        if gap > max_gap_frames:
+            steps = math.ceil(gap / float(max_gap_frames))
+            for step in range(1, steps):
+                densified.add(fa + round((gap * step) / float(steps)))
+    return tuple(sorted(densified))
+
+
 def mean_normalized_frame_diff(frame_a: Sequence[int], frame_b: Sequence[int]) -> float:
     """Compute normalized L1 pixel difference in `[0, 1]` between equal-length 8-bit stage rasters."""
     if not frame_a or len(frame_a) != len(frame_b):
@@ -251,44 +310,39 @@ def mean_normalized_frame_diff(frame_a: Sequence[int], frame_b: Sequence[int]) -
 
 def audit_multi_frame_motion(
     beat_intervals: Sequence[tuple[int, int]],
-    stage_rasters_by_frame: dict[int, Sequence[int]],
+    stage_rasters_by_frame: Mapping[int, Sequence[int]],
     *,
     fps: int = 30,
     static_diff_threshold: float = 0.0015,
     max_freeze_seconds: float = 3.0,
     min_active_beat_seconds: float = 2.0,
 ) -> MotionAuditReport:
-    """Sample `(15%, 70%, 92%)` per beat and flag frozen 'fake video PPT' clips.
+    """Audit strictly sorted, gap-bounded beat frames and flag frozen 'fake video PPT' clips.
 
     For clips reaching `max_freeze_seconds`, rejects any continuous static sampled stretch exceeding
-    `max_freeze_seconds` as well as any multi-second beat (`>= min_active_beat_seconds`) whose
-    `15% -> 70%` active window lacks stage evolution (`< static_diff_threshold`), while permitting
-    `70% -> 92%` end-of-beat pedagogical breathing holds.
+    `max_freeze_seconds` (over the densified schedule from `plan_motion_sample_frames`) as well as
+    any multi-second beat (`>= min_active_beat_seconds`) whose `15% -> 70%` active window lacks
+    stage evolution (`< static_diff_threshold`), while permitting `70% -> 92%` breathing holds.
     """
     if not beat_intervals:
         raise ValueError("Provide at least one beat `(start_frame, duration_in_frames)` interval.")
     if fps <= 0 or static_diff_threshold <= 0.0 or max_freeze_seconds <= 0.0:
         raise ValueError("Require fps > 0, static_diff_threshold > 0, and max_freeze_seconds > 0.")
 
-    sampled: list[int] = []
-    beat_triplets: list[tuple[int, int, int, int]] = []
-    min_start_frame = beat_intervals[0][0]
-    max_end_frame = 0
-    for start_f, dur_f in beat_intervals:
-        min_start_frame = min(min_start_frame, start_f)
-        max_end_frame = max(max_end_frame, start_f + dur_f)
-        f15, f70, f92 = tri_phase_beat_frames(start_f, dur_f)
-        sampled.extend((f15, f70, f92))
-        beat_triplets.append((dur_f, f15, f70, f92))
-
-    dedup_frames = tuple(dict.fromkeys(sampled))
+    dedup_frames = plan_motion_sample_frames(
+        beat_intervals, fps=fps, max_freeze_seconds=max_freeze_seconds
+    )
     missing_frames = [f for f in dedup_frames if f not in stage_rasters_by_frame]
     if missing_frames:
         raise ValueError(f"Missing stage rasters for sampled frames: {missing_frames}")
 
+    min_start_frame = min(start_f for start_f, _dur_f in beat_intervals)
+    max_end_frame = max(start_f + dur_f for start_f, dur_f in beat_intervals)
+
     active_moving = 0
     stalled_multi_second_beats = 0
-    for dur_f, f15, f70, _f92 in beat_triplets:
+    for start_f, dur_f in beat_intervals:
+        f15, f70, _f92 = tri_phase_beat_frames(start_f, dur_f)
         active_diff = mean_normalized_frame_diff(
             stage_rasters_by_frame[f15], stage_rasters_by_frame[f70]
         )
@@ -331,6 +385,12 @@ def audit_multi_frame_motion(
         active_beat_transitions_moving=active_moving,
         max_freeze_duration_s=max_freeze_duration_s,
     )
+
+
+def _count_semantic_units(text: str) -> tuple[int, int]:
+    cjk_count = len(_CJK_CHAR_RE.findall(text))
+    non_cjk_words = len(_NON_CJK_WORD_RE.findall(text))
+    return cjk_count, non_cjk_words
 
 
 def _match_word_alignment_spans(

@@ -118,9 +118,7 @@ def run_probe() -> None:
     )
     safe_arc_lift = compute_track_arc_lift_px("b_term", unpadded_tracks, gutter_px=4.0)
     # Dominant shoulder is `b_term` crossing `equals`: |(-63) + 201*u| < 35 => u_enter = 28/201 (~0.1393).
-    expected_eq_lift = compute_min_arc_lift_px(
-        32.0, 28.0, gutter_px=4.0, shoulder_u=28.0 / 201.0
-    )
+    expected_eq_lift = compute_min_arc_lift_px(32.0, 28.0, gutter_px=4.0, shoulder_u=28.0 / 201.0)
     assert math.isclose(safe_arc_lift, expected_eq_lift, rel_tol=1e-9)
 
     equation_tracks = tuple(
@@ -165,6 +163,60 @@ def run_probe() -> None:
             staggered_arc_morph_state(equation_tracks, critical_p, staggered=True)
         )
         assert crit_audit.is_collision_free, f"Collision at p={critical_p}: {crit_audit}"
+
+    # 4. 2D multi-row / fraction non-overlap: vertically separated denominator and lower-row tracks
+    # require `0.0 px` arc lift (neither raising false endpoint errors nor launching over top margins).
+    fraction_tracks = (
+        MorphTermTrack("num", "conserved", (400.0, 180.0), (400.0, 180.0), (40.0, 30.0)),
+        MorphTermTrack("den", "conserved", (380.0, 260.0), (420.0, 260.0), (40.0, 30.0)),
+    )
+    assert compute_track_arc_lift_px("den", fraction_tracks, gutter_px=4.0) == 0.0
+    assert compute_track_arc_lift_px("num", fraction_tracks, gutter_px=4.0) == 0.0
+
+    two_row_tracks = (
+        MorphTermTrack("top_eq", "conserved", (400.0, 120.0), (400.0, 120.0), (40.0, 30.0)),
+        MorphTermTrack("bot_term", "conserved", (300.0, 260.0), (500.0, 260.0), (40.0, 30.0)),
+    )
+    assert compute_track_arc_lift_px("bot_term", two_row_tracks, gutter_px=4.0) == 0.0
+    for step in range(201):
+        p = step / 200.0
+        assert audit_stage_layout(
+            staggered_arc_morph_state(fraction_tracks, p, staggered=True)
+        ).is_collision_free
+        assert audit_stage_layout(
+            staggered_arc_morph_state(two_row_tracks, p, staggered=True)
+        ).is_collision_free
+
+    # 5. Counter-moving commutative swap (`a + b -> b + a`): oriented normals assign `+lift` (upward)
+    # to rightward `a` and `-lift` (downward) to leftward `b` while stationary `plus` stays at `0.0`.
+    raw_swap_tracks = (
+        MorphTermTrack("a", "conserved", (340.0, 225.0), (460.0, 225.0), (34.0, 32.0)),
+        MorphTermTrack("plus", "conserved", (400.0, 225.0), (400.0, 225.0), (24.0, 28.0)),
+        MorphTermTrack("b", "conserved", (460.0, 225.0), (340.0, 225.0), (34.0, 32.0)),
+    )
+    swap_tracks = tuple(
+        MorphTermTrack(
+            t.key,
+            t.role,
+            t.start_center,
+            t.end_center,
+            t.size,
+            arc_lift_px=compute_track_arc_lift_px(t.key, raw_swap_tracks, gutter_px=4.0),
+        )
+        for t in raw_swap_tracks
+    )
+    assert swap_tracks[0].arc_lift_px > 50.0
+    assert swap_tracks[1].arc_lift_px == 0.0
+    assert swap_tracks[2].arc_lift_px < -50.0
+    assert not audit_stage_layout(
+        staggered_arc_morph_state(swap_tracks, 0.50, staggered=False)
+    ).is_collision_free
+    for step in range(201):
+        p = step / 200.0
+        swap_audit = audit_stage_layout(staggered_arc_morph_state(swap_tracks, p, staggered=True))
+        assert swap_audit.is_collision_free, (
+            f"Counter-moving swap collided at p={p:.3f}: {swap_audit}"
+        )
 
     clipped_box = BoundingBox2D("clipped_caption", left=12.0, top=200.0, right=140.0, bottom=230.0)
     margin_audit = audit_stage_layout((clipped_box,))

@@ -72,10 +72,10 @@ $$
 
 ### Three-Phase Staggered Arc Morphing and AABB Collision Bounds
 
-Directly cross-fading or linearly sliding algebraic terms between step $k$ and step $k+1$ causes opposing horizontal paths to collide across the central relation symbol. Following Motion Canvas `SVG.tweenSvg` [3] and Manim `TransformMatchingTex` [2], partition normalized morph progress $p \in [0, 1]$ into three staggered windows with normal arc lift $h_{\text{arc}} > 0$:
+Directly cross-fading or linearly sliding algebraic terms between step $k$ and step $k+1$ causes opposing horizontal paths to collide across the central relation symbol. Following Motion Canvas `SVG.tweenSvg` [3] and Manim `TransformMatchingTex` [2], partition normalized morph progress $p \in [0, 1]$ into three staggered windows with signed oriented-normal arc lift $h_{\text{arc}} = \sigma |h_{\text{arc}}|$ ($\sigma = +1$ upward in $-y$ for rightward motion $\Delta x \ge 0$, and $\sigma = -1$ downward in $+y$ for leftward motion $\Delta x < 0$):
 
 1. Cancellation exit $p \in [0.00, 0.35]$: unmatched source terms fade out $\alpha_{\text{out}}(p) = \max(0, 1 - p / 0.35)$ in place to clear visual lanes early.
-2. Conserved-term arc flight $p \in [0.20, 0.80]$: matched terms remap $u = \mathrm{smoothstep}(\mathrm{clamp}((p - 0.20) / 0.60, 0, 1))$ and translate along $\mathbf{r}(u) = (1 - u)\mathbf{r}_0 + u\mathbf{r}_1 + \mathbf{n}_{\perp} h_{\text{arc}} \sin(\pi u)$, lifting conserved variables over stationary or counter-moving neighbors. For each concurrently visible obstacle of combined half-height plus gutter $H_{\text{clear}} = \frac{1}{2}(h_{\text{move}} + h_{\text{obs}}) + g$ whose horizontal AABB overlap interval intersected with the obstacle's visible window spans $[u_{\text{enter}}, u_{\text{exit}}] \subset (0, 1)$, define the active shoulder $u_{\text{sh}} = \min(u_{\text{enter}}, 1 - u_{\text{exit}}) \in (0, 0.5]$ and choose $h_{\text{arc}} > H_{\text{clear}} / \sin(\pi u_{\text{sh}})$.
+2. Conserved-term arc flight $p \in [0.20, 0.80]$: matched terms remap $u = \mathrm{smoothstep}(\mathrm{clamp}((p - 0.20) / 0.60, 0, 1))$ and translate along $x(u) = (1 - u)x_0 + u x_1$ and $y(u) = (1 - u)y_0 + u y_1 - h_{\text{arc}} \sin(\pi u)$, routing counter-moving swaps along opposite upper and lower arcs. For each concurrently visible obstacle $B$ (with signed lift $h_B$, horizontal clearance $W_{\text{clear}} = \frac{1}{2}(w_A + w_B) + g$, and vertical clearance $H_{\text{clear}} = \frac{1}{2}(h_A + h_B) + g$), intersect the 2D linear baseline overlap intervals $|\Delta x(u)| < W_{\text{clear}}$ and $|\Delta y_{\text{lin}}(u)| < H_{\text{clear}}$ with $B$'s visible window. When that 2D active overlap $[u_0, u_1] \subset (0, 1)$ is empty (such as vertically separated fraction or multi-line rows), required lift is $0$; otherwise set $u_{\text{sh}} = \min(u_0, 1 - u_1) \in (0, 0.5]$ and choose $|h_{\text{arc}}| > \max\bigl(0,\; \sigma h_B + (H_{\text{clear}} + \max_{u \in [u_0, u_1]} \sigma \Delta y_{\text{lin}}(u)) / \sin(\pi u_{\text{sh}})\bigr)$.
 3. Insertion arrival $p \in [0.75, 1.00]$: newly introduced terms fade in $\alpha_{\text{in}}(p) = \mathrm{clamp}((p - 0.75) / 0.25, 0, 1)$ after cubic smoothstep deceleration has carried landing conserved terms past adjacent operator gutters (tightening Motion Canvas `SVG.tweenSvg`'s symmetric $[0.65, 1.00]$ vector cross-fade [3] so tight kerning pairs never collide during descent).
 
 At every sampled keyframe, every visible text label and primary callout box $B_i = (x_{i,\min}, y_{i,\min}, x_{i,\max}, y_{i,\max})$ padded by gutter $g \ge 4\text{ px}$ must lie inside the stage safe rectangle $[M_x, W - M_x] \times [M_y, H - M_y]$ and satisfy $\mathrm{area}(B_i \cap B_j) = 0$ for all $i \ne j$ [6, 7].
@@ -126,7 +126,7 @@ class BoundingBox2D:
 
 @dataclass(frozen=True, slots=True)
 class MorphTermTrack:
-    """One equation sub-expression classified as `'removed'`, `'conserved'`, or `'added'`."""
+    """Equation sub-expression track; signed `arc_lift_px > 0` lifts upward (`-y`) and `< 0` downward (`+y`)."""
 
     key: str
     role: str
@@ -156,7 +156,10 @@ def staggered_arc_morph_state(
         if item.role == "removed":
             alpha, (cx, cy) = max(0.0, 1.0 - (p / 0.35 if staggered else p)), item.start_center
         elif item.role == "added":
-            alpha, (cx, cy) = (min(1.0, max(0.0, (p - 0.75) / 0.25)) if staggered else p), item.end_center
+            alpha, (cx, cy) = (
+                (min(1.0, max(0.0, (p - 0.75) / 0.25)) if staggered else p),
+                item.end_center,
+            )
         else:
             raw_u = min(1.0, max(0.0, (p - 0.20) / 0.60)) if staggered else p
             u = raw_u * raw_u * (3.0 - 2.0 * raw_u) if staggered else raw_u
@@ -165,7 +168,11 @@ def staggered_arc_morph_state(
             cy = item.start_center[1] + (item.end_center[1] - item.start_center[1]) * u - lift
             alpha = 1.0
         if alpha >= 0.15:
-            boxes.append(BoundingBox2D(item.key, cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h, alpha))
+            boxes.append(
+                BoundingBox2D(
+                    item.key, cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h, alpha
+                )
+            )
     return tuple(boxes)
 ```
 
@@ -192,7 +199,7 @@ Combining layered tonal palettes, stratified spring damping, staggered arc morph
 | --- | --- | --- | --- |
 | Spatial & temporal predicate verification [7] | Exit-0 scripts pass $>40\%$ overlapping or clipped labels [8] | Deterministic AABB + motion predicates catch spatial/order bugs | 93.3% human agreement in MoVer (+4.4 to +12.8 pts over pure VLM judges) [7] |
 | Visual anchor layout refinement [6] | Unconstrained coordinates drift off-screen or block equations | Anchor-guided spatial critique + single-truth coordinates | Lifts `TeachQuiz` knowledge recovery and layout aesthetics across `MMMC` [6] |
-| 3-phase arc equation morph [2, 3] | Linear `[0..1]` slide collides `b` over `=` ($p \approx 0.31$) and 3 pairs at $p = 0.50$ | Staggered windows + analytical lift $h_{\text{arc}} = 82.6\text{ px}$ ($u_{\text{sh}} = 0.139$) | 0 px pairwise AABB overlap across 201-step $p \in [0, 1]$ probe grid |
+| 3-phase arc equation morph [2, 3] | Linear `[0..1]` slide collides `b` over `=` ($p \approx 0.31$), 3 pairs at $p = 0.50$, & `a + b -> b + a` | Staggered windows + signed 2D lift ($+82.6\text{ px}$ over `=`, $\pm 53.9\text{ px}$ swap, $0\text{ px}$ multi-row) | 0 px pairwise AABB overlap across 201-step $p \in [0, 1]$ probe grids |
 | Log-scale camera + $\zeta \ge 1.0$ spring [3, 4] | $\zeta = 0.30$ camera overshoots by $37.2\%$; linear $1\to 4\times$ zoom stalls | $\zeta \in [1.0, 1.2]$ yields $0.0\%$ camera overshoot; uniform $\dot{z}/z$ | Constant relative magnification rate $\ln(z_1/z_0)$ across zoom span |
 
 ### Parameter Recalibration and Breakdown Boundaries
@@ -208,7 +215,7 @@ Measuring KaTeX spans or SVG nodes via `getBoundingClientRect()` inside a scaled
 
 ### Applying Underdamped Bounce Springs to Camera Frames or Reference Axes
 
-Using a playful UI badge spring (`stiffness = 300, damping = 14`, $\zeta \approx 0.40$, $M_p \approx 25\%$) on a camera pan shakes the entire coordinate system and makes moving text unreadable. Restrict underdamped springs ($\zeta \in [0.68, 0.80]$) strictly to isolated foreground callouts or physical collision markers, keeping cameras at $\zeta \ge 1.0$.
+Using a playful UI badge spring (`stiffness = 300, damping = 14`, $\zeta \approx 0.40$, $M_p \approx 25\%$) on a camera pan shakes the entire coordinate system and makes moving text unreadable. Restrict underdamped springs ($\zeta \in [0.68, 0.82]$) strictly to isolated foreground callouts or physical collision markers, keeping cameras at $\zeta \ge 1.0$.
 
 ### Mistaking Decorative Floating Particles for Visual Richness
 

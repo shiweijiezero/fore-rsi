@@ -124,7 +124,11 @@ class BoundingBox2D:
 
 @dataclass(frozen=True, slots=True)
 class MorphTermTrack:
-    """One equation sub-expression classified as `'removed'`, `'conserved'`, or `'added'`."""
+    """One equation sub-expression classified as `'removed'`, `'conserved'`, or `'added'`.
+
+    `arc_lift_px` is signed in stage coordinates (`+x` right, `+y` down): positive values lift
+    upward (`-y`) and negative values arc downward (`+y`).
+    """
 
     key: str
     role: str
@@ -154,10 +158,10 @@ def wcag_contrast_ratio(hex_a: str, hex_b: str) -> float:
 def audit_palette_hierarchy(spec: PaletteHierarchySpec) -> PaletteAuditReport:
     """Verify five-layer tonal richness, WCAG contrast, and semantic hue restraint.
 
-    Rejects both bare monochrome wireframes (zero volumetric fills, undersized hero `< 0.30`, or
-    `< 2` semantic accent hues) and garish neon overload (`> 4` competing saturated accent hues,
-    pure `#FFFFFF` / `#000000` harsh background paired with full-saturation RGB primaries, or
-    un-dimmed inactive context).
+    Rejects both bare monochrome wireframes (volumetric fills `< 0.08`, undersized hero `< 0.38`,
+    or `< 2` semantic accent hues) and garish neon overload (`> 3` competing accent hues, opaque
+    fills `> 0.65`, pure `#FFFFFF` / `#000000` unshaded ground, `>= 2` full-saturation RGB neon
+    primaries, or inactive context opacity outside `[0.15, 0.35]`).
     """
     violations: list[str] = []
     bg_rgb = _parse_hex_rgb(spec.background_hex)
@@ -175,7 +179,7 @@ def audit_palette_hierarchy(spec: PaletteHierarchySpec) -> PaletteAuditReport:
 
     if len(spec.active_accent_hexes) < 2:
         violations.append("monochrome_lack_of_semantic_hue_separation")
-    elif len(spec.active_accent_hexes) > 4:
+    elif len(spec.active_accent_hexes) > 3:
         violations.append("multi_hue_neon_overload")
 
     accent_contrasts = [
@@ -191,7 +195,7 @@ def audit_palette_hierarchy(spec: PaletteHierarchySpec) -> PaletteAuditReport:
     if neon_count >= 2:
         violations.append("harsh_full_saturation_neon_primaries")
 
-    if spec.hero_height_ratio < 0.32:
+    if spec.hero_height_ratio < 0.38:
         violations.append("undersized_hero_empty_stage")
     if not (0.15 <= spec.inactive_context_opacity <= 0.35):
         violations.append("missing_focus_staging_opacity_retreat")
@@ -252,11 +256,13 @@ def compute_track_arc_lift_px(
     visible_opacity_threshold: float = 0.18,
     safety_pad_px: float = 1.0,
 ) -> float:
-    """Derive minimum arc lift `h_arc` for `moving_key` from exact horizontal-overlap intervals against all visible tracks.
+    """Derive signed oriented-normal arc lift `h_arc` for `moving_key` from 2D AABB overlap intervals.
 
-    Intersects each obstacle's horizontal AABB overlap interval `|x_move(u) - x_obs(u)| < W_clear`
-    with its simultaneous visibility interval `alpha_obs(p) >= visible_opacity_threshold` in eased
-    progress `u in [0, 1]`, taking `shoulder_u = min(u_enter, 1 - u_exit)` over every active pair.
+    Returns `0.0` for stationary anchors or tracks that already maintain vertical clearance across
+    every horizontal-overlap interval (such as fraction numerator/denominator rows or multi-line
+    derivations). When a 2D baseline collision occurs on `[u_0, u_1]`, routes rightward motion
+    (`dx > 0`) along an upward arc (`h_arc > 0`, `-y`) and leftward motion (`dx < 0`) along a
+    downward arc (`h_arc < 0`, `+y`) so counter-moving swaps separate cleanly without mid-air clash.
     """
     moving = next((t for t in tracks if t.key == moving_key), None)
     if moving is None or moving.role != "conserved":
@@ -264,10 +270,18 @@ def compute_track_arc_lift_px(
 
     x_a0, y_a0 = moving.start_center
     x_a1, y_a1 = moving.end_center
+    dx_a = x_a1 - x_a0
+    dy_a = y_a1 - y_a0
+    if math.hypot(dx_a, dy_a) <= 1e-9:
+        return 0.0
+
     w_a, h_a = moving.size
     pad_g = max(0.0, gutter_px)
+    pad_s = max(0.0, safety_pad_px)
     vis_alpha = max(_BOX_EMIT_OPACITY, visible_opacity_threshold)
-    required_lift = 0.0
+    default_sigma = 1.0 if dx_a >= 0.0 else -1.0
+    required_amp = 0.0
+    chosen_sigma = default_sigma
 
     for obs in tracks:
         if obs.key == moving.key:
@@ -275,50 +289,77 @@ def compute_track_arc_lift_px(
         w_b, h_b = obs.size
         if obs.role == "conserved":
             u_vis_0, u_vis_1 = 0.0, 1.0
-            d0 = x_a0 - obs.start_center[0]
-            d1 = x_a1 - obs.end_center[0]
-            dy_max = max(y_a0 - obs.start_center[1], y_a1 - obs.end_center[1])
+            dx0, dx1 = x_a0 - obs.start_center[0], x_a1 - obs.end_center[0]
+            dy0, dy1 = y_a0 - obs.start_center[1], y_a1 - obs.end_center[1]
             obs_lift = obs.arc_lift_px
         elif obs.role == "removed":
             p_vis_end = _REMOVED_EXIT_END_P * (1.0 - vis_alpha)
             u_vis_0, u_vis_1 = 0.0, _eased_conserved_u(p_vis_end)
-            d0 = x_a0 - obs.start_center[0]
-            d1 = x_a1 - obs.start_center[0]
-            dy_max = max(y_a0 - obs.start_center[1], y_a1 - obs.start_center[1])
+            dx0, dx1 = x_a0 - obs.start_center[0], x_a1 - obs.start_center[0]
+            dy0, dy1 = y_a0 - obs.start_center[1], y_a1 - obs.start_center[1]
             obs_lift = 0.0
         elif obs.role == "added":
             p_vis_start = _ADDED_ENTRY_START_P + vis_alpha * (1.0 - _ADDED_ENTRY_START_P)
             u_vis_0, u_vis_1 = _eased_conserved_u(p_vis_start), 1.0
-            d0 = x_a0 - obs.end_center[0]
-            d1 = x_a1 - obs.end_center[0]
-            dy_max = max(y_a0 - obs.end_center[1], y_a1 - obs.end_center[1])
+            dx0, dx1 = x_a0 - obs.end_center[0], x_a1 - obs.end_center[0]
+            dy0, dy1 = y_a0 - obs.end_center[1], y_a1 - obs.end_center[1]
             obs_lift = 0.0
         else:
             raise ValueError(f"Unknown MorphTermTrack role {obs.role!r}")
 
         w_clear = 0.5 * (w_a + w_b) + pad_g
-        x_overlap = _linear_abs_lt_interval(d0, d1, w_clear)
+        x_overlap = _linear_abs_lt_interval(dx0, dx1, w_clear)
         if x_overlap is None:
             continue
-        u_enter = max(x_overlap[0], u_vis_0)
-        u_exit = min(x_overlap[1], u_vis_1)
-        if u_enter >= u_exit:
+        u_x0 = max(x_overlap[0], u_vis_0)
+        u_x1 = min(x_overlap[1], u_vis_1)
+        if u_x0 >= u_x1:
             continue
 
-        h_clear = 0.5 * (h_a + h_b) + pad_g + dy_max
-        if h_clear <= 0.0:
-            continue
-        if u_enter <= 1e-6 or u_exit >= 1.0 - 1e-6:
-            raise ValueError(
-                f"Track {moving_key!r} overlaps {obs.key!r} at morph endpoint u in {{0, 1}}."
+        h_clear = 0.5 * (h_a + h_b) + pad_g
+        # Check exact 2D vertical overlap along the un-lifted baseline (including any existing `obs_lift`).
+        if abs(obs_lift) <= 1e-12:
+            y_overlap = _linear_abs_lt_interval(dy0, dy1, h_clear)
+            if y_overlap is None:
+                continue
+            u_0 = max(u_x0, y_overlap[0])
+            u_1 = min(u_x1, y_overlap[1])
+            if u_0 >= u_1:
+                continue
+        else:
+            sin_min = math.sin(math.pi * min(u_x0, 1.0 - u_x1))
+            sin_max = (
+                1.0
+                if (u_x0 <= 0.5 <= u_x1)
+                else max(math.sin(math.pi * u_x0), math.sin(math.pi * u_x1))
             )
-        u_shoulder = min(u_enter, 1.0 - u_exit)
-        pair_lift = obs_lift + (h_clear + max(0.0, safety_pad_px)) / math.sin(
+            dy_at_0 = dy0 + (dy1 - dy0) * u_x0
+            dy_at_1 = dy0 + (dy1 - dy0) * u_x1
+            obs_term_min = min(obs_lift * sin_min, obs_lift * sin_max)
+            obs_term_max = max(obs_lift * sin_min, obs_lift * sin_max)
+            if min(dy_at_0, dy_at_1) + obs_term_min >= h_clear:
+                continue
+            if max(dy_at_0, dy_at_1) + obs_term_max <= -h_clear:
+                continue
+            u_0, u_1 = u_x0, u_x1
+
+        if u_0 <= 1e-6 or u_1 >= 1.0 - 1e-6:
+            raise ValueError(
+                f"Track {moving_key!r} overlaps {obs.key!r} in 2D at morph endpoint u in {{0, 1}}."
+            )
+
+        dy_u0 = dy0 + (dy1 - dy0) * u_0
+        dy_u1 = dy0 + (dy1 - dy0) * u_1
+        if abs(dx_a) <= 1e-9:
+            chosen_sigma = 1.0 if (0.5 * (dy_u0 + dy_u1)) <= 0.0 else -1.0
+        u_shoulder = min(u_0, 1.0 - u_1)
+        proj_dy_max = max(chosen_sigma * dy_u0, chosen_sigma * dy_u1)
+        pair_amp = chosen_sigma * obs_lift + (h_clear + pad_s + proj_dy_max) / math.sin(
             math.pi * u_shoulder
         )
-        required_lift = max(required_lift, pair_lift)
+        required_amp = max(required_amp, pair_amp)
 
-    return required_lift
+    return chosen_sigma * required_amp if required_amp > 0.0 else 0.0
 
 
 def staggered_arc_morph_state(

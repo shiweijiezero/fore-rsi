@@ -28,7 +28,7 @@ Spoken script with [cue] tags --> Strip tags -> TTS synthesis -> WordBoundary in
 ```
 
 1. Cross-engine universal invariants: audio-first timeline sizing, inline `[cue]` bookmark stripping prior to TTS synthesis [3], reactive-saccade visual lead $\Delta t_{\text{lead}} \in [120, 200]\text{ ms}$ [1, 2], post-climax breathing holds $\Delta t_{\text{hold}} \in [350, 600]\text{ ms}$ [5], dual-channel separation (concise visual symbols on stage, full spoken caption outside the canvas [1]), and tri-phase (15%, 70%, and 92%) inter-frame motion verification apply across Remotion, Motion Canvas, Revideo, Manim, and HTML5 Canvas players.
-2. Sub-15-second probe recalibration parameters: frame-integer offsets $\Delta F_{\text{lead}} = \mathrm{round}(\Delta t_{\text{lead}} \cdot \mathrm{fps} / 1000)$ scale linearly with frame rate (4 to 6 frames at 30 fps, or 8 to 12 frames at 60 fps), and comfortable speech density ceilings differ between English words (2.2 to 3.6 words/s) and CJK characters (3.2 to 5.2 chars/s).
+2. Sub-15-second probe recalibration parameters: frame-integer offsets $\Delta F_{\text{lead}} = \mathrm{round}(\Delta t_{\text{lead}} \cdot \mathrm{fps} / 1000)$ scale linearly with frame rate (4 to 6 frames at 30 fps, or 8 to 12 frames at 60 fps), and comfortable speech density ranges (2.2 to 3.6 English words/s or 3.2 to 5.2 CJK chars/s, with hard overload ceilings at 4.2 words/s and 5.8 CJK chars/s) combine additively on mixed bilingual scripts.
 3. Provider-specific timestamp fallbacks: neural TTS streams such as Edge TTS emit exact 100-nanosecond `WordBoundary` ticks, whereas providers returning raw audio bytes without word alignments require punctuation-weighted character-offset linear interpolation over the measured MP3 beat duration [3].
 
 ## Principles and Analysis
@@ -56,7 +56,7 @@ When a fallback TTS provider omits word boundaries ($M = 0$), weighting characte
 Working memory requires an explicit consolidation pause after an equation transformation or geometric climax lands [1, 5]. For a beat spanning $[t_{\text{start}}, t_{\text{end}}]$ with duration $D_b = t_{\text{end}} - t_{\text{start}}$, let $t_{\text{settle}}$ denote the timestamp when the final primary motion or camera pan in that beat reaches its settled pose. Enforce two temporal pacing invariants:
 
 1. Post-climax breathing window: $D_{\text{hold}} = t_{\text{end}} - t_{\text{settle}} \ge \Delta t_{\text{hold,min}}$ with $\Delta t_{\text{hold,min}} \in [350, 600]\text{ ms}$ (at least 11 to 18 frames at 30 fps), and extend total clip frames by $+450\text{ ms}$ beyond the final audio sample so trailing syllables and final visual state never clip abruptly.
-2. Dual-channel cognitive density bound: keep simultaneously active uncoordinated visual transients $K_{\text{trans}} \le 2$, keep on-stage text ratio below 22% of spoken script length (delegating verbatim captions to an external subtitle bar [1, 4]), and bound spoken syllable rate within comfortable comprehension limits.
+2. Dual-channel cognitive density bound: keep simultaneously active uncoordinated visual transients $K_{\text{trans}} \le 2$, segment mixed CJK-English text into individual CJK characters $N_{\text{cjk}}$ plus non-CJK word tokens $N_{\text{word}}$ so on-stage semantic token ratio stays $\le 0.22$ (`22%` once stage text exceeds 4 tokens, delegating verbatim captions to an external subtitle bar [1, 4]), and enforce additive speaking-pace load $(N_{\text{cjk}} / D_b) / 5.8 + (N_{\text{word}} / D_b) / 4.2 \le 1.0$.
 
 ### Tri-Phase Per-Beat Sampling and Frozen Fake-Video Detection
 
@@ -66,13 +66,13 @@ $$
 F_{b,\text{enter}} = F_{b,0} + \lfloor 0.15 L_b \rfloor, \qquad F_{b,\text{climax}} = F_{b,0} + \lfloor 0.70 L_b \rfloor, \qquad F_{b,\text{hold}} = F_{b,0} + \lfloor 0.92 L_b \rfloor
 $$
 
-Here $15\%$ inspects visual-lead signaling and entrance staging, $70\%$ inspects the settled primary diagram or morphed formula for AABB collisions, and $92\%$ verifies the post-climax breathing hold. Across consecutive sampled stage rasters $I^{(r)}, I^{(r+1)} \in [0, 255]^{H \times W \times C}$ (cropping out any external player scrubber or subtitle bar [5]), define the normalized L1 inter-frame pixel difference:
+Here $15\%$ inspects visual-lead signaling and entrance staging, $70\%$ inspects the settled primary diagram or morphed formula for AABB collisions, and $92\%$ verifies the post-climax breathing hold. To prevent multi-second `enter-and-freeze` plateaus from hiding inside wide 15% to 70% or cross-beat intervals (and to stay invariant to unsorted beat inputs), sort the union of all beat anchors strictly in ascending order $F^{(0)} < F^{(1)} < \dots < F^{(R-1)}$ and subdivide any adjacent or boundary gap exceeding $\Delta F_{\max} = \max(1, \lfloor \frac{1}{3} \Delta t_{\text{freeze,cap}} \cdot \mathrm{fps} \rfloor)$ (30 frames or 1.0 s at 30 fps for $\Delta t_{\text{freeze,cap}} = 3.0\text{ s}$). Across consecutive sampled stage rasters $I^{(r)}, I^{(r+1)} \in [0, 255]^{H \times W \times C}$ (cropping out any external player scrubber or subtitle bar [5]), define the normalized L1 inter-frame pixel difference:
 
 $$
 \Delta_{\text{pix}}\bigl(I^{(r)}, I^{(r+1)}\bigr) = \frac{1}{255 \cdot H W C} \sum_{y,x,c} \bigl|I^{(r)}_{y,x,c} - I^{(r+1)}_{y,x,c}\bigr|
 $$
 
-Across deduplicated ordered sample frames $F^{(0)} < F^{(1)} < \dots < F^{(R-1)}$ for a clip of duration $\ge 3.0\text{ s}$, define the maximum continuous static span $\Delta t_{\text{freeze,max}} = \max_{[a, b]} (F^{(b)} - F^{(a)}) / \mathrm{fps}$ over all contiguous runs where $\Delta_{\text{pix}}(I^{(r)}, I^{(r+1)}) < \epsilon_{\text{static}}$ for every $r \in [a, b)$ (with $\epsilon_{\text{static}} \approx 0.0015$, corresponding to $< 0.38$ gray levels out of 255 [5]). Whenever $\Delta t_{\text{freeze,max}} > 3.0\text{ s}$ or any multi-second beat ($L_b / \mathrm{fps} \ge 2.0\text{ s}$) fails to evolve across its active window ($\Delta_{\text{pix}}(I(F_{b,\text{enter}}), I(F_{b,\text{climax}})) < \epsilon_{\text{static}}$), the clip contains a frozen "fake video PPT" stretch and must either animate verb-driven domain state continuously or convert to a crisp static figure.
+Across that strictly ascending, gap-bounded schedule $F^{(0)} < F^{(1)} < \dots < F^{(R-1)}$ for a clip of duration $\ge 3.0\text{ s}$, define the maximum continuous static span $\Delta t_{\text{freeze,max}} = \max_{[a, b]} (F^{(b)} - F^{(a)}) / \mathrm{fps}$ over all contiguous runs where $\Delta_{\text{pix}}(I^{(r)}, I^{(r+1)}) < \epsilon_{\text{static}}$ for every $r \in [a, b)$ (with $\epsilon_{\text{static}} \approx 0.0015$, corresponding to $< 0.38$ gray levels out of 255 [5]). Whenever $\Delta t_{\text{freeze,max}} > 3.0\text{ s}$ or any multi-second beat ($L_b / \mathrm{fps} \ge 2.0\text{ s}$) fails to evolve across its active window ($\Delta_{\text{pix}}(I(F_{b,\text{enter}}), I(F_{b,\text{climax}})) < \epsilon_{\text{static}}$), the clip contains a frozen "fake video PPT" stretch and must either animate verb-driven domain state continuously or convert to a crisp static figure.
 
 ## Method and Implementation
 
@@ -81,6 +81,7 @@ The companion directory provides the `[cue]` bookmark extractor, word-boundary a
 ```python
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -121,13 +122,34 @@ def extract_cues_and_clean_text(marked_text: str) -> tuple[str, dict[str, int]]:
 
 def tri_phase_beat_frames(start_frame: int, duration_in_frames: int) -> tuple[int, int, int]:
     """Return `(enter_15pct, climax_70pct, hold_92pct)` frame indices for one beat."""
-    span = max(1, duration_in_frames)
-    last = start_frame + span - 1
+    if start_frame < 0 or duration_in_frames <= 0:
+        raise ValueError("Require start_frame >= 0 and duration_in_frames > 0.")
+    last = start_frame + duration_in_frames - 1
     return (
-        min(last, start_frame + int(span * 0.15)),
-        min(last, start_frame + int(span * 0.70)),
-        min(last, start_frame + int(span * 0.92)),
+        min(last, start_frame + int(duration_in_frames * 0.15)),
+        min(last, start_frame + int(duration_in_frames * 0.70)),
+        min(last, start_frame + int(duration_in_frames * 0.92)),
     )
+
+
+def plan_motion_sample_frames(
+    beat_intervals: Sequence[tuple[int, int]], *, fps: int = 30, max_freeze_seconds: float = 3.0
+) -> tuple[int, ...]:
+    """Return strictly sorted beat sample frames with adjacent gaps `<= max_freeze_seconds / 3`."""
+    max_gap = max(1, int((max_freeze_seconds * fps) / 3.0))
+    anchors = sorted({f for s, d in beat_intervals for f in tri_phase_beat_frames(s, d)})
+    min_s = min(s for s, _ in beat_intervals)
+    max_e = max(s + d for s, d in beat_intervals)
+    if anchors[0] - min_s > max_gap:
+        anchors.insert(0, min_s)
+    if (max_e - 1) - anchors[-1] > max_gap:
+        anchors.append(max_e - 1)
+    samples = set(anchors)
+    for fa, fb in zip(anchors, anchors[1:], strict=False):
+        if fb - fa > max_gap:
+            steps = math.ceil((fb - fa) / float(max_gap))
+            samples.update(fa + round(((fb - fa) * k) / float(steps)) for k in range(1, steps))
+    return tuple(sorted(samples))
 
 
 def mean_normalized_frame_diff(frame_a: Sequence[int], frame_b: Sequence[int]) -> float:
