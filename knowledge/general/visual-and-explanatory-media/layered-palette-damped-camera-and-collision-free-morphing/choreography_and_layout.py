@@ -536,6 +536,13 @@ def _tracks_horizontally_overlap(
     return max(x_overlap[0], u_vis_0) < min(x_overlap[1], u_vis_1)
 
 
+def _sin_pi(u: float) -> float:
+    """Evaluate `sin(pi * u)` symmetrically on `(0, 1)` without precision loss near `u = 1`."""
+    if u <= 0.0 or u >= 1.0:
+        return 0.0
+    return math.sin(math.pi * (1.0 - u)) if u > 0.5 else math.sin(math.pi * u)
+
+
 def _required_directional_relative_amp(
     sigma: float,
     u_x0: float,
@@ -545,69 +552,88 @@ def _required_directional_relative_amp(
     h_clear: float,
     safety_pad_px: float,
 ) -> float:
-    """Compute exact minimum `c_sigma = sigma * (h_A - h_B)` clearing `[u_x0, u_x1]` on side `sigma`."""
+    """Compute exact minimum `c_sigma = sigma * (h_A - h_B)` clearing `[u_x0, u_x1]` on side `sigma`.
+
+    Uses the continuous affine safety margin `p(u) = (1 - u) * p0 + u * p1` (`p_i = min(pad,
+    -0.5 * raw_n_i)` when `raw_n_i <= 0`, else `pad` with `inf` when the overlap touches that
+    endpoint) so `N_req(u)` stays affine linear without `1 / sin(pi * u)` step singularities
+    at `0 < u_x0 << 1` or `0 < 1 - u_x1 << 1`.
+    """
     raw_n0 = h_clear + sigma * dy0
     raw_n1 = h_clear + sigma * dy1
-    headroom = max(0.0, safety_pad_px)
-    if u_x0 <= 1e-9:
-        if raw_n0 > 0.0:
+    pad = max(0.0, safety_pad_px)
+    if raw_n0 <= 0.0:
+        p0 = min(pad, -0.5 * raw_n0)
+    else:
+        if u_x0 <= 0.0:
             return math.inf
-        headroom = min(headroom, max(0.0, -raw_n0) * 0.5)
-    if u_x1 >= 1.0 - 1e-9:
-        if raw_n1 > 0.0:
-            return math.inf
-        headroom = min(headroom, max(0.0, -raw_n1) * 0.5)
+        p0 = pad
 
-    h_req = h_clear + headroom
-    slope = sigma * (dy1 - dy0)
-    n_at_0 = h_req + sigma * (dy0 + (dy1 - dy0) * u_x0)
-    n_at_1 = h_req + sigma * (dy0 + (dy1 - dy0) * u_x1)
+    if raw_n1 <= 0.0:
+        p1 = min(pad, -0.5 * raw_n1)
+    else:
+        if u_x1 >= 1.0:
+            return math.inf
+        p1 = pad
+
+    n0 = raw_n0 + p0
+    n1 = raw_n1 + p1
+    slope = n1 - n0
+    n_at_0 = n0 + slope * u_x0
+    n_at_1 = n0 + slope * u_x1
 
     if max(n_at_0, n_at_1) > 0.0:
         c_req = 0.0
-        if n_at_0 > 0.0:
-            if u_x0 <= 1e-9 or u_x0 >= 1.0 - 1e-9:
+        if u_x0 <= 0.0 and n0 == 0.0:
+            c_req = max(c_req, slope / math.pi)
+        elif n_at_0 > 0.0:
+            s0 = _sin_pi(u_x0)
+            if s0 <= 0.0:
                 return math.inf
-            c_req = max(c_req, n_at_0 / math.sin(math.pi * u_x0))
-        if n_at_1 > 0.0:
-            if u_x1 <= 1e-9 or u_x1 >= 1.0 - 1e-9:
+            c_req = max(c_req, n_at_0 / s0)
+        if u_x1 >= 1.0 and n1 == 0.0:
+            c_req = max(c_req, -slope / math.pi)
+        elif n_at_1 > 0.0:
+            s1 = _sin_pi(u_x1)
+            if s1 <= 0.0:
                 return math.inf
-            c_req = max(c_req, n_at_1 / math.sin(math.pi * u_x1))
+            c_req = max(c_req, n_at_1 / s1)
         return c_req
 
-    # Baseline already lies on side `sigma` (`M(u) = -N_sigma(u) >= 0`); find exact quasiconvex minimum.
+    # Baseline already lies on side `sigma` (`M(u) = -N_req(u) >= 0`); find exact quasiconvex minimum.
     m_slope = -slope
 
     def _m_val(u: float) -> float:
-        return max(0.0, -(h_req + sigma * (dy0 + (dy1 - dy0) * u)))
+        return max(0.0, -(n0 + slope * u))
 
-    if u_x0 <= 1e-9 and _m_val(0.0) <= 1e-12:
+    if u_x0 <= 0.0 and n0 >= -1e-15:
         return -(max(0.0, m_slope) / math.pi)
-    if u_x1 >= 1.0 - 1e-9 and _m_val(1.0) <= 1e-12:
+    if u_x1 >= 1.0 and n1 >= -1e-15:
         return -(max(0.0, -m_slope) / math.pi)
 
-    lo = max(1e-9, u_x0)
-    hi = min(1.0 - 1e-9, u_x1)
+    lo = u_x0 if u_x0 > 0.0 else min(0.5 * u_x1, 1e-12)
+    hi = u_x1 if u_x1 < 1.0 else max(1.0 - 0.5 * (1.0 - u_x0), 1.0 - 1e-12)
     if lo >= hi:
-        return -(_m_val(lo) / math.sin(math.pi * lo))
+        s_lo = _sin_pi(lo)
+        return -(_m_val(lo) / s_lo) if s_lo > 0.0 else -math.inf
 
     def _psi(u: float) -> float:
-        return m_slope * math.sin(math.pi * u) - math.pi * _m_val(u) * math.cos(math.pi * u)
+        return m_slope * _sin_pi(u) - math.pi * _m_val(u) * math.cos(math.pi * u)
 
     if _psi(lo) >= 0.0:
-        q_min = _m_val(lo) / math.sin(math.pi * lo)
+        q_min = _m_val(lo) / _sin_pi(lo)
     elif _psi(hi) <= 0.0:
-        q_min = _m_val(hi) / math.sin(math.pi * hi)
+        q_min = _m_val(hi) / _sin_pi(hi)
     else:
         left, right = lo, hi
-        for _ in range(48):
+        for _ in range(52):
             mid = 0.5 * (left + right)
             if _psi(mid) <= 0.0:
                 left = mid
             else:
                 right = mid
         u_star = 0.5 * (left + right)
-        q_min = _m_val(u_star) / math.sin(math.pi * u_star)
+        q_min = _m_val(u_star) / _sin_pi(u_star)
     return -q_min
 
 

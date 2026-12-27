@@ -45,8 +45,16 @@ _KANA_MORA_RE = re.compile(
 )
 _WORD_TOKEN_RE = re.compile(r"\d+(?:[.,:/]\d+)+|[^\W_]+(?:['’_-][^\W_]+)*", re.UNICODE)
 _HARD_SPAN_DELIMS = frozenset('，。；：！？、…—–()[]{}<>"“”‘’（）【】《》「」『』')
-_NORMALIZED_NUM_SPAN_RE = re.compile(r"[$€¥£+-]?\d+(?:[.,:/]\d+)*(?:%|‰|°[CF]?|℃|℉)?")
-_NORMALIZED_ASCII_SPAN_RE = re.compile(r"[A-Za-z0-9]+(?:[.'’_-][A-Za-z0-9]+)*\.?")
+# Match numeric literals with optional tight ASCII/unit suffixes (`150ms`, `2.5x`, `60fps`,
+# `30km/s`, `64MB`, `3.5%`, `45°`, `10µs`) without ever consuming adjacent Han/Kana characters.
+_NORMALIZED_NUM_SPAN_RE = re.compile(
+    r"[$€¥£+-]?\d+(?:[.,:/]\d+)*(?:[eE][+-]?\d+)?"
+    r"(?:%|‰|°[CF]?|℃|℉|[A-Za-zµμΩ]+\d*(?:/[A-Za-zµμΩ]+\d*)*)?"
+)
+_NORMALIZED_ASCII_SPAN_RE = re.compile(
+    r"[A-Za-z0-9]+(?:[.'’_-][A-Za-z0-9]+)*(?:\+\+\d*|[+#](?![A-Za-z0-9])|\.)?"
+)
+_TECH_SYMBOL_SPAN_RE = re.compile(r"\+\+|[+#]")
 _ATTACHED_SCRIPT_MARK_RE = re.compile(r"[\u00b2\u00b3\u00b9\u2070-\u209f\u0300-\u036f]+")
 _MAX_TEXT_FALLBACK_SKIP_UNITS = 2
 
@@ -947,7 +955,11 @@ def _infer_unbounded_source_span_end(clean_text: str, c_start: int, upper_cap: i
         end_idx = base + num_match.end()
     else:
         ascii_match = _NORMALIZED_ASCII_SPAN_RE.match(body)
-        end_idx = base + ascii_match.end() if ascii_match is not None else base + 1
+        if ascii_match is not None:
+            end_idx = base + ascii_match.end()
+        else:
+            sym_match = _TECH_SYMBOL_SPAN_RE.match(body)
+            end_idx = base + (sym_match.end() if sym_match is not None else 1)
     mark_match = _ATTACHED_SCRIPT_MARK_RE.match(clean_text, end_idx, upper_cap)
     if mark_match is not None:
         end_idx = mark_match.end()
@@ -1047,6 +1059,7 @@ def _match_word_alignment_spans(
                     and bool(spoken)
                     and len(spoken) <= len(slice_text)
                     and slice_text[: len(spoken)].lower() == spoken.lower()
+                    and (len(spoken) == len(slice_text) or slice_text[len(spoken)] not in "+#%‰°℃℉")
                 )
                 if not slice_text:
                     c_end = c_start

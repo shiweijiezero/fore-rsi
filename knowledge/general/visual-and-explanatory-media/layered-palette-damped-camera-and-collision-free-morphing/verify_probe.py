@@ -281,6 +281,72 @@ def run_probe() -> None:
         )
         assert diag_rep.is_collision_free, f"Diagonal 2D crossing collided at p={p:.3f}: {diag_rep}"
 
+    # Near-endpoint grazing overlaps (`x_gutter = 4.05..4.20 px` -> `0 < u_x0 << 1` and `0 < 1 - u_x1 << 1`)
+    # across diagonal conserved crossings, fading `removed` exits, and `added` arrivals must stay bounded
+    # via continuous affine safety padding without `headroom / sin(pi * u)` singularity blowups.
+    for x_gut in (4.05, 4.10, 4.15, 4.20):
+        # `a` (`40x30`) starts at `y_gutter = 4.05 px` above `obs` (`40x30` at `(400, 225)`) and
+        # `x_gutter = x_gut` left of `obs` (`dx0 = -(40 + x_gut)`), descending diagonally to `(490, 225)`.
+        grazing_diag = resolve_morph_track_arc_lifts(
+            (
+                MorphTermTrack("obs", "conserved", (400.0, 225.0), (400.0, 225.0), (40.0, 30.0)),
+                MorphTermTrack(
+                    "a",
+                    "conserved",
+                    (400.0 - (40.0 + x_gut), 225.0 - 34.05),
+                    (490.0, 225.0),
+                    (40.0, 30.0),
+                ),
+            ),
+            gutter_px=4.0,
+        )
+        assert 10.0 < grazing_diag[1].arc_lift_px < 45.0
+
+        # Fading `removed` obstacle + `equals` crossing at `x_gutter = x_gut` (`0 < u_x0 << 1`) and
+        # symmetric landing near `u = 1` (`0 < 1 - u_x1 << 1`) next to an `added` / conserved term.
+        grazing_exit_and_arrival = resolve_morph_track_arc_lifts(
+            (
+                MorphTermTrack(
+                    "old_sub",
+                    "removed",
+                    (320.0 + (32.0 + x_gut), 225.0 + 34.05),
+                    (320.0 + (32.0 + x_gut), 225.0 + 34.05),
+                    (30.0, 30.0),
+                ),
+                MorphTermTrack("eq", "conserved", (400.0, 225.0), (400.0, 225.0), (28.0, 28.0)),
+                MorphTermTrack(
+                    "new_sup",
+                    "added",
+                    (480.0 - (32.0 + x_gut), 225.0 + 34.05),
+                    (480.0 - (32.0 + x_gut), 225.0 + 34.05),
+                    (30.0, 30.0),
+                ),
+                MorphTermTrack("a", "conserved", (320.0, 225.0), (480.0, 225.0), (34.0, 30.0)),
+            ),
+            gutter_px=4.0,
+        )
+        grazing_right_tail = resolve_morph_track_arc_lifts(
+            (
+                MorphTermTrack("obs", "conserved", (400.0, 225.0), (400.0, 225.0), (40.0, 30.0)),
+                MorphTermTrack(
+                    "a",
+                    "conserved",
+                    (310.0, 225.0),
+                    (400.0 + (40.0 + x_gut), 225.0 - 34.05),
+                    (40.0, 30.0),
+                ),
+            ),
+            gutter_px=4.0,
+        )
+        assert 10.0 < grazing_right_tail[1].arc_lift_px < 45.0
+        for step in range(201):
+            p = step / 200.0
+            for g_tracks in (grazing_diag, grazing_exit_and_arrival, grazing_right_tail):
+                g_rep = audit_stage_layout(staggered_arc_morph_state(g_tracks, p, staggered=True))
+                assert g_rep.is_collision_free, (
+                    f"Grazing morph (x_gutter={x_gut}) collided at p={p:.3f}: {g_rep}"
+                )
+
     # 7. Infeasible vertical arcs raise `ValueError`: both (a) topologically impossible full-width
     # vertical crossings (`u_x in [0, 1]`) and (b) tracks whose upper and lower bypass arcs both clip
     # `[safe_margin_y, stage_height - safe_margin_y]` fail loudly instead of emitting out-of-margin frames.

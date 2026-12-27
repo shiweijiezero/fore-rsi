@@ -279,6 +279,103 @@ def run_probe() -> None:
     )
     assert dict(char_start_silent_sep.cue_audio_ms) == {"c_paren": 1050, "c_dash": 1050}
 
+    # Unbounded trailing `char_start`-only tokens with tight ASCII/compound unit suffixes (`150ms`,
+    # `2.5x`, `60fps`, `30km/s`, `64MB`) or technical `+`/`#` suffixes (`C++`, `C#`) must absorb the
+    # full source suffix without drifting `[c]` across the end-of-beat breathing hold or swallowing CJK.
+    for marked_tail, tail_alignments, expected_cue_ms in (
+        (
+            "Delay 150ms[c]",
+            (
+                WordAlignment("Delay", 0, 420, char_start=0),
+                WordAlignment("one hundred fifty", 420, 980, char_start=6),
+                WordAlignment("milliseconds", 980, 1420, char_start=6),
+            ),
+            1420,
+        ),
+        (
+            "延迟150ms[c]",
+            (
+                WordAlignment("延迟", 0, 360, char_start=0),
+                WordAlignment("一百五十", 360, 880, char_start=2),
+                WordAlignment("毫秒", 880, 1340, char_start=2),
+            ),
+            1340,
+        ),
+        (
+            "Zoom 2.5x[c]",
+            (
+                WordAlignment("Zoom", 0, 380, char_start=0),
+                WordAlignment("two point five", 380, 960, char_start=5),
+                WordAlignment("times", 960, 1320, char_start=5),
+            ),
+            1320,
+        ),
+        (
+            "Rate 60fps and 30km/s[c]",
+            (
+                WordAlignment("Rate", 0, 300, char_start=0),
+                WordAlignment("sixty frames per second", 300, 820, char_start=5),
+                WordAlignment("and", 820, 980, char_start=11),
+                WordAlignment("thirty kilometers per second", 980, 1520, char_start=15),
+            ),
+            1520,
+        ),
+        (
+            "Cache 64MB[c]",
+            (
+                WordAlignment("Cache", 0, 350, char_start=0),
+                WordAlignment("sixty four megabytes", 350, 1280, char_start=6),
+            ),
+            1280,
+        ),
+        (
+            "Learn C++[c]",
+            (
+                WordAlignment("Learn", 0, 380, char_start=0),
+                WordAlignment("C", 380, 620, char_start=6),
+                WordAlignment("plus", 620, 880, char_start=6),
+                WordAlignment("plus", 880, 1240, char_start=6),
+            ),
+            1240,
+        ),
+        (
+            "Use C#[c]",
+            (
+                WordAlignment("Use", 0, 320, char_start=0),
+                WordAlignment("C", 320, 580, char_start=4),
+                WordAlignment("sharp", 580, 1100, char_start=4),
+            ),
+            1100,
+        ),
+    ):
+        tail_res = resolve_beat_cues_and_lead_frames(
+            marked_tail,
+            beat_start_ms=0,
+            beat_duration_ms=2200,
+            fps=30,
+            visual_lead_ms=150,
+            alignments=tail_alignments,
+        )
+        assert dict(tail_res.cue_audio_ms)["c"] == expected_cue_ms, (
+            f"{marked_tail!r} resolved to {tail_res.cue_audio_ms}, expected {expected_cue_ms}"
+        )
+
+    # Tight unit suffix followed immediately by unaligned CJK (`"延迟150ms继续"`) must stop right after
+    # `"150ms"` without swallowing adjacent Han/Kana characters.
+    cjk_after_unit_res = resolve_beat_cues_and_lead_frames(
+        "延迟150ms[c]继续",
+        beat_start_ms=0,
+        beat_duration_ms=2200,
+        fps=30,
+        visual_lead_ms=150,
+        alignments=(
+            WordAlignment("延迟", 0, 360, char_start=0),
+            WordAlignment("一百五十毫秒", 360, 1260, char_start=2),
+            WordAlignment("继续", 1480, 1860),
+        ),
+    )
+    assert dict(cjk_after_unit_res.cue_audio_ms)["c"] == 1480
+
     raised_dup_cue = False
     try:
         extract_cues_and_clean_text("First [dup] ray and second [dup] ray")
