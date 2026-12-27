@@ -35,7 +35,14 @@ from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
 from forersi.config import WorkflowConfig, user_config_dir
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import (
+    is_link_or_junction,
+    link_directory,
+    remove_directory_tree,
+    replace_path,
+    unlink_link_or_junction,
+    write_private_text,
+)
 from forersi.workflow_runtimes.session_location import resolve_enclosing_git_root
 
 __all__ = [
@@ -598,9 +605,14 @@ def stage_merged_codex_home(
     linked_home = source_home
     with os.scandir(merged_home) as entries:
         for member in entries:
-            if not member.is_symlink():
+            member_path = Path(member.path)
+            if not is_link_or_junction(member_path):
                 continue
-            target = Path(os.readlink(member.path))
+            target = (
+                Path(os.readlink(member.path))
+                if member.is_symlink()
+                else member_path.resolve()
+            )
             if (
                 not target.is_absolute()
                 or target.name != member.name
@@ -612,13 +624,22 @@ def stage_merged_codex_home(
                 if target.parent.samefile(source_home):
                     linked_home = target.parent
                     continue
-            Path(member.path).unlink()
+            unlink_link_or_junction(member_path)
+
+    for shared_session_subdir in ("sessions", "archived_sessions"):
+        source_sessions = source_home / shared_session_subdir
+        with suppress(OSError):
+            source_sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _merge_and_link_codex_session_subdir(
+                merged_home / shared_session_subdir,
+                source_sessions.resolve(),
+            )
 
     if source_home.is_dir():
         with suppress(OSError):
             for entry in source_home.iterdir():
                 if (
-                    entry.name == "skills"
+                    entry.name in ("skills", "sessions", "archived_sessions")
                     or entry.name.startswith("..")
                     or entry.name.endswith(".lock")
                 ):
@@ -1059,6 +1080,48 @@ def _link_or_copy_skill_directory(source_dir: Path, target_dir: Path) -> None:
             os.link(source_file, destination)
         except OSError:
             shutil.copy2(source_file, destination)
+
+
+def _merge_codex_session_contents(source_dir: Path, target_dir: Path) -> None:
+    """Non-destructively rescue rollout entries from `source_dir` into `target_dir` before linking."""
+    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for child in list(source_dir.iterdir()):
+        dest = target_dir / child.name
+        if is_link_or_junction(child):
+            unlink_link_or_junction(child)
+        elif child.is_dir():
+            if not dest.exists() and not is_link_or_junction(dest):
+                shutil.move(str(child), str(dest))
+            else:
+                if dest.is_dir():
+                    _merge_codex_session_contents(child, dest)
+                remove_directory_tree(child, ignore_errors=True)
+        else:
+            if not dest.exists() and not is_link_or_junction(dest):
+                shutil.move(str(child), str(dest))
+            else:
+                with suppress(OSError):
+                    if dest.is_file() and child.stat().st_size > dest.stat().st_size:
+                        replace_path(child, dest)
+                    else:
+                        child.unlink(missing_ok=True)
+
+
+def _merge_and_link_codex_session_subdir(merged_subdir: Path, canonical_dir: Path) -> None:
+    """Bind `merged_subdir -> canonical_dir`, rescuing any rollouts written before linking."""
+    canonical_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resolved_canonical = canonical_dir.resolve()
+    if is_link_or_junction(merged_subdir):
+        with suppress(OSError):
+            if merged_subdir.resolve() == resolved_canonical:
+                return
+        unlink_link_or_junction(merged_subdir)
+    elif merged_subdir.is_dir():
+        _merge_codex_session_contents(merged_subdir, resolved_canonical)
+        remove_directory_tree(merged_subdir, ignore_errors=True)
+    elif merged_subdir.exists():
+        merged_subdir.unlink(missing_ok=True)
+    link_directory(merged_subdir, resolved_canonical, replace_stale=True)
 
 
 def _symlink_or_copy_entry(source: Path, destination: Path) -> None:

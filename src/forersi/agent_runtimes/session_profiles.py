@@ -71,6 +71,7 @@ from forersi.agent_runtimes.quota_monitor import (
     evaluate_profile_runway_slack,
     is_profile_quota_healthy,
     peek_cached_account_quota,
+    quota_pool_matches_model,
 )
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
@@ -563,7 +564,13 @@ def summarize_session_oauth_pool_health(
     home: Path | None = None,
     now: float | None = None,
 ) -> SessionOAuthPoolHealth:
-    """Summarize enabled pool concurrency, healthy relay capacity, and cooling accounts."""
+    """Summarize enabled pool concurrency, healthy relay capacity, and cooling accounts.
+
+    When `model` is omitted on a live or persisted session, scopes quota-window evaluation to the
+    model families actually configured or running on `harness_key` in `session_directory` (and any
+    coupled inner/companion runs) so depleted unrelated buckets (such as `3p-weekly == 0%` during a
+    pure Gemini session) never deflate `healthy_count` or trigger false partial-cooldown notices.
+    """
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return SessionOAuthPoolHealth(normalized, 0, 0, 0, 0, None, ())
@@ -579,33 +586,39 @@ def summarize_session_oauth_pool_health(
     if not pool.enabled_profiles:
         return SessionOAuthPoolHealth(normalized, 0, len(all_saved), 0, 0, None, ())
 
+    target_models: tuple[str | None, ...] = (
+        (model,)
+        if model is not None
+        else _resolve_session_active_models_for_harness(normalized, session_directory)
+    )
     healthy_count = 0
     cooling_count = 0
     future_resets: list[float] = []
     for prof in pool.enabled_profiles:
-        usable = is_profile_quota_healthy(
-            normalized,
-            prof,
-            model=model,
-            home=home,
-            now=base_now,
+        usable = any(
+            is_profile_quota_healthy(
+                normalized,
+                prof,
+                model=target_model,
+                home=home,
+                now=base_now,
+            )
+            for target_model in target_models
         )
         has_bucket_cooldown = _profile_has_any_depleted_bucket(
             normalized,
             prof,
-            model=model,
+            target_models=target_models,
             home=home,
             now=base_now,
             future_resets_out=future_resets,
         )
-        if usable and not (model is None and has_bucket_cooldown):
+        if usable and not has_bucket_cooldown:
             healthy_count += 1
         if not usable or has_bucket_cooldown:
             cooling_count += 1
 
     if healthy_count + cooling_count > len(pool.enabled_profiles):
-        # When an account has one family cooling (e.g. Gemini 5h) while another family is usable,
-        # count it once under `cooling_count` when `model is None` so `healthy + cooling == enabled`.
         cooling_count = len(pool.enabled_profiles) - healthy_count
 
     reset_eta: str | None = None
@@ -616,7 +629,7 @@ def summarize_session_oauth_pool_health(
     elif cooling_count > 0:
         earliest_pair = earliest_profile_quota_reset(
             normalized,
-            model=model,
+            candidate_models=target_models,
             max_exhausted_at=base_now,
             profile_ids=[p.profile_id for p in pool.enabled_profiles],
             home=home,
@@ -2679,19 +2692,123 @@ def _mirror_enabled_profiles_to_session(
         payload["updated_at"] = now
 
 
+def _resolve_session_active_models_for_harness(
+    normalized_harness: str,
+    session_directory: Path | None,
+) -> tuple[str | None, ...]:
+    """Return active non-retired model slugs used on `normalized_harness` across coupled scopes."""
+    if session_directory is None:
+        return (None,)
+    owning_dir = resolve_owning_pool_session_dir(
+        normalized_harness,
+        session_directory,
+        filenames=(SESSION_OAUTH_PROFILES_FILENAME,),
+        prefer_enclosing_root=True,
+    )
+    coupled_dirs = _resolve_coupled_oauth_session_dirs(owning_dir)
+    if owning_dir not in coupled_dirs:
+        coupled_dirs = (owning_dir, *coupled_dirs)
+
+    collected: list[str] = []
+    saw_untyped_slot = False
+    for scope_dir in coupled_dirs:
+        wf_record = read_json_dict(
+            scope_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        default_harness = normalize_budget_harness_key(
+            str(wf_record.get("harness") or normalized_harness)
+        )
+        default_model = str(wf_record["model"]).strip() if wf_record.get("model") else ""
+        for target_dir in _iter_active_companion_state_dirs(scope_dir, normalized_harness):
+            loaded_states = read_cached_private_json(
+                target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+            )
+            raw_members = (
+                loaded_states.get("members") if isinstance(loaded_states, Mapping) else None
+            )
+            if isinstance(raw_members, list):
+                for entry in raw_members:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    st_val = str(entry.get("state") or "ready").strip().lower()
+                    if st_val in ("retired", "failed"):
+                        continue
+                    raw_h = str(entry.get("harness") or "").strip()
+                    member_h = normalize_budget_harness_key(raw_h) if raw_h else default_harness
+                    if member_h != normalized_harness:
+                        continue
+                    m_str = str(entry["model"]).strip() if entry.get("model") else default_model
+                    if m_str:
+                        if m_str not in collected:
+                            collected.append(m_str)
+                    else:
+                        saw_untyped_slot = True
+
+            rev_dict = _read_latest_task_revision_dict(target_dir)
+            sub_dict = (
+                rev_dict.get("task_submission") if isinstance(rev_dict, Mapping) else rev_dict
+            )
+            team_dict = sub_dict.get("agent_team") if isinstance(sub_dict, Mapping) else None
+            roles_dict = team_dict.get("roles") if isinstance(team_dict, Mapping) else None
+            if isinstance(roles_dict, Mapping):
+                for raw_allocs in roles_dict.values():
+                    if not isinstance(raw_allocs, list):
+                        continue
+                    for alloc in raw_allocs:
+                        if not isinstance(alloc, Mapping) or alloc.get("quota", 1) == 0:
+                            continue
+                        alloc_h = normalize_budget_harness_key(
+                            str(alloc.get("harness") or default_harness)
+                        )
+                        if alloc_h != normalized_harness:
+                            continue
+                        m_str = str(alloc["model"]).strip() if alloc.get("model") else default_model
+                        if m_str:
+                            if m_str not in collected:
+                                collected.append(m_str)
+                        else:
+                            saw_untyped_slot = True
+
+        if (
+            not collected
+            and not saw_untyped_slot
+            and default_harness == normalized_harness
+            and default_model
+        ):
+            collected.append(default_model)
+
+    if collected:
+        return (*collected, None) if saw_untyped_slot else tuple(collected)
+    return (None,)
+
+
+def _currency_bucket_matches_target_model(pool: str, target_model: str | None) -> bool:
+    if target_model is None:
+        return True
+    provider = pool.split("/", 1)[0].strip().lower()
+    key_lower = target_model.strip().lower()
+    if not provider or not key_lower:
+        return False
+    if provider in ("moonshotai", "moonshotai-cn"):
+        return key_lower in ("moonshot", "moonshotai", "moonshotai-cn") or key_lower.startswith(
+            ("moonshot/", "moonshotai/", "moonshotai-cn/")
+        )
+    return key_lower == provider or key_lower.startswith(f"{provider}/")
+
+
 def _profile_has_any_depleted_bucket(
     normalized_harness: str,
     profile: SavedAccountProfile,
     *,
-    model: str | None,
+    target_models: Sequence[str | None],
     home: Path | None,
     now: float,
     future_resets_out: list[float],
 ) -> bool:
-    """Return `True` when `profile` has an exhausted model bucket or `<= 0.5%` cached quota window."""
+    """Return `True` when `profile` has an exhausted model bucket or `<= 0.5%` window matching `target_models`."""
     depleted = False
     for recorded_key, reset_ts in profile.exhausted_models:
-        if model is None or models_match_quota_key(model, recorded_key):
+        if any(models_match_quota_key(target_m, recorded_key) for target_m in target_models):
             depleted = True
             if reset_ts is not None and reset_ts > now:
                 future_resets_out.append(reset_ts)
@@ -2700,9 +2817,19 @@ def _profile_has_any_depleted_bucket(
         for row in cached.readings:
             if row.resets_at is not None and row.resets_at <= now:
                 continue
-            is_zero = (row.unit == "%" and row.remaining <= 0.5) or (
-                row.unit != "%" and row.remaining <= 0.0
-            )
+            if row.unit == "%":
+                if not any(
+                    quota_pool_matches_model(row.pool, target_m) for target_m in target_models
+                ):
+                    continue
+                is_zero = row.remaining <= 0.5
+            else:
+                if not any(
+                    _currency_bucket_matches_target_model(row.pool, target_m)
+                    for target_m in target_models
+                ):
+                    continue
+                is_zero = row.remaining <= 0.0
             if is_zero:
                 depleted = True
                 if row.resets_at is not None and row.resets_at > now:

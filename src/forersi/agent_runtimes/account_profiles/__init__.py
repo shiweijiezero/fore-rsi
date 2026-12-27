@@ -74,6 +74,8 @@ from .provisioning import (
     sync_isolated_profile_links,
 )
 from .quota_state import (
+    AGY_3P_POOL_KEY,
+    AGY_GEMINI_POOL_KEY,
     BURST_RATE_LIMIT_RE,
     GENERIC_QUOTA_EXCEEDED_RE,
     GOOGLE_AI_ULTRA_MODELS,
@@ -133,8 +135,10 @@ from .session_keys import (
 )
 
 __all__ = [
+    "AGY_3P_POOL_KEY",
     "AGY_FILE_TOKEN_FILENAME",
     "AGY_FORCE_FILE_TOKEN_ENV",
+    "AGY_GEMINI_POOL_KEY",
     "AGY_UNIFIED_TOKEN_FILENAME",
     "API_KEY_PROBE_CACHE_FILENAME",
     "AUTH_PROBE_CACHE_FILENAME",

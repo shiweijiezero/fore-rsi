@@ -31,6 +31,7 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_quota_exhaustion_key,
 )
 from forersi.agent_runtimes.quota_monitor import (
+    is_profile_quota_healthy,
     query_depleted_profile_reset_at,
     schedule_session_pool_quota_probe,
 )
@@ -620,6 +621,18 @@ class AgentScheduler:
                             classified_error.agent = agent
                     else:
                         is_quota_error = False
+
+                    if (
+                        is_quota_error
+                        and not workflow.shutting_down
+                        and await self.try_failover_member_account_in_place(
+                            agent,
+                            reason=str(classified_error or error),
+                        )
+                        is not None
+                    ):
+                        agent.agent_runtime.sync_profile_reload_if_needed()
+                        continue
 
                     if (
                         isinstance(classified_error, AgentTransientTurnError)
@@ -1360,48 +1373,60 @@ class AgentScheduler:
                 if role not in self.entry_roles and any(lim != 0 for lim in rq.values())
             )
 
-    async def report_quota_exhausted(
+    def _resolve_agent_exhaustion_target(
         self,
         agent: BaseAgent,
         *,
-        reason: str | None = None,
-    ) -> bool:
-        """Fail over affected session seats onto a healthy enabled profile, or shift role slots.
-
-        Called by `BaseWorkflow.resolve_quota_exhaustion` when `agent` hits a `429` or provider
-        allowance limit. Records per-profile exhaustion in `quota_state.json`, attempts session-pool
-        seat failover first (`failover_member_oauth_profile`) without mutating global `active.json`,
-        and falls back to shifting `self.quotas` onto healthy sibling model slots only when every
-        enabled account in the session pool is exhausted for that model bucket.
-
-        Quota exhaustion & failover flow:
-            resolve `(exhausted_harness, exhausted_model, current_profile_id)` & `deterministic_reset`
-              +-- [reset missing] --> query `quota_state.json` or live `query_depleted_profile_reset_at`
-              --> `asyncio.to_thread(record_profile_quota_exhausted, ...)`
-              --> [isolated harness]:
-                    +-- seat already rotated onto healthy profile --> clear `exhausted_models` & flag reload
-                    +-- `failover_member_oauth_profile` finds healthy pool profile --> rebind affected seat(s),
-                    |     flag `sync_profile_reload_if_needed()`, keep role model slot active --> return `True`
-                    +-> all session pool profiles depleted for `exhausted_pair`:
-                          acquire `scheduler_condition` --> mark `exhausted_pair` (+ co-depleted sibling buckets)
-                          --> `transfer_depleted_role_quotas()` --> `notify_quota_state_changed()`
-                          --> return `has_healthy_role_quota(type(agent))`
-        """
+        raw_reason: str,
+    ) -> tuple[CanonicalHarness, str | None, str | None, str]:
+        """Resolve `(exhausted_harness, exhausted_model, effective_runtime_model, quota_key)` for `agent`."""
         slot = self.active_agents.get(agent)
         if slot is not None:
             exhausted_harness, exhausted_model = slot[1][0], slot[1][1]
         else:
             cfg = agent.agent_runtime.agent_config
             exhausted_harness, exhausted_model = canonical_harness_name(cfg.harness), cfg.model
-        exhausted_pair = (exhausted_harness, exhausted_model)
-        raw_reason = (reason or "").strip()
         runtime_model = agent.agent_runtime.model_selection()[0]
+        effective_runtime_model = runtime_model
+        if (
+            exhausted_harness == "antigravity"
+            and exhausted_model is None
+            and effective_runtime_model is None
+        ):
+            lowered = raw_reason.lower()
+            effective_runtime_model = (
+                "claude-sonnet-4-6" if "claude" in lowered else "gemini-4-carbon"
+            )
         exhausted_quota_key = resolve_quota_exhaustion_key(
             exhausted_harness,
             exhausted_model,
-            runtime_model=runtime_model,
+            runtime_model=effective_runtime_model,
             reason=raw_reason,
         )
+        return (exhausted_harness, exhausted_model, effective_runtime_model, exhausted_quota_key)
+
+    async def try_failover_member_account_in_place(
+        self,
+        agent: BaseAgent,
+        *,
+        reason: str | None = None,
+    ) -> str | None:
+        """Cool the exhausted account's model-family bucket and rebind `agent` in place if another pool account is healthy.
+
+        Called by `BaseAgent` mid-turn / turn-start quota recovery, `create_agent` startup recovery,
+        and `report_quota_exhausted`. Returns the newly bound healthy `profile_id` when the same
+        `(harness, model)` can continue seamlessly in place without retiring `agent` or changing its
+        conversation ID, or `None` when every enabled account in the session pool is depleted for
+        that model bucket.
+        """
+        raw_reason = (reason or "").strip()
+        (
+            exhausted_harness,
+            exhausted_model,
+            effective_runtime_model,
+            exhausted_quota_key,
+        ) = self._resolve_agent_exhaustion_target(agent, raw_reason=raw_reason)
+        exhausted_pair = (exhausted_harness, exhausted_model)
         now = time.time()
         deterministic_reset = extract_quota_reset_timestamp(raw_reason, now=now)
         launched_stamp = agent.agent_runtime.launched_profile_stamp
@@ -1434,7 +1459,7 @@ class AgentScheduler:
                 agent.agent_runtime.workflow_directory,
                 exhausted_harness,
                 current_profile_id,
-                model=runtime_model or exhausted_model,
+                model=effective_runtime_model or exhausted_model,
             )
 
         session_dir = self.session_directory or agent.agent_runtime.workflow_directory
@@ -1445,69 +1470,118 @@ class AgentScheduler:
                 exhausted_harness,
                 current_profile_id,
                 model=exhausted_model,
-                runtime_model=runtime_model,
+                runtime_model=effective_runtime_model,
                 reason=raw_reason,
                 resets_at=deterministic_reset,
                 now=now,
             )
-        backup = None
-        already_rotated = False
+
         if (
-            exhausted_harness in ISOLATED_PROFILE_HARNESSES
-            and current_profile_id != SIGNED_OUT_PROFILE_ID
+            exhausted_harness not in ISOLATED_PROFILE_HARNESSES
+            or current_profile_id == SIGNED_OUT_PROFILE_ID
+            or agent.agent_runtime.session_auth_mode() == "api_key"
         ):
-            live_resolved = agent.agent_runtime.resolve_member_oauth_profile_id()
-            if (
-                live_resolved != current_profile_id
-                and live_resolved != SIGNED_OUT_PROFILE_ID
-                and not is_profile_model_exhausted(
-                    exhausted_harness, live_resolved, exhausted_quota_key, now=now
-                )
+            return None
+
+        target_profile_id: str | None = None
+        target_model_check = effective_runtime_model or exhausted_model
+        live_resolved = agent.agent_runtime.resolve_member_oauth_profile_id()
+        if live_resolved != current_profile_id and live_resolved != SIGNED_OUT_PROFILE_ID:
+            enabled = await asyncio.to_thread(
+                list_session_enabled_profiles,
+                exhausted_harness,
+                session_dir,
+                now=now,
+            )
+            matched_live = next((p for p in enabled if p.profile_id == live_resolved), None)
+            if matched_live is not None and await asyncio.to_thread(
+                is_profile_quota_healthy,
+                exhausted_harness,
+                matched_live,
+                model=target_model_check,
+                now=now,
             ):
-                already_rotated = True
-            else:
-                backup = await asyncio.to_thread(
-                    failover_member_oauth_profile,
-                    exhausted_harness,
-                    session_dir,
-                    agent.workgroup.workgroup_name,
-                    agent.agent_name,
-                    exhausted_profile_id=current_profile_id,
-                    model=exhausted_quota_key,
-                    now=now,
-                )
+                target_profile_id = live_resolved
+        if target_profile_id is None:
+            backup = await asyncio.to_thread(
+                failover_member_oauth_profile,
+                exhausted_harness,
+                session_dir,
+                agent.workgroup.workgroup_name,
+                agent.agent_name,
+                exhausted_profile_id=current_profile_id,
+                model=target_model_check,
+                now=now,
+            )
+            if backup is not None:
+                target_profile_id = backup.profile_id
+
+        if target_profile_id is None:
+            return None
 
         async with self.scheduler_condition:
-            if already_rotated:
-                self.exhausted_models.discard(exhausted_pair)
-                self.quota_tracked_pairs.discard(exhausted_pair)
-                self.transfer_depleted_role_quotas()
-                agent.agent_runtime.sync_profile_reload_if_needed()
-                self.notify_quota_state_changed()
-                return self.has_healthy_role_quota(type(agent))
-            if backup is not None:
-                self.exhausted_models.discard(exhausted_pair)
-                self.quota_tracked_pairs.discard(exhausted_pair)
-                self.transfer_depleted_role_quotas()
-                if raw_reason:
-                    self.exhausted_reasons[exhausted_pair] = raw_reason
-                for member in (*self.active_agents, *self.dormant_agents):
-                    if (
-                        canonical_harness_name(member.agent_runtime.harness_name)
-                        == exhausted_harness
-                    ):
-                        member.agent_runtime.sync_profile_reload_if_needed()
-                logger.info(
-                    "Shifted {} seat {} from {} to {} after quota exhaustion on {}",
-                    exhausted_harness,
-                    agent.get_full_name(),
-                    current_profile_id,
-                    backup.profile_id,
-                    runtime_model or exhausted_model or exhausted_harness,
-                )
-                self.notify_quota_state_changed()
-                return self.has_healthy_role_quota(type(agent))
+            self.exhausted_models.discard(exhausted_pair)
+            self.quota_tracked_pairs.discard(exhausted_pair)
+            self.transfer_depleted_role_quotas()
+            if raw_reason:
+                self.exhausted_reasons[exhausted_pair] = raw_reason
+            for member in (*self.active_agents, *self.dormant_agents):
+                if canonical_harness_name(member.agent_runtime.harness_name) == exhausted_harness:
+                    member.agent_runtime.sync_profile_reload_if_needed()
+            logger.info(
+                "Switched {} seat {} in place from {} to {} after quota exhaustion on {}",
+                exhausted_harness,
+                agent.get_full_name(),
+                current_profile_id,
+                target_profile_id,
+                effective_runtime_model or exhausted_model or exhausted_harness,
+            )
+            self.notify_quota_state_changed()
+            return target_profile_id
 
+    async def report_quota_exhausted(
+        self,
+        agent: BaseAgent,
+        *,
+        reason: str | None = None,
+    ) -> bool:
+        """Fail over affected session seats onto a healthy enabled profile, or shift role slots.
+
+        Called by `BaseWorkflow.resolve_quota_exhaustion` when `agent` hits a `429` or provider
+        allowance limit. Records per-profile exhaustion in `quota_state.json`, attempts session-pool
+        seat failover first (`try_failover_member_account_in_place`) without mutating global
+        `active.json`, and falls back to shifting `self.quotas` onto healthy sibling model slots
+        only when every enabled account in the session pool is exhausted for that model bucket.
+        """
+        raw_reason = (reason or "").strip()
+        switched_pid = await self.try_failover_member_account_in_place(agent, reason=raw_reason)
+        if switched_pid is not None:
+            return self.has_healthy_role_quota(type(agent))
+
+        (
+            exhausted_harness,
+            exhausted_model,
+            _,
+            _,
+        ) = self._resolve_agent_exhaustion_target(agent, raw_reason=raw_reason)
+        exhausted_pair = (exhausted_harness, exhausted_model)
+        launched_stamp = agent.agent_runtime.launched_profile_stamp
+        if exhausted_harness in ISOLATED_PROFILE_HARNESSES:
+            current_profile_id = (
+                launched_stamp[0]
+                if (
+                    launched_stamp is not None
+                    and launched_stamp[0]
+                    and launched_stamp[0] != SIGNED_OUT_PROFILE_ID
+                )
+                else agent.agent_runtime.resolve_member_oauth_profile_id()
+            )
+        else:
+            current_profile_id = "default"
+        session_dir = self.session_directory or agent.agent_runtime.workflow_directory
+        now = time.time()
+
+        async with self.scheduler_condition:
             newly_exhausted = exhausted_pair not in self.exhausted_models
             self.exhausted_models.add(exhausted_pair)
             if current_profile_id != SIGNED_OUT_PROFILE_ID:

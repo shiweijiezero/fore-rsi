@@ -32,6 +32,8 @@ from .inspection import (
 )
 
 __all__ = [
+    "AGY_3P_POOL_KEY",
+    "AGY_GEMINI_POOL_KEY",
     "BURST_RATE_LIMIT_RE",
     "GENERIC_QUOTA_EXCEEDED_RE",
     "GOOGLE_AI_ULTRA_MODELS",
@@ -60,6 +62,8 @@ __all__ = [
 
 PROFILE_QUOTA_STATE_FILENAME = "quota_state.json"
 WILD_MODEL_KEY = "*"
+AGY_GEMINI_POOL_KEY = "antigravity-gemini/*"
+AGY_3P_POOL_KEY = "antigravity-3p/*"
 GOOGLE_AI_ULTRA_POOL_KEY = "google-ai-ultra/*"
 GOOGLE_AI_ULTRA_MODELS: frozenset[str] = frozenset(
     {
@@ -278,13 +282,26 @@ def resolve_quota_exhaustion_key(
 ) -> str:
     """Resolve the persisted per-profile exhaustion key from configured/live model and error text.
 
-    On Pi, all models served by `google-ai-ultra` share one per-account monthly allowance pool,
-    whether configured as `google-ai-ultra/<model>`, a bare slug (`gemini-4-carbon`), or omitted
-    (`model=None`) using the profile's default model.
+    Separates independent model-family quota pools on multi-family subscriptions (`antigravity`
+    Gemini `gemini-*` vs third-party Claude `3p-*`, and `pi` `google-ai-ultra/*` vs other providers)
+    so hitting a Gemini limit cools only that account's Gemini bucket without blocking Claude, and
+    vice versa. Uses `WILD_MODEL_KEY` (`'*'`) strictly when neither `model` nor `runtime_model` is
+    supplied (such as whole-account OAuth login expiration).
     """
     normalized = normalize_budget_harness_key(harness_key)
     configured_key = normalize_quota_model_key(model)
     live_key = normalize_quota_model_key(runtime_model) if runtime_model else ""
+    effective_key = (
+        live_key
+        if (configured_key == WILD_MODEL_KEY and live_key and live_key != WILD_MODEL_KEY)
+        else configured_key
+    )
+    if normalized == "antigravity" and effective_key != WILD_MODEL_KEY:
+        if "claude" in effective_key or effective_key.startswith(("3p/", "3p-")):
+            return AGY_3P_POOL_KEY
+        if "gemini" in effective_key or "gemma" in effective_key:
+            return AGY_GEMINI_POOL_KEY
+        return effective_key
     if normalized == "pi":
         if live_key.startswith("google/"):
             return live_key
@@ -297,9 +314,7 @@ def resolve_quota_exhaustion_key(
             or "google-ai-ultra" in lowered_reason
         ):
             return GOOGLE_AI_ULTRA_POOL_KEY
-        if configured_key == WILD_MODEL_KEY and live_key and live_key != WILD_MODEL_KEY:
-            return live_key
-    return configured_key
+    return effective_key
 
 
 def _strip_google_provider_slug(normalized_key: str) -> str | None:
@@ -315,11 +330,10 @@ def models_match_quota_key(configured_model: str | None, recorded_key: str) -> b
     """Return whether `recorded_key` blocks `configured_model` across wildcard, provider, and bare slugs."""
     recorded_normalized = normalize_quota_model_key(recorded_key)
     configured_normalized = normalize_quota_model_key(configured_model)
-    if recorded_normalized == WILD_MODEL_KEY or configured_normalized in (
-        WILD_MODEL_KEY,
-        recorded_normalized,
-    ):
+    if recorded_normalized == WILD_MODEL_KEY or configured_normalized == recorded_normalized:
         return True
+    if configured_normalized == WILD_MODEL_KEY:
+        return recorded_normalized != AGY_3P_POOL_KEY
     if provider_pool_matches_model(recorded_normalized, configured_normalized) or (
         provider_pool_matches_model(configured_normalized, recorded_normalized)
     ):
@@ -626,6 +640,14 @@ def provider_pool_matches_model(pool_key: str, model_key: str) -> bool:
     """Return whether a `<provider>/*` pool key matches `model_key` (qualified or bare plan slug)."""
     if not pool_key.endswith("/*"):
         return False
+    if pool_key == AGY_GEMINI_POOL_KEY:
+        return (
+            "gemini" in model_key
+            or "gemma" in model_key
+            or model_key.startswith(("google/", "google-ai-ultra/"))
+        )
+    if pool_key == AGY_3P_POOL_KEY:
+        return "claude" in model_key or model_key.startswith(("3p/", "3p-"))
     if model_key.startswith(pool_key[:-1]):
         return True
     if "/" not in model_key and (shared_models := PROVIDER_SHARED_POOL_MODELS.get(pool_key)):

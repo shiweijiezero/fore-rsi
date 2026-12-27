@@ -2801,7 +2801,7 @@ class BaseWorkflow(ABC):
         )
 
     async def _reconcile_idle_entry_or_coordinator_account(self, agent: BaseAgent) -> bool:
-        """Switch or refresh an idle `Coordinator` account with input courtesy and 4D heritage."""
+        """Switch or refresh an idle `Coordinator` account in place while preserving conversation ID."""
         runtime = agent.agent_runtime
         if (
             runtime.closed
@@ -2810,7 +2810,7 @@ class BaseWorkflow(ABC):
             or runtime.turn_active
             or runtime.is_operator_turn_busy()
             or bool(getattr(agent, "operator_rotation_in_flight", False))
-            or bool(getattr(agent, "_account_switch_rotation_in_flight", False))
+            or bool(getattr(agent, "_entry_handoff_in_flight", False))
         ):
             return False
 
@@ -2823,17 +2823,10 @@ class BaseWorkflow(ABC):
                 return False
             return await agent.dispatch_pending_entry_handoff_if_needed()
 
-        needs_acct_switch = agent.needs_boundary_seat_account_switch()
-        if needs_acct_switch:
+        if agent.needs_boundary_seat_account_switch():
             if await self._is_operator_typing_active(agent):
                 return False
-            if runtime.has_saved_conversation():
-                return await agent.execute_account_switch_rotation()
-            switched = await agent.apply_pending_seat_account_switch()
-            if runtime.sync_profile_reload_if_needed():
-                await agent.refresh_tools_if_needed()
-                return True
-            return switched
+            return await agent.apply_pending_seat_account_switch()
 
         if runtime.sync_profile_reload_if_needed():
             if await self._is_operator_typing_active(agent):

@@ -233,6 +233,14 @@ def resolve_profile_config_dir(
             resolved_isolated = isolated_dir.resolve()
             sync_isolated_profile_links(normalized, resolved_isolated, default_dir)
             return resolved_isolated
+    if normalized == "antigravity":
+        for conv_subdir in ("conversations", "brain"):
+            with suppress(OSError):
+                (default_dir / conv_subdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+    elif normalized == "codex":
+        for session_subdir in ("sessions", "archived_sessions"):
+            with suppress(OSError):
+                (default_dir / session_subdir).mkdir(mode=0o700, parents=True, exist_ok=True)
     return default_dir
 
 
@@ -465,6 +473,9 @@ def ensure_agy_wrapper_home(
                         link_or_copy_shared_file(target, entry)
 
     profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not is_signed_out:
+        default_dir = default_harness_config_dir("antigravity", home=real_home)
+        sync_isolated_profile_links("antigravity", profile_dir, default_dir)
     with suppress(OSError):
         link_directory(gem_wrap / "antigravity-cli", profile_dir.resolve(), replace_stale=True)
     return wrapper_home
