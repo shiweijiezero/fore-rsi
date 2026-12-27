@@ -631,6 +631,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     async def close_workflow(self) -> None:
         """Close `Task` submission intake, wake pool monitors, and drain sidecars/overlay/hook tasks."""
         self.watchdog_wake.set()
+        concluding_completed = self.is_concluding_as_completed()
 
         async def _close_overlay_resync() -> None:
             if self.overlay_resync_task is not None and not self.overlay_resync_task.done():
@@ -638,8 +639,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.overlay_resync_task = None
 
         await run_teardown_sequence(
-            self.knowledge_live_sidecar.close,
-            self.checker_sidecar.close,
+            lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
+            lambda: self.checker_sidecar.close(completed=concluding_completed),
             super().close_workflow,
             _close_overlay_resync,
             lambda: self.promotion_hooks.drain(force_cancel=True),

@@ -191,9 +191,18 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             if active_exc is not None and not concluding_completed:
                 self.pausing_on_shutdown = True
             await run_teardown_sequence(
-                lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
                 lambda: drain_tasks_uncancelled((watchdog_task, knowledge_task), cancel=True),
+                lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
             )
+
+    async def close_workflow(self) -> None:
+        """Wake and close attached `Watchdog` and `Knowledge` sidecars before releasing workflow resources."""
+        self.watchdog_wake.set()
+        concluding_completed = self.lead_subflow_concluded or self.is_concluding_as_completed()
+        await run_teardown_sequence(
+            lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
+            super().close_workflow,
+        )
 
     async def after_lead_subflow(self) -> None:
         """Pause or stop managed detached inner sessions on exit and write graduation handoff."""

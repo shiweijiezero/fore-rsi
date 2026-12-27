@@ -2012,6 +2012,7 @@ class LeadCheckerPoolWorkflow[
             or self.operator_pause_reason is not None
             or bool(self.stop_reason)
             or self.stop_requested.is_set()
+            or self.is_operator_host_stopping()
         ):
             return False
         task_stop = self.task.recorded_stop
