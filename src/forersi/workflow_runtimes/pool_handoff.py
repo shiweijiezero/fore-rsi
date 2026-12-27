@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from forersi.config import WorkflowConfig
+from forersi.workflow_runtimes.shared_docs import extract_operator_intent_headings
 from forersi.workflow_runtimes.turn1_briefing import DeadEndAutopsy, HandoffSection
 from forersi.workflow_runtimes.types import BASELINE_ID
 
@@ -134,11 +135,7 @@ def extract_recent_operator_intent_lines(intent_path: Path) -> list[str]:
                 if isinstance(payload, dict) and isinstance(payload.get("revision"), int):
                     revision = max(0, int(payload["revision"]))
         rev_clause = f"revision={revision}, " if revision > 0 else ""
-        headings = [
-            " ".join(line.strip()[3:].split())
-            for line in raw.splitlines()
-            if line.strip().startswith("## [")
-        ]
+        headings = extract_operator_intent_headings(raw)
         entries_clause = (
             f"; entries: {', '.join(f'`{h}`' for h in headings[-4:])}" if headings else ""
         )

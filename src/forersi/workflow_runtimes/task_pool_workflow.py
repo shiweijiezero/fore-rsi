@@ -90,6 +90,10 @@ from forersi.workflow_runtimes.session_snapshots import (
     snapshot_external_baseline_workspace,
     snapshot_portable_harness_storage,
 )
+from forersi.workflow_runtimes.shared_docs import (
+    OPERATOR_INTENT_FILENAME,
+    split_operator_intent_document,
+)
 from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
 from forersi.workflow_runtimes.task import (
@@ -130,7 +134,6 @@ from forersi.workflow_runtimes.workspace_reclamation import reclaim_retired_work
 
 CoordinatorT = TypeVar("CoordinatorT", bound="BaseAgent")
 
-OPERATOR_INTENT_FILENAME = "operator_intent.md"
 SESSION_RECOVERY_COALESCE_KEY = "session_recovery"
 SCHEDULING_TASK_FIELDS: dict[str, Any] = {
     "agent_team": {
@@ -171,6 +174,7 @@ __all__ = [
     "operator_intent_digest",
     "operator_intent_file_path",
     "record_operator_intent",
+    "record_task_submission_intent",
     "resolve_coordinator_task_submission",
     "resume_pool_workflow",
     "scrub_unauthorized_quota_switches",
@@ -2846,24 +2850,6 @@ def bump_operator_intent_revision(session_directory: Path) -> int:
     return next_revision
 
 
-def split_operator_intent_document(raw_text: str) -> tuple[str, list[tuple[str, str, str]]]:
-    """Split `operator_intent.md` into `(preamble, [(full_block, source_title, body_text), ...])`."""
-    parts = re.split(r"(?m)(?=^## \[)", raw_text)
-    preamble = ""
-    blocks: list[tuple[str, str, str]] = []
-    for part in parts:
-        cleaned = part.strip()
-        if not cleaned:
-            continue
-        if cleaned.startswith("## ["):
-            heading, _, body = cleaned.partition("\n")
-            _, _, raw_source = heading.partition("] ")
-            blocks.append((cleaned, raw_source.strip(), body.strip()))
-        elif not preamble:
-            preamble = cleaned
-    return preamble, blocks
-
-
 _TASK_CHARTER_INTENT_SOURCE_PREFIXES: tuple[str, ...] = (
     "Task requirements (revision #",
     "Active task requirements (revision #",
@@ -3172,9 +3158,7 @@ def record_task_submission_intent(
     if comments_markdown:
         interpreted_parts.append(comments_markdown)
     if submission.constraints.stop_conditions:
-        interpreted_parts.append(
-            f"Stop conditions: {list(submission.constraints.stop_conditions)}"
-        )
+        interpreted_parts.append(f"Stop conditions: {list(submission.constraints.stop_conditions)}")
     if submission.constraints.common_constraints:
         interpreted_parts.append(
             f"Common invariants: {dict(submission.constraints.common_constraints)}"

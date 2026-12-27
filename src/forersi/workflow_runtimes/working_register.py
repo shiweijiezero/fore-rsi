@@ -44,6 +44,8 @@ from forersi.workflow_runtimes.shared_docs import (
     CODEBASE_HOTSPOTS_FILENAME,
     SHARED_DIR_NAME,
     count_cached_corpus_entries,
+    extract_operator_intent_headings,
+    split_operator_intent_document,
 )
 from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
 from forersi.workflow_runtimes.types import BASELINE_ID
@@ -408,15 +410,8 @@ def _strip_duplicate_intent_boilerplate(
 
 def _split_intent_sections(raw_text: str) -> tuple[str, list[tuple[str, str]]]:
     """Split `operator_intent.md` into `(preamble, [(full_section_block, body_signature), ...])`."""
-    preamble = ""
-    blocks: list[tuple[str, str]] = []
-    for part in re.split(r"(?m)(?=^## \[)", raw_text):
-        if not (cleaned := part.strip()):
-            continue
-        if cleaned.startswith("## ["):
-            blocks.append((cleaned, " ".join(cleaned.partition("\n")[2].split())))
-        elif not preamble:
-            preamble = cleaned
+    preamble, parsed = split_operator_intent_document(raw_text)
+    blocks = [(full_block, " ".join(body.split())) for full_block, _, body in parsed]
     return preamble, blocks
 
 
@@ -473,9 +468,7 @@ def build_operator_intent_pointer_lines(session_dir: Path) -> list[str]:
     intent_path, digest, revision, raw_text = read_operator_intent_snapshot(session_dir)
     if not raw_text:
         return []
-    headings = [
-        ln.strip()[3:].strip() for ln in raw_text.splitlines() if ln.strip().startswith("## [")
-    ]
+    headings = extract_operator_intent_headings(raw_text)
     latest_c = f"; latest entry `{headings[-1]}`" if headings else ""
     rev_c = f"revision={revision}, " if revision > 0 else ""
     return [

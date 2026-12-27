@@ -174,9 +174,7 @@ def write_empirical_dossier(
             candidate = session_dir / rel_shared
             if candidate.is_file():
                 lines.append(f"- `{rel_shared}`: `{candidate.resolve()}`")
-        archive_root = (
-            session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "reference_shared_archive"
-        )
+        archive_root = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "reference_shared_archive"
         if archive_root.is_dir():
             archived_profiles = sorted(archive_root.glob("*/target_profile.md"))
             if archived_profiles:
@@ -293,7 +291,10 @@ def write_empirical_dossier(
                 eid == BASELINE_ID
                 or is_focus
                 or eid in recent_live_ids
-                or (item.status == "mature" and (eid in recent_mature_ids or eid not in processed_set))
+                or (
+                    item.status == "mature"
+                    and (eid in recent_mature_ids or eid not in processed_set)
+                )
             )
             if mode_label == "live" and not keep_full_in_live:
                 item_dir = pool.item_directory(eid, item.name)

@@ -69,6 +69,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
+    record_task_submission_intent,
     resolve_coordinator_task_submission,
     resume_pool_workflow,
     scrub_unauthorized_quota_switches,
@@ -1654,9 +1655,25 @@ async def stage_managed_inner_session_files(
             }
         )
         prepared_sub = base_sub.model_copy(update={"constraints": delegated_constraints})
+        if explicit_inner_file is not None:
+            inner_source_task = (
+                WorkflowRunner.runtime_directory(inner_dir) / "task" / "source_task.md"
+            )
+            with suppress(OSError, UnicodeDecodeError):
+                inner_source_task.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                write_private_text(
+                    inner_source_task,
+                    explicit_inner_file.read_text(encoding="utf-8", errors="replace"),
+                )
         inner_task = Task(inner_dir, auto_start_clock=False)
         inner_rev = inner_task.publish_task(prepared_sub)
         inner_rev_path = str(inner_rev.revision_file_path)
+        record_task_submission_intent(
+            inner_dir,
+            None,
+            inner_rev,
+            task_file=explicit_inner_file,
+        )
         if prepared_sub.reference_benchmarks:
             with suppress(OSError):
                 write_discovered_landmarks(inner_dir, prepared_sub.reference_benchmarks)
@@ -1776,6 +1793,12 @@ async def stage_managed_inner_session_files(
         inner_task = Task(inner_dir, auto_start_clock=False)
         inner_rev = inner_task.publish_task(prepared_sub)
         inner_rev_path = str(inner_rev.revision_file_path)
+        record_task_submission_intent(
+            inner_dir,
+            None,
+            inner_rev,
+            task_file=workflow.config.task,
+        )
         if prepared_sub.reference_benchmarks:
             with suppress(OSError):
                 write_discovered_landmarks(inner_dir, prepared_sub.reference_benchmarks)

@@ -535,7 +535,11 @@ def collect_git_ref_file_deltas(
 ) -> tuple[tuple[tuple[str, int, int], ...], tuple[tuple[str, int, int], ...]] | None:
     """Return `(tracked_deltas, untracked_deltas)` from `git diff --numstat <diff_ref>` + untracked files."""
     try:
-        numstat = run_git(workspace_path, ["diff", "--numstat", diff_ref], timeout=4.0)
+        numstat = run_git(
+            workspace_path,
+            ["diff", "--no-renames", "--numstat", diff_ref],
+            timeout=4.0,
+        )
         if numstat.returncode != 0:
             return None
         tracked: list[tuple[str, int, int]] = []
@@ -573,9 +577,10 @@ def _collect_git_dirty_and_head_delta_paths(
     candidate_workspace_path: Path,
 ) -> set[str] | None:
     """Return candidate relative POSIX paths that can differ between two Git checkouts, or `None`."""
-    if not (baseline_workspace_path / ".git").exists() or not (
-        candidate_workspace_path / ".git"
-    ).exists():
+    if (
+        not (baseline_workspace_path / ".git").exists()
+        or not (candidate_workspace_path / ".git").exists()
+    ):
         return None
     base_head = resolve_git_head(baseline_workspace_path)
     cand_head = resolve_git_head(candidate_workspace_path)
@@ -595,14 +600,14 @@ def _collect_git_dirty_and_head_delta_paths(
         if base_head != cand_head:
             between = run_git(
                 candidate_workspace_path,
-                ["diff", "--name-only", "-z", base_head, cand_head],
+                ["diff", "--no-renames", "--name-only", "-z", base_head, cand_head],
                 timeout=4.0,
             )
             if between.returncode != 0:
                 return None
             candidate_paths.update(p for p in between.stdout.split("\0") if p)
         for ws in (baseline_workspace_path, candidate_workspace_path):
-            dirty = run_git(ws, ["diff", "--name-only", "-z", "HEAD"], timeout=4.0)
+            dirty = run_git(ws, ["diff", "--no-renames", "--name-only", "-z", "HEAD"], timeout=4.0)
             untracked = run_git(
                 ws,
                 ["ls-files", "-z", "--others", "--exclude-standard"],
@@ -1160,7 +1165,9 @@ def collect_candidate_diff_coordinates(
     if clean_commit is not None:
         with suppress(OSError, subprocess.SubprocessError):
             proc = run_git(
-                checkout, ["diff", "--unified=0", "--no-color", clean_commit], timeout=4.0
+                checkout,
+                ["diff", "--no-renames", "--unified=0", "--no-color", clean_commit],
+                timeout=4.0,
             )
             if proc.returncode == 0:
                 git_spans_by_rel = _parse_unified_diff_line_spans(proc.stdout)
@@ -1569,6 +1576,7 @@ def build_screen1_footprint_lines(
     candidate_ids: Sequence[str] = (),
     pulses: Sequence[MemberInFlightPulse] = (),
     review_tree_delta: Mapping[str, object] | None = None,
+    incremental_watchdog_turn: bool = False,
     verification_workspaces: Mapping[str, Path] | None = None,
 ) -> list[str]:
     """Render Screen-1 lead footprint, sibling density, symbol callers, frontier delta, and slot deltas."""
@@ -1698,7 +1706,9 @@ def build_screen1_footprint_lines(
             entry.startswith("ws:") or not entry.startswith("shared:")
             for entry in changed_review_set
         )
-        skip_unchanged_subsystem_maps = has_prior_review and not has_workspace_review_change
+        skip_unchanged_subsystem_maps = (
+            incremental_watchdog_turn and has_prior_review and not has_workspace_review_change
+        )
         if not skip_unchanged_subsystem_maps:
             if isinstance(t_dirs := fp.get("touched_directories"), list) and t_dirs:
                 dir_parts = [

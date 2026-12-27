@@ -222,6 +222,7 @@ def build_zero_prose_telemetry_header(
     companion_session_directory: Path | None = None,
     review_tree_delta: Mapping[str, object] | None = None,
     already_reviewed_settled_ids: Sequence[str] | set[str] | frozenset[str] = (),
+    incremental_watchdog_turn: bool = False,
     include_spend: bool = True,
     verification_workspaces: Mapping[str, Path] | None = None,
 ) -> str:
@@ -278,6 +279,7 @@ def build_zero_prose_telemetry_header(
             candidate_ids=candidate_ids,
             pulses=pulses,
             review_tree_delta=review_tree_delta,
+            incremental_watchdog_turn=incremental_watchdog_turn,
             verification_workspaces=verification_workspaces,
         ),
         f"- {runtime_txt}. Settled candidate promotions: {promo}.",
@@ -1516,7 +1518,13 @@ def _summarize_evaluation_queue_backlog(
                 idle_gap_s = min(idle_gap_s, oldest_fit_s)
         elif not any(it.measurements or it.prior_stage_evaluations for it in ctx.items):
             idle_gap_s = oldest_fit_s
-    elif not non_def and total_units > 0 and free_units > 0 and not leased_units and not experimenting_ids:
+    elif (
+        not non_def
+        and total_units > 0
+        and free_units > 0
+        and not leased_units
+        and not experimenting_ids
+    ):
         if ctx.last_hardware_busy_epoch is not None:
             idle_empty_q_s = max(0, round(now - ctx.last_hardware_busy_epoch))
         else:
@@ -2702,7 +2710,11 @@ def summarize_frontier_ledger(
                 f"({mc.format_landmark_number(best_val)}{usuf}) trails {len(unmet_t)} leaderboard target(s): {t_txt}."
             )
 
-    if max_inline_series is not None and max_inline_series > 0 and len(ranked_rows) > max_inline_series:
+    if (
+        max_inline_series is not None
+        and max_inline_series > 0
+        and len(ranked_rows) > max_inline_series
+    ):
         tier0_count = sum(1 for (t, _, _), _ in ranked_rows if t == 0)
         keep_limit = max(max_inline_series, tier0_count)
         if len(ranked_rows) > keep_limit:
@@ -2847,9 +2859,7 @@ def _build_inspected_nodes_lines(
         inspected = []
         for it in ctx.items:
             eid = (it.exploration_id or "").strip()
-            if it.status in active_st or (
-                eid and reviewed_settled and eid not in reviewed_settled
-            ):
+            if it.status in active_st or (eid and reviewed_settled and eid not in reviewed_settled):
                 inspected.append(it)
             elif id(it) in tail_ids:
                 if eid and eid in reviewed_settled:

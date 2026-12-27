@@ -259,14 +259,18 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             )
 
             compacted_now = auditor.compaction_reanchor_due
+            register_reanchor_due = auditor.reanchor_due
+            incremental_watchdog_turn = bool(
+                workflow.checkpoint.initial_checkin_done
+                and auditor.agent_runtime.has_saved_conversation()
+                and not register_reanchor_due
+                and not compacted_now
+                and not is_owner_reflection_turn
+                and not standalone_one_shot
+            )
             incremental_settled_skip = (
                 tuple(workflow.checkpoint.seen_reviewed_settled_ids)
-                if (
-                    workflow.checkpoint.initial_checkin_done
-                    and not is_owner_reflection_turn
-                    and not standalone_one_shot
-                    and not compacted_now
-                )
+                if incremental_watchdog_turn
                 else ()
             )
             header = await asyncio.to_thread(
@@ -278,6 +282,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 principle_reanchor_paths=reanchor_paths,
                 review_tree_delta=review_tree_delta,
                 already_reviewed_settled_ids=incremental_settled_skip,
+                incremental_watchdog_turn=incremental_watchdog_turn,
             )
             inner_telemetry_header = ""
             if inner_target_dir is not None:
@@ -310,7 +315,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 landed_intervention_count=landed_interventions,
                 open_intervention_count=len(still_open_interventions),
             )
-            register_reanchor_due = auditor.reanchor_due
             active_policy_txt = format_active_wake_policy_summary(
                 workflow.checkpoint.wake_policy,
                 snoozed_member_steps=workflow.checkpoint.snoozed_member_steps,
