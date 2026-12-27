@@ -333,6 +333,7 @@ class BaseWorkflow(ABC):
         self._initialize_session_knowledge()
         self.workgroups: Workgroups = Workgroups(self)
         self.terminal_session_name: str = self.session_directory.name
+        self._expected_terminal_socket: Path | None = None
         self.subworkflow_pane_prefix: str | None = None
         self.active_workspace_id: str = ""
         self.resume = False
@@ -649,6 +650,11 @@ class BaseWorkflow(ABC):
         if self.host_cancelled:
             return True
         if (
+            self._expected_terminal_socket is not None
+            and not self._expected_terminal_socket.exists()
+        ):
+            return True
+        if (
             self.enclosing_parent_workflow is not None
             and self.enclosing_parent_workflow.is_operator_host_stopping()
         ):
@@ -765,72 +771,96 @@ class BaseWorkflow(ABC):
         finally:
             self.shutting_down = True
             current_task = asyncio.current_task()
-            if current_task is not None and current_task.cancelling() > 0:
-                with suppress(asyncio.CancelledError):
-                    await asyncio.sleep(0)
-            if self.is_operator_host_stopping():
-                if not self.host_cancelled:
-                    self.mark_host_cancelled()
-                self.clear_collateral_host_stop_state()
-                if not self.standby:
-                    outcome = WorkflowState.STOPPED
-            self.flush_pending_usage()
-            final_paused = (
-                failed
-                or self.host_cancelled
-                or paused_on_fault
-                or outcome == WorkflowState.STOPPED
-                or bool(self.stop_reason)
-            )
-            self.pausing_on_shutdown = final_paused
-            if final_paused:
-                self.mark_session_stopping_mode("pause")
-                self.publish_agent_states(paused_all=True)
-            deferred_cancel: asyncio.CancelledError | None = None
-            if self.workgroups:
-                results = await asyncio.gather(
-                    *(
-                        workgroup.close_members(retire=not final_paused)
-                        for workgroup in tuple(self.workgroups.values())
-                    ),
-                    return_exceptions=True,
-                )
-                for result in results:
-                    if isinstance(result, asyncio.CancelledError):
-                        deferred_cancel = deferred_cancel or result
-                    elif isinstance(result, BaseException):
-                        logger.warning(
-                            "Workgroup member cleanup failed during shutdown: {}", result
-                        )
-            if not final_paused and not self.standby and not self.storage_abandoned:
-                self.publish_agent_states(completed_all=True)
-            if not self.standby and not self.storage_abandoned:
-                if (
-                    self.portable_snapshot_task is not None
-                    and not self.portable_snapshot_task.done()
-                ):
-                    with suppress(OSError, sqlite3.Error, asyncio.CancelledError):
-                        await self.portable_snapshot_task
-                with suppress(OSError, sqlite3.Error):
-                    from forersi.workflow_runtimes.session_snapshots import (
-                        snapshot_portable_harness_storage,
-                    )
+            task_was_cancelling = current_task is not None and current_task.cancelling() > 0
 
-                    await asyncio.to_thread(
-                        snapshot_portable_harness_storage, self.session_directory
+            async def _complete_run_teardown() -> asyncio.CancelledError | None:
+                nonlocal outcome
+                if self.is_operator_host_stopping():
+                    if not self.host_cancelled:
+                        self.mark_host_cancelled()
+                    self.clear_collateral_host_stop_state()
+                    if not self.standby:
+                        outcome = WorkflowState.STOPPED
+                self.flush_pending_usage()
+                final_paused = (
+                    failed
+                    or self.host_cancelled
+                    or paused_on_fault
+                    or outcome == WorkflowState.STOPPED
+                    or bool(self.stop_reason)
+                )
+                self.pausing_on_shutdown = final_paused
+                if final_paused:
+                    self.mark_session_stopping_mode("pause")
+                    self.publish_agent_states(paused_all=True)
+                member_cancel: asyncio.CancelledError | None = None
+                if self.workgroups:
+                    results = await asyncio.gather(
+                        *(
+                            workgroup.close_members(retire=not final_paused)
+                            for workgroup in tuple(self.workgroups.values())
+                        ),
+                        return_exceptions=True,
                     )
-                    self.last_portable_snapshot_at = time.monotonic()
-                with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
-                    await self.refresh_member_tool_calls(include_saved=True)
-                    self.publish_agent_states(
-                        paused_all=final_paused,
-                        completed_all=not final_paused,
-                    )
-                await self.mount_post_run_transcript_panes(workspace_id, paused=final_paused)
-            await self.after_run_teardown()
+                    for result in results:
+                        if isinstance(result, asyncio.CancelledError):
+                            member_cancel = member_cancel or result
+                        elif isinstance(result, BaseException):
+                            logger.warning(
+                                "Workgroup member cleanup failed during shutdown: {}", result
+                            )
+                if self.is_operator_host_stopping():
+                    if not self.host_cancelled:
+                        self.mark_host_cancelled()
+                    self.clear_collateral_host_stop_state()
+                    if not self.standby:
+                        outcome = WorkflowState.STOPPED
+                        final_paused = True
+                        self.pausing_on_shutdown = True
+                if not final_paused and not self.standby and not self.storage_abandoned:
+                    self.publish_agent_states(completed_all=True)
+                if not self.standby and not self.storage_abandoned:
+                    if (
+                        self.portable_snapshot_task is not None
+                        and not self.portable_snapshot_task.done()
+                    ):
+                        with suppress(OSError, sqlite3.Error, asyncio.CancelledError):
+                            await self.portable_snapshot_task
+                    with suppress(OSError, sqlite3.Error):
+                        from forersi.workflow_runtimes.session_snapshots import (
+                            snapshot_portable_harness_storage,
+                        )
+
+                        await asyncio.to_thread(
+                            snapshot_portable_harness_storage, self.session_directory
+                        )
+                        self.last_portable_snapshot_at = time.monotonic()
+                    with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
+                        await self.refresh_member_tool_calls(include_saved=True)
+                        self.publish_agent_states(
+                            paused_all=final_paused,
+                            completed_all=not final_paused,
+                        )
+                    await self.mount_post_run_transcript_panes(workspace_id, paused=final_paused)
+                await self.after_run_teardown()
+                return member_cancel
+
+            # Invariant: run member cleanup, portable harness snapshotting, and `after_run_teardown`
+            # inside an uncancelled task drained via `asyncio.wait`, so secondary outer cancellations
+            # never truncate subprocess shutdown or `report.md` / `frontier_brief.md` publication.
+            teardown_task = asyncio.create_task(_complete_run_teardown())
+            while not teardown_task.done():
+                try:
+                    await asyncio.wait((teardown_task,))
+                except asyncio.CancelledError:
+                    task_was_cancelling = True
+                    if self.is_operator_host_stopping() and not self.host_cancelled:
+                        self.mark_host_cancelled()
+                        self.clear_collateral_host_stop_state()
+            deferred_cancel = await teardown_task
             if deferred_cancel is not None and not failed:
                 raise deferred_cancel
-        if current_task is not None and current_task.cancelling() > 0:
+        if task_was_cancelling or (current_task is not None and current_task.cancelling() > 0):
             raise asyncio.CancelledError()
         return outcome or WorkflowState.COMPLETED
 
@@ -3103,6 +3133,7 @@ class BaseWorkflow(ABC):
                 await reclaim_disabled_subworkflow_if_empty(
                     self.session_directory,
                     sub_name,
+                    isolated_agent_working_directory=runner.workflow.agent_working_directory,
                 )
             raise asyncio.CancelledError(
                 f"Aborted subworkflow `{sub_name}` launch because parent host is stopping."
@@ -3138,6 +3169,7 @@ class BaseWorkflow(ABC):
                 await reclaim_disabled_subworkflow_if_empty(
                     self.session_directory,
                     sub_name,
+                    isolated_agent_working_directory=runner.workflow.agent_working_directory,
                 )
             raise asyncio.CancelledError(
                 f"Aborted subworkflow `{sub_name}` launch because parent host is stopping."
@@ -3295,7 +3327,10 @@ class BaseWorkflow(ABC):
 
     async def mount_post_run_transcript_panes(self, workspace_id: str, *, paused: bool) -> None:
         """Keep agent entries visible in the left sidebar as read-only transcripts after live panes close."""
-        if not workspace_id:
+        if not workspace_id or (
+            self._expected_terminal_socket is not None
+            and not self._expected_terminal_socket.exists()
+        ):
             return
         session_name = self.terminal_session_name
         try:

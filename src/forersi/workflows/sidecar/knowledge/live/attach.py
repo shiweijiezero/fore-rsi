@@ -93,9 +93,7 @@ class AttachedKnowledgeLiveSidecar:
     def _is_stopping(self) -> bool:
         """Return `True` when this sidecar or `self.parent` is shutting down or stopping."""
         return (
-            self.closing
-            or self._closing_event.is_set()
-            or is_attached_parent_stopping(self.parent)
+            self.closing or self._closing_event.is_set() or is_attached_parent_stopping(self.parent)
         )
 
     def notify_progress(self) -> None:
@@ -133,6 +131,9 @@ class AttachedKnowledgeLiveSidecar:
             try:
                 await self.maybe_curate(explicit_flush=explicit)
             except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() == 0 and self._is_stopping():
+                    return
                 raise
             except Exception:
                 logger.opt(exception=True).warning(
@@ -189,6 +190,11 @@ class AttachedKnowledgeLiveSidecar:
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if curate_task in done:
+                if curate_task.cancelled():
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling() > 0:
+                        raise asyncio.CancelledError()
+                    return False
                 return curate_task.result()
             curate_task.cancel()
             await asyncio.gather(curate_task, return_exceptions=True)
@@ -202,6 +208,9 @@ class AttachedKnowledgeLiveSidecar:
         except asyncio.CancelledError:
             curate_task.cancel()
             await asyncio.gather(curate_task, return_exceptions=True)
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() == 0 and self._is_stopping():
+                return False
             raise
         except Exception:
             logger.opt(exception=True).warning(

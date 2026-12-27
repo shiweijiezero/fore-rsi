@@ -109,9 +109,7 @@ class AttachedCheckerSidecar:
     def _is_stopping(self) -> bool:
         """Return `True` when this sidecar or `self.parent` is shutting down or stopping."""
         return (
-            self.closing
-            or self._closing_event.is_set()
-            or is_attached_parent_stopping(self.parent)
+            self.closing or self._closing_event.is_set() or is_attached_parent_stopping(self.parent)
         )
 
     # ------------------------------------------------------------------

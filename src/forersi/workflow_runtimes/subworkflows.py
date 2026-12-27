@@ -32,11 +32,6 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 
 __all__ = [
-    "ATTACHED_SUBWORKFLOW_STARTUP_TIMEOUT_SECONDS",
-    "ATTACHED_SUBWORKFLOW_STOP_TIMEOUT_SECONDS",
-    "AttachedResidentSubworkflow",
-    "AttachedSubworkflowParent",
-    "AttachedSubworkflowTaskStore",
     "SubworkflowBinding",
     "SubworkflowResult",
     "await_attached_subworkflow_startup",
@@ -62,11 +57,11 @@ __all__ = [
 
 SUBWORKFLOW_SLUG_RE = re.compile(r"[^a-z0-9]+")
 NODE_PREFIX_RE = re.compile(r"^(?:node-)?(\d+)-")
-ATTACHED_SUBWORKFLOW_STARTUP_TIMEOUT_SECONDS = 120.0
-ATTACHED_SUBWORKFLOW_STOP_TIMEOUT_SECONDS = 10.0
+_ATTACHED_SUBWORKFLOW_STARTUP_TIMEOUT_SECONDS = 120.0
+_ATTACHED_SUBWORKFLOW_STOP_TIMEOUT_SECONDS = 10.0
 
 
-class AttachedSubworkflowTaskStore(Protocol):
+class _AttachedSubworkflowTaskStore(Protocol):
     """Minimal parent `Task` stop-signal contract observed by attached companion sidecars."""
 
     @property
@@ -79,14 +74,14 @@ class AttachedSubworkflowTaskStore(Protocol):
         ...
 
 
-class AttachedSubworkflowParent(Protocol):
+class _AttachedSubworkflowParent(Protocol):
     """Structural parent-workflow lifecycle contract for resident attached subworkflows."""
 
     shutting_down: bool
     stop_requested: asyncio.Event
 
     @property
-    def task(self) -> AttachedSubworkflowTaskStore:
+    def task(self) -> _AttachedSubworkflowTaskStore:
         """Return the parent session's `Task` store."""
         ...
 
@@ -95,7 +90,7 @@ class AttachedSubworkflowParent(Protocol):
         ...
 
 
-class AttachedResidentSubworkflow(Protocol):
+class _AttachedResidentSubworkflow(Protocol):
     """Structural lifecycle contract implemented by resident attached sidecar workflows."""
 
     shutting_down: bool
@@ -401,6 +396,7 @@ async def reclaim_disabled_subworkflow_if_empty(
     subworkflow_name: str,
     *,
     terminal_session_name: str | None = None,
+    isolated_agent_working_directory: Path | None = None,
 ) -> bool:
     """Reclaim an unstarted zero-history sidecar directory, binding, and placeholder panes on disable.
 
@@ -409,6 +405,7 @@ async def reclaim_disabled_subworkflow_if_empty(
     """
     from forersi.workflow_runtimes.session_location import (
         cleanup_session_agent_working_directories,
+        is_isolated_session_cwd,
     )
     from forersi.workflow_runtimes.sidebar_panes import evict_inner_subworkflow_panes
 
@@ -427,6 +424,12 @@ async def reclaim_disabled_subworkflow_if_empty(
         if sub_dir.is_dir():
             cleanup_session_agent_working_directories(sub_dir)
             remove_directory_tree(sub_dir, ignore_errors=True)
+        if (
+            isolated_agent_working_directory is not None
+            and is_isolated_session_cwd(isolated_agent_working_directory)
+            and isolated_agent_working_directory.exists()
+        ):
+            remove_directory_tree(isolated_agent_working_directory, ignore_errors=True)
         remove_subworkflow_binding(parent_session_directory, clean_name)
         with suppress(OSError):
             if sub_root.is_dir() and not any(sub_root.iterdir()):
@@ -436,7 +439,7 @@ async def reclaim_disabled_subworkflow_if_empty(
     return True
 
 
-def is_attached_parent_stopping(parent: AttachedSubworkflowParent) -> bool:
+def is_attached_parent_stopping(parent: _AttachedSubworkflowParent) -> bool:
     """Return `True` when `parent` is shutting down, host-stopping, or stopping on `Task` / UI signal."""
     return bool(
         parent.shutting_down
@@ -447,12 +450,12 @@ def is_attached_parent_stopping(parent: AttachedSubworkflowParent) -> bool:
 
 
 async def stop_attached_subworkflow_task(
-    subworkflow: AttachedResidentSubworkflow | None,
+    subworkflow: _AttachedResidentSubworkflow | None,
     runner_task: asyncio.Task[SubworkflowResult] | None,
     *,
     reason: str,
     completed: bool = False,
-    timeout_seconds: float = ATTACHED_SUBWORKFLOW_STOP_TIMEOUT_SECONDS,
+    timeout_seconds: float = _ATTACHED_SUBWORKFLOW_STOP_TIMEOUT_SECONDS,
 ) -> None:
     """Signal and drain an attached resident subworkflow task without leaking background coroutines.
 
@@ -480,18 +483,25 @@ async def stop_attached_subworkflow_task(
             )
     if not runner_task.done():
         runner_task.cancel()
-        await asyncio.gather(runner_task, return_exceptions=True)
+        caller_cancelled_during_drain = False
+        while not runner_task.done():
+            try:
+                await asyncio.wait((runner_task,))
+            except asyncio.CancelledError:
+                caller_cancelled_during_drain = True
+        if caller_cancelled_during_drain:
+            raise asyncio.CancelledError()
 
 
-async def await_attached_subworkflow_startup[SubworkflowT: AttachedResidentSubworkflow](
+async def await_attached_subworkflow_startup[SubworkflowT: _AttachedResidentSubworkflow](
     *,
     sidecar_name: str,
-    parent: AttachedSubworkflowParent,
+    parent: _AttachedSubworkflowParent,
     runner_task: asyncio.Task[SubworkflowResult],
     ready_event: asyncio.Event,
     closing_event: asyncio.Event,
     subworkflow_getter: Callable[[], SubworkflowT | None],
-    timeout_seconds: float = ATTACHED_SUBWORKFLOW_STARTUP_TIMEOUT_SECONDS,
+    timeout_seconds: float = _ATTACHED_SUBWORKFLOW_STARTUP_TIMEOUT_SECONDS,
 ) -> SubworkflowT:
     """Await `ready_event` event-driven against parent/sidecar stop signals with lexical cleanup.
 

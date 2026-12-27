@@ -24,7 +24,6 @@ from forersi.config import (
     Config,
     ReasoningEffort,
     WorkflowConfig,
-    user_state_dir,
 )
 from forersi.utils.paths import (
     remove_directory_tree,
@@ -32,6 +31,7 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.utils.process import process_create_time
+from forersi.utils.terminal import terminal_socket_path
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
 from forersi.workflow_runtimes.loader import (
     archive_prior_session_workflow,
@@ -1631,75 +1631,109 @@ class WorkflowRunner:
         stop_request: Path,
     ) -> WorkflowState:
         """Run `self.workflow.run` while monitoring cooperative stops, record ownership, and terminal liveness."""
-        terminal_socket = (
-            user_state_dir() / "sessions" / self.workflow.terminal_session_name / "herdr.sock"
-        )
+        terminal_socket = terminal_socket_path(self.workflow.terminal_session_name)
         had_terminal_socket = bool(workspace_id) and terminal_socket.exists()
+        self.workflow._expected_terminal_socket = terminal_socket if had_terminal_socket else None
         host_pid = process.pid
+        workflow = asyncio.create_task(self.workflow.run(workspace_id))
+        workflow_cancel_sent = False
 
-        async with asyncio.TaskGroup() as tasks:
-            workflow = tasks.create_task(self.workflow.run(workspace_id))
+        def cancel_workflow_once() -> None:
+            nonlocal workflow_cancel_sent
+            if not workflow_cancel_sent:
+                workflow_cancel_sent = True
+                if not workflow.done():
+                    workflow.cancel()
 
-            async def watch_host_lifecycle() -> None:
-                ownership_deadline = monotonic() + 2.0
-                while True:
-                    await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
-                    if stop_request.is_file():
-                        self.workflow.mark_host_cancelled()
-                        if not workflow.cancelling():
-                            workflow.cancel()
-                        return
-                    now = monotonic()
-                    if now < ownership_deadline:
-                        continue
-                    ownership_deadline = now + 2.0
-                    if not self.owns_session_record(host_pid):
-                        logger.warning(
-                            "Session record {} disappeared or was superseded; stopping orphaned host {}.",
-                            self.record_path,
-                            host_pid,
-                        )
-                        self.workflow.storage_abandoned = True
-                        self.workflow.shutting_down = True
-                        if not workflow.cancelling():
-                            workflow.cancel()
-                        return
-                    if had_terminal_socket and not terminal_socket.exists():
-                        logger.warning(
-                            "Terminal socket {} disappeared; stopping workflow host {} for session {!r}.",
-                            terminal_socket,
-                            host_pid,
-                            self.session_name,
-                        )
-                        self.workflow.mark_host_cancelled()
-                        if not workflow.cancelling():
-                            workflow.cancel()
-                        return
-                    with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
-                        await self.workflow.poll_operator_chat_lifecycle()
+        async def watch_host_lifecycle() -> None:
+            ownership_deadline = monotonic() + 2.0
+            while True:
+                await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+                if stop_request.is_file():
+                    self.workflow.mark_host_cancelled()
+                    cancel_workflow_once()
+                    return
+                if had_terminal_socket and not terminal_socket.exists():
+                    logger.warning(
+                        "Terminal socket {} disappeared; stopping workflow host {} for session {!r}.",
+                        terminal_socket,
+                        host_pid,
+                        self.session_name,
+                    )
+                    self.workflow.mark_host_cancelled()
+                    cancel_workflow_once()
+                    return
+                now = monotonic()
+                if now < ownership_deadline:
+                    continue
+                ownership_deadline = now + 2.0
+                if not self.owns_session_record(host_pid):
+                    logger.warning(
+                        "Session record {} disappeared or was superseded; stopping orphaned host {}.",
+                        self.record_path,
+                        host_pid,
+                    )
+                    self.workflow.storage_abandoned = True
+                    self.workflow.shutting_down = True
+                    cancel_workflow_once()
+                    return
+                with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
+                    await self.workflow.poll_operator_chat_lifecycle()
 
-            watcher = tasks.create_task(watch_host_lifecycle())
-            try:
-                await asyncio.wait((workflow,))
-            except asyncio.CancelledError:
-                workflow_failed_on_its_own = (
-                    workflow.done()
-                    and not workflow.cancelled()
-                    and workflow.exception() is not None
-                )
-                current_task = asyncio.current_task()
-                if stop_request.is_file() or (
+        watcher = asyncio.create_task(watch_host_lifecycle())
+        outer_cancelled = False
+        try:
+            await asyncio.wait((workflow,))
+        except asyncio.CancelledError:
+            outer_cancelled = True
+            workflow_failed_on_its_own = (
+                workflow.done() and not workflow.cancelled() and workflow.exception() is not None
+            )
+            current_task = asyncio.current_task()
+            if (
+                self.workflow.is_operator_host_stopping()
+                or stop_request.is_file()
+                or (
                     not workflow_failed_on_its_own
                     and current_task is not None
                     and current_task.cancelling() > 0
-                ):
-                    self.workflow.mark_host_cancelled()
-                if not workflow.done() and not workflow.cancelling():
-                    workflow.cancel()
-                raise
-            finally:
+                )
+            ):
+                self.workflow.mark_host_cancelled()
+            cancel_workflow_once()
+            raise
+        finally:
+            if not watcher.done():
                 watcher.cancel()
-        if workflow.cancelled() or stop_request.is_file():
+            # Invariant: drain `workflow` and `watcher` via `asyncio.wait` without re-cancelling
+            # `workflow`, so `BaseWorkflow.run()`'s `finally:` (`close_members` and
+            # `after_run_teardown` `report.md` publication) always completes even when `SIGTERM`
+            # or parent task cancellation arrives milliseconds after `.stop-<pid>`.
+            while not workflow.done() or not watcher.done():
+                pending = tuple(task for task in (workflow, watcher) if not task.done())
+                if not pending:
+                    break
+                try:
+                    await asyncio.wait(pending)
+                except asyncio.CancelledError:
+                    outer_cancelled = True
+                    if self.workflow.is_operator_host_stopping() or stop_request.is_file():
+                        self.workflow.mark_host_cancelled()
+                    cancel_workflow_once()
+            self.workflow._expected_terminal_socket = None
+
+        if outer_cancelled:
+            raise asyncio.CancelledError()
+        if workflow.cancelled():
+            if not self.workflow.storage_abandoned:
+                self.workflow.mark_host_cancelled()
+            return WorkflowState.STOPPED
+        if (workflow_error := workflow.exception()) is not None:
+            if self.workflow.is_operator_host_stopping() or stop_request.is_file():
+                self.workflow.mark_host_cancelled()
+                return WorkflowState.STOPPED
+            raise workflow_error
+        if self.workflow.is_operator_host_stopping() or stop_request.is_file():
             self.workflow.mark_host_cancelled()
             return WorkflowState.STOPPED
         return workflow.result()
