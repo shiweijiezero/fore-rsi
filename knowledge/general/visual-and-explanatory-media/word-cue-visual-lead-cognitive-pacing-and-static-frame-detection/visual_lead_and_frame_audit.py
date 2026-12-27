@@ -103,18 +103,33 @@ class MotionAuditReport:
 
 
 def extract_cues_and_clean_text(marked_text: str) -> tuple[str, dict[str, int]]:
-    """Strip inline `[cue_name]` tags before TTS synthesis and map each cue to clean char offset."""
+    """Strip inline `[cue_name]` tags before TTS synthesis and map each cue to clean char offset.
+
+    Collapses duplicate horizontal spaces (`' '` / `'\\t'`) created at tag splice boundaries so
+    spaced prose such as `'Observe how [refract] the ray bends'` cleans to `'Observe how the ray bends'`.
+    """
     cues: dict[str, int] = {}
     clean_parts: list[str] = []
     clean_len = 0
     cursor = 0
+    after_tag = False
     for match in _CUE_TAG_RE.finditer(marked_text):
-        prefix = marked_text[cursor : match.start()]
-        clean_parts.append(prefix)
-        clean_len += len(prefix)
+        segment = marked_text[cursor : match.start()]
+        if after_tag and clean_parts and clean_parts[-1].endswith((" ", "\t")):
+            segment = segment.lstrip(" \t")
+        if segment:
+            clean_parts.append(segment)
+            clean_len += len(segment)
         cues.setdefault(match.group(1), clean_len)
         cursor = match.end()
-    clean_parts.append(marked_text[cursor:])
+        after_tag = True
+
+    tail = marked_text[cursor:]
+    if after_tag and clean_parts and clean_parts[-1].endswith((" ", "\t")):
+        tail = tail.lstrip(" \t")
+    if tail:
+        clean_parts.append(tail)
+
     raw_clean = "".join(clean_parts)
     leading_ws = len(raw_clean) - len(raw_clean.lstrip())
     stripped_clean = raw_clean.strip()
@@ -262,18 +277,19 @@ def plan_motion_sample_frames(
     fps: int = 30,
     max_freeze_seconds: float = 3.0,
 ) -> tuple[int, ...]:
-    """Build a strictly ascending frame schedule subdividing long gaps to `<= max_freeze_seconds / 3`.
+    """Build a strictly ascending frame schedule subdividing gaps to `<= max_freeze_seconds / 10`.
 
-    Anchors every beat's `(15%, 70%, 92%)` checkpoints (plus clip start/end when leading or trailing
-    margins exceed `max_gap_frames`) and subdivides any wider interval evenly so multi-second
-    `enter-and-freeze` plateaus cannot hide inside long `15% -> 70%` or cross-beat windows.
+    Unconditionally anchors clip start `min_start`, clip end `max_end - 1`, and every beat's
+    `(15%, 70%, 92%)` checkpoints, then subdivides any wider interval evenly (`<= 9` frames or
+    `0.30 s` at `30 fps` for a `3.0 s` cap) so multi-second `enter-and-freeze` plateaus cannot
+    hide inside leading/trailing margins or `15% -> 70%` windows.
     """
     if not beat_intervals:
         raise ValueError("Provide at least one beat `(start_frame, duration_in_frames)` interval.")
     if fps <= 0 or max_freeze_seconds <= 0.0:
         raise ValueError("Require fps > 0 and max_freeze_seconds > 0.")
 
-    max_gap_frames = max(1, int((max_freeze_seconds * fps) / 3.0))
+    max_gap_frames = max(1, int((max_freeze_seconds * fps) / 10.0))
     raw_anchors: set[int] = set()
     min_start = beat_intervals[0][0]
     max_end = 0
@@ -283,11 +299,9 @@ def plan_motion_sample_frames(
         min_start = min(min_start, start_f)
         max_end = max(max_end, start_f + dur_f)
 
+    raw_anchors.add(min_start)
+    raw_anchors.add(max_end - 1)
     sorted_anchors = sorted(raw_anchors)
-    if sorted_anchors[0] - min_start > max_gap_frames:
-        sorted_anchors.insert(0, min_start)
-    if (max_end - 1) - sorted_anchors[-1] > max_gap_frames:
-        sorted_anchors.append(max_end - 1)
 
     densified: set[int] = set(sorted_anchors)
     for idx in range(len(sorted_anchors) - 1):
@@ -317,12 +331,13 @@ def audit_multi_frame_motion(
     max_freeze_seconds: float = 3.0,
     min_active_beat_seconds: float = 2.0,
 ) -> MotionAuditReport:
-    """Audit strictly sorted, gap-bounded beat frames and flag frozen 'fake video PPT' clips.
+    """Audit strictly sorted, boundary-anchored beat frames and flag frozen 'fake video PPT' clips.
 
-    For clips reaching `max_freeze_seconds`, rejects any continuous static sampled stretch exceeding
-    `max_freeze_seconds` (over the densified schedule from `plan_motion_sample_frames`) as well as
-    any multi-second beat (`>= min_active_beat_seconds`) whose `15% -> 70%` active window lacks
-    stage evolution (`< static_diff_threshold`), while permitting `70% -> 92%` breathing holds.
+    For clips reaching `max_freeze_seconds`, rejects any scale-invariant static window (where both
+    adjacent steps and cumulative drift from the window anchor stay `< static_diff_threshold`)
+    whose discrete upper-bound span exceeds `max_freeze_seconds`, any multi-second beat (`>=
+    min_active_beat_seconds`) lacking `15% -> 70%` evolution, or clips with `< ceil(B / 2)` moving
+    beats (catching short-beat jump-cut static PPT decks), while permitting `<= 1.5 s` holds.
     """
     if not beat_intervals:
         raise ValueError("Provide at least one beat `(start_frame, duration_in_frames)` interval.")
@@ -351,29 +366,61 @@ def audit_multi_frame_motion(
         elif (dur_f / float(fps)) >= min_active_beat_seconds:
             stalled_multi_second_beats += 1
 
-    diffs: list[float] = []
-    max_freeze_frames = 0
-    freeze_anchor_frame = dedup_frames[0]
-    for idx in range(len(dedup_frames) - 1):
-        fa, fb = dedup_frames[idx], dedup_frames[idx + 1]
-        step_diff = mean_normalized_frame_diff(
-            stage_rasters_by_frame[fa], stage_rasters_by_frame[fb]
+    diffs = [
+        mean_normalized_frame_diff(
+            stage_rasters_by_frame[dedup_frames[idx]],
+            stage_rasters_by_frame[dedup_frames[idx + 1]],
         )
-        diffs.append(step_diff)
-        if step_diff < static_diff_threshold:
-            max_freeze_frames = max(max_freeze_frames, fb - freeze_anchor_frame)
-        else:
-            freeze_anchor_frame = fb
+        for idx in range(len(dedup_frames) - 1)
+    ]
+
+    max_freeze_frames = 0
+    max_upper_freeze_frames = 0
+    start_idx = 0
+    n_samples = len(dedup_frames)
+    while start_idx < n_samples - 1:
+        end_idx = start_idx
+        anchor_raster = stage_rasters_by_frame[dedup_frames[start_idx]]
+        hit_step_jump = False
+        while end_idx + 1 < n_samples:
+            if diffs[end_idx] >= static_diff_threshold:
+                hit_step_jump = True
+                break
+            drift = (
+                diffs[start_idx]
+                if (end_idx == start_idx)
+                else mean_normalized_frame_diff(
+                    anchor_raster, stage_rasters_by_frame[dedup_frames[end_idx + 1]]
+                )
+            )
+            if drift >= static_diff_threshold:
+                break
+            end_idx += 1
+
+        if end_idx > start_idx:
+            max_freeze_frames = max(
+                max_freeze_frames, dedup_frames[end_idx] - dedup_frames[start_idx]
+            )
+            f_prev = dedup_frames[start_idx - 1] + 1 if start_idx > 0 else dedup_frames[0]
+            f_next = (
+                dedup_frames[end_idx + 1] - 1 if (end_idx + 1) < n_samples else dedup_frames[-1]
+            )
+            max_upper_freeze_frames = max(max_upper_freeze_frames, f_next - f_prev)
+
+        start_idx = (end_idx + 1) if hit_step_jump else (start_idx + 1)
 
     max_diff = max(diffs) if diffs else 0.0
     max_freeze_duration_s = max_freeze_frames / float(fps)
+    max_upper_freeze_s = max_upper_freeze_frames / float(fps)
     clip_seconds = (max_end_frame - min_start_frame) / float(fps)
+    min_active_beats = max(1, (len(beat_intervals) + 1) // 2)
 
     is_genuine = True
     if clip_seconds >= max_freeze_seconds and (
         max_diff < static_diff_threshold
-        or max_freeze_duration_s > max_freeze_seconds
+        or max_upper_freeze_s > max_freeze_seconds
         or stalled_multi_second_beats > 0
+        or active_moving < min_active_beats
     ):
         is_genuine = False
 

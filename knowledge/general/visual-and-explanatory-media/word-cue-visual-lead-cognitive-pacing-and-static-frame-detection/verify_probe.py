@@ -22,13 +22,17 @@ from visual_lead_and_frame_audit import (
 def _render_synthetic_ray_raster(
     progress: float, width: int = 64, height: int = 36
 ) -> tuple[int, ...]:
-    """Generate a deterministic 8-bit grayscale raster with a moving refracted ray locus."""
+    """Generate a deterministic 8-bit grayscale raster with a moving refracted ray and 3x3 focal head."""
     pixels = [248] * (width * height)
     tip_x = int(12 + 44 * min(1.0, max(0.0, progress)))
+    tip_y = min(height - 3, max(2, int(8 + 0.45 * (tip_x - 10))))
     for x in range(10, tip_x + 1):
         y = min(height - 2, max(1, int(8 + 0.45 * (x - 10))))
         pixels[y * width + x] = 32
         pixels[(y + 1) * width + x] = 64
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            pixels[(tip_y + dy) * width + (tip_x + dx)] = 20
     return tuple(pixels)
 
 
@@ -96,6 +100,25 @@ def run_probe() -> None:
     assert pause_audio["tail_cue"] == 1000 + 2780
     assert pause_frames["tail_cue"] == round(((3780 - 150) / 1000.0) * 30)
 
+    # Space-delimited English script collapses tag-splice double spaces for clean subtitles and multi-word phrase alignment.
+    en_script = "Observe how [refract] the ray bends"
+    en_clean, en_offsets = extract_cues_and_clean_text(en_script)
+    assert en_clean == "Observe how the ray bends"
+    assert en_clean[en_offsets["refract"] : en_offsets["refract"] + 3] == "the"
+    en_phrase_resolved = resolve_beat_cues_and_lead_frames(
+        en_script,
+        beat_start_ms=0,
+        beat_duration_ms=2000,
+        fps=30,
+        visual_lead_ms=150,
+        alignments=(
+            WordAlignment("Observe", 50, 450),
+            WordAlignment("how the", 450, 1100),
+            WordAlignment("ray bends", 1100, 1850),
+        ),
+    )
+    assert 450 < dict(en_phrase_resolved.cue_audio_ms)["refract"] < 1100
+
     # Graceful fallback when backup TTS provider omits WordBoundary items.
     fallback_resolved = resolve_beat_cues_and_lead_frames(
         raw_script,
@@ -148,14 +171,15 @@ def run_probe() -> None:
     assert "redundant_on_stage_transcript_wall" in bad_pacing.violations
     assert "split_attention_concurrent_transients" in bad_pacing.violations
 
-    # 3. Tri-phase + gap-bounded frame sampling & static "fake video PPT" interception.
+    # 3. Tri-phase + boundary-anchored gap-bounded sampling & static "fake video PPT" interception.
     beats = ((0, 120), (120, 120))
     assert tri_phase_beat_frames(0, 120) == (18, 84, 110)
     assert tri_phase_beat_frames(120, 120) == (138, 204, 230)
     planned_samples = plan_motion_sample_frames(beats, fps=30, max_freeze_seconds=3.0)
+    assert planned_samples[0] == 0 and planned_samples[-1] == 239
     assert planned_samples == tuple(sorted(set(planned_samples)))
     assert all(
-        planned_samples[i + 1] - planned_samples[i] <= 30 for i in range(len(planned_samples) - 1)
+        planned_samples[i + 1] - planned_samples[i] <= 9 for i in range(len(planned_samples) - 1)
     )
 
     frozen_raster = _render_synthetic_ray_raster(0.5)
@@ -165,8 +189,8 @@ def run_probe() -> None:
     assert frozen_audit.max_diff == 0.0
 
     def _healthy_two_beat_progress(frame: int) -> float:
-        # Beat 1 (0..120): evolves 0..84 (0.05 -> 0.62), then holds 84..119 for breathing window.
-        # Beat 2 (120..240): evolves 120..204 (0.62 -> 1.00), then holds 204..239 for breathing window.
+        # Beat 1 (0..120): evolves 0..84 (0.05 -> 0.62), then holds 84..119 (1.17s <= 1.5s breathing hold).
+        # Beat 2 (120..240): evolves 120..204 (0.62 -> 1.00), then holds 204..239 (1.17s <= 1.5s breathing hold).
         if frame < 84:
             return 0.05 + 0.57 * (frame / 84.0)
         if frame < 120:
@@ -181,7 +205,7 @@ def run_probe() -> None:
     evolving_audit = audit_multi_frame_motion(beats, evolving_map, fps=30)
     assert evolving_audit.is_genuine_motion
     assert evolving_audit.active_beat_transitions_moving == 2
-    assert evolving_audit.max_freeze_duration_s < 1.0
+    assert evolving_audit.max_freeze_duration_s <= 1.5
 
     # Unsorted beat_intervals input must yield identical chronologically sorted frames and freeze duration.
     partial_freeze_beats = ((0, 120), (120, 150))
@@ -199,8 +223,19 @@ def run_probe() -> None:
     assert partial_freeze_audit.max_freeze_duration_s > 5.0
     assert unsorted_freeze_audit == partial_freeze_audit
 
-    # Long 10-second `enter-and-freeze` mutant: animates during 0..1.8s (frames 0..54), then sits
-    # motionless across 1.8..10.0s (8.2s freeze). Gap-bounded sampling catches it cleanly.
+    # Standard 4.0-second single-beat `enter-and-freeze` mutant: moves only during frames 0..19 (0.67s),
+    # then freezes across frames 20..119 (100 frames = 3.33s > 3.0s). Must be rejected!
+    four_sec_beat = ((0, 120),)
+    four_sec_samples = plan_motion_sample_frames(four_sec_beat, fps=30, max_freeze_seconds=3.0)
+    four_sec_freeze_map = {
+        f: _render_synthetic_ray_raster(min(1.0, f / 19.0)) for f in four_sec_samples
+    }
+    four_sec_freeze_audit = audit_multi_frame_motion(four_sec_beat, four_sec_freeze_map, fps=30)
+    assert not four_sec_freeze_audit.is_genuine_motion
+    assert four_sec_freeze_audit.max_freeze_duration_s > 3.0
+
+    # Long 10-second `enter-and-freeze` mutants: (a) 1.8..10.0s freeze (8.2s), (b) mid-beat 46..182 freeze
+    # (4.57s) followed by late motion, and (c) tail 184..299 freeze (3.87s). All three must be rejected!
     long_beat = ((0, 300),)
     long_samples = plan_motion_sample_frames(long_beat, fps=30, max_freeze_seconds=3.0)
     long_enter_freeze_map = {
@@ -208,7 +243,20 @@ def run_probe() -> None:
     }
     long_enter_freeze_audit = audit_multi_frame_motion(long_beat, long_enter_freeze_map, fps=30)
     assert not long_enter_freeze_audit.is_genuine_motion
-    assert long_enter_freeze_audit.max_freeze_duration_s > 6.0
+    assert long_enter_freeze_audit.max_freeze_duration_s > 7.5
+
+    mid_freeze_map = {
+        f: _render_synthetic_ray_raster(
+            0.45 * (f / 45.0)
+            if f <= 45
+            else (0.45 if f <= 182 else 0.45 + 0.55 * ((f - 182) / 117.0))
+        )
+        for f in long_samples
+    }
+    assert not audit_multi_frame_motion(long_beat, mid_freeze_map, fps=30).is_genuine_motion
+
+    tail_freeze_map = {f: _render_synthetic_ray_raster(min(1.0, f / 183.0)) for f in long_samples}
+    assert not audit_multi_frame_motion(long_beat, tail_freeze_map, fps=30).is_genuine_motion
 
     # Cross-beat `enter-and-freeze` mutant: freezes from frame 20 (0.67s) to frame 139 (4.63s, 3.97s > 3.0s).
     cross_beat_freeze_map = {
@@ -221,9 +269,10 @@ def run_probe() -> None:
     }
     cross_beat_audit = audit_multi_frame_motion(beats, cross_beat_freeze_map, fps=30)
     assert not cross_beat_audit.is_genuine_motion
-    assert cross_beat_audit.max_freeze_duration_s > 3.0
+    assert cross_beat_audit.max_freeze_duration_s > 3.5
 
-    # Jump-cut PPT slide mutant: hard cut between two completely motionless 3.5-second slides must also fail.
+    # Jump-cut PPT slide mutants: both two 3.5-second static slides AND four short 1.8-second static slides
+    # (`active_beat_transitions_moving == 0`) must be rejected.
     jump_cut_beats = ((0, 105), (105, 105))
     slide_a = _render_synthetic_ray_raster(0.25)
     slide_b = _render_synthetic_ray_raster(0.85)
@@ -233,6 +282,15 @@ def run_probe() -> None:
     }
     jump_cut_audit = audit_multi_frame_motion(jump_cut_beats, jump_cut_map, fps=30)
     assert not jump_cut_audit.is_genuine_motion
+
+    short_ppt_beats = ((0, 54), (54, 54), (108, 54), (162, 54))
+    short_slides = tuple(_render_synthetic_ray_raster(p) for p in (0.15, 0.40, 0.68, 0.95))
+    short_ppt_map = {
+        f: short_slides[min(3, f // 54)] for f in plan_motion_sample_frames(short_ppt_beats, fps=30)
+    }
+    short_ppt_audit = audit_multi_frame_motion(short_ppt_beats, short_ppt_map, fps=30)
+    assert short_ppt_audit.active_beat_transitions_moving == 0
+    assert not short_ppt_audit.is_genuine_motion
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     assert elapsed_ms < 1000.0

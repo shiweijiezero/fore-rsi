@@ -19,6 +19,7 @@ from choreography_and_layout import (
     compute_track_arc_lift_px,
     exponential_decay_step,
     perceptual_camera_zoom,
+    resolve_morph_track_arc_lifts,
     staggered_arc_morph_state,
 )
 
@@ -217,6 +218,93 @@ def run_probe() -> None:
         assert swap_audit.is_collision_free, (
             f"Counter-moving swap collided at p={p:.3f}: {swap_audit}"
         )
+
+    # 6. Cross-row fraction extractions & interior 2D diagonal crossings (convex endpoint bounds):
+    # (a) Numerator extraction `(c * a) / d -> a * (c / d)` moving down-left `(475, 175) -> (300, 225)`
+    #     must arc UPWARD (`+lift > 0`) despite `dx < 0`, because `u=0` starts above the fraction body.
+    # (b) Denominator extraction `(390, 275) -> (500, 225)` must arc DOWNWARD (`-lift < 0`) despite `dx > 0`.
+    # (c) Moving up-left into numerator `(500, 225) -> (390, 175)` must arc UPWARD (`+lift > 0`).
+    # (d) Interior 2D diagonal crossing `(330, 175) -> (470, 275)` across `(400, 225)` clears the full
+    #     horizontal overlap interval `[u_x0, u_x1]` with zero pairwise overlap across all 201 steps.
+    num_extract_tracks = resolve_morph_track_arc_lifts(
+        (
+            MorphTermTrack("frac", "conserved", (400.0, 225.0), (400.0, 225.0), (120.0, 30.0)),
+            MorphTermTrack("a", "conserved", (475.0, 175.0), (300.0, 225.0), (34.0, 30.0)),
+        )
+    )
+    assert num_extract_tracks[1].arc_lift_px > 80.0
+
+    den_extract_tracks = resolve_morph_track_arc_lifts(
+        (
+            MorphTermTrack("frac", "conserved", (360.0, 225.0), (360.0, 225.0), (120.0, 30.0)),
+            MorphTermTrack("a", "conserved", (390.0, 275.0), (500.0, 225.0), (34.0, 30.0)),
+        )
+    )
+    assert den_extract_tracks[1].arc_lift_px < -5.0
+
+    into_num_tracks = resolve_morph_track_arc_lifts(
+        (
+            MorphTermTrack("frac", "conserved", (360.0, 225.0), (360.0, 225.0), (120.0, 30.0)),
+            MorphTermTrack("a", "conserved", (500.0, 225.0), (390.0, 175.0), (34.0, 30.0)),
+        )
+    )
+    assert into_num_tracks[1].arc_lift_px > 5.0
+
+    diag_cross_tracks = resolve_morph_track_arc_lifts(
+        (
+            MorphTermTrack("obs", "conserved", (400.0, 225.0), (400.0, 225.0), (80.0, 30.0)),
+            MorphTermTrack("a", "conserved", (330.0, 175.0), (470.0, 275.0), (30.0, 30.0)),
+        ),
+        stage_height=900.0,
+    )
+    for step in range(201):
+        p = step / 200.0
+        for case_tracks in (num_extract_tracks, den_extract_tracks, into_num_tracks):
+            rep = audit_stage_layout(staggered_arc_morph_state(case_tracks, p, staggered=True))
+            assert rep.is_collision_free, f"Cross-row fraction morph collided at p={p:.3f}: {rep}"
+        diag_rep = audit_stage_layout(
+            staggered_arc_morph_state(diag_cross_tracks, p, staggered=True), stage_height=900.0
+        )
+        assert diag_rep.is_collision_free, f"Diagonal 2D crossing collided at p={p:.3f}: {diag_rep}"
+
+    # 7. Topologically infeasible full-width vertical crossing (`u_x in [0, 1]` from top to bottom)
+    # must raise `ValueError` rather than silently returning a colliding trajectory.
+    infeasible_vertical_tracks = (
+        MorphTermTrack("frac_box", "conserved", (400.0, 225.0), (400.0, 225.0), (120.0, 30.0)),
+        MorphTermTrack("a", "conserved", (350.0, 165.0), (450.0, 285.0), (34.0, 30.0)),
+    )
+    raised_infeasible = False
+    try:
+        compute_track_arc_lift_px("a", infeasible_vertical_tracks)
+    except ValueError:
+        raised_infeasible = True
+    assert raised_infeasible, "Expected ValueError on topologically infeasible full-width crossing"
+
+    # 8. Same-direction multi-track overtaking (`a: 260 -> 500` overtakes `b: 330 -> 430` across `eq: 380`):
+    # Both parallel `compute_track_arc_lift_px` and batch `resolve_morph_track_arc_lifts` route `a` and `b`
+    # into non-colliding lanes across all 201 steps.
+    raw_overtake = (
+        MorphTermTrack("a", "conserved", (260.0, 225.0), (500.0, 225.0), (34.0, 32.0)),
+        MorphTermTrack("b", "conserved", (330.0, 225.0), (430.0, 225.0), (34.0, 32.0)),
+        MorphTermTrack("eq", "conserved", (380.0, 225.0), (380.0, 225.0), (28.0, 28.0)),
+    )
+    overtake_batch = resolve_morph_track_arc_lifts(raw_overtake, gutter_px=4.0)
+    overtake_parallel = tuple(
+        MorphTermTrack(
+            t.key,
+            t.role,
+            t.start_center,
+            t.end_center,
+            t.size,
+            arc_lift_px=compute_track_arc_lift_px(t.key, raw_overtake, gutter_px=4.0),
+        )
+        for t in raw_overtake
+    )
+    assert overtake_batch == overtake_parallel
+    for step in range(201):
+        p = step / 200.0
+        ov_audit = audit_stage_layout(staggered_arc_morph_state(overtake_batch, p, staggered=True))
+        assert ov_audit.is_collision_free, f"Overtaking tracks collided at p={p:.3f}: {ov_audit}"
 
     clipped_box = BoundingBox2D("clipped_caption", left=12.0, top=200.0, right=140.0, bottom=230.0)
     margin_audit = audit_stage_layout((clipped_box,))
