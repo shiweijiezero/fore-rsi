@@ -90,10 +90,15 @@ class AttachedKnowledgeLiveSidecar:
         self.closing = False
         self._closing_event = asyncio.Event()
 
-    def _is_stopping(self) -> bool:
+    def _is_stopping(self, *, allow_natural_completion: bool = False) -> bool:
         """Return `True` when this sidecar or `self.parent` is shutting down or stopping."""
         return (
-            self.closing or self._closing_event.is_set() or is_attached_parent_stopping(self.parent)
+            self.closing
+            or self._closing_event.is_set()
+            or is_attached_parent_stopping(
+                self.parent,
+                allow_natural_completion=allow_natural_completion,
+            )
         )
 
     def notify_progress(self) -> None:
@@ -144,7 +149,7 @@ class AttachedKnowledgeLiveSidecar:
     def _parent_blocked_by_budget_quota_or_stop(self) -> bool:
         """Return `True` when `parent` is stopping on operator pause/stop, quota exhaustion, or budget/deadline caps."""
         if (
-            self._is_stopping()
+            self._is_stopping(allow_natural_completion=True)
             or self.parent.operator_pause_reason is not None
             or self.parent.stop_reason is not None
         ):
@@ -304,7 +309,9 @@ class AttachedKnowledgeLiveSidecar:
                         reason="Knowledge role disabled on parent session"
                     )
                 return False
-            sub_wf = await self._ensure_started()
+            sub_wf = await self._ensure_started(
+                allow_natural_completion=not allow_proactive_scouting
+            )
             if sub_wf is None:
                 return False
             if allow_proactive_scouting and self._pending_scout_focuses:
@@ -516,14 +523,16 @@ class AttachedKnowledgeLiveSidecar:
         self.closing = True
         self._closing_event.set()
         self.wake_event.set()
-        await stop_attached_subworkflow_task(
-            self.subworkflow,
-            self.runner_task,
-            reason="Parent session closing",
-            completed=completed,
-        )
-        self.runner_task = None
-        self.subworkflow = None
+        try:
+            await stop_attached_subworkflow_task(
+                self.subworkflow,
+                self.runner_task,
+                reason="Parent session closing",
+                completed=completed,
+            )
+        finally:
+            self.runner_task = None
+            self.subworkflow = None
 
     async def _stop_and_reclaim_if_disabled(self, *, reason: str) -> None:
         """Stop the attached `SidecarKnowledgeLiveWorkflow` when disabled and reclaim empty shells."""
@@ -546,11 +555,17 @@ class AttachedKnowledgeLiveSidecar:
                 ),
             )
 
-    async def _ensure_started(self) -> SidecarKnowledgeLiveWorkflow | None:
+    async def _ensure_started(
+        self,
+        *,
+        allow_natural_completion: bool = False,
+    ) -> SidecarKnowledgeLiveWorkflow | None:
         """Start `<session>/subworkflows/sidecar-knowledge-live/` at 0 LLM tokens when enabled."""
         async with self._start_lock:
             revision = self.parent.task.current_task
-            if revision is None or self._is_stopping():
+            if revision is None or self._is_stopping(
+                allow_natural_completion=allow_natural_completion
+            ):
                 return None
             if (
                 self.subworkflow is not None
@@ -601,13 +616,18 @@ class AttachedKnowledgeLiveSidecar:
                     ready_event=ready_event,
                     closing_event=self._closing_event,
                     subworkflow_getter=lambda: self.subworkflow,
+                    allow_natural_completion=allow_natural_completion,
                 )
             except asyncio.CancelledError:
                 if self.runner_task is runner_task:
                     self.runner_task = None
                     self.subworkflow = None
                 current = asyncio.current_task()
-                if current is not None and current.cancelling() == 0 and self._is_stopping():
+                if (
+                    current is not None
+                    and current.cancelling() == 0
+                    and self._is_stopping(allow_natural_completion=allow_natural_completion)
+                ):
                     return None
                 raise
             except BaseException:

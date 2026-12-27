@@ -69,6 +69,11 @@ class _AttachedSubworkflowTaskStore(Protocol):
         """Return `True` once a terminal or budget `TaskStop` has latched."""
         ...
 
+    @property
+    def recorded_stop(self) -> Any:
+        """Return the persisted `TaskStop` record on the parent session, if any."""
+        ...
+
     def wait_for_stop(self) -> Coroutine[Any, Any, Any]:
         """Suspend until a `TaskStop` is recorded or task intake closes."""
         ...
@@ -439,14 +444,21 @@ async def reclaim_disabled_subworkflow_if_empty(
     return True
 
 
-def is_attached_parent_stopping(parent: _AttachedSubworkflowParent) -> bool:
+def is_attached_parent_stopping(
+    parent: _AttachedSubworkflowParent,
+    *,
+    allow_natural_completion: bool = False,
+) -> bool:
     """Return `True` when `parent` is shutting down, host-stopping, or stopping on `Task` / UI signal."""
-    return bool(
-        parent.shutting_down
-        or parent.is_operator_host_stopping()
-        or parent.stop_requested.is_set()
-        or parent.task.should_stop
-    )
+    if parent.shutting_down or parent.is_operator_host_stopping() or parent.stop_requested.is_set():
+        return True
+    if not parent.task.should_stop:
+        return False
+    if allow_natural_completion:
+        recorded = parent.task.recorded_stop
+        if recorded is not None and getattr(recorded, "cause", None) == "condition":
+            return False
+    return True
 
 
 async def stop_attached_subworkflow_task(
@@ -481,7 +493,7 @@ async def stop_attached_subworkflow_task(
     initial_cancelling = current.cancelling() if current is not None else 0
     caller_cancelling = initial_cancelling > 0
     caller_cancelled_during_stop = False
-    if (completed or (not caller_cancelling and not host_stopping)) and timeout_seconds > 0.0:
+    if not caller_cancelling and not host_stopping and timeout_seconds > 0.0:
         try:
             await asyncio.wait_for(
                 asyncio.shield(runner_task) if completed else runner_task,
@@ -516,6 +528,7 @@ async def await_attached_subworkflow_startup[SubworkflowT: _AttachedResidentSubw
     closing_event: asyncio.Event,
     subworkflow_getter: Callable[[], SubworkflowT | None],
     timeout_seconds: float = _ATTACHED_SUBWORKFLOW_STARTUP_TIMEOUT_SECONDS,
+    allow_natural_completion: bool = False,
 ) -> SubworkflowT:
     """Await `ready_event` event-driven against parent/sidecar stop signals with lexical cleanup.
 
@@ -531,7 +544,10 @@ async def await_attached_subworkflow_startup[SubworkflowT: _AttachedResidentSubw
     """
 
     def _controller_or_parent_stopping() -> bool:
-        if closing_event.is_set() or is_attached_parent_stopping(parent):
+        if closing_event.is_set() or is_attached_parent_stopping(
+            parent,
+            allow_natural_completion=allow_natural_completion,
+        ):
             return True
         sub_wf = subworkflow_getter()
         return bool(sub_wf is not None and sub_wf.attached_close_event.is_set())
@@ -547,8 +563,14 @@ async def await_attached_subworkflow_startup[SubworkflowT: _AttachedResidentSubw
     ready_wait = asyncio.create_task(ready_event.wait())
     close_wait = asyncio.create_task(closing_event.wait())
     parent_stop_wait = asyncio.create_task(parent.stop_requested.wait())
-    task_stop_wait = asyncio.create_task(parent.task.wait_for_stop())
-    signal_waiters = (ready_wait, close_wait, parent_stop_wait, task_stop_wait)
+    signal_waiters: list[asyncio.Task[Any]] = [ready_wait, close_wait, parent_stop_wait]
+    recorded = parent.task.recorded_stop
+    if not (
+        allow_natural_completion
+        and recorded is not None
+        and getattr(recorded, "cause", None) == "condition"
+    ):
+        signal_waiters.append(asyncio.create_task(parent.task.wait_for_stop()))
     try:
         await asyncio.wait(
             {runner_task, *signal_waiters},

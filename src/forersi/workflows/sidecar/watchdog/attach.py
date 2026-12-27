@@ -14,6 +14,7 @@ from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
+from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.subworkflows import (
     is_attached_parent_stopping,
@@ -238,28 +239,24 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                         parent.task.wait_for_stop(),
                     )
         except asyncio.CancelledError:
-            if not run_task.done():
-                await stop_attached_subworkflow_task(
-                    mounted[0] if mounted else None,
-                    run_task,
-                    reason="Parent session stopping",
-                    completed=parent.is_concluding_as_completed(),
-                )
+            await stop_attached_subworkflow_task(
+                mounted[0] if mounted else None,
+                run_task,
+                reason="Parent session stopping",
+                completed=parent.is_concluding_as_completed(),
+            )
             raise
         finally:
             if callable(mark_running):
                 mark_running(running=False)
-            if not stop_watcher.done():
-                stop_watcher.cancel()
-            await asyncio.gather(stop_watcher, return_exceptions=True)
-            if not run_task.done():
-                await stop_attached_subworkflow_task(
-                    mounted[0] if mounted else None,
-                    run_task,
-                    reason="Parent session stopping",
-                    completed=parent.is_concluding_as_completed(),
-                    timeout_seconds=0.0,
-                )
+            await drain_tasks_uncancelled((stop_watcher,), cancel=True)
+            await stop_attached_subworkflow_task(
+                mounted[0] if mounted else None,
+                run_task,
+                reason="Parent session stopping",
+                completed=parent.is_concluding_as_completed(),
+                timeout_seconds=0.0,
+            )
 
 
 def build_watchdog_sidecar_submission(

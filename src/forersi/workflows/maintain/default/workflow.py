@@ -18,6 +18,10 @@ from forersi.agent_runtimes.usage_store import resolve_canonical_member_target
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
+from forersi.workflow_runtimes._run_settlement import (
+    drain_tasks_uncancelled,
+    run_teardown_sequence,
+)
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
@@ -123,29 +127,22 @@ class ForersiMaintainWorkflow(
             await run_maintenance_subflow(self, workspace_id)
         finally:
             active_exc = sys.exc_info()[1]
+            self._latch_lead_primary_exit(active_exc)
             concluding_completed = self.is_concluding_as_completed()
-            if active_exc is not None and not (
-                isinstance(active_exc, asyncio.CancelledError) and concluding_completed
-            ):
+            if active_exc is not None and not concluding_completed:
                 self.pausing_on_shutdown = True
-            await self.knowledge_live_sidecar.close(
-                completed=(
-                    active_exc is None
-                    and not self.task.should_stop
-                    and not self.stop_requested.is_set()
-                )
-                or concluding_completed
+            await run_teardown_sequence(
+                lambda: self.knowledge_live_sidecar.close(completed=concluding_completed),
+                lambda: drain_tasks_uncancelled((watchdog_task, knowledge_task), cancel=True),
             )
-            for bg_task in (watchdog_task, knowledge_task):
-                if not bg_task.done():
-                    bg_task.cancel()
-            await asyncio.gather(watchdog_task, knowledge_task, return_exceptions=True)
 
     async def close_workflow(self) -> None:
         """Wake and close attached `Watchdog` and `Knowledge` sidecars before releasing workflow resources."""
         self.watchdog_wake.set()
-        await self.knowledge_live_sidecar.close()
-        await super().close_workflow()
+        await run_teardown_sequence(
+            self.knowledge_live_sidecar.close,
+            super().close_workflow,
+        )
 
     # ------------------------------------------------------------------
     # Read-only directory, team-quota, compaction, and checkpoint-reset queries

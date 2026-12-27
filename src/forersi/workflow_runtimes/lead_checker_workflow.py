@@ -35,6 +35,10 @@ from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
+from forersi.workflow_runtimes._run_settlement import (
+    drain_tasks_uncancelled,
+    run_teardown_sequence,
+)
 from forersi.workflow_runtimes.agent_scheduler import (
     AgentAllocation,
     AllocationProfileTuple,
@@ -770,6 +774,7 @@ class LeadCheckerPoolWorkflow[
 
         lead_task = asyncio.create_task(self.run_lead_subflow(workspace_id))
         stop_task = asyncio.create_task(self.wait_for_terminal_stop())
+        primary_exc: BaseException | None = None
         try:
             done, _ = await asyncio.wait(
                 {lead_task, stop_task},
@@ -779,43 +784,41 @@ class LeadCheckerPoolWorkflow[
                 lead_error = lead_task.exception()
                 if lead_error is not None:
                     raise lead_error
+        except BaseException as exc:
+            primary_exc = exc
+            raise
         finally:
-            for background_task in (lead_task, stop_task):
-                if not background_task.done():
-                    background_task.cancel()
-            await asyncio.gather(lead_task, stop_task, return_exceptions=True)
-            await self.after_lead_subflow()
+            if (
+                (primary_exc is None or isinstance(primary_exc, asyncio.CancelledError))
+                and lead_task.done()
+                and not lead_task.cancelled()
+                and (lead_err := lead_task.exception()) is not None
+            ):
+                primary_exc = lead_err
+            self._latch_lead_primary_exit(primary_exc)
 
-        task_stop = self.task.recorded_stop
-        if (
-            self.operator_pause_reason is not None
-            or self.stop_requested.is_set()
-            or (task_stop is not None and not task_stop.is_natural_completion)
-        ):
-            self.report_outcome = (
-                task_stop.reason
-                if task_stop is not None
-                else (self.operator_pause_reason or self.report_outcome)
-            )
-            if task_stop is not None and not task_stop.is_budget_limit:
-                self.retire_active_candidates(task_stop.reason)
-                self.workgroups.clear_pending_inboxes()
-            self.save_checkpoint()
-            return WorkflowState.STOPPED
+            async def _finalize_lead_pool_state() -> None:
+                task_stop = self.task.recorded_stop
+                if self._run_settlement.is_completed:
+                    concluded_reason = (
+                        task_stop.reason if task_stop is not None else self.session_concluded_reason
+                    )
+                    self.retire_active_candidates(concluded_reason)
+                    self.workgroups.clear_pending_inboxes()
+                    self.save_checkpoint()
+                elif self._run_settlement.kind == "paused" and primary_exc is None:
+                    if task_stop is not None and not task_stop.is_budget_limit:
+                        self.retire_active_candidates(task_stop.reason)
+                        self.workgroups.clear_pending_inboxes()
+                    self.save_checkpoint()
 
-        concluded_reason = (
-            task_stop.reason if task_stop is not None else self.session_concluded_reason
-        )
-        if task_stop is not None:
-            self.report_outcome = (
-                f"{task_stop.reason}\n\n{task_stop.evidence}"
-                if task_stop.evidence
-                else task_stop.reason
+            await run_teardown_sequence(
+                lambda: drain_tasks_uncancelled((lead_task, stop_task), cancel=True),
+                self.after_lead_subflow,
+                _finalize_lead_pool_state,
             )
-        self.retire_active_candidates(concluded_reason)
-        self.workgroups.clear_pending_inboxes()
-        self.save_checkpoint()
-        return None
+
+        return None if self._run_settlement.is_completed else WorkflowState.STOPPED
 
     async def close_workflow(self) -> None:
         """Persist checkpoint, freeze the active task clock, and wake waiting monitors on shutdown."""
@@ -1959,11 +1962,50 @@ class LeadCheckerPoolWorkflow[
             self.stop_requested.wait(),
         )
 
+    def _latch_lead_primary_exit(self, active_exception: BaseException | None = None) -> None:
+        """Idempotently latch the `LeadCheckerPoolWorkflow` outcome before async sidecar teardown."""
+        if active_exception is not None:
+            self._run_settlement.latch_exception(self, active_exception)
+            return
+        task_stop = self.task.recorded_stop
+        if (
+            self.operator_pause_reason is not None
+            or self.stop_requested.is_set()
+            or (task_stop is not None and not task_stop.is_natural_completion)
+        ):
+            outcome_text = (
+                task_stop.reason
+                if task_stop is not None
+                else (self.operator_pause_reason or self.report_outcome)
+            )
+            self._run_settlement.latch_outcome(
+                self,
+                completed=False,
+                report_outcome=outcome_text,
+            )
+            return
+        outcome_text = (
+            (
+                f"{task_stop.reason}\n\n{task_stop.evidence}"
+                if task_stop.evidence
+                else task_stop.reason
+            )
+            if task_stop is not None
+            else self.report_outcome
+        )
+        self._run_settlement.latch_outcome(
+            self,
+            completed=True,
+            report_outcome=outcome_text,
+        )
+
     def is_concluding_as_completed(
         self,
         active_exception: BaseException | None = None,
     ) -> bool:
         """Return whether `LeadCheckerPoolWorkflow.run_workflow` is concluding naturally (`None`)."""
+        if self._run_settlement.is_latched:
+            return self._run_settlement.is_completed
         if (
             self.pausing_on_shutdown
             or active_exception is not None

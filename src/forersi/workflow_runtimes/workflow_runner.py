@@ -310,59 +310,29 @@ class WorkflowRunner:
                     on_started()
                 outcome = await self.run_supervised_workflow(workspace_id, process, stop_request)
         except BaseException as error:
-            settlement = self.workflow.primary_settlement
-            host_stopping = (
-                self.workflow.is_operator_host_stopping()
-                or isinstance(error, asyncio.CancelledError)
-                or stop_request.is_file()
+            final_state, swallow = self.workflow._run_settlement.resolve_exception_state(
+                self.workflow,
+                error,
+                stop_marker_exists=stop_request.is_file(),
             )
-            if host_stopping and settlement != "failed":
-                self.workflow.mark_host_cancelled()
-                if settlement is None:
-                    self.workflow.clear_collateral_host_stop_state()
             # Invariant: never recreate `runtime/workflow.json` if the session directory was deleted
             # or superseded by another host while this process was shutting down.
             if not self.workflow.storage_abandoned and self.record_path.is_file():
-                if self.workflow.standby and self.prior_state is not None:
-                    self.write_session_record(self.prior_state, None)
-                elif settlement == "completed" and host_stopping:
-                    self.write_session_record(WorkflowState.COMPLETED, process)
-                elif (settlement == "paused" and host_stopping) or (
-                    settlement is None and self.workflow.host_cancelled
-                ):
-                    self.write_session_record(WorkflowState.STOPPED, process)
-                else:
-                    self.write_session_record(WorkflowState.FAILED, process)
-            if settlement == "failed" or not (self.workflow.host_cancelled or host_stopping):
+                record_proc = None if self.workflow.standby else process
+                self.write_session_record(final_state, record_proc)
+            if not swallow:
                 raise
-            if isinstance(error, asyncio.CancelledError):
-                raise
-            current_task = asyncio.current_task()
-            if current_task is not None and current_task.cancelling() > 0:
-                raise asyncio.CancelledError() from None
-            if self.workflow.standby and self.prior_state is not None:
-                return self.prior_state
-            if settlement == "completed":
-                return WorkflowState.COMPLETED
-            return WorkflowState.STOPPED
+            return final_state
         else:
-            settlement = self.workflow.primary_settlement
-            if self.workflow.is_operator_host_stopping() or stop_request.is_file():
-                self.workflow.mark_host_cancelled()
-            if settlement == "completed" and not self.workflow.standby:
-                outcome = WorkflowState.COMPLETED
-            elif self.workflow.host_cancelled and not self.workflow.standby:
-                if settlement is None:
-                    self.workflow.clear_collateral_host_stop_state()
-                outcome = WorkflowState.STOPPED
-            can_persist = not self.workflow.storage_abandoned and self.record_path.is_file()
-            if self.workflow.standby and self.prior_state is not None:
-                if can_persist:
-                    self.write_session_record(self.prior_state, None)
-                return self.prior_state
-            if can_persist:
-                self.write_session_record(outcome, process)
-            return outcome
+            final_state = self.workflow._run_settlement.apply_before_persistence(
+                self.workflow,
+                fallback_outcome=outcome,
+                stop_marker_exists=stop_request.is_file(),
+            )
+            if not self.workflow.storage_abandoned and self.record_path.is_file():
+                record_proc = None if self.workflow.standby else process
+                self.write_session_record(final_state, record_proc)
+            return final_state
         finally:
             if (
                 not self.workflow.standby
@@ -1735,28 +1705,26 @@ class WorkflowRunner:
             self.workflow._expected_terminal_socket = None
 
         workflow_error = None if workflow.cancelled() else workflow.exception()
-        settlement = self.workflow.primary_settlement
-        if settlement == "failed" and workflow_error is not None:
+        if workflow_error is not None:
+            if (
+                not self.workflow._run_settlement.is_latched
+                and not outer_cancelled
+                and (self.workflow.is_operator_host_stopping() or stop_request.is_file())
+            ):
+                self.workflow.mark_host_cancelled()
+                return WorkflowState.STOPPED
             raise workflow_error
         if outer_cancelled:
             raise asyncio.CancelledError()
-        if settlement == "completed":
-            return WorkflowState.COMPLETED
-        if settlement == "paused":
-            return WorkflowState.STOPPED
         if workflow.cancelled():
             if not self.workflow.storage_abandoned:
                 self.workflow.mark_host_cancelled()
             return WorkflowState.STOPPED
-        if workflow_error is not None:
-            if self.workflow.is_operator_host_stopping() or stop_request.is_file():
-                self.workflow.mark_host_cancelled()
-                return WorkflowState.STOPPED
-            raise workflow_error
-        if self.workflow.is_operator_host_stopping() or stop_request.is_file():
-            self.workflow.mark_host_cancelled()
-            return WorkflowState.STOPPED
-        return workflow.result()
+        return self.workflow._run_settlement.apply_before_persistence(
+            self.workflow,
+            fallback_outcome=workflow.result(),
+            stop_marker_exists=stop_request.is_file(),
+        )
 
     def owns_session_record(self, host_pid: int) -> bool:
         """Return False if `self.record_path` was deleted or replaced by a different host PID."""
