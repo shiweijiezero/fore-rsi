@@ -355,13 +355,55 @@ def run_probe() -> None:
 
     long_80s_beats = tuple((i * 300, 300) for i in range(8))
     long_80s_samples = plan_motion_sample_frames(long_80s_beats, fps=30, max_freeze_seconds=3.0)
+    read_cap = 4 * len(long_80s_samples) + 20
     counted_frozen = _CountingRaster(frozen_raster)
     long_80s_audit = audit_multi_frame_motion(
         long_80s_beats, {f: counted_frozen for f in long_80s_samples}, fps=30
     )
     assert not long_80s_audit.is_genuine_motion
-    # Each diff reads 2 rasters: active beat diffs (2 * 8) + step diffs (2 * (R - 1)) + 1 anchor loop (2 * (R - 2)).
-    assert counted_frozen.iter_reads <= 4 * len(long_80s_samples) + 20
+    assert counted_frozen.iter_reads <= read_cap
+
+    # Long 80-second plateau exiting via a 2-step zero-initial-velocity smoothstep ramp (single-step
+    # diff ~ 0.00084 < 0.0015, 2-step cumulative diff ~ 0.00168 >= 0.0015) and sub-threshold micro-noise
+    # plateau + smoothstep ramp must both stay strictly linear `O(R)` without `O(R^2)` prefix re-scans.
+    n_pix = len(frozen_raster)
+    smooth_tail_rasters: dict[int, _CountingRaster] = {}
+    for idx, frame in enumerate(long_80s_samples):
+        buf = list(frozen_raster)
+        if idx >= 275:
+            shift = min(4, idx - 274)
+            for p_idx in range(493):
+                buf[p_idx] = max(0, buf[p_idx] - shift)
+        smooth_tail_rasters[frame] = _CountingRaster(tuple(buf))
+    smooth_tail_audit = audit_multi_frame_motion(long_80s_beats, smooth_tail_rasters, fps=30)
+    smooth_tail_reads = sum(r.iter_reads for r in smooth_tail_rasters.values())
+    assert not smooth_tail_audit.is_genuine_motion
+    assert smooth_tail_audit.max_freeze_duration_s > 78.0
+    assert smooth_tail_reads <= read_cap
+
+    noisy_smooth_rasters: dict[int, _CountingRaster] = {}
+    for idx, frame in enumerate(long_80s_samples):
+        buf = list(frozen_raster)
+        # Deterministic sub-threshold encoder/dither micro-noise (~0.00031..0.00055 < 0.0015) on plateau
+        # followed by a continuous sub-threshold-step smooth pan (0.00061 per step, zero hard jumps).
+        offset = (idx * 37) % 520
+        delta_noise = 1 if (idx % 2 == 0) else -1
+        for p_idx in range(offset, offset + 180):
+            buf[p_idx] = min(255, max(0, buf[p_idx] + delta_noise))
+        if idx > 150:
+            total_shift = (idx - 150) * 360
+            span = n_pix - 1000
+            full_layers = total_shift // span
+            rem_px = total_shift % span
+            for p_idx in range(1000, n_pix):
+                step_drop = full_layers + (1 if (p_idx - 1000) < rem_px else 0)
+                buf[p_idx] = max(0, buf[p_idx] - step_drop)
+        noisy_smooth_rasters[frame] = _CountingRaster(tuple(buf))
+    noisy_smooth_audit = audit_multi_frame_motion(long_80s_beats, noisy_smooth_rasters, fps=30)
+    noisy_smooth_reads = sum(r.iter_reads for r in noisy_smooth_rasters.values())
+    assert not noisy_smooth_audit.is_genuine_motion
+    assert 42.5 <= noisy_smooth_audit.max_freeze_duration_s <= 44.0
+    assert noisy_smooth_reads <= read_cap
 
     def _healthy_two_beat_progress(frame: int) -> float:
         # Beat 1 (0..120): evolves 0..84 (0.05 -> 0.62), then holds 84..119 (1.17s <= 1.5s breathing hold).

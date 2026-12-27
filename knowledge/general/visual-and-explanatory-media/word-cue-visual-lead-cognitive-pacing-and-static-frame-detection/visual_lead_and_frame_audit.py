@@ -12,6 +12,7 @@ Scheduling & verification flow:
 
 from __future__ import annotations
 
+import bisect
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -353,9 +354,7 @@ def plan_motion_sample_frames(
 
 def mean_normalized_frame_diff(frame_a: Sequence[int], frame_b: Sequence[int]) -> float:
     """Compute normalized L1 pixel difference in `[0, 1]` between equal-length 8-bit stage rasters."""
-    if not frame_a or len(frame_a) != len(frame_b):
-        raise ValueError("Stage rasters must be non-empty and identical in length.")
-    diff_sum = sum(abs(int(a) - int(b)) for a, b in zip(frame_a, frame_b, strict=True))
+    diff_sum = _raw_l1_diff_sum(frame_a, frame_b)
     return diff_sum / (255.0 * len(frame_a))
 
 
@@ -375,7 +374,7 @@ def audit_multi_frame_motion(
     whose discrete upper-bound span exceeds `max_freeze_seconds`, any multi-second beat (`>=
     min_active_beat_seconds`) lacking `15% -> 70%` evolution, or clips with `< ceil(B / 2)` moving
     beats (catching short-beat jump-cut static PPT decks), while passing every pedagogical hold
-    `<= 2.4 s` (covering the `0.4 to 1.5 s` target window).
+    `<= 2.4 s` (covering the `0.4 to 1.5 s` target window) in `O(R)` linear raster comparisons.
     """
     if not beat_intervals:
         raise ValueError("Provide at least one beat `(start_frame, duration_in_frames)` interval.")
@@ -389,6 +388,25 @@ def audit_multi_frame_motion(
     if missing_frames:
         raise ValueError(f"Missing stage rasters for sampled frames: {missing_frames}")
 
+    sampled_rasters = [stage_rasters_by_frame[f] for f in dedup_frames]
+    raster_len = len(sampled_rasters[0])
+    if raster_len == 0:
+        raise ValueError("Stage rasters must be non-empty and identical in length.")
+
+    n_samples = len(dedup_frames)
+    denom = 255.0 * raster_len
+    step_sums = [
+        _raw_l1_diff_sum(sampled_rasters[idx], sampled_rasters[idx + 1])
+        for idx in range(n_samples - 1)
+    ]
+    diffs = [step_val / denom for step_val in step_sums]
+    threshold_sum = _exact_threshold_l1_sum(raster_len, static_diff_threshold)
+
+    path_prefix = [0] * n_samples
+    for idx, step_val in enumerate(step_sums):
+        path_prefix[idx + 1] = path_prefix[idx] + step_val
+
+    frame_to_sample_idx = {frame: idx for idx, frame in enumerate(dedup_frames)}
     min_start_frame = min(start_f for start_f, _dur_f in beat_intervals)
     max_end_frame = max(start_f + dur_f for start_f, dur_f in beat_intervals)
 
@@ -396,58 +414,28 @@ def audit_multi_frame_motion(
     stalled_multi_second_beats = 0
     for start_f, dur_f in beat_intervals:
         f15, f70, _f92 = tri_phase_beat_frames(start_f, dur_f)
-        active_diff = mean_normalized_frame_diff(
-            stage_rasters_by_frame[f15], stage_rasters_by_frame[f70]
-        )
-        if active_diff >= static_diff_threshold:
+        idx_15 = frame_to_sample_idx[f15]
+        idx_70 = frame_to_sample_idx[f70]
+        if path_prefix[idx_70] - path_prefix[idx_15] < threshold_sum:
+            is_beat_moving = False
+        elif idx_70 == idx_15 + 1:
+            is_beat_moving = step_sums[idx_15] >= threshold_sum
+        else:
+            is_beat_moving = (
+                _raw_l1_diff_sum(sampled_rasters[idx_15], sampled_rasters[idx_70]) >= threshold_sum
+            )
+        if is_beat_moving:
             active_moving += 1
         elif (dur_f / float(fps)) >= min_active_beat_seconds:
             stalled_multi_second_beats += 1
 
-    diffs = [
-        mean_normalized_frame_diff(
-            stage_rasters_by_frame[dedup_frames[idx]],
-            stage_rasters_by_frame[dedup_frames[idx + 1]],
-        )
-        for idx in range(len(dedup_frames) - 1)
-    ]
-
-    max_freeze_frames = 0
-    max_upper_freeze_frames = 0
-    start_idx = 0
-    n_samples = len(dedup_frames)
-    while start_idx < n_samples - 1:
-        end_idx = start_idx
-        anchor_raster = stage_rasters_by_frame[dedup_frames[start_idx]]
-        hit_step_jump = False
-        while end_idx + 1 < n_samples:
-            if diffs[end_idx] >= static_diff_threshold:
-                hit_step_jump = True
-                break
-            drift = (
-                diffs[start_idx]
-                if (end_idx == start_idx)
-                else mean_normalized_frame_diff(
-                    anchor_raster, stage_rasters_by_frame[dedup_frames[end_idx + 1]]
-                )
-            )
-            if drift >= static_diff_threshold:
-                break
-            end_idx += 1
-
-        if end_idx > start_idx:
-            max_freeze_frames = max(
-                max_freeze_frames, dedup_frames[end_idx] - dedup_frames[start_idx]
-            )
-            f_prev = dedup_frames[start_idx - 1] + 1 if start_idx > 0 else dedup_frames[0]
-            f_next = (
-                dedup_frames[end_idx + 1] - 1 if (end_idx + 1) < n_samples else dedup_frames[-1]
-            )
-            max_upper_freeze_frames = max(max_upper_freeze_frames, f_next - f_prev)
-
-        if end_idx == n_samples - 1:
-            break
-        start_idx = (end_idx + 1) if hit_step_jump else (start_idx + 1)
+    max_freeze_frames, max_upper_freeze_frames = _max_static_window_spans(
+        dedup_frames,
+        sampled_rasters,
+        step_sums,
+        path_prefix,
+        threshold_sum,
+    )
 
     max_diff = max(diffs) if diffs else 0.0
     max_freeze_duration_s = max_freeze_frames / float(fps)
@@ -472,6 +460,292 @@ def audit_multi_frame_motion(
         active_beat_transitions_moving=active_moving,
         max_freeze_duration_s=max_freeze_duration_s,
     )
+
+
+def _raw_l1_diff_sum(frame_a: Sequence[int], frame_b: Sequence[int]) -> int:
+    if not frame_a or len(frame_a) != len(frame_b):
+        raise ValueError("Stage rasters must be non-empty and identical in length.")
+    return sum(abs(int(a) - int(b)) for a, b in zip(frame_a, frame_b, strict=True))
+
+
+def _exact_threshold_l1_sum(raster_len: int, static_diff_threshold: float) -> int:
+    denom = 255.0 * raster_len
+    if static_diff_threshold > 1.0:
+        return 255 * raster_len + 1
+    threshold_sum = max(1, math.ceil(static_diff_threshold * denom))
+    while threshold_sum > 1 and ((threshold_sum - 1) / denom) >= static_diff_threshold:
+        threshold_sum -= 1
+    while (threshold_sum / denom) < static_diff_threshold:
+        threshold_sum += 1
+    return threshold_sum
+
+
+def _max_static_window_spans(
+    dedup_frames: tuple[int, ...],
+    rasters: Sequence[Sequence[int]],
+    step_sums: Sequence[int],
+    path_prefix: Sequence[int],
+    threshold_sum: int,
+) -> tuple[int, int]:
+    """Compute exact `(max_freeze_frames, max_upper_freeze_frames)` in `O(R)` metric comparisons.
+
+    Combines monotone right-endpoint dominance (`frontier_end` and segment-end span ceilings) with
+    exact integer L1 forward path-sum jumps, reverse triangle-inequality witness skips, and lazy
+    16-sample reference-pivot block maxima so plateaus followed by multi-step smoothstep ramps (with
+    or without sub-threshold micro-noise) never trigger `O(R^2)` re-scans.
+    """
+    n_samples = len(dedup_frames)
+    if n_samples < 2:
+        return 0, 0
+
+    def _f_prev(idx: int) -> int:
+        return dedup_frames[idx - 1] + 1 if idx > 0 else dedup_frames[0]
+
+    def _f_next(idx: int) -> int:
+        return dedup_frames[idx + 1] - 1 if (idx + 1) < n_samples else dedup_frames[-1]
+
+    max_freeze_frames = 0
+    max_upper_freeze_frames = 0
+    block_size = 16
+
+    def _get_ref_dist(idx: int, pivot: int, cache: dict[int, int]) -> int:
+        val = cache.get(idx)
+        if val is None:
+            val = 0 if idx == pivot else _raw_l1_diff_sum(rasters[pivot], rasters[idx])
+            cache[idx] = val
+        return val
+
+    def _get_ref_block_max(
+        blk: int,
+        pivot: int,
+        lo_bound: int,
+        hi_bound: int,
+        dist_cache: dict[int, int],
+        blk_cache: dict[int, int],
+    ) -> int:
+        val = blk_cache.get(blk)
+        if val is None:
+            lo = max(lo_bound, blk * block_size)
+            hi = min(hi_bound, lo + block_size - 1)
+            val = max(_get_ref_dist(r, pivot, dist_cache) for r in range(lo, hi + 1))
+            blk_cache[blk] = val
+        return val
+
+    seg_start = 0
+    while seg_start < n_samples - 1:
+        if step_sums[seg_start] >= threshold_sum:
+            seg_start += 1
+            continue
+        seg_end = seg_start + 1
+        while seg_end < n_samples - 1 and step_sums[seg_end] < threshold_sum:
+            seg_end += 1
+
+        seg_f_end = dedup_frames[seg_end]
+        seg_f_next = _f_next(seg_end)
+        if path_prefix[seg_end] - path_prefix[seg_start] < threshold_sum:
+            max_freeze_frames = max(max_freeze_frames, seg_f_end - dedup_frames[seg_start])
+            max_upper_freeze_frames = max(max_upper_freeze_frames, seg_f_next - _f_prev(seg_start))
+            seg_start = seg_end + 1
+            continue
+
+        frontier_end = seg_start
+        witness_anchor = -1
+        witness_dist = 0
+        ref_idx = -1
+        ref_dist: dict[int, int] = {}
+        ref_block_max: dict[int, int] = {}
+
+        a = seg_start
+        while a < seg_end:
+            if (
+                seg_f_end - dedup_frames[a] <= max_freeze_frames
+                and seg_f_next - _f_prev(a) <= max_upper_freeze_frames
+            ):
+                break
+
+            cand_dists: dict[int, int] | None = None
+            if a < frontier_end:
+                w = frontier_end + 1
+                path_a_w = path_prefix[w] - path_prefix[a]
+                if path_a_w < threshold_sum:
+                    u = w
+                    d_a_u = path_a_w
+                    cand_dists = {a: 0}
+                else:
+                    if (
+                        witness_anchor >= seg_start
+                        and path_prefix[a] - path_prefix[witness_anchor]
+                        <= witness_dist - threshold_sum
+                    ):
+                        a = bisect.bisect_right(
+                            path_prefix,
+                            path_prefix[witness_anchor] + (witness_dist - threshold_sum),
+                            lo=a + 1,
+                            hi=frontier_end + 1,
+                        )
+                        continue
+
+                    if (
+                        ref_idx >= seg_start
+                        and a in ref_dist
+                        and _get_ref_dist(w, ref_idx, ref_dist) - ref_dist[a] >= threshold_sum
+                    ):
+                        a += 1
+                        continue
+
+                    d_a_w = _raw_l1_diff_sum(rasters[a], rasters[w])
+                    if ref_idx == a:
+                        ref_dist[w] = d_a_w
+                    if d_a_w >= threshold_sum:
+                        witness_anchor = a
+                        witness_dist = d_a_w
+                        a = bisect.bisect_right(
+                            path_prefix,
+                            path_prefix[a] + (d_a_w - threshold_sum),
+                            lo=a + 1,
+                            hi=frontier_end + 1,
+                        )
+                        continue
+
+                    if path_prefix[frontier_end] - path_prefix[a] >= threshold_sum:
+                        if (
+                            ref_idx < seg_start
+                            or _get_ref_dist(a, ref_idx, ref_dist) >= threshold_sum // 3
+                        ):
+                            new_ref_dist: dict[int, int] = {a: 0, w: d_a_w}
+                            u = a
+                            d_a_u = 0
+                            failed_mid = False
+                            while True:
+                                next_r = bisect.bisect_left(
+                                    path_prefix,
+                                    path_prefix[u] + (threshold_sum - d_a_u),
+                                    lo=u + 1,
+                                    hi=frontier_end + 1,
+                                )
+                                if next_r > frontier_end:
+                                    break
+                                d_mid = (
+                                    d_a_w
+                                    if next_r == w
+                                    else _raw_l1_diff_sum(rasters[a], rasters[next_r])
+                                )
+                                new_ref_dist[next_r] = d_mid
+                                if d_mid >= threshold_sum:
+                                    failed_mid = True
+                                    break
+                                u = next_r
+                                d_a_u = d_mid
+                            if failed_mid:
+                                a += 1
+                                continue
+                            ref_idx = a
+                            ref_dist = new_ref_dist
+                            ref_block_max = {}
+                        else:
+                            d_ref_a = _get_ref_dist(a, ref_idx, ref_dist)
+                            u = a
+                            d_a_u = 0
+                            failed_mid = False
+                            while True:
+                                r = bisect.bisect_left(
+                                    path_prefix,
+                                    path_prefix[u] + (threshold_sum - d_a_u),
+                                    lo=u + 1,
+                                    hi=frontier_end + 1,
+                                )
+                                if r > frontier_end:
+                                    break
+                                blk = r // block_size
+                                blk_end = min(frontier_end, (blk + 1) * block_size - 1)
+                                blk_max = (
+                                    _get_ref_block_max(
+                                        blk,
+                                        ref_idx,
+                                        seg_start,
+                                        seg_end,
+                                        ref_dist,
+                                        ref_block_max,
+                                    )
+                                    if r == max(a + 1, blk * block_size)
+                                    else threshold_sum
+                                )
+                                if d_ref_a + blk_max < threshold_sum:
+                                    if blk_end >= frontier_end:
+                                        break
+                                    u = blk_end
+                                    d_a_u = d_ref_a + _get_ref_dist(blk_end, ref_idx, ref_dist)
+                                    continue
+                                d_ref_r = _get_ref_dist(r, ref_idx, ref_dist)
+                                if d_ref_a + d_ref_r < threshold_sum:
+                                    u = r
+                                    d_a_u = d_ref_a + d_ref_r
+                                    continue
+                                if d_ref_r - d_ref_a >= threshold_sum:
+                                    failed_mid = True
+                                    break
+                                d_mid = _raw_l1_diff_sum(rasters[a], rasters[r])
+                                if d_mid >= threshold_sum:
+                                    failed_mid = True
+                                    break
+                                u = r
+                                d_a_u = d_mid
+                            if failed_mid:
+                                a += 1
+                                continue
+                    else:
+                        cand_dists = {a: 0, w: d_a_w}
+
+                    u = w
+                    d_a_u = d_a_w
+            else:
+                u = a + 1
+                d_a_u = step_sums[a]
+                ref_idx = a
+                ref_dist = {a: 0, u: d_a_u}
+                ref_block_max = {}
+
+            prev_frontier = frontier_end
+            ext_dists: dict[int, int] = {} if cand_dists is None else cand_dists
+            while u < seg_end:
+                next_r = bisect.bisect_left(
+                    path_prefix,
+                    path_prefix[u] + (threshold_sum - d_a_u),
+                    lo=u + 1,
+                    hi=seg_end + 1,
+                )
+                if next_r > seg_end:
+                    u = seg_end
+                    break
+                d_next = _raw_l1_diff_sum(rasters[a], rasters[next_r])
+                if ref_idx == a:
+                    ref_dist[next_r] = d_next
+                elif cand_dists is not None:
+                    ext_dists[next_r] = d_next
+                if d_next >= threshold_sum:
+                    u = next_r - 1
+                    witness_anchor = a
+                    witness_dist = d_next
+                    break
+                u = next_r
+                d_a_u = d_next
+
+            end_idx = u
+            if cand_dists is not None and (end_idx - prev_frontier) > block_size:
+                ref_idx = a
+                ref_dist = ext_dists
+                ref_block_max = {}
+
+            max_freeze_frames = max(max_freeze_frames, dedup_frames[end_idx] - dedup_frames[a])
+            max_upper_freeze_frames = max(max_upper_freeze_frames, _f_next(end_idx) - _f_prev(a))
+            frontier_end = end_idx
+            if frontier_end == seg_end:
+                break
+            a += 1
+
+        seg_start = seg_end + 1
+
+    return max_freeze_frames, max_upper_freeze_frames
 
 
 def _count_semantic_units(text: str) -> tuple[int, int, int]:
