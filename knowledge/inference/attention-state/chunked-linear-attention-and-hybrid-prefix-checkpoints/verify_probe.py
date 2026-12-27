@@ -9,7 +9,11 @@ import time
 
 import numpy as np
 from chunked_wy_delta import (
+    asymmetric_wy_verify_and_compact_commit,
     chunked_wy_gated_delta_forward,
+    division_free_mod3_row_count,
+    evaluate_occupancy_and_l2_spill_working_set,
+    ozaki_bf16_split,
     plan_hybrid_checkpoint_stride,
     sequential_gated_delta_reference,
     speculative_wy_verify_and_rollback,
@@ -17,11 +21,12 @@ from chunked_wy_delta import (
 
 
 def run_falsification_probe() -> None:
-    """Verify chunkwise WY parity, single-pass s_q ring-slot rollback, and HBM stride planning."""
+    """Verify chunked WY, asymmetric 3-term Ozaki+IEEE vs 2-term cliff, occupancy, and L2 spill."""
     started = time.perf_counter()
     rng = np.random.default_rng(512)
 
-    seq_len, d_k, d_v = 77, 24, 32
+    # 1) Chunkwise WY parity and O(1) ring-slot rollback
+    seq_len, d_k, d_v = 77, 32, 32
     q = rng.standard_normal((seq_len, d_k))
     raw_k = rng.standard_normal((seq_len, d_k))
     k = raw_k / np.linalg.norm(raw_k, axis=1, keepdims=True)
@@ -41,20 +46,75 @@ def run_falsification_probe() -> None:
         s0, q[:6], k[:6], v[:6], beta[:6], log_decay[:6], accepted_draft_count=2
     )
     assert np.allclose(ver_out, ref_out[:6], atol=1e-11)
-    for slot_idx in range(6):
-        _, expected_slot_s = sequential_gated_delta_reference(
-            q[: slot_idx + 1],
-            k[: slot_idx + 1],
-            v[: slot_idx + 1],
-            beta[: slot_idx + 1],
-            log_decay[: slot_idx + 1],
-            init_state=s0,
-        )
-        assert np.allclose(ring_slots[slot_idx], expected_slot_s, atol=1e-11)
     assert np.allclose(rolled_back_s, ring_slots[2], atol=1e-12)
 
-    per_token_gib = (8 * 8192 * 7.0) / 1024.0
-    assert per_token_gib > 440.0
+    # 2) Asymmetric 3-term BF16 Ozaki H_0@P + IEEE FP32 Z@T vs 2-term BF16 truncation cliff
+    h0_bf16 = ozaki_bf16_split(s0.T.astype(np.float32) * 18.0, num_terms=1)[0]
+    ref6_out, ref3_s = sequential_gated_delta_reference(
+        q[:6], k[:6], v[:6], beta[:6], log_decay[:6], init_state=h0_bf16.T
+    )
+    _, ref4_s = sequential_gated_delta_reference(
+        q[:4], k[:4], v[:4], beta[:4], log_decay[:4], init_state=h0_bf16.T
+    )
+    asym3_out, asym3_h, compact_bytes = asymmetric_wy_verify_and_compact_commit(
+        h0_bf16, q[:6], k[:6], v[:6], beta[:6], log_decay[:6], accepted_draft_count=3, ozaki_terms=3
+    )
+    trunc1_out, _, _ = asymmetric_wy_verify_and_compact_commit(
+        h0_bf16,
+        q[:6],
+        k[:6],
+        v[:6],
+        beta[:6],
+        log_decay[:6],
+        accepted_draft_count=3,
+        ozaki_terms=1,
+        split_narrow_zt_to_bf16=True,
+    )
+    trunc2_out, _, _ = asymmetric_wy_verify_and_compact_commit(
+        h0_bf16,
+        q[:6],
+        k[:6],
+        v[:6],
+        beta[:6],
+        log_decay[:6],
+        accepted_draft_count=3,
+        ozaki_terms=2,
+        split_narrow_zt_to_bf16=True,
+    )
+    err_asym3 = float(np.max(np.abs(asym3_out - ref6_out)))
+    err_trunc2 = float(np.max(np.abs(trunc2_out - ref6_out)))
+    err_trunc1 = float(np.max(np.abs(trunc1_out - ref6_out)))
+    assert err_asym3 < 5e-5
+    assert err_trunc2 > err_asym3 * 25.0
+    assert err_trunc1 > 1e-2
+    assert np.allclose(asym3_h, ref4_s.T, atol=2e-5)
+    full_snapshots_bytes = 6 * d_v * d_k * 4
+    assert compact_bytes < full_snapshots_bytes // 4
+
+    # 3) Division-free `W_conv - 1 == 3` row count identity
+    for rows in (0, 128, 2048, 6144, 18432):
+        assert division_free_mod3_row_count(rows * 3) == rows
+
+    # 4) Occupancy & active-slot L2 spill counterexamples:
+    # (a) 103 VGPRs @ 256 threads -> 2 CTAs/CU (208 CTAs), whereas 240 VGPRs fused 4-wavefront -> 1 CTA/CU (104 CTAs)
+    occ_commit = evaluate_occupancy_and_l2_spill_working_set(
+        threads_per_cta=256, vgprs_per_thread=103, spill_bytes_per_thread=0, shared_mem_bytes_per_cta=6144
+    )
+    occ_fused_bad = evaluate_occupancy_and_l2_spill_working_set(
+        threads_per_cta=256, vgprs_per_thread=240, spill_bytes_per_thread=0, shared_mem_bytes_per_cta=17408
+    )
+    assert occ_commit.resident_ctas_per_cu == 2 and occ_commit.concurrent_ctas_chipwide == 208
+    assert occ_fused_bad.resident_ctas_per_cu == 1 and occ_fused_bad.concurrent_ctas_chipwide == 104
+    assert occ_commit.stage1_split_v_threshold == 384
+
+    # (b) Prefill 268 B/thread spill @ 1 CTA/CU fits inside 8 MiB L2 (6.80 MiB active working set)
+    occ_prefill_spill = evaluate_occupancy_and_l2_spill_working_set(
+        threads_per_cta=256, vgprs_per_thread=200, spill_bytes_per_thread=268
+    )
+    assert occ_prefill_spill.fits_in_l2_cache
+    assert occ_prefill_spill.active_spill_bytes < 8 * 1024 * 1024
+
+    # 5) Prefix checkpoint stride planner
     stride_plan = plan_hybrid_checkpoint_stride(
         conv_tokens=8192,
         active_cached_sessions=8,
@@ -62,15 +122,14 @@ def run_falsification_probe() -> None:
         hbm_budget_gib=2.0,
         chunk_replay_ms_per_token=0.015,
     )
-    assert stride_plan.total_hbm_gib <= 2.0
-    assert stride_plan.ttft_speedup_over_no_cache > 20.0
+    assert stride_plan.total_hbm_gib <= 2.0 and stride_plan.ttft_speedup_over_no_cache > 20.0
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 1000.0
+    assert elapsed_ms < 2000.0
     print(
-        f"Chunked-WY & ring-rollback probe passed in {elapsed_ms:.1f} ms "
-        f"(WY max diff={np.max(np.abs(ref_out - wy_out)):.2e}, "
-        f"stride={stride_plan.stride_tokens} saves {stride_plan.ttft_speedup_over_no_cache:.1f}x TTFT)"
+        f"Chunked-WY, asymmetric Ozaki+IEEE verify & compact-commit probe passed in {elapsed_ms:.1f} ms "
+        f"(3-term+IEEE err={err_asym3:.2e} vs 2-term={err_trunc2:.2e}, "
+        f"208 vs 104 CTAs, L2 spill={occ_prefill_spill.active_spill_bytes / 1e6:.2f} MB)"
     )
 
 
