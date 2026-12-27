@@ -16,6 +16,7 @@ from choreography_and_layout import (
     audit_palette_hierarchy,
     audit_stage_layout,
     compute_min_arc_lift_px,
+    compute_track_arc_lift_px,
     exponential_decay_step,
     perceptual_camera_zoom,
     staggered_arc_morph_state,
@@ -92,10 +93,9 @@ def run_probe() -> None:
     # Logarithmic zoom from 1x to 4x hits geometric midpoint 2.0x at u=0.5 (not linear 2.5x).
     assert math.isclose(perceptual_camera_zoom(1.0, 4.0, 0.5), 2.0, rel_tol=1e-12)
 
-    # 3. Three-phase staggered arc morph with analytical shoulder-clearance lift eliminates collision across '='.
-    # Rearranging `a + b = c` -> `a = c - b`: `+b` crosses over stationary `=` from left (342) to right (508).
-    safe_arc_lift = compute_min_arc_lift_px(32.0, 28.0, gutter_px=4.0, shoulder_u=0.14)
-    equation_tracks = (
+    # 3. Three-phase staggered arc morph with analytical horizontal-overlap shoulder lift eliminates collision.
+    # Rearranging `a + b = c` -> `a = c - b`: `+b` crosses over `=` (405 -> 370) and `c` (462 -> 428) from 342 to 508.
+    unpadded_tracks = (
         MorphTermTrack(
             "a", "conserved", (260.0, 225.0), (310.0, 225.0), (34.0, 32.0), arc_lift_px=0.0
         ),
@@ -106,7 +106,7 @@ def run_probe() -> None:
             (342.0, 225.0),
             (508.0, 225.0),
             (34.0, 32.0),
-            arc_lift_px=safe_arc_lift,
+            arc_lift_px=0.0,
         ),
         MorphTermTrack(
             "equals", "conserved", (405.0, 225.0), (370.0, 225.0), (28.0, 28.0), arc_lift_px=0.0
@@ -116,16 +116,55 @@ def run_probe() -> None:
         ),
         MorphTermTrack("minus_new", "added", (468.0, 225.0), (468.0, 225.0), (24.0, 28.0)),
     )
+    safe_arc_lift = compute_track_arc_lift_px("b_term", unpadded_tracks, gutter_px=4.0)
+    # Dominant shoulder is `b_term` crossing `equals`: |(-63) + 201*u| < 35 => u_enter = 28/201 (~0.1393).
+    expected_eq_lift = compute_min_arc_lift_px(
+        32.0, 28.0, gutter_px=4.0, shoulder_u=28.0 / 201.0
+    )
+    assert math.isclose(safe_arc_lift, expected_eq_lift, rel_tol=1e-9)
 
-    naive_mid_boxes = staggered_arc_morph_state(equation_tracks, 0.50, staggered=False)
-    naive_audit = audit_stage_layout(naive_mid_boxes)
-    assert not naive_audit.is_collision_free, "Naive linear morph must collide over '=' at p=0.50"
+    equation_tracks = tuple(
+        MorphTermTrack(
+            t.key,
+            t.role,
+            t.start_center,
+            t.end_center,
+            t.size,
+            arc_lift_px=(safe_arc_lift if t.key == "b_term" else t.arc_lift_px),
+        )
+        for t in unpadded_tracks
+    )
 
-    for step in range(21):
-        p = step / 20.0
+    # Naive linear [0..1] slide collides `b_term` directly over `equals` near p = 63/201 (~0.313)
+    # and piles three pairs together at p = 0.50.
+    naive_eq_audit = audit_stage_layout(
+        staggered_arc_morph_state(equation_tracks, 0.315, staggered=False)
+    )
+    assert not naive_eq_audit.is_collision_free
+    assert ("b_term", "equals") in naive_eq_audit.overlapping_pairs
+
+    naive_mid_audit = audit_stage_layout(
+        staggered_arc_morph_state(equation_tracks, 0.50, staggered=False)
+    )
+    assert not naive_mid_audit.is_collision_free
+    assert naive_mid_audit.overlapping_pairs == (
+        ("a", "plus_old"),
+        ("b_term", "c"),
+        ("c", "minus_new"),
+    )
+
+    # Dense 201-step grid (step = 0.005, explicitly covering p in [0.714, 0.725]) verifies 0 px AABB overlap.
+    for step in range(201):
+        p = step / 200.0
         staggered_boxes = staggered_arc_morph_state(equation_tracks, p, staggered=True)
         audit = audit_stage_layout(staggered_boxes)
-        assert audit.is_collision_free, f"Staggered arc morph collided at p={p:.2f}: {audit}"
+        assert audit.is_collision_free, f"Staggered arc morph collided at p={p:.3f}: {audit}"
+
+    for critical_p in (0.714, 0.720, 0.725):
+        crit_audit = audit_stage_layout(
+            staggered_arc_morph_state(equation_tracks, critical_p, staggered=True)
+        )
+        assert crit_audit.is_collision_free, f"Collision at p={critical_p}: {crit_audit}"
 
     clipped_box = BoundingBox2D("clipped_caption", left=12.0, top=200.0, right=140.0, bottom=230.0)
     margin_audit = audit_stage_layout((clipped_box,))
@@ -137,7 +176,8 @@ def run_probe() -> None:
     print(
         f"Choreography, palette & staggered-morph probe passed in {elapsed_ms:.2f} ms "
         f"(mineral text contrast={good_palette.text_contrast_ratio:.1f}:1, "
-        f"caught naive morph overlaps={naive_audit.overlapping_pairs})"
+        f"safe_arc_lift={safe_arc_lift:.1f}px, "
+        f"caught naive overlaps={naive_mid_audit.overlapping_pairs})"
     )
 
 

@@ -94,6 +94,7 @@ class MotionAuditReport:
     inter_frame_diffs: tuple[float, ...]
     max_diff: float
     active_beat_transitions_moving: int
+    max_freeze_duration_s: float = 0.0
 
 
 def extract_cues_and_clean_text(marked_text: str) -> tuple[str, dict[str, int]]:
@@ -111,8 +112,11 @@ def extract_cues_and_clean_text(marked_text: str) -> tuple[str, dict[str, int]]:
     clean_parts.append(marked_text[cursor:])
     raw_clean = "".join(clean_parts)
     leading_ws = len(raw_clean) - len(raw_clean.lstrip())
-    shifted = {name: max(0, pos - leading_ws) for name, pos in cues.items()}
-    return raw_clean.strip(), shifted
+    stripped_clean = raw_clean.strip()
+    shifted = {
+        name: min(len(stripped_clean), max(0, pos - leading_ws)) for name, pos in cues.items()
+    }
+    return stripped_clean, shifted
 
 
 def resolve_beat_cues_and_lead_frames(
@@ -122,13 +126,13 @@ def resolve_beat_cues_and_lead_frames(
     beat_duration_ms: int,
     fps: int = 30,
     visual_lead_ms: int = 150,
-    min_breathing_hold_ms: int = 380,
     alignments: Sequence[WordAlignment] = (),
 ) -> ResolvedBeatCues:
     """Map `[cue]` anchors to global audio ms and ocular-saccade-compensated visual trigger frames.
 
-    Uses piecewise character-offset matching against `WordAlignment` items when available, and
-    gracefully falls back to punctuation-weighted character interpolation when a TTS provider
+    Resolves bookmarks at token boundaries, leading beat silence, or inter-word prosodic pauses
+    directly to the target word's `start_ms` (interpolating linearly inside compound multi-character
+    tokens), and falls back to punctuation-weighted character interpolation when a TTS provider
     returns empty word alignments.
     """
     if beat_start_ms < 0 or beat_duration_ms <= 0 or fps <= 0:
@@ -140,21 +144,30 @@ def resolve_beat_cues_and_lead_frames(
     start_frame = round((beat_start_ms / 1000.0) * fps)
     end_frame = max(start_frame + 1, round(((beat_start_ms + beat_duration_ms) / 1000.0) * fps))
     duration_frames = end_frame - start_frame
-    hold_frames = round((min_breathing_hold_ms / 1000.0) * fps)
-    max_trigger_frame = max(start_frame, end_frame - hold_frames - 4)
 
-    anchors, used_fallback = _build_char_time_anchors(clean_text, beat_duration_ms, alignments)
+    token_spans = _match_word_alignment_spans(clean_text, beat_duration_ms, alignments)
+    used_fallback = not token_spans
+    fallback_anchors = (
+        _build_fallback_char_anchors(clean_text, beat_duration_ms) if used_fallback else ()
+    )
     cue_ms_items: list[tuple[str, int]] = []
     cue_frame_items: list[tuple[str, int]] = []
 
     for cue_name, char_offset in cue_char_offsets.items():
-        rel_ms = _interpolate_char_offset_ms(char_offset, anchors, beat_duration_ms)
+        if not used_fallback:
+            rel_ms = _resolve_aligned_cue_offset_ms(
+                char_offset, token_spans, len(clean_text), beat_duration_ms
+            )
+        else:
+            rel_ms = _interpolate_fallback_offset_ms(
+                char_offset, fallback_anchors, beat_duration_ms
+            )
         global_audio_ms = beat_start_ms + rel_ms
         vis_ms = max(beat_start_ms, global_audio_ms - visual_lead_ms)
         raw_vis_frame = round((vis_ms / 1000.0) * fps)
-        clamped_frame = min(max_trigger_frame, max(start_frame, raw_vis_frame))
+        vis_frame = min(end_frame - 1, max(start_frame, raw_vis_frame))
         cue_ms_items.append((cue_name, global_audio_ms))
-        cue_frame_items.append((cue_name, clamped_frame))
+        cue_frame_items.append((cue_name, vis_frame))
 
     return ResolvedBeatCues(
         clean_text=clean_text,
@@ -242,44 +255,73 @@ def audit_multi_frame_motion(
     *,
     fps: int = 30,
     static_diff_threshold: float = 0.0015,
+    max_freeze_seconds: float = 3.0,
+    min_active_beat_seconds: float = 2.0,
 ) -> MotionAuditReport:
     """Sample `(15%, 70%, 92%)` per beat and flag frozen 'fake video PPT' clips.
 
-    A clip longer than 3.0 seconds is flagged as frozen if its intra-beat `15% -> 70%` active
-    evolution windows and inter-beat transitions never exceed `static_diff_threshold`.
+    For clips reaching `max_freeze_seconds`, rejects any continuous static sampled stretch exceeding
+    `max_freeze_seconds` as well as any multi-second beat (`>= min_active_beat_seconds`) whose
+    `15% -> 70%` active window lacks stage evolution (`< static_diff_threshold`), while permitting
+    `70% -> 92%` end-of-beat pedagogical breathing holds.
     """
     if not beat_intervals:
         raise ValueError("Provide at least one beat `(start_frame, duration_in_frames)` interval.")
+    if fps <= 0 or static_diff_threshold <= 0.0 or max_freeze_seconds <= 0.0:
+        raise ValueError("Require fps > 0, static_diff_threshold > 0, and max_freeze_seconds > 0.")
+
     sampled: list[int] = []
-    active_moving = 0
-    total_frames = 0
+    beat_triplets: list[tuple[int, int, int, int]] = []
+    min_start_frame = beat_intervals[0][0]
+    max_end_frame = 0
     for start_f, dur_f in beat_intervals:
-        total_frames = max(total_frames, start_f + dur_f)
+        min_start_frame = min(min_start_frame, start_f)
+        max_end_frame = max(max_end_frame, start_f + dur_f)
         f15, f70, f92 = tri_phase_beat_frames(start_f, dur_f)
         sampled.extend((f15, f70, f92))
-        if (
-            f15 in stage_rasters_by_frame
-            and f70 in stage_rasters_by_frame
-            and mean_normalized_frame_diff(stage_rasters_by_frame[f15], stage_rasters_by_frame[f70])
-            >= static_diff_threshold
-        ):
-            active_moving += 1
+        beat_triplets.append((dur_f, f15, f70, f92))
 
     dedup_frames = tuple(dict.fromkeys(sampled))
+    missing_frames = [f for f in dedup_frames if f not in stage_rasters_by_frame]
+    if missing_frames:
+        raise ValueError(f"Missing stage rasters for sampled frames: {missing_frames}")
+
+    active_moving = 0
+    stalled_multi_second_beats = 0
+    for dur_f, f15, f70, _f92 in beat_triplets:
+        active_diff = mean_normalized_frame_diff(
+            stage_rasters_by_frame[f15], stage_rasters_by_frame[f70]
+        )
+        if active_diff >= static_diff_threshold:
+            active_moving += 1
+        elif (dur_f / float(fps)) >= min_active_beat_seconds:
+            stalled_multi_second_beats += 1
+
     diffs: list[float] = []
+    max_freeze_frames = 0
+    freeze_anchor_frame = dedup_frames[0]
     for idx in range(len(dedup_frames) - 1):
         fa, fb = dedup_frames[idx], dedup_frames[idx + 1]
-        diffs.append(
-            mean_normalized_frame_diff(stage_rasters_by_frame[fa], stage_rasters_by_frame[fb])
+        step_diff = mean_normalized_frame_diff(
+            stage_rasters_by_frame[fa], stage_rasters_by_frame[fb]
         )
+        diffs.append(step_diff)
+        if step_diff < static_diff_threshold:
+            max_freeze_frames = max(max_freeze_frames, fb - freeze_anchor_frame)
+        else:
+            freeze_anchor_frame = fb
+
     max_diff = max(diffs) if diffs else 0.0
-    clip_seconds = total_frames / float(max(1, fps))
+    max_freeze_duration_s = max_freeze_frames / float(fps)
+    clip_seconds = (max_end_frame - min_start_frame) / float(fps)
 
     is_genuine = True
-    if clip_seconds >= 3.0:
-        min_active_beats = max(1, (len(beat_intervals) + 1) // 2)
-        if max_diff < static_diff_threshold or active_moving < min_active_beats:
-            is_genuine = False
+    if clip_seconds >= max_freeze_seconds and (
+        max_diff < static_diff_threshold
+        or max_freeze_duration_s > max_freeze_seconds
+        or stalled_multi_second_beats > 0
+    ):
+        is_genuine = False
 
     return MotionAuditReport(
         is_genuine_motion=is_genuine,
@@ -287,32 +329,61 @@ def audit_multi_frame_motion(
         inter_frame_diffs=tuple(diffs),
         max_diff=max_diff,
         active_beat_transitions_moving=active_moving,
+        max_freeze_duration_s=max_freeze_duration_s,
     )
 
 
-def _build_char_time_anchors(
+def _match_word_alignment_spans(
     clean_text: str,
     beat_duration_ms: int,
     alignments: Sequence[WordAlignment],
-) -> tuple[list[tuple[int, int]], bool]:
-    if alignments:
-        anchors: list[tuple[int, int]] = [(0, 0)]
-        cursor = 0
-        lower_clean = clean_text.lower()
-        for item in alignments:
-            token = item.text.strip().lower()
-            if not token:
-                continue
-            pos = lower_clean.find(token, cursor)
-            if pos >= 0:
-                anchors.append((pos, min(beat_duration_ms, item.start_ms)))
-                cursor = pos + len(token)
-                anchors.append((cursor, min(beat_duration_ms, item.end_ms)))
-        if len(anchors) >= 3:
-            anchors.append((len(clean_text), beat_duration_ms))
-            return anchors, False
+) -> tuple[tuple[int, int, int, int], ...]:
+    if not alignments:
+        return ()
+    spans: list[tuple[int, int, int, int]] = []
+    cursor = 0
+    lower_clean = clean_text.lower()
+    for item in alignments:
+        token = item.text.strip().lower()
+        if not token:
+            continue
+        pos = lower_clean.find(token, cursor)
+        if pos >= 0:
+            end_pos = pos + len(token)
+            start_ms = min(beat_duration_ms, item.start_ms)
+            end_ms = min(beat_duration_ms, max(start_ms, item.end_ms))
+            spans.append((pos, end_pos, start_ms, end_ms))
+            cursor = end_pos
+    return tuple(spans)
 
-    # Fallback: punctuation-weighted cumulative character timeline.
+
+def _resolve_aligned_cue_offset_ms(
+    char_offset: int,
+    token_spans: Sequence[tuple[int, int, int, int]],
+    clean_len: int,
+    beat_duration_ms: int,
+) -> int:
+    for start_char, end_char, start_ms, end_ms in token_spans:
+        if char_offset < end_char:
+            if char_offset <= start_char:
+                return start_ms
+            ratio = (char_offset - start_char) / float(end_char - start_char)
+            return min(beat_duration_ms, max(0, round(start_ms + ratio * (end_ms - start_ms))))
+
+    last_end_char, last_end_ms = token_spans[-1][1], token_spans[-1][3]
+    if char_offset <= last_end_char or clean_len <= last_end_char:
+        return last_end_ms
+    tail_ratio = min(1.0, (char_offset - last_end_char) / float(clean_len - last_end_char))
+    return min(
+        beat_duration_ms,
+        max(0, round(last_end_ms + tail_ratio * (beat_duration_ms - last_end_ms))),
+    )
+
+
+def _build_fallback_char_anchors(
+    clean_text: str,
+    beat_duration_ms: int,
+) -> tuple[tuple[int, int], ...]:
     weights: list[float] = []
     for ch in clean_text:
         if ch in "。！？；!?;":
@@ -329,10 +400,10 @@ def _build_char_time_anchors(
     for idx, w in enumerate(weights, start=1):
         running += w
         fallback_anchors.append((idx, round(beat_duration_ms * (running / total_w))))
-    return fallback_anchors, True
+    return tuple(fallback_anchors)
 
 
-def _interpolate_char_offset_ms(
+def _interpolate_fallback_offset_ms(
     char_offset: int,
     anchors: Sequence[tuple[int, int]],
     beat_duration_ms: int,

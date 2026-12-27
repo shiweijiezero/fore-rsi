@@ -12,8 +12,8 @@ Programmatic explanatory animations degenerate into bare monochrome wireframes o
 Code-driven animation engines such as Manim [1, 2], Motion Canvas [3], and React with Remotion [4] decouple vector geometry from manual timeline dragging, yet LLM-authored and first-draft programmatic videos routinely fail on four perceptual and spatial bottlenecks:
 
 1. Bare wireframe emptiness versus neon overload: scripts either draw thin 1 px black outlines with `fill="none"` over stark white backgrounds (leaving over 85% of pixels empty and flat) or pile six to eight saturated RGB neon hues onto pure black with glowing shadows on every minor label.
-2. Nauseating camera bounce and high-zoom speed distortion: applying underdamped UI springs ($\zeta < 0.5$) to viewport pans causes the entire coordinate grid to oscillate, while interpolating camera scale linearly from $1\times$ to $4\times$ makes early frames rush and high-magnification frames crawl.
-3. Mid-transition glyph ink-blobs: fading or translating all terms of equation $A$ into equation $B$ over the same $[0, 1]$ interval causes deleted terms, conserved variables, and newly inserted operators to pile atop the equals sign at $p = 0.5$ [2, 3].
+2. Camera bounce and linear-zoom distortion: applying underdamped UI springs ($\zeta < 0.5$) to viewport pans causes the entire coordinate grid to oscillate, while interpolating camera scale linearly from $1\times$ to $4\times$ makes early frames rush and high-magnification frames crawl.
+3. Mid-transition glyph ink-blobs: fading or translating all terms of equation $A$ into equation $B$ over the same $[0, 1]$ interval causes deleted terms, conserved variables, and newly inserted operators to collide across the central relation and neighboring slots [2, 3].
 4. Silent exit-0 spatial collisions: across 26 programmatic video benchmarks surveyed by Tang et al. [8], syntax-clean scripts that exit with status 0 still exhibit over 40% label-to-label overlap, line-pierced text, or viewport margin clipping [6, 7].
 
 Addressing all four bottlenecks together turns raw API calls into a deterministic visual choreography pipeline.
@@ -25,11 +25,11 @@ Stratify programmatic choreography invariants across three portability tiers:
 ```text
 Analytical state kernel --> 5-layer mineral/botanical tonal hierarchy (WCAG >= 4.5:1 text)
                         --> Damped camera staging (zeta in [0.95, 1.25], log-scale zoom)
-                        --> 3-phase arc morph [0..0.35, 0.20..0.80, 0.65..1.00] + AABB guard
+                        --> 3-phase arc morph [0..0.35, 0.20..0.80, 0.75..1.00] + AABB guard
 ```
 
 1. Cross-engine universal invariants: single-source analytical state mapping $V = f(t, \text{state})$, variable-to-color conservation across geometric and algebraic views [1], second-order harmonic damping ratios $\zeta$, logarithmic perceptual zoom $z_0 (z_1 / z_0)^u$ [3, 4], three-phase staggered morph windows [3], and axis-aligned bounding-box (AABB) non-overlap constraints [6, 7] hold identically across Manim, Motion Canvas, Remotion, D3, Canvas 2D, and Three.js.
-2. Parameters requiring sub-15-second probe recalibration: minimum stage font pixel sizes, stroke halo widths, and safe edge margins depend on target aspect ratio (`16:9` landscape versus `375 px` mobile portrait cards) and CJK versus Latin glyph metrics; recalibrate via a local headless frame render or AABB layout probe before publishing.
+2. Sub-15-second probe recalibration parameters: minimum stage font pixel sizes, stroke halo widths, and safe edge margins depend on target aspect ratio (`16:9` landscape versus `375 px` mobile portrait cards) and CJK versus Latin glyph metrics; recalibrate via a local headless frame render or AABB layout probe before publishing.
 3. Engine-specific runtime constraints: Remotion scales responsive player containers via CSS transforms, so DOM `getBoundingClientRect()` readings must divide by `useCurrentScale()` [4]; Motion Canvas evaluates generator timelines sequentially from scene entry [3]; Manim `TransformMatchingTex` requires explicit double-brace substring token boundaries [2].
 
 ## Principles and Analysis
@@ -40,7 +40,7 @@ Think of an explanatory frame as an editorial scientific plate rather than a sli
 
 | Visual Plane | Luminance / Opacity Role | Quantitative Contract |
 | --- | --- | --- |
-| 1. Tinted ground and reference grid | Absorbs pure-white glare and anchors spatial scale | Ground `#FAF8F4` ($Y \approx 0.92$) or `#0F1218` ($Y \approx 0.012$); grid lines at `6%` to `10%` alpha |
+| 1. Tinted ground and reference grid | Absorbs pure-white glare and anchors spatial scale | Ground `#FAF8F4` ($Y \approx 0.94$) or `#0F1218` ($Y \approx 0.0060$); grid lines at `6%` to `10%` alpha |
 | 2. Translucent volumetric body | Gives physical media, wells, and phase regions tactile mass | Multi-stop tonal ramp [1] filled at `14%` to `28%` alpha plus radial focus halo (`28% -> 0%`) |
 | 3. Conserved primary strokes | Maps 2 to 3 active domain variables across views (`t2c` [1]) | 2 to 3 mineral/botanical hues; graphical contrast $\ge 3.0:1$ against ground, stroke `2.5` to `3.5 px` |
 | 4. De-emphasized historical context | Preserves prior equations or reference trajectories without noise | Dimmed smoothly to opacity $\alpha_{\text{dim}} \in [0.20, 0.28]$ or docked to corner at `0.68x` scale [1] |
@@ -62,7 +62,7 @@ $$
 M_p(\zeta) = \exp\!\left(\frac{-\pi \zeta}{\sqrt{1 - \zeta^2}}\right)
 $$
 
-Camera pans, viewport zooms, and corner docking must hold $\zeta \in [0.95, 1.25]$ ($M_p < 0.5\%$) so the reference frame settles without oscillation. Discrete token arrivals, collision markers, and callout boxes benefit from lightly underdamped springs $\zeta \in [0.68, 0.82]$ ($M_p \in [1.2\%, 5.6\%]$), whereas $\zeta < 0.45$ ($M_p > 20\%$) produces distracting rubbery bounce. When tracking a moving target continuously across variable timestep $\Delta t$, replace frame-rate-dependent recursive `lerp` with exact exponential decay $x(t + \Delta t) = x^* + (x(t) - x^*) e^{-\lambda \Delta t}$ for decay rate $\lambda > 0$.
+Camera pans, viewport zooms, and corner docking must hold $\zeta \in [0.95, 1.25]$ ($M_p < 0.5\%$) so the reference frame settles without oscillation. Discrete token arrivals, collision markers, and callout boxes benefit from lightly underdamped springs $\zeta \in [0.68, 0.82]$ ($M_p \in [1.1\%, 5.4\%]$), whereas $\zeta < 0.45$ ($M_p > 20\%$) produces distracting rubbery bounce. When tracking a moving target continuously across variable timestep $\Delta t$, replace frame-rate-dependent recursive `lerp` with exact exponential decay $x(t + \Delta t) = x^* + (x(t) - x^*) e^{-\lambda \Delta t}$ for decay rate $\lambda > 0$.
 
 During a camera zoom from magnification $z_0 > 0$ to $z_1 > 0$ over eased progress $u \in [0, 1]$, linear interpolation $z_{\text{lin}}(u) = z_0 + (z_1 - z_0) u$ makes relative screen-space velocity $\dot{z} / z$ drop as $1 / z$. Interpolating in logarithmic perceptual scale keeps relative expansion uniform [4]:
 
@@ -75,8 +75,8 @@ $$
 Directly cross-fading or linearly sliding algebraic terms between step $k$ and step $k+1$ causes opposing horizontal paths to collide across the central relation symbol. Following Motion Canvas `SVG.tweenSvg` [3] and Manim `TransformMatchingTex` [2], partition normalized morph progress $p \in [0, 1]$ into three staggered windows with normal arc lift $h_{\text{arc}} > 0$:
 
 1. Cancellation exit $p \in [0.00, 0.35]$: unmatched source terms fade out $\alpha_{\text{out}}(p) = \max(0, 1 - p / 0.35)$ in place to clear visual lanes early.
-2. Conserved-term arc migration $p \in [0.20, 0.80]$: matched terms remap $u = \mathrm{smoothstep}(\mathrm{clamp}((p - 0.20) / 0.60, 0, 1))$ and translate along $\mathbf{r}(u) = (1 - u)\mathbf{r}_0 + u\mathbf{r}_1 + \mathbf{n}_{\perp} h_{\text{arc}} \sin(\pi u)$, lifting conserved variables over stationary or counter-moving neighbors. To clear an inline obstacle of combined half-height plus gutter $H_{\text{clear}} = \frac{1}{2}(h_{\text{move}} + h_{\text{obs}}) + g$ whose horizontal overlap begins at normalized shoulder $u_{\text{sh}} \in (0, 0.5]$, choose $h_{\text{arc}} > H_{\text{clear}} / \sin(\pi u_{\text{sh}})$.
-3. Insertion arrival $p \in [0.65, 1.00]$: newly introduced terms fade in $\alpha_{\text{in}}(p) = \mathrm{clamp}((p - 0.65) / 0.35, 0, 1)$ once conserved terms near their destinations.
+2. Conserved-term arc flight $p \in [0.20, 0.80]$: matched terms remap $u = \mathrm{smoothstep}(\mathrm{clamp}((p - 0.20) / 0.60, 0, 1))$ and translate along $\mathbf{r}(u) = (1 - u)\mathbf{r}_0 + u\mathbf{r}_1 + \mathbf{n}_{\perp} h_{\text{arc}} \sin(\pi u)$, lifting conserved variables over stationary or counter-moving neighbors. For each concurrently visible obstacle of combined half-height plus gutter $H_{\text{clear}} = \frac{1}{2}(h_{\text{move}} + h_{\text{obs}}) + g$ whose horizontal AABB overlap interval intersected with the obstacle's visible window spans $[u_{\text{enter}}, u_{\text{exit}}] \subset (0, 1)$, define the active shoulder $u_{\text{sh}} = \min(u_{\text{enter}}, 1 - u_{\text{exit}}) \in (0, 0.5]$ and choose $h_{\text{arc}} > H_{\text{clear}} / \sin(\pi u_{\text{sh}})$.
+3. Insertion arrival $p \in [0.75, 1.00]$: newly introduced terms fade in $\alpha_{\text{in}}(p) = \mathrm{clamp}((p - 0.75) / 0.25, 0, 1)$ after cubic smoothstep deceleration has carried landing conserved terms past adjacent operator gutters (tightening Motion Canvas `SVG.tweenSvg`'s symmetric $[0.65, 1.00]$ vector cross-fade [3] so tight kerning pairs never collide during descent).
 
 At every sampled keyframe, every visible text label and primary callout box $B_i = (x_{i,\min}, y_{i,\min}, x_{i,\max}, y_{i,\max})$ padded by gutter $g \ge 4\text{ px}$ must lie inside the stage safe rectangle $[M_x, W - M_x] \times [M_y, H - M_y]$ and satisfy $\mathrm{area}(B_i \cap B_j) = 0$ for all $i \ne j$ [6, 7].
 
@@ -88,6 +88,7 @@ The companion directory provides the palette hierarchy auditor, spring damping a
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 
@@ -111,6 +112,30 @@ class SpringSpec:
         return math.exp((-math.pi * zeta) / math.sqrt(1.0 - zeta * zeta))
 
 
+@dataclass(frozen=True, slots=True)
+class BoundingBox2D:
+    """Axis-aligned 2D stage bounding box `(left, top, right, bottom)` in stage coordinates."""
+
+    label: str
+    left: float
+    top: float
+    right: float
+    bottom: float
+    opacity: float = 1.0
+
+
+@dataclass(frozen=True, slots=True)
+class MorphTermTrack:
+    """One equation sub-expression classified as `'removed'`, `'conserved'`, or `'added'`."""
+
+    key: str
+    role: str
+    start_center: tuple[float, float]
+    end_center: tuple[float, float]
+    size: tuple[float, float]
+    arc_lift_px: float = 0.0
+
+
 def perceptual_camera_zoom(z_start: float, z_end: float, eased_progress: float) -> float:
     """Interpolate camera zoom logarithmically so relative pixel velocity stays constant."""
     u = min(1.0, max(0.0, eased_progress))
@@ -118,27 +143,36 @@ def perceptual_camera_zoom(z_start: float, z_end: float, eased_progress: float) 
 
 
 def staggered_arc_morph_state(
-    start_xy: tuple[float, float],
-    end_xy: tuple[float, float],
+    tracks: Sequence[MorphTermTrack],
     progress: float,
     *,
-    arc_lift_px: float = 24.0,
-) -> tuple[float, tuple[float, float], float]:
-    """Return `(removed_alpha, conserved_xy, added_alpha)` across 3 staggered windows."""
+    staggered: bool = True,
+) -> tuple[BoundingBox2D, ...]:
+    """Evaluate active term bounding boxes across 3 staggered windows (`0..0.35`, `0.20..0.80`, `0.75..1.00`)."""
     p = min(1.0, max(0.0, progress))
-    removed_alpha = max(0.0, 1.0 - p / 0.35)
-    raw_u = min(1.0, max(0.0, (p - 0.20) / 0.60))
-    u = raw_u * raw_u * (3.0 - 2.0 * raw_u)
-    x = start_xy[0] + (end_xy[0] - start_xy[0]) * u
-    y = start_xy[1] + (end_xy[1] - start_xy[1]) * u - arc_lift_px * math.sin(math.pi * u)
-    added_alpha = min(1.0, max(0.0, (p - 0.65) / 0.35))
-    return removed_alpha, (x, y), added_alpha
+    boxes: list[BoundingBox2D] = []
+    for item in tracks:
+        w, h = item.size
+        if item.role == "removed":
+            alpha, (cx, cy) = max(0.0, 1.0 - (p / 0.35 if staggered else p)), item.start_center
+        elif item.role == "added":
+            alpha, (cx, cy) = (min(1.0, max(0.0, (p - 0.75) / 0.25)) if staggered else p), item.end_center
+        else:
+            raw_u = min(1.0, max(0.0, (p - 0.20) / 0.60)) if staggered else p
+            u = raw_u * raw_u * (3.0 - 2.0 * raw_u) if staggered else raw_u
+            lift = item.arc_lift_px * math.sin(math.pi * u) if staggered else 0.0
+            cx = item.start_center[0] + (item.end_center[0] - item.start_center[0]) * u
+            cy = item.start_center[1] + (item.end_center[1] - item.start_center[1]) * u - lift
+            alpha = 1.0
+        if alpha >= 0.15:
+            boxes.append(BoundingBox2D(item.key, cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h, alpha))
+    return tuple(boxes)
 ```
 
-Run the standalone falsification probe under zero-bytecode mode to confirm that valid mineral-palette, critically damped, arc-lifted scenes pass while underdamped camera wobble, linear mid-morph equation collisions, bare monochrome wireframes, and 8-hue neon clutter are deterministically rejected in under 50 milliseconds:
+Run the standalone falsification probe under zero-bytecode mode to confirm that valid mineral-palette, critically damped, arc-lifted scenes pass across a 201-step trajectory grid while underdamped camera wobble, linear equation collisions, bare monochrome wireframes, and neon clutter are deterministically rejected in under 50 milliseconds:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 knowledge/general/visual-and-explanatory-media/layered-palette-damped-camera-and-collision-free-morphing/verify_probe.py
+PYTHONDONTWRITEBYTECODE=1 uv run --no-sync python -B knowledge/general/visual-and-explanatory-media/layered-palette-damped-camera-and-collision-free-morphing/verify_probe.py
 ```
 
 ## Experimental Setup
@@ -158,7 +192,7 @@ Combining layered tonal palettes, stratified spring damping, staggered arc morph
 | --- | --- | --- | --- |
 | Spatial & temporal predicate verification [7] | Exit-0 scripts pass $>40\%$ overlapping or clipped labels [8] | Deterministic AABB + motion predicates catch spatial/order bugs | 93.3% human agreement in MoVer (+4.4 to +12.8 pts over pure VLM judges) [7] |
 | Visual anchor layout refinement [6] | Unconstrained coordinates drift off-screen or block equations | Anchor-guided spatial critique + single-truth coordinates | Lifts `TeachQuiz` knowledge recovery and layout aesthetics across `MMMC` [6] |
-| 3-phase arc equation morph [2, 3] | Linear `[0..1]` cross-slide collides terms over `=` at $p = 0.50$ | Staggered windows + normal arc lift $h_{\text{arc}} \ge 22\text{ px}$ | 0 px pairwise AABB overlap across all $p \in [0, 1]$ in companion probe |
+| 3-phase arc equation morph [2, 3] | Linear `[0..1]` slide collides `b` over `=` ($p \approx 0.31$) and 3 pairs at $p = 0.50$ | Staggered windows + analytical lift $h_{\text{arc}} = 82.6\text{ px}$ ($u_{\text{sh}} = 0.139$) | 0 px pairwise AABB overlap across 201-step $p \in [0, 1]$ probe grid |
 | Log-scale camera + $\zeta \ge 1.0$ spring [3, 4] | $\zeta = 0.30$ camera overshoots by $37.2\%$; linear $1\to 4\times$ zoom stalls | $\zeta \in [1.0, 1.2]$ yields $0.0\%$ camera overshoot; uniform $\dot{z}/z$ | Constant relative magnification rate $\ln(z_1/z_0)$ across zoom span |
 
 ### Parameter Recalibration and Breakdown Boundaries

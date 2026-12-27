@@ -66,6 +66,35 @@ def run_probe() -> None:
     assert lead_frame == round((4300 / 1000.0) * 30)
     assert lead_frame < round((cue_ms / 1000.0) * 30)
 
+    # Unpunctuated adjacent CJK tokens across a 500ms prosodic pause plus first-word leading silence (120ms):
+    # `[obs]` (offset 0) must map to first word's `start_ms=120` (not `0`), and `[refract]` (offset 4)
+    # must map to `"折射"`'s onset `1320ms` after the pause (not `"水面"`'s end `820ms`).
+    pause_script = "  [obs]观察水面[refract]折射光线[tail_cue]偏折  "
+    pause_alignments = (
+        WordAlignment("观察", 120, 420),
+        WordAlignment("水面", 420, 820),
+        WordAlignment("折射", 1320, 1750),
+        WordAlignment("光线", 1750, 2250),
+        WordAlignment("偏折", 2780, 2960),
+    )
+    pause_resolved = resolve_beat_cues_and_lead_frames(
+        pause_script,
+        beat_start_ms=1000,
+        beat_duration_ms=3000,
+        fps=30,
+        visual_lead_ms=150,
+        alignments=pause_alignments,
+    )
+    pause_audio = dict(pause_resolved.cue_audio_ms)
+    pause_frames = dict(pause_resolved.cue_visual_lead_frames)
+    assert pause_audio["obs"] == 1000 + 120
+    assert pause_frames["obs"] == pause_resolved.start_frame  # 1120 - 150 clamps cleanly to 1000ms
+    assert pause_audio["refract"] == 1000 + 1320
+    assert pause_frames["refract"] == round(((2320 - 150) / 1000.0) * 30)
+    # Late-beat word cue (`2780ms` into a `3000ms` beat) preserves exact `t_word - lead` without silent tail clamping.
+    assert pause_audio["tail_cue"] == 1000 + 2780
+    assert pause_frames["tail_cue"] == round(((3780 - 150) / 1000.0) * 30)
+
     # Graceful fallback when backup TTS provider omits WordBoundary items.
     fallback_resolved = resolve_beat_cues_and_lead_frames(
         raw_script,
@@ -129,6 +158,35 @@ def run_probe() -> None:
     evolving_audit = audit_multi_frame_motion(beats, evolving_map, fps=30)
     assert evolving_audit.is_genuine_motion
     assert evolving_audit.active_beat_transitions_moving == 2
+    assert evolving_audit.max_freeze_duration_s < 1.0
+
+    # Partial-clip freeze mutant: Beat 1 animates (`0..4 s`), then Beat 2 sits 100% frozen across `4..9 s`
+    # (`5.8 s` continuous freeze from frame 84 to frame 258). Must be rejected even though half of beats moved!
+    partial_freeze_beats = ((0, 120), (120, 150))
+    partial_freeze_map = {
+        18: _render_synthetic_ray_raster(0.18),
+        84: _render_synthetic_ray_raster(0.62),
+        110: _render_synthetic_ray_raster(0.62),
+        142: _render_synthetic_ray_raster(0.62),
+        225: _render_synthetic_ray_raster(0.62),
+        258: _render_synthetic_ray_raster(0.62),
+    }
+    partial_freeze_audit = audit_multi_frame_motion(
+        partial_freeze_beats, partial_freeze_map, fps=30
+    )
+    assert not partial_freeze_audit.is_genuine_motion
+    assert partial_freeze_audit.max_freeze_duration_s > 5.0
+
+    # Jump-cut PPT slide mutant: hard cut between two completely motionless 3.5-second slides must also fail.
+    jump_cut_beats = ((0, 105), (105, 105))
+    slide_a = _render_synthetic_ray_raster(0.25)
+    slide_b = _render_synthetic_ray_raster(0.85)
+    jump_cut_map = {
+        **{f: slide_a for f in tri_phase_beat_frames(0, 105)},
+        **{f: slide_b for f in tri_phase_beat_frames(105, 105)},
+    }
+    jump_cut_audit = audit_multi_frame_motion(jump_cut_beats, jump_cut_map, fps=30)
+    assert not jump_cut_audit.is_genuine_motion
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     assert elapsed_ms < 1000.0

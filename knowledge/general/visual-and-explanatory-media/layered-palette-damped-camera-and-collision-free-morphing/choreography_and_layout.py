@@ -6,7 +6,7 @@
 Verification flow:
     PaletteHierarchySpec --> audit_palette_hierarchy (WCAG contrast + tonal fill vs wireframe/neon)
     SpringSpec           --> damping_ratio & peak_overshoot + exponential_decay_step + perceptual_camera_zoom
-    BoundingBox2D[]      --> staggered_arc_morph_boxes + audit_stage_layout (safe margin + pairwise AABB)
+    MorphTermTrack[]     --> compute_track_arc_lift_px + staggered_arc_morph_state + audit_stage_layout
 """
 
 from __future__ import annotations
@@ -25,11 +25,18 @@ __all__ = [
     "audit_palette_hierarchy",
     "audit_stage_layout",
     "compute_min_arc_lift_px",
+    "compute_track_arc_lift_px",
     "exponential_decay_step",
     "perceptual_camera_zoom",
     "staggered_arc_morph_state",
     "wcag_contrast_ratio",
 ]
+
+_REMOVED_EXIT_END_P = 0.35
+_CONSERVED_MOVE_START_P = 0.20
+_CONSERVED_MOVE_END_P = 0.80
+_ADDED_ENTRY_START_P = 0.75
+_BOX_EMIT_OPACITY = 0.15
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,14 +231,94 @@ def compute_min_arc_lift_px(
     *,
     gutter_px: float = 4.0,
     shoulder_u: float = 0.15,
+    safety_pad_px: float = 1.0,
 ) -> float:
     """Compute minimum sinusoidal arc amplitude `h_arc` clearing an inline obstacle across `[shoulder_u, 1 - shoulder_u]`."""
     if moving_height <= 0.0 or obstacle_height <= 0.0:
         raise ValueError("Term heights must be strictly positive.")
-    if not (0.02 <= shoulder_u <= 0.5):
-        raise ValueError(f"shoulder_u must lie in [0.02, 0.5], got {shoulder_u}")
-    vertical_clearance = 0.5 * (moving_height + obstacle_height) + max(0.0, gutter_px) + 1.0
+    if not (0.005 <= shoulder_u <= 0.5):
+        raise ValueError(f"shoulder_u must lie in [0.005, 0.5], got {shoulder_u}")
+    vertical_clearance = (
+        0.5 * (moving_height + obstacle_height) + max(0.0, gutter_px) + max(0.0, safety_pad_px)
+    )
     return vertical_clearance / math.sin(math.pi * shoulder_u)
+
+
+def compute_track_arc_lift_px(
+    moving_key: str,
+    tracks: Sequence[MorphTermTrack],
+    *,
+    gutter_px: float = 4.0,
+    visible_opacity_threshold: float = 0.18,
+    safety_pad_px: float = 1.0,
+) -> float:
+    """Derive minimum arc lift `h_arc` for `moving_key` from exact horizontal-overlap intervals against all visible tracks.
+
+    Intersects each obstacle's horizontal AABB overlap interval `|x_move(u) - x_obs(u)| < W_clear`
+    with its simultaneous visibility interval `alpha_obs(p) >= visible_opacity_threshold` in eased
+    progress `u in [0, 1]`, taking `shoulder_u = min(u_enter, 1 - u_exit)` over every active pair.
+    """
+    moving = next((t for t in tracks if t.key == moving_key), None)
+    if moving is None or moving.role != "conserved":
+        raise ValueError(f"Track {moving_key!r} must exist with role='conserved'.")
+
+    x_a0, y_a0 = moving.start_center
+    x_a1, y_a1 = moving.end_center
+    w_a, h_a = moving.size
+    pad_g = max(0.0, gutter_px)
+    vis_alpha = max(_BOX_EMIT_OPACITY, visible_opacity_threshold)
+    required_lift = 0.0
+
+    for obs in tracks:
+        if obs.key == moving.key:
+            continue
+        w_b, h_b = obs.size
+        if obs.role == "conserved":
+            u_vis_0, u_vis_1 = 0.0, 1.0
+            d0 = x_a0 - obs.start_center[0]
+            d1 = x_a1 - obs.end_center[0]
+            dy_max = max(y_a0 - obs.start_center[1], y_a1 - obs.end_center[1])
+            obs_lift = obs.arc_lift_px
+        elif obs.role == "removed":
+            p_vis_end = _REMOVED_EXIT_END_P * (1.0 - vis_alpha)
+            u_vis_0, u_vis_1 = 0.0, _eased_conserved_u(p_vis_end)
+            d0 = x_a0 - obs.start_center[0]
+            d1 = x_a1 - obs.start_center[0]
+            dy_max = max(y_a0 - obs.start_center[1], y_a1 - obs.start_center[1])
+            obs_lift = 0.0
+        elif obs.role == "added":
+            p_vis_start = _ADDED_ENTRY_START_P + vis_alpha * (1.0 - _ADDED_ENTRY_START_P)
+            u_vis_0, u_vis_1 = _eased_conserved_u(p_vis_start), 1.0
+            d0 = x_a0 - obs.end_center[0]
+            d1 = x_a1 - obs.end_center[0]
+            dy_max = max(y_a0 - obs.end_center[1], y_a1 - obs.end_center[1])
+            obs_lift = 0.0
+        else:
+            raise ValueError(f"Unknown MorphTermTrack role {obs.role!r}")
+
+        w_clear = 0.5 * (w_a + w_b) + pad_g
+        x_overlap = _linear_abs_lt_interval(d0, d1, w_clear)
+        if x_overlap is None:
+            continue
+        u_enter = max(x_overlap[0], u_vis_0)
+        u_exit = min(x_overlap[1], u_vis_1)
+        if u_enter >= u_exit:
+            continue
+
+        h_clear = 0.5 * (h_a + h_b) + pad_g + dy_max
+        if h_clear <= 0.0:
+            continue
+        if u_enter <= 1e-6 or u_exit >= 1.0 - 1e-6:
+            raise ValueError(
+                f"Track {moving_key!r} overlaps {obs.key!r} at morph endpoint u in {{0, 1}}."
+            )
+        u_shoulder = min(u_enter, 1.0 - u_exit)
+        pair_lift = obs_lift + (h_clear + max(0.0, safety_pad_px)) / math.sin(
+            math.pi * u_shoulder
+        )
+        required_lift = max(required_lift, pair_lift)
+
+    return required_lift
 
 
 def staggered_arc_morph_state(
@@ -243,21 +330,24 @@ def staggered_arc_morph_state(
     """Evaluate active term bounding boxes at normalized morph progress `progress in [0, 1]`.
 
     When `staggered=True`, runs 3-phase windows (`0..0.35` exit, `0.20..0.80` arc migration,
-    `0.65..1.00` entry). When `staggered=False`, simulates naive linear `[0..1]` cross-sliding.
+    `0.75..1.00` entry). When `staggered=False`, simulates naive linear `[0..1]` cross-sliding.
     """
     p = min(1.0, max(0.0, progress))
     boxes: list[BoundingBox2D] = []
     for item in tracks:
         w, h = item.size
         if item.role == "removed":
-            alpha = max(0.0, 1.0 - (p / 0.35 if staggered else p))
+            alpha = max(0.0, 1.0 - (p / _REMOVED_EXIT_END_P if staggered else p))
             cx, cy = item.start_center
         elif item.role == "added":
-            alpha = min(1.0, max(0.0, (p - 0.65) / 0.35)) if staggered else p
+            alpha = (
+                min(1.0, max(0.0, (p - _ADDED_ENTRY_START_P) / (1.0 - _ADDED_ENTRY_START_P)))
+                if staggered
+                else p
+            )
             cx, cy = item.end_center
         elif item.role == "conserved":
-            raw_u = min(1.0, max(0.0, (p - 0.20) / 0.60)) if staggered else p
-            u = raw_u * raw_u * (3.0 - 2.0 * raw_u) if staggered else raw_u
+            u = _eased_conserved_u(p) if staggered else p
             lift = item.arc_lift_px * math.sin(math.pi * u) if staggered else 0.0
             cx = item.start_center[0] + (item.end_center[0] - item.start_center[0]) * u
             cy = item.start_center[1] + (item.end_center[1] - item.start_center[1]) * u - lift
@@ -265,7 +355,7 @@ def staggered_arc_morph_state(
         else:
             raise ValueError(f"Unknown MorphTermTrack role {item.role!r}")
 
-        if alpha >= 0.15:
+        if alpha >= _BOX_EMIT_OPACITY:
             boxes.append(
                 BoundingBox2D(
                     label=item.key,
@@ -341,3 +431,22 @@ def _hsv_saturation(rgb: tuple[int, int, int]) -> float:
     if hi == 0:
         return 0.0
     return (hi - min(rgb)) / float(hi)
+
+
+def _eased_conserved_u(progress: float) -> float:
+    span = _CONSERVED_MOVE_END_P - _CONSERVED_MOVE_START_P
+    raw_u = min(1.0, max(0.0, (progress - _CONSERVED_MOVE_START_P) / span))
+    return raw_u * raw_u * (3.0 - 2.0 * raw_u)
+
+
+def _linear_abs_lt_interval(d0: float, d1: float, bound: float) -> tuple[float, float] | None:
+    if bound <= 0.0:
+        return None
+    delta = d1 - d0
+    if abs(delta) <= 1e-12:
+        return (0.0, 1.0) if abs(d0) < bound else None
+    u_low = (-bound - d0) / delta
+    u_high = (bound - d0) / delta
+    lo = max(0.0, min(u_low, u_high))
+    hi = min(1.0, max(u_low, u_high))
+    return (lo, hi) if lo < hi else None

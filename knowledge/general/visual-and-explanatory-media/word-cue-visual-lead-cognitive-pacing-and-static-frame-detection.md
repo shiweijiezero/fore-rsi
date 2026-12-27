@@ -12,7 +12,7 @@ Hardcoding animation frame numbers before speech synthesis or locking visual hig
 Explanatory video pipelines and multi-agent lecture generators [6, 7] frequently pass code compilation and TTS synthesis checks while delivering exhausting or deceptive viewer experiences due to three temporal defects:
 
 1. Audio-visual drift and backward visual lag: when a script hardcodes `[0, 90]` frame intervals before generating speech, natural TTS prosody shifts clause durations so formulas disappear mid-sentence [3, 4]. Even when locked to exact word onset ($0\text{ ms}$ offset), a newly appearing pointer or highlight lags the learner's gaze because human eyes require 150 to 200 milliseconds of reactive saccade latency to locate and foveate the signaled region [1, 2].
-2. Zero-hold abrupt cuts versus cognitive overload: animations that finish morphing an equation on the exact final frame of a beat (`100%`) cut away before working memory can register the result [1, 5], whereas packing continuous speech above 4.2 words per second (or 5.8 CJK characters per second) alongside on-canvas transcript walls violates Mayer's Modality and Redundancy principles [1].
+2. Zero-hold cuts versus cognitive overload: animations that finish morphing an equation on the exact final frame of a beat (`100%`) cut away before working memory can register the result [1, 5], whereas packing continuous speech above 4.2 words per second (or 5.8 CJK characters per second) alongside on-canvas transcript walls violates Mayer's Modality and Redundancy principles [1].
 3. Frozen "fake video PPT" slides: single-midpoint screenshot checks (`50%` of clip duration) pass static diagrams pasted inside a `<Player>` container that sit completely motionless across 15 seconds of voiceover [5, 8].
 
 Coupling audio-first word-boundary scheduling with tri-phase frame-difference verification resolves all three defects deterministically at zero VLM token cost.
@@ -28,7 +28,7 @@ Spoken script with [cue] tags --> Strip tags -> TTS synthesis -> WordBoundary in
 ```
 
 1. Cross-engine universal invariants: audio-first timeline sizing, inline `[cue]` bookmark stripping prior to TTS synthesis [3], reactive-saccade visual lead $\Delta t_{\text{lead}} \in [120, 200]\text{ ms}$ [1, 2], post-climax breathing holds $\Delta t_{\text{hold}} \in [350, 600]\text{ ms}$ [5], dual-channel separation (concise visual symbols on stage, full spoken caption outside the canvas [1]), and tri-phase (15%, 70%, and 92%) inter-frame motion verification apply across Remotion, Motion Canvas, Revideo, Manim, and HTML5 Canvas players.
-2. Parameters requiring sub-15-second probe recalibration: frame-integer offsets $\Delta F_{\text{lead}} = \mathrm{round}(\Delta t_{\text{lead}} \cdot \mathrm{fps} / 1000)$ scale linearly with frame rate (4 to 6 frames at 30 fps, or 8 to 12 frames at 60 fps), and comfortable speech density ceilings differ between English words (2.2 to 3.6 words/s) and CJK characters (3.2 to 5.2 chars/s).
+2. Sub-15-second probe recalibration parameters: frame-integer offsets $\Delta F_{\text{lead}} = \mathrm{round}(\Delta t_{\text{lead}} \cdot \mathrm{fps} / 1000)$ scale linearly with frame rate (4 to 6 frames at 30 fps, or 8 to 12 frames at 60 fps), and comfortable speech density ceilings differ between English words (2.2 to 3.6 words/s) and CJK characters (3.2 to 5.2 chars/s).
 3. Provider-specific timestamp fallbacks: neural TTS streams such as Edge TTS emit exact 100-nanosecond `WordBoundary` ticks, whereas providers returning raw audio bytes without word alignments require punctuation-weighted character-offset linear interpolation over the measured MP3 beat duration [3].
 
 ## Principles and Analysis
@@ -43,10 +43,10 @@ $$
 t_{\text{vis}} = \max\!\bigl(t_{\text{beat,start}},\; t_{\text{word}} - \Delta t_{\text{lead}}\bigr), \qquad \Delta t_{\text{lead}} \in [120, 200]\text{ ms}
 $$
 
-When the TTS engine returns ordered word boundaries $\{(c_k, t_k)\}_{k=1}^{M}$ pairing clean-text character offsets $c_k$ with audio onset times $t_k$, any inline bookmark `[name]` stripped at clean character offset $c^*$ maps via piecewise linear interpolation (`TimeInterpolator` [3]):
+When the TTS engine returns ordered word alignments $\{(c_{k,\text{start}}, c_{k,\text{end}}, t_{k,\text{start}}, t_{k,\text{end}})\}_{k=0}^{M-1}$ pairing clean-text character spans $[c_{k,\text{start}}, c_{k,\text{end}})$ with audio intervals $[t_{k,\text{start}}, t_{k,\text{end}}]$, let $k$ be the first token with $c^* < c_{k,\text{end}}$. Any bookmark `[name]` placed at token onset, after leading beat silence, or across an inter-word prosodic pause ($c^* \le c_{k,\text{start}}$) resolves directly to $t_{k,\text{start}}$, whereas bookmarks strictly inside a compound multi-character token ($c_{k,\text{start}} < c^* < c_{k,\text{end}}$) interpolate linearly (`TimeInterpolator` [3]):
 
 $$
-\hat{t}(c^*) = t_k + \frac{c^* - c_k}{\max(1, c_{k+1} - c_k)} (t_{k+1} - t_k), \qquad c_k \le c^* \le c_{k+1}
+\hat{t}(c^*) = \begin{cases} t_{k,\text{start}}, & c^* \le c_{k,\text{start}} \\[4pt] t_{k,\text{start}} + \dfrac{c^* - c_{k,\text{start}}}{c_{k,\text{end}} - c_{k,\text{start}}} \bigl(t_{k,\text{end}} - t_{k,\text{start}}\bigr), & c_{k,\text{start}} < c^* < c_{k,\text{end}} \end{cases}
 $$
 
 When a fallback TTS provider omits word boundaries ($M = 0$), weighting character spans by clause punctuation pauses ($+3.2$ character units for sentence stops, $+2.0$ for commas) estimates $\hat{t}(c^*)$ smoothly across `[t_beat,start, t_beat,end]` without crashing downstream frame functions [3].
@@ -72,7 +72,7 @@ $$
 \Delta_{\text{pix}}\bigl(I^{(r)}, I^{(r+1)}\bigr) = \frac{1}{255 \cdot H W C} \sum_{y,x,c} \bigl|I^{(r)}_{y,x,c} - I^{(r+1)}_{y,x,c}\bigr|
 $$
 
-When a clip exceeds 3.0 seconds yet $\max_{r} \Delta_{\text{pix}}(I^{(r)}, I^{(r+1)}) < \epsilon_{\text{static}}$ (with $\epsilon_{\text{static}} \approx 0.0015$, corresponding to $< 0.38$ gray levels out of 255 [5]) across three or more sampled phases, the stage is a frozen "fake video PPT" and must either animate verb-driven domain state continuously or convert to a crisp static figure.
+Across deduplicated ordered sample frames $F^{(0)} < F^{(1)} < \dots < F^{(R-1)}$ for a clip of duration $\ge 3.0\text{ s}$, define the maximum continuous static span $\Delta t_{\text{freeze,max}} = \max_{[a, b]} (F^{(b)} - F^{(a)}) / \mathrm{fps}$ over all contiguous runs where $\Delta_{\text{pix}}(I^{(r)}, I^{(r+1)}) < \epsilon_{\text{static}}$ for every $r \in [a, b)$ (with $\epsilon_{\text{static}} \approx 0.0015$, corresponding to $< 0.38$ gray levels out of 255 [5]). Whenever $\Delta t_{\text{freeze,max}} > 3.0\text{ s}$ or any multi-second beat ($L_b / \mathrm{fps} \ge 2.0\text{ s}$) fails to evolve across its active window ($\Delta_{\text{pix}}(I(F_{b,\text{enter}}), I(F_{b,\text{climax}})) < \epsilon_{\text{static}}$), the clip contains a frozen "fake video PPT" stretch and must either animate verb-driven domain state continuously or convert to a crisp static figure.
 
 ## Method and Implementation
 
@@ -110,7 +110,13 @@ def extract_cues_and_clean_text(marked_text: str) -> tuple[str, dict[str, int]]:
         cues.setdefault(match.group(1), clean_len)
         cursor = match.end()
     clean_parts.append(marked_text[cursor:])
-    return "".join(clean_parts).strip(), cues
+    raw_clean = "".join(clean_parts)
+    leading_ws = len(raw_clean) - len(raw_clean.lstrip())
+    stripped_clean = raw_clean.strip()
+    shifted = {
+        name: min(len(stripped_clean), max(0, pos - leading_ws)) for name, pos in cues.items()
+    }
+    return stripped_clean, shifted
 
 
 def tri_phase_beat_frames(start_frame: int, duration_in_frames: int) -> tuple[int, int, int]:
@@ -135,7 +141,7 @@ def mean_normalized_frame_diff(frame_a: Sequence[int], frame_b: Sequence[int]) -
 Execute the standalone falsification probe under zero-bytecode mode to verify `[cue]` extraction, word-boundary interpolation, fallback alignment without word timestamps, visual-lead compensation, cognitive overload rejection, and static fake-video PPT interception in under 50 milliseconds:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 knowledge/general/visual-and-explanatory-media/word-cue-visual-lead-cognitive-pacing-and-static-frame-detection/verify_probe.py
+PYTHONDONTWRITEBYTECODE=1 uv run --no-sync python -B knowledge/general/visual-and-explanatory-media/word-cue-visual-lead-cognitive-pacing-and-static-frame-detection/verify_probe.py
 ```
 
 ## Experimental Setup
@@ -154,13 +160,13 @@ Enforcing audio-first `[cue]` visual leads, post-climax breathing holds, and tri
 | Temporal or Verification Mechanism | Unaligned / Single-Frame Baseline | Synchronized Tri-Phase Pipeline | Measured Effect or Boundary |
 | --- | --- | --- | --- |
 | Inline `[cue]` + `150 ms` visual lead [1, 2, 3] | Highlight lags spoken noun or hardcodes `frame=90` | Gaze lands on signaled target right at word onset | Absorbs `150-200 ms` reactive saccade latency; zero drift on script edits |
-| Post-climax breathing window [1, 5] | Zero-hold cut (`落位即切`) wipes formula on settle frame | `350-600 ms` (`11-18` frames at `30 fps`) steady hold | Preserves working-memory consolidation before scene transition [5] |
-| Tri-phase (`15%`, `70%`, `92%`) pixel/DOM diff [5, 8] | Single `50%` midpoint frame passes frozen slides & misses `15%` clash | Samples entrance, settled peak, and pre-cut hold + $\Delta_{\text{pix}}$ gate | Catches 100% of static fake-video slides ($\Delta_{\text{pix}} < 0.0015$) at $0$ API cost |
+| Post-climax breathing window [1, 5] | Zero-hold cut (`settle-and-cut`) wipes formula on settle frame | `350-600 ms` (`11-18` frames at `30 fps`) steady hold | Preserves working-memory consolidation before scene transition [5] |
+| Tri-phase (`15%`, `70%`, `92%`) pixel/DOM diff [5, 8] | Single `50%` midpoint frame passes frozen slides & misses `15%` clash | Enforces $\Delta t_{\text{freeze,max}} \le 3.0\text{ s}$ + active `15% -> 70%` motion | Catches full, partial, and jump-cut static slides ($\Delta_{\text{pix}} < 0.0015$) at $0$ API cost |
 | Dual-channel stage text pruning [1, 6] | Full narration paragraph duplicated inside stage canvas | Symbols/labels on stage; spoken text in external caption bar | Eliminates split-attention reading competition [1] |
 
 ### Recalibration Rules and Breakdown Boundaries
 
-1. Exclude player chrome and subtitles before computing $\Delta_{\text{pix}}$: if the raster crop includes an animated bottom progress bar or changing subtitle strip, a 100% static stage diagram can exceed $\epsilon_{\text{static}} = 0.0015$ solely from subtitle glyph changes [5]. Always measure $\Delta_{\text{pix}}$ and DOM visual signatures strictly inside the stage viewport container.
+1. Stage-only raster cropping: if the raster crop includes an animated bottom progress bar or changing subtitle strip, a 100% static stage diagram can exceed $\epsilon_{\text{static}} = 0.0015$ solely from subtitle glyph changes [5]. Always measure $\Delta_{\text{pix}}$ and DOM visual signatures strictly inside the stage viewport container.
 2. Deliberate pedagogical holds under 3.0 seconds: pausing motion for 0.4 to 1.5 seconds at the end of a derivation beat is a desirable breathing window (`70% -> 92%` within the same beat may legitimately hold steady), whereas zero stage evolution across `15% -> 70%` within an active beat or across consecutive multi-second beats indicates a frozen slide [5].
 
 ## Pitfalls and Troubleshooting
