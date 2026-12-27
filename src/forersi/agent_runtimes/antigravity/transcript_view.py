@@ -18,6 +18,7 @@ from forersi.agent_runtimes.saved_transcript import (
     format_transient_continuation_notice,
     is_transient_continuation_prompt,
 )
+from forersi.agent_runtimes.transcript_heritage import is_synthetic_api_error_record
 from forersi.agent_runtimes.turn_attribution import TurnAttributionIndex
 from forersi.config import read_ui_language, ui_language_path
 from forersi.utils.math_text import clean_inline_latex
@@ -157,6 +158,8 @@ def _render_native_transcript_file(
     while idx < total_entries:
         entry = entries[idx]
         idx += 1
+        if is_synthetic_api_error_record(entry):
+            continue
         entry_type = entry.get("type")
         if entry_type == "USER_INPUT":
             raw_content = entry.get("content")

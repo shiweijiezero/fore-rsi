@@ -667,9 +667,7 @@ class AttachedCheckerSidecar:
                     ) -> None:
                         prior_name = target_checker.agent_name
                         checker_group = target_checker.workgroup
-                        if not await asyncio.to_thread(
-                            target_checker.has_substantive_work_history
-                        ):
+                        if not await asyncio.to_thread(target_checker.has_substantive_work_history):
                             if prior_name not in checker_group.agents:
                                 await target_checker.discard_unsettled_conversation()
                             if prior_name and prior_name not in checker_group.saved_member_names:

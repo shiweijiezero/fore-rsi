@@ -66,7 +66,6 @@ __all__ = [
     "lineage_heritage_path",
     "live_heritage_path",
     "persist_rotation_seat_heritage",
-    "read_latest_live_heritage_summary",
     "refresh_seat_live_heritage",
     "session_briefings_directory",
     "session_live_heritage_directory",
@@ -182,23 +181,6 @@ def refresh_seat_live_heritage(
     ).live_file
 
 
-def read_latest_live_heritage_summary(
-    session_directory: Path,
-    workgroup_name: str,
-    agent_name: str,
-) -> str:
-    """Return the latest uncapped settled step conclusion from `<seat>_live_heritage.md` or shift archive."""
-    for candidate in (
-        live_heritage_path(session_directory, workgroup_name, agent_name),
-        shift_heritage_path(session_directory, workgroup_name, agent_name),
-    ):
-        if candidate.is_file():
-            _, _, summary = _extract_final_shift_entry(candidate)
-            if summary:
-                return summary
-    return ""
-
-
 def _persist_seat_heritage(
     agent: BaseAgent,
     *,
@@ -268,26 +250,46 @@ def _persist_seat_heritage(
                 (*extra_transcript_files, *agent.agent_runtime.conversation_files())
             )
         )
-    if runtime_live_files and source_label != current_label:
+    pred_clean = (predecessor_member or "").strip().strip("/")
+    if runtime_live_files and (source_label != current_label or not pred_clean):
         src_idx = next(
-            (idx for idx, (lbl, _) in enumerate(rotation_generations) if lbl == source_label),
+            (
+                idx
+                for idx, (lbl, _) in enumerate(rotation_generations)
+                if lbl == source_label or lbl.startswith(f"{source_label}#shift-")
+            ),
             None,
         )
-        if src_idx is not None:
+        if src_idx is not None and rotation_generations[src_idx][0] == source_label:
             lbl, existing_files = rotation_generations[src_idx]
             rotation_generations[src_idx] = (
                 lbl,
                 tuple(resolve_heritage_transcript_paths((*existing_files, *runtime_live_files))),
             )
-        else:
+        elif src_idx is None:
             rotation_generations.append((source_label, runtime_live_files))
+        else:
+            covered_in_rot = {p.resolve() for _, g_files in rotation_generations for p in g_files}
+            uncovered_rot = tuple(
+                p for p in runtime_live_files if p.resolve() not in covered_in_rot
+            )
+            if uncovered_rot:
+                shift_prefix = f"{source_label}#shift-"
+                shift_nums = [
+                    int(suffix)
+                    for lbl, _ in rotation_generations
+                    if lbl.startswith(shift_prefix)
+                    and (suffix := lbl.removeprefix(shift_prefix)).isdigit()
+                ]
+                next_shift_lbl = (
+                    f"{shift_prefix}{max(shift_nums) + 1}" if shift_nums else source_label
+                )
+                rotation_generations.append((next_shift_lbl, uncovered_rot))
 
     all_generations = list(rotation_generations)
     if runtime_live_files:
         already_covered = {p.resolve() for _, g_files in all_generations for p in g_files}
-        uncovered_live = tuple(
-            p for p in runtime_live_files if p.resolve() not in already_covered
-        )
+        uncovered_live = tuple(p for p in runtime_live_files if p.resolve() not in already_covered)
         if uncovered_live:
             live_owner_label = source_label if source_label != current_label else current_label
             shift_prefix = f"{live_owner_label}#shift-"
@@ -348,27 +350,40 @@ def _persist_seat_heritage(
     written_shift: Path | None = None
     if write_rotation_files and rotation_generations:
         shift_file = shift_heritage_path(session_dir, wg_name, agent_short)
-        pred_clean = (predecessor_member or "").strip().strip("/")
-        imm_label, imm_files = next(
-            (
+        candidate_pairs: list[tuple[str, tuple[Path, ...]]] = []
+        if pred_clean:
+            candidate_pairs.extend(
                 pair
                 for pair in reversed(rotation_generations)
-                if pred_clean and pair[0] == pred_clean
-            ),
-            next(
-                (pair for pair in reversed(rotation_generations) if pair[0] != current_label),
-                rotation_generations[-1],
-            ),
-        )
-        shift_md = _render_immediate_shift_markdown(
-            role_name=agent.role_name,
-            target_member=current_label,
-            session_name=session_dir.name,
-            qualified_seat=qualified_seat,
-            imm_label=imm_label,
-            imm_files=imm_files,
-            is_human_chat_role=is_human_chat_role,
-        )
+                if pair[0] == pred_clean or pair[0].startswith(f"{pred_clean}#shift-")
+            )
+        for pair in reversed(rotation_generations):
+            if pair not in candidate_pairs:
+                candidate_pairs.append(pair)
+
+        shift_md = ""
+        for cand_label, cand_files in candidate_pairs:
+            # When the same member archived multiple in-place reset conversations (`cand_label == current_label`),
+            # prefer the newest non-empty shift window first so `_shift_heritage.md` reflects the immediate pre-reset window.
+            file_slices: tuple[Sequence[Path], ...] = (
+                (*((single_f,) for single_f in reversed(cand_files)), cand_files)
+                if (not pred_clean and cand_label == current_label and len(cand_files) > 1)
+                else (cand_files,)
+            )
+            for slice_files in file_slices:
+                shift_md = _render_immediate_shift_markdown(
+                    role_name=agent.role_name,
+                    target_member=current_label,
+                    session_name=session_dir.name,
+                    qualified_seat=qualified_seat,
+                    imm_label=cand_label,
+                    imm_files=slice_files,
+                    is_human_chat_role=is_human_chat_role,
+                )
+                if shift_md:
+                    break
+            if shift_md:
+                break
         if shift_md and _atomic_write_markdown(shift_file, shift_md):
             written_shift = shift_file
 

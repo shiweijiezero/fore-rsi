@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from forersi.agent_runtimes.pricing import ModelPricing, int_field
+from forersi.agent_runtimes.transcript_heritage import is_synthetic_api_error_record
 from forersi.agent_runtimes.usage_store import (
     IncrementalFileLedger,
     MemberAccumulator,
@@ -239,6 +240,8 @@ def apply_pi_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) ->
                     track_root_model=False,
                 )
         ledger.prompt_tracker.record_compaction(compact_key)
+        return
+    if is_synthetic_api_error_record(parsed):
         return
     msg = parsed.get("message")
     if (

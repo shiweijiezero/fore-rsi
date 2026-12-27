@@ -963,7 +963,10 @@ def build_and_persist_working_register(
     reg_file = working_register_path(resolved, active_member)
     preserved_scratchpad = extract_seat_scratchpad_notes(reg_file)
     worktree_notes = ""
-    if resolved_ws is not None and (wt_reg := resolved_ws / ".git" / "forersi_register.md").is_file():
+    if (
+        resolved_ws is not None
+        and (wt_reg := resolved_ws / ".git" / "forersi_register.md").is_file()
+    ):
         with suppress(OSError, UnicodeDecodeError):
             if raw_note := wt_reg.read_text(encoding="utf-8", errors="replace").strip():
                 worktree_notes = f"Source `{wt_reg}`:\n{raw_note}"

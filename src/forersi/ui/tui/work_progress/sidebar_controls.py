@@ -681,12 +681,24 @@ def build_coordinator_refresh_modal(
     language: UiLanguage,
 ) -> CoordinatorRefreshModal:
     """Construct the confirmation modal for an in-place `Coordinator` context rotation."""
-    compactions = max(2, coordinator.compaction_events)
-    return CoordinatorRefreshModal(
-        title_text=translate(
+    compactions = max(0, coordinator.compaction_events)
+    if compactions == 1:
+        title_text = translate(
+            "Refresh {agent} conversation (1 compaction)?",
+            language,
+        ).format(agent=coordinator.agent)
+    elif compactions >= 2:
+        title_text = translate(
             "Refresh {agent} conversation ({count} compactions)?",
             language,
-        ).format(agent=coordinator.agent, count=compactions),
+        ).format(agent=coordinator.agent, count=compactions)
+    else:
+        title_text = translate(
+            "Refresh {agent} conversation (context ceiling reached)?",
+            language,
+        ).format(agent=coordinator.agent)
+    return CoordinatorRefreshModal(
+        title_text=title_text,
         body_text=translate(
             "Replaces the degraded context window in place while deterministically carrying over all verbatim user prompts, recent visible replies, and live session ledgers.",
             language,

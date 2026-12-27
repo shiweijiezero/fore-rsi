@@ -1352,9 +1352,12 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         )
         status_right = ""
         if refresh_due:
-            status_text = self.app.tr("Compacted {count}x (press R to refresh)").format(
-                count=max(2, member.compaction_events)
-            )
+            if member.compaction_events >= 1:
+                status_text = self.app.tr("Compacted {count}x (press R to refresh)").format(
+                    count=member.compaction_events
+                )
+            else:
+                status_text = self.app.tr("Context ceiling reached (press R to refresh)")
         else:
             status_text = self.describe_member_activity(member, eff_state, completed=completed)
             if member.oversight_note and eff_state not in ("auth_required", "quota_exhausted"):

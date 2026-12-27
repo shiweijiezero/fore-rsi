@@ -951,12 +951,15 @@ class BaseAgent:
                             self,
                             node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                         )
+                    live_non_mcp_tools: int | None = None
                     if not self.base_workflow.storage_abandoned and not self.agent_runtime.closed:
-                        from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
+                        from forersi.workflow_runtimes.inflight_pulse import (
+                            count_member_tool_breakdown,
+                        )
 
                         with suppress(OSError, ValueError):
-                            live_steps = await asyncio.to_thread(
-                                count_member_tool_calls,
+                            live_steps, disk_non_mcp = await asyncio.to_thread(
+                                count_member_tool_breakdown,
                                 self.base_workflow.session_directory,
                                 self.workgroup.workgroup_name,
                                 self.agent_name,
@@ -966,6 +969,8 @@ class BaseAgent:
                             self.base_workflow.member_tool_call_counts[self.get_full_name()] = (
                                 live_steps
                             )
+                            if live_steps > 0:
+                                live_non_mcp_tools = disk_non_mcp
                     current_ws_sig = await asyncio.to_thread(
                         self.active_workspace_progress_signature
                     )
@@ -974,6 +979,7 @@ class BaseAgent:
                     status = self.tool_submission_status(
                         max_attempts=effective_limit,
                         current_workspace_sig=current_ws_sig,
+                        current_non_mcp_tools=live_non_mcp_tools,
                     )
                     self.log_step_attempt(
                         expected,
@@ -1537,7 +1543,9 @@ class BaseAgent:
                     idle_attempts = previous_step_tool_calls.idle_attempts
                     continuation_grants = previous_step_tool_calls.continuation_grants
                     preserved_tools = set(previous_step_tool_calls.successful_tools)
-            baseline_ws_sig = await asyncio.to_thread(self.active_workspace_progress_signature)
+            baseline_non_mcp, baseline_ws_sig = await asyncio.to_thread(
+                self._capture_tool_error_progress_snapshot
+            )
             self.step_tool_calls = StepToolCalls(
                 expected_tool_calls,
                 attempt_number,
@@ -1550,6 +1558,7 @@ class BaseAgent:
                     0,
                     self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0),
                 ),
+                attempt_baseline_non_mcp_tools=baseline_non_mcp,
                 attempt_baseline_workspace_sig=baseline_ws_sig,
                 attempt_baseline_conversation=self.observed_conversation_key,
                 attempt_baseline_tools=len(preserved_tools),
@@ -2163,7 +2172,7 @@ class BaseAgent:
 
     def has_substantive_work_history(self) -> bool:
         """Return `True` when this member has executed tools, settled turns, or produced replies."""
-        if self._turns_settled_in_window > 0 or self.observed_call_count > 0:
+        if self._turns_settled_in_window > 0:
             return True
         if self.step_tool_calls is not None and (
             bool(self.step_tool_calls.successful_tools)
@@ -2178,6 +2187,32 @@ class BaseAgent:
             self.agent_name,
             extra_files=self.agent_runtime.conversation_files(),
         )
+
+    def _capture_tool_error_progress_snapshot(self) -> tuple[int, str]:
+        """Capture `(non_mcp_native_tool_count, workspace_signature)` at a step boundary or `ToolError`."""
+        in_mem_tools = max(
+            0,
+            self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0),
+        )
+        non_mcp_tools = in_mem_tools
+        if not self.base_workflow.storage_abandoned and not self.agent_runtime.closed:
+            from forersi.workflow_runtimes.inflight_pulse import count_member_tool_breakdown
+
+            with suppress(OSError, ValueError):
+                disk_total, disk_non_mcp = count_member_tool_breakdown(
+                    self.base_workflow.session_directory,
+                    self.workgroup.workgroup_name,
+                    self.agent_name,
+                    active_files=self.agent_runtime.conversation_files(),
+                )
+                if disk_total > 0:
+                    if disk_total > in_mem_tools:
+                        self.agent_runtime.desired_pane_tool_calls = disk_total
+                        self.base_workflow.member_tool_call_counts[self.get_full_name()] = (
+                            disk_total
+                        )
+                    non_mcp_tools = disk_non_mcp
+        return non_mcp_tools, self.active_workspace_progress_signature()
 
     def active_workspace_progress_signature(self) -> str:
         """Return a fast fingerprint of the active bound candidate workspace, or `''` when unbound."""
@@ -2268,6 +2303,7 @@ class BaseAgent:
         )
         if current_id == SIGNED_OUT_PROFILE_ID:
             return False
+        had_work = await asyncio.to_thread(self.has_substantive_work_history)
         runtime_model = self.agent_runtime.model_selection()[0]
         target_model = runtime_model or self.agent_runtime.agent_config.model
         session_dir = (
@@ -2313,6 +2349,10 @@ class BaseAgent:
         ):
             if canonical_harness_name(member.agent_runtime.harness_name) == normalized:
                 member.agent_runtime.sync_profile_reload_if_needed()
+        if not had_work:
+            with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                await self.agent_runtime.discard_unsettled_conversation()
+            self.clear_prompt_observation_state()
         self.agent_runtime.profile_reload_pending = True
         try:
             reloaded = await self.agent_runtime.try_reload_mid_turn_credentials()
@@ -3327,14 +3367,15 @@ class BaseAgent:
         *,
         max_attempts: int,
         current_workspace_sig: str = "",
+        current_non_mcp_tools: int | None = None,
     ) -> ToolSubmissionStatus:
         """Evaluate and latch the tool-submission outcome after a native turn settles.
 
         Resets `calls.idle_attempts` (up to `MAX_PROGRESS_CONTINUATION_GRANTS`) whenever an
         attempt executed real native/MCP tool work or modified active workspace files relative to
-        its baseline (clearing earlier recovered `ToolError`s), so plain-language causal analysis
-        before editing or after a probe pivot receives a natural single-turn continuation prompt
-        while consecutive zero-progress loops still hit `exceed_limit_try` deterministically.
+        its baseline without leaving an unrecovered trailing `ToolError`. An `unrecovered_tool_error`
+        clears only when a subsequent MCP call succeeds or when native tool calls or workspace
+        files advance strictly past the snapshot captured at the moment that error occurred.
         """
         calls = self.step_tool_calls
         if calls is None:
@@ -3358,6 +3399,11 @@ class BaseAgent:
                     0,
                     current_member_tools - calls.attempt_baseline_member_tools,
                 )
+                resolved_non_mcp = (
+                    current_member_tools
+                    if current_non_mcp_tools is None
+                    else max(0, current_non_mcp_tools)
+                )
                 mcp_progress = (
                     calls.successful_mcp_calls_in_attempt > 0
                     or len(calls.successful_tools) > calls.attempt_baseline_tools
@@ -3367,14 +3413,15 @@ class BaseAgent:
                     and current_workspace_sig
                     and current_workspace_sig != calls.attempt_baseline_workspace_sig
                 )
-                error_count = len(calls.tool_errors)
-                if calls.unrecovered_tool_error is not None and (
-                    mcp_progress
-                    or workspace_changed
-                    or member_tool_delta > error_count
-                    or call_delta > 1 + error_count
-                ):
-                    calls.unrecovered_tool_error = None
+                if calls.unrecovered_tool_error is not None:
+                    post_error_native_tools = resolved_non_mcp > calls.error_snapshot_non_mcp_tools
+                    post_error_workspace_changed = bool(
+                        calls.error_snapshot_workspace_sig
+                        and current_workspace_sig
+                        and current_workspace_sig != calls.error_snapshot_workspace_sig
+                    )
+                    if post_error_native_tools or post_error_workspace_changed:
+                        calls.unrecovered_tool_error = None
                 made_tool_progress = (
                     max_attempts >= 2
                     and calls.unrecovered_tool_error is None
@@ -3439,17 +3486,27 @@ class BaseAgent:
                     error=error,
                 )
                 if step_tool_calls is not None and step_tool_calls.outcome is None:
+                    err_non_mcp, err_ws_sig = await asyncio.to_thread(
+                        self._capture_tool_error_progress_snapshot
+                    )
                     err_pair = (tool.__name__, str(error))
                     step_tool_calls.tool_errors.append(err_pair)
                     step_tool_calls.unrecovered_tool_error = err_pair
+                    step_tool_calls.error_snapshot_non_mcp_tools = err_non_mcp
+                    step_tool_calls.error_snapshot_workspace_sig = err_ws_sig
                 raise
             except Exception as error:
                 detail = f"{tool.__name__}: {type(error).__name__}: {error}"
                 self.last_unexpected_tool_error = detail
                 if step_tool_calls is not None and step_tool_calls.outcome is None:
+                    err_non_mcp, err_ws_sig = await asyncio.to_thread(
+                        self._capture_tool_error_progress_snapshot
+                    )
                     err_pair = (tool.__name__, detail)
                     step_tool_calls.tool_errors.append(err_pair)
                     step_tool_calls.unrecovered_tool_error = err_pair
+                    step_tool_calls.error_snapshot_non_mcp_tools = err_non_mcp
+                    step_tool_calls.error_snapshot_workspace_sig = err_ws_sig
                 raise
             finally:
                 self.sync_turn_active_work_bindings()

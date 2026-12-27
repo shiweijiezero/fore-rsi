@@ -17,6 +17,7 @@ from pathlib import Path
 from forersi.agent_runtimes.account_profiles import resolve_host_home
 from forersi.agent_runtimes.ephemeral import iter_jsonl_dicts
 from forersi.agent_runtimes.pricing import ModelPricing, int_field
+from forersi.agent_runtimes.transcript_heritage import is_synthetic_api_error_record
 from forersi.agent_runtimes.usage_store import (
     JSONL_CACHE_LOCK,
     IncrementalFileLedger,
@@ -619,6 +620,8 @@ def apply_agy_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -
     """Fold one Antigravity JSONL row into `ledger` in O(1)."""
     rec_type = parsed.get("type")
     if rec_type == "PLANNER_RESPONSE":
+        if is_synthetic_api_error_record(parsed):
+            return
         step_key = (
             parsed.get("step_index", ledger.line_index),
             parsed.get("created_at", ledger.line_index),
@@ -707,9 +710,7 @@ def build_agy_member_usage(
             strict_io=strict_io,
         )
         acc.merge_model_usage(snap.by_model, snap.model_order)
-        acc.record_root_prompt_trace(
-            replace(snap.prompt_trace, conversation_key=f"agy:{norm_cid}")
-        )
+        acc.record_root_prompt_trace(replace(snap.prompt_trace, conversation_key=f"agy:{norm_cid}"))
         if active_norm and norm_cid == active_norm:
             active_prompt_trace = replace(
                 snap.prompt_trace,

@@ -86,9 +86,12 @@ class StepToolCalls:
     continuation_grants: int = 0
     attempt_baseline_calls: int = 0
     attempt_baseline_member_tools: int = 0
+    attempt_baseline_non_mcp_tools: int = 0
     attempt_baseline_workspace_sig: str = ""
     attempt_baseline_conversation: str = ""
     attempt_baseline_tools: int = 0
+    error_snapshot_non_mcp_tools: int = 0
+    error_snapshot_workspace_sig: str = ""
 
     def has_expected_tool_calls(self) -> bool:
         """Return whether `successful_tools` satisfies `expected`."""

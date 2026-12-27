@@ -598,6 +598,20 @@ def collect_seat_lineage_transcripts(
         files = tuple(list_saved_member_transcript_files(session_directory, cand_wg, cand_agent))
         if not files:
             continue
+        if cand_agent == agent_name and len(files) > 1:
+            trimmed_files = list(files)
+            while len(trimmed_files) > 1:
+                tail_records = parse_transcript_turn_records(trimmed_files[-1])
+                tail_has_settled = any(
+                    rec.assistant_visible_text
+                    or rec.structured_submissions
+                    or (rec.user_text and not rec.is_automated_bootstrap)
+                    for rec in tail_records
+                )
+                if tail_has_settled:
+                    break
+                trimmed_files.pop()
+            files = tuple(trimmed_files)
         if cand_agent == agent_name and cand_gen == current_gen and current_gen > 1:
             has_settled = any(
                 rec.assistant_visible_text or rec.structured_submissions
