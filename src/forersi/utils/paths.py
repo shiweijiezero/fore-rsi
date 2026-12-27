@@ -5,6 +5,7 @@
 
 import errno
 import os
+import secrets
 import shutil
 import stat
 import time
@@ -226,25 +227,42 @@ def link_directory(
 
 
 def link_or_copy_shared_file(link_path: Path, source_file: Path) -> None:
-    """Symlink `link_path -> source_file` (replacing stale entries), falling back to atomic byte refresh on Windows `1314`."""
+    """Atomically symlink `link_path -> source_file`, falling back to byte-checked atomic copy on Windows `1314`."""
     resolved_source = source_file.resolve()
-    if is_link_or_junction(link_path):
+    if link_path.is_symlink():
         with suppress(OSError):
             if link_path.resolve() == resolved_source:
                 return
+    elif is_link_or_junction(link_path):
         unlink_link_or_junction(link_path)
     elif link_path.is_dir():
         remove_directory_tree(link_path, ignore_errors=True)
+
+    link_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temp_link: Path | None = None
     try:
-        if link_path.is_file():
-            link_path.unlink()
-        link_path.symlink_to(resolved_source)
+        if not link_path.exists() and not link_path.is_symlink():
+            link_path.symlink_to(resolved_source)
+            return
+        temp_link = link_path.parent / f".{link_path.name}.{secrets.token_hex(6)}.tmp"
+        temp_link.symlink_to(resolved_source)
+        replace_path(temp_link, link_path)
+        temp_link = None
+        return
     except OSError as error:
         if getattr(error, "winerror", None) != 1314:
             raise
-        source_bytes = resolved_source.read_bytes()
-        if not link_path.is_file() or link_path.read_bytes() != source_bytes:
-            write_private_bytes(link_path, source_bytes)
+    finally:
+        if temp_link is not None:
+            with suppress(OSError):
+                temp_link.unlink(missing_ok=True)
+
+    source_bytes = resolved_source.read_bytes()
+    if link_path.is_file() and not link_path.is_symlink():
+        with suppress(OSError):
+            if link_path.read_bytes() == source_bytes:
+                return
+    write_private_bytes(link_path, source_bytes)
 
 
 def merge_directory_contents(source_dir: Path, target_dir: Path) -> None:

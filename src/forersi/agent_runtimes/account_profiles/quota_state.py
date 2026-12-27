@@ -25,6 +25,8 @@ from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 from .inspection import (
     ISOLATED_PROFILE_HARNESSES,
+    agy_profile_credential_paths,
+    claude_account_file_for_dir,
     default_harness_config_dir,
     inspect_profile_directory,
     resolve_host_home,
@@ -356,9 +358,7 @@ def models_match_quota_key(configured_model: str | None, recorded_key: str) -> b
     if recorded_normalized == WILD_MODEL_KEY or configured_normalized == recorded_normalized:
         return True
     if configured_normalized == WILD_MODEL_KEY:
-        return not _is_agy_3p_model_key(recorded_normalized) and not _is_agy_gemini_flash_model_key(
-            recorded_normalized
-        )
+        return recorded_normalized not in (AGY_3P_POOL_KEY, AGY_GEMINI_FLASH_POOL_KEY)
     if provider_pool_matches_model(recorded_normalized, configured_normalized) or (
         provider_pool_matches_model(configured_normalized, recorded_normalized)
     ):
@@ -393,6 +393,45 @@ def _current_default_profile_identity(
     return ""
 
 
+def _profile_credential_mtime_ns(
+    normalized_harness: str,
+    profile_id: str,
+    *,
+    home: Path | None = None,
+) -> int:
+    """Return the latest `st_mtime_ns` across `profile_id`'s primary credential file(s), or `0`."""
+    resolved_home = resolve_host_home(home)
+    is_default = profile_id == "default"
+    config_dir = (
+        default_harness_config_dir(normalized_harness, home=resolved_home)
+        if is_default
+        else (
+            state_root_for_home(home)
+            / "account_profiles"
+            / normalized_harness
+            / "profiles"
+            / profile_id
+        )
+    )
+    if normalized_harness == "antigravity":
+        candidates = agy_profile_credential_paths(config_dir, is_default=is_default)
+    elif normalized_harness == "claude":
+        candidates = (
+            claude_account_file_for_dir(
+                resolved_home,
+                profile_dir=config_dir,
+                is_default=is_default,
+            ),
+        )
+    else:
+        candidates = (config_dir / "auth.json",)
+    latest = 0
+    for candidate in candidates:
+        with suppress(OSError):
+            latest = max(latest, candidate.stat().st_mtime_ns)
+    return latest
+
+
 def record_profile_quota_exhausted(
     harness_key: str,
     profile_id: str,
@@ -401,6 +440,7 @@ def record_profile_quota_exhausted(
     reason: str,
     resets_at: float | None,
     runtime_model: str | None = None,
+    auth_expired: bool = False,
     identity: str | None = None,
     home: Path | None = None,
     now: float | None = None,
@@ -438,6 +478,13 @@ def record_profile_quota_exhausted(
         "resets_at": valid_reset,
         "reason": reason.strip()[:500],
     }
+    if auth_expired:
+        entry["auth_expired"] = True
+        entry["cred_mtime_ns"] = _profile_credential_mtime_ns(
+            normalized,
+            clean_profile,
+            home=home,
+        )
     if resolved_identity:
         entry["identity"] = resolved_identity
     bucket[model_key] = entry
@@ -609,6 +656,15 @@ def load_pruned_quota_state(
                 if exhausted_epoch is None or exhausted_epoch + 86400.0 <= now:
                     mutated = True
                     continue
+            if (
+                entry.get("auth_expired") is True
+                and isinstance(recorded_mtime := entry.get("cred_mtime_ns"), int)
+                and not isinstance(recorded_mtime, bool)
+                and _profile_credential_mtime_ns(normalized_harness, profile_id, home=home)
+                > recorded_mtime
+            ):
+                mutated = True
+                continue
             if profile_id == "default":
                 recorded_identity = str(entry.get("identity") or "").strip().lower()
                 if recorded_identity:

@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, NonNegativeInt
 
 from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
 from forersi.agent_runtimes.account_profiles import (
+    AGY_GEMINI_PRO_POOL_KEY,
     GEMINI_FLASH_TIER_TOKENS,
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
@@ -33,7 +34,6 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_quota_exhaustion_key,
 )
 from forersi.agent_runtimes.quota_monitor import (
-    is_profile_quota_healthy,
     query_depleted_profile_reset_at,
     schedule_session_pool_quota_probe,
 )
@@ -1043,11 +1043,16 @@ class AgentScheduler:
             resolved_profile = runtime.resolve_member_oauth_profile_id()
         if resolved_profile != SIGNED_OUT_PROFILE_ID:
             healthy_model = runtime.model_selection()[0] or agent_config.model
+            clear_model = (
+                AGY_GEMINI_PRO_POOL_KEY
+                if (healthy_model is None and harness == "antigravity")
+                else healthy_model
+            )
             await asyncio.to_thread(
                 clear_profile_quota_exhaustion,
                 harness,
                 resolved_profile,
-                model=healthy_model,
+                model=clear_model,
                 max_exhausted_at=turn_started_at,
             )
             if harness in ISOLATED_PROFILE_HARNESSES:
@@ -1489,41 +1494,20 @@ class AgentScheduler:
         ):
             return None
 
-        target_profile_id: str | None = None
         target_model_check = effective_runtime_model or exhausted_model
-        live_resolved = agent.agent_runtime.resolve_member_oauth_profile_id()
-        if live_resolved != current_profile_id and live_resolved != SIGNED_OUT_PROFILE_ID:
-            enabled = await asyncio.to_thread(
-                list_session_enabled_profiles,
-                exhausted_harness,
-                session_dir,
-                now=now,
-            )
-            matched_live = next((p for p in enabled if p.profile_id == live_resolved), None)
-            if matched_live is not None and await asyncio.to_thread(
-                is_profile_quota_healthy,
-                exhausted_harness,
-                matched_live,
-                model=target_model_check,
-                now=now,
-            ):
-                target_profile_id = live_resolved
-        if target_profile_id is None:
-            backup = await asyncio.to_thread(
-                failover_member_oauth_profile,
-                exhausted_harness,
-                session_dir,
-                agent.workgroup.workgroup_name,
-                agent.agent_name,
-                exhausted_profile_id=current_profile_id,
-                model=target_model_check,
-                now=now,
-            )
-            if backup is not None:
-                target_profile_id = backup.profile_id
-
-        if target_profile_id is None:
+        backup = await asyncio.to_thread(
+            failover_member_oauth_profile,
+            exhausted_harness,
+            session_dir,
+            agent.workgroup.workgroup_name,
+            agent.agent_name,
+            exhausted_profile_id=current_profile_id,
+            model=target_model_check,
+            now=now,
+        )
+        if backup is None:
             return None
+        target_profile_id = backup.profile_id
 
         async with self.scheduler_condition:
             self.exhausted_models.discard(exhausted_pair)

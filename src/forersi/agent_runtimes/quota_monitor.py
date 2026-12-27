@@ -223,16 +223,30 @@ def quota_window_policy_for_harness(harness_key: str) -> QuotaWindowPolicy:
     )
 
 
-def quota_pool_matches_model(pool: str, model: str | None) -> bool:
+def quota_pool_matches_model(
+    pool: str,
+    model: str | None,
+    *,
+    harness: str | None = None,
+) -> bool:
     """Return whether a native quota window `pool` governs `model` without cross-tier false positives."""
     pool_lower = pool.lower().strip()
     if pool_lower in ("codex", "claude"):
         return True
+    normalized_harness = normalize_budget_harness_key(harness) if harness else ""
     pool_tokens = set(re.findall(r"[a-z0-9]+", pool_lower))
     model_clean = (model or "").lower().removesuffix("[1m]").strip()
     model_tokens = set(re.findall(r"[a-z0-9]+", model_clean))
     if not model_tokens:
-        if pool_lower == "3p" or pool_lower.startswith(("3p-", "3p_", "claude-", "claude_")):
+        if pool_lower == "3p" or pool_lower.startswith(("3p-", "3p_")):
+            return False
+        if normalized_harness == "claude" or (
+            normalized_harness != "antigravity"
+            and "claude" in pool_tokens
+            and "code" in pool_tokens
+        ):
+            return "gemini" not in pool_tokens and "3p" not in pool_tokens
+        if pool_lower.startswith(("claude-", "claude_")):
             return False
         if pool_lower == "gemini" or pool_lower.startswith(("gemini-", "gemini_")):
             extra_tiers = pool_tokens - _GENERIC_POOL_TOKENS
@@ -455,7 +469,7 @@ def evaluate_profile_runway_slack(
                 ):
                     return None
                 continue
-            if not quota_pool_matches_model(row.pool, model):
+            if not quota_pool_matches_model(row.pool, model, harness=normalized):
                 continue
             if row.resets_at is None or row.resets_at > base_now:
                 active_pct_windows.append(row)
@@ -909,15 +923,16 @@ async def query_depleted_profile_reset_at(
     directory: Path, harness: str, profile_id: str, *, model: str | None = None
 ) -> float | None:
     """Query `quota_monitor` live for `(harness, profile_id)`, coalescing concurrent exhaustion probes."""
+    normalized = normalize_budget_harness_key(harness)
     now = time()
     jittered_reuse = DEPLETED_REUSE_SECONDS * random.uniform(*DEPLETED_REUSE_JITTER_RANGE)
     quota = await refresh_account(
-        directory, harness, profile_id=profile_id, requested=max(0.0, now - jittered_reuse)
+        directory, normalized, profile_id=profile_id, requested=max(0.0, now - jittered_reuse)
     )
-    matched = depleted_matching_resets(quota, model=model, now=now)
+    matched = depleted_matching_resets(quota, model=model, now=now, harness=normalized)
     if not matched and quota is not None and quota.checked < now:
-        quota = await refresh_account(directory, harness, profile_id=profile_id, requested=now)
-        matched = depleted_matching_resets(quota, model=model, now=now)
+        quota = await refresh_account(directory, normalized, profile_id=profile_id, requested=now)
+        matched = depleted_matching_resets(quota, model=model, now=now, harness=normalized)
     return float(max(matched)) if matched else None
 
 
@@ -1008,7 +1023,11 @@ def close_account_lock(handle: BinaryIO, locked: bool) -> None:
 
 
 def depleted_matching_resets(
-    quota: AccountQuota | None, *, model: str | None, now: float
+    quota: AccountQuota | None,
+    *,
+    model: str | None,
+    now: float,
+    harness: str | None = None,
 ) -> list[int]:
     """Extract future `resets_at` timestamps from depleted (`<= 0.5%`) percentage windows matching `model`."""
     if quota is None or not quota.readings:
@@ -1020,7 +1039,7 @@ def depleted_matching_resets(
         and row.remaining <= _DEPLETED_PERCENT_THRESHOLD
         and row.resets_at is not None
         and row.resets_at > now
-        and quota_pool_matches_model(row.pool, model)
+        and quota_pool_matches_model(row.pool, model, harness=harness)
     ]
 
 
@@ -1132,7 +1151,10 @@ def _overlay_recorded_exhaustion(
         for recorded_key, reset_ts in exhausted:
             if (
                 row.unit == "%"
-                and (recorded_key == "*" or quota_pool_matches_model(row.pool, recorded_key))
+                and (
+                    recorded_key == "*"
+                    or quota_pool_matches_model(row.pool, recorded_key, harness=normalized)
+                )
             ) or (
                 row.unit != "%"
                 and (recorded_key == "*" or currency_pool_matches_model(row.pool, recorded_key))
@@ -1345,13 +1367,18 @@ def currency_pool_matches_model(
     return key_lower == provider or key_lower.startswith(f"{provider}/")
 
 
-def _readings_prove_key_recovered(readings: list[QuotaReading], recorded_key: str) -> bool:
+def _readings_prove_key_recovered(
+    readings: list[QuotaReading],
+    recorded_key: str,
+    *,
+    harness: str | None = None,
+) -> bool:
     """Return `True` when every matching window in `readings` is non-depleted (`> 0.5%` or `> 0`)."""
     pct_matches = [
         row
         for row in readings
         if row.unit == "%"
-        and (recorded_key == "*" or quota_pool_matches_model(row.pool, recorded_key))
+        and (recorded_key == "*" or quota_pool_matches_model(row.pool, recorded_key, harness=harness))
     ]
     if pct_matches:
         return all(row.remaining > _DEPLETED_PERCENT_THRESHOLD for row in pct_matches)
@@ -1413,7 +1440,7 @@ def _reconcile_quota_state_from_readings(
 
     for target_pid in target_ids:
         for recorded_key, _ in profile_exhausted_models(normalized, target_pid, now=quota.checked):
-            if _readings_prove_key_recovered(quota.readings, recorded_key):
+            if _readings_prove_key_recovered(quota.readings, recorded_key, harness=normalized):
                 clear_profile_quota_exhaustion(
                     normalized,
                     target_pid,

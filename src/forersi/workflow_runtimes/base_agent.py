@@ -18,10 +18,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, overload
 from loguru import logger
 from pydantic import BaseModel
 
-from forersi.agent_runtimes import AgentTool, create_agent_runtime
+from forersi.agent_runtimes import AgentTool, canonical_harness_name, create_agent_runtime
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
+    clear_profile_quota_exhaustion,
     record_profile_quota_exhausted,
 )
 from forersi.agent_runtimes.base_runtime import (
@@ -2159,11 +2160,22 @@ class BaseAgent:
         Handles 7-day OAuth grant expirations (such as Pi `google-ai-ultra` reporting
         `Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.`)
         without wasting 75 seconds retrying the expired directory when healthy backup profiles
-        exist in the pool. Only records the expired profile in `quota_state.json` when a backup
-        profile takes over; re-authenticating the expired profile clears that marker automatically.
+        exist in the pool. Records whole-account `"*"` expiration in `quota_state.json` (migrating
+        all sibling seats sharing that account across every model family) strictly when a healthy
+        backup profile takes over; re-authenticating the expired profile clears that marker
+        automatically.
         """
+        if (
+            self.base_workflow.shutting_down
+            or self.agent_runtime.closed
+            or self.state in (AgentState.RETIRED, AgentState.FAILED)
+        ):
+            return False
         normalized = normalize_budget_harness_key(self.agent_runtime.harness_name)
-        if normalized not in ISOLATED_PROFILE_HARNESSES:
+        if (
+            normalized not in ISOLATED_PROFILE_HARNESSES
+            or self.agent_runtime.session_auth_mode() == "api_key"
+        ):
             return False
         launched = self.agent_runtime.launched_profile_stamp
         current_id = (
@@ -2175,48 +2187,62 @@ class BaseAgent:
             return False
         runtime_model = self.agent_runtime.model_selection()[0]
         target_model = runtime_model or self.agent_runtime.agent_config.model
-        now = time.time()
-        live_resolved = self.agent_runtime.resolve_member_oauth_profile_id()
-        target_profile_id: str | None = (
-            live_resolved
-            if (live_resolved != current_id and live_resolved != SIGNED_OUT_PROFILE_ID)
-            else None
+        session_dir = (
+            self.agent_scheduler.session_directory or self.agent_runtime.workflow_directory
         )
+        now = time.time()
         await asyncio.to_thread(
             record_profile_quota_exhausted,
             normalized,
             current_id,
             model=None,
-            runtime_model=runtime_model,
+            runtime_model=None,
             reason=detail,
             resets_at=None,
+            auth_expired=True,
             now=now,
         )
-        if target_profile_id is None:
-            backup = await asyncio.to_thread(
-                failover_member_oauth_profile,
+        backup = await asyncio.to_thread(
+            failover_member_oauth_profile,
+            normalized,
+            session_dir,
+            self.workgroup.workgroup_name,
+            self.agent_name,
+            exhausted_profile_id=current_id,
+            model=target_model,
+            now=now,
+        )
+        if backup is None:
+            await asyncio.to_thread(
+                clear_profile_quota_exhaustion,
                 normalized,
-                self.agent_runtime.workflow_directory,
-                self.workgroup.workgroup_name,
-                self.agent_name,
-                exhausted_profile_id=current_id,
-                model=target_model,
+                current_id,
+                exact_key="*",
+                max_exhausted_at=now,
                 now=now,
             )
-            if backup is None:
-                return False
-            target_profile_id = backup.profile_id
-        self.agent_runtime.sync_profile_reload_if_needed()
+            return False
+        target_profile_id = backup.profile_id
+
+        for member in (
+            *self.agent_scheduler.active_agents,
+            *self.agent_scheduler.dormant_agents,
+        ):
+            if canonical_harness_name(member.agent_runtime.harness_name) == normalized:
+                member.agent_runtime.sync_profile_reload_if_needed()
+        self.agent_runtime.profile_reload_pending = True
         try:
-            reconnected = await self.agent_runtime.reconnect(initial_state=AgentState.READY.value)
+            reloaded = await self.agent_runtime.try_reload_mid_turn_credentials()
         except TURN_RUNTIME_EXCEPTIONS:
             return False
-        if not reconnected:
+        if not reloaded:
             return False
         self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
         if not self.agent_runtime.has_saved_conversation():
             self.clear_prompt_observation_state()
-        self.state = AgentState.READY
+        if self.state != AgentState.RUNNING:
+            self.state = AgentState.READY
+        self.base_workflow.publish_agent_states()
         logger.info(
             "Rotated {} account from {} to {} after session sign-in expired on {}",
             normalized,

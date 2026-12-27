@@ -2820,7 +2820,8 @@ def _profile_has_any_depleted_bucket(
                 continue
             if row.unit == "%":
                 if not any(
-                    quota_pool_matches_model(row.pool, target_m) for target_m in target_models
+                    quota_pool_matches_model(row.pool, target_m, harness=normalized_harness)
+                    for target_m in target_models
                 ):
                     continue
                 is_zero = row.remaining <= 0.5
