@@ -33,8 +33,10 @@ from .inspection import (
 
 __all__ = [
     "AGY_3P_POOL_KEY",
-    "AGY_GEMINI_POOL_KEY",
+    "AGY_GEMINI_FLASH_POOL_KEY",
+    "AGY_GEMINI_PRO_POOL_KEY",
     "BURST_RATE_LIMIT_RE",
+    "GEMINI_FLASH_TIER_TOKENS",
     "GENERIC_QUOTA_EXCEEDED_RE",
     "GOOGLE_AI_ULTRA_MODELS",
     "GOOGLE_AI_ULTRA_POOL_KEY",
@@ -62,8 +64,10 @@ __all__ = [
 
 PROFILE_QUOTA_STATE_FILENAME = "quota_state.json"
 WILD_MODEL_KEY = "*"
-AGY_GEMINI_POOL_KEY = "antigravity-gemini/*"
+AGY_GEMINI_PRO_POOL_KEY = "antigravity-gemini-pro/*"
+AGY_GEMINI_FLASH_POOL_KEY = "antigravity-gemini-flash/*"
 AGY_3P_POOL_KEY = "antigravity-3p/*"
+GEMINI_FLASH_TIER_TOKENS: frozenset[str] = frozenset({"flash", "lite", "helium", "hydrogen"})
 GOOGLE_AI_ULTRA_POOL_KEY = "google-ai-ultra/*"
 GOOGLE_AI_ULTRA_MODELS: frozenset[str] = frozenset(
     {
@@ -273,6 +277,21 @@ def extract_quota_reset_hint(reason: str, *, now: float | None = None) -> str | 
     return format_compact_eta_seconds(epoch - base_now) if epoch and epoch > base_now else None
 
 
+def _is_agy_3p_model_key(model_key: str) -> bool:
+    """Return whether `model_key` belongs to Antigravity's third-party Claude (`3p-*`) pool."""
+    return (
+        model_key == AGY_3P_POOL_KEY
+        or "claude" in model_key
+        or model_key.startswith(("3p/", "3p-", "3p_", "anthropic/"))
+    )
+
+
+def _is_agy_gemini_flash_model_key(model_key: str) -> bool:
+    """Return whether `model_key` belongs to Antigravity's Gemini Flash/Lite/Helium/Hydrogen tier."""
+    tokens = set(re.findall(r"[a-z0-9]+", model_key))
+    return bool(tokens & GEMINI_FLASH_TIER_TOKENS)
+
+
 def resolve_quota_exhaustion_key(
     harness_key: str,
     model: str | None,
@@ -283,10 +302,10 @@ def resolve_quota_exhaustion_key(
     """Resolve the persisted per-profile exhaustion key from configured/live model and error text.
 
     Separates independent model-family quota pools on multi-family subscriptions (`antigravity`
-    Gemini `gemini-*` vs third-party Claude `3p-*`, and `pi` `google-ai-ultra/*` vs other providers)
-    so hitting a Gemini limit cools only that account's Gemini bucket without blocking Claude, and
-    vice versa. Uses `WILD_MODEL_KEY` (`'*'`) strictly when neither `model` nor `runtime_model` is
-    supplied (such as whole-account OAuth login expiration).
+    Gemini Pro `gemini-pro-*` vs Gemini Flash `gemini-flash-*` vs third-party Claude `3p-*`, and
+    `pi` `google-ai-ultra/*` vs other providers) so hitting one bucket cools only that account's
+    matching bucket without cross-blocking sibling buckets. Uses `WILD_MODEL_KEY` (`'*'`) strictly
+    when neither `model` nor `runtime_model` is supplied (such as whole-account OAuth expiration).
     """
     normalized = normalize_budget_harness_key(harness_key)
     configured_key = normalize_quota_model_key(model)
@@ -297,10 +316,14 @@ def resolve_quota_exhaustion_key(
         else configured_key
     )
     if normalized == "antigravity" and effective_key != WILD_MODEL_KEY:
-        if "claude" in effective_key or effective_key.startswith(("3p/", "3p-")):
+        if _is_agy_3p_model_key(effective_key):
             return AGY_3P_POOL_KEY
         if "gemini" in effective_key or "gemma" in effective_key:
-            return AGY_GEMINI_POOL_KEY
+            return (
+                AGY_GEMINI_FLASH_POOL_KEY
+                if _is_agy_gemini_flash_model_key(effective_key)
+                else AGY_GEMINI_PRO_POOL_KEY
+            )
         return effective_key
     if normalized == "pi":
         if live_key.startswith("google/"):
@@ -333,7 +356,9 @@ def models_match_quota_key(configured_model: str | None, recorded_key: str) -> b
     if recorded_normalized == WILD_MODEL_KEY or configured_normalized == recorded_normalized:
         return True
     if configured_normalized == WILD_MODEL_KEY:
-        return recorded_normalized != AGY_3P_POOL_KEY
+        return not _is_agy_3p_model_key(recorded_normalized) and not _is_agy_gemini_flash_model_key(
+            recorded_normalized
+        )
     if provider_pool_matches_model(recorded_normalized, configured_normalized) or (
         provider_pool_matches_model(configured_normalized, recorded_normalized)
     ):
@@ -640,14 +665,24 @@ def provider_pool_matches_model(pool_key: str, model_key: str) -> bool:
     """Return whether a `<provider>/*` pool key matches `model_key` (qualified or bare plan slug)."""
     if not pool_key.endswith("/*"):
         return False
-    if pool_key == AGY_GEMINI_POOL_KEY:
+    if pool_key in (AGY_GEMINI_PRO_POOL_KEY, "antigravity-gemini/*"):
+        return (
+            (
+                "gemini" in model_key
+                or "gemma" in model_key
+                or model_key.startswith(("google/", "google-ai-ultra/"))
+            )
+            and not _is_agy_gemini_flash_model_key(model_key)
+            and not _is_agy_3p_model_key(model_key)
+        )
+    if pool_key == AGY_GEMINI_FLASH_POOL_KEY:
         return (
             "gemini" in model_key
             or "gemma" in model_key
             or model_key.startswith(("google/", "google-ai-ultra/"))
-        )
+        ) and _is_agy_gemini_flash_model_key(model_key)
     if pool_key == AGY_3P_POOL_KEY:
-        return "claude" in model_key or model_key.startswith(("3p/", "3p-"))
+        return _is_agy_3p_model_key(model_key)
     if model_key.startswith(pool_key[:-1]):
         return True
     if "/" not in model_key and (shared_models := PROVIDER_SHARED_POOL_MODELS.get(pool_key)):

@@ -606,7 +606,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         if not owned_conv_dir.is_dir() and not had_materialized_transcript:
             return
         if self.archive_active_id_file(saved_id) and had_materialized_transcript:
-            self.pending_missing_session_briefing_reason = "account_profile_conversation_rotation"
+            self.pending_missing_session_briefing_reason = "missing_local_session_store"
 
     async def open_headless_turn(self) -> bool:
         """Prepare PTY-less `agy --print --output-format stream-json` execution for background turns."""

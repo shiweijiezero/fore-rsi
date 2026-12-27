@@ -32,6 +32,8 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from forersi.agent_runtimes.account_profiles import (
+    AGY_3P_POOL_KEY,
+    GEMINI_FLASH_TIER_TOKENS,
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     SavedAccountProfile,
@@ -69,6 +71,7 @@ __all__ = [
     "ProfileRunwayAssessment",
     "QuotaReading",
     "QuotaWindowPolicy",
+    "currency_pool_matches_model",
     "ensure_session_pool_quotas_fresh",
     "evaluate_profile_runway_slack",
     "is_profile_quota_healthy",
@@ -93,7 +96,6 @@ _MAX_SNAPSHOT_CACHE_ENTRIES = 256
 _GENERIC_POOL_TOKENS: frozenset[str] = frozenset(
     {"weekly", "5h", "daily", "session", "all", "claude", "code", "codex", "3p", "gemini"}
 )
-_GEMINI_FLASH_TIER_TOKENS: frozenset[str] = frozenset({"flash", "lite", "helium", "hydrogen"})
 
 _SNAPSHOT_CACHE_LOCK = threading.RLock()
 _SNAPSHOT_FILE_CACHE: OrderedDict[Path, tuple[int, int, AccountQuota]] = OrderedDict()
@@ -230,27 +232,38 @@ def quota_pool_matches_model(pool: str, model: str | None) -> bool:
     model_clean = (model or "").lower().removesuffix("[1m]").strip()
     model_tokens = set(re.findall(r"[a-z0-9]+", model_clean))
     if not model_tokens:
-        if pool_lower == "3p" or pool_lower.startswith("3p-"):
+        if pool_lower == "3p" or pool_lower.startswith(("3p-", "3p_", "claude-", "claude_")):
             return False
-        if pool_lower == "gemini" or pool_lower.startswith("gemini-"):
+        if pool_lower == "gemini" or pool_lower.startswith(("gemini-", "gemini_")):
             extra_tiers = pool_tokens - _GENERIC_POOL_TOKENS
             return not extra_tiers or "pro" in extra_tiers
         return not bool(pool_tokens - _GENERIC_POOL_TOKENS)
-    if pool_lower == "gemini" or pool_lower.startswith("gemini-"):
-        if "gemini" not in model_tokens:
+    if pool_lower == "gemini" or pool_lower.startswith(("gemini-", "gemini_")):
+        if "gemini" not in model_tokens and "gemma" not in model_tokens:
             return False
         extra_tiers = pool_tokens - _GENERIC_POOL_TOKENS
         if not extra_tiers:
             return True
         if "flash" in extra_tiers:
-            return bool(model_tokens & _GEMINI_FLASH_TIER_TOKENS)
+            return bool(model_tokens & GEMINI_FLASH_TIER_TOKENS)
         if "pro" in extra_tiers:
-            return not bool(model_tokens & _GEMINI_FLASH_TIER_TOKENS)
+            return not bool(model_tokens & GEMINI_FLASH_TIER_TOKENS)
         return bool(extra_tiers & model_tokens)
-    if pool_lower == "3p" or pool_lower.startswith("3p-"):
-        if "gemini" in model_tokens:
+    if pool_lower == "3p" or pool_lower.startswith(("3p-", "3p_", "claude-", "claude_")):
+        if "gemini" in model_tokens or "gemma" in model_tokens:
             return False
-        extra_tiers = pool_tokens - {"3p", "weekly", "5h", "daily", "session", "all"}
+        if model_clean == AGY_3P_POOL_KEY:
+            return True
+        extra_tiers = pool_tokens - {
+            "3p",
+            "claude",
+            "code",
+            "weekly",
+            "5h",
+            "daily",
+            "session",
+            "all",
+        }
         return not extra_tiers or bool(extra_tiers & model_tokens)
     extra_tiers = pool_tokens - _GENERIC_POOL_TOKENS
     if extra_tiers:
@@ -435,10 +448,10 @@ def evaluate_profile_runway_slack(
     if overlaid is not None:
         for row in overlaid.readings:
             if row.unit != "%":
-                if (
-                    row.remaining <= 0.0
-                    and model is not None
-                    and _currency_pool_matches_key(row.pool, model)
+                if row.remaining <= 0.0 and currency_pool_matches_model(
+                    row.pool,
+                    model,
+                    profile_dir=profile.config_directory,
                 ):
                     return None
                 continue
@@ -1122,7 +1135,7 @@ def _overlay_recorded_exhaustion(
                 and (recorded_key == "*" or quota_pool_matches_model(row.pool, recorded_key))
             ) or (
                 row.unit != "%"
-                and (recorded_key == "*" or _currency_pool_matches_key(row.pool, recorded_key))
+                and (recorded_key == "*" or currency_pool_matches_model(row.pool, recorded_key))
             ):
                 matching_resets.append(reset_ts)
         if not matching_resets:
@@ -1304,10 +1317,25 @@ def _quota_snapshot_stem(normalized: str, profile_id: str | None) -> str:
     )
 
 
-def _currency_pool_matches_key(pool: str, recorded_key: str) -> bool:
-    """Return whether a currency balance `pool` (`deepseek`, `openrouter/key`) covers `recorded_key`."""
+def currency_pool_matches_model(
+    pool: str,
+    model: str | None,
+    *,
+    profile_dir: Path | None = None,
+) -> bool:
+    """Return whether a currency balance `pool` (`deepseek`, `openrouter/key`) governs `model`.
+
+    When `model` is omitted on a Pi profile, inspects `settings.json`'s `defaultProvider` so unused
+    `$0` third-party API balances never mark an OAuth subscription profile (`google-ai-ultra`,
+    `openai-codex`, etc.) depleted or cooling.
+    """
+    effective_key = (model or "").strip()
+    if not effective_key and profile_dir is not None:
+        effective_key = str(
+            read_json_dict(profile_dir / "settings.json").get("defaultProvider") or ""
+        ).strip()
     provider = pool.split("/", 1)[0].strip().lower()
-    key_lower = recorded_key.strip().lower()
+    key_lower = effective_key.lower()
     if not provider or not key_lower:
         return False
     if provider in ("moonshotai", "moonshotai-cn"):
@@ -1331,7 +1359,7 @@ def _readings_prove_key_recovered(readings: list[QuotaReading], recorded_key: st
         row
         for row in readings
         if row.unit != "%"
-        and (recorded_key == "*" or _currency_pool_matches_key(row.pool, recorded_key))
+        and (recorded_key == "*" or currency_pool_matches_model(row.pool, recorded_key))
     ]
     if bal_matches:
         return all(row.remaining > 0.0 for row in bal_matches)

@@ -18,6 +18,9 @@ __all__ = [
     "append_unique_lines",
     "is_link_or_junction",
     "link_directory",
+    "link_or_copy_shared_file",
+    "merge_and_link_shared_subdir",
+    "merge_directory_contents",
     "prune_covered_directories",
     "read_unique_lines",
     "remove_directory_tree",
@@ -220,6 +223,73 @@ def link_directory(
 
         if not is_link_or_junction(link_path) and not link_path.exists():
             _winapi.CreateJunction(str(resolved_target), str(link_path))
+
+
+def link_or_copy_shared_file(link_path: Path, source_file: Path) -> None:
+    """Symlink `link_path -> source_file` (replacing stale entries), falling back to atomic byte refresh on Windows `1314`."""
+    resolved_source = source_file.resolve()
+    if is_link_or_junction(link_path):
+        with suppress(OSError):
+            if link_path.resolve() == resolved_source:
+                return
+        unlink_link_or_junction(link_path)
+    elif link_path.is_dir():
+        remove_directory_tree(link_path, ignore_errors=True)
+    try:
+        if link_path.is_file():
+            link_path.unlink()
+        link_path.symlink_to(resolved_source)
+    except OSError as error:
+        if getattr(error, "winerror", None) != 1314:
+            raise
+        source_bytes = resolved_source.read_bytes()
+        if not link_path.is_file() or link_path.read_bytes() != source_bytes:
+            write_private_bytes(link_path, source_bytes)
+
+
+def merge_directory_contents(source_dir: Path, target_dir: Path) -> None:
+    """Non-destructively merge entries from `source_dir` into `target_dir` before linking."""
+    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for child in list(source_dir.iterdir()):
+        dest = target_dir / child.name
+        if is_link_or_junction(child):
+            if not dest.exists() and not is_link_or_junction(dest):
+                with suppress(OSError):
+                    link_directory(dest, child.resolve())
+            unlink_link_or_junction(child)
+        elif child.is_dir():
+            if not dest.exists() and not is_link_or_junction(dest):
+                shutil.move(str(child), str(dest))
+            else:
+                if dest.is_dir():
+                    merge_directory_contents(child, dest)
+                remove_directory_tree(child, ignore_errors=True)
+        else:
+            if not dest.exists() and not is_link_or_junction(dest):
+                shutil.move(str(child), str(dest))
+            else:
+                with suppress(OSError):
+                    if dest.is_file() and child.stat().st_size > dest.stat().st_size:
+                        replace_path(child, dest)
+                    else:
+                        child.unlink(missing_ok=True)
+
+
+def merge_and_link_shared_subdir(profile_subdir: Path, canonical_dir: Path) -> None:
+    """Rescue any real `profile_subdir` contents into `canonical_dir` and bind a shared directory link."""
+    canonical_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resolved_canonical = canonical_dir.resolve()
+    if is_link_or_junction(profile_subdir):
+        with suppress(OSError):
+            if profile_subdir.resolve() == resolved_canonical:
+                return
+        unlink_link_or_junction(profile_subdir)
+    elif profile_subdir.is_dir():
+        merge_directory_contents(profile_subdir, resolved_canonical)
+        remove_directory_tree(profile_subdir, ignore_errors=True)
+    elif profile_subdir.exists():
+        profile_subdir.unlink(missing_ok=True)
+    link_directory(profile_subdir, resolved_canonical, replace_stale=True)
 
 
 def stage_runtime_asset(source: Path, namespace: str) -> Path:

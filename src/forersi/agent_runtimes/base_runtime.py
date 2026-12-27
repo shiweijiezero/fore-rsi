@@ -1403,7 +1403,11 @@ class AgentRuntime(ABC):
         self.notify_auth_required(False)
         if not self.dormant:
             if self.headless_active:
-                await self.suspend_to_dormant_pane()
+                async with self.lifecycle:
+                    if self.closed:
+                        return False
+                    if self.headless_active and not self.dormant:
+                        await self.suspend_to_dormant_pane()
                 self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
                 self.acknowledge_profile_reload()
                 return True

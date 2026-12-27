@@ -9,7 +9,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import time
 import tomllib
@@ -20,8 +19,9 @@ from pathlib import Path
 from forersi.utils.paths import (
     is_link_or_junction,
     link_directory,
+    link_or_copy_shared_file,
+    merge_and_link_shared_subdir,
     remove_directory_tree,
-    replace_path,
     unlink_link_or_junction,
     write_private_bytes,
     write_private_text,
@@ -492,7 +492,7 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
     if harness_key == "antigravity":
         for conv_subdir in ("conversations", "brain"):
             with suppress(OSError):
-                _merge_and_link_shared_subdir(
+                merge_and_link_shared_subdir(
                     profile_dir / conv_subdir,
                     default_dir / conv_subdir,
                 )
@@ -502,7 +502,7 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
     elif harness_key == "codex":
         for session_subdir in ("sessions", "archived_sessions"):
             with suppress(OSError):
-                _merge_and_link_shared_subdir(
+                merge_and_link_shared_subdir(
                     profile_dir / session_subdir,
                     default_dir / session_subdir,
                 )
@@ -589,26 +589,6 @@ def sync_sanitized_claude_settings(target_path: Path, source_path: Path) -> None
             target_path.unlink(missing_ok=True)
         if not target_path.is_file() or target_path.read_text(encoding="utf-8") != formatted:
             write_private_text(target_path, formatted)
-
-
-def link_or_copy_shared_file(link_path: Path, source_file: Path) -> None:
-    """Symlink `link_path -> source_file` (replacing stale copies), falling back to a refreshed copy on Windows `1314`."""
-    resolved_source = source_file.resolve()
-    if link_path.is_symlink():
-        with suppress(OSError):
-            if link_path.resolve() == resolved_source:
-                return
-        link_path.unlink(missing_ok=True)
-    try:
-        if link_path.is_file():
-            link_path.unlink()
-        link_path.symlink_to(resolved_source)
-    except OSError as error:
-        if os.name != "nt" or getattr(error, "winerror", None) != 1314:
-            raise
-        source_bytes = resolved_source.read_bytes()
-        if not link_path.is_file() or link_path.read_bytes() != source_bytes:
-            write_private_bytes(link_path, source_bytes)
 
 
 def harness_profiles_root(harness_key: str, *, home: Path | None = None) -> Path:
@@ -751,51 +731,6 @@ def _observed_profile_fingerprint_ns(
     changed_ns = max(marker_ns, latest_file_ns, time.time_ns())
     _ACTIVE_FINGERPRINT_STAMP[cache_key] = (fingerprint, changed_ns)
     return changed_ns
-
-
-def _merge_directory_contents(source_dir: Path, target_dir: Path) -> None:
-    """Non-destructively merge entries from `source_dir` into `target_dir` before linking."""
-    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for child in list(source_dir.iterdir()):
-        dest = target_dir / child.name
-        if is_link_or_junction(child):
-            if not dest.exists() and not is_link_or_junction(dest):
-                with suppress(OSError):
-                    link_directory(dest, child.resolve())
-            unlink_link_or_junction(child)
-        elif child.is_dir():
-            if not dest.exists() and not is_link_or_junction(dest):
-                shutil.move(str(child), str(dest))
-            else:
-                if dest.is_dir():
-                    _merge_directory_contents(child, dest)
-                remove_directory_tree(child, ignore_errors=True)
-        else:
-            if not dest.exists() and not is_link_or_junction(dest):
-                shutil.move(str(child), str(dest))
-            else:
-                with suppress(OSError):
-                    if dest.is_file() and child.stat().st_size > dest.stat().st_size:
-                        replace_path(child, dest)
-                    else:
-                        child.unlink(missing_ok=True)
-
-
-def _merge_and_link_shared_subdir(profile_subdir: Path, canonical_dir: Path) -> None:
-    """Rescue any real `profile_subdir` contents into `canonical_dir` and bind a shared link."""
-    canonical_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    resolved_canonical = canonical_dir.resolve()
-    if is_link_or_junction(profile_subdir):
-        with suppress(OSError):
-            if profile_subdir.resolve() == resolved_canonical:
-                return
-        unlink_link_or_junction(profile_subdir)
-    elif profile_subdir.is_dir():
-        _merge_directory_contents(profile_subdir, resolved_canonical)
-        remove_directory_tree(profile_subdir, ignore_errors=True)
-    elif profile_subdir.exists():
-        profile_subdir.unlink(missing_ok=True)
-    link_directory(profile_subdir, resolved_canonical, replace_stale=True)
 
 
 def _unlink_direct_links(directory: Path) -> None:

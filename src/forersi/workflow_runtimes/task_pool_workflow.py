@@ -2147,7 +2147,7 @@ class BaseCoordinatorAgent(BaseAgent):
             ),
         )
 
-    def build_account_switch_handoff_briefing(self) -> Turn1Briefing:
+    def build_store_recovery_handoff_briefing(self) -> Turn1Briefing:
         """Include both `shared/operator_intent.md` and `coordinator_register.md` on store recovery."""
         return self.build_coordinator_handoff_briefing()
 

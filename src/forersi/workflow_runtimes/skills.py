@@ -38,8 +38,10 @@ from forersi.config import WorkflowConfig, user_config_dir
 from forersi.utils.paths import (
     is_link_or_junction,
     link_directory,
+    link_or_copy_shared_file,
+    merge_and_link_shared_subdir,
+    read_unique_lines,
     remove_directory_tree,
-    replace_path,
     unlink_link_or_junction,
     write_private_text,
 )
@@ -599,56 +601,83 @@ def stage_merged_codex_home(
     merged_home = (temp_root / "codex_home").resolve()
     merged_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     source_home = real_codex_home.expanduser().resolve()
+    manifest_path = merged_home / ".forersi-mirrored"
+    reserved_names = frozenset({"skills", "sessions", "archived_sessions", ".forersi-mirrored"})
+    source_entries: dict[str, Path] = {}
+    if source_home.is_dir():
+        with suppress(OSError):
+            for entry in source_home.iterdir():
+                if (
+                    entry.name in reserved_names
+                    or entry.name.startswith("..")
+                    or entry.name.endswith(".lock")
+                ):
+                    continue
+                source_entries[entry.name] = entry
 
-    # A resumed member may still mirror a different profile, including credentials
-    # absent from the new home. Retire only same-name links, never local files.
+    prior_mirrored = set(read_unique_lines(manifest_path)) | {
+        "auth.json",
+        "config.toml",
+        "AGENTS.md",
+        "hooks.json",
+        "herdr-agent-state.sh",
+    }
     linked_home = source_home
     with os.scandir(merged_home) as entries:
         for member in entries:
+            if member.name in reserved_names:
+                continue
             member_path = Path(member.path)
-            if not is_link_or_junction(member_path):
-                continue
-            target = (
-                Path(os.readlink(member.path))
-                if member.is_symlink()
-                else member_path.resolve()
-            )
-            if (
-                not target.is_absolute()
-                or target.name != member.name
-                or target.parent == linked_home
-            ):
-                continue
-            # Windows readlink can return an extended path for the same directory.
-            with suppress(FileNotFoundError):
-                if target.parent.samefile(source_home):
-                    linked_home = target.parent
+            if is_link_or_junction(member_path):
+                if member.name not in source_entries:
+                    unlink_link_or_junction(member_path)
                     continue
-            unlink_link_or_junction(member_path)
+                target = (
+                    Path(os.readlink(member.path))
+                    if member.is_symlink()
+                    else member_path.resolve()
+                )
+                if (
+                    not target.is_absolute()
+                    or target.name != member.name
+                    or target.parent == linked_home
+                ):
+                    continue
+                with suppress(FileNotFoundError):
+                    if target.parent.samefile(source_home):
+                        linked_home = target.parent
+                        continue
+                unlink_link_or_junction(member_path)
+            elif member.name in prior_mirrored and member.name not in source_entries:
+                with suppress(OSError):
+                    if member_path.is_dir():
+                        remove_directory_tree(member_path, ignore_errors=True)
+                    else:
+                        member_path.unlink(missing_ok=True)
 
     for shared_session_subdir in ("sessions", "archived_sessions"):
         source_sessions = source_home / shared_session_subdir
         with suppress(OSError):
             source_sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
-            _merge_and_link_codex_session_subdir(
+            merge_and_link_shared_subdir(
                 merged_home / shared_session_subdir,
                 source_sessions.resolve(),
             )
 
-    if source_home.is_dir():
+    for entry_name, entry in source_entries.items():
         with suppress(OSError):
-            for entry in source_home.iterdir():
-                if (
-                    entry.name in ("skills", "sessions", "archived_sessions")
-                    or entry.name.startswith("..")
-                    or entry.name.endswith(".lock")
-                ):
-                    continue
-                _symlink_or_copy_entry(entry, merged_home / entry.name)
+            _link_or_copy_codex_entry(entry, merged_home / entry_name)
+    with suppress(OSError):
+        if source_entries:
+            write_private_text(manifest_path, "\n".join(sorted(source_entries)) + "\n")
+        else:
+            manifest_path.unlink(missing_ok=True)
 
     merged_skills = merged_home / "skills"
-    if merged_skills.exists() or merged_skills.is_symlink():
-        if merged_skills.is_symlink() or merged_skills.is_file():
+    if is_link_or_junction(merged_skills):
+        unlink_link_or_junction(merged_skills)
+    elif merged_skills.exists():
+        if merged_skills.is_file():
             merged_skills.unlink(missing_ok=True)
         else:
             remove_directory_tree(merged_skills, ignore_errors=True)
@@ -658,11 +687,11 @@ def stage_merged_codex_home(
         if source_skills.is_dir():
             with suppress(OSError):
                 for entry in source_skills.iterdir():
-                    _symlink_or_copy_entry(entry, merged_skills / entry.name)
+                    _link_or_copy_codex_entry(entry, merged_skills / entry.name)
 
     used_slugs = _assign_unique_skill_slugs(resolved_dirs) if resolved_dirs else ()
     for skill_dir, slug in zip(resolved_dirs, used_slugs, strict=True):
-        _symlink_or_copy_entry(skill_dir, merged_skills / slug)
+        _link_or_copy_codex_entry(skill_dir, merged_skills / slug)
 
     return merged_home
 
@@ -1082,60 +1111,14 @@ def _link_or_copy_skill_directory(source_dir: Path, target_dir: Path) -> None:
             shutil.copy2(source_file, destination)
 
 
-def _merge_codex_session_contents(source_dir: Path, target_dir: Path) -> None:
-    """Non-destructively rescue rollout entries from `source_dir` into `target_dir` before linking."""
-    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for child in list(source_dir.iterdir()):
-        dest = target_dir / child.name
-        if is_link_or_junction(child):
-            unlink_link_or_junction(child)
-        elif child.is_dir():
-            if not dest.exists() and not is_link_or_junction(dest):
-                shutil.move(str(child), str(dest))
-            else:
-                if dest.is_dir():
-                    _merge_codex_session_contents(child, dest)
-                remove_directory_tree(child, ignore_errors=True)
-        else:
-            if not dest.exists() and not is_link_or_junction(dest):
-                shutil.move(str(child), str(dest))
-            else:
-                with suppress(OSError):
-                    if dest.is_file() and child.stat().st_size > dest.stat().st_size:
-                        replace_path(child, dest)
-                    else:
-                        child.unlink(missing_ok=True)
-
-
-def _merge_and_link_codex_session_subdir(merged_subdir: Path, canonical_dir: Path) -> None:
-    """Bind `merged_subdir -> canonical_dir`, rescuing any rollouts written before linking."""
-    canonical_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    resolved_canonical = canonical_dir.resolve()
-    if is_link_or_junction(merged_subdir):
-        with suppress(OSError):
-            if merged_subdir.resolve() == resolved_canonical:
-                return
-        unlink_link_or_junction(merged_subdir)
-    elif merged_subdir.is_dir():
-        _merge_codex_session_contents(merged_subdir, resolved_canonical)
-        remove_directory_tree(merged_subdir, ignore_errors=True)
-    elif merged_subdir.exists():
-        merged_subdir.unlink(missing_ok=True)
-    link_directory(merged_subdir, resolved_canonical, replace_stale=True)
-
-
-def _symlink_or_copy_entry(source: Path, destination: Path) -> None:
-    """Symlink `source` at `destination`, falling back to copying on platforms without symlink rights."""
-    if destination.is_symlink() or destination.exists():
-        return
-    try:
-        os.symlink(source, destination, target_is_directory=source.is_dir())
-    except OSError:
-        with suppress(OSError):
-            if source.is_dir():
-                shutil.copytree(source, destination, dirs_exist_ok=True)
-            elif source.is_file():
-                shutil.copy2(source, destination)
+def _link_or_copy_codex_entry(source: Path, destination: Path) -> None:
+    """Bind directory `source` via symlink/junction or file `source` via symlink/byte-checked copy."""
+    if source.is_dir():
+        if not is_link_or_junction(destination) and destination.is_file():
+            destination.unlink(missing_ok=True)
+        link_directory(destination, source, replace_stale=True)
+    elif source.is_file() or source.is_symlink():
+        link_or_copy_shared_file(destination, source)
 
 
 def _write_claude_plugin_manifest(plugin_root: Path, *, plugin_name: str) -> None:

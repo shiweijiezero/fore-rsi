@@ -3008,7 +3008,7 @@ class BaseAgent:
             self.base_workflow.publish_agent_states()
         return changed
 
-    def build_account_switch_handoff_briefing(self) -> Turn1Briefing:
+    def build_store_recovery_handoff_briefing(self) -> Turn1Briefing:
         """Build a Class-1 four-dimensional `Turn1Briefing` when a relocated store lacks its `.db`."""
         verified: list[VerifiedFact] = []
         intent_file = self.base_workflow.shared_directory / "operator_intent.md"
@@ -3056,7 +3056,7 @@ class BaseAgent:
                 reason=missing_reason,
                 role=self.role_name,
                 planned=True,
-                briefing=self.build_account_switch_handoff_briefing(),
+                briefing=self.build_store_recovery_handoff_briefing(),
             )
         if not has_pending_turn1_briefing(self):
             return False

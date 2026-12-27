@@ -5,6 +5,7 @@
 
 import asyncio
 import random
+import re
 import time
 from collections import Counter, deque
 from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
@@ -18,6 +19,7 @@ from pydantic import BaseModel, Field, NonNegativeInt
 
 from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
 from forersi.agent_runtimes.account_profiles import (
+    GEMINI_FLASH_TIER_TOKENS,
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     clear_profile_quota_exhaustion,
@@ -1394,9 +1396,13 @@ class AgentScheduler:
             and effective_runtime_model is None
         ):
             lowered = raw_reason.lower()
-            effective_runtime_model = (
-                "claude-sonnet-4-6" if "claude" in lowered else "gemini-4-carbon"
-            )
+            reason_tokens = set(re.findall(r"[a-z0-9]+", lowered))
+            if "claude" in lowered:
+                effective_runtime_model = "claude-sonnet-4-6"
+            elif reason_tokens & GEMINI_FLASH_TIER_TOKENS:
+                effective_runtime_model = "gemini-3.5-flash"
+            else:
+                effective_runtime_model = "gemini-4-carbon"
         exhausted_quota_key = resolve_quota_exhaustion_key(
             exhausted_harness,
             exhausted_model,

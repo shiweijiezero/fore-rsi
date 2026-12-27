@@ -68,6 +68,7 @@ from forersi.agent_runtimes.account_profiles import (
 from forersi.agent_runtimes.account_profiles.quota_state import normalize_quota_model_key
 from forersi.agent_runtimes.quota_monitor import (
     ProfileRunwayAssessment,
+    currency_pool_matches_model,
     evaluate_profile_runway_slack,
     is_profile_quota_healthy,
     peek_cached_account_quota,
@@ -561,6 +562,8 @@ def summarize_session_oauth_pool_health(
     session_directory: Path | None = None,
     *,
     model: str | None = None,
+    active_models: Sequence[str | None] | None = None,
+    live_members: Sequence[Mapping[str, object]] | None = None,
     home: Path | None = None,
     now: float | None = None,
 ) -> SessionOAuthPoolHealth:
@@ -586,11 +589,16 @@ def summarize_session_oauth_pool_health(
     if not pool.enabled_profiles:
         return SessionOAuthPoolHealth(normalized, 0, len(all_saved), 0, 0, None, ())
 
-    target_models: tuple[str | None, ...] = (
-        (model,)
-        if model is not None
-        else _resolve_session_active_models_for_harness(normalized, session_directory)
-    )
+    if model is not None:
+        target_models: tuple[str | None, ...] = (model,)
+    elif active_models is not None:
+        target_models = tuple(active_models) or (None,)
+    else:
+        target_models = _resolve_session_active_models_for_harness(
+            normalized,
+            session_directory,
+            live_members=live_members,
+        )
     healthy_count = 0
     cooling_count = 0
     future_resets: list[float] = []
@@ -2695,10 +2703,13 @@ def _mirror_enabled_profiles_to_session(
 def _resolve_session_active_models_for_harness(
     normalized_harness: str,
     session_directory: Path | None,
+    *,
+    live_members: Sequence[Mapping[str, object]] | None = None,
 ) -> tuple[str | None, ...]:
     """Return active non-retired model slugs used on `normalized_harness` across coupled scopes."""
     if session_directory is None:
         return (None,)
+    resolved_caller_dir = session_directory.resolve()
     owning_dir = resolve_owning_pool_session_dir(
         normalized_harness,
         session_directory,
@@ -2720,13 +2731,17 @@ def _resolve_session_active_models_for_harness(
         )
         default_model = str(wf_record["model"]).strip() if wf_record.get("model") else ""
         for target_dir in _iter_active_companion_state_dirs(scope_dir, normalized_harness):
-            loaded_states = read_cached_private_json(
-                target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
-            )
-            raw_members = (
-                loaded_states.get("members") if isinstance(loaded_states, Mapping) else None
-            )
-            if isinstance(raw_members, list):
+            if live_members is not None and target_dir.resolve() == resolved_caller_dir:
+                raw_members: Sequence[object] | None = live_members
+            else:
+                loaded_states = read_cached_private_json(
+                    target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+                )
+                disk_members = (
+                    loaded_states.get("members") if isinstance(loaded_states, Mapping) else None
+                )
+                raw_members = disk_members if isinstance(disk_members, list) else None
+            if raw_members is not None:
                 for entry in raw_members:
                     if not isinstance(entry, Mapping):
                         continue
@@ -2782,20 +2797,6 @@ def _resolve_session_active_models_for_harness(
     return (None,)
 
 
-def _currency_bucket_matches_target_model(pool: str, target_model: str | None) -> bool:
-    if target_model is None:
-        return True
-    provider = pool.split("/", 1)[0].strip().lower()
-    key_lower = target_model.strip().lower()
-    if not provider or not key_lower:
-        return False
-    if provider in ("moonshotai", "moonshotai-cn"):
-        return key_lower in ("moonshot", "moonshotai", "moonshotai-cn") or key_lower.startswith(
-            ("moonshot/", "moonshotai/", "moonshotai-cn/")
-        )
-    return key_lower == provider or key_lower.startswith(f"{provider}/")
-
-
 def _profile_has_any_depleted_bucket(
     normalized_harness: str,
     profile: SavedAccountProfile,
@@ -2825,7 +2826,11 @@ def _profile_has_any_depleted_bucket(
                 is_zero = row.remaining <= 0.5
             else:
                 if not any(
-                    _currency_bucket_matches_target_model(row.pool, target_m)
+                    currency_pool_matches_model(
+                        row.pool,
+                        target_m,
+                        profile_dir=profile.config_directory,
+                    )
                     for target_m in target_models
                 ):
                     continue
