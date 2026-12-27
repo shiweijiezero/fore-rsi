@@ -796,16 +796,23 @@ class Task:
             loaded = TaskRevision(next_num, path, submission)
             self.task_revisions.append(loaded)
             next_num += 1
-        if loaded is None:
-            return None
-        if self.recorded_stop is not None and not (self.directory / TASK_STOP_FILENAME).is_file():
+        stop_cleared = (
+            self.recorded_stop is not None and not (self.directory / TASK_STOP_FILENAME).is_file()
+        )
+        if stop_cleared:
             self.recorded_stop = None
-        elif self.recorded_stop is not None and self.recorded_stop.is_budget_limit:
+        if loaded is None:
+            if stop_cleared:
+                if self.auto_start_clock:
+                    self.start_clock()
+                self.notify_observers()
+            return None
+        if self.recorded_stop is not None and self.recorded_stop.is_budget_limit:
             c = loaded.task_submission.constraints
             time_ok = c.time_budget is None or self.elapsed_seconds < c.time_budget
             tok_ok = c.token_budget is None or self.used_tokens < c.token_budget
             cost_ok = c.cost_budget is None or self.used_cost_usd < c.cost_budget
-            if time_ok and tok_ok and cost_ok:
+            if time_ok and tok_ok and cost_ok and not self.exhausted_harness_budgets():
                 self.clear_stop()
         if self.auto_start_clock and self.recorded_stop is None:
             self.start_clock()

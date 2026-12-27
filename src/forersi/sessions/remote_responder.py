@@ -1576,6 +1576,10 @@ def handle_remote_control_command(
             if not destination.exists():
                 decoded_bytes = base64.b64decode(str(command_message.get("content_b64") or ""))
                 write_atomic_remote_bytes(destination, decoded_bytes)
+    elif command_kind == "clear_task_stop":
+        stop_file = target_workflow_dir / "runtime" / "task" / "stop.json"
+        with suppress(OSError):
+            stop_file.unlink(missing_ok=True)
     elif command_kind == "update_workflow_preferences" and record_file.is_file():
         apply_remote_workflow_preferences(
             session_name=target_session_name,

@@ -259,6 +259,10 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
         '{"elapsed_seconds": 300.0}\n',
     )
     write_private_text(
+        remote_runtime / "task" / "stop.json",
+        '{"cause":"budget","reason":"Budget exhausted","revision_number":0,"evidence":null}\n',
+    )
+    write_private_text(
         remote_runtime / "activity.jsonl",
         '{"workgroup":"supervisor","agent":"supervisor","role":"Supervisor","kind":"supervising","step":"diagnose","node_ids":["1"],"start_seconds":10.0,"end_seconds":90.0}\n',
     )
@@ -295,6 +299,10 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
     write_private_text(
         inner_runtime / "task" / "elapsed.json",
         '{"elapsed_seconds": 280.0}\n',
+    )
+    write_private_text(
+        inner_runtime / "task" / "stop.json",
+        '{"cause":"budget","reason":"Inner budget exhausted","revision_number":1,"evidence":null}\n',
     )
     large_activity_line = (
         '{"workgroup":"explorer","agent":"explorer-1","role":"Explorer","kind":"working",'
@@ -363,9 +371,12 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             assert WorkflowRunner.stop_request_path(mirror.mirror_directory).is_file()
             assert not (remote_runtime / ".stop-request").exists()
 
-            # Unlocking the batch forwards `push_task_revision`, `stop_request`, and `resume_request`
-            # over live stdio to `remote_responder.py`, which writes them atomically and returns `ack`s.
+            # Unlocking the batch forwards `push_task_revision`, `clear_task_stop`, `stop_request`,
+            # and `resume_request` over live stdio to `remote_responder.py`, which applies them in order.
             mirror.batch_in_progress = False
+            mirrored_root_stop = mirror.mirror_directory / "runtime" / "task" / "stop.json"
+            assert mirrored_root_stop.is_file()
+            mirrored_root_stop.unlink()
             write_private_text(
                 mirror.mirror_directory / "runtime" / "task" / "revision_1.json",
                 '{"revision_number": 1}\n',
@@ -375,7 +386,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
 
             assert mirror.process is not None
             acked_cmds: list[str] = []
-            while len(acked_cmds) < 3:
+            while len(acked_cmds) < 4:
                 frame = await read_next_protocol_frame(
                     mirror.process,
                     ssh_target="gpu-host",
@@ -387,7 +398,13 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                 elif frame.get("type") == "delta":
                     mirror.apply_delta_frame(frame, initial=False)
 
-            assert acked_cmds == ["push_task_revision", "stop_request", "resume_request"]
+            assert acked_cmds == [
+                "push_task_revision",
+                "clear_task_stop",
+                "stop_request",
+                "resume_request",
+            ]
+            assert not (remote_runtime / "task" / "stop.json").exists()
             assert not WorkflowRunner.stop_request_path(mirror.mirror_directory).exists()
             assert not WorkflowRunner.resume_request_path(mirror.mirror_directory).exists()
             assert (remote_runtime / "task" / "revision_1.json").read_text(
@@ -440,6 +457,26 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             assert mirrored_inner_activity.stat().st_size == len(
                 initial_inner_activity.encode("utf-8")
             )
+            # Verify standalone `clear_task_stop` on `@inner/` clears remote `stop.json` without a new revision.
+            mirrored_inner_stop = inner_mirror_dir / "runtime" / "task" / "stop.json"
+            assert mirrored_inner_stop.is_file()
+            mirrored_inner_stop.unlink()
+            await mirror.forward_local_controls()
+            standalone_inner_acks: list[str] = []
+            while len(standalone_inner_acks) < 1:
+                frame = await read_next_protocol_frame(
+                    mirror.process,
+                    ssh_target="gpu-host",
+                    timeout_seconds=10.0,
+                )
+                if frame.get("type") == "ack":
+                    assert frame.get("error") is None
+                    standalone_inner_acks.append(str(frame.get("cmd")))
+                elif frame.get("type") == "delta":
+                    mirror.apply_delta_frame(frame, initial=False)
+            assert standalone_inner_acks == ["clear_task_stop"]
+            assert not (inner_runtime / "task" / "stop.json").exists()
+
             write_private_text(
                 inner_mirror_dir / "runtime" / "task" / "revision_2.json",
                 '{"revision_number": 2}\n',
