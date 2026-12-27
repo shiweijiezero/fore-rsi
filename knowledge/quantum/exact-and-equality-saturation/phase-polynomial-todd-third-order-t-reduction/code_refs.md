@@ -17,5 +17,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 | Companion File | Primary Symbols | Verified Invariant |
 | --- | --- | --- |
-| `./phase_poly_todd.py` | `MultiLinearZ8`, `PhasePolyOptimizationResult`, `optimize_hadamard_free_phase_poly`, `simulate_phase_poly_unitary` | Exact $\mathbb{Z}_8$ multilinear spectrum tracking, 15-term punctured Reed-Muller 4D parity destruction, Clifford $S / Z / \mathrm{CZ}$ residual emission, and PMH output parity synthesis |
+| `./phase_poly_todd.py` | `MultiLinearZ8`, `PhaseGate`, `PhasePolyOptResult`, `optimize_hadamard_free_phase_poly`, `simulate_phase_poly_unitary` | Exact $\mathbb{Z}_8$ multilinear spectrum tracking, 15-term punctured Reed-Muller 4D parity destruction, Clifford $S / Z / \mathrm{CZ}$ residual emission, and PMH output parity synthesis |
 | `./verify_probe.py` | `run_falsification_probe` | Sub-second $2^n \times 2^n$ unitary verification of $14 \to 1$ $T$-gate collapse, 5-qubit $11 \to 4$ $T$-gate reduction, and $\le 7$-parity irreducibility floor |

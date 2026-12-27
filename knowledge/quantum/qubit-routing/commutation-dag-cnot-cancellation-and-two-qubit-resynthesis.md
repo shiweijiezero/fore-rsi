@@ -25,7 +25,7 @@ Gate stream --> Pauli-axis commutation sets --> Non-adjacent CNOT/RZ merge --> M
 
 - Tier 1 universal core: wire-local Pauli eigenbasis commutation tags ($\{Z, X, \perp\}$), non-adjacent self-inverse annihilation ($\mathrm{CNOT}_{c,t}^2 = I_4$), and connected two-qubit component collection [1, 2, 3] apply identically across all gate-based quantum compilers (Qiskit [3], TKET [4], and QuiZX).
 - Tier 2 recalibrated parameters: run 2 to 3 fixed-point linear sweeps right after phase teleportation (yielding 25% to 55% savings on raw macro expansions versus 2% to 8% after global PMH Gauss resynthesis) and again post-routing where merged physical edges preserve 100% chip legality.
-- Tier 3 gate-set and hardware guards: disable two-qubit KAK Euler resynthesis (`consolidate_2q_kak=False`) on discrete Clifford+$T$ or `Z_POW`-penalized fault-tolerant tracks, and conjugate reverse-oriented CNOTs by Hadamards on unidirectional couplers.
+- Tier 3 gate-set and hardware guards: disable two-qubit KAK Euler resynthesis (`consolidate_2q_kak=False`) on discrete Clifford+$T$ or continuous-rotation-penalized fault-tolerant tracks, and conjugate reverse-oriented CNOTs by Hadamards on unidirectional couplers.
 
 ## Principles and Analysis
 

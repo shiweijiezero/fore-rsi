@@ -16,5 +16,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 | Companion File | Primary Symbols | Verified Invariant |
 | --- | --- | --- |
-| `./sabre_router.py` | `RoutingResult`, `expand_and_fuse_swaps`, `route_circuit_sabre`, `sabre_edge_energy` | Multi-seed forward-reverse layout discovery, decay-weighted front-plus-extended lookahead SWAP selection, deadlock escape, and 4-to-2 CNOT-SWAP absorption |
+| `./sabre_router.py` | `Gate`, `RoutedCircuit`, `all_pairs_shortest_paths`, `layout_permutation_matrix`, `sabre_compile`, `simulate_circuit_unitary` | Multi-seed forward-reverse layout discovery, decay-weighted front-plus-extended lookahead SWAP selection, deadlock escape, and 4-to-2 CNOT-SWAP absorption |
 | `./verify_probe.py` | `run_falsification_probe` | Sub-second permutation-adjusted $P_{\text{final}}^\dagger U_{\text{phys}} P_{\text{init}} = U_{\text{logical}}$ check and zero-SWAP hidden-isomorphism discovery |

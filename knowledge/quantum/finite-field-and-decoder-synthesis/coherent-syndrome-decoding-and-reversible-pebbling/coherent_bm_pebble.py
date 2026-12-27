@@ -10,8 +10,8 @@ from collections.abc import Callable, Sequence
 
 __all__ = [
     "base_field_collision_probability",
+    "binomial_upper_confidence_bound",
     "branchless_berlekamp_massey",
-    "clopper_pearson_repetition_factor",
     "gf256_inv",
     "gf256_mul",
     "quadratic_extension_has_base_roots",
@@ -159,22 +159,30 @@ def quadratic_extension_has_base_roots(kappa_in_gf256: int) -> bool:
     return any((gf256_mul(z, z) ^ z ^ kappa_in_gf256) == 0 for z in range(256))
 
 
-def clopper_pearson_repetition_factor(
+def binomial_upper_confidence_bound(
     num_errors: int,
     num_shots: int,
     *,
-    log2_delta: float = -128.0,
-) -> tuple[float, float]:
-    """Compute one-sided Clopper-Pearson upper bound `eps_plus` and DQI `R(eps_plus)`."""
-    # Exact bisection for Binomial(N, k; p): P(X <= k | p = eps_plus) = 2^{log2_delta}.
-    target_ln = log2_delta * math.log(2.0)
+    delta: float = 1.0e-6,
+) -> float:
+    """Compute one-sided Clopper-Pearson upper confidence bound `eps_plus` at risk `delta`.
+
+    Solves `P(Binomial(num_shots, eps_plus) <= num_errors) = delta` by bisection in log-space.
+    """
+    if not (0 <= num_errors <= num_shots) or num_shots <= 0:
+        raise ValueError("Require 0 <= num_errors <= num_shots and num_shots > 0.")
+    if not (0.0 < delta < 1.0):
+        raise ValueError("delta must lie strictly in (0, 1).")
+    if num_errors == num_shots:
+        return 1.0
+
+    target_ln = math.log(delta)
     lo, hi = 0.0, 1.0
     for _ in range(90):
         mid = 0.5 * (lo + hi)
         if mid <= 0.0:
             lo = mid
             continue
-        # Log-sum-exp of sum_{j=0..k} C(N, j) p^j (1-p)^{N-j}
         terms = [
             math.lgamma(num_shots + 1)
             - math.lgamma(j + 1)
@@ -189,7 +197,4 @@ def clopper_pearson_repetition_factor(
             lo = mid
         else:
             hi = mid
-    eps_plus = hi
-    denom = -math.log(0.5 + 2.0 * math.sqrt(eps_plus))
-    rep_r = math.log(2.0) / denom
-    return eps_plus, rep_r
+    return hi

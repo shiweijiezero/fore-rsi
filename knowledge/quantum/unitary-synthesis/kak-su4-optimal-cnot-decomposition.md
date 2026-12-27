@@ -25,7 +25,7 @@ Use Cartan KAK synthesis whenever a circuit or compiler pass produces two-qubit 
 
 - Tier 1 universal core: Magic Bell basis isomorphism $M^\dagger (SU(2) \otimes SU(2)) M = SO(4)$ [4], canonical Weyl chamber folding $\frac{\pi}{4} \ge a \ge b \ge |c| \ge 0$, and the exact 0, 1, 2, or 3 CNOT Vatan-Williams stratification [1, 2] hold across all continuous single-qubit + CNOT gate sets.
 - Tier 2 recalibrated parameters: apply KAK to every maximal two-qubit superblock with $\ge 4$ CNOTs (or 2-to-3-CNOT blocks crossing Weyl zero strata), and re-calibrate the 2-versus-3-CNOT super-fidelity threshold $1 - \cos^2(c) < \epsilon_{2q}$ when noisy physical process fidelity is scored instead of exact unitary equivalence [3].
-- Tier 3 fault-tolerant and native-coupler guards: never run generic KAK Euler resynthesis on discrete Clifford+$T$ fault-tolerant tracks where continuous $R_z(\theta)$ rotations incur $\sim 3 \log_2(1/\epsilon)$ $T$-gate synthesis penalties; switch to `XXDecomposer` [3, 6] when hardware exposes fractional $R_{ZX}(\theta)$ gates natively.
+- Tier 3 fault-tolerant and coupler guards: never run generic KAK Euler resynthesis on discrete Clifford+$T$ fault-tolerant tracks where continuous $R_z(\theta)$ rotations incur $\sim 3 \log_2(1/\epsilon)$ $T$-gate synthesis penalties; switch to `XXDecomposer` [3, 6] when hardware exposes fractional $R_{ZX}(\theta)$ gates natively.
 
 ## Principles and Analysis
 

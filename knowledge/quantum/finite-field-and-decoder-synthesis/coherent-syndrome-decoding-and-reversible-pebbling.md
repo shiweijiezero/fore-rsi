@@ -5,15 +5,15 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Branchless Berlekamp-Massey Folding, Key-Equation Syndrome Zeroing, and Extension-Field CRT Compress Coherent Decoding
 
-Coherent reversible syndrome decoders for Decoded Quantum Interferometry (`DQI`) must uncompute error-locator polynomials and restore all $n$ input syndrome registers under severe $R(\epsilon_+) \cdot Q^2 \cdot C_{\text{gate}}$ spacetime and Clopper-Pearson confidence penalties. Combining branchless shared-update Berlekamp-Massey or multi-step $t$-block transfer folding, descending key-equation high-syndrome zeroing to reclaim clean internal workspace wires without zero-pivot branches, and irreducible quadratic extension-field ($\mathbb{F}_{2^{2b}} \setminus \mathbb{F}_{2^b}$) projective Chinese-Remainder evaluation eliminates both ancilla bloat and base-field root-collision failures.
+Coherent reversible syndrome decoders for Decoded Quantum Interferometry (`DQI`) must uncompute error-locator polynomials and restore all $n$ input syndrome registers under steep $Q^\alpha \cdot C_{\text{gate}}$ spacetime costs and strict exact-decoding error bounds. Combining branchless shared-update Berlekamp-Massey or multi-step $t$-block transfer folding, descending key-equation high-syndrome zeroing to reclaim clean internal workspace wires without zero-pivot branches, and irreducible quadratic extension-field ($\mathbb{F}_{2^{2b}} \setminus \mathbb{F}_{2^b}$) projective Chinese-Remainder evaluation eliminates both ancilla bloat and base-field root-collision failures.
 
 ## Motivation
 
 In Decoded Quantum Interferometry (`DQI` [1, 2]), solving max-LINSAT or Optimal Polynomial Intersection reduces coherently to decoding up to $\ell = \lfloor n / 2 \rfloor$ errors from $n$ quantum syndrome registers $|S_0 \dots S_{n-1}\rangle$ over $\mathbb{F}_{2^b}$ so that error-value phase parities cancel quantum interference junk while returning $|S_0 \dots S_{n-1}\rangle$ intact and all scratch ancillae to $|0\rangle$. Direct reversible translations of classical Reed-Solomon decoders hit three structural cliffs:
 
-- Out-of-place register explosion across $2\ell$ iterative rounds: classical Berlekamp-Massey (`BM`) branches on zero discrepancy ($\Delta_r = 0$) and mutates locator polynomials in place; naive reversible translations keep $2\ell$ historical discrepancy and backup registers alive so the computation can reverse, adding hundreds of auxiliary qubits and blowing up $Q^2$ [2, 3].
-- Single-step $2 \times 2$ polynomial traversal overhead: updating full degree-$\ell$ locator and auxiliary polynomials one syndrome step at a time performs $O(\ell^2)$ full-width field multiplications and $\ell$ wide divisions, spending 50% to 65% of total circuit Toffolis in serial polynomial updates and recursive rational walks.
-- Base-field CRT root collisions and discrete Clopper-Pearson penalty jumps: attempting to accelerate polynomial division or rational interpolation by evaluating at $2\ell$ points inside the base field $\mathbb{F}_{2^b}$ fails whenever a chosen evaluation point coincides with an actual error location ($D(x_i) = 0$). Under high mean error weights ($\bar{w} \approx 31$ for $\ell = 35$), 16 base-field points suffer $> 11\%$ collision rates, while even a single decoding failure across $10^5$ verification shots triggers a discrete Clopper-Pearson upper-bound step in repetition overhead $R(\epsilon_+)$ that wipes out thousands of saved Toffolis [2].
+- Out-of-place register bloat across rounds: classical Berlekamp-Massey (`BM`) branches on zero discrepancy ($\Delta_r = 0$) and mutates locator polynomials in place; naive reversible translations keep $2\ell$ historical discrepancy and backup registers alive so the computation can reverse, adding hundreds of auxiliary qubits and blowing up $Q^\alpha$ [2, 3].
+- Single-step polynomial traversal cost: updating full degree-$\ell$ locator and auxiliary polynomials one syndrome step at a time performs $O(\ell^2)$ full-width field multiplications and $\ell$ wide divisions, spending 50% to 65% of total circuit Toffolis in serial polynomial updates and recursive rational walks.
+- Base-field CRT collisions and error spikes: attempting to accelerate polynomial division or rational interpolation by evaluating at $2\ell$ points inside the base field $\mathbb{F}_{2^b}$ fails whenever a chosen evaluation point coincides with an actual error location ($D(x_i) = 0$). Under high error weights (for instance $w = 31$ over $\mathbb{F}_{2^{12}}$), 16 base-field points suffer $> 11\%$ collision rates, and under statistical sampling verification even a single decoding failure ($k = 1$ versus $k = 0$) jumps the one-sided Clopper-Pearson upper confidence bound on failure probability sharply.
 
 Combining division-free / multi-step block transfer folding [3, 4], descending key-equation syndrome zeroing [3], and root-free $\mathbb{F}_{2^{2b}} \setminus \mathbb{F}_{2^b}$ quadratic CRT evaluation overcomes all three barriers simultaneously.
 
@@ -31,7 +31,7 @@ Live syndromes |S_0..S_{n-1}> (n * b qubits)
 ### Three-Tier Cross-Platform Applicability Scope
 
 - Tier 1 universal core: branchless projective Berlekamp-Massey and M-Pade $2 \times 2$ block transfer associativity [1, 3, 4], descending Reed-Solomon key-equation vanishing $\sum_{j=0}^\ell \sigma_j S_{r - j} = 0$ ($\forall r \ge \ell$), and absence of $\mathbb{F}_{2^b}$-rational roots inside $\mathbb{F}_{2^{2b}} \setminus \mathbb{F}_{2^b}$ hold over every finite field $\mathbb{F}_{q}$.
-- Tier 2 recalibrated parameters: tune block-folding step size $t \in \{2, 4\}$ to minimize total $\mathbb{F}_{2^b}$ multiplications across degree $\ell$, pick reclaimed syndrome count $k \in [4, \ell]$ to absorb peak downstream workspace inside the mandatory $n b$-qubit syndrome footprint, and require candidate net gains clearly larger than single-shot Clopper-Pearson variance steps.
+- Tier 2 recalibrated parameters: tune block-folding step size $t \in \{2, 4\}$ to minimize total $\mathbb{F}_{2^b}$ multiplications across degree $\ell$, pick reclaimed syndrome count $k \in [4, \ell]$ to absorb peak downstream workspace inside the mandatory $n b$-qubit syndrome footprint, and require candidate decoders to preserve exact zero-failure algebraic correctness across all error weights $0 \le w \le \ell$.
 - Tier 3 verifier and allocator invariants: preserve pairwise disjoint syndrome register restoration and zero continuous rotations when required by fault-tolerant syndrome contracts [2], and synchronize `LIFO` free-qubit allocator stacks across forward and reverse stage boundaries so wire indices never drift.
 
 ## Principles and Analysis
@@ -56,7 +56,7 @@ $$
 S_{\ell + m} = \bigoplus_{j=1}^{\ell} \sigma_j S_{\ell + m - j}
 $$
 
-Crucially, executing `S[l + m] ^= sum_{j=1..l} sigma[j] * S[l + m - j]` in strictly descending order $m = \ell - 1, \ell - 2, \dots, \ell - k$ guarantees that while $S_{\ell + m}$ is being cleared, every lower input $S_{\ell + m - j}$ ($j \ge 1$) on the right-hand side is still untouched [3]. That descending sweep deterministically zeroes $k$ syndrome registers ($k b$ clean $|0\rangle$ qubits) across every error weight $0 \le w \le \ell$ with zero pivot checks and zero failure probability, providing free internal workspace for downstream conversion and root scanning before an ascending reverse sweep restores $|S_{\ell-k+\ell} \dots S_{2\ell-1}\rangle$ identically. Executing the sweep in ascending order $m = 0, 1, \dots$ overwrites $S_\ell$ before $S_{\ell+1}$ reads it and fails.
+Crucially, executing `S[l + m] ^= sum_{j=1..l} sigma[j] * S[l + m - j]` in strictly descending order $m = \ell - 1, \ell - 2, \dots, \ell - k$ guarantees that while $S_{\ell + m}$ is being cleared, every lower input $S_{\ell + m - j}$ ($j \ge 1$) on the right-hand side is still untouched [3]. That descending sweep deterministically zeroes $k$ syndrome registers ($k b$ clean $|0\rangle$ qubits) across every error weight $0 \le w \le \ell$ with zero pivot checks and zero failure probability, providing free internal workspace for downstream conversion and root scanning before an ascending reverse sweep restores $|S_{2\ell - k} \dots S_{2\ell - 1}\rangle$ identically. Executing the sweep in ascending order $m = 0, 1, \dots$ overwrites $S_\ell$ before $S_{\ell+1}$ reads it and fails.
 
 ### Irreducible Quadratic Extension CRT Eliminates Base-Field Root Collisions
 
@@ -66,11 +66,11 @@ $$
 P_{\text{collide}}(\text{base field}) = 1 - \frac{\binom{2^b - 1 - w}{s}}{\binom{2^b - 1}{s}}
 $$
 
-At $b = 12, w = 31, s = 16$, $P_{\text{collide}} = 11.46\%$, violating Clopper-Pearson confidence gates unless heavy backup slots ($+36$ qubits) are carried across the scan. By contrast, choosing $\lceil \ell / 2 \rceil + 1$ conjugate pairs inside the quadratic extension complement $\mathbb{F}_{2^{2b}} \setminus \mathbb{F}_{2^b}$ (roots of irreducible quadratics $z^2 + \tau z + \kappa = 0$ over $\mathbb{F}_{2^b}$) guarantees $\sigma(z_i) \ne 0$ for every $0 \le w \le \ell$ with mathematically zero collision probability, because no $\mathbb{F}_{2^b}$-linear factor $(1 \oplus \alpha^j z)$ can vanish at $z_i \notin \mathbb{F}_{2^b}$ [3].
+At $b = 12, w = 31, s = 16$, $P_{\text{collide}} = 11.46\%$, forcing either high decoding failure rates or extra backup slots across the scan. By contrast, choosing $\lceil \ell / 2 \rceil + 1$ conjugate pairs inside the quadratic extension complement $\mathbb{F}_{2^{2b}} \setminus \mathbb{F}_{2^b}$ (roots of irreducible quadratics $z^2 + \tau z + \kappa = 0$ over $\mathbb{F}_{2^b}$) guarantees $\sigma(z_i) \ne 0$ for every $0 \le w \le \ell$ with mathematically zero collision probability, because no $\mathbb{F}_{2^b}$-linear factor $(1 \oplus \alpha^j z)$ can vanish at $z_i \notin \mathbb{F}_{2^b}$ [3].
 
 ## Method and Implementation
 
-Upstream coordinates for DQI coherent syndrome decoding, reversible pebbling (`caterpillar`), and divide-and-conquer M-Pade recurrences are indexed in [code_refs.md](./coherent-syndrome-decoding-and-reversible-pebbling/code_refs.md). The companion directory packages the branchless projective Berlekamp-Massey decoder, descending key-equation high-syndrome zeroing and restoration engine, base-field versus quadratic-extension root-collision analyzer, and Clopper-Pearson repetition-factor step calculator in [coherent_bm_pebble.py](./coherent-syndrome-decoding-and-reversible-pebbling/coherent_bm_pebble.py) alongside its sub-second falsification probe in [verify_probe.py](./coherent-syndrome-decoding-and-reversible-pebbling/verify_probe.py):
+Upstream coordinates for DQI coherent syndrome decoding, reversible pebbling (`caterpillar`), and divide-and-conquer M-Pade recurrences are indexed in [code_refs.md](./coherent-syndrome-decoding-and-reversible-pebbling/code_refs.md). The companion directory packages the branchless projective Berlekamp-Massey decoder, descending key-equation high-syndrome zeroing and restoration engine, base-field versus quadratic-extension root-collision analyzer, and one-sided Clopper-Pearson binomial upper-bound calculator in [coherent_bm_pebble.py](./coherent-syndrome-decoding-and-reversible-pebbling/coherent_bm_pebble.py) alongside its sub-second falsification probe in [verify_probe.py](./coherent-syndrome-decoding-and-reversible-pebbling/verify_probe.py):
 
 ```python
 from __future__ import annotations
@@ -122,7 +122,7 @@ def restore_high_syndromes_ascending(
     return work
 ```
 
-Run the standalone falsification probe to confirm 100% zero-error branchless Berlekamp-Massey locator recovery across weights $0 \dots \ell$, exact zeroing and restoration of $\ell$ high syndromes (versus ascending-order corruption), $11.5\%$ base-field collision versus $0.0\%$ quadratic-extension collision at $w = 31$, and the $+0.459\%$ Clopper-Pearson single-error repetition step:
+Run the standalone falsification probe to confirm 100% zero-error branchless Berlekamp-Massey locator recovery across weights $0 \dots \ell$, exact zeroing and restoration of $\ell$ high syndromes (versus ascending-order corruption), $11.5\%$ base-field collision versus $0.0\%$ quadratic-extension collision at $w = 31$, and the $+20.8\%$ jump in the one-sided Clopper-Pearson failure-rate upper bound from $0$ to $1$ error in $10\,000$ trials:
 
 ```bash
 python3 -B knowledge/quantum/finite-field-and-decoder-synthesis/coherent-syndrome-decoding-and-reversible-pebbling/verify_probe.py
@@ -130,23 +130,23 @@ python3 -B knowledge/quantum/finite-field-and-decoder-synthesis/coherent-syndrom
 
 ## Experimental Setup
 
-Jordan et al. [1] and Khattar et al. [2] formulated coherent Reed-Solomon MBUC syndrome decoding and Clopper-Pearson repetition-factor verification for DQI; Meuli et al. [5] formalized reversible pebbling games (`caterpillar`); and Gu et al. [3] introduced shared-update BM, descending syndrome zeroing, and half-degree / extension-field decoding blocks. Our probe simulates reversible branchless BM and descending key-equation syndrome zeroing over $\mathbb{F}_{2^8}$ ($m = 255, n = 16, \ell = 8$) across 200 multi-weight random error vectors and evaluates exact hypergeometric collision and Clopper-Pearson repetition curves for $(m = 4095, n = 70, b = 12)$.
+Jordan et al. [1] and Khattar et al. [2] formulated coherent Reed-Solomon MBUC syndrome decoding for DQI; Meuli et al. [5] formalized reversible pebbling games (`caterpillar`); and Gu et al. [3] introduced shared-update BM, descending syndrome zeroing, and extension-field decoding blocks. Our probe simulates reversible branchless BM and descending key-equation syndrome zeroing over $\mathbb{F}_{2^8}$ ($m = 255, n = 16, \ell = 8$) across 200 multi-weight random error vectors and evaluates exact hypergeometric collision probabilities for $(m = 4095, n = 70, b = 12)$ alongside general Clopper-Pearson binomial confidence bounds.
 
 ## Results and Boundaries
 
-Combining internal key-equation wire reclamation, $t$-step block transfer folding, and root-free quadratic-extension CRT evaluation lowers both factors of $R(\epsilon_+) \cdot Q^2 \cdot C_{\text{gate}}$ simultaneously:
+Combining internal key-equation wire reclamation, $t$-step block transfer folding, and root-free quadratic-extension CRT evaluation lowers both qubit width and Toffoli count simultaneously:
 
 | Decoder Mechanism | Naive / Base-Field Alternative | Reclaimed / Extension-Field Design | Verified Spacetime Impact & Boundary |
 | --- | --- | --- | --- |
 | Descending key-equation syndrome zeroing [3] | $+48 \dots 180$ external scratch qubits | Reclaims up to $\ell b$ ($420$ at $\ell=35, b=12$) clean `|0>` wires | $0$ zero-pivot branches across $w = 0 \dots \ell$; cuts $Q^2$ by $6\% \dots 10\%$ |
 | $t = 2 / 4$ block transfer matrix folding [4] | $2\ell$ full-degree serial updates + $\ell$ wide divs | $1 / t$ main-polynomial sweeps + short local merges | Cuts synthesis polynomial Toffolis by $40\%$ to $60\%$ |
 | $\mathbb{F}_{2^{2b}} \setminus \mathbb{F}_{2^b}$ quadratic CRT finish [3] | $16$ $\mathbb{F}_{2^{12}}$ base points ($11.5\%$ root collision) | $\lceil \ell / 2 \rceil + 1$ irreducible quadratics | $0.000\%$ root collisions at zero backup-slot width bloat |
-| Single decoding error in $N = 102\,400$ shots [2] | $0$ errors: $R(\epsilon_+) = 1.19126$ ($\delta = 2^{-128}$) | $1$ error: $R(\epsilon_+) = 1.19673$ ($+0.459\%$ penalty) | Tiny $< 0.5\%$ gate tweaks drown in 1-error sampling steps |
+| Binomial confidence bound ($N = 10\,000, \delta = 10^{-6}$) | $0$ errors: $\epsilon_+ = 1.38 \times 10^{-3}$ | $1$ error: $\epsilon_+ = 1.67 \times 10^{-3}$ ($+20.8\%$) | Rare algebraic corner-case failures sharply degrade certified bounds |
 
 ### Three-Tier Boundary Summary
 
 - Tier 1 universal crossovers: never evaluate rational error-locator forms at unguarded base-field points $\mathbb{F}_{2^b}^\times$ when $w / 2^b$ is non-negligible (use irreducible quadratic $\mathbb{F}_{2^{2b}} \setminus \mathbb{F}_{2^b}$ nodes instead), and sweep key-equation syndrome clearing strictly in descending index order.
-- Tier 2 Clopper-Pearson noise-floor gating: under confidence $1 - 2^{-128}$ at $N \approx 10^5$ shots, a single rare algebraic corner-case failure (`1 / 102,400`) adds $+0.459\%$ to total score; verify candidate decoders with paired Common-Random-Numbers multi-salt probes and reject non-exact approximations (such as 1-slot discrepancy truncation).
+- Tier 2 exactness over approximate shortcuts: under statistical sampling verification at high confidence $1 - \delta$, even a single rare decoding failure jumps the Clopper-Pearson upper bound $\epsilon_+(k, N, \delta)$ noticeably; prefer algebraically exact invariants (such as projective $\sigma_0 \cdot \delta$ rescaling or full confluent block transfers) over lossy history truncation.
 - Tier 3 `LIFO` qubit-allocator symmetry: when modifying mid-decoder scratch allocations inside a reversible circuit builder, restore the exact `LIFO` free-qubit stack permutation at stage exit so downstream reverse stages pop identical wire IDs.
 
 ## Pitfalls and Troubleshooting
@@ -155,9 +155,9 @@ Combining internal key-equation wire reclamation, $t$-step block transfer foldin
 
 Running `S[ell + m] ^= sum_{j=1..ell} sigma[j] * S[ell + m - j]` from $m = 0$ upward zeroes $S_\ell$ first, so step $m = 1$ reads $0$ instead of the true $S_\ell$ and leaves non-zero garbage on $S_{\ell+1}, \dots, S_{2\ell-1}$ whenever $\sigma_1 \ne 0$. Always sweep $m$ downward from $\ell - 1$ to $\ell - k$ during zeroing and upward from $\ell - k$ to $\ell - 1$ during restoration.
 
-### Truncating Berlekamp-Massey Discrepancy History to a Single Backup Slot
+### Dropping Berlekamp-Massey Discrepancy History Without Exact Rescaling
 
-Approximating BM by keeping only 1 discrepancy backup slot fails whenever consecutive even-step discrepancies vanish in specific low-probability error configurations ($\sim 1.4 \times 10^{-4}$ shot failure rate), inflating Clopper-Pearson $R(\epsilon_+)$ from $1.1913$ past $1.240$ and failing multi-salt verification. Use exact algebraic invariants (`sigma_0 * delta` rescaling or full confluent block transfers) with zero error floor.
+Approximating reversible Berlekamp-Massey by truncating discrepancy history or dropping rare consecutive zero-discrepancy transitions introduces non-zero decoding failure rates on corner-case error patterns, which immediately inflates empirical upper confidence bounds $\epsilon_+$ under large-sample verification. Use exact projective rescaling (`sigma_0 * delta`) or confluent block transfers with strictly zero algebraic failure floor.
 
 ### Testing Decoders Only on Maximum-Weight Errors ($w = \ell$)
 
@@ -165,14 +165,14 @@ A division-heavy or fixed-degree rational walk that passes on generic full-rank 
 
 ## Related Work
 
-Jordan et al. [1] invented Decoded Quantum Interferometry; Khattar et al. [2] built reversible MBUC syndrome decoders and Clopper-Pearson verification benchmarks; Jeannerod et al. [4] established divide-and-conquer M-Pade order-basis recurrences; Meuli et al. [5] formalized reversible pebbling compilers; and Gu et al. [3] introduced shared-update BM and key-equation syndrome zeroing.
+Jordan et al. [1] invented Decoded Quantum Interferometry; Khattar et al. [2] built reversible MBUC syndrome decoders for optimized DQI circuits; Jeannerod et al. [4] established divide-and-conquer M-Pade order-basis recurrences; Meuli et al. [5] formalized reversible pebbling compilers; and Gu et al. [3] introduced shared-update BM and key-equation syndrome zeroing.
 
 Within `knowledge/quantum/`, execute every underlying $\mathbb{F}_{2^{12}}$ and $\mathbb{F}_{2^{24}}$ field product and `GF2MulMBUC` cleanup with [tower-field-bilinear-rank-and-karatsuba-gf2m-multiplication](./tower-field-bilinear-rank-and-karatsuba-gf2m-multiplication.md), feed the decoded $(\sigma(x), \omega(x))$ polynomials directly into zero-Toffoli coset root scanning in [coset-additive-fft-and-frobenius-multipoint-evaluation](./coset-additive-fft-and-frobenius-multipoint-evaluation.md), and compare characteristic-2 pebbling against integer spooky-pebble bounds in [gidney-temporary-and-mbuc-and-bipolar-adders](../fault-tolerant-arithmetic/gidney-temporary-and-mbuc-and-bipolar-adders.md).
 
 ## References
 
 - [1] Stephen P. Jordan, Noah Shutty, Mary Wootters, Adam Zalcman, Alexander Schmidhuber, Robbie King, Sergei V. Isakov, and Ryan Babbush, "Optimization by Decoded Quantum Interferometry" (2024), Sections 8 and 14 coherent algebraic Reed-Solomon decoding. [arXiv:2408.08292](https://arxiv.org/abs/2408.08292)
-- [2] Tanuj Khattar, Noah Shutty, Craig Gidney, Adam Zalcman, Noureldin Yosri, Dmitri Maslov, Ryan Babbush, and Stephen P. Jordan, "Verifiable Quantum Advantage via Optimized DQI Circuits" (2025), reversible syndrome decoding and Clopper-Pearson repetition-factor scoring. [arXiv:2510.10967](https://arxiv.org/abs/2510.10967)
+- [2] Tanuj Khattar, Noah Shutty, Craig Gidney, Adam Zalcman, Noureldin Yosri, Dmitri Maslov, Ryan Babbush, and Stephen P. Jordan, "Verifiable Quantum Advantage via Optimized DQI Circuits" (2025), reversible MBUC syndrome decoding and circuit optimization. [arXiv:2510.10967](https://arxiv.org/abs/2510.10967)
 - [3] Andi Gu, Alek H. Kemeny, Susanne F. Yelin, and Mikhail D. Lukin, "Discovering state-of-the-art quantum circuits with large language models" (2026), Supplementary Information Section I.A shared-update Berlekamp-Massey, descending syndrome zeroing, and projective extension-field evaluation. [arXiv:2610.22367](https://arxiv.org/abs/2610.22367)
 - [4] Claude-Pierre Jeannerod, Vincent Neiger, Eric Schost, and Gilles Villard, "Computing minimal interpolation bases," Journal of Symbolic Computation, Vol. 83, pp. 272-314 (2017), divide-and-conquer $2 \times 2$ M-Pade block transfer folding. [arXiv:1512.03503](https://arxiv.org/abs/1512.03503)
 - [5] Giulia Meuli, Mathias Soeken, Martin Roetteler, Nathan Wiebe, and Giovanni De Micheli, "Reversible Pebbling Game for Quantum Memory Management," Proceedings of DATE, pp. 288-291 (2019). [arXiv:1904.02121](https://arxiv.org/abs/1904.02121); [gmeuli/caterpillar@70826d2a](https://github.com/gmeuli/caterpillar/tree/70826d2a)

@@ -18,5 +18,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 | Companion File | Primary Symbols | Verified Invariant |
 | --- | --- | --- |
-| `./pmh_parity_extraction.py` | `ParitySynthesisResult`, `greedy_weight_one_row_reduction`, `parity_matrix_from_cnots`, `synthesize_linear_reversible_best`, `synthesize_paar_cnots`, `synthesize_pmh_cnots` | Swept-blocksize Patel-Markov-Hayes $O(n^2 / \log_2 n)$ synthesis, Paar/Boyar-Peralta common-subexpression CNOT compression on $n \le 24$ blocks, and ZX biadjacency weight-1 extraction |
+| `./pmh_parity_extraction.py` | `OutOfPlaceSlpResult`, `ParitySynthesisResult`, `greedy_weight_one_row_reduction`, `parity_matrix_from_cnots`, `synthesize_linear_reversible_best`, `synthesize_out_of_place_slp`, `synthesize_paar_plu_cnots`, `synthesize_pmh_cnots` | Swept-blocksize Patel-Markov-Hayes $O(n^2 / \log_2 n)$ synthesis, Paar/Boyar-Peralta common-subexpression CNOT compression on $n \le 24$ blocks, and ZX biadjacency weight-1 extraction |
 | `./verify_probe.py` | `run_falsification_probe` | Sub-second unitary parity, Paar/SLP advantage over Gaussian/PMH on structured small-width transforms, 24-qubit PMH compression, and sparse-circuit inflation guard |

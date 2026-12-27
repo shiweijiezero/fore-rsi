@@ -12,8 +12,8 @@ Converting a degree-$\ell$ polynomial over $\mathbb{F}_{2^b}$ into the Lin-Chung
 Coherent algebraic error-correction decoders (BCH, Reed-Solomon, and Goppa decoders [4, 5]) finish by scanning $m \le 2^b - 1$ field positions to locate roots of an error-locator polynomial $\sigma(x)$ ($\deg \sigma \le \ell$) and kick back classical-mask phase parities $(-1)^{\sum_j \mathrm{popcount}(e_j \wedge M_j)}$ via Forney's formula. Naive quantum multipoint evaluation strategies fail at opposite extremes of the spacetime trade-off:
 
 - Per-point nonlinear evaluation waste: evaluating degree-$\ell$ quantum polynomials independently across $m = 4095$ points via Horner multiplications or per-point field inversions spends hundreds of thousands of Toffolis, even though fixed classical evaluation points $x \in \mathbb{F}_{2^b}$ act purely linearly over $\mathbb{F}_2$.
-- Full-domain FFT qubit explosion: running a full $2^b$-point additive Fast Fourier Transform [1, 2] materializes all $2^b$ field evaluations simultaneously, demanding $2^b \cdot b$ qubits ($4096 \times 12 = 49\,152$ qubits at $b = 12$) and blowing up quadratic $Q^2 \cdot T$ spacetime cost by three orders of magnitude.
-- Misattributing scan Toffolis to polynomial evaluation: engineers frequently try to optimize polynomial-evaluation Toffolis inside an already linearized Chien/Forney scan or try to zero out hundreds of random classical phase masks via rank-$n$ syndrome gauges, overlooking that in-place coset additive FFTs already evaluate polynomials in zero Toffolis and rank-$n$ linear gauges can cancel at most $n$ adversarial masks out of $m$.
+- Full-domain FFT qubit explosion: running a full $2^b$-point additive Fast Fourier Transform [1, 2] materializes all $2^b$ field evaluations simultaneously, demanding $2^b \cdot b$ qubits ($4096 \times 12 = 49\,152$ qubits at $b = 12$) and blowing up quadratic $Q^2 \cdot C_{\text{gate}}$ spacetime cost by three orders of magnitude.
+- Misattributed polynomial scan Toffolis: engineers frequently try to optimize polynomial-evaluation Toffolis inside an already linearized Chien/Forney scan or try to zero out hundreds of random classical phase masks via rank-$n$ syndrome gauges, overlooking that in-place coset additive FFTs already evaluate polynomials in zero Toffolis and rank-$n$ linear gauges can cancel at most $n$ generic masks out of $m$.
 
 Combining in-place $2^r$-point Lin-Chung-Han (`LCH`) coset additive FFTs [1, 2], Frobenius cyclotomic-orbit `CX` maps [3], and trace-Gram Vandermonde classical mask projection reduces multipoint evaluation overhead to zero Toffolis and focuses optimization directly on the per-cell zero test.
 
@@ -22,16 +22,16 @@ Combining in-place $2^r$-point Lin-Chung-Han (`LCH`) coset additive FFTs [1, 2],
 Apply windowed coset additive FFTs, Frobenius conjugate `CX` maps, and Vandermonde syndrome gauges whenever evaluating quantum polynomials over $\mathbb{F}_{2^b}$ at many classical field points or accumulating root-conditioned phase parities:
 
 ```text
-Classical masks M[0..m-1]   --(rank-n Vandermonde gauge)--> 0-T Pauli-Z on |S_0..S_{n-1}> + (m - n) active cells
-Quantum poly f(x), deg <= l --(0-T CX monomial -> LCH)--> 2^(b-r) x 2^r-pt in-place CX coset FFTs (0 T, 0 ancilla)
+Classical masks M[0..m-1]   --(rank-n Vandermonde gauge)--> 0-Toffoli Pauli-Z on |S_0..S_{n-1}> + (m - n) active cells
+Quantum poly f(x), deg <= l --(0-Toffoli CX -> LCH)     --> 2^(b-r) x 2^r-pt in-place CX coset FFTs (0 Toffolis, 0 ancilla)
 Coset wires |f(u + W_r)>    --(b-bit zero-test + parity -> inverse CX FFT)--> exact |f(x)> restored for uncompute
 ```
 
 ### Three-Tier Cross-Platform Applicability Scope
 
-- Tier 1 universal core: $\mathbb{F}_2$-linearity of subspace-vanishing polynomials $W_k(x) = \prod_{u \in V_k} (x \oplus u)$ [1, 2], Frobenius endomorphism $\mathbb{F}_2$-linearity $(x \mapsto x^{2^s})$ [3], and the rank-$n$ adversarial active-mask lower bound $m - n$ hold across every binary extension field $\mathbb{F}_{2^b}$.
+- Tier 1 universal core: $\mathbb{F}_2$-linearity of subspace-vanishing polynomials $W_k(x) = \prod_{u \in V_k} (x \oplus u)$ [1, 2], Frobenius endomorphism $\mathbb{F}_2$-linearity $(x \mapsto x^{2^s})$ [3], and the rank-$n$ generic active-mask lower bound $m - n$ hold across every binary extension field $\mathbb{F}_{2^b}$.
 - Tier 2 recalibrated parameters: pick the largest power-of-two coset window $2^r \le \ell + 1$ (for example $2^5 = 32$ points inside a $36$-word register when $\ell = 35$) so all $2^r$ evaluations overwrite the lowest $2^r$ polynomial registers in place with zero extra qubits, and compress per-coset `CX` matrices via Paar / Boyar-Peralta XOR SLPs ([clifford-graph-state-extraction-and-cnot-parity-synthesis](../zx-calculus/clifford-graph-state-extraction-and-cnot-parity-synthesis.md)).
-- Tier 3 target-contract specifics: when classical masks $M_0 \dots M_{m-1}$ are quantum-circuit runtime classical bits (seeded dynamically per verification salt rather than compile-time constants [5]), execute Vandermonde gauge cancellation via classically controlled Pauli-$Z$ gates on $|S_0 \dots S_{n-1}\rangle$ (`0` Toffolis) or pre-skip up to $n$ fixed coordinates.
+- Tier 3 target-contract specifics: when classical masks $M_0 \dots M_{m-1}$ are supplied dynamically per circuit instance rather than fixed at compile time [5], execute Vandermonde gauge cancellation via classically controlled Pauli-$Z$ gates on $|S_0 \dots S_{n-1}\rangle$ (`0` Toffolis) or pre-skip up to $n$ fixed coordinates.
 
 ## Principles and Analysis
 
@@ -53,7 +53,7 @@ Over $\mathbb{F}_{2^b}$, raising an element to power $2^k$ is an $\mathbb{F}_2$-
 
 ### Vandermonde Syndrome Mask Projection and Per-Cell Zero-Test Floors
 
-Because input syndromes equal $S_i = \sum_{j=0}^{m-1} e_j \alpha^{(i+1) j}$ ($i \in \{0, \dots, n - 1\}$), shifting every classical mask by a linear syndrome combination $M'_j = M_j \oplus \sum_{i=0}^{n-1} (\alpha^{(i+1) j})^\top g_i$ changes the target global phase $(-1)^{\sum_j \mathrm{popcount}(e_j \wedge M_j)}$ by $(-1)^{\sum_{i=0}^{n-1} \mathrm{popcount}(S_i \wedge g_i)}$, which is canceled exactly by applying zero-Toffoli single-qubit `Z` gates controlled on classical bits $g_i$ directly to $|S_0 \dots S_{n-1}\rangle$ [5]. Choosing $(g_0, \dots, g_{n-1})$ by solving an $n \times n$ Vandermonde linear system zeroes $n$ classical masks $M'_{j_1} = \dots = M'_{j_n} = 0$ outright (reducing worst-case active scan cells from $m$ to $m - n$, e.g., $4095 \to 4025$ at $n = 70$). Under uniform CSPRNG blind masks, information theory forbids zeroing more than $n + O(1)$ cells out of $m$ with an $n b$-bit gauge vector; all remaining Toffoli cost sits inside each active cell's $b$-bit zero test (`[sigma(z_j) == 0]` costing $b - 1$ temporary ANDs, or fewer when coset AND prefixes are shared across neighbor points).
+Because input syndromes equal $S_i = \sum_{j=0}^{m-1} e_j \alpha^{(i+1) j}$ ($i \in \{0, \dots, n - 1\}$), shifting every classical mask by a linear syndrome combination $M'_j = M_j \oplus \sum_{i=0}^{n-1} (\alpha^{(i+1) j})^\top g_i$ changes the target global phase $(-1)^{\sum_j \mathrm{popcount}(e_j \wedge M_j)}$ by $(-1)^{\sum_{i=0}^{n-1} \mathrm{popcount}(S_i \wedge g_i)}$, which is canceled exactly by applying zero-Toffoli single-qubit `Z` gates controlled on classical bits $g_i$ directly to $|S_0 \dots S_{n-1}\rangle$ [5]. Choosing $(g_0, \dots, g_{n-1})$ by solving an $n \times n$ Vandermonde linear system zeroes $n$ classical masks $M'_{j_1} = \dots = M'_{j_n} = 0$ outright (reducing worst-case active scan cells from $m$ to $m - n$, e.g., $4095 \to 4025$ at $n = 70$). Under uniformly random masks, information theory forbids zeroing more than $n + O(1)$ cells out of $m$ with an $n b$-bit gauge vector; all remaining Toffoli cost sits inside each active cell's $b$-bit zero test (`[sigma(z_j) == 0]` costing $b - 1$ temporary ANDs, or fewer when coset AND prefixes are shared across neighbor points).
 
 ## Method and Implementation
 
@@ -112,7 +112,7 @@ python3 -B knowledge/quantum/finite-field-and-decoder-synthesis/coset-additive-f
 
 ## Experimental Setup
 
-Lin, Chung, and Han [1] derived the novel subspace-vanishing additive FFT basis; Bernstein, Chou, and Schwabe [2] deployed additive FFT root scanning in `Classic McEliece`; Chen and Yan [3] formalized cyclotomic Frobenius FFTs; and Khattar et al. [5] evaluated coherent Chien/Forney scans on $(m = 4095, n = 70, b = 12)$ Reed-Solomon codes. Our probe tests a 16-point windowed LCH coset additive FFT over $\mathbb{F}_{2^8}$ scanning all $256$ field elements across $16$ affine cosets in place inside a 19-word polynomial register (`0` Toffolis, `0` extra registers), and verifies Vandermonde mask projection across random error vectors and CSPRNG masks.
+Lin, Chung, and Han [1] derived the novel subspace-vanishing additive FFT basis; Bernstein, Chou, and Schwabe [2] deployed additive FFT root scanning in `Classic McEliece`; Chen and Yan [3] formalized cyclotomic Frobenius FFTs; and Khattar et al. [5] evaluated coherent Chien/Forney scans on $(m = 4095, n = 70, b = 12)$ Reed-Solomon codes. Our probe tests a 16-point windowed LCH coset additive FFT over $\mathbb{F}_{2^8}$ scanning all $256$ field elements across $16$ affine cosets in place inside a 19-word polynomial register (`0` Toffolis, `0` extra registers), and verifies Vandermonde mask projection across random error vectors and independent uniform random masks.
 
 ## Results and Boundaries
 
@@ -120,15 +120,15 @@ Windowed LCH coset additive FFTs and Vandermonde mask gauges eliminate 100% of p
 
 | Multipoint Scan Strategy ($m = 4095, \ell = 35, b = 12$) | Evaluation Toffolis | Zero-Test & Parity Toffolis | Extra Scan Qubits | Dominant Bottleneck |
 | --- | --- | --- | --- | --- |
-| Naive per-point quantum Horner evaluation | $> 140\,000$ T | $\sim 45\,000$ T | $12 \dots 36$ q | Wasteful constant-point field muls |
-| Full-domain 4096-point additive FFT [1, 2] | $0$ T (pure `CX`) | $\sim 45\,000$ T | $+48\,720$ q | Catastrophic $Q^2$ qubit explosion |
-| In-place 32-pt LCH cosets + rank-70 mask gauge [1, 5] | $0$ T (pure `CX`) | $4025 \times 11 = 44\,275$ T | $0$ extra registers | $100\%$ in per-cell 12-bit zero tests |
+| Naive per-point quantum Horner evaluation | $> 140\,000$ Toffolis | $\sim 45\,000$ Toffolis | $12 \dots 36$ q | Wasteful constant-point field muls |
+| Full-domain 4096-point additive FFT [1, 2] | $0$ Toffolis (pure `CX`) | $\sim 45\,000$ Toffolis | $+48\,720$ q | Catastrophic $Q^2$ qubit explosion |
+| In-place 32-pt LCH cosets + rank-70 mask gauge [1, 5] | $0$ Toffolis (pure `CX`) | $4025 \times 11 = 44\,275$ Toffolis | $0$ extra registers | $100\%$ in per-cell 12-bit zero tests |
 
 ### Three-Tier Boundary Summary
 
 - Tier 1 universal crossovers: never emit Toffoli-based field multipliers to evaluate a quantum polynomial at fixed classical points $z \in \mathbb{F}_{2^b}$ (`CX` linear maps evaluate any classical point in $0$ Toffolis, and LCH coset butterflies amortize `CX` depth to $O(K \log_2 K)$ per $K$-point coset).
-- Tier 2 window-width and mask-gauge ceilings: cap in-place coset window size at $K = 2^r \le \ell + 1$ so zero extra registers are allocated, and recognize that rank-$n$ Vandermonde mask gauges strictly eliminate $n$ cells (plus $\approx n / (2^b - 1)$ expected random collisions) under adversarial CSPRNG blind salts; further scan Toffoli drops must share `AND` trees across zero-test cells or decode error roots algebraically in $\mathrm{poly}(\ell)$ steps.
-- Tier 3 characteristic-2 formal derivative shortcut: evaluate $\sigma'(z)$ strictly via its odd-coefficient half-degree polynomial $\sum_{k \ge 0} \sigma_{2k+1} z^{2k}$ (`deg <= floor((ell - 1)/2)`), cutting derivative LCH coset width in half.
+- Tier 2 window-width and mask-gauge ceilings: cap in-place coset window size at $K = 2^r \le \ell + 1$ so zero extra registers are allocated, and recognize that rank-$n$ Vandermonde mask gauges strictly eliminate $n$ cells (plus $\approx n / (2^b - 1)$ expected random collisions) under uniformly random masks; further scan Toffoli drops must share `AND` trees across zero-test cells or decode error roots algebraically in $\mathrm{poly}(\ell)$ steps.
+- Tier 3 char-2 formal derivative shortcut: evaluate $\sigma'(z)$ strictly via its odd-coefficient half-degree polynomial $\sum_{k \ge 0} \sigma_{2k+1} z^{2k}$ (`deg <= floor((ell - 1)/2)`), cutting derivative LCH coset width in half.
 
 ## Pitfalls and Troubleshooting
 
@@ -136,9 +136,9 @@ Windowed LCH coset additive FFTs and Vandermonde mask gauges eliminate 100% of p
 
 Materializing coset evaluations into fresh $K b$-qubit scratch registers adds $+384$ qubits at $K = 32, b = 12$. Because every step of the LCH coset fold and butterfly (`u ^= c*w; w ^= u`) is an invertible triangular `CX` operation, fold higher terms $j \ge K$ into registers $0 \dots K - 1$, run the butterfly in place on registers $0 \dots K - 1$, apply the zero-test phase cells, and run the exact reverse `CX` sequence to restore $|f_0 \dots f_\ell\rangle$ with zero extra registers.
 
-### Overfitting Mask Gauges to a Single Deterministic Verification Seed
+### Overfitting Mask Gauges to a Single Fixed Mask Instance
 
-Searching thousands of classical gauge perturbations on a fixed public seed does not generalize across unseeded CSPRNG blind salts: for uniform random masks $M \in (\mathbb{F}_2^b)^m$, any $n$-register linear syndrome projection has rank at most $n b$ bits and leaves at least $m - n$ non-zero masks in the worst case. Fix a deterministic full-rank $n$-column Vandermonde pivot set (`0..n-1`) and verify across 16+ independent random salts.
+Searching thousands of classical gauge perturbations on a single fixed mask instance does not generalize across fresh uniformly random masks $M \in (\mathbb{F}_2^b)^m$: any $n$-register linear syndrome projection has rank at most $n b$ bits and leaves at least $m - n$ non-zero masks in the worst case. Fix a deterministic full-rank $n$-column Vandermonde pivot set (`0..n-1`) and verify across multiple independent random mask draws.
 
 ### Using Non-Nested Subspace Twiddles Across Recursive LCH Levels
 

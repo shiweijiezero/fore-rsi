@@ -9,12 +9,19 @@ import time
 
 import numpy as np
 from gf2m_tower_karatsuba import (
+    build_poly_to_tower_isomorphism_gf4096,
     gf4096_tower_42and_mul,
     gf_poly_mul_mod,
     itoh_tsujii_gf4096_inv,
     simulate_gf2_mul_mbuc,
     zero_ancilla_mod_karatsuba_gf2m,
 )
+
+
+def _apply_f2_matrix_12(mat: np.ndarray, val: int) -> int:
+    vec = np.array([(val >> i) & 1 for i in range(12)], dtype=np.uint8)
+    out = (mat @ vec) & 1
+    return sum(int(out[i]) << i for i in range(12))
 
 
 def run_falsification_probe() -> None:
@@ -33,7 +40,7 @@ def run_falsification_probe() -> None:
         assert c_xy == 42 < 144  # Strictly 42 AND gates vs 144 schoolbook!
         assert (
             xy == yx and xy != 0
-        )  # Zero-divisor-free integral domain (y^4 + y + u irreducible over GF(8))
+        )  # Zero-divisor-free integral domain (y^4 + y + 1 irreducible over GF(8))
         # Distributivity & associativity
         x_yz, _ = gf4096_tower_42and_mul(x, y ^ z)
         xz, _ = gf4096_tower_42and_mul(x, z)
@@ -44,6 +51,28 @@ def run_falsification_probe() -> None:
         one_chk, _ = gf4096_tower_42and_mul(x, x_inv)
         assert one_chk == 1
 
+    # 1b. Construct and verify explicit F_2 isomorphism T: F_2[x]/(mod12) -> GF((2^3)^4).
+    mod12 = (1 << 12) | (1 << 7) | (1 << 6) | (1 << 5) | (1 << 3) | (1 << 1) | 1
+    t_mat, t_inv = build_poly_to_tower_isomorphism_gf4096(mod12)
+    assert np.array_equal((t_mat @ t_inv) & 1, np.eye(12, dtype=np.uint8))
+    for i in range(12):
+        for j in range(12):
+            a_poly, b_poly = 1 << i, 1 << j
+            p_poly = gf_poly_mul_mod(a_poly, b_poly, mod12, 12)
+            p_tower, _ = gf4096_tower_42and_mul(
+                _apply_f2_matrix_12(t_mat, a_poly),
+                _apply_f2_matrix_12(t_mat, b_poly),
+            )
+            assert p_tower == _apply_f2_matrix_12(t_mat, p_poly)
+    for _ in range(30):
+        a_p = int(rng.integers(0, 4096))
+        b_p = int(rng.integers(0, 4096))
+        p_t, _ = gf4096_tower_42and_mul(
+            _apply_f2_matrix_12(t_mat, a_p),
+            _apply_f2_matrix_12(t_mat, b_p),
+        )
+        assert _apply_f2_matrix_12(t_inv, p_t) == gf_poly_mul_mod(a_p, b_p, mod12, 12)
+
     # 2. Verify van Hoof's 3m-wire (0 extra work ancilla) modular Karatsuba over GF(2^8) and GF(2^12).
     mod8 = 0x11B  # AES x^8 + x^4 + x^3 + x + 1
     for _ in range(25):
@@ -53,7 +82,6 @@ def run_falsification_probe() -> None:
         assert oc == (c8 ^ gf_poly_mul_mod(a8, b8, mod8, 8))
         assert tof8 == 27 < 64
 
-    mod12 = (1 << 12) | (1 << 7) | (1 << 6) | (1 << 5) | (1 << 3) | (1 << 1) | 1
     for _ in range(20):
         a12, b12, c12 = (int(rng.integers(0, 4096)) for _ in range(3))
         (oa, ob, oc), tof12 = zero_ancilla_mod_karatsuba_gf2m(
@@ -74,8 +102,8 @@ def run_falsification_probe() -> None:
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     assert elapsed_ms < 1500.0
     print(
-        f"Tower-field 42-AND, 0-ancilla Karatsuba & GF2MulMBUC probe passed in {elapsed_ms:.1f} ms "
-        f"(GF(2^12): schoolbook=144 -> 0-ancilla Karatsuba={tof12} -> GF(8)[y] tower=42 T)"
+        f"Tower-field 42-AND, isomorphism T, 0-ancilla Karatsuba & GF2MulMBUC probe passed in {elapsed_ms:.1f} ms "
+        f"(GF(2^12): schoolbook=144 -> 0-ancilla Karatsuba={tof12} -> GF(8)[y] tower=42 Toffolis)"
     )
 
 

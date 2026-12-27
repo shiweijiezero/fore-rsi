@@ -12,8 +12,8 @@ Replacing symmetric 7-$T$ unitary Toffoli pairs with Craig Gidney's temporary lo
 Fault-tolerant integer, modular, and fixed-point arithmetic pipelines spend 60% to 90% of their non-Clifford gate budget propagating and uncomputing ripple carries across additions, controlled partial-product accumulations, and polynomial Horner evaluations [1, 3, 4]. Naive reversible designs hit three compounding walls:
 
 - Symmetric unitary Toffoli carry ladders: Cuccaro's in-place ripple-carry adder uses $2n - 1$ unitary Toffolis ($14n - 7$ $T$ gates) because every forward carry computation is mirrored by a non-Clifford reverse Toffoli uncomputation.
-- Double-cost controlled partial products and explicit squaring: controlling an $n$-bit ripple-carry adder bit by bit requires $2n - 1$ Toffolis per partial product (`CAdd` in Qualtran [7]), doubling schoolbook multiplication and Horner evaluation cost, while evaluating degree-2 terms $c_0 + c_1 t + c_2 t^2$ via an explicit squaring circuit adds $O(w^2)$ extra Toffolis and intermediate wires.
-- Blind measurement uncomputation on overwritten in-place registers: applying $X$-basis measurement and reset directly to an in-place sum register $|(a + b) \bmod 2^n\rangle$ destroys the overwritten input $b$ rather than uncomputing carries, while squeezing in-place reverse carry uncomputation into 1 or 2 scratch ancillae triggers recursive spooky-pebble recomputation [5] that inflates reverse gate counts by 20% to 180%.
+- Double-cost controlled products and squaring: controlling an $n$-bit ripple-carry adder bit by bit requires $2n - 1$ Toffolis per partial product (`CAdd` in Qualtran [7]), doubling schoolbook multiplication and Horner evaluation cost, while evaluating degree-2 terms $c_0 + c_1 t + c_2 t^2$ via an explicit squaring circuit adds $O(w^2)$ extra Toffolis and intermediate wires.
+- Blind MBUC on overwritten in-place registers: applying $X$-basis measurement and reset directly to an in-place sum register $|(a + b) \bmod 2^n\rangle$ destroys the overwritten input $b$ rather than uncomputing carries, while squeezing in-place reverse carry uncomputation into 2 or 3 scratch ancillae triggers recursive spooky-pebble recomputation [5] that inflates reverse gate counts from $\Theta(L)$ to $\Theta(L^{3/2})$ or $\Theta(L^2)$.
 
 Combining temporary logical-AND measurement-based uncomputation (`MBUC`) [1], two's-complement target conjugation for $(n - 1)$-Toffoli bipolar controlled add-subtract [2, 3], windowed table-lookup arithmetic [4], and explicit out-of-place versus spooky-pebble spacetime crossovers [5] removes all three bottlenecks.
 
@@ -56,19 +56,23 @@ $$
 \neg(\neg b + a) \equiv (2^n - 1) - ((2^n - 1 - b) + a) \equiv b - a \pmod{2^n}
 $$
 
-Because the interior adder is uncontrolled, each controlled $\pm a$ step costs $n - 1$ Toffolis instead of $2n - 1$ Toffolis (a 2x reduction). Encoding an $m$-bit unsigned coordinate $t = \sum_{i=0}^{m-1} t_i 2^i$ in centered bipolar signs $\sigma_i = 2 t_i - 1 \in \{-1, +1\}$ via $2t - (2^m - 1) = \sum_{i=0}^{m-1} \sigma_i 2^i$ turns every partial product $\sigma_i \cdot a$ into a single $(n - 1)$-Toffoli bipolar add-subtract [3]. Moreover, because $\sigma_i^2 = 1$ identically for $\sigma_i \in \{-1, +1\}$, expanding $(2t - (2^m - 1))^2 = \sum_i 4^i + 2\sum_{j > i} \sigma_j \sigma_i 2^{i+j}$ absorbs diagonal squares into a classical constant and evaluates degree-2 polynomials via two nested $(w - 1)$-Toffoli bipolar linear scans with zero squaring circuits.
+Because the interior adder is uncontrolled, each controlled $\pm a$ step costs $n - 1$ Toffolis instead of $2n - 1$ Toffolis (a 2x reduction). Encoding an $m$-bit unsigned coordinate $t = \sum_{i=0}^{m-1} t_i 2^i$ in centered bipolar signs $\sigma_i = 2 t_i - 1 \in \{-1, +1\}$ via $2t - (2^m - 1) = \sum_{i=0}^{m-1} \sigma_i 2^i$ turns every partial product $\sigma_i \cdot a$ into a single $(n - 1)$-Toffoli bipolar add-subtract [3]. Moreover, because $\sigma_i^2 = 1$ identically for $\sigma_i \in \{-1, +1\}$, expanding $(2t - (2^m - 1))^2 = \sum_i 4^i + 2\sum_{j=0}^{m-1} \sigma_j 2^j P_j$ with running prefix $P_j = \sum_{i < j} \sigma_i 2^i$ absorbs diagonal squares into a classical constant and evaluates degree-2 polynomials in $O(m)$ bipolar add-subtracts (maintaining `inner = c1 + 2 c2 P_j` incrementally and uncomputing it in reverse) with zero squaring circuits.
 
 When multiplying or exponentiating by fixed classical moduli (such as Montgomery modular multiplication [4, 7]), slicing the multiplier into $w$-bit windows replaces $w$ separate $(n - 1)$-Toffoli controlled additions with one $2^w$-entry QROM lookup + measurement unlookup ($\approx 2^w + 2^{(w+1)/2}$ Toffolis) plus one $(n - 1)$-Toffoli addition, minimizing total Toffolis near $w^* \approx \lfloor \log_2 n \rfloor$ [4].
 
 ### Spooky-Pebble Carry Bounds Versus Out-of-Place Spacetime Break-Even
 
-When an in-place adder overwrites $b \leftarrow (b + a) \bmod 2^n$ and deallocates its $n - 1$ carry wires before a later stage runs $b \leftarrow (b - a) \bmod 2^n$ under a tight cap of $C < n - 1$ free scratch wires, $X$-basis measurement of intermediate carries leaves uncompensated Pauli-$Z$ "ghosts" $(-1)^{m_i c_i}$ that cannot be cleared by 2-qubit `CZ` gates once earlier carries have already been measured away [5]. Clearing all ghosts deterministically on an $(n - 1)$-step carry line with $C$ pebbles obeys the Bellman dynamic-programming recurrence $T_{\text{spooky}}(L, C)$ over segment length $L$ [5]:
+When an in-place adder overwrites $b \leftarrow (b + a) \bmod 2^n$ and deallocates its $L = n - 1$ carry wires before a later stage runs $b \leftarrow (b - a) \bmod 2^n$ under a tight cap of $C < L$ free scratch wires, $X$-basis measurement of intermediate carries leaves uncompensated Pauli-$Z$ "ghosts" $(-1)^{m_i c_i}$ that cannot be cleared by 2-qubit `CZ` gates once earlier carries have already been measured away [5]. Computing and unghosting a length-$L$ carry line with $C$ pebbles obeys Kornerup et al.'s exact Bellman dynamic-programming recurrence $T_{\text{spooky}}(L, C)$ [5]:
 
 $$
-T_{\text{spooky}}(1, C) = 0, \qquad T_{\text{spooky}}(L, C) = \min_{1 \le k < L} \Big( k + T_{\text{spooky}}(L - k, C - 1) + T_{\text{spooky}}(k, C) \Big)
+T_{\text{spooky}}(0, C) = 0, \qquad T_{\text{spooky}}(1, C) = 1, \qquad T_{\text{spooky}}(L > 1, 1) = \infty
 $$
 
-At $C \ge L$, $T_{\text{spooky}}(L, C) = L - 1$ matches standard 1x Gidney addition; at $C = 2$, $T_{\text{spooky}}(L, 2) = \Theta(L^{3/2})$; at $C = 1$, no progress beyond $L = 2$ is possible without unitary Toffoli fallback ($2L - 1$). Under composite spacetime cost $\mathcal{C} = Q^\alpha C_{\text{gate}}$, retaining $\Delta Q$ out-of-place wires across a phase boundary to unlock zero-Toffoli MBUC strictly improves $\mathcal{C}$ whenever the saved reverse gates satisfy:
+$$
+T_{\text{spooky}}(L, C) = \min_{1 \le k < L} \Big( k + T_{\text{spooky}}(L - k, C - 1) + T_{\text{spooky}}(k - 1, C) \Big) \qquad (2 \le C < L)
+$$
+
+At $C \ge L$, $T_{\text{spooky}}(L, C) = L$ matches standard 1x Gidney addition ($n - 1$ carries for an $n$-bit adder); at $C = 3$, $T_{\text{spooky}}(L, 3) = \Theta(L^{3/2})$; at $C = 2$, only $k = L - 1$ is finite and $T_{\text{spooky}}(L, 2) = \lfloor (L + 1)^2 / 4 \rfloor = \Theta(L^2)$ (in general $\Theta(L^{C / (C - 1)})$); and at $C = 1$, no progress beyond $L = 1$ is possible ($T_{\text{spooky}}(L, 1) = \infty$) because pebbling carry $i + 1$ requires carry $i$ to stay pebbled simultaneously. Under composite spacetime cost $\mathcal{C} = Q^\alpha C_{\text{gate}}$, retaining $\Delta Q$ out-of-place wires across a phase boundary to unlock zero-Toffoli MBUC strictly improves $\mathcal{C}$ whenever the saved reverse gates satisfy:
 
 $$
 \frac{\Delta C_{\text{saved}}}{C_{\text{gate}}} > 1 - \left(\frac{Q}{Q + \Delta Q}\right)^\alpha \approx \alpha \frac{\Delta Q}{Q}
@@ -82,6 +86,7 @@ Upstream coordinates in Google Qualtran (covering `And`, `ControlledAddOrSubtrac
 from __future__ import annotations
 
 from functools import cache
+import math
 
 
 def target_conjugated_ctrl_add_sub(
@@ -102,21 +107,22 @@ def target_conjugated_ctrl_add_sub(
 
 
 @cache
-def spooky_pebble_carry_toffolis(num_carries: int, pebbles: int) -> int:
-    """Exact minimum temporary-AND count to compute and unghost `num_carries` with `pebbles`."""
-    if num_carries <= 1:
+def spooky_pebble_carry_toffolis(num_carries: int, pebbles: int) -> int | float:
+    """Exact minimum pebble steps to compute and unghost `num_carries` with `pebbles` pebbles."""
+    if num_carries <= 0:
         return 0
     if pebbles <= 0:
         raise ValueError("At least 1 pebble is required.")
+    if num_carries == 1:
+        return 1
     if pebbles == 1:
-        # With 1 pebble, segments > 1 must fall back to 2-Toffoli unitary compute/uncompute steps.
-        return 2 * (num_carries - 1)
+        return math.inf
     if pebbles >= num_carries:
-        return num_carries - 1
+        return num_carries
     return min(
         split
         + spooky_pebble_carry_toffolis(num_carries - split, pebbles - 1)
-        + spooky_pebble_carry_toffolis(split, pebbles)
+        + spooky_pebble_carry_toffolis(split - 1, pebbles)
         for split in range(1, num_carries)
     )
 ```
@@ -129,7 +135,7 @@ python3 -B knowledge/quantum/fault-tolerant-arithmetic/gidney-temporary-and-mbuc
 
 ## Experimental Setup
 
-Gidney [1, 4] and Sanders et al. [2] derived temporary-AND ripple-carry adders, target-conjugated controlled add-subtract blocks, and windowed lookup arithmetic implemented in Qualtran (`Qualtran@f559b12a` [7]); Litinski [3] analyzed bipolar controlled add-subtract multipliers; and Kornerup et al. [5] formalized the spooky pebble game for narrow-ancilla measurement uncomputation. Our verification probe simulates exact complex statevectors for 3-qubit temporary-AND + $X$-basis MBUC branches, exhaustively verifies 8-bit target-conjugated bipolar add-subtract and degree-2 squaring-free scans across all inputs, and tabulates exact spooky-pebble dynamic programming costs across $L = 20$ carries and $C = 1 \dots 20$ pebbles.
+Gidney [1, 4] and Sanders et al. [2] derived temporary-AND ripple-carry adders, target-conjugated controlled add-subtract blocks, and windowed lookup arithmetic implemented in Qualtran (`Qualtran@f559b12a` [7]); Litinski [3] analyzed bipolar controlled add-subtract multipliers; and Kornerup et al. [5] formalized the spooky pebble game for narrow-ancilla measurement uncomputation. Our verification probe simulates exact complex statevectors for 3-qubit temporary-AND + $X$-basis MBUC branches, exhaustively verifies 8-bit target-conjugated bipolar add-subtract across all $256 \times 256$ input pairs, checks $O(m)$ incremental-prefix quadratic evaluation with full `inner` register uncomputation and exact Toffoli counts, and verifies exact Kornerup et al. spooky-pebble costs ($L = 19, 20$) alongside $\Theta(L^2)$ ($C = 2$) and $\Theta(L^{3/2})$ ($C = 3$) scaling across $L = 100 \to 200$.
 
 ## Results and Boundaries
 
@@ -137,10 +143,10 @@ Pairing temporary-AND measurement uncomputation with target-conjugated bipolar a
 
 | Arithmetic Primitive ($n = 20$ bits) | Cuccaro Unitary Baseline | Temporary-AND / Bipolar MBUC | Net Non-Clifford Change & Boundary |
 | --- | --- | --- | --- |
-| Uncontrolled in-place `Add(a, b)` [1, 7] | $39$ Toffolis ($273$ $T$) | $19$ Toffolis ($76$ $T$) | $-51.3\%$ Toffolis ($-72.2\%$ $T$), uses $19$ clean carries |
-| `OutOfPlaceAdder` + reverse cleanup [1, 7] | $39$ Toffolis ($273$ $T$) | $19$ fwd + $0$ rev = $19$ Toffolis | $0$-Toffoli reverse when both $a, b$ stay untouched |
+| Uncontrolled in-place `Add(a, b)` [1, 7] | $39$ Toffolis ($273$ $T$ gates) | $19$ Toffolis ($76$ $T$ gates) | $-51.3\%$ Toffolis ($-72.2\%$ $T$ gates), uses $19$ clean carries |
+| `OutOfPlaceAdder` + reverse cleanup [1, 7] | $39$ Toffolis ($273$ $T$ gates) | $19$ fwd + $0$ rev = $19$ Toffolis | $0$-Toffoli reverse when both $a, b$ stay untouched |
 | `ControlledAddOrSubtract(ctrl, a, b)` [2, 3, 7] | $39$ Toffolis (`CAdd`) | $19$ Toffolis (target-`CX` + `Add`) | $-51.3\%$ Toffolis, $0$ extra ancillae over `Add` |
-| In-place reverse carry uncompute ($L = 20$) [5] | $19$ Toffolis ($C = 20$ pebbles) | $27$ Toffolis ($C = 3$), $33$ ($C = 2$), $38$ ($C = 1$) | $+42\%$ to $+100\%$ pebble-starvation penalty below $C = 3$ |
+| In-place reverse carry uncompute ($L = 19$ carries) [5] | $19$ Toffolis ($C = 19$ pebbles) | $40$ ($C = 4$), $50$ ($C = 3$), $100$ ($C = 2$), $\infty$ ($C = 1$) | $+163\%$ ($C=3$) to $+426\%$ ($C=2$) inflation; $C = 1$ unreachable |
 
 ### Three-Tier Boundary Summary
 
@@ -174,6 +180,6 @@ Within `knowledge/quantum/`, feed bipolar Horner accumulators directly into [cat
 - [2] Yuval R. Sanders, Dominic W. Berry, Pedro C. S. Costa, Louis W. Tessler, Nathan Wiebe, Craig Gidney, Hartmut Neven, and Ryan Babbush, "Compilation of Fault-Tolerant Quantum Heuristics for Combinatorial Optimization," PRX Quantum 1, 020312 (2020), Section II.A.1 Algorithm 1 target-conjugated controlled add-or-subtract. [arXiv:2007.07391](https://arxiv.org/abs/2007.07391)
 - [3] Daniel Litinski, "Quantum schoolbook multiplication with fewer Toffoli gates" (2024), $(w - 1)$-Toffoli bipolar controlled add-subtract multiplication. [arXiv:2410.00899](https://arxiv.org/abs/2410.00899)
 - [4] Craig Gidney, "Windowed quantum arithmetic" (2019), table-lookup windowed modular addition and multiplication. [arXiv:1905.07682](https://arxiv.org/abs/1905.07682)
-- [5] Niels Kornerup, Jonathan Sadun, and David Soloveichik, " Tight Bounds on the Spooky Pebble Game: Recycling Qubits with Measurements," Quantum 9, 1636 (2025), Bellman recurrence for ghost-free measurement uncomputation. [arXiv:2110.08973](https://arxiv.org/abs/2110.08973)
+- [5] Niels Kornerup, Jonathan Sadun, and David Soloveichik, "Tight Bounds on the Spooky Pebble Game: Recycling Qubits with Measurements," Quantum 9, 1636 (2025), Bellman recurrence for ghost-free measurement uncomputation. [arXiv:2110.08973](https://arxiv.org/abs/2110.08973)
 - [6] Ryan Babbush, Craig Gidney, Dominic W. Berry, Nathan Wiebe, Jarrod McClean, Alexandru Paler, Austin Fowler, and Hartmut Neven, "Encoding Electronic Spectra in Quantum Circuits with Linear T Complexity," Physical Review X 8, 041015 (2018), Section III.A Figure 4 4-$T$ logical AND. [arXiv:1805.03662](https://arxiv.org/abs/1805.03662)
 - [7] Google Qualtran Temporary-AND, Ripple-Carry Adder, and Controlled Add-or-Subtract Bloqs (`And` and `ControlledAddOrSubtract`). [quantumlib/Qualtran@f559b12a (and_bloq.py)](https://github.com/quantumlib/Qualtran/blob/f559b12a/qualtran/bloqs/mcmt/and_bloq.py); [addition.py](https://github.com/quantumlib/Qualtran/blob/f559b12a/qualtran/bloqs/arithmetic/addition.py); [controlled_add_or_subtract.py](https://github.com/quantumlib/Qualtran/blob/f559b12a/qualtran/bloqs/arithmetic/controlled_add_or_subtract.py)

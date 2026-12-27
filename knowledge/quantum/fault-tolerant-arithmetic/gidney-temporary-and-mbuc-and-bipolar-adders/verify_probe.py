@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 
 import numpy as np
@@ -36,11 +37,11 @@ def run_falsification_probe() -> None:
     collapsed = simulate_in_place_sum_wrong_x_meas(bell_like)
     assert collapsed.shape == (2,)  # Overwritten register qubit lost; input state not restored.
 
-    # 2. Target-conjugated (w - 1)-Toffoli ControlledAddOrSubtract exhaustive 6-bit verification.
-    width = 6
+    # 2. Target-conjugated (w - 1)-Toffoli ControlledAddOrSubtract exhaustive 8-bit verification.
+    width = 8
     mask = (1 << width) - 1
-    for a in range(0, 64, 5):
-        for b in range(0, 64, 7):
+    for a in range(1 << width):
+        for b in range(1 << width):
             out_add, tof_add = target_conjugated_ctrl_add_sub(0, a, b, width)
             out_sub, tof_sub = target_conjugated_ctrl_add_sub(1, a, b, width)
             assert out_add == ((b + a) & mask)
@@ -48,8 +49,13 @@ def run_falsification_probe() -> None:
             assert tof_add == width - 1 < 2 * width - 1
             assert tof_sub == width - 1
 
-    # 3. Squaring-free nested bipolar quadratic evaluation parity.
+    # 3. O(m) incremental prefix bipolar quadratic evaluation with complete `inner` uncomputation.
     m_bits = 6
+    acc_width = 24
+    expected_quad_toffolis = sum(acc_width - j - 1 for j in range(m_bits)) + 2 * sum(
+        acc_width - j - 2 for j in range(m_bits - 1)
+    )
+    assert expected_quad_toffolis == 323
     for t_val in range(1 << m_bits):
         tau = 2 * t_val - ((1 << m_bits) - 1)
         exact = 1050 - 37 * tau + 5 * (tau * tau)
@@ -59,16 +65,44 @@ def run_falsification_probe() -> None:
             c0=1050,
             c1=-37,
             c2=5,
-            acc_width=24,
+            acc_width=acc_width,
         )
         assert res.value == exact
+        assert res.toffolis == expected_quad_toffolis
 
-    # 4. Spooky-pebble carry cost curve & spacetime break-even boundary.
-    c_full = spooky_pebble_carry_toffolis(20, 20)
-    c_p3 = spooky_pebble_carry_toffolis(20, 3)
-    c_p2 = spooky_pebble_carry_toffolis(20, 2)
-    c_p1 = spooky_pebble_carry_toffolis(20, 1)
-    assert c_full == 19 < c_p3 < c_p2 < c_p1 == 38
+    # Verify O(m * W) linear scaling in m (doubling m from 6 to 12 stays well below 2.5x Toffolis).
+    res_m12 = evaluate_bipolar_quadratic_without_squaring(
+        0b101101001101,
+        12,
+        c0=1050,
+        c1=-37,
+        c2=5,
+        acc_width=32,
+    )
+    tau12 = 2 * 0b101101001101 - ((1 << 12) - 1)
+    assert res_m12.value == 1050 - 37 * tau12 + 5 * (tau12 * tau12)
+    assert res_m12.toffolis == 856
+
+    # 4. Exact Kornerup et al. line-graph spooky-pebble costs & asymptotic scaling orders.
+    assert math.isinf(spooky_pebble_carry_toffolis(19, 1))
+    assert math.isinf(spooky_pebble_carry_toffolis(20, 1))
+    assert spooky_pebble_carry_toffolis(1, 1) == 1
+    c19_full = spooky_pebble_carry_toffolis(19, 19)
+    c19_p4 = spooky_pebble_carry_toffolis(19, 4)
+    c19_p3 = spooky_pebble_carry_toffolis(19, 3)
+    c19_p2 = spooky_pebble_carry_toffolis(19, 2)
+    assert (c19_full, c19_p4, c19_p3, c19_p2) == (19, 40, 50, 100)
+    assert spooky_pebble_carry_toffolis(20, 3) == 54
+    assert spooky_pebble_carry_toffolis(20, 2) == 110
+
+    # Verify C = 2 is Theta(L^2) (exact floor((L+1)^2 / 4)) and C = 3 is Theta(L^{3/2}).
+    assert spooky_pebble_carry_toffolis(100, 2) == 2550
+    assert spooky_pebble_carry_toffolis(200, 2) == 10100
+    ratio_c2 = spooky_pebble_carry_toffolis(200, 2) / spooky_pebble_carry_toffolis(100, 2)
+    assert 3.9 < ratio_c2 < 4.1
+    ratio_c3 = spooky_pebble_carry_toffolis(200, 3) / spooky_pebble_carry_toffolis(100, 3)
+    assert 2.7 < ratio_c3 < 3.0
+
     assert spacetime_wire_retention_worthwhile(
         current_qubits=38,
         extra_qubits=1,
@@ -88,7 +122,7 @@ def run_falsification_probe() -> None:
     assert elapsed_ms < 1000.0
     print(
         f"Temporary-AND MBUC, bipolar adder & spooky-pebble probe passed in {elapsed_ms:.1f} ms "
-        f"(L=20 carries: pebbles=20 -> {c_full} T, pebbles=2 -> {c_p2} T, pebbles=1 -> {c_p1} T)"
+        f"(L=19 carries: C=19 -> {c19_full}, C=3 -> {c19_p3}, C=2 -> {c19_p2} Toffolis, C=1 -> inf)"
     )
 
 

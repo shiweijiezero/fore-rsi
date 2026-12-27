@@ -57,8 +57,8 @@ def run_falsification_probe() -> None:
         alpha_pows[k] = gf256_mul(alpha_pows[k - 1], 2)
 
     for _ in range(8):
-        csprng_masks = [int(rng.integers(0, 256)) for _ in range(m_len)]
-        proj_masks, z_gauges = project_masks_onto_syndromes(csprng_masks, n_syn)
+        random_masks = [int(rng.integers(0, 256)) for _ in range(m_len)]
+        proj_masks, z_gauges = project_masks_onto_syndromes(random_masks, n_syn)
         assert proj_masks[:n_syn] == [0] * n_syn  # First 16 scan cells completely eliminated!
         active_cells = sum(1 for val in proj_masks if val != 0)
         assert active_cells <= m_len - n_syn  # <= 239 active cells
@@ -79,7 +79,7 @@ def run_falsification_probe() -> None:
             )
             for i in range(n_syn)
         ]
-        orig_parity = sum((err_vec[j] & csprng_masks[j]).bit_count() for j in range(m_len)) & 1
+        orig_parity = sum((err_vec[j] & random_masks[j]).bit_count() for j in range(m_len)) & 1
         proj_parity = (
             sum((err_vec[j] & proj_masks[j]).bit_count() for j in range(m_len))
             + sum((synd[i] & z_gauges[i]).bit_count() for i in range(n_syn))
@@ -90,7 +90,7 @@ def run_falsification_probe() -> None:
     assert elapsed_ms < 1500.0
     print(
         f"In-place LCH coset FFT, Frobenius CX & Vandermonde mask probe passed in {elapsed_ms:.1f} ms "
-        f"(256/256 coset evals 0 T & 0 ancilla; masks 255 -> {active_cells} active)"
+        f"(256/256 coset evals 0 Toffolis & 0 ancilla; masks 255 -> {active_cells} active)"
     )
 
 

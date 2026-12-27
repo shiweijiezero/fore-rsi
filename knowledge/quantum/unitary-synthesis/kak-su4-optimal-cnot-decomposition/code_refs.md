@@ -16,5 +16,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 | Companion File | Primary Symbols | Verified Invariant |
 | --- | --- | --- |
-| `./kak_su4.py` | `KakSynthesisResult`, `minimal_cnot_stratum`, `raw_weyl_coordinates`, `synthesize_su4_kak` | Degeneracy-safe Magic-basis Hermitian eigendecomposition, canonical Weyl chamber folding, and exact 0, 1, 2, or 3 CNOT Vatan-Williams synthesis |
+| `./kak_su4.py` | `Gate`, `KakDecomposition`, `decompose_su4_kak`, `simulate_two_qubit_circuit`, `weyl_matrix`, `zyz_euler_angles` | Degeneracy-safe Magic-basis Hermitian eigendecomposition, canonical Weyl chamber folding, and exact 0, 1, 2, or 3 CNOT Vatan-Williams synthesis |
 | `./verify_probe.py` | `run_falsification_probe` | Sub-second $< 10^{-10}$ Frobenius error across all four analytical CNOT strata, 40 Haar-random $U(4)$ matrices, and the 2-CNOT partial-entangler floor |

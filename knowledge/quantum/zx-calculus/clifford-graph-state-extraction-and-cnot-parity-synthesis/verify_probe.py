@@ -15,6 +15,7 @@ from pmh_parity_extraction import (
     simulate_cnot_unitary,
     synthesize_linear_reversible_best,
     synthesize_out_of_place_slp,
+    synthesize_paar_plu_cnots,
     synthesize_pmh_cnots,
 )
 
@@ -44,6 +45,18 @@ def run_falsification_probe() -> None:
         u_synth = simulate_cnot_unitary(6, synth.cnots)
         assert np.linalg.norm(u_orig - u_synth, ord="fro") == 0.0
         assert len(synth.cnots) < len(dense_cnots)
+
+    # Verify Paar-PLU triangular column/row elimination strictly beats naive triangular emission.
+    dense_upper = np.triu(np.ones((10, 10), dtype=np.uint8))
+    naive_upper_cnots = int(dense_upper.sum()) - 10  # 45 off-diagonal ones
+    paar_upper = synthesize_paar_plu_cnots(dense_upper)
+    assert np.array_equal(parity_matrix_from_cnots(10, paar_upper.cnots), dense_upper)
+    assert len(paar_upper.cnots) <= 15 < naive_upper_cnots
+
+    dense_lower = np.tril(np.ones((10, 10), dtype=np.uint8))
+    paar_lower = synthesize_paar_plu_cnots(dense_lower)
+    assert np.array_equal(parity_matrix_from_cnots(10, paar_lower.cnots), dense_lower)
+    assert len(paar_lower.cnots) <= 15 < naive_upper_cnots
 
     # Out-of-place Boyar-Peralta / Paar SLP sharing check on dense structured 8x8 linear map.
     structured_m = np.array(

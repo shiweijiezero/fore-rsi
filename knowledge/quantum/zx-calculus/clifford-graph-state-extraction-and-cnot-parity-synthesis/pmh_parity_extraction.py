@@ -387,25 +387,75 @@ def simulate_cnot_unitary(num_qubits: int, cnots: Sequence[CnotOp]) -> np.ndarra
 
 
 def _triangular_paar_cnots(tri: np.ndarray, *, upper_mode: bool) -> list[CnotOp]:
-    """Synthesize unit upper or unit lower triangular F_2 matrix with temporary basis sharing."""
-    work = tri.copy()
+    """Synthesize unit upper or lower triangular F_2 matrix via zero-ancilla Paar elimination.
+
+    Applies structure-preserving right column-pair folds (`U = U' E_{c1, c2}`, prepending
+    `CNOT(c2, c1)`) and left row-pair folds (`U = E_{r1, r2} U'`, appending `CNOT(r2, r1)`)
+    whenever a fold cancels at least two off-diagonal entries for a net CNOT reduction.
+    """
+    work = np.array(tri, dtype=np.uint8, copy=True) & 1
     n = int(work.shape[0])
     for i in range(n):
-        work[i, i] = 0
+        work[i, i] = 1
 
     pre_ops: list[CnotOp] = []
-    # Greedily factor shared pairs among untouched source columns on extreme anchor wires.
-    # For safe zero-ancilla execution without mutating active targets early, emit direct row ops
-    # in topological order while folding temporary shared pairs onto the last/first source wire
-    # whenever a column pair (c1, c2) with c1, c2 strictly beyond all active rows repeats >= 3 times.
-    ops: list[CnotOp] = []
+    post_ops: list[CnotOp] = []
+    while True:
+        best_gain = 0
+        best_move: tuple[str, int, int] | None = None
+        if upper_mode:
+            for c1 in range(n):
+                for c2 in range(c1 + 1, n):
+                    before = int(work[: c1 + 1, c2].sum())
+                    after = int((work[: c1 + 1, c2] ^ work[: c1 + 1, c1]).sum())
+                    gain = before - after - 1
+                    if gain > best_gain:
+                        best_gain = gain
+                        best_move = ("R", c1, c2)
+            for r1 in range(n):
+                for r2 in range(r1 + 1, n):
+                    before = int(work[r1, r2:].sum())
+                    after = int((work[r1, r2:] ^ work[r2, r2:]).sum())
+                    gain = before - after - 1
+                    if gain > best_gain:
+                        best_gain = gain
+                        best_move = ("L", r1, r2)
+        else:
+            for c2 in range(n):
+                for c1 in range(c2 + 1, n):
+                    before = int(work[c1:, c2].sum())
+                    after = int((work[c1:, c2] ^ work[c1:, c1]).sum())
+                    gain = before - after - 1
+                    if gain > best_gain:
+                        best_gain = gain
+                        best_move = ("R", c1, c2)
+            for r2 in range(n):
+                for r1 in range(r2 + 1, n):
+                    before = int(work[r1, : r2 + 1].sum())
+                    after = int((work[r1, : r2 + 1] ^ work[r2, : r2 + 1]).sum())
+                    gain = before - after - 1
+                    if gain > best_gain:
+                        best_gain = gain
+                        best_move = ("L", r1, r2)
+
+        if best_move is None:
+            break
+        kind, tgt, ctrl = best_move
+        if kind == "R":
+            work[:, ctrl] ^= work[:, tgt]
+            pre_ops.append((ctrl, tgt))
+        else:
+            work[tgt, :] ^= work[ctrl, :]
+            post_ops.append((ctrl, tgt))
+
+    mid_ops: list[CnotOp] = []
     rows = range(n - 1) if upper_mode else range(n - 1, 0, -1)
     for r in rows:
         cols = range(r + 1, n) if upper_mode else range(r)
         for c in cols:
             if work[r, c]:
-                ops.append((c, r))
-    return pre_ops + ops
+                mid_ops.append((c, r))
+    return pre_ops + mid_ops + list(reversed(post_ops))
 
 
 def _pmh_gauss_eliminate(target_matrix: np.ndarray, *, blocksize: int) -> list[CnotOp]:

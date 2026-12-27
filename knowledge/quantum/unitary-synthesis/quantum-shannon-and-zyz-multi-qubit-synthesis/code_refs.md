@@ -17,5 +17,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 | Companion File | Primary Symbols | Verified Invariant |
 | --- | --- | --- |
-| `./qsd_synthesis.py` | `QsdSynthesisResult`, `cosine_sine_decompose`, `demultiplex_pair`, `synthesize_unitary_qsd`, `walsh_gray_multiplexer` | Single-SVD orthogonal-completion CSD, Hermitian-stabilized unitary demultiplexing, reflected Gray-code multiplexers, and 2-qubit Cartan KAK base termination |
+| `./qsd_synthesis.py` | `Gate`, `QsdSynthesisResult`, `cosine_sine_decompose`, `demultiplex_pair`, `synthesize_qsd`, `walsh_gray_multiplexer` | Single-SVD orthogonal-completion CSD, Hermitian-stabilized unitary demultiplexing, reflected Gray-code multiplexers, and 2-qubit Cartan KAK base termination |
 | `./verify_probe.py` | `run_falsification_probe` | Sub-second unitary verification of 3-qubit (20 CNOT) and 4-qubit (100 CNOT) synthesis, degenerate Toffoli stability, and sparse-block inflation gating |

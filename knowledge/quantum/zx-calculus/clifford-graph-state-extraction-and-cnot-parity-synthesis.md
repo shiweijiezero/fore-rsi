@@ -66,7 +66,12 @@ Before falling back to full block-Gaussian reduction, PyZX and QuiZX run `column
 
 ### Paar and Boyar-Peralta XOR Straight-Line Programs Below the Asymptotic Regime
 
-On small-to-medium structured $\mathbb{F}_2$ transforms ($6 \le n \le 24$, such as Galois extension-field multiplication matrices, MDS layers, and polynomial basis conversions), asymptotic $O(n^2 / \log_2 n)$ block deduplication leaves substantial common-subexpression redundancy on the table. For an out-of-place transform $|x\rangle|0\rangle^{\otimes k} \mapsto |x\rangle|M x\rangle$ with $M \in \mathbb{F}_2^{k \times n}$ (or triangular PLU factors in place), Boyar-Peralta minimum-distance synthesis [8] maintains a growing basis $B$ initialized to unit vectors $\{e_0, \dots, e_{n-1}\}$ and iteratively adjoins $b_{\text{new}} = b_i \oplus b_j$ minimizing the summed XOR distance $\sum_{r=1}^k \mathrm{dist}(B \cup \{b_{\text{new}}\}, M_{r, :})$ (breaking ties by maximizing Euclidean norm $\|\vec{d}\|_2$), while Paar's $O(n^2)$ greedy pass extracts the most frequent two-bit pair and cascades sparser target rows into denser ones, cutting CNOTs 25% to 45% below naive row sums.
+On small-to-medium structured $\mathbb{F}_2$ transforms ($6 \le n \le 24$, such as Galois extension-field multiplication matrices, MDS layers, and polynomial basis conversions), asymptotic $O(n^2 / \log_2 n)$ block deduplication leaves substantial common-subexpression redundancy on the table. Distinguish carefully between two out-of-place target regimes for $M \in \mathbb{F}_2^{k \times n}$:
+
+- Clean zero-state target (`|0>^k -> |M x>`): Boyar-Peralta minimum-distance synthesis [8] maintains a growing basis $B$ initialized to unit vectors $\{e_0, \dots, e_{n-1}\}$ and allows already-synthesized target wires to act directly as zero-uncompute cascade controls for denser rows, cutting CNOTs 35% to 55% below naive row sums.
+- Live-state target (`|y> -> |y ^ M x>`): because target wires already hold unknown quantum data $|y\rangle$, target wires must never act as controls (doing so would inject $y_i$ into other target wires). Instead, shared column intersections are folded reversibly on the input register $[0, n)$ via `CNOT(c2, c1)`, emitted onto shared targets, and uncomputed in exact reverse order on $[0, n)$ so $|x\rangle$ returns untouched and the target block preserves $I_k$.
+
+For in-place invertible transforms $A \in GL(n, \mathbb{F}_2)$, factoring $P A = L U$ and applying zero-ancilla Paar row/column pair elimination (`U = U' E_{c1, c2}` or `U = E_{r1, r2} U'`) inside each unit triangular factor preserves triangularity while removing shared off-diagonal structure.
 
 ## Method and Implementation
 
@@ -127,7 +132,7 @@ def deduplicate_subrow_section(
 Run the standalone falsification probe to confirm exact $2^6 \times 2^6$ permutation unitary equivalence, $>22\%$ CNOT savings over standard Gaussian elimination at 24 qubits, greedy weight-1 biadjacency extraction, and sparse-circuit inflation gating:
 
 ```bash
-python3 knowledge/quantum/zx-calculus/clifford-graph-state-extraction-and-cnot-parity-synthesis/verify_probe.py
+python3 -B knowledge/quantum/zx-calculus/clifford-graph-state-extraction-and-cnot-parity-synthesis/verify_probe.py
 ```
 
 ## Experimental Setup

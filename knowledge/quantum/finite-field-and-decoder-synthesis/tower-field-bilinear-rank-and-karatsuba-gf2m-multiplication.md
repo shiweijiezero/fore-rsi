@@ -11,9 +11,9 @@ Characteristic-2 extension-field multiplication over $\mathbb{F}_{2^m}$ carries 
 
 Fault-tolerant binary elliptic-curve cryptanalysis [5, 7], Reed-Solomon and BCH coherent syndrome decoding [6], and Galois-field quantum oracles execute thousands of $\mathbb{F}_{2^m}$ multiplications and inversions under quadratic spacetime penalties $Q^2 \cdot C_{\text{gate}}$. Standard textbook compilers waste both qubits and Toffoli gates in three ways:
 
-- Quadratic schoolbook AND arrays and unreduced $2m - 1$ staging registers: multiplying two $m$-bit polynomials via schoolbook partial products uses $m^2$ Toffolis ($144$ Toffolis at $m = 12$, $576$ at $m = 24$) and allocates $m - 1$ extra product qubits before modular reduction.
-- Ignoring composite tower-field tensor rank and batch reuse: binary split-in-half Karatsuba (`GF2MulViaKaratsuba` in Qualtran [7]) requires $3^{\log_2 m}$ Toffolis ($81$ Toffolis at $m = 12$ via $3 \times 27$ or $54$ via 3-way splits), missing optimal bilinear decompositions over composite subfields $\mathbb{F}_{2^3} \subset \mathbb{F}_{2^6} \subset \mathbb{F}_{2^{12}}$ ($42$ Toffolis) and Chudnovsky-Winograd $\mathbb{F}_{2^{24}}$ interpolation ($99$ Toffolis [2]), as well as shared intermediate differences when one operand multiplies a vector of partners.
-- Unitary Toffoli uncomputation of out-of-place field products: mirroring an out-of-place field multiplier $|a\rangle|b\rangle|0\rangle \mapsto |a\rangle|b\rangle|a \cdot b\rangle$ with 42 reverse Toffolis ignores the fact that every bilinear rank-1 `CCX` gate uncomputes in zero Toffolis via $X$-basis measurement plus a bilinear `CZ` sweep whenever $a$ and $b$ remain unmutated [6].
+- Quadratic schoolbook ANDs and staging bloat: multiplying two $m$-bit polynomials via schoolbook partial products uses $m^2$ Toffolis ($144$ Toffolis at $m = 12$, $576$ at $m = 24$) and allocates $m - 1$ extra product qubits before modular reduction.
+- Missed tower-field rank and batch sharing: binary split-in-half Karatsuba (`GF2MulViaKaratsuba` in Qualtran [7]) requires $3^{\log_2 m}$ Toffolis ($81$ Toffolis at $m = 12$ via $3 \times 27$ or $54$ via 3-way splits), missing optimal bilinear decompositions over composite subfields $\mathbb{F}_{2^3} \subset \mathbb{F}_{2^6} \subset \mathbb{F}_{2^{12}}$ ($42$ Toffolis) and Chudnovsky-Winograd $\mathbb{F}_{2^{24}}$ interpolation ($99$ Toffolis [2]), as well as shared intermediate differences when one operand multiplies a vector of partners.
+- Unitary Toffoli uncomputation of products: mirroring an out-of-place field multiplier $|a\rangle|b\rangle|0\rangle \mapsto |a\rangle|b\rangle|a \cdot b\rangle$ with 42 reverse Toffolis ignores the fact that every bilinear rank-1 `CCX` gate uncomputes in zero Toffolis via $X$-basis measurement plus a bilinear `CZ` sweep whenever $a$ and $b$ remain unmutated [6].
 
 Aligning field representation with zero-ancilla modular Karatsuba [1], composite tower-field bilinear templates [2, 3], quadratic-mixed broadcast codes [4], and zero-Toffoli bilinear MBUC [6] drives field arithmetic down to algebraic rank floors.
 
@@ -22,10 +22,10 @@ Aligning field representation with zero-ancilla modular Karatsuba [1], composite
 Select the $\mathbb{F}_{2^m}$ multiplication and inversion kernel according to extension degree $m$, batch fan-out $R$, and clean ancilla headroom:
 
 ```text
-Prime / large degree m (0 extra work wires) --> van Hoof in-place modular Karatsuba + PLU shift (O(m^1.585) T)
-Composite m = 12, 24 (isolated product)     --> Tower GF((2^3)^2)^2 (42 T) / Winograd CRT GF(2^24) (99 T)
-Batch [a_1..a_k] x [b_1..b_R]               --> Two-sided K(2, R) / flip-graph tile or [L, kR, k]_2 mixed code
-Field inversion |a>|0> -> |a>|a^{-1}>       --> Itoh-Tsujii Frobenius chain (0-T CX squarings + O(log m) muls)
+Prime / large degree m (0 extra work wires) --> van Hoof in-place modular Karatsuba + PLU shift (O(m^1.585) Toffolis)
+Composite m = 12, 24 (isolated product)     --> Tower GF((2^3)^4) (42 Toffolis) / Winograd CRT GF(2^24) (99 Toffolis)
+Batch [a_1..a_k] x [b_1..b_R]               --> Strassen 7-product / two-sided K(2, R) or [L, mR, d]_2 mixed code
+Field inversion |a>|0> -> |a>|a^{-1}>       --> Itoh-Tsujii Frobenius chain (0-Toffoli CX squarings + O(log m) muls)
 ```
 
 ### Three-Tier Cross-Platform Applicability Scope
@@ -38,10 +38,11 @@ Field inversion |a>|0> -> |a>|a^{-1}>       --> Itoh-Tsujii Frobenius chain (0-T
 
 ### Zero-Work-Ancilla Modular Karatsuba and In-Place PLU Constant Shifts
 
-Naive recursive Karatsuba computes $f(x) g(x) = f_0 g_0 + x^k ((f_0 + f_1)(g_0 + g_1) - f_0 g_0 - f_1 g_1) + x^{2k} f_1 g_1$ into $2m - 1$ wires before reducing modulo $m(x)$, requiring $O(m)$ extra work qubits. Van Hoof (`QMKMBP` [1]) eliminates every extra work qubit ($3m$ total wires: $|a\rangle_m |b\rangle_m |c\rangle_m \mapsto |a\rangle_m |b\rangle_m |c \oplus (a b \bmod m(x))\rangle_m$) by observing that over characteristic 2 ($-1 \equiv +1$), multiplying target $|c\rangle$ in place by known constant polynomial $(1 + x^k)^{-1} \bmod m(x)$ via PLU decomposition into pure `CX` gates aligns all three recursive sub-products directly inside the $m$-qubit target register $|c\rangle$:
+Naive recursive Karatsuba computes $f(x) g(x) = f_0 g_0 + x^k ((f_0 + f_1)(g_0 + g_1) - f_0 g_0 - f_1 g_1) + x^{2k} f_1 g_1$ into $2m - 1$ wires before reducing modulo $m(x)$, requiring $O(m)$ extra work qubits. Van Hoof (`QMKMBP` [1]) eliminates every extra work qubit ($3m$ total wires: $|a\rangle_m |b\rangle_m |c\rangle_m \mapsto |a\rangle_m |b\rangle_m |c \oplus (a b \bmod m(x))\rangle_m$) by combining an in-place $x^{-k} \bmod m(x)$ pre-scaling of $|c\rangle$ with in-place $(1 + x^k)^{\pm 1} \bmod m(x)$ PLU constant multiplications in pure `CX` gates ($-1 \equiv +1$ over $\mathbb{F}_2$):
 
-1. XOR high halves into low halves on inputs ($a_{\text{lo}} \leftarrow a_{\text{lo}} \oplus a_{\text{hi}}$ and $b_{\text{lo}} \leftarrow b_{\text{lo}} \oplus b_{\text{hi}}$), accumulate the $k$-bit sub-product $(a_{\text{lo}} \oplus a_{\text{hi}})(b_{\text{lo}} \oplus b_{\text{hi}})$ into `c[0..2k-2]`, and restore $a_{\text{lo}}, b_{\text{lo}}$.
-2. Multiply $|c\rangle$ in place by $(1 + x^k)^{-1} \bmod m(x)$ via zero-ancilla `CX` PLU gates, accumulate $a_{\text{hi}} \cdot b_{\text{hi}}$ into $|c\rangle$, apply $k$ reversible modular shifts (`modshift`), accumulate $a_{\text{lo}} \cdot b_{\text{lo}}$, and multiply $|c\rangle$ in place by $(1 + x^k) \bmod m(x)$ [1].
+1. Pre-scale target $|c\rangle$ in place by $x^{-k} \bmod m(x)$ via zero-ancilla `CX` PLU gates so the $k$ modular shifts in step 3 land the original $c$ back at degree $0$ (ensuring exact accumulation even when $c \ne 0$).
+2. XOR high halves into low halves on inputs ($a_{\text{lo}} \leftarrow a_{\text{lo}} \oplus a_{\text{hi}}$ and $b_{\text{lo}} \leftarrow b_{\text{lo}} \oplus b_{\text{hi}}$), accumulate the $k$-bit sub-product $(a_{\text{lo}} \oplus a_{\text{hi}})(b_{\text{lo}} \oplus b_{\text{hi}})$ into `c[0..2k-2]`, and restore $a_{\text{lo}}, b_{\text{lo}}$.
+3. Multiply $|c\rangle$ in place by $(1 + x^k)^{-1} \bmod m(x)$ via zero-ancilla `CX` PLU gates, accumulate $a_{\text{hi}} \cdot b_{\text{hi}}$ into $|c\rangle$, apply $k$ reversible modular shifts (`modshift`), accumulate $a_{\text{lo}} \cdot b_{\text{lo}}$, and multiply $|c\rangle$ in place by $(1 + x^k) \bmod m(x)$ [1].
 
 Every recursive call operates directly on sub-slices of `c`, achieving $O(m^{\log_2 3})$ Toffolis with zero auxiliary work qubits.
 
@@ -50,9 +51,9 @@ Every recursive call operates directly on sub-slices of `c`, achieving $O(m^{\lo
 For fixed composite extension degrees, expressing $\mathbb{F}_{2^m}$ as a tower of quadratic and cubic extensions beats generic binary Karatsuba substantially [2, 3]:
 
 - For $\mathbb{F}_{2^3} = \mathbb{F}_2[u] / (u^3 + u + 1)$, Toom-Cook / Winograd interpolation achieves bilinear rank $R(\mathbb{F}_{2^3} / \mathbb{F}_2) = 6$ Toffolis (versus $9$ schoolbook).
-- Lifting twice through quadratic Karatsuba extensions $\mathbb{F}_{2^6} = \mathbb{F}_{2^3}[v] / (v^2 + v + \gamma)$ (rank $3$) and $\mathbb{F}_{2^{12}} = \mathbb{F}_{2^6}[w] / (w^2 + w + \delta)$ (rank $3$) yields $3 \times 3 \times 6 = 54$ Toffolis; replacing the outer two quadratic layers by a degree-4 quartic extension over $\mathbb{F}_{2^3}$ of bilinear rank $7$ (`GF((2^3)^4)`) drops isolated $\mathbb{F}_{2^{12}}$ multiplication to $7 \times 6 = 42$ Toffolis, while Chudnovsky-Winograd interpolation over $\mathbb{F}_{2^{24}}$ reaches $99$ Toffolis [2].
-- When multiplying pairs $(a_0, a_1)$ against $R$ shared vector entries $(b_0, \dots, b_{R-1})$ (`K(2, R)` two-sided batching) or multiplying $2 \times 2$ field matrices via Strassen's 7-product identity ($7 \times 42 = 294$ Toffolis for $8$ products, or $36.75$ Toffolis per product; $154$ Toffolis for fused symmetric $2 \times 2$ centers), per-product Toffolis drop 12% to 27% below isolated rank-42 calls at zero extra ancillae.
-- For one-sided constant-scalar broadcast batches where a quantum field element $x \in \mathbb{F}_{2^m}$ multiplies $R$ distinct quantum targets scaled by fixed classical field constants, mixing left and right operands inside shared quadratic `XOR-AND` gates `(L_a x ^ R_a y_j) & (L'_a x ^ R'_a y_j)` corresponds by Boyar and Find's Theorem 1 [4] to binary linear codes $[L, m R, d]_2$, breaking the pure-bilinear broadcast floor down to $28 R + 14$ Toffolis per row over $\mathbb{F}_{2^{12}}$ while obeying Mirwald and Schnorr's symplectic alternating rank lower bound $\frac{1}{2}\mathrm{rank}(B - B^\top)$ on $\Lambda^2(\mathbb{F}_2^n)$ [4].
+- Lifting twice through quadratic Karatsuba extensions $\mathbb{F}_{2^6} = \mathbb{F}_{2^3}[v] / (v^2 + v + \gamma)$ (rank $3$) and $\mathbb{F}_{2^{12}} = \mathbb{F}_{2^6}[w] / (w^2 + w + \delta)$ (rank $3$) yields $3 \times 3 \times 6 = 54$ Toffolis; replacing the outer two quadratic layers by a degree-4 quartic extension over $\mathbb{F}_{2^3}$ of bilinear rank $7$ ($\mathbb{F}_{(2^3)^4} = \mathbb{F}_8[y]/(y^4 + y + 1)$) drops isolated $\mathbb{F}_{2^{12}}$ multiplication to $7 \times 6 = 42$ Toffolis, while Chudnovsky-Winograd interpolation over $\mathbb{F}_{2^{24}}$ reaches $99$ Toffolis [2].
+- When multiplying $2 \times 2$ field matrices over $\mathbb{F}_{2^{12}}$, Strassen's 7-product identity replaces $8$ independent calls ($8 \times 42 = 336$ Toffolis) with $7 \times 42 = 294$ Toffolis ($36.75$ Toffolis per product, $-12.5\%$) at zero extra ancillae.
+- For one-sided broadcast batches where a quantum field element $x \in \mathbb{F}_{2^m}$ multiplies $R$ distinct quantum targets, mixing left and right operands inside shared quadratic `XOR-AND` gates `(L_a x ^ R_a y_j) & (L'_a x ^ R'_a y_j)` corresponds by Boyar and Find's Theorem 1 [4] to binary linear codes $[L, m R, d]_2$, breaking pure-bilinear per-product costs on large fan-out $R$ while obeying Mirwald and Schnorr's symplectic alternating rank lower bound $\frac{1}{2}\mathrm{rank}(B - B^\top)$ on $\Lambda^2(\mathbb{F}_2^n)$ [4].
 
 ### Itoh-Tsujii Frobenius Inversion and Zero-Toffoli Bilinear MBUC
 
@@ -109,15 +110,15 @@ Composite tower decomposition, two-sided batch lifting, and zero-Toffoli MBUC un
 
 | $\mathbb{F}_{2^{12}}$ Operation | Schoolbook / Unitary Baseline | Tower / Zero-Ancilla Karatsuba + MBUC | Net Savings & Structural Boundary |
 | --- | --- | --- | --- |
-| Out-of-place `c ^= a * b` (forward) | $144$ T (schoolbook) / $63$ T (van Hoof [1]) | $42$ T ($\mathbb{F}_{(2^3)^4}$ quartic-cubic tower [2, 3]) | $-70.8\%$ vs schoolbook, $0$ extra work ancillae |
-| Reverse uncompute of `|a, b, a*b>` [6] | $42 \dots 144$ T (mirror unitary) | $0$ T ($X$-meas + $\le 12$ `CZ` gates) | $-100\%$ reverse Toffolis when $a, b$ stay unmutated |
-| Strassen $2 \times 2$ matrix product over $\mathbb{F}_{2^{12}}$ | $8 \times 42 = 336$ T | $7 \times 42 = 294$ T ($36.75$ T/mul; $154$ T symmetric center) | $-12.5\%$ to $-26.7\%$ Toffolis at $0$ extra ancillae |
-| `GF2Inverse` $|a\rangle|0\rangle \mapsto |a\rangle|a^{-1}\rangle$ [5, 7] | $11$ sequential muls ($462$ T) | $5$ Itoh-Tsujii fwd muls + MBUC intermediates ($\sim 210$ T) | Frobenius squarings cost $0$ Toffolis (`CX`-only) |
+| Out-of-place `c ^= a * b` (forward) | $144$ Toffolis (schoolbook) / $63$ Toffolis (van Hoof [1]) | $42$ Toffolis ($\mathbb{F}_{(2^3)^4}$ quartic-cubic tower [2, 3]) | $-70.8\%$ vs schoolbook, $0$ extra work ancillae |
+| Reverse uncompute of `|a, b, a*b>` [6] | $42 \dots 144$ Toffolis (mirror unitary) | $0$ Toffolis ($X$-meas + $\le 12$ `CZ` gates) | $-100\%$ reverse Toffolis when $a, b$ stay unmutated |
+| Strassen $2 \times 2$ matrix product over $\mathbb{F}_{2^{12}}$ | $8 \times 42 = 336$ Toffolis | $7 \times 42 = 294$ Toffolis ($36.75$ Toffolis/mul) | $-12.5\%$ Toffolis at $0$ extra ancillae |
+| `GF2Inverse` $|a\rangle|0\rangle \mapsto |a\rangle|a^{-1}\rangle$ [5, 7] | $11$ sequential muls ($462$ Toffolis) | $5$ Itoh-Tsujii fwd muls + MBUC intermediates ($\sim 210$ Toffolis) | Frobenius squarings cost $0$ Toffolis (`CX`-only) |
 
 ### Three-Tier Boundary Summary
 
 - Tier 1 universal crossovers: keep multi-stage $\mathbb{F}_{2^{12}}$ and $\mathbb{F}_{2^{24}}$ pipelines inside a composite tower basis end to end (converting from polynomial basis once at entry and back once at exit for $0$ Toffolis) rather than paying `CX` basis conversions around every single multiplication, and erase every out-of-place intermediate product via `GF2MulMBUC` [6] before mutating its inputs.
-- Tier 2 batch-versus-isolated kernel routing: use quadratic-mixed broadcast codes ($28 R + 14$ Toffolis) only when $R \ge 3$ products share constant-scalar combinations; on single isolated $R = 1$ products, mixed quadratic encodings cost $56 > 42$ Toffolis and regress against pure bilinear rank-42 templates (and over $\mathbb{F}_{2^4}$, symplectic alternating rank on $\Lambda^2(\mathbb{F}_2^4)$ forbids 2-simple-word $L = 6$ `xy`-free gadgets).
+- Tier 2 batch-versus-isolated kernel routing: use Boyar-Find linear-code quadratic mixing [4] only when batch fan-out $R$ is large enough that shared input combinations amortize the overhead over isolated bilinear rank templates; on single isolated $R = 1$ products, stick to optimal bilinear tower templates ($42$ Toffolis for $\mathbb{F}_{2^{12}}$, $99$ Toffolis for $\mathbb{F}_{2^{24}}$ [2]).
 - Tier 3 zero-input inversion guard: verify that `GF2Inverse` maps $0 \mapsto 0$ cleanly ($0^{2^m - 2} = 0$) rather than assuming nonzero inputs, because error-locator and discrepancy words take value $0$ with high probability on low-weight syndromes.
 
 ## Pitfalls and Troubleshooting

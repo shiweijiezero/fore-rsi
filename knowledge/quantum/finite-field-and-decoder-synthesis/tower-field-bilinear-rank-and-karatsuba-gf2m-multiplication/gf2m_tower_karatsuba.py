@@ -8,6 +8,7 @@ from __future__ import annotations
 import numpy as np
 
 __all__ = [
+    "build_poly_to_tower_isomorphism_gf4096",
     "gf8_winograd_6and_mul",
     "gf4096_tower_42and_mul",
     "gf_poly_mul_mod",
@@ -54,71 +55,69 @@ def gf8_winograd_6and_mul(a3: int, b3: int) -> tuple[int, int]:
     return (r0 | (r1 << 1) | (r2 << 2)), 6
 
 
-def _gf8_mul_const_u(x3: int) -> int:
-    """Multiply x3 in GF(2^3) by u (0b010) modulo u^3 + u + 1 using pure XORs (0 ANDs)."""
-    x0, x1, x2 = x3 & 1, (x3 >> 1) & 1, (x3 >> 2) & 1
-    # x * u = x0 u + x1 u^2 + x2 (u + 1) = x2 + (x0 ^ x2) u + x1 u^2
-    return x2 | ((x0 ^ x2) << 1) | (x1 << 2)
+def build_poly_to_tower_isomorphism_gf4096(mod_poly: int) -> tuple[np.ndarray, np.ndarray]:
+    """Construct explicit invertible 12x12 F_2 isomorphism T: F_2[x]/(mod_poly) -> GF((2^3)^4).
 
-
-def gf4096_tower_42and_mul(a12: int, b12: int) -> tuple[int, int]:
-    r"""Multiply in GF((2^3)^4) = GF(8)[y] / (y^4 + y + 1) via 7-evaluation rank-7 lift (7 * 6 = 42 ANDs).
-
-    Because |GF(8)| = 8 >= 2*3 + 1 = 7, evaluating degree-3 polynomials A(y), B(y) over GF(8) at
-    7 distinct points in GF(8) = {0, 1, u, u+1, u^2, u^2+1, \infty} computes the exact 7-term
-    product C(y) = A(y) * B(y) using strictly 7 calls to `gf8_winograd_6and_mul` = 42 AND gates!
+    Finds a root `alpha` of `mod_poly` inside the composite tower field GF(8)[y]/(y^4 + y + 1),
+    populates columns of `T` with `[1, alpha, alpha^2, ..., alpha^11]`, and returns `(T, T_inv)`.
     """
-    pts = (0b001, 0b010, 0b011, 0b100, 0b101)  # 5 finite nonzero points in GF(8)
+    root_pows: list[int] | None = None
+    for cand in range(2, 4096):
+        pows = [1]
+        cur = 1
+        for _ in range(12):
+            cur, _ = gf4096_tower_42and_mul(cur, cand)
+            pows.append(cur)
+        acc = 0
+        for deg in range(13):
+            if (mod_poly >> deg) & 1:
+                acc ^= pows[deg]
+        if acc == 0:
+            root_pows = pows
+            break
+    if root_pows is None:
+        raise ValueError(f"No root found in GF((2^3)^4) for modulus {mod_poly:#x}.")
 
-    def split4(v12: int) -> tuple[int, int, int, int]:
-        return v12 & 7, (v12 >> 3) & 7, (v12 >> 6) & 7, (v12 >> 9) & 7
+    t_mat = np.zeros((12, 12), dtype=np.uint8)
+    for col in range(12):
+        pw = root_pows[col]
+        for row in range(12):
+            t_mat[row, col] = (pw >> row) & 1
 
-    def gf8_pow_eval(coeffs: tuple[int, int, int, int], x: int) -> int:
-        # Horner evaluation ((c3 * x ^ c2) * x ^ c1) * x ^ c0 where x is a classical constant -> 0 quantum ANDs!
-        acc = coeffs[3]
-        for c in (coeffs[2], coeffs[1], coeffs[0]):
-            acc = gf_poly_mul_mod(acc, x, 0b1011, 3) ^ c
-        return acc
+    aug = np.hstack([t_mat, np.eye(12, dtype=np.uint8)])
+    for col in range(12):
+        piv = next((r for r in range(col, 12) if aug[r, col]), -1)
+        if piv < 0:
+            raise ValueError(f"Polynomial {mod_poly:#x} does not generate a degree-12 field.")
+        if piv != col:
+            aug[[col, piv]] = aug[[piv, col]]
+        for r in range(12):
+            if r != col and aug[r, col]:
+                aug[r] ^= aug[col]
+    return t_mat, aug[:, 12:]
 
-    a_c = split4(a12)
-    b_c = split4(b12)
-    total_ands = 0
 
-    # Point 0: y = 0 -> c0 = a0 * b0 (1 GF(8) mul)
-    c0, d0 = gf8_winograd_6and_mul(a_c[0], b_c[0])
-    total_ands += d0
-    # Point 6: y = infinity -> c6 = a3 * b3 (1 GF(8) mul)
-    c6, d6 = gf8_winograd_6and_mul(a_c[3], b_c[3])
-    total_ands += d6
+_GF8_EVAL_PTS = (0b001, 0b010, 0b011, 0b100, 0b101)
 
-    # Points 1..5: 5 finite nonzero points in GF(8) -> 5 GF(8) muls (total 7 * 6 = 42 quantum ANDs!)
-    rhs = []
-    for p in pts:
-        va = gf8_pow_eval(a_c, p)
-        vb = gf8_pow_eval(b_c, p)
-        vp, dp = gf8_winograd_6and_mul(va, vb)
-        total_ands += dp
-        # Subtract c0 + c6 * p^6 (classical constant power p^6 in GF(8)):
+
+def _precompute_gf8_vand_inv() -> tuple[tuple[int, ...], tuple[tuple[int, ...], ...]]:
+    """Precompute compile-time p^6 constants and 5x5 Vandermonde inverse over GF(8)."""
+    pts_p6 = []
+    vand = np.zeros((5, 5), dtype=np.int64)
+    for r_i, p in enumerate(_GF8_EVAL_PTS):
         p2 = gf_poly_mul_mod(p, p, 0b1011, 3)
         p4 = gf_poly_mul_mod(p2, p2, 0b1011, 3)
-        p6 = gf_poly_mul_mod(p4, p2, 0b1011, 3)
-        rhs.append(vp ^ c0 ^ gf_poly_mul_mod(c6, p6, 0b1011, 3))
-
-    # Classical compile-time Vandermonde inverse over GF(8) maps rhs[0..4] -> (c1, c2, c3, c4, c5) via pure CXs:
-    vand = np.zeros((5, 5), dtype=np.int64)
-    for r_i, p in enumerate(pts):
+        pts_p6.append(gf_poly_mul_mod(p4, p2, 0b1011, 3))
         pw = 1
         for col_j in range(5):
             pw = gf_poly_mul_mod(pw, p, 0b1011, 3)
             vand[r_i, col_j] = pw
 
-    # Invert 5x5 matrix over GF(8) (classical compile-time constant matrix -> 0 quantum ANDs)
     aug = np.hstack([vand, np.eye(5, dtype=np.int64)])
     for col in range(5):
         piv = next(r for r in range(col, 5) if aug[r, col] != 0)
         if piv != col:
             aug[[col, piv]] = aug[[piv, col]]
-        # Inverse in GF(8): x^6
         p_val = int(aug[col, col])
         p_inv = p_val
         for _ in range(5):
@@ -130,13 +129,50 @@ def gf4096_tower_42and_mul(a12: int, b12: int) -> tuple[int, int]:
                 factor = int(aug[r, col])
                 for j in range(10):
                     aug[r, j] ^= gf_poly_mul_mod(factor, int(aug[col, j]), 0b1011, 3)
+    inv_rows = tuple(tuple(int(aug[i, 5 + j]) for j in range(5)) for i in range(5))
+    return tuple(pts_p6), inv_rows
 
-    inv_v = aug[:, 5:]
+
+_GF8_PTS_P6, _GF8_VAND_INV = _precompute_gf8_vand_inv()
+
+
+def gf4096_tower_42and_mul(a12: int, b12: int) -> tuple[int, int]:
+    r"""Multiply in GF((2^3)^4) = GF(8)[y] / (y^4 + y + 1) via 7-evaluation rank-7 lift (7 * 6 = 42 ANDs).
+
+    Because |GF(8)| = 8 >= 2*3 + 1 = 7, evaluating degree-3 polynomials A(y), B(y) over GF(8) at
+    7 distinct points in GF(8) = {0, 1, u, u+1, u^2, u^2+1, \infty} computes the exact 7-term
+    product C(y) = A(y) * B(y) using strictly 7 calls to `gf8_winograd_6and_mul` = 42 AND gates!
+    """
+    a_c = (a12 & 7, (a12 >> 3) & 7, (a12 >> 6) & 7, (a12 >> 9) & 7)
+    b_c = (b12 & 7, (b12 >> 3) & 7, (b12 >> 6) & 7, (b12 >> 9) & 7)
+    total_ands = 0
+
+    # Point 0: y = 0 -> c0 = a0 * b0 (1 GF(8) mul)
+    c0, d0 = gf8_winograd_6and_mul(a_c[0], b_c[0])
+    total_ands += d0
+    # Point 6: y = infinity -> c6 = a3 * b3 (1 GF(8) mul)
+    c6, d6 = gf8_winograd_6and_mul(a_c[3], b_c[3])
+    total_ands += d6
+
+    # Points 1..5: 5 finite nonzero points in GF(8) -> 5 GF(8) muls (total 7 * 6 = 42 quantum ANDs!)
+    rhs = []
+    for p, p6 in zip(_GF8_EVAL_PTS, _GF8_PTS_P6, strict=True):
+        va = a_c[3]
+        vb = b_c[3]
+        for idx in (2, 1, 0):
+            va = gf_poly_mul_mod(va, p, 0b1011, 3) ^ a_c[idx]
+            vb = gf_poly_mul_mod(vb, p, 0b1011, 3) ^ b_c[idx]
+        vp, dp = gf8_winograd_6and_mul(va, vb)
+        total_ands += dp
+        rhs.append(vp ^ c0 ^ gf_poly_mul_mod(c6, p6, 0b1011, 3))
+
+    # Apply precomputed compile-time Vandermonde inverse over GF(8) (0 quantum ANDs, pure CXs):
     mids = [0] * 5
     for i in range(5):
         acc = 0
+        inv_row = _GF8_VAND_INV[i]
         for j in range(5):
-            acc ^= gf_poly_mul_mod(int(inv_v[i, j]), rhs[j], 0b1011, 3)
+            acc ^= gf_poly_mul_mod(inv_row[j], rhs[j], 0b1011, 3)
         mids[i] = acc
     c1, c2, c3, c4, c5 = mids
 

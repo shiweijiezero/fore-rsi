@@ -19,4 +19,4 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | Companion File | Primary Symbols | Verified Invariant |
 | --- | --- | --- |
 | `./select_swap_qroam.py` | `dirty_select_swap_toffolis`, `non_separable_coset_rank`, `optimal_clean_qroam_toffolis`, `quadratic_pool_can_span_table`, `simulate_joint_multi_table_mbuc_unlookup` | Exact clean/dirty `SelectSwapQROM` Toffoli optimization, multi-table single-pass $X$-measurement sign-parity `unlookup`, separable $f(h) \oplus g(l)$ quotient rank extraction, and degree-2 $\mathbb{F}_2$ pool rank verification |
-| `./verify_probe.py` | `run_falsification_probe` | Sub-second statevector verification of 3-table joint MBUC `unlookup`, $L=1024$ sublinear scaling, dirty-ancilla $L \le 8b$ inversion counterexample, separable-coset rank reduction, and $d=20$ 256-row pool rank deficit |
+| `./verify_probe.py` | `run_falsification_probe` | Sub-second statevector verification of 3-table joint MBUC `unlookup`, $L=1024$ sublinear scaling, dirty-ancilla $L \le 23.31 b$ loss counterexample, separable-coset rank reduction, and $d=20$ 256-row pool rank deficit |

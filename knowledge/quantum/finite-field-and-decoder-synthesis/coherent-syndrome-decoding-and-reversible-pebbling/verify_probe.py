@@ -10,8 +10,8 @@ import time
 import numpy as np
 from coherent_bm_pebble import (
     base_field_collision_probability,
+    binomial_upper_confidence_bound,
     branchless_berlekamp_massey,
-    clopper_pearson_repetition_factor,
     gf256_mul,
     quadratic_extension_has_base_roots,
     restore_high_syndromes_ascending,
@@ -39,7 +39,7 @@ def run_falsification_probe() -> None:
     n_syn = 16
     ell = 8
     # 1. Test across ALL error weights w in 0..8 (including w=0, 1, 2 under-full rank cases!).
-    for idx in range(180):
+    for idx in range(200):
         weight = idx % (ell + 1)
         positions = rng.choice(255, size=weight, replace=False).tolist() if weight > 0 else []
         values = [int(rng.integers(1, 256)) for _ in range(weight)]
@@ -95,19 +95,20 @@ def run_falsification_probe() -> None:
     irred_kappas = [k for k in range(1, 256) if not quadratic_extension_has_base_roots(k)]
     assert len(irred_kappas) == 128  # Exactly half of GF(2^8) yields root-free quadratic places!
 
-    # 4. Clopper-Pearson discrete penalty jump from 0 -> 1 error in 102,400 shots at delta=2^-128.
-    _, r0 = clopper_pearson_repetition_factor(0, 102400, log2_delta=-128.0)
-    _, r1 = clopper_pearson_repetition_factor(1, 102400, log2_delta=-128.0)
-    step_pct = (r1 / r0 - 1.0) * 100.0
-    assert abs(r0 - 1.1912605) < 1e-5
-    assert abs(step_pct - 0.4593) < 1e-2
+    # 4. General one-sided binomial confidence-bound jump from 0 -> 1 error in N=10,000 trials.
+    eps0 = binomial_upper_confidence_bound(0, 10_000, delta=1.0e-6)
+    eps1 = binomial_upper_confidence_bound(1, 10_000, delta=1.0e-6)
+    step_pct = (eps1 / eps0 - 1.0) * 100.0
+    assert abs(eps0 - 0.001381) < 1e-5
+    assert abs(eps1 - 0.001668) < 1e-5
+    assert step_pct > 20.0
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     assert elapsed_ms < 1500.0
     print(
         f"Coherent BM, syndrome-zeroing & CRT collision probe passed in {elapsed_ms:.1f} ms "
-        f"(180 multi-weight shots 0 err; base-CRT collide={p_coll_16 * 100:.2f}% vs ext=0%; "
-        f"1-err CP jump=+{step_pct:.3f}%)"
+        f"(200 multi-weight shots 0 err; base-CRT collide={p_coll_16 * 100:.2f}% vs ext=0%; "
+        f"0->1 err upper-bound jump=+{step_pct:.1f}%)"
     )
 
 

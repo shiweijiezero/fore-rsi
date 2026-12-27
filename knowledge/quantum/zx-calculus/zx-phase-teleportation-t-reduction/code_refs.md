@@ -18,5 +18,5 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 | Companion File | Primary Symbols | Verified Invariant |
 | --- | --- | --- |
-| `./zx_teleport.py` | `ScratchTeleportGraph`, `is_clifford_phase`, `run_phase_teleport_loop`, `teleport_optimize_circuit` | Symbolic ZX Clifford elimination (`lcomp`, `pivot`, gadget pivot) and zero-CNOT-inflation phase fusion back onto the untouched input gate skeleton |
-| `./verify_probe.py` | `run_falsification_probe` | Sub-second $2^n \times 2^n$ unitary equivalence across `tof_3` ($21 \to 15$ $T$), `mod5_4` ($28 \to 8$ $T$), 25 random 4-qubit circuits, and distinct-parity Hadamard-free irreducibility |
+| `./zx_teleport.py` | `Gate`, `ZXTeleportGraph`, `is_clifford_phase`, `phase_teleport_optimize` | Symbolic ZX Clifford elimination (`lcomp`, `pivot`, gadget pivot) and zero-CNOT-inflation phase fusion back onto the untouched input gate skeleton |
+| `./verify_probe.py` | `run_verification_probe` | Sub-second $2^n \times 2^n$ unitary equivalence across `tof_3` ($21 \to 15$ $T$), `mod5_4` ($28 \to 8$ $T$), 25 random 4-qubit circuits, and distinct-parity Hadamard-free irreducibility |
