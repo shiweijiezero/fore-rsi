@@ -733,7 +733,11 @@ class BaseWorkflow(ABC):
         entry_effort = (
             self.config.entry_effort
             if self.config.entry_effort is not None
-            else (self.default_agent_config.effort if self.config.entry_model is None else None)
+            else default_effort_for_harness_model(
+                self.config.harness_or_default,
+                entry_model,
+                session_directory=self.session_directory,
+            )
         )
         has_entry_override = entry_model is not None or entry_effort is not None
         entry_config = (

@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from forersi.agent_runtimes.account_profiles import QUOTA_RESET_ETA_RE, compact_reset_eta
+from forersi.utils.math_text import contains_cjk
 from forersi.workflow_runtimes.evaluation.metrics import (
     BASELINE_ID,
     AnchorDelta,
@@ -29,6 +32,13 @@ from forersi.workflow_runtimes.evaluation.metrics import (
     match_active_landmarks_for_key,
     relative_improvement_percent,
     resolve_parent_metric_anchors,
+)
+from forersi.workflow_runtimes.handoffs.quota_recovery import (
+    AUTH_STOP_KEYWORDS,
+    ROLLING_QUOTA_KEYWORDS,
+    is_controlled_operator_stop_reason,
+    is_parent_controlled_sidecar_stop_reason,
+    parse_quota_stop_actor_and_model,
 )
 
 __all__ = [
@@ -52,6 +62,7 @@ __all__ = [
     "format_catalog_unbeaten_streak",
     "format_improvement_percent",
     "format_landmark_number",
+    "format_report_outcome",
     "group_measurements",
     "improvement_percent",
     "match_active_landmarks_for_key",
@@ -243,7 +254,7 @@ def _format_compact_anchor_delta(
         return f"{role_prefix} {fallback}".strip() if fallback else ""
 
     anchor_txt = format_catalog_metric_value(anchor_val)
-    delta_txt = format_landmark_number(float(signed_delta), signed=True)
+    delta_txt = format_landmark_number(abs(float(signed_delta)), signed=False)
     pct_txt = ""
     if isinstance(rel_pct, int | float):
         pct_txt = "0%" if abs(float(rel_pct)) < 0.005 else f"{float(rel_pct):+.2f}%"
@@ -268,6 +279,52 @@ def _format_compact_anchor_delta(
     else:
         status = f"{delta_txt} away ({pct_txt})" if pct_txt else f"{delta_txt} away"
     return f"{role_prefix} {label} ({anchor_txt}): {status}"
+
+
+def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
+    """Clean and localize runtime pause/stop messages for `report.md` and `frontier_brief.md`."""
+    if outcome is None:
+        return None
+    cleaned = " ".join(outcome.split())
+    if not cleaned:
+        return None
+    if not is_zh:
+        deduped = re.sub(
+            r"^Paused by user request:\s*(Paused\b.*)$",
+            r"\1",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        return deduped if deduped != cleaned else outcome.strip()
+    if contains_cjk(cleaned):
+        return outcome.strip()
+    lower = cleaned.lower()
+    if is_parent_controlled_sidecar_stop_reason(cleaned):
+        return "伴随子工作流已随父会话受控停用，检查点已保存。"
+    if lower.startswith(("stopped by user", "stopped from ui")):
+        return "已手动停止会话。"
+    if is_controlled_operator_stop_reason(cleaned):
+        return "已按用户请求暂停，检查点已保存。"
+    if lower.startswith("workflow paused before completion"):
+        return "会话在完成前已暂停，检查点已保存，可运行 `forersi resume` 继续。"
+    if "per-harness budget reached" in lower or any(
+        keyword in lower for keyword in ROLLING_QUOTA_KEYWORDS
+    ):
+        _, model_name = parse_quota_stop_actor_and_model(cleaned)
+        eta_match = QUOTA_RESET_ETA_RE.search(cleaned)
+        eta_text = compact_reset_eta(eta_match.group(1)) if eta_match else ""
+        eta_note = f"（预计 {eta_text} 后重置）" if eta_text else ""
+        prefix = f"{model_name} 模型额度已用尽" if model_name else "当前模型额度已用尽"
+        return (
+            f"{prefix}{eta_note}，检查点已保存，额度恢复或切换模型后可运行 `forersi resume` 继续。"
+        )
+    if any(keyword in lower for keyword in AUTH_STOP_KEYWORDS):
+        return "当前运行后端需要完成登录授权，登录后可运行 `forersi resume` 从断点恢复。"
+    if "time budget" in lower or "time limit" in lower or "deadline" in lower:
+        return "已达到设定的运行时长上限，会话已保存并暂停。"
+    if "cost budget" in lower or "token budget" in lower or "budget reached" in lower:
+        return "已达到设定的费用或 Token 预算上限，会话已保存并暂停。"
+    return f"运行暂停：{cleaned}"
 
 
 def format_catalog_external_anchor_clauses(

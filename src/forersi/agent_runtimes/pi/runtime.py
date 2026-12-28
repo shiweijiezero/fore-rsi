@@ -1407,11 +1407,11 @@ class PiAgentRuntime(AgentRuntime):
                 if Path(item).expanduser().is_dir()
             )
         )
-        isolation_flags: list[str] = ["--no-skills"]
+        isolation_flags: list[str] = ["--no-skills", "--no-prompt-templates"]
         for skill_dir in resolved_skill_dirs:
             isolation_flags.extend(["--skill", str(skill_dir)])
         if read_only:
-            isolation_flags.extend(["--no-prompt-templates", "--no-context-files"])
+            isolation_flags.append("--no-context-files")
             tool_flags = (
                 ["--tools", "read,grep,find,ls"]
                 if (has_extra_dirs or resolved_skill_dirs)

@@ -18,7 +18,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
-from forersi.agent_runtimes.account_profiles import QUOTA_RESET_ETA_RE, compact_reset_eta
 from forersi.agent_runtimes.usage.store import localize_role_noun
 from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
@@ -47,13 +46,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     ReferenceLandmark,
     read_reference_landmarks,
 )
-from forersi.workflow_runtimes.handoffs.quota_recovery import (
-    AUTH_STOP_KEYWORDS,
-    ROLLING_QUOTA_KEYWORDS,
-    is_controlled_operator_stop_reason,
-    is_parent_controlled_sidecar_stop_reason,
-    parse_quota_stop_actor_and_model,
-)
 from forersi.workflow_runtimes.knowledge.store import KnowledgeEntry, KnowledgeStore
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
@@ -71,6 +63,7 @@ from . import (
     format_catalog_external_anchor_clauses,
     format_catalog_unbeaten_streak,
     format_improvement_percent,
+    format_report_outcome,
     group_measurements,
     improvement_percent,
     match_active_landmarks_for_key,
@@ -367,52 +360,6 @@ def format_report_metric_value(value: object) -> str:
     return str(value)
 
 
-def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
-    """Clean and localize runtime pause/stop messages for `report.md` snapshots."""
-    if outcome is None:
-        return None
-    cleaned = " ".join(outcome.split())
-    if not cleaned:
-        return None
-    if not is_zh:
-        deduped = re.sub(
-            r"^Paused by user request:\s*(Paused\b.*)$",
-            r"\1",
-            cleaned,
-            flags=re.IGNORECASE,
-        )
-        return deduped if deduped != cleaned else outcome.strip()
-    if contains_cjk(cleaned):
-        return outcome.strip()
-    lower = cleaned.lower()
-    if is_parent_controlled_sidecar_stop_reason(cleaned):
-        return "伴随子工作流已随父会话受控停用，检查点已保存。"
-    if lower.startswith(("stopped by user", "stopped from ui")):
-        return "已手动停止会话。"
-    if is_controlled_operator_stop_reason(cleaned):
-        return "已按用户请求暂停，检查点已保存。"
-    if lower.startswith("workflow paused before completion"):
-        return "会话在完成前已暂停，检查点已保存，可运行 `forersi resume` 继续。"
-    if "per-harness budget reached" in lower or any(
-        keyword in lower for keyword in ROLLING_QUOTA_KEYWORDS
-    ):
-        _, model_name = parse_quota_stop_actor_and_model(cleaned)
-        eta_match = QUOTA_RESET_ETA_RE.search(cleaned)
-        eta_text = compact_reset_eta(eta_match.group(1)) if eta_match else ""
-        eta_note = f"（预计 {eta_text} 后重置）" if eta_text else ""
-        prefix = f"{model_name} 模型额度已用尽" if model_name else "当前模型额度已用尽"
-        return (
-            f"{prefix}{eta_note}，检查点已保存，额度恢复或切换模型后可运行 `forersi resume` 继续。"
-        )
-    if any(keyword in lower for keyword in AUTH_STOP_KEYWORDS):
-        return "当前运行后端需要完成登录授权，登录后可运行 `forersi resume` 从断点恢复。"
-    if "time budget" in lower or "time limit" in lower or "deadline" in lower:
-        return "已达到设定的运行时长上限，会话已保存并暂停。"
-    if "cost budget" in lower or "token budget" in lower or "budget reached" in lower:
-        return "已达到设定的费用或 Token 预算上限，会话已保存并暂停。"
-    return f"运行暂停：{cleaned}"
-
-
 def build_report_exploration_rows(
     pool: ExplorationPool,
     directory: Path,
@@ -644,8 +591,13 @@ def build_metric_progress_rows(
         if entry.baseline_value is not None:
             raw_src = (entry.baseline_source or "").strip()
             if raw_src and raw_src != "#0":
-                clean_src = re.sub(r"\s*\(([^()]+)\)", r", \1", raw_src)
-                src_note = f" ({clean_src})"
+                if is_zh:
+                    clean_src = raw_src.replace(" (reference)", "，参考")
+                    clean_src = re.sub(r"\s*\(([^()]+)\)", r"，\1", clean_src)
+                    src_note = f"（{clean_src}）"
+                else:
+                    clean_src = re.sub(r"\s*\(([^()]+)\)", r", \1", raw_src)
+                    src_note = f" ({clean_src})"
             else:
                 src_note = ""
             baseline_cell = f"{format_report_metric_value(entry.baseline_value)}{src_note}"

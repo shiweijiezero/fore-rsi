@@ -63,6 +63,7 @@ from . import (
     format_catalog_external_anchor_clauses,
     format_catalog_metric_value,
     format_catalog_unbeaten_streak,
+    format_report_outcome,
     parse_catalog_entries,
     resolve_catalog_leader_ids,
 )
@@ -446,8 +447,9 @@ def render_brief_header_lines(
     if cadence_policy_line:
         lines.append(cadence_policy_line)
     if outcome:
+        formatted_outcome = format_report_outcome(outcome, is_zh=is_zh) or outcome
         prefix = "当前状态：" if is_zh else "Outcome: "
-        lines.append(f"{prefix}{compact_report_cell(outcome, max_chars=180)}")
+        lines.append(f"{prefix}{compact_report_cell(formatted_outcome, max_chars=180)}")
     lines.append("")
     return lines
 
@@ -525,6 +527,13 @@ def render_brief_catalog_lines(
     canonical_entries = [e for e in shown_catalog if e.is_canonical_series]
     scoped_entries = [e for e in shown_catalog if not e.is_canonical_series]
 
+    def _format_val_with_unit(val: object, unit: str) -> str:
+        val_txt = format_catalog_metric_value(val)
+        clean_unit = unit.strip()
+        if not clean_unit:
+            return val_txt
+        return f"{val_txt}{clean_unit}" if clean_unit == "%" else f"{val_txt} {clean_unit}"
+
     def _format_entry_bullet(entry: CatalogMetricEntry) -> str:
         unit = entry.unit
         streak = format_catalog_unbeaten_streak(
@@ -534,7 +543,7 @@ def render_brief_catalog_lines(
             style="brief",
         )
         base_val_unit = (
-            f"{format_catalog_metric_value(entry.baseline_value)} {unit}".strip()
+            _format_val_with_unit(entry.baseline_value, unit)
             if entry.baseline_value is not None
             else ""
         )
@@ -551,8 +560,9 @@ def render_brief_catalog_lines(
         else:
             base_note = "待 #0 实验" if is_zh else "pending #0"
         ref_clause = ""
+        ref_only_note = ""
         if entry.best_reference_value is not None and entry.best_reference_source is not None:
-            ref_val = f"{format_catalog_metric_value(entry.best_reference_value)} {unit}".strip()
+            ref_val = _format_val_with_unit(entry.best_reference_value, unit)
             ref_delta = (
                 (
                     f"，较基线 {entry.best_reference_vs_baseline}"
@@ -562,16 +572,13 @@ def render_brief_catalog_lines(
                 if entry.best_reference_vs_baseline
                 else ""
             )
+            ref_only_note = f"{ref_val}{open_p}{entry.best_reference_source}{ref_delta}{close_p}"
             ref_prefix = (
-                ("；当前阶梯最优 " if is_zh else "; ladder best ")
-                if not entry.is_canonical_series and entry.best_value is None
-                else ("；另有阶梯/快筛待正式评测确认 " if is_zh else "; ladder reference ")
+                "；另有阶梯/快筛待正式评测确认 " if is_zh else "; ladder reference "
             )
-            ref_clause = (
-                f"{ref_prefix}{ref_val}{open_p}{entry.best_reference_source}{ref_delta}{close_p}"
-            )
+            ref_clause = f"{ref_prefix}{ref_only_note}"
         if entry.best_value is not None and entry.best_source is not None:
-            best_val = f"{format_catalog_metric_value(entry.best_value)} {unit}".strip()
+            best_val = _format_val_with_unit(entry.best_value, unit)
             delta_clause = (
                 (
                     f"，较基线 {entry.best_vs_baseline}"
@@ -588,8 +595,8 @@ def render_brief_catalog_lines(
             )
         else:
             best_note = (
-                ref_clause.lstrip("；; ")
-                if (not entry.is_canonical_series and ref_clause)
+                ref_only_note
+                if (not entry.is_canonical_series and ref_only_note)
                 else ("暂无正式评测结果" if is_zh else "no canonical run yet") + ref_clause
             )
 
@@ -600,15 +607,17 @@ def render_brief_catalog_lines(
         )
         ext_clauses = format_catalog_external_anchor_clauses(entry, is_zh=is_zh)
         ext_suffix = f" | {' | '.join(ext_clauses)}" if ext_clauses else ""
+        best_label_zh = "当前最优" if not entry.is_canonical_series else "当前最强"
+        best_label_en = "Best" if not entry.is_canonical_series else "Strongest"
         if is_zh:
             dir_note = "越高越好" if entry.direction == "higher" else "越低越好"
             return (
                 f"- {scope_badge}`{entry.condition} / {entry.metric}`（{unit}，{dir_note}）："
-                f"初始基线 {base_note} | 当前最强 {best_note}{ext_suffix}"
+                f"初始基线 {base_note} | {best_label_zh} {best_note}{ext_suffix}"
             )
         return (
             f"- {scope_badge}`{entry.condition} / {entry.metric}` ({unit}, {entry.direction} is better): "
-            f"Baseline {base_note} | Strongest {best_note}{ext_suffix}"
+            f"Baseline {base_note} | {best_label_en} {best_note}{ext_suffix}"
         )
 
     lines: list[str] = ["## 核心指标进展" if is_zh else "## Metric Progress", ""]

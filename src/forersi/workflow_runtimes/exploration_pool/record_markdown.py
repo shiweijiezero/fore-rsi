@@ -47,6 +47,9 @@ _KNOWLEDGE_REFS_META_LINE_RE = re.compile(
     r"^[ \t]*- Knowledge references:[ \t]+[^\n]*(?:\n|$)",
     flags=re.MULTILINE,
 )
+_EXPECTATION_RECONCILIATION_LINE_RE = re.compile(
+    r"\n{1,2}Expectation vs actual: [^\n]*",
+)
 _PROSE_KNOWLEDGE_PATH_RE = re.compile(
     r"(?:[A-Za-z0-9_./:-]*/)?(?:(?:runtime|local)/)?knowledge/"
     r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)+"
@@ -319,6 +322,14 @@ def progress_markdown(item: ExplorationItem) -> str:
     return "".join(sections)
 
 
+def _format_unit_suffix(unit: str) -> str:
+    """Format `unit` without inserting a space before `%`."""
+    clean = unit.strip()
+    if not clean:
+        return ""
+    return clean if clean == "%" else f" {clean}"
+
+
 def _format_item_expectation_reconciliation_line(item: ExplorationItem) -> str:
     """Format a factual side-by-side expected-vs-actual line for `record.md` when both exist."""
     if item.exploration_id == BASELINE_ID:
@@ -340,14 +351,18 @@ def _format_item_expectation_reconciliation_line(item: ExplorationItem) -> str:
                 continue
             expected_v = float(target.expected_value)
             actual_v = float(matched.value)
-            unit_txt = f" {matched.unit}" if matched.unit else (f" {target.unit}" if target.unit else "")
-            if abs(expected_v) > 1e-12:
-                pct = ((actual_v - expected_v) / abs(expected_v)) * 100.0
-                if target.direction == "lower":
-                    pct = -pct
-                delta_tag = f" ({pct:+.1f}% vs expected)"
+            unit_txt = _format_unit_suffix(matched.unit or target.unit or "")
+            raw_diff = actual_v - expected_v
+            if abs(raw_diff) <= 1e-12:
+                delta_tag = " (matched expected)"
             else:
-                delta_tag = f" ({actual_v - expected_v:+g}{unit_txt} vs expected)"
+                is_better = (raw_diff > 0.0) if target.direction == "higher" else (raw_diff < 0.0)
+                verdict_word = "better" if is_better else "worse"
+                if abs(expected_v) > 1e-12:
+                    mag_pct = abs(raw_diff) / abs(expected_v) * 100.0
+                    delta_tag = f" ({mag_pct:.1f}% {verdict_word} than expected)"
+                else:
+                    delta_tag = f" ({abs(raw_diff):g}{unit_txt} {verdict_word} than expected)"
             bits.append(
                 f"`{target.condition}/{target.metric}` expected {expected_v:g}{unit_txt} -> "
                 f"actual {actual_v:g}{unit_txt}{delta_tag}"
@@ -358,10 +373,15 @@ def _format_item_expectation_reconciliation_line(item: ExplorationItem) -> str:
         exp_d = int(item.expected_duration_seconds)
         act_d = int(item.experiment_duration_seconds)
         if exp_d > 0:
-            dur_pct = ((act_d - exp_d) / exp_d) * 100.0
+            if act_d == exp_d:
+                dur_tag = "on target"
+            else:
+                dur_pct = abs(act_d - exp_d) / exp_d * 100.0
+                dur_word = "slower" if act_d > exp_d else "faster"
+                dur_tag = f"{dur_pct:.0f}% {dur_word} than expected"
             bits.append(
                 f"duration expected {format_seconds(exp_d)} -> actual {format_seconds(act_d)} "
-                f"({dur_pct:+.0f}%)"
+                f"({dur_tag})"
             )
     if not bits:
         return ""
@@ -615,9 +635,10 @@ def record_markdown(
 
 
 def _canonicalize_structured_record_head(text: str) -> str:
-    """Normalize line endings, volatile `- Workspace:` paths, and `- Knowledge references:` lines."""
+    """Normalize line endings, volatile `- Workspace:` paths, `- Knowledge references:`, and reconciliation lines."""
     normalized = text.lstrip("\ufeff").replace("\r\n", "\n")
-    normalized = _KNOWLEDGE_REFS_META_LINE_RE.sub("", normalized).rstrip("\n")
+    normalized = _KNOWLEDGE_REFS_META_LINE_RE.sub("", normalized)
+    normalized = _EXPECTATION_RECONCILIATION_LINE_RE.sub("", normalized).rstrip("\n")
     return _WORKSPACE_META_LINE_RE.sub(r"\1`<workspace>`", normalized)
 
 

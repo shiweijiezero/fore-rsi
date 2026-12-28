@@ -138,7 +138,7 @@ def default_harness_allocation_model(
         return "gemini-2.5-pro" if _is_agy_api_key_mode(session_directory) else "gemini-4-neon"
     if norm == "pi":
         from forersi.agent_runtimes.session_profiles import (
-            _healthy_family_canonical_slugs,
+            healthy_family_canonical_slugs,
             summarize_session_model_family_readiness,
         )
 
@@ -149,7 +149,7 @@ def default_harness_allocation_model(
         for short_harness, family, healthy_n, _, _, is_api_key in rows:
             if short_harness != "pi" or healthy_n <= 0:
                 continue
-            slugs = _healthy_family_canonical_slugs(
+            slugs = healthy_family_canonical_slugs(
                 "pi",
                 family,
                 is_api_key=is_api_key,
@@ -207,7 +207,15 @@ def normalize_and_validate_harness_model_effort(
 
     lower_model = clean_model.lower()
     if norm_harness == "codex" and lower_model.startswith(
-        ("gemini-", "claude-", "google/", "google-ai-ultra/", "anthropic/")
+        (
+            "gemini-",
+            "claude-",
+            "google/",
+            "google-ai-ultra/",
+            "google-gemini-cli/",
+            "anthropic/",
+            "openai-codex/",
+        )
     ):
         raise ValueError(
             f"Model {clean_model!r} belongs to another vendor/harness and cannot run on `codex`; "
@@ -226,6 +234,7 @@ def normalize_and_validate_harness_model_effort(
                 "openai-codex/",
                 "google/",
                 "google-ai-ultra/",
+                "google-gemini-cli/",
             )
         )
         or lower_model in {"o1", "o3", "o4"}

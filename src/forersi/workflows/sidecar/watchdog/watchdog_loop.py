@@ -250,8 +250,24 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             # `overhead_dilation` already throttles how frequently Watchdog wakes up; avoid
             # double-penalizing strategic reflection by dilating `reflection_interval` again.
             reflection_interval = base_reflection_interval
-            prior_reflection_count = sum(
-                1 for sample in workflow.checkpoint.checkin_history if sample.is_reflection
+            prior_reflection_count = max(
+                workflow.checkpoint.reflection_count,
+                sum(1 for sample in workflow.checkpoint.checkin_history if sample.is_reflection),
+            )
+            last_reflection_review_number = max(
+                workflow.checkpoint.last_reflection_review_number,
+                max(
+                    (
+                        sample.review_number
+                        for sample in workflow.checkpoint.checkin_history
+                        if sample.is_reflection
+                    ),
+                    default=0,
+                ),
+            )
+            periodic_reflection_due = bool(
+                reflection_interval > 0
+                and rev_num - last_reflection_review_number >= reflection_interval
             )
             mid_horizon_reflection_due = bool(
                 reflection_interval > 0
@@ -263,13 +279,13 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             is_owner_reflection_turn = (
                 reflection_interval > 0
                 and rev_num > 0
-                and (rev_num % reflection_interval == 0 or mid_horizon_reflection_due)
+                and (periodic_reflection_due or mid_horizon_reflection_due)
             )
             reflection_cycle_number = (
                 (prior_reflection_count + 1) if is_owner_reflection_turn else 0
             )
             next_reflection_in = (
-                reflection_interval - (rev_num % reflection_interval)
+                max(1, reflection_interval - (rev_num - last_reflection_review_number))
                 if reflection_interval > 0 and not is_owner_reflection_turn
                 else 0
             )
