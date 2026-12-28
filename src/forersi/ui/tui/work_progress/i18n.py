@@ -1532,7 +1532,10 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Slots {busy}/{online}": "槽位 {busy}/{online}",
     "Inner experiments ({name})": "内层实验 ({name})",
     "Compacted {count}x (press R to refresh)": "已压缩 {count} 次（按 R 刷新）",
+    "Context ceiling reached (press R to refresh)": "上下文已达上限（按 R 刷新）",
+    "Refresh {agent} conversation (1 compaction)?": "原位刷新 {agent} 对话会话（已压缩 1 次）？",
     "Refresh {agent} conversation ({count} compactions)?": "原位刷新 {agent} 对话会话（已压缩 {count} 次）？",
+    "Refresh {agent} conversation (context ceiling reached)?": "原位刷新 {agent} 对话会话（上下文已达上限）？",
     "Replaces the degraded context window in place while deterministically carrying over all verbatim user prompts, recent visible replies, and live session ledgers.": (
         "原位替换多次压缩老化的对话窗口，自动零改写带入本场全部用户原话、近期完整可见问答与实时工作记录。"
     ),

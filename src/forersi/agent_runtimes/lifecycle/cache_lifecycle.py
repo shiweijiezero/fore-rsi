@@ -6,8 +6,8 @@
 Models distinct prefix-cache physics across cloud providers and self-hosted inference engines
 without hardcoded universal wall-clock timers, calibrates each live session's effective cache
 horizon from `(idle_gap_seconds, cache_read_ratio)` observations recorded in `UsageStore`, and
-compares expected wake-up input cost against opening a lean hot-index context at clean node or
-long-wait boundaries:
+evaluates conversation window rotation on the 2-compaction `55%` watermark and `115%` overflow
+safety ceiling:
 
     (harness, model, provider/base_url)
         --> `resolve_vendor_cache_profile()`
@@ -19,9 +19,9 @@ long-wait boundaries:
         + `UsageStore` `CacheGapSample(idle_gap_seconds, cache_read_ratio, prompt_tokens)`
         --> `calibrate_effective_cache_horizon()`
         --> `evaluate_window_lifecycle()`
-            +-- lean window & warm expected cache --> retain active conversation (reuse warm KV cache)
-            +-- multi-node historical bloat OR (wait >> calibrated horizon & lean wake << expired wake)
-                --> archive lossless 4D disk heritage and switch to a lightweight hot-index window
+            +-- `< 2` compactions & `< 115%` ceiling --> retain active conversation (preserve warm KV cache)
+            +-- `>= 2` compactions & `>= 55%` watermark (or `>= 115%` overflow ceiling)
+                --> archive lossless 4D disk heritage and switch to a fresh successor window
 """
 
 from __future__ import annotations
@@ -35,7 +35,6 @@ from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
 from forersi.agent_runtimes.account_profiles.key_probes import resolve_runtime_endpoint_hints
-from forersi.agent_runtimes.usage.pricing import resolve_model_pricing
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.account_profiles.session_keys import SessionApiKeyEntry
@@ -62,7 +61,6 @@ __all__ = [
 
 _MAX_ENDPOINT_CACHE_SAMPLES = 64
 
-_DEFAULT_LEAN_WAKE_PROMPT_TOKENS = 12_000
 _MIN_CALIBRATED_PROMPT_TOKENS = 2_048
 _MIN_COLD_CONTRACTION_GAP_SECONDS = 5.0
 _TIMESCALE_EVIDENCE_RATIO = 0.85
@@ -271,14 +269,6 @@ class WindowLifecycleDecision:
     should_recycle: bool
     reason: str | None
     effective_horizon_seconds: float
-    predicted_hit_ratio: float
-    keep_wake_cost_units: float
-    lean_wake_cost_units: float
-
-    @property
-    def should_rotate(self) -> bool:
-        """Alias `should_recycle` for post-compaction `55%` rotation callers."""
-        return self.should_recycle
 
 
 # ------------------------------------------------------------------
@@ -575,31 +565,8 @@ def calibrate_effective_cache_horizon(
     )
 
 
-def _predict_cache_hit_ratio_after_wait(
-    expected_wait_seconds: float,
-    calibration: _CalibratedCacheHorizon,
-) -> float:
-    """Predict expected `cache_read_ratio` in `[0.0, 1.0]` when waking after `expected_wait_seconds`."""
-    wait = max(0.0, float(expected_wait_seconds))
-    horizon = max(1.0, calibration.effective_horizon_seconds)
-    warm_ceiling = (
-        0.15 if calibration.eviction_pressure_detected else calibration.recent_warm_hit_ratio
-    )
-    if wait <= 0.0:
-        return warm_ceiling
-    safe_band = 0.75 * horizon
-    if wait <= safe_band:
-        return warm_ceiling
-    cliff_band = 1.25 * horizon
-    floor_ratio = 0.0 if calibration.profile.mechanism == "ephemeral_ttl" else 0.05
-    if wait >= cliff_band:
-        return floor_ratio
-    progress = (wait - safe_band) / max(1.0, cliff_band - safe_band)
-    return round(max(floor_ratio, warm_ceiling * (1.0 - progress) + floor_ratio * progress), 4)
-
-
 # ------------------------------------------------------------------
-# Cost-and-footprint window lifecycle decision engine
+# Window lifecycle decision engine
 # ------------------------------------------------------------------
 
 
@@ -610,10 +577,6 @@ def evaluate_window_lifecycle(
     auto_compact_tokens: int,
     profile: VendorCacheProfile | None = None,
     samples: Sequence[CacheGapSample] = (),
-    model: str | None = None,
-    expected_wait_seconds: float = 0.0,
-    at_node_boundary: bool = False,
-    lean_wake_prompt_tokens: int = _DEFAULT_LEAN_WAKE_PROMPT_TOKENS,
 ) -> WindowLifecycleDecision:
     """Decide whether to retain a warm conversation window or rotate after 2 compactions at 55% watermark.
 
@@ -628,44 +591,9 @@ def evaluate_window_lifecycle(
          `55%` of `auto_compact_tokens` (`_POST_COMPACTION_ROTATION_RATIO`), it recycles cleanly at
          the current small-step boundary with a four-dimensional lossless on-disk handoff.
     """
-    _ = at_node_boundary
     eff_profile = profile or _DEFAULT_NEUTRAL_PROFILE
-    calibration = calibrate_effective_cache_horizon(eff_profile, samples)
-    horizon = calibration.effective_horizon_seconds
-    hit_ratio = _predict_cache_hit_ratio_after_wait(expected_wait_seconds, calibration)
-
+    horizon = calibrate_effective_cache_horizon(eff_profile, samples).effective_horizon_seconds
     cur_tokens = max(0, int(latest_prompt_tokens))
-    lean_tokens = max(4_096, int(lean_wake_prompt_tokens))
-    keep_in_rate, keep_read_rate, keep_write_rate = _resolve_relative_token_rates(
-        model,
-        eff_profile,
-        prompt_tokens=cur_tokens,
-    )
-    lean_in_rate, lean_read_rate, lean_write_rate = _resolve_relative_token_rates(
-        model,
-        eff_profile,
-        prompt_tokens=lean_tokens,
-    )
-    keep_cost = _estimate_post_wait_input_cost(
-        prompt_tokens=cur_tokens,
-        first_call_hit_ratio=hit_ratio,
-        followup_hit_ratio=(
-            0.15 if calibration.eviction_pressure_detected else calibration.recent_warm_hit_ratio
-        ),
-        input_rate=keep_in_rate,
-        cache_read_rate=keep_read_rate,
-        cache_write_rate=keep_write_rate,
-        re_writes_ephemeral=(eff_profile.mechanism == "ephemeral_ttl" and hit_ratio < 0.25),
-    )
-    lean_cost = _estimate_post_wait_input_cost(
-        prompt_tokens=lean_tokens,
-        first_call_hit_ratio=0.0,
-        followup_hit_ratio=(0.15 if calibration.eviction_pressure_detected else 0.80),
-        input_rate=lean_in_rate,
-        cache_read_rate=lean_read_rate,
-        cache_write_rate=lean_write_rate,
-        re_writes_ephemeral=(eff_profile.mechanism == "ephemeral_ttl"),
-    )
 
     if auto_compact_tokens > 0:
         post_compaction_ceiling = max(
@@ -680,9 +608,6 @@ def evaluate_window_lifecycle(
                     f"prompt_tokens={cur_tokens}/{auto_compact_tokens})"
                 ),
                 effective_horizon_seconds=horizon,
-                predicted_hit_ratio=hit_ratio,
-                keep_wake_cost_units=keep_cost,
-                lean_wake_cost_units=lean_cost,
             )
         uncompacted_ceiling = max(
             auto_compact_tokens + 1,
@@ -696,23 +621,17 @@ def evaluate_window_lifecycle(
                     f"prompt_tokens={cur_tokens}/{auto_compact_tokens})"
                 ),
                 effective_horizon_seconds=horizon,
-                predicted_hit_ratio=hit_ratio,
-                keep_wake_cost_units=keep_cost,
-                lean_wake_cost_units=lean_cost,
             )
 
     return WindowLifecycleDecision(
         should_recycle=False,
         reason=None,
         effective_horizon_seconds=horizon,
-        predicted_hit_ratio=hit_ratio,
-        keep_wake_cost_units=keep_cost,
-        lean_wake_cost_units=lean_cost,
     )
 
 
 # ------------------------------------------------------------------
-# Module-private endpoint & cost helpers
+# Module-private endpoint helpers
 # ------------------------------------------------------------------
 
 
@@ -744,54 +663,3 @@ def _is_self_hosted_endpoint(base_url: str, provider: str, raw_model: str) -> bo
     except ValueError:
         return "." not in host
     return bool(addr.is_loopback or addr.is_private or addr.is_link_local)
-
-
-def _resolve_relative_token_rates(
-    model: str | None,
-    profile: VendorCacheProfile,
-    *,
-    prompt_tokens: int,
-) -> tuple[float, float, float]:
-    """Return `(uncached_input_rate, cache_read_rate, cache_write_rate)` per MTok for `prompt_tokens`."""
-    pricing = resolve_model_pricing(model) if model else None
-    if pricing is not None:
-        in_rate, _, raw_read_rate, raw_write_rate = pricing.rate_for_input(max(0, prompt_tokens))
-        if in_rate > 0.0:
-            read_rate = (
-                raw_read_rate
-                if raw_read_rate > 0.0
-                else in_rate * profile.default_cached_read_discount
-            )
-            write_rate = (
-                raw_write_rate
-                if raw_write_rate > 0.0
-                else in_rate * (1.0 + profile.write_surcharge_ratio)
-            )
-            return (in_rate, read_rate, write_rate)
-    in_rate = 1.0
-    read_rate = profile.default_cached_read_discount
-    write_rate = 1.0 + profile.write_surcharge_ratio
-    return (in_rate, read_rate, write_rate)
-
-
-def _estimate_post_wait_input_cost(
-    *,
-    prompt_tokens: int,
-    first_call_hit_ratio: float,
-    followup_hit_ratio: float,
-    input_rate: float,
-    cache_read_rate: float,
-    cache_write_rate: float,
-    re_writes_ephemeral: bool,
-) -> float:
-    """Estimate rate-weighted prompt cost across a 2-call post-wait settlement turn (`read` + `submit`)."""
-    if prompt_tokens <= 0:
-        return 0.0
-    mtok = prompt_tokens / 1_000_000.0
-    hit1 = max(0.0, min(1.0, first_call_hit_ratio))
-    miss_rate_first = cache_write_rate if re_writes_ephemeral else input_rate
-    call1 = mtok * (hit1 * cache_read_rate + (1.0 - hit1) * miss_rate_first)
-    mtok2 = (prompt_tokens + 3_500) / 1_000_000.0
-    hit2 = max(0.0, min(1.0, followup_hit_ratio))
-    call2 = mtok2 * (hit2 * cache_read_rate + (1.0 - hit2) * input_rate)
-    return round(call1 + call2, 6)

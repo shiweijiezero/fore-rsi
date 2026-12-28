@@ -537,13 +537,8 @@ def observe_agent_prompt_tokens(
     return False
 
 
-def check_boundary_rotation_due(
-    agent: BaseAgent,
-    *,
-    expected_wait_seconds: float = 0.0,
-    at_node_boundary: bool = False,
-) -> str | None:
-    """Return the trigger reason when `agent` warrants clean-boundary or pre-wait window recycling."""
+def check_boundary_rotation_due(agent: BaseAgent) -> str | None:
+    """Return the trigger reason when `agent` warrants clean-boundary window recycling."""
     rt = agent.agent_runtime
     blocked = (
         rt.operator_chat_owned,
@@ -553,10 +548,7 @@ def check_boundary_rotation_due(
     )
     if agent.role_name == "Checker" or any(blocked) or agent.state.value in ("retired", "failed"):
         return None
-    decision = agent.evaluate_window_lifecycle_decision(
-        expected_wait_seconds=expected_wait_seconds,
-        at_node_boundary=at_node_boundary,
-    )
+    decision = agent.evaluate_window_lifecycle_decision()
     return decision.reason if decision.should_recycle else None
 
 

@@ -401,14 +401,7 @@ class ExplorerPoolDriver:
                 slot.state = next_step
                 self.workflow.save_checkpoint()
                 if slot.agent is not None:
-                    await self._rotate_slot_agent_if_needed(
-                        slot,
-                        slot.agent,
-                        at_node_boundary=(
-                            slot.active_item_id is None
-                            and slot.state == ExplorerStep.SELECT_DIRECTION
-                        ),
-                    )
+                    await self._rotate_slot_agent_if_needed(slot, slot.agent)
                 continue
 
             # Claim a queued direction atomically before `ensure_slot_agent` yields so a single
@@ -478,13 +471,7 @@ class ExplorerPoolDriver:
                 await self.execute_blind_check_step(slot, agent)
                 self.workflow.save_checkpoint()
                 self.workflow.publish_agent_states()
-                await self._rotate_slot_agent_if_needed(
-                    slot,
-                    agent,
-                    at_node_boundary=(
-                        slot.active_item_id is None and slot.state == ExplorerStep.SELECT_DIRECTION
-                    ),
-                )
+                await self._rotate_slot_agent_if_needed(slot, agent)
                 continue
 
             spec = EXPLORER_STATE_GRAPH.get(slot.state)
@@ -615,14 +602,7 @@ class ExplorerPoolDriver:
                     )
                     continue
                 if next_state != ExplorerStep.BLIND_CHECK:
-                    await self._rotate_slot_agent_if_needed(
-                        slot,
-                        agent,
-                        at_node_boundary=(
-                            slot.active_item_id is None
-                            and next_state == ExplorerStep.SELECT_DIRECTION
-                        ),
-                    )
+                    await self._rotate_slot_agent_if_needed(slot, agent)
 
             except AgentKickedTurnError as kick:
                 fault_guard.reset()
@@ -3205,16 +3185,9 @@ class ExplorerPoolDriver:
         self,
         slot: ExplorerSlot,
         agent: ExplorerAgent,
-        *,
-        expected_wait_seconds: float = 0.0,
-        at_node_boundary: bool = False,
     ) -> bool:
-        """Recycle `agent` onto `explorer-N-2` on watermark bloat, inter-node bloat, or pre-wait cache expiry."""
-        reason = check_boundary_rotation_due(
-            agent,
-            expected_wait_seconds=expected_wait_seconds,
-            at_node_boundary=at_node_boundary,
-        )
+        """Recycle `agent` onto `explorer-N-2` when the post-compaction watermark is due."""
+        reason = check_boundary_rotation_due(agent)
         if reason is None:
             return False
         async with self._slot_lock(slot.slot_index):

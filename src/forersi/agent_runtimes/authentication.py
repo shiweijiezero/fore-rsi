@@ -13,6 +13,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
+from loguru import logger
+
 from forersi.agent_runtimes.account_profiles import (
     AUTH_PROBE_CACHE_FILENAME,
     ISOLATED_PROFILE_HARNESSES,
@@ -309,5 +311,7 @@ def stat_mtime_ns(path: Path) -> int:
 
 def write_auth_probe_cache(cache_file: Path, entries: Mapping[str, object]) -> None:
     """Persist `entries` privately (`0o600`) to `auth_probe_cache.json`."""
-    with suppress(OSError):
+    try:
         write_private_text(cache_file, json.dumps(dict(entries), separators=(",", ":")))
+    except OSError as error:
+        logger.debug("Failed to persist auth probe cache {}: {}", cache_file, error)

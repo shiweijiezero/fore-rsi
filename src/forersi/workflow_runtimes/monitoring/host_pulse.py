@@ -22,6 +22,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from loguru import logger
+
 from forersi.agent_runtimes.antigravity.telemetry.usage import apply_agy_record, find_agy_transcript
 from forersi.agent_runtimes.claude_code.usage import apply_claude_record
 from forersi.agent_runtimes.codex.usage import apply_codex_record
@@ -613,10 +615,9 @@ def evaluate_host_transcript_watermark(
         root_model = trace.root_model or snap.current_model or ""
         auto_compact_tokens = resolve_auto_compact_tokens(root_model or None)
         if git_meta_dir.is_dir():
-            with suppress(OSError):
-                tmp_cache = cache_file.with_suffix(".json.tmp")
+            try:
                 write_private_text(
-                    tmp_cache,
+                    cache_file,
                     json.dumps(
                         {
                             "transcript_path": str(tpath),
@@ -634,7 +635,8 @@ def evaluate_host_transcript_watermark(
                     )
                     + "\n",
                 )
-                replace_path(tmp_cache, cache_file)
+            except OSError as error:
+                logger.debug("Failed to persist host pulse cache {}: {}", cache_file, error)
 
     rotation_reason = evaluate_window_lifecycle(
         compaction_events=compaction_events,

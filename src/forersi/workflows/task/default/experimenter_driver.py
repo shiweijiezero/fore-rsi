@@ -345,11 +345,7 @@ class ExperimentLeaseTable:
                         state, ExperimenterStep.AWAIT_QUEUE
                     )
                     state = ExperimenterStep.AWAIT_QUEUE
-                    agent = await self._rotate_worker_agent_if_needed(
-                        worker_index,
-                        agent,
-                        at_node_boundary=True,
-                    )
+                    agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
                 finally:
                     self.study_in_progress = False
                     self.notify_queue()
@@ -464,11 +460,7 @@ class ExperimentLeaseTable:
                         )
                         self.notify_queue()
                         assert agent is not None
-                        agent = await self._rotate_worker_agent_if_needed(
-                            worker_index,
-                            agent,
-                            at_node_boundary=True,
-                        )
+                        agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
                     finally:
                         self.study_in_progress = False
                         self.notify_queue()
@@ -686,11 +678,7 @@ class ExperimentLeaseTable:
                                 ExperimenterStep.STUDY_ENVIRONMENT,
                                 ExperimenterStep.AWAIT_QUEUE,
                             )
-                            agent = await self._rotate_worker_agent_if_needed(
-                                worker_index,
-                                agent,
-                                at_node_boundary=True,
-                            )
+                            agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
                         finally:
                             self._proactive_infra_agent = None
                             self._proactive_infra_preempted = False
@@ -998,11 +986,7 @@ class ExperimentLeaseTable:
                 state = next_state
                 if still_owned:
                     self.workflow.save_checkpoint()
-                agent = await self._rotate_worker_agent_if_needed(
-                    worker_index,
-                    agent,
-                    at_node_boundary=(not still_owned),
-                )
+                agent = await self._rotate_worker_agent_if_needed(worker_index, agent)
             except AgentKickedTurnError:
                 self._requeue_unreported_runs_for_owner(agent.agent_name)
                 await teardown_owner_experiment_leases(
@@ -3424,16 +3408,9 @@ class ExperimentLeaseTable:
         self,
         worker_index: int,
         agent: ExperimenterAgent,
-        *,
-        expected_wait_seconds: float = 0.0,
-        at_node_boundary: bool = False,
     ) -> ExperimenterAgent | None:
-        """Retire a degraded or pre-wait expired `ExperimenterAgent` onto `experimenter-N-2`."""
-        reason = check_boundary_rotation_due(
-            agent,
-            expected_wait_seconds=expected_wait_seconds,
-            at_node_boundary=at_node_boundary,
-        )
+        """Retire a watermark-due `ExperimenterAgent` onto `experimenter-N-2`."""
+        reason = check_boundary_rotation_due(agent)
         if reason is None:
             return agent
         async with self._worker_lock(worker_index):

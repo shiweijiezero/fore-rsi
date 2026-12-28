@@ -571,7 +571,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             await workflow.rotate_lead_if_needed(
                 auditor,
                 allow_active_worktree_relay=True,
-                expected_wait_seconds=float(resolved_horizon or 0.0),
             )
         finally:
             if not decision_applied and not suppress_watermark_rollback:

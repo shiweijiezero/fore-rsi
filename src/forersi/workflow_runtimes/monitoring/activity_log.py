@@ -16,10 +16,11 @@ from __future__ import annotations
 import json
 import os
 import threading
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
+
+from loguru import logger
 
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.types import VALID_ROLE_ACTIVITY_KINDS, RoleActivityKind
@@ -81,14 +82,17 @@ def append_activity_record(runtime_directory: Path, record: ActivityRecord) -> N
     )
 
     target = runtime_directory / ACTIVITY_LOG_FILENAME
-    with _ACTIVITY_APPEND_LOCK, suppress(OSError):
-        runtime_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-        fd = os.open(target, flags, 0o600)
+    with _ACTIVITY_APPEND_LOCK:
         try:
-            os.write(fd, encoded)
-        finally:
-            os.close(fd)
+            runtime_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+            fd = os.open(target, flags, 0o600)
+            try:
+                os.write(fd, encoded)
+            finally:
+                os.close(fd)
+        except OSError as error:
+            logger.warning("Failed to append activity record to {}: {}", target, error)
 
 
 def read_activity_records(session_directory: Path) -> tuple[ActivityRecord, ...]:

@@ -18,6 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from websockets.exceptions import WebSocketException
 
@@ -535,46 +536,43 @@ class CodexAgentRuntime(AgentRuntime):
             existing_tid = None
         current_scope = _codex_workspace_scope_id(profile_home)
         scope_file = self.get_agent_file_path(".workspace-scope")
-        if existing_tid is None:
-            if current_scope:
+        if existing_tid is not None:
+            prior_scope = (
+                scope_file.read_text(encoding="utf-8", errors="replace").strip()
+                if scope_file.is_file()
+                else ""
+            )
+            prior_sqlite = None
+            with suppress(OSError, sqlite3.Error):
+                prior_sqlite = recorded_member_sqlite_home(self.workflow_directory, id_record)
+            sqlite_switched = False
+            if prior_sqlite is not None:
                 with suppress(OSError):
-                    write_private_text(scope_file, current_scope + "\n")
-            return
-
-        prior_scope = (
-            scope_file.read_text(encoding="utf-8", errors="replace").strip()
-            if scope_file.is_file()
-            else ""
-        )
-        prior_sqlite = None
-        with suppress(OSError, sqlite3.Error):
-            prior_sqlite = recorded_member_sqlite_home(self.workflow_directory, id_record)
-        sqlite_switched = False
-        if prior_sqlite is not None:
-            with suppress(OSError):
-                sqlite_switched = prior_sqlite.resolve() != profile_home.resolve()
-        scope_switched = bool(prior_scope and current_scope and prior_scope != current_scope)
-        if scope_switched or (sqlite_switched and not prior_scope):
-            stem = id_record.name.split(".", 1)[0]
-            sub_ids = read_unique_lines(
-                self.harness_dir(self.workflow_directory) / f"{stem}.subagent-ids"
-            )
-            sanitize_codex_thread_encrypted_content(
-                (existing_tid, *sub_ids),
-                homes=(
-                    profile_home,
-                    isolated_home,
-                    default_harness_config_dir("codex"),
-                    self.harness_dir(self.workflow_directory),
-                ),
-                sqlite_homes=(
-                    profile_home,
-                    *([prior_sqlite] if prior_sqlite is not None else []),
-                ),
-            )
+                    sqlite_switched = prior_sqlite.resolve() != profile_home.resolve()
+            scope_switched = bool(prior_scope and current_scope and prior_scope != current_scope)
+            if scope_switched or (sqlite_switched and not prior_scope):
+                stem = id_record.name.split(".", 1)[0]
+                sub_ids = read_unique_lines(
+                    self.harness_dir(self.workflow_directory) / f"{stem}.subagent-ids"
+                )
+                sanitize_codex_thread_encrypted_content(
+                    (existing_tid, *sub_ids),
+                    homes=(
+                        profile_home,
+                        isolated_home,
+                        default_harness_config_dir("codex"),
+                        self.harness_dir(self.workflow_directory),
+                    ),
+                    sqlite_homes=(
+                        profile_home,
+                        *([prior_sqlite] if prior_sqlite is not None else []),
+                    ),
+                )
         if current_scope:
-            with suppress(OSError):
+            try:
                 write_private_text(scope_file, current_scope + "\n")
+            except OSError as error:
+                logger.warning("Failed to persist Codex workspace scope {}: {}", scope_file, error)
 
     async def _sanitize_active_thread_after_encrypted_content_error(self) -> None:
         """Strip `encrypted_content` and close `app_server` when OpenAI rejects foreign ciphertext."""

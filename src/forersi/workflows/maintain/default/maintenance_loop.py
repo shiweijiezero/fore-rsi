@@ -554,10 +554,7 @@ async def run_maintainer_graph_cycle(
                             for s in latest_planned
                             if s.slice_id not in workflow.checkpoint.completed_slice_ids
                         ]
-                        rotation_reason = check_boundary_rotation_due(
-                            maintainer,
-                            at_node_boundary=True,
-                        )
+                        rotation_reason = check_boundary_rotation_due(maintainer)
                         if (
                             rotation_reason is not None
                             and still_remaining

@@ -952,8 +952,6 @@ def build_and_persist_working_register(
 
     reg_file = working_register_path(resolved, active_member)
     reg_lock_path = reg_file.with_suffix(f"{reg_file.suffix}.lock")
-    with suppress(OSError):
-        reg_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with exclusive_file_lock(reg_lock_path):
         preserved_inline_notes = _extract_inline_scratch_notes(reg_file)
         note_cands = [
@@ -1080,8 +1078,7 @@ def build_and_persist_working_register(
             )
 
         rendered = "\n".join(lines).rstrip() + "\n"
-        with suppress(OSError):
-            write_private_text(reg_file, rendered)
+        write_private_text(reg_file, rendered)
     return rendered, reanchor_paths
 
 

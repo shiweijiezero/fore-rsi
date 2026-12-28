@@ -664,9 +664,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         relay_briefing=build_supervisor_observe_briefing(
                             workflow, inner_dir=inner_dir
                         ),
-                        expected_wait_seconds=float(
-                            workflow.checkpoint.next_check_after_seconds or 0.0
-                        ),
                     )
                     continue
 
@@ -837,7 +834,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 supervisor,
                 allow_active_worktree_relay=True,
                 relay_briefing=build_supervisor_observe_briefing(workflow, inner_dir=inner_dir),
-                expected_wait_seconds=float(workflow.checkpoint.next_check_after_seconds or 0.0),
             )
             continue
 
@@ -866,14 +862,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             workflow.mark_prenode_cycle_settled()
             workflow.checkpoint.current_stage = state.value
             workflow.save_checkpoint()
-            await workflow.rotate_lead_if_needed(
-                supervisor,
-                expected_wait_seconds=(
-                    float(workflow.checkpoint.next_check_after_seconds or 0.0)
-                    if next_s == RsiStep.SLEEP_MONITOR_INNER
-                    else 0.0
-                ),
-            )
+            await workflow.rotate_lead_if_needed(supervisor)
             continue
 
         # Stage: `promote_candidate` or `finish` -> 2-pass blind `Checker` verification.
@@ -1007,10 +996,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             state = RsiStep.SLEEP_MONITOR_INNER
             workflow.checkpoint.current_stage = state.value
             workflow.save_checkpoint()
-            await workflow.rotate_lead_if_needed(
-                supervisor,
-                expected_wait_seconds=float(workflow.checkpoint.next_check_after_seconds or 0.0),
-            )
+            await workflow.rotate_lead_if_needed(supervisor)
             continue
 
         if cid and cid != BASELINE_ID and verdict.rejection_kind == "premise_or_bloat":

@@ -137,13 +137,9 @@ if TYPE_CHECKING:
         summarize_session_agent_conversations,
     )
     from forersi.workflow_runtimes.monitoring.status_header import (
-        build_checker_header as build_checker_telemetry_header,
-    )
-    from forersi.workflow_runtimes.monitoring.status_header import (
-        build_session_overview as build_global_situation_snapshot,
-    )
-    from forersi.workflow_runtimes.monitoring.status_header import (
-        build_status_header as build_zero_prose_telemetry_header,
+        build_checker_header,
+        build_session_overview,
+        build_status_header,
     )
     from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
     from forersi.workflow_runtimes.state_graph import (
@@ -256,10 +252,10 @@ LAZY_EXPORTS = {
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
     "append_working_register_reminder": "forersi.workflow_runtimes.handoffs.register:append_working_register_reminder",
     "build_and_persist_working_register": "forersi.workflow_runtimes.handoffs.register:build_and_persist_working_register",
-    "build_checker_telemetry_header": "forersi.workflow_runtimes.monitoring.status_header:build_checker_header",
-    "build_global_situation_snapshot": "forersi.workflow_runtimes.monitoring.status_header:build_session_overview",
+    "build_checker_header": "forersi.workflow_runtimes.monitoring.status_header:build_checker_header",
     "build_monitored_session_context": "forersi.workflow_runtimes.monitoring.session_monitor:build_monitored_session_context",
-    "build_zero_prose_telemetry_header": "forersi.workflow_runtimes.monitoring.status_header:build_status_header",
+    "build_session_overview": "forersi.workflow_runtimes.monitoring.status_header:build_session_overview",
+    "build_status_header": "forersi.workflow_runtimes.monitoring.status_header:build_status_header",
     "capture_session_snapshot": "forersi.workflow_runtimes.monitoring.session_monitor:capture_session_snapshot",
     "check_workflow_hygiene": "forersi.workflow_runtimes.workflow_check.hygiene:check_workflow_hygiene",
     "collect_session_usage": "forersi.agent_runtimes.usage.summary:collect_session_usage",
@@ -379,10 +375,10 @@ __all__ = [
     "Workgroups",
     "append_working_register_reminder",
     "build_and_persist_working_register",
-    "build_checker_telemetry_header",
-    "build_global_situation_snapshot",
+    "build_checker_header",
     "build_monitored_session_context",
-    "build_zero_prose_telemetry_header",
+    "build_session_overview",
+    "build_status_header",
     "capture_session_snapshot",
     "check_workflow_hygiene",
     "collect_session_usage",

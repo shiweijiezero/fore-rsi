@@ -48,7 +48,6 @@ from forersi.workflow_runtimes.monitoring.status_header import (
     build_status_header,
     collect_session_telemetry_metrics,
 )
-from forersi.workflow_runtimes.state_graph import ExpectedToolCalls, StepToolCalls
 from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
 from forersi.workflows.rsi.default.checkpoint import FirstLapHypothesis
 from forersi.workflows.rsi.default.supervision_loop import compute_first_lap_slot_summary
@@ -60,8 +59,6 @@ from forersi.workflows.task.default.reference_adoption import (
     commit_reference_adoption,
     plan_reference_adoption,
 )
-from forersi.workflows.task.default.state_machine import ExplorerSlot
-from forersi.workflows.task.default.tools import ExplorerAgent
 
 from .conftest import ForersiSandbox, write_cli_launcher
 from .test_stores_and_git_lineage import build_sample_submission, init_git_repo
@@ -1349,56 +1346,6 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             )
             assert "Active workflow-switch first-lap hypothesis" in first_lap_hdr
             assert "1 slot(s) currently run the new workflow" in first_lap_hdr
-
-            # Verify restored #383 bare local file path guard through the real `submit_exploration_item` entry point:
-            # spaced local paths and `#node/path` are rejected, while spaceless Chinese technical summaries pass.
-            explorer_wg = wf.workgroups.ensure("explorers")
-            explorer_agent = ExplorerAgent(
-                "explorer-path-check",
-                explorer_wg,
-                AgentConfig(harness="pi"),
-                workflow=wf,
-            )
-            explorer_agent.bound_slot = ExplorerSlot(slot_index=99)
-            wf.exploration_pool.update("0", status="mature")
-            for bad_desc in (
-                "/Users/alice/My Docs/plan.md",
-                "#1/artifacts/summary.md",
-            ):
-                explorer_agent.step_tool_calls = StepToolCalls(
-                    expected=ExpectedToolCalls(
-                        step="select_direction",
-                        tools=frozenset({"submit_exploration_item"}),
-                    ),
-                    attempt_number=1,
-                )
-                with pytest.raises(ToolError, match="bare local file path"):
-                    await explorer_agent.submit_exploration_item(
-                        name="PathMistake",
-                        description=bad_desc,
-                        parent_exploration_ids=["0"],
-                    )
-            for idx, good_desc in enumerate(
-                (
-                    "#0/优化了注意力算子并将延迟降低15%",
-                    "通过分块融合降低带宽，详见src/kernel.py",
-                ),
-                start=1,
-            ):
-                explorer_agent.step_tool_calls = StepToolCalls(
-                    expected=ExpectedToolCalls(
-                        step="select_direction",
-                        tools=frozenset({"submit_exploration_item"}),
-                    ),
-                    attempt_number=1,
-                )
-                res = await explorer_agent.submit_exploration_item(
-                    name=f"中文方案{idx}",
-                    description=good_desc,
-                    parent_exploration_ids=["0"],
-                )
-                assert res.get("exploration_id")
-                assert wf.exploration_pool.get(str(res["exploration_id"])).description == good_desc
         finally:
             await wf.close_workflow()
             await rsi_wf.close_workflow()

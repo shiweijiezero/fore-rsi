@@ -1721,7 +1721,7 @@ class BaseAgent:
                     latest_prompt_tokens=self.last_observed_prompt_tokens,
                     auto_compact_tokens=self.agent_runtime.effective_auto_compact_tokens(),
                 )
-                if lifecycle.should_rotate:
+                if lifecycle.should_recycle:
                     watermark_wrapup_steered = True
                     wrapup_msg = (
                         "Context window watermark reached after 2 compactions ("
@@ -2695,12 +2695,7 @@ class BaseAgent:
         self.compaction_detected_since_last_step = False
         return was_compacted
 
-    def evaluate_window_lifecycle_decision(
-        self,
-        *,
-        expected_wait_seconds: float = 0.0,
-        at_node_boundary: bool = False,
-    ) -> WindowLifecycleDecision:
+    def evaluate_window_lifecycle_decision(self) -> WindowLifecycleDecision:
         """Evaluate vendor-aware and empirically calibrated KV-cache retention vs. lean recycling."""
         rt = self.agent_runtime
         self.base_workflow.ensure_endpoint_cache_samples_hydrated()
@@ -2714,12 +2709,9 @@ class BaseAgent:
         return evaluate_window_lifecycle(
             profile=rt.vendor_cache_profile(),
             samples=rt.cache_gap_samples(),
-            model=rt.active_model_identifier(),
             latest_prompt_tokens=self.last_observed_prompt_tokens,
             compaction_events=self.observed_compaction_events,
             auto_compact_tokens=rt.effective_auto_compact_tokens(),
-            expected_wait_seconds=expected_wait_seconds,
-            at_node_boundary=at_node_boundary,
         )
 
     def can_retire_if_over_quota(self) -> bool:

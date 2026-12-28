@@ -13,6 +13,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from loguru import logger
+
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
@@ -36,7 +38,7 @@ from forersi.agent_runtimes.session_profiles import (
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import AgentConfig
 from forersi.sessions.location import owns_native_harness_storage
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.handoffs.briefing import check_boundary_rotation_due
 
@@ -196,7 +198,7 @@ def build_live_member_state_entry(
     rotation_due = (not inactive_all) and (
         agent.evaluate_window_lifecycle_decision().should_recycle
         if runtime.operator_chat_owned
-        else (check_boundary_rotation_due(agent, at_node_boundary=True) is not None)
+        else (check_boundary_rotation_due(agent) is not None)
     )
     tracker = agent.active_turn_work
     turn_started = (
@@ -723,53 +725,61 @@ def publish_workflow_agent_states(
     if inactive_all and not members:
         if not states_file.is_file():
             return
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            existing = json.loads(states_file.read_text(encoding="utf-8"))
-            raw_members = existing.get("members") if isinstance(existing, dict) else None
-            if isinstance(raw_members, list) and raw_members:
-                for entry in raw_members:
-                    if isinstance(entry, dict):
-                        if effective_completed:
-                            if entry.get("state") != "failed":
-                                entry["state"] = "retired"
-                        elif entry.get("state") not in PRESERVED_PAUSE_MEMBER_STATES:
-                            entry["state"] = "paused"
-                        if effective_completed:
-                            entry["step"] = None
-                            entry["item_ids"] = []
-                        entry["turn_started_at_seconds"] = None
-                        entry["active_subagents"] = 0
-                        entry["rotation_recommended"] = False
-                        entry_wg = str(entry.get("workgroup") or "")
-                        entry_ag = str(entry.get("agent") or "")
-                        cached_tc = workflow.member_tool_call_counts.get(f"{entry_wg}/{entry_ag}")
-                        raw_tc = entry.get("tool_calls")
-                        if cached_tc is not None:
-                            entry["tool_calls"] = max(0, int(cached_tc))
-                        elif not isinstance(raw_tc, int) or isinstance(raw_tc, bool):
-                            entry["tool_calls"] = 0
-                paused_obj: dict[str, object] = {
-                    "members": raw_members,
-                    "role_activity_kinds": workflow.declared_role_activity_kinds(),
-                }
-                preserved_pools = (
-                    _collect_session_oauth_pools_summary(
-                        workflow.session_directory,
-                        raw_members,
-                    )
-                    if owns_native_harness_storage(workflow.session_directory)
-                    else {}
+        existing = read_json_object(states_file)
+        if not isinstance(existing, dict):
+            return
+        raw_members = existing.get("members")
+        if isinstance(raw_members, list) and raw_members:
+            for entry in raw_members:
+                if isinstance(entry, dict):
+                    if effective_completed:
+                        if entry.get("state") != "failed":
+                            entry["state"] = "retired"
+                    elif entry.get("state") not in PRESERVED_PAUSE_MEMBER_STATES:
+                        entry["state"] = "paused"
+                    if effective_completed:
+                        entry["step"] = None
+                        entry["item_ids"] = []
+                    entry["turn_started_at_seconds"] = None
+                    entry["active_subagents"] = 0
+                    entry["rotation_recommended"] = False
+                    entry_wg = str(entry.get("workgroup") or "")
+                    entry_ag = str(entry.get("agent") or "")
+                    cached_tc = workflow.member_tool_call_counts.get(f"{entry_wg}/{entry_ag}")
+                    raw_tc = entry.get("tool_calls")
+                    if cached_tc is not None:
+                        entry["tool_calls"] = max(0, int(cached_tc))
+                    elif not isinstance(raw_tc, int) or isinstance(raw_tc, bool):
+                        entry["tool_calls"] = 0
+            paused_obj: dict[str, object] = {
+                "members": raw_members,
+                "role_activity_kinds": workflow.declared_role_activity_kinds(),
+            }
+            preserved_pools = (
+                _collect_session_oauth_pools_summary(
+                    workflow.session_directory,
+                    raw_members,
                 )
-                if preserved_pools:
-                    paused_obj["oauth_pools"] = preserved_pools
-                elif isinstance(existing.get("oauth_pools"), dict) and existing["oauth_pools"]:
-                    paused_obj["oauth_pools"] = existing["oauth_pools"]
-                paused_payload = json.dumps(paused_obj, ensure_ascii=False) + "\n"
+                if owns_native_harness_storage(workflow.session_directory)
+                else {}
+            )
+            if preserved_pools:
+                paused_obj["oauth_pools"] = preserved_pools
+            elif isinstance(existing.get("oauth_pools"), dict) and existing["oauth_pools"]:
+                paused_obj["oauth_pools"] = existing["oauth_pools"]
+            paused_payload = json.dumps(paused_obj, ensure_ascii=False) + "\n"
+            try:
                 write_private_text(states_file, paused_payload)
                 st = states_file.stat()
                 workflow.last_published_states_entry = (
                     (st.st_mtime_ns, st.st_size),
                     paused_payload,
+                )
+            except OSError as error:
+                logger.warning(
+                    "Failed to persist paused agent_states snapshot {}: {}",
+                    states_file,
+                    error,
                 )
         return
 
@@ -818,11 +828,12 @@ def publish_workflow_agent_states(
         and workflow.last_published_states_entry == (current_signature, payload)
     ):
         return
-    with suppress(OSError):
-        workflow.runtime_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
         write_private_text(states_file, payload)
         new_st = states_file.stat()
         workflow.last_published_states_entry = ((new_st.st_mtime_ns, new_st.st_size), payload)
+    except OSError as error:
+        logger.warning("Failed to persist agent_states snapshot {}: {}", states_file, error)
 
 
 def _project_team_member_listing(

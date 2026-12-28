@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from loguru import logger
+
 from forersi.agent_runtimes.usage.saved_transcript import (
     collect_seat_lineage_transcripts,
     list_saved_member_transcript_files,
@@ -33,7 +35,7 @@ from forersi.agent_runtimes.usage.transcript_heritage import (
     resolve_logical_seat_identity,
 )
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import replace_path, write_private_text
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -1231,14 +1233,13 @@ def _collect_pool_lineage_context(
 
 
 def _atomic_write_markdown(target: Path, content: str) -> bool:
-    """Atomically write private Markdown `content` to `target` via `<target>.tmp`."""
-    with suppress(OSError):
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tmp_path = target.with_suffix(".md.tmp")
-        write_private_text(tmp_path, content)
-        replace_path(tmp_path, target)
-        return True
-    return False
+    """Atomically write private Markdown `content` to `target`, logging loudly on I/O failure."""
+    try:
+        write_private_text(target, content)
+    except OSError as error:
+        logger.warning("Failed to persist seat heritage markdown {}: {}", target, error)
+        return False
+    return True
 
 
 def _extract_final_shift_entry(
