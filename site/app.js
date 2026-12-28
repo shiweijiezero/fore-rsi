@@ -851,7 +851,7 @@
 
     const groups = [
       ["global", [["coordinator", true, "gemini-4-carbon"]]],
-      ["explorers", [["explorer-1", true, "#209"], ["explorer-2", true, "#69"], ["explorer-3", t < 15.8, t < 11.0 ? "#181" : "#73"], ["explorer-4", t > 15.2, "#81"]]],
+      ["explorers", [["explorer-1", true, "#209"], ["explorer-2", true, "#69"], ["explorer-3", true, t < 11.0 ? "#181" : "#73"], ["explorer-4", t > 15.2, "#81"]]],
       ["checkers", [["checker-1", true, "review"]]],
       ["experimenters", [["experimenter-1", true, "slot-0"], ["experimenter-2", true, "slot-1"]]],
       ["watchdogs", [["watchdog-1", t > 10.0, t > 15.5 ? "2 rev" : "1 rev"]]],
@@ -931,9 +931,10 @@
       }
 
       const activeLowerIdx = isTeam ? 2 : 0;
-      const visibleNodeLabel = t < 12.2
-        ? (lang === "zh" ? "节点 #0" : "Node #0")
-        : (t < 15.8 ? (lang === "zh" ? "节点 #209" : "Node #209") : W.dTabs[1]);
+      const nodePrefix = lang === "zh" ? "节点 " : "Node ";
+      const visibleNodeLabel = t < 8.2
+        ? nodePrefix + "#0"
+        : (t < 11.4 ? nodePrefix + "#209" : (t < 15.8 ? nodePrefix + "#73" : W.dTabs[1]));
       const dTabsSynced = [
         ["overview", W.dTabs[0]],
         ["node", visibleNodeLabel],

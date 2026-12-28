@@ -320,25 +320,31 @@
       <text x="720" y="574" class="mono" font-size="11.3" font-weight="400" fill="#475569">1818.70 tok/s</text>
       <text x="904" y="574" class="mono" font-size="11.3" font-weight="500" fill="#334155">TPOT 14.95 ms</text>
       <text x="1084" y="574" class="mono" font-size="11.3" font-weight="600" fill="#15803d">29/30</text>
-      <text x="238" y="601" class="mono" font-size="11.3" fill="#0f172a">#184 WY6 + 全 FFN + 四网卡</text>
+      <text x="238" y="601" class="mono" font-size="11.3" fill="#0f172a">#209 MX1 岛分片 + int64</text>
       <text x="458" y="601" class="sans" font-size="11.3" font-weight="600" fill="#15803d">已成熟</text>
-      <text x="536" y="601" class="mono" font-size="11.3" font-weight="600" fill="#15803d">5770.30 (+58.8%)</text>
-      <text x="720" y="601" class="mono" font-size="11.3" font-weight="600" fill="#15803d">2278.26 (+25.3%)</text>
-      <text x="904" y="601" class="mono" font-size="11.3" font-weight="500" fill="#334155">四网卡 +5.1%</text>
+      <text x="536" y="601" class="mono" font-size="11.3" font-weight="600" fill="#15803d">6006.12 (+65.3%)</text>
+      <text x="720" y="601" class="mono" font-size="11.3" font-weight="600" fill="#15803d">2555.97 (+40.5%)</text>
+      <text x="904" y="601" class="mono" font-size="11.3" font-weight="500" fill="#334155">—</text>
       <text x="1084" y="601" class="mono" font-size="11.3" font-weight="600" fill="#15803d">29/30</text>
-      <text x="238" y="628" class="mono" font-size="11.3" fill="#0f172a">#69 无损双流即时门铃</text>
+      <text x="238" y="628" class="mono" font-size="11.3" fill="#0f172a">#73 POST_REPLAY 双缓冲</text>
       <text x="458" y="628" class="sans" font-size="11.3" font-weight="600" fill="#15803d">已成熟</text>
-      <text x="536" y="628" class="mono" font-size="11.3" font-weight="600" fill="#15803d">6417.00 (+76.6%)</text>
-      <text x="720" y="628" class="mono" font-size="11.3" font-weight="600" fill="#15803d">3052.80 (+67.9%)</text>
-      <text x="904" y="628" class="mono" font-size="11.3" font-weight="500" fill="#334155">TPOT 8.96 ms</text>
+      <text x="536" y="628" class="mono" font-size="11.3" font-weight="600" fill="#15803d">6446.34 (+77.4%)</text>
+      <text x="720" y="628" class="mono" font-size="11.3" font-weight="600" fill="#15803d">3024.81 (+66.3%)</text>
+      <text x="904" y="628" class="mono" font-size="11.3" font-weight="500" fill="#334155">TTFT 4905.9 ms</text>
       <text x="1084" y="628" class="mono" font-size="11.3" font-weight="600" fill="#15803d">29/30</text>
-      <rect x="232" y="640" width="988" height="23" rx="4" fill="#f0fdf4"/>
-      <text x="238" y="655" class="mono" font-size="11.3" fill="#0f172a">#81 统一合流主干 (#69+#73)</text>
+      <text x="238" y="655" class="mono" font-size="11.3" fill="#0f172a">#69 无损双流即时门铃</text>
       <text x="458" y="655" class="sans" font-size="11.3" font-weight="600" fill="#15803d">已成熟</text>
-      <text x="536" y="655" class="mono" font-size="11.3" font-weight="600" fill="#15803d">6465.21 (+77.9%)</text>
-      <text x="720" y="655" class="mono" font-size="11.3" font-weight="600" fill="#15803d">3046.75 (+67.5%)</text>
-      <text x="904" y="655" class="mono" font-size="11.3" font-weight="500" fill="#334155">TPOT 8.95 ms</text>
+      <text x="536" y="655" class="mono" font-size="11.3" font-weight="600" fill="#15803d">6417.00 (+76.6%)</text>
+      <text x="720" y="655" class="mono" font-size="11.3" font-weight="600" fill="#15803d">3052.80 (+67.9%)</text>
+      <text x="904" y="655" class="mono" font-size="11.3" font-weight="500" fill="#334155">TPOT 8.96 ms</text>
       <text x="1084" y="655" class="mono" font-size="11.3" font-weight="600" fill="#15803d">29/30</text>
+      <rect x="232" y="667" width="988" height="23" rx="4" fill="#f0fdf4"/>
+      <text x="238" y="682" class="mono" font-size="11.3" fill="#0f172a">#81 统一合流主干 (#69+#73)</text>
+      <text x="458" y="682" class="sans" font-size="11.3" font-weight="600" fill="#15803d">已成熟</text>
+      <text x="536" y="682" class="mono" font-size="11.3" font-weight="600" fill="#15803d">6465.21 (+77.9%)</text>
+      <text x="720" y="682" class="mono" font-size="11.3" font-weight="600" fill="#15803d">3046.75 (+67.5%)</text>
+      <text x="904" y="682" class="mono" font-size="11.3" font-weight="500" fill="#334155">TPOT 8.95 ms</text>
+      <text x="1084" y="682" class="mono" font-size="11.3" font-weight="600" fill="#15803d">29/30</text>
     </g>
 
     <!-- Frame 3: Agent Team + Knowledge -->
