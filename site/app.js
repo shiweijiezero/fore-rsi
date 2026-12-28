@@ -851,7 +851,7 @@
 
     const groups = [
       ["global", [["coordinator", true, "gpt-5.4"]]],
-      ["explorers", [["explorer-1", true, t < 11.5 ? "#184" : "#209"], ["explorer-2", true, "#69"], ["explorer-3", t < 11.0, "#181"], ["explorer-4", t > 15.2, "#73"]]],
+      ["explorers", [["explorer-1", true, t < 11.5 ? "#184" : "#209"], ["explorer-2", true, "#69"], ["explorer-3", t < 11.0, "#181"], ["explorer-4", t > 15.2, "#81"]]],
       ["checkers", [["checker-1", true, "review"]]],
       ["experimenters", [["experimenter-1", true, "slot-0"], ["experimenter-2", true, "slot-1"]]],
       ["watchdogs", [["watchdog-1", t > 10.0, t > 15.5 ? "2 rev" : "1 rev"]]],
@@ -997,7 +997,7 @@
           { idx: 2, nid: "181", x: 272, y: 134, w: 226, h: 76, kind: "retired", t0: 8.6,  lane: 1 },
           { idx: 4, nid: "209", x: 536, y: 44,  w: 226, h: 76, kind: "mature",  t0: 11.4, lane: 0 },
           { idx: 3, nid: "69",  x: 536, y: 224, w: 226, h: 76, kind: t < 15.8 ? "active" : "mature", t0: 12.2, lane: 1 },
-          { idx: 5, nid: "73",  x: 794, y: 132, w: 210, h: 78, kind: "win",     t0: 15.8, lane: 0 },
+          { idx: 5, nid: "81",  x: 794, y: 132, w: 210, h: 78, kind: "win",     t0: 15.8, lane: 0 },
         ];
 
         if (narrow) {
@@ -1022,8 +1022,8 @@
             { fromId: "0",   toId: "181", color: "#94a3b8", dashed: true,  isSynthesis: false, opacity: easeOut((t - N[2].t0) / 0.45) },
             { fromId: "184", toId: "209", color: "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[3].t0) / 0.45) },
             { fromId: "184", toId: "69",  color: t < 15.8 ? "#1668dc" : "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[4].t0) / 0.45) },
-            { fromId: "209", toId: "73",  color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[5].t0) / 0.45) },
-            { fromId: "69",  toId: "73",  color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[5].t0) / 0.45) },
+            { fromId: "209", toId: "81",  color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[5].t0) / 0.45) },
+            { fromId: "69",  toId: "81",  color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[5].t0) / 0.45) },
           ];
           const nd = renderNarrowDagSvg(visNodes, visEdges, wds, null, "wt");
           out = nd.svg; svgW = nd.w; svgH = nd.h;

@@ -59,13 +59,13 @@ window.FORERSI_SITE_COPY = {
       "Isolated Git worktrees, read-only evaluator harnesses, and cross-family blind reviews ensure every promoted speedup holds on cold starts.",
     tr1Tag: "SGLang / GLM-5.3-Flash (24×C500X 1P2D)",
     tr1Title: "1P2D serving",
-    tr1Delta: "+77.4%",
-    tr1Sub: "3633.5 to 6446.3 tok/s",
+    tr1Delta: "+77.9%",
+    tr1Sub: "3633.5 to 6465.2 tok/s",
     tr1B0: "#0 W8A8 + CP8 + NextN",
     tr1B1: "#184 WY6 + 45-FFN + 4-NIC",
     tr1B2: "#209 MX1 island + int64",
-    tr1B3: "#73 POST_REPLAY (c=128)",
-    tr1Note: "c=32 #69: 3052.8 tok/s (+67.9%, TPOT 8.96ms)",
+    tr1B3: "#81 Merged trunk (c=128)",
+    tr1Note: "c=32 #69: 3052.8 (+67.9%, 8.96ms) | GSM8K 29/30",
     tr1Link: "Attribution & guards",
     trqTag: "Kaggle / Google Quantum AI",
     trqTitle: "Quantum compilation",
@@ -103,9 +103,10 @@ window.FORERSI_SITE_COPY = {
     d5Title: "Knowledge Packages",
     d5Desc: "53 nine-section cards & runnable probes across 4 domains.",
     qCpu: "House Prices (CPU)",
-    qInf: "SGLang Inference",
+    qRepo: "Own Repo",
+    qInf: "SGLang",
     qRsi: "Workflow RSI",
-    qSess: "SSH & Migration",
+    qSess: "SSH & Resume",
     footTagline:
       "Recursive self-improvement framework for agent teams.",
     footColArch: "Overview",
@@ -139,17 +140,28 @@ window.FORERSI_SITE_COPY = {
     },
     snippets: {
       cpu: {
-        summary: "Run the bundled CPU dataset directly with task-default (omit --workflow for default rsi-default supervision):",
+        summary: "Run the bundled CPU starter from any directory with default rsi-default (add --workflow task-default for 10-minute single-layer mode):",
         code:
-`# Built-in CPU dataset (no GPU/signup)
+`# Built-in CPU dataset (no GPU or signup; default rsi-default)
+forersi --session house-prices --task house-prices-cpu
+
+# Or pass --workflow task-default for a 10-minute single-layer run
 forersi --session house-prices \\
   --workflow task-default \\
   --task house-prices-cpu`,
       },
-      inference: {
-        summary: "Launch an SGLang throughput & P95 interactivity optimization session on GPU:",
+      repo: {
+        summary: "Launch directly inside your own Git repo with interactive planning and parallel branches (omit --task; switch --harness to codex, pi, or agy):",
         code:
-`# Co-optimize BF16 throughput & P95 interactivity across c1 and c16
+`# Run inside any Git repository without writing a task file first
+forersi --session my-task --harness claude
+
+# Or switch backend: --harness codex | pi | agy`,
+      },
+      inference: {
+        summary: "Launch an SGLang output throughput and TPOT optimization session on GPU:",
+        code:
+`# Co-optimize BF16 output throughput and mean TPOT across c1 and c16
 forersi --session sglang-throughput \\
   --workflow task-inference \\
   --model gpt-5.4 \\
@@ -233,13 +245,13 @@ forersi stop --session sglang-throughput`,
       "隔离 Git 工作树、只读评测锁与跨模型家族零上下文盲审，确保每一项晋升收益都在冷启动满量压测下成立。",
     tr1Tag: "SGLang / GLM-5.3-Flash (沐曦 24×C500X 1P2D)",
     tr1Title: "1P2D 推理吞吐",
-    tr1Delta: "+77.4%",
-    tr1Sub: "3633.5 至 6446.3 tok/s",
+    tr1Delta: "+77.9%",
+    tr1Sub: "3633.5 至 6465.2 tok/s",
     tr1B0: "#0 W8A8 + CP8 + NextN 强基线",
     tr1B1: "#184 WY6 + 全 FFN + 四网卡",
     tr1B2: "#209 MX1 头岛 + int64",
-    tr1B3: "#73 POST_REPLAY (c=128)",
-    tr1Note: "c=32 #69：3052.8 tok/s（+67.9%，TPOT 8.96ms）",
+    tr1B3: "#81 统一合流主干 (c=128)",
+    tr1Note: "c=32 #69：3052.8 (+67.9%, 8.96ms)，GSM8K 29/30 持平",
     tr1Link: "归因与防作弊护栏",
     trqTag: "Kaggle / Google Quantum AI",
     trqTitle: "容错量子电路编译",
@@ -276,10 +288,11 @@ forersi stop --session sglang-throughput`,
     d4Desc: "本地 CPU 建模、SGLang 推理优化与工作流演进。",
     d5Title: "知识包目录",
     d5Desc: "四大领域 53 篇九小节知识卡与可运行验证探针。",
-    qCpu: "本地 CPU 房价预测",
-    qInf: "SGLang 推理优化",
+    qCpu: "CPU 房价预测",
+    qRepo: "自有仓库直跑",
+    qInf: "SGLang 推理",
     qRsi: "工作流演进",
-    qSess: "SSH 与跨机迁移",
+    qSess: "SSH 与迁移",
     footTagline:
       "面向 Agent 团队的递归自我改进框架。",
     footColArch: "页面概览",
@@ -313,17 +326,28 @@ forersi stop --session sglang-throughput`,
     },
     snippets: {
       cpu: {
-        summary: "用 task-default 单层直跑内置 Ames 数据集（省略 --workflow 则启用默认 rsi-default 外层监督）：",
+        summary: "在任意目录直接启动内置 CPU 房价示例，默认走双层 rsi-default（加 --workflow task-default 可跑 10 分钟单层直跑模式）：",
         code:
-`# 内置 CPU 数据集，免 GPU 与注册
+`# 内置 CPU 数据集，免 GPU 与注册（默认 rsi-default）
+forersi --session house-prices --task house-prices-cpu_zh
+
+# 或加 --workflow task-default 跑 10 分钟单层直跑模式
 forersi --session house-prices \\
   --workflow task-default \\
   --task house-prices-cpu_zh`,
       },
-      inference: {
-        summary: "在 GPU 环境启动 SGLang 推理吞吐与流式尾延迟优化工作流：",
+      repo: {
+        summary: "在任意自有 Git 仓库省略 --task 直接对话规划并并行演进（可切换 --harness 为 codex / pi / agy）：",
         code:
-`# 协同优化并发 1 与并发 16 下的 BF16 吞吐量与 P95 交互速度
+`# 进入你的项目目录后直接启动，无需先写任务文件
+forersi --session my-task --harness claude
+
+# 可按需切换后端：--harness codex | pi | agy`,
+      },
+      inference: {
+        summary: "在 GPU 环境启动 SGLang 输出吞吐与每词元延迟（TPOT）优化工作流：",
+        code:
+`# 协同优化并发 1 与并发 16 下的 BF16 输出吞吐与平均 TPOT
 forersi --session sglang-throughput \\
   --workflow task-inference \\
   --model gpt-5.4 \\
@@ -372,28 +396,28 @@ window.FORERSI_WALKTHROUGH = {
     tabExp: "Exploration graph",
     tabCurve: "Progress curve",
     tabTeam: "Agent team",
-    dTabs: ["Overview", "Node #73", "Knowledge (3)", "Cost & usage"],
-    mhA: ["✓ 1 Mature", "● 3 Experimenting", "○ 0 Not adopted", "24×C500X 1P2D / --hot-hook 0 / 1792 reqs"],
-    mhB: ["✓ 18 Mature", "● 1 Experimenting", "○ 1 Retired", "24×C500X 1P2D / GSM8K 100% / KL PASS"],
+    dTabs: ["Overview", "Node #81", "Knowledge (3)", "Cost & usage"],
+    mhA: ["✓ 1 Mature", "● 3 Experimenting", "○ 0 Not adopted", "24×C500X 1P2D / 61.9h / 1792 reqs"],
+    mhB: ["✓ 18 Mature", "● 1 Experimenting", "○ 1 Retired", "24×C500X 1P2D / GSM8K 29/30 parity / KL PASS"],
     mhC: ["✓ 24 Mature", "● 1 Experimenting", "○ 1 Retired", "24×C500X 1P2D / 0 cheated nodes"],
     wd1: "◈ Watchdog #1 / Roofline & NIC check",
-    wd2: "◈ Watchdog #2 / Cold-start parity audit",
+    wd2: "◈ Watchdog #2 / Parity & diff review",
     nodes: [
       ["#0 Production baseline", "W8A8 + CP8 + NextN 4.78", "✓ c128 3633.5 tok/s"],
       ["#184 WY6 + 45-FFN + 4-NIC", "explorer-1 / full-stack", "✓ c128 5770.3 (+58.8%)"],
       ["#181 Cross-expert atomics", "explorer-3 / L2 contention", "○ 4.97× slower (retired)"],
       ["#69 Dual-stream doorbell", "explorer-2 / zero KL drift", "✓ c32 3052.8 (+67.9%)"],
       ["#209 MX1 island + int64", "explorer-1 / 4-GPU head", "✓ c128 6006.1 (+65.3%)"],
-      ["#73 POST_REPLAY trunk", "explorer-4 / double-buf", "✓ c128 6446.3 (+77.4%)"],
+      ["#81 Merged trunk (#69+#73)", "explorer-4 / bucket gate", "✓ c128 6465.2 (+77.9%)"],
     ],
-    goal: "Goal: Optimize GLM-5.3-Flash-W8A8 + NextN on 24x MetaX C500X (1P2D SGLang) under clean --hot-hook 0 cold starts, 1792 full ShareGPT requests (#cached-token=0), dual-state KL, and GSM8K 100%.",
-    cols: ["Node", "Status", "c=128 tok/s ↑", "c=32 tok/s ↑", "Key latency", "Parity"],
+    goal: "Goal: Optimize GLM-5.3-Flash-W8A8 + NextN on 24x MetaX C500X (1P2D SGLang) across 1,792 full ShareGPT requests (#cached-token=0), dual-state KL, and GSM8K 29/30 parity.",
+    cols: ["Node", "Status", "c=128 tok/s ↑", "c=32 tok/s ↑", "Key latency", "GSM8K"],
     rows: [
-      ["#0 Production baseline", "Mature", "3633.5", "1818.7", "TPOT 14.95 ms", "PASS", 5.6],
-      ["#184 WY6 + 45-FFN + 4-NIC", "Mature", "5770.3 (+58.8%)", "—", "—", "PASS", 8.2],
-      ["#209 MX1 island + int64", "Mature", "6006.1 (+65.3%)", "2556.0 (+40.5%)", "—", "PASS", 11.6],
-      ["#69 Dual-stream doorbell", "Mature", "—", "3052.8 (+67.9%)", "TPOT 8.96 ms", "PASS", 12.6],
-      ["#73 POST_REPLAY trunk", "Mature", "6446.3 (+77.4%)", "—", "TTFT 4905.9 ms", "PASS", 15.8],
+      ["#0 Production baseline", "Mature", "3633.5", "1818.7", "TPOT 14.95 ms", "29/30", 5.6],
+      ["#184 WY6 + 45-FFN + 4-NIC", "Mature", "5770.3 (+58.8%)", "2278.3 (+25.3%)", "4-NIC +5.1%", "29/30", 8.2],
+      ["#209 MX1 island + int64", "Mature", "6006.1 (+65.3%)", "2556.0 (+40.5%)", "—", "29/30", 11.6],
+      ["#69 Dual-stream doorbell", "Mature", "6417.0 (+76.6%)", "3052.8 (+67.9%)", "TPOT 8.96 ms", "29/30", 12.6],
+      ["#81 Merged trunk (#69+#73)", "Mature", "6465.2 (+77.9%)", "3046.8 (+67.5%)", "TPOT 8.95 ms", "29/30", 15.8],
     ],
     tCols: ["Control & oversight", "Explorers", "Experimenters"],
     team: [
@@ -403,14 +427,14 @@ window.FORERSI_WALKTHROUGH = {
       ["✓ knowledge-1", "gpt-5.4", "Curated 19 inference cards & verify probes", "#52b788"],
       ["✓ explorer-1", "gpt-5.4", "64-lane WY6 & 4-GPU MX1 island shard", "#52b788"],
       ["✓ explorer-2", "gpt-5.4", "Dual-stream doorbell (#69, TPOT 8.96 ms)", "#52b788"],
-      ["✓ explorer-4", "gemini-4-neon (high)", "POST_REPLAY double-buffer trunk (#73)", "#52b788"],
-      ["● experimenter-1", "24×C500X 1P2D", "Cold-start --hot-hook 0 (1792 reqs)", "#60a5fa"],
-      ["✓ experimenter-2", "1-GPU probe", "Dual-state KL & GSM8K 100% parity", "#52b788"],
+      ["✓ explorer-4", "gemini-4-neon (high)", "Merged #69+#73 trunk (#81, +77.9%)", "#52b788"],
+      ["● experimenter-1", "24×C500X 1P2D", "Full 1,792 ShareGPT (#cached-token=0)", "#60a5fa"],
+      ["✓ experimenter-2", "1-GPU probe", "Dual-state KL & GSM8K 29/30 parity", "#52b788"],
     ],
     kb: [
       ["inference/attention-state/chunked-linear-attention-and-hybrid-prefix-checkpoints.md", "64-lane WY6 parallel KDA verify with zero register spill and explicit BF16 state-pool boundary notes."],
       ["inference/disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff.md", "PCIe-root-aligned 4-NIC Mooncake striping adds +279.8 tok/s (+5.10%) in matched-code 1-NIC vs 4-NIC ablation."],
-      ["inference/measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md", "Cold-start --hot-hook 0, --disable-radix-cache (#cached-token=0), KL, GSM8K 100%, and retokenized parity block reward hacking."],
+      ["inference/measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md", "Disabled prefix cache (#cached-token=0), dual-state KL, GSM8K 29/30 parity, and retokenized checks block reward hacking."],
     ],
   },
   zh: {
@@ -422,34 +446,34 @@ window.FORERSI_WALKTHROUGH = {
     cmd: "forersi --session muxi-1p2d-glm53 \\\n  --workflow task-inference \\\n  --knowledge general --knowledge inference \\\n  --task tasks/inference/sglang-throughput_zh.md",
     logs: [
       "✓ 已挂载 knowledge/{general,inference}（37 篇知识卡与探针）及只读评测锁",
-      "✓ 冷启动强基线 #0：c=32 1818.7 / c=64 2978.6 / c=128 3633.5 tok/s（W8A8 + CP8 + NextN）",
-      "✓ --hot-hook 0 满量冷启动压测就绪（1792 请求，#cached-token=0），打开工作进展…",
+      "✓ 强基线 #0：c=32 1818.7 / c=64 2978.6 / c=128 3633.5 tok/s（GSM8K 29/30 = 96.67%）",
+      "✓ 1,792 条 ShareGPT 满量压测就绪（#cached-token=0），打开工作进展…",
     ],
     tabExp: "探索图",
     tabCurve: "进展曲线",
     tabTeam: "Agent 团队",
-    dTabs: ["概览", "节点 #73", "知识 (3)", "成本与用量"],
-    mhA: ["✓ 1 已成熟", "● 3 实验中", "○ 0 未采纳", "24×C500X 1P2D / --hot-hook 0 / 1792 请求"],
-    mhB: ["✓ 18 已成熟", "● 1 实验中", "○ 1 已证伪", "24×C500X 1P2D / GSM8K 100% / KL 通过"],
+    dTabs: ["概览", "节点 #81", "知识 (3)", "成本与用量"],
+    mhA: ["✓ 1 已成熟", "● 3 实验中", "○ 0 未采纳", "24×C500X 1P2D / 61.9h / 1792 请求"],
+    mhB: ["✓ 18 已成熟", "● 1 实验中", "○ 1 已证伪", "24×C500X 1P2D / GSM8K 29/30 持平 / KL 通过"],
     mhC: ["✓ 24 已成熟", "● 1 实验中", "○ 1 已证伪", "24×C500X 1P2D / 作弊节点 0 个"],
     wd1: "◈ 巡查报告 #1 / Roofline 与网卡对账",
-    wd2: "◈ 巡查报告 #2 / 冷启动一致性复核",
+    wd2: "◈ 巡查报告 #2 / 精度持平与差异复核",
     nodes: [
       ["#0 原版生产强基线", "W8A8 + CP8 + NextN 4.78", "✓ c128 3633.5 tok/s"],
       ["#184 WY6 + 全 FFN + 四网卡", "explorer-1 / 全栈合流", "✓ c128 5770.3 (+58.8%)"],
       ["#181 跨专家 L2 原子加", "explorer-3 / 原子冲突墙", "○ 反慢 4.97×（已证伪）"],
       ["#69 无损双流即时门铃", "explorer-2 / KL 零漂移", "✓ c32 3052.8 (+67.9%)"],
       ["#209 MX1 岛分片 + int64", "explorer-1 / 四卡词头", "✓ c128 6006.1 (+65.3%)"],
-      ["#73 POST_REPLAY 双缓冲", "explorer-4 / 去同步主干", "✓ c128 6446.3 (+77.4%)"],
+      ["#81 统一合流主干 (#69+#73)", "explorer-4 / 满桶预填栅栏", "✓ c128 6465.2 (+77.9%)"],
     ],
-    goal: "优化目标：在沐曦 24×C500X 1P2D（SGLang）上提升 GLM-5.3-Flash-W8A8 + NextN 端到端吞吐，严守 --hot-hook 0 冷启动、1792 条满请求（#cached-token=0）、双态 KL 与 GSM8K 100%。",
-    cols: ["节点", "状态", "c=128 吞吐 ↑", "c=32 吞吐 ↑", "关键延迟", "一致性"],
+    goal: "优化目标：在沐曦 24×C500X 1P2D（SGLang）上提升 GLM-5.3-Flash-W8A8 + NextN 端到端吞吐，严守 1,792 条满请求（#cached-token=0）、双态 KL 与 GSM8K 29/30 持平。",
+    cols: ["节点", "状态", "c=128 吞吐 ↑", "c=32 吞吐 ↑", "关键延迟", "GSM8K"],
     rows: [
-      ["#0 原版生产强基线", "已成熟", "3633.5", "1818.7", "TPOT 14.95 ms", "通过", 5.6],
-      ["#184 WY6 + 全 FFN + 四网卡", "已成熟", "5770.3 (+58.8%)", "—", "—", "通过", 8.2],
-      ["#209 MX1 岛分片 + int64", "已成熟", "6006.1 (+65.3%)", "2556.0 (+40.5%)", "—", "通过", 11.6],
-      ["#69 无损双流即时门铃", "已成熟", "—", "3052.8 (+67.9%)", "TPOT 8.96 ms", "通过", 12.6],
-      ["#73 POST_REPLAY 双缓冲", "已成熟", "6446.3 (+77.4%)", "—", "TTFT 4905.9 ms", "通过", 15.8],
+      ["#0 原版生产强基线", "已成熟", "3633.5", "1818.7", "TPOT 14.95 ms", "29/30", 5.6],
+      ["#184 WY6 + 全 FFN + 四网卡", "已成熟", "5770.3 (+58.8%)", "2278.3 (+25.3%)", "四网卡 +5.1%", "29/30", 8.2],
+      ["#209 MX1 岛分片 + int64", "已成熟", "6006.1 (+65.3%)", "2556.0 (+40.5%)", "—", "29/30", 11.6],
+      ["#69 无损双流即时门铃", "已成熟", "6417.0 (+76.6%)", "3052.8 (+67.9%)", "TPOT 8.96 ms", "29/30", 12.6],
+      ["#81 统一合流主干 (#69+#73)", "已成熟", "6465.2 (+77.9%)", "3046.8 (+67.5%)", "TPOT 8.95 ms", "29/30", 15.8],
     ],
     tCols: ["全局与巡检", "探索池", "实验池"],
     team: [
@@ -459,14 +483,14 @@ window.FORERSI_WALKTHROUGH = {
       ["✓ knowledge-1", "gpt-5.4", "提炼 19 篇推理知识卡与可运行探针", "#52b788"],
       ["✓ explorer-1", "gpt-5.4", "64 通道 WY6 与四卡 MX1 头岛分片", "#52b788"],
       ["✓ explorer-2", "gpt-5.4", "无损双流即时门铃（#69，TPOT 8.96 ms）", "#52b788"],
-      ["✓ explorer-4", "gemini-4-neon (high)", "POST_REPLAY 双缓冲去同步主干（#73）", "#52b788"],
-      ["● experimenter-1", "24×C500X 1P2D", "无热钩子 --hot-hook 0 满量压测", "#60a5fa"],
-      ["✓ experimenter-2", "单卡探针", "双态 KL 散度与 GSM8K 100% 校验", "#52b788"],
+      ["✓ explorer-4", "gemini-4-neon (high)", "合流 #69 与 #73 主干（#81，+77.9%）", "#52b788"],
+      ["● experimenter-1", "24×C500X 1P2D", "1,792 条完整 ShareGPT（#cached-token=0）", "#60a5fa"],
+      ["✓ experimenter-2", "单卡探针", "双态 KL 散度与 GSM8K 29/30 持平复核", "#52b788"],
     ],
     kb: [
       ["inference/attention-state/chunked-linear-attention-and-hybrid-prefix-checkpoints.md", "适配 64 通道波前与零寄存器溢出的 WY6 并行 KDA 验证核，并明示 BF16 循环状态池精度边界。"],
       ["inference/disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff.md", "双 PCIe 根亲和四网卡 Mooncake 条带化，同代码单网卡对照证实 c=128 净增 +279.8 tok/s（+5.10%）。"],
-      ["inference/measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md", "冷启动 --hot-hook 0、关闭前缀缓存（#cached-token=0）、双态 KL、GSM8K 100% 与重分词校验封死作弊。"],
+      ["inference/measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md", "关闭前缀缓存（#cached-token=0）、双态 KL、GSM8K 29/30 持平与重分词校验封死作弊。"],
     ],
   },
 };
@@ -491,28 +515,28 @@ window.FORERSI_SCENARIOS = [
       en: {
         cmd: "forersi --session muxi-1p2d-glm53 \\\n  --workflow task-inference \\\n  --knowledge general --knowledge inference \\\n  --task tasks/inference/sglang-throughput.md",
         logs: [
-          "✓ Cold-start #0 strong baseline: c=32 1818.70 / c=64 2978.59 / c=128 3633.46 tok/s (W8A8 + CP8 + NextN)",
+          "✓ Cold-start #0 baseline: c=32 1818.70 / c=64 2978.59 / c=128 3633.46 tok/s, GSM8K 29/30 = 96.67%",
           "✓ Node #69 (dual-stream doorbell, k3_kl_max=3.350301 zero drift): c=32 3052.80 tok/s (+67.85%), TPOT 8.96 ms",
-          "✓ Node #73 (POST_REPLAY double-buffer): c=128 6446.34 tok/s (+77.42%), 1792/1792 #cached-token=0, GSM8K 100%",
+          "✓ Node #81 (merged #69+#73 trunk): c=128 6465.21 tok/s (+77.94%), 1792/1792 #cached-token=0, GSM8K 29/30 parity",
         ],
       },
       zh: {
         cmd: "forersi --session muxi-1p2d-glm53 \\\n  --workflow task-inference \\\n  --knowledge general --knowledge inference \\\n  --task tasks/inference/sglang-throughput_zh.md",
         logs: [
-          "✓ 冷启动强基线 #0：c=32 1818.70 / c=64 2978.59 / c=128 3633.46 tok/s（W8A8 + CP8 + NextN）",
+          "✓ 强基线 #0：c=32 1818.70 / c=64 2978.59 / c=128 3633.46 tok/s，GSM8K 29/30 = 96.67%",
           "✓ 节点 #69（无损双流即时门铃，k3_kl_max=3.350301 零漂移）：c=32 3052.80 tok/s（+67.85%），TPOT 8.96 ms",
-          "✓ 节点 #73（POST_REPLAY 双缓冲去同步）：c=128 6446.34 tok/s（+77.42%），1792/1792 #cached-token=0，GSM8K 100%",
+          "✓ 节点 #81（合流 #69+#73 主干）：c=128 6465.21 tok/s（+77.94%），1792/1792 #cached-token=0，GSM8K 29/30 持平",
         ],
       },
     },
-    defaultNode: "73",
+    defaultNode: "81",
     goal: {
-      en: "Goal: Optimize GLM-5.3-Flash-W8A8 + NextN (1P2D SGLang on 24x MetaX C500X) across c=32/64/128 under cold-start --hot-hook 0, 1792 ShareGPT requests (#cached-token=0), dual-state KL, and GSM8K 100%.",
-      zh: "优化目标：在沐曦 24×C500X（1P2D SGLang）上提升 GLM-5.3-Flash-W8A8 + NextN 三档并发吞吐，严守无热钩子冷启动、1792 条满请求（#cached-token=0）、双态 KL 与 GSM8K 100%。",
+      en: "Goal: Optimize GLM-5.3-Flash-W8A8 + NextN (1P2D SGLang on 24x MetaX C500X) across c=32/64/128 on 1,792 ShareGPT requests (#cached-token=0), dual-state KL, and GSM8K 29/30 parity.",
+      zh: "优化目标：在沐曦 24×C500X（1P2D SGLang）上提升 GLM-5.3-Flash-W8A8 + NextN 三档并发吞吐，严守 1,792 条满请求（#cached-token=0）、双态 KL 与 GSM8K 29/30 持平。",
     },
     sidebar: [
       ["global", [["coordinator", false, "gpt-5.4"]]],
-      ["explorers", [["explorer-1", false, "#209"], ["explorer-2", false, "#69"], ["explorer-3", false, "#181"], ["explorer-4", false, "#73"]]],
+      ["explorers", [["explorer-1", false, "#209"], ["explorer-2", false, "#69"], ["explorer-3", false, "#181"], ["explorer-4", false, "#81"]]],
       ["checkers", [["checker-1", false, "review"]]],
       ["experimenters", [["experimenter-1", false, "slot-0"], ["experimenter-2", false, "slot-1"]]],
       ["watchdogs", [["watchdog-1", false, "2 rev"]]],
@@ -532,11 +556,11 @@ window.FORERSI_SCENARIOS = [
       c1: [
         ["✓ explorer-1", "gpt-5.4", { en: "WY6 KDA & 4-GPU MX1 island (#209)", zh: "WY6 核与四卡 MX1 头岛 (#209)" }, "#1f6f43"],
         ["✓ explorer-2", "gpt-5.4", { en: "Dual-stream doorbell (#69, c32 +67.9%)", zh: "无损双流门铃 (#69, c32 +67.9%)" }, "#1f6f43"],
-        ["✓ explorer-4", "gemini-4-neon (high)", { en: "POST_REPLAY trunk (#73, c128 +77.4%)", zh: "POST_REPLAY 主干 (#73, c128 +77.4%)" }, "#1f6f43"],
+        ["✓ explorer-4", "gemini-4-neon (high)", { en: "Merged #69+#73 trunk (#81, c128 +77.9%)", zh: "合流 #69+#73 主干 (#81, c128 +77.9%)" }, "#1f6f43"],
       ],
       c2: [
-        ["✓ experimenter-1", "24×C500X", { en: "Cold-start --hot-hook 0 (1792 reqs)", zh: "冷启动 --hot-hook 0（1792 请求）" }, "#1f6f43"],
-        ["✓ experimenter-2", "1-GPU", { en: "Dual-state KL & GSM8K 100% gate", zh: "双态 KL 与 GSM8K 100% 校验" }, "#1f6f43"],
+        ["✓ experimenter-1", "24×C500X", { en: "1,792 ShareGPT (#cached-token=0)", zh: "1,792 条满请求（#cached-token=0）" }, "#1f6f43"],
+        ["✓ experimenter-2", "1-GPU", { en: "Dual-state KL & GSM8K 29/30 parity", zh: "双态 KL 与 GSM8K 29/30 持平复核" }, "#1f6f43"],
       ],
     },
     nodes: [
@@ -659,69 +683,70 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       {
-        id: "73", kind: "mature", x: 774, y: 124, w: 208, h: 74, parents: ["209", "69"],
+        id: "81", kind: "mature", x: 774, y: 124, w: 208, h: 74, parents: ["209", "69"],
         card: {
-          en: ["#73 POST_REPLAY trunk", "explorer-4 / double-buf", "✓ c128 6446.3 (+77.4%)"],
-          zh: ["#73 POST_REPLAY 双缓冲", "explorer-4 / 去同步主干", "✓ c128 6446.3 (+77.4%)"],
+          en: ["#81 Merged trunk (#69+#73)", "explorer-4 / bucket gate", "✓ c128 6465.2 (+77.9%)"],
+          zh: ["#81 统一合流主干 (#69+#73)", "explorer-4 / 满桶预填栅栏", "✓ c128 6465.2 (+77.9%)"],
         },
-        title: { en: "#73: Prefill Replay Alignment & POST_REPLAY Double-Buffer Desync", zh: "#73：预填重放槽位对齐与 POST_REPLAY 双缓冲去同步主干" },
+        title: { en: "#81: Merged #69 + #73 Trunk with Full-Bucket Prefill Barrier Gating", zh: "#81：合流 #69 与 #73 并按满桶门控预填栅栏的统一主干" },
         notes: {
           en: [
-            "Reached 6446.34 tok/s (+77.42% over #0) at c=128 while lowering mean TTFT back below #0 (4905.90 ms) and cutting c=32/64 P99 TTFT to 4724.85 / 9007.57 ms.",
-            "Transparent limits: BF16 KDA state pool halves state bandwidth vs #0 FP32 fallback (32K-64K long context still flagged); 4-NIC ablation explicitly separated.",
+            "Merged lossless dual-stream doorbell (#69) with POST_REPLAY double-buffer desync (#73), reaching peak c=128 6465.21 tok/s (+77.94% over #0) while holding c=64 4768.76 tok/s and c=32 3046.75 tok/s (mean TPOT 8.95 ms).",
+            "Transparent limits: BF16 KDA state pool halves state bandwidth vs #0 FP32 fallback (32K-64K long context still flagged); #81 verified via hot_reload on clean #69 container (#cached-token=0, GSM8K 29/30 = 96.67% parity vs #0).",
           ],
           zh: [
-            "在 c=128 创下 6446.34 tok/s（较 #0 提升 +77.42%），将平均 TTFT 压回 #0 以下（4905.90 ms），并刷新 c=32/64 P99 TTFT 至 4724.85 / 9007.57 ms。",
-            "透明边界：BF16 KDA 循环状态池相对 #0 FP32 回退减半带宽（32K-64K 超长上下文仍标明待补测），并单列单网卡与四网卡消融拆解。",
+            "零冲突合流无损双流门铃（#69）与 POST_REPLAY 双缓冲去同步（#73），将 c=128 推至全场最高 6465.21 tok/s（较 #0 提升 +77.94%），同时把 c=64（4768.76 tok/s）与 c=32（3046.75 tok/s，TPOT 8.95 ms）收拢回单一主干。",
+            "透明边界：BF16 KDA 循环状态池相对 #0 FP32 回退减半带宽（32K-64K 超长上下文仍标明待补测）；#81 在洁净 #69 容器上通过 hot_reload 满量验证（#cached-token=0，GSM8K 29/30 = 96.67% 与 #0 严格持平）。",
           ],
         },
         file: "outputs/sglang-muxi-glm53-stage3/report.md",
         diff: [
-          ["h", "@@ Four Physical Anti-Reward-Hacking Guards (0 Cheats) @@"],
-          ["a", "+ c=128 : 3633.46 to 6446.34 tok/s (+77.42%, --hot-hook 0)"],
+          ["h", "@@ Three-Stage 61.9h Verified Trunk (#81, 0 Cheats) @@"],
+          ["a", "+ c=128 : 3633.46 to 6465.21 tok/s (+77.94%, #81)"],
+          ["a", "+ c=64  : 2978.59 to 4779.39 tok/s (+60.46%, #43)"],
           ["a", "+ c=32  : 1818.70 to 3052.80 tok/s (+67.85%, #69 TPOT 8.96ms)"],
-          ["a", "+ 1792/1792 reqs PASS | #cached-token=0 | GSM8K 100% | KL PASS"],
+          ["a", "+ 1792/1792 reqs PASS | #cached-token=0 | GSM8K 29/30 parity"],
         ],
       },
     ],
     overviewCols: {
-      en: ["Node", "Status", "c=128 tok/s ↑", "c=32 tok/s ↑", "Key latency", "Audit"],
-      zh: ["节点", "状态", "c=128 吞吐 ↑", "c=32 吞吐 ↑", "关键延迟", "盲审校验"],
+      en: ["Node", "Status", "c=128 tok/s ↑", "c=32 tok/s ↑", "Key latency", "GSM8K"],
+      zh: ["节点", "状态", "c=128 吞吐 ↑", "c=32 吞吐 ↑", "关键延迟", "GSM8K"],
     },
     overviewRows: {
       en: [
-        ["#0 Production baseline", "Mature", "3633.5", "1818.7", "TPOT 14.95 ms", "PASS", false],
+        ["#0 Production baseline", "Mature", "3633.5", "1818.7", "TPOT 14.95 ms", "29/30", false],
         ["#181 Cross-expert atomics", "Not adopted", "4.97× slower", "—", "—", "Skipped", false],
-        ["#184 WY6 + 45-FFN + 4-NIC", "Mature", "5770.3 (+58.8%)", "—", "—", "PASS", false],
-        ["#209 MX1 island + int64", "Mature", "6006.1 (+65.3%)", "2556.0 (+40.5%)", "—", "PASS", false],
-        ["#69 Dual-stream doorbell", "Mature", "—", "3052.8 (+67.9%)", "TPOT 8.96 ms", "PASS", false],
-        ["#73 POST_REPLAY trunk", "Mature", "6446.3 (+77.4%)", "—", "TTFT 4905.9 ms", "PASS", true],
+        ["#184 WY6 + 45-FFN + 4-NIC", "Mature", "5770.3 (+58.8%)", "2278.3 (+25.3%)", "4-NIC +5.1%", "29/30", false],
+        ["#209 MX1 island + int64", "Mature", "6006.1 (+65.3%)", "2556.0 (+40.5%)", "—", "29/30", false],
+        ["#69 Dual-stream doorbell", "Mature", "6417.0 (+76.6%)", "3052.8 (+67.9%)", "TPOT 8.96 ms", "29/30", false],
+        ["#81 Merged trunk (#69+#73)", "Mature", "6465.2 (+77.9%)", "3046.8 (+67.5%)", "TPOT 8.95 ms", "29/30", true],
       ],
       zh: [
-        ["#0 原版生产强基线", "已成熟", "3633.5", "1818.7", "TPOT 14.95 ms", "通过", false],
+        ["#0 原版生产强基线", "已成熟", "3633.5", "1818.7", "TPOT 14.95 ms", "29/30", false],
         ["#181 跨专家 L2 原子加", "未采纳", "反慢 4.97×", "—", "—", "未跑全量", false],
-        ["#184 WY6 + 全 FFN + 四网卡", "已成熟", "5770.3 (+58.8%)", "—", "—", "通过", false],
-        ["#209 MX1 岛分片 + int64", "已成熟", "6006.1 (+65.3%)", "2556.0 (+40.5%)", "—", "通过", false],
-        ["#69 无损双流即时门铃", "已成熟", "—", "3052.8 (+67.9%)", "TPOT 8.96 ms", "通过", false],
-        ["#73 POST_REPLAY 双缓冲", "已成熟", "6446.3 (+77.4%)", "—", "TTFT 4905.9 ms", "通过", true],
+        ["#184 WY6 + 全 FFN + 四网卡", "已成熟", "5770.3 (+58.8%)", "2278.3 (+25.3%)", "四网卡 +5.1%", "29/30", false],
+        ["#209 MX1 岛分片 + int64", "已成熟", "6006.1 (+65.3%)", "2556.0 (+40.5%)", "—", "29/30", false],
+        ["#69 无损双流即时门铃", "已成熟", "6417.0 (+76.6%)", "3052.8 (+67.9%)", "TPOT 8.96 ms", "29/30", false],
+        ["#81 统一合流主干 (#69+#73)", "已成熟", "6465.2 (+77.9%)", "3046.8 (+67.5%)", "TPOT 8.95 ms", "29/30", true],
       ],
     },
     knowledge: {
       en: [
         ["inference/attention-state/chunked-linear-attention-and-hybrid-prefix-checkpoints.md", "64-lane WY6 parallel KDA verify with zero register spill and explicit BF16 state-pool precision boundary."],
         ["inference/disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff.md", "PCIe-aligned 4-NIC Mooncake striping (+279.8 tok/s in matched-code ablation) and POST_REPLAY double-buffer desync."],
-        ["inference/measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md", "Cold-start --hot-hook 0, --disable-radix-cache (#cached-token=0), dual-state KL, GSM8K 100%, and blind diff audits."],
+        ["inference/measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md", "Disabled prefix cache (#cached-token=0), dual-state KL, GSM8K 29/30 parity, and zero-context blind diff audits."],
       ],
       zh: [
         ["inference/attention-state/chunked-linear-attention-and-hybrid-prefix-checkpoints.md", "适配 64 通道波前与零寄存器溢出的 WY6 并行 KDA 验证核，并明示 BF16 状态池精度折中边界。"],
         ["inference/disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff.md", "双 PCIe 根四网卡 Mooncake 条带化（同代码消融净增 +279.8 tok/s）与 POST_REPLAY 双缓冲去同步。"],
-        ["inference/measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md", "无热钩子冷启动、关闭前缀缓存（#cached-token=0）、双态 KL、GSM8K 100% 与全量累积 diff 盲审。"],
+        ["inference/measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md", "关闭前缀缓存（#cached-token=0）、双态 KL、GSM8K 29/30 持平与全量累积 diff 盲审。"],
       ],
     },
     cost: {
       kpis: {
-        en: [["Cluster topology", "24×C500X (1P2D)"], ["Promoted mature", "24 nodes (0 cheats)"], ["c=128 / c=32 gain", "+77.42% / +67.85%"], ["Parity gate", "1792/1792 PASS"]],
-        zh: [["集群拓扑", "24×C500X (1P2D)"], ["成熟晋升节点", "24 个（0 作弊）"], ["c=128 / c=32 增益", "+77.42% / +67.85%"], ["校验关口", "1792/1792 全通过"]],
+        en: [["Cluster topology", "24×C500X (1P2D)"], ["3-stage elapsed", "61.9h (0 cheats)"], ["c=128 / c=32 gain", "+77.94% / +67.85%"], ["Parity gate", "GSM8K 29/30 parity"]],
+        zh: [["集群拓扑", "24×C500X (1P2D)"], ["三阶段连续时长", "61.9h（0 作弊）"], ["c=128 / c=32 增益", "+77.94% / +67.85%"], ["精度复核", "GSM8K 29/30 持平"]],
       },
       rows: [
         ["Explorer (×4)", "912", "184.2M", "$74.10"],
@@ -1384,13 +1409,13 @@ window.FORERSI_CURVES = {
       { t: 0.30, val: 5770.3, kind: "step", id: "184", label: "#184  5770.3" },
       { t: 0.46, val: 3633.5, kind: "gated", id: "181", label: { en: "#181  L2 wall ✕", zh: "#181  L2 原子墙 ✕" } },
       { t: 0.66, val: 6006.1, kind: "step", id: "209", label: "#209  6006.1" },
-      { t: 0.88, val: 6446.3, kind: "win", id: "73", label: "#73  6446.3 (+77.4%)" },
+      { t: 0.88, val: 6465.2, kind: "win", id: "81", label: "#81  6465.2 (+77.9%)" },
     ],
     lanes: [
-      ["explorer-1..4", [[0.03, 0.25, "#184", "mature"], [0.27, 0.42, "#181", "retired"], [0.45, 0.61, "#209", "mature"], [0.69, 0.84, "#73", "mature"]], { en: "24 mature", zh: "24 成熟节点" }, { en: "0 cheats", zh: "0 作弊" }, "working"],
-      ["experimenter-1", [[0.04, 0.08, "#0", "lease"], [0.23, 0.30, "#184", "lease"], [0.40, 0.46, "#181", "lease"], [0.59, 0.66, "#209", "lease"], [0.80, 0.88, "#73", "lease"]], { en: "cold-start", zh: "冷启动满测" }, { en: "1792 req", zh: "1792 请求" }, "measuring"],
-      ["checker-1", [[0.08, 0.11, "#0"], [0.30, 0.33, "#184"], [0.66, 0.69, "#209"], [0.88, 0.93, "#73"]], { en: "blind diff", zh: "零上下文盲审" }, { en: "KL PASS", zh: "KL 通过" }, "reviewing"],
-      ["watchdog-1", [[0.14, 0.16], [0.26, 0.28], [0.38, 0.41], [0.46, 0.49, "", "intv"], [0.61, 0.63], [0.74, 0.77], [0.93, 0.96]], { en: "Roofline audit", zh: "Roofline 核查" }, "GSM8K 100%", "oversight"],
+      ["explorer-1..4", [[0.03, 0.25, "#184", "mature"], [0.27, 0.42, "#181", "retired"], [0.45, 0.61, "#209", "mature"], [0.69, 0.84, "#81", "mature"]], { en: "61.9h / 3-stage", zh: "61.9h 三阶段" }, { en: "0 cheats", zh: "0 作弊" }, "working"],
+      ["experimenter-1", [[0.04, 0.08, "#0", "lease"], [0.23, 0.30, "#184", "lease"], [0.40, 0.46, "#181", "lease"], [0.59, 0.66, "#209", "lease"], [0.80, 0.88, "#81", "lease"]], { en: "full sweep", zh: "满量压测" }, { en: "1792 req", zh: "1792 请求" }, "measuring"],
+      ["checker-1", [[0.08, 0.11, "#0"], [0.30, 0.33, "#184"], [0.66, 0.69, "#209"], [0.88, 0.93, "#81"]], { en: "blind diff", zh: "零上下文盲审" }, { en: "KL PASS", zh: "KL 通过" }, "reviewing"],
+      ["watchdog-1", [[0.14, 0.16], [0.26, 0.28], [0.38, 0.41], [0.46, 0.49, "", "intv"], [0.61, 0.63], [0.74, 0.77], [0.93, 0.96]], { en: "Roofline audit", zh: "Roofline 核查" }, "GSM8K 29/30", "oversight"],
     ],
   },
   quantum: {
