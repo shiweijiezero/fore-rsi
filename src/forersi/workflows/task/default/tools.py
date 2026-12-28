@@ -1164,13 +1164,13 @@ class ExplorerAgent(BaseAgent):
             updates["experiment_spec"] = spec_md
 
         if not has_experiment and disproof_summary and eid != BASELINE_ID:
+            reason_text = disproof_summary.strip()
+            self.workflow.exploration_pool.update(eid, updates)
             if supersede_queued_ids:
                 await self._retire_superseded_queued_items(
                     _clean_supersede_ids(supersede_queued_ids, exclude_eid=eid),
                     superseded_by_id=eid,
                 )
-            reason_text = disproof_summary.strip()
-            self.workflow.exploration_pool.update(eid, updates)
             updated_item = self.workflow.exploration_pool.get(eid)
             if self.bound_slot is not None:
                 await self.workflow.explorers.settle_retired_candidate(

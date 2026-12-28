@@ -214,7 +214,7 @@ class WatchdogWakePolicy(BaseModel):
         default=1,
         ge=1,
         le=8,
-        description="Wake after `N` newly hardware-settled candidates accumulate (`1` wakes per candidate; `2`-`4` batches multi-slot waves).",
+        description="Wake after `N` newly settled substantive candidates accumulate (`1` wakes per candidate; `2`-`4` batches multi-slot waves).",
     )
     wake_on_intent_update: bool = Field(
         default=True,

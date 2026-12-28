@@ -25,11 +25,15 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     has_local_probe_disproof,
     is_unprobed_draft_retirement,
+    item_settlement_order_key,
     resolve_item_knowledge_refs,
 )
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     CHECKPOINT_FILENAME,
     LeadCheckerPoolWorkflow,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    resolve_exploration_cadence_policy,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.monitoring.activity_pulse import (
@@ -305,9 +309,16 @@ async def wait_for_watchdog_anomaly(
         # Stage: Target pool settlements, local-probe counter-evidence flushes, and anomaly streaks.
         if items:
             target_slots = read_active_explorer_slot_count(target_dir)
+            observed_set = set(ckpt.observed_node_ids)
             hardware_settled_candidates = [
                 it
-                for it in items
+                for _, it in sorted(
+                    enumerate(items),
+                    key=lambda entry: (
+                        0 if (entry[1].exploration_id or "") in observed_set else 1,
+                        item_settlement_order_key(entry[0], entry[1]),
+                    ),
+                )
                 if it.exploration_id != BASELINE_ID
                 and it.status in ("mature", "retired", "rejected")
                 and (inner_dir is not None or not is_unprobed_draft_retirement(it))
@@ -325,11 +336,14 @@ async def wait_for_watchdog_anomaly(
                 and (
                     any(is_disproved for _, is_disproved in resolve_item_knowledge_refs(it))
                     or "knowledge/" in it.causal_notes
-                    or ".md" in it.causal_notes
                     or "target_profile" in it.causal_notes
                 )
             ]
-            if probe_counter_evidence and parent is not None:
+            if (
+                probe_counter_evidence
+                and parent is not None
+                and resolve_exploration_cadence_policy(target_dir).knowledge_curation_interval > 0
+            ):
                 flush_fn = getattr(parent, "request_knowledge_curation_flush", None)
                 if callable(flush_fn):
                     flush_fn(

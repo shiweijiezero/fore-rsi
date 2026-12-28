@@ -772,15 +772,21 @@ class ExplorationSubmission(BaseModel):
     @classmethod
     def normalize_knowledge_refs(cls, value: list[str]) -> list[str]:
         """Normalize and deduplicate explicit in-session or mounted `knowledge/` card paths."""
-        cleaned: list[str] = []
+        ordered: list[str] = []
+        disproved_by_path: dict[str, bool] = {}
         for raw in value:
             norm, disproved = normalize_knowledge_ref_entry(raw, allow_bare_category=True)
             if not norm:
                 continue
-            rendered = f"{norm} (disproved)" if disproved else norm
-            if rendered not in cleaned:
-                cleaned.append(rendered)
-        return cleaned
+            if norm not in disproved_by_path:
+                ordered.append(norm)
+                disproved_by_path[norm] = disproved
+            elif disproved:
+                disproved_by_path[norm] = True
+        return [
+            f"{path} (disproved)" if disproved_by_path[path] else path
+            for path in ordered
+        ]
 
 
 class ExplorationItem(ExplorationSubmission):

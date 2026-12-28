@@ -52,8 +52,13 @@ _PROSE_KNOWLEDGE_PATH_RE = re.compile(
     r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)+"
 )
 _KNOWLEDGE_DISPROOF_CUE_RE = re.compile(
-    r"(?:disprov|falsif|invalidat|refut|contradict|outdated|narrow|supersed|counter-?evidence|"
-    r"证伪|推翻|反证|不成立|失效|收窄|过时)",
+    r"(?:disprov|falsif|invalidat|contradict|outdated|supersed|counter-?evidence|"
+    r"refut(?:e[ds]?|ing)\s+(?:the\s+)?(?:card|claim|prior|assumption|premise|knowledge/|it\b|this\b)|"
+    r"(?:card|claim|prior|assumption|premise)\s+(?:is|was|were)\s+refuted|"
+    r"narrow(?:s|ed|ing)?\s+(?:the\s+)?(?:card|claim|scope|applicability|premise|assumption|boundary|knowledge/)|"
+    r"(?:card|claim|scope|applicability|premise|assumption)\s+(?:is|was|were|must\s+be|should\s+be)\s+narrowed|"
+    r"证伪|推翻|反证|不成立|失效|过时|"
+    r"收窄(?:了|该|此|原|旧)?\s*(?:卡|卡片|结论|前提|适用|范围|边界|knowledge/))",
     re.IGNORECASE,
 )
 
@@ -101,12 +106,12 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
         )
         record_ref(norm_path, explicit_disproved)
 
-    for text_block in (
-        item.causal_notes,
-        item.branch_stop_reason or "",
-        item.analysis_summary or "",
-        item.probe_summary,
-        item.description,
+    for text_block, allow_prose_disproof in (
+        (item.causal_notes, True),
+        (item.branch_stop_reason or "", True),
+        (item.analysis_summary or "", True),
+        (item.probe_summary, True),
+        (item.description, False),
     ):
         if not text_block or "knowledge/" not in text_block.replace("\\", "/").lower():
             continue
@@ -114,7 +119,9 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
         for clause in re.split(r"[\n;；。]+|\.\s+", norm_block):
             if "knowledge/" not in clause.lower():
                 continue
-            clause_disproved = bool(_KNOWLEDGE_DISPROOF_CUE_RE.search(clause))
+            clause_disproved = allow_prose_disproof and bool(
+                _KNOWLEDGE_DISPROOF_CUE_RE.search(clause)
+            )
             for match in _PROSE_KNOWLEDGE_PATH_RE.finditer(clause):
                 norm_path, explicit_disproved = normalize_knowledge_ref_entry(
                     match.group(0),
