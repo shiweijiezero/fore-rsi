@@ -42,6 +42,23 @@
 
   /* Native 28-second walkthrough playback state (first paint shows active branches; honors reduced motion) */
   const prefersReducedMotion = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const narrowMq = window.matchMedia ? window.matchMedia("(max-width: 639px)") : null;
+  function isNarrowViewport() {
+    return narrowMq ? narrowMq.matches : window.innerWidth <= 639;
+  }
+  function setSvgViewBox(svgEl, w, h) {
+    if (!svgEl) return;
+    svgEl.setAttribute("viewBox", "0 0 " + w + " " + h);
+  }
+  function cleanColLabel(label) {
+    return String(label || "").replace(/\s*[↑↓]\s*$/, "");
+  }
+  function buildTableCell(val, colLabel, cls) {
+    const text = String(val);
+    const isEmpty = text.trim() === "—" || text.trim() === "-";
+    const classes = (cls ? cls + " " : "") + (isEmpty ? "is-empty" : "");
+    return '<td class="' + classes.trim() + '" data-label="' + esc(cleanColLabel(colLabel)) + '">' + esc(text) + "</td>";
+  }
   const WT_DURATION = 28.0;
   const WT_TERM_SWAP = 5.675;
   let wtTime = prefersReducedMotion ? 16.5 : 8.4;
@@ -174,6 +191,310 @@
   }
 
   /* Precision Vector Step-Frontier & Profiler-Grade Multi-Role Trace */
+  function renderNarrowProgressCurveSvg(curveId, prog, selId, ns) {
+    const p = ns || "curve";
+    const C = CURVES[curveId] || CURVES.sglang;
+    if (!C) return { svg: svgDefs(p), w: 326, h: 304 };
+    const zh = lang === "zh";
+    const W = 326;
+    const padL = 48;
+    const padR = 12;
+    const topY = 44;
+    const botY = 154;
+    const plotW = W - padL - padR;
+    const plotH = botY - topY;
+
+    function xOf(t) {
+      return Math.round((padL + clamp01(t) * plotW) * 10) / 10;
+    }
+    function yOf(val) {
+      let norm = (val - C.yMin) / ((C.yMax - C.yMin) || 1);
+      if (!C.higherBetter) norm = 1 - norm;
+      norm = Math.max(0.08, Math.min(0.92, norm));
+      return Math.round((botY - norm * plotH) * 10) / 10;
+    }
+
+    let out = svgDefs(p);
+    out +=
+      '<text x="10" y="17" font-size="11.2" font-weight="650" fill="#090d16">' + esc(C.title[lang]) + "</text>" +
+      '<g transform="translate(10, 26)" font-family="JetBrains Mono, monospace" font-size="9.2" fill="#64748b">' +
+        '<circle cx="4" cy="5" r="3" fill="#1668dc"/><text x="11" y="8">' + (zh ? "有效前沿" : "frontier") + "</text>" +
+        '<rect x="' + (zh ? 72 : 76) + '" y="2" width="6.2" height="6.2" rx="1" fill="#0d9468" transform="rotate(45 ' + (zh ? 75.1 : 79.1) + ' 5.1)"/><text x="' + (zh ? 84 : 88) + '" y="8">' + (zh ? "合流最优" : "merged") + "</text>" +
+        '<text x="' + (zh ? 148 : 146) + '" y="8.5" fill="#dc2626" font-weight="700">✕</text><text x="' + (zh ? 159 : 157) + '" y="8">' + (zh ? "拦截 / 归档" : "gated") + "</text>" +
+      "</g>";
+
+    out += '<rect x="' + padL + '" y="' + topY + '" width="' + plotW + '" height="' + plotH + '" rx="4" fill="url(#' + p + '-microGrid)" stroke="#e6e9f0" stroke-width="1"/>';
+    for (let g = 1; g < 3; g++) {
+      const gy = (topY + (plotH * g) / 3).toFixed(1);
+      out += '<line x1="' + padL + '" y1="' + gy + '" x2="' + (W - padR) + '" y2="' + gy + '" stroke="#ebeef4" stroke-width="1"/>';
+    }
+
+    const baseY = yOf(C.baseVal);
+    const shortTop = String(C.yTop).replace(/\s*tok\/s$/i, "");
+    const shortBase = String(C.yBase).replace(/^#0\s+/, "");
+    out +=
+      '<text x="' + (padL - 5) + '" y="' + (topY + 6) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="8.8" fill="#64748b">' + esc(shortTop) + "</text>" +
+      '<line x1="' + padL + '" y1="' + baseY + '" x2="' + (W - padR) + '" y2="' + baseY + '" stroke="#dc2626" stroke-opacity="0.55" stroke-width="1.1" stroke-dasharray="3.5 2.5"/>' +
+      '<text x="' + (padL - 5) + '" y="' + (baseY + 3) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="8.8" font-weight="600" fill="#dc2626">' + esc(shortBase) + "</text>";
+
+    const valid = [];
+    const gated = [];
+    C.points.forEach(function (pt) {
+      if (pt.t <= prog + 0.01) {
+        if (pt.kind === "gated") gated.push(pt);
+        else valid.push(pt);
+      }
+    });
+
+    if (valid.length > 0) {
+      const endX = xOf(Math.max(valid[valid.length - 1].t, Math.min(prog, 0.96)));
+      let lineD = "";
+      let areaD = "M " + xOf(valid[0].t) + " " + botY;
+      valid.forEach(function (pt, idx) {
+        const px = xOf(pt.t);
+        const py = yOf(pt.val);
+        if (idx === 0) {
+          lineD += "M " + px + " " + py;
+          areaD += " L " + px + " " + py;
+        } else {
+          const prevY = yOf(valid[idx - 1].val);
+          lineD += " L " + px + " " + prevY + " L " + px + " " + py;
+          areaD += " L " + px + " " + prevY + " L " + px + " " + py;
+        }
+      });
+      const lastY = yOf(valid[valid.length - 1].val);
+      lineD += " L " + endX + " " + lastY;
+      areaD += " L " + endX + " " + lastY + " L " + endX + " " + botY + " Z";
+      out += '<path d="' + areaD + '" fill="url(#' + p + '-frontierWash)"/>';
+      out += '<path d="' + lineD + '" fill="none" stroke="#1668dc" stroke-width="2"/>';
+    }
+
+    gated.forEach(function (gp) {
+      const gx = xOf(gp.t);
+      const gy = Math.min(botY - 10, baseY + 12);
+      out +=
+        '<g class="g-node" data-nid="' + esc(gp.id) + '" tabindex="0" role="button" aria-label="' + esc(loc(gp.label)) + '" style="cursor:pointer">' +
+          '<path d="M ' + (gx - 3.5) + " " + (gy - 3.5) + " L " + (gx + 3.5) + " " + (gy + 3.5) + " M " + (gx + 3.5) + " " + (gy - 3.5) + " L " + (gx - 3.5) + " " + (gy + 3.5) + '" stroke="#dc2626" stroke-width="1.6" stroke-linecap="round"/>' +
+          '<text x="' + gx + '" y="' + (gy + 11.5) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8.6" font-weight="600" fill="#dc2626">#' + esc(gp.id) + " ✕</text>" +
+        "</g>";
+    });
+
+    valid.forEach(function (vp, idx) {
+      const vx = xOf(vp.t);
+      const vy = yOf(vp.val);
+      const isWin = vp.kind === "win";
+      const isSel = selId && vp.id === selId;
+      const isPenultimate = idx === valid.length - 2 && valid.length >= 3;
+      const anchor = idx === valid.length - 1 ? "end" : (idx === 0 ? "start" : "middle");
+      const tx = idx === valid.length - 1 ? Math.min(W - padR, vx + 8) : (idx === 0 ? Math.max(padL + 2, vx - 2) : vx);
+      const ty = isPenultimate ? Math.min(botY - 6, vy + 14) : (isWin ? Math.max(41, vy - 10) : Math.max(54, vy - 9));
+      const fullLbl = String(loc(vp.label));
+      const shortLbl = isWin ? fullLbl.replace(/\s+/g, " ") : ("#" + vp.id);
+      out += '<g class="g-node" data-nid="' + esc(vp.id) + '" tabindex="0" role="button" aria-label="' + esc(fullLbl) + '" style="cursor:pointer">';
+      if (isSel || isWin) {
+        out += '<circle cx="' + vx + '" cy="' + vy + '" r="8" fill="' + (isWin ? "#0d9468" : "#1668dc") + '" opacity="0.15"/>';
+      }
+      if (isWin) {
+        out += '<rect x="' + (vx - 4) + '" y="' + (vy - 4) + '" width="8" height="8" rx="1.2" fill="#0d9468" stroke="#ffffff" stroke-width="1.5" transform="rotate(45 ' + vx + " " + vy + ')"/>';
+      } else {
+        out += '<circle cx="' + vx + '" cy="' + vy + '" r="4" fill="' + (vp.kind === "base" ? "#090d16" : "#1668dc") + '" stroke="#ffffff" stroke-width="1.5"/>';
+      }
+      out +=
+        '<text x="' + tx + '" y="' + ty + '" text-anchor="' + anchor + '" font-family="JetBrains Mono, monospace" font-size="8.8" font-weight="' + (isWin ? "700" : "600") + '" fill="' + (isWin ? "#0b7a56" : (vp.kind === "base" ? "#334155" : "#1668dc")) + '">' +
+          esc(shortLbl) +
+        "</text></g>";
+    });
+
+    const kindColor = {
+      working: "#0284c7",
+      measuring: "#0f766e",
+      reviewing: "#16a34a",
+      oversight: "#7c3aed",
+      supervising: "#4f46e5",
+    };
+    const trackX = 10;
+    const trackW = W - 20;
+    function lxOf(t) {
+      return Math.round((trackX + clamp01(t) * trackW) * 10) / 10;
+    }
+
+    out += '<line x1="10" y1="166" x2="' + (W - 10) + '" y2="166" stroke="#eaedf3" stroke-width="1"/>';
+    let curY = 180;
+    C.lanes.forEach(function (lane, lIdx) {
+      const lKind = lane[4] || (["working", "measuring", "reviewing", "oversight"][lIdx % 4]);
+      const hasIntv = lane[1].some(function (s) { return s[3] === "intv"; });
+      const dotCol = hasIntv ? "#ea580c" : (lKind === "working" ? "#1d4ed8" : (kindColor[lKind] || "#1d4ed8"));
+      const actSummary = lane[2] ? loc(lane[2]) : "";
+      const costSummary = lane[3] ? loc(lane[3]) : "";
+      const rightSummary = [actSummary, costSummary].filter(Boolean).join(" · ");
+      const barY = curY + 5;
+      out +=
+        '<circle cx="14" cy="' + (curY - 3) + '" r="2.8" fill="' + dotCol + '"/>' +
+        '<text x="21" y="' + curY + '" font-family="JetBrains Mono, monospace" font-size="9.6" font-weight="600" fill="#1e293b">' + esc(lane[0]) + "</text>" +
+        '<text x="' + (W - 10) + '" y="' + curY + '" text-anchor="end" font-size="9" fill="' + (hasIntv ? "#c2410c" : "#475569") + '">' + esc(rightSummary) + "</text>" +
+        '<rect x="' + trackX + '" y="' + barY + '" width="' + trackW + '" height="10" rx="2.5" fill="' + (lIdx % 2 === 0 ? "#f1f5f9" : "#e9eff6") + '"/>';
+      lane[1].forEach(function (seg) {
+        const s0 = seg[0];
+        const s1 = Math.min(seg[1], prog);
+        if (s1 > s0) {
+          const sx = lxOf(s0);
+          const ex = lxOf(s1);
+          const sw = Math.max(4, ex - sx);
+          const nodeTag = seg[2] || "";
+          const styleTag = seg[3] || "";
+          if (styleTag === "lease") {
+            out += '<rect x="' + sx + '" y="' + barY + '" width="' + sw + '" height="10" rx="2" fill="#14b8a6" fill-opacity="0.28" stroke="#0f766e" stroke-opacity="0.55" stroke-width="0.8"/>';
+          } else {
+            const isIntv = styleTag === "intv";
+            const barCol = isIntv
+              ? "#ea580c"
+              : (styleTag === "retired" ? "#64748b" : (styleTag === "mature" ? "#1d4ed8" : (kindColor[lKind] || "#0284c7")));
+            out += '<rect x="' + sx + '" y="' + barY + '" width="' + sw + '" height="10" rx="2" fill="' + barCol + '" fill-opacity="' + (isIntv ? "0.95" : "0.86") + '"/>';
+          }
+          if (nodeTag && sw >= 24) {
+            out += '<text x="' + (sx + sw * 0.5).toFixed(1) + '" y="' + (barY + 7.8) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="7.8" font-weight="600" fill="' + (styleTag === "lease" ? "#0f766e" : "#ffffff") + '">' + esc(nodeTag) + "</text>";
+          }
+        }
+      });
+      curY += 30;
+    });
+
+    return { svg: out, w: W, h: curY + 2 };
+  }
+
+  function renderNarrowDagSvg(nodesList, edgesList, watchdogs, selId, ns) {
+    const W = 326;
+    let out = svgDefs(ns || "nd");
+    let curY = 8;
+
+    (watchdogs || []).forEach(function (wd) {
+      if (!wd || wd.opacity <= 0.01) return;
+      out +=
+        '<g opacity="' + wd.opacity.toFixed(3) + '">' +
+          '<rect x="10" y="' + curY + '" width="' + (W - 20) + '" height="22" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1"/>' +
+          '<text x="19" y="' + (curY + 14.5) + '" font-size="10.2" font-weight="600" fill="#334155">' + esc(wd.text) + "</text>" +
+        "</g>";
+      curY += 26;
+    });
+    if (watchdogs && watchdogs.length > 0) curY += 4;
+
+    const cardX = 38;
+    const cardW = W - cardX - 10;
+    const cardH = 58;
+    const gap = 9;
+    const posMap = {};
+
+    nodesList.forEach(function (n) {
+      const rx = n.lane === 1 ? 26 : 15;
+      const cy = curY + Math.round(cardH / 2);
+      posMap[n.id] = { rx: rx, cy: cy, y: curY, node: n };
+      curY += cardH + gap;
+    });
+
+    // Draw lineage rail edges underneath nodes
+    (edgesList || []).forEach(function (e) {
+      const a = posMap[e.fromId];
+      const b = posMap[e.toId];
+      if (!a || !b || e.opacity <= 0.01) return;
+      const y1 = a.cy + 4;
+      const y2 = b.cy - 4;
+      let d;
+      if (a.rx === b.rx) {
+        d = "M " + a.rx + " " + y1 + " L " + b.rx + " " + y2;
+      } else {
+        const midY = Math.round((y1 + y2) * 0.5);
+        d = "M " + a.rx + " " + y1 + " C " + a.rx + " " + midY + ", " + b.rx + " " + midY + ", " + b.rx + " " + y2;
+      }
+      out +=
+        '<path d="' + d + '" fill="none" stroke="' + e.color + '" stroke-width="' + (e.isSynthesis ? "1.8" : "1.5") + '"' +
+        (e.dashed ? ' stroke-dasharray="3 3"' : "") +
+        ' opacity="' + e.opacity.toFixed(3) + '"/>';
+    });
+
+    // Draw rail ticks, anchors, and full-width crisp node cards
+    nodesList.forEach(function (n) {
+      const pos = posMap[n.id];
+      const lines = n.lines;
+      const isWin = !!n.isWin;
+      const sel = selId && n.id === selId;
+      const stroke =
+        sel ? "#1668dc" :
+        isWin ? "#0b7550" :
+        n.kind === "active" ? "#1668dc" :
+        n.kind === "rejected" ? "#f87171" :
+        n.kind === "mature" ? "#cbd5e1" : "#e2e6ef";
+      const bg =
+        n.kind === "retired" ? "#fafbfc" :
+        n.kind === "rejected" ? "#fffcfc" : "#ffffff";
+      const bBg =
+        isWin ? "#edf9f4" :
+        n.kind === "mature" ? "#f4f6f9" :
+        n.kind === "active" ? "#eff6ff" :
+        n.kind === "rejected" ? "#fef2f2" : "#f5f6f9";
+      const bFg =
+        isWin ? "#0b7550" :
+        n.kind === "mature" ? "#0b7550" :
+        n.kind === "active" ? "#1d4ed8" :
+        n.kind === "rejected" ? "#b91c1c" : "#475569";
+      const dotColor =
+        isWin ? "#0b7550" :
+        n.kind === "mature" ? "#10b981" :
+        n.kind === "active" ? "#1668dc" :
+        n.kind === "rejected" ? "#dc2626" : "#64748b";
+      const op = n.opacity !== undefined ? n.opacity : 1;
+
+      out +=
+        '<g opacity="' + op.toFixed(3) + '">' +
+          '<line x1="' + (pos.rx + 3.5) + '" y1="' + pos.cy + '" x2="' + cardX + '" y2="' + pos.cy + '" stroke="' + dotColor + '" stroke-width="1.3"' + (n.kind === "retired" || n.kind === "rejected" ? ' stroke-dasharray="2.5 2"' : "") + "/>" +
+          '<circle cx="' + pos.rx + '" cy="' + pos.cy + '" r="3.4" fill="#ffffff" stroke="' + dotColor + '" stroke-width="1.8"/>' +
+        "</g>";
+
+      out +=
+        '<g class="g-node" data-nid="' + esc(n.id) + '" tabindex="0" role="button" aria-label="' + esc(nodeAriaLabel(lines)) + '" style="cursor:pointer" opacity="' + op.toFixed(3) + '" transform="translate(' + cardX + "," + pos.y + ')">' +
+          '<rect y="1.4" width="' + cardW + '" height="' + cardH + '" rx="7" fill="#090d16" fill-opacity="0.032"/>' +
+          (sel || isWin ? '<rect x="-2" y="-2" width="' + (cardW + 4) + '" height="' + (cardH + 4) + '" rx="8.5" fill="none" stroke="' + (sel ? "#1668dc" : "#0d9468") + '" stroke-width="1.25" opacity="0.32"/>' : "") +
+          (n.kind === "active" ? '<rect class="wt-active-ring" x="-2" y="-2" width="' + (cardW + 4) + '" height="' + (cardH + 4) + '" rx="8.5" fill="none" stroke="#1668dc" stroke-width="1.2"/>' : "") +
+          '<rect class="n-box" width="' + cardW + '" height="' + cardH + '" rx="7" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (sel || isWin ? "1.5" : "1.1") + '"' + (n.kind === "rejected" ? ' stroke-dasharray="3.5 2.5"' : "") + "/>" +
+          '<circle cx="11" cy="14.5" r="2.5" fill="' + dotColor + '"/>' +
+          '<text x="19" y="18" font-size="11.4" font-weight="650" fill="#090d16">' + esc(lines[0]) + "</text>" +
+          '<text x="11" y="31.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="9.5" fill="#64748b">' + esc(lines[1]) + "</text>" +
+          '<line x1="9" y1="36" x2="' + (cardW - 9) + '" y2="36" stroke="#f1f3f8" stroke-width="1"/>' +
+          '<rect x="7" y="38.5" width="' + (cardW - 14) + '" height="15.5" rx="3.5" fill="' + bBg + '"/>' +
+          '<text x="12" y="49.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="9.8" font-weight="650" fill="' + bFg + '">' + esc(lines[2]) + "</text>" +
+        "</g>";
+    });
+
+    const totalH = Math.max(80, curY + 2);
+    return { svg: out, w: W, h: totalH };
+  }
+
+  function renderNarrowTeamSvg(groups, ns) {
+    const W = 326;
+    let out = svgDefs(ns || "nt");
+    let curY = 6;
+    groups.forEach(function (grp) {
+      if (!grp.items || grp.items.length === 0) return;
+      out += '<text x="12" y="' + (curY + 12) + '" font-size="10.8" font-weight="650" fill="#5c5a53">' + esc(grp.title) + "</text>";
+      curY += 18;
+      grp.items.forEach(function (it) {
+        const op = it.opacity !== undefined ? it.opacity : 1;
+        if (op <= 0.01) return;
+        out +=
+          '<g opacity="' + op.toFixed(3) + '" transform="translate(10,' + curY + ')">' +
+            '<rect y="1.2" width="' + (W - 20) + '" height="44" rx="6.5" fill="#090d16" fill-opacity="0.028"/>' +
+            '<rect width="' + (W - 20) + '" height="44" rx="6.5" fill="#ffffff" stroke="#dce0ea" stroke-width="1.1"/>' +
+            '<circle cx="12" cy="14.5" r="2.8" fill="' + it.dot + '"/>' +
+            '<text x="20" y="18" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.8" font-weight="650" fill="#090d16">' + esc(it.name) + "</text>" +
+            '<text x="' + (W - 30) + '" y="18" text-anchor="end" font-family="JetBrains Mono, ui-monospace, monospace" font-size="9.3" fill="#5c5a53">' + esc(it.tag) + "</text>" +
+            '<text x="12" y="34.5" font-size="10.1" fill="#475569">' + esc(it.desc) + "</text>" +
+          "</g>";
+        curY += 50;
+      });
+      curY += 6;
+    });
+    return { svg: out, w: W, h: Math.max(80, curY + 2) };
+  }
+
   function renderProgressCurveSvg(curveId, prog, selId, ns) {
     const p = ns || "curve";
     const C = CURVES[curveId] || CURVES.sglang;
@@ -621,156 +942,201 @@
       }
 
       const svg = document.getElementById("wt-svg");
+      const narrow = isNarrowViewport();
       let out = svgDefs("wt");
+      let svgW = 1020;
+      let svgH = 340;
       let detailHtml = "";
 
-      if (isCurve) {
-        const cProg = clamp01(0.12 + ((t - 20.2) / 2.4) * 0.88);
-        out = renderProgressCurveSvg("sglang", cProg, SCENARIOS[0].defaultNode, "wt");
+      function buildWtOverviewHtml(animateOpacity) {
         let rowsHtml = "";
         W.rows.forEach(function (r) {
-          const isBest = r[0].indexOf("#" + SCENARIOS[0].defaultNode) === 0;
-          rowsHtml +=
-            '<tr class="' + (isBest ? "row-best" : "") + '">' +
-              "<td>" + esc(r[0]) + "</td>" +
-              '<td class="c-pos">' + esc(r[1]) + "</td>" +
-              '<td class="' + (r[2].indexOf("+") !== -1 ? "c-pos" : "") + '">' + esc(r[2]) + "</td>" +
-              '<td class="' + (r[3].indexOf("+") !== -1 ? "c-pos" : "") + '">' + esc(r[3]) + "</td>" +
-              '<td class="' + (r[4].indexOf("+") !== -1 ? "c-pos" : "") + '">' + esc(r[4]) + "</td>" +
-              '<td class="c-pos">' + esc(r[5]) + "</td>" +
-            "</tr>";
-        });
-        const ths = W.cols.map(function (c) { return "<th>" + esc(c) + "</th>"; }).join("");
-        detailHtml =
-          '<p class="detail-goal">' + esc(W.goal) + "</p>" +
-          '<div class="table-wrap"><table class="tui-table"><thead><tr>' + ths + "</tr></thead><tbody>" + rowsHtml + "</tbody></table></div>";
-      } else if (!isTeam) {
-        const w1p = easeOut((t - 10.0) / 0.45);
-        const w2p = easeOut((t - 15.6) / 0.45);
-        if (w1p > 0.01) {
-          out +=
-            '<g opacity="' + w1p.toFixed(3) + '" transform="translate(0,' + ((1 - w1p) * -5).toFixed(1) + ')">' +
-              '<rect x="18" y="9.5" width="214" height="24" rx="5" fill="#090d16" fill-opacity="0.028"/>' +
-              '<rect x="18" y="8" width="214" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
-              '<text x="29" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(W.wd1) + "</text>" +
-            "</g>";
-        }
-        if (w2p > 0.01) {
-          out += drawAnimatedEdge(232, 20, 272, 20, "#94a3b8", (t - 15.6) / 0.4, true);
-          out +=
-            '<g opacity="' + w2p.toFixed(3) + '" transform="translate(0,' + ((1 - w2p) * -5).toFixed(1) + ')">' +
-              '<rect x="272" y="9.5" width="220" height="24" rx="5" fill="#090d16" fill-opacity="0.028"/>' +
-              '<rect x="272" y="8" width="220" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
-              '<text x="283" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(W.wd2) + "</text>" +
-            "</g>";
-        }
-
-        const N = [
-          { idx: 0, nid: "0",   x: 18,  y: 132, w: 214, h: 76, kind: "base",    t0: 5.6  },
-          { idx: 1, nid: "184", x: 272, y: 44,  w: 226, h: 76, kind: "mature",  t0: 8.0  },
-          { idx: 2, nid: "181", x: 272, y: 134, w: 226, h: 76, kind: "retired", t0: 8.6  },
-          { idx: 4, nid: "209", x: 536, y: 44,  w: 226, h: 76, kind: "mature",  t0: 11.4 },
-          { idx: 3, nid: "69",  x: 536, y: 224, w: 226, h: 76, kind: t < 15.8 ? "active" : "mature", t0: 12.2 },
-          { idx: 5, nid: "73",  x: 794, y: 132, w: 210, h: 78, kind: "win",     t0: 15.8 },
-        ];
-
-        if (t >= N[1].t0) out += drawAnimatedEdge(232, 170, 272, 82,  "#64748b", (t - N[1].t0) / 0.45, false, false);
-        if (t >= N[2].t0) out += drawAnimatedEdge(232, 170, 272, 172, "#94a3b8", (t - N[2].t0) / 0.45, true, false);
-        if (t >= N[3].t0) out += drawAnimatedEdge(498, 82,  536, 82,  "#64748b", (t - N[3].t0) / 0.45, false, false);
-        if (t >= N[4].t0) out += drawAnimatedEdge(498, 82,  536, 262, t < 15.8 ? "#1668dc" : "#64748b", (t - N[4].t0) / 0.45, false, t < 15.8);
-        if (t >= N[5].t0) out += drawAnimatedEdge(762, 82,  794, 156, "#0b7550", (t - N[5].t0) / 0.45, false, true);
-        if (t >= N[5].t0) out += drawAnimatedEdge(762, 262, 794, 184, "#0b7550", (t - N[5].t0) / 0.45, false, true);
-
-        N.forEach(function (n) {
-          const p = easeOut((t - n.t0) / 0.4);
-          if (p <= 0.01) return;
-          const lines = W.nodes[n.idx];
-          const isWin = n.kind === "win";
-          const stroke = isWin ? "#0b7550" : (n.kind === "active" ? "#1668dc" : (n.kind === "mature" ? "#cbd5e1" : "#e2e6ef"));
-          const bg = n.kind === "retired" ? "#fafbfc" : "#ffffff";
-          const bBg = isWin ? "#edf9f4" : (n.kind === "mature" ? "#f4f6f9" : (n.kind === "active" ? "#eff6ff" : "#f5f6f9"));
-          const bFg = isWin ? "#0b7550" : (n.kind === "mature" ? "#0b7550" : (n.kind === "active" ? "#1d4ed8" : "#475569"));
-          const dotColor = isWin ? "#0b7550" : (n.kind === "mature" ? "#10b981" : (n.kind === "active" ? "#1668dc" : "#64748b"));
-          const yOff = ((1 - p) * 8).toFixed(1);
-
-          out += '<g class="g-node" data-nid="' + n.nid + '" tabindex="0" role="button" aria-label="' + esc(nodeAriaLabel(lines)) + '" style="cursor:pointer" opacity="' + p.toFixed(3) + '" transform="translate(' + n.x + "," + (n.y + Number(yOff)) + ')">';
-          out += '<rect y="1.6" width="' + n.w + '" height="' + n.h + '" rx="7" fill="#090d16" fill-opacity="0.032"/>';
-          if (isWin) {
-            out += '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="9" fill="none" stroke="#0d9468" stroke-width="1.35" opacity="0.28"/>';
-          }
-          if (n.kind === "active") {
-            out += '<rect class="wt-active-ring" x="-2" y="-2" width="' + (n.w + 4) + '" height="' + (n.h + 4) + '" rx="8.5" fill="none" stroke="#1668dc" stroke-width="1.25"/>';
-          }
-          out +=
-            '<rect width="' + n.w + '" height="' + n.h + '" rx="7" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (isWin ? "1.6" : "1.15") + '"/>' +
-            '<circle cx="13" cy="17.5" r="2.6" fill="' + dotColor + '"/>' +
-            '<text x="21" y="21.5" font-size="11.8" font-weight="650" fill="#090d16">' + esc(lines[0]) + "</text> " +
-            '<text x="12" y="38.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.3" fill="#64748b">' + esc(lines[1]) + "</text> " +
-            '<line x1="10" y1="' + (n.h - 27) + '" x2="' + (n.w - 10) + '" y2="' + (n.h - 27) + '" stroke="#f1f3f8" stroke-width="1"/>' +
-            '<rect x="8" y="' + (n.h - 23) + '" width="' + (n.w - 16) + '" height="16.5" rx="4" fill="' + bBg + '"/>' +
-            '<text x="13" y="' + (n.h - 11.5) + '" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.4" font-weight="650" fill="' + bFg + '">' + esc(lines[2]) + "</text>" +
-          "</g>";
-        });
-
-        let rowsHtml = "";
-        W.rows.forEach(function (r) {
-          const rp = easeOut((t - r[6]) / 0.45);
+          const rp = animateOpacity ? easeOut((t - r[6]) / 0.45) : 1;
           if (rp <= 0.01) return;
           const isBest = r[0].indexOf("#" + SCENARIOS[0].defaultNode) === 0;
           rowsHtml +=
-            '<tr class="' + (isBest ? "row-best" : "") + '" style="opacity:' + rp.toFixed(3) + '">' +
-              "<td>" + esc(r[0]) + "</td>" +
-              '<td class="c-pos">' + esc(r[1]) + "</td>" +
-              '<td class="' + (r[2].indexOf("+") !== -1 ? "c-pos" : "") + '">' + esc(r[2]) + "</td>" +
-              '<td class="' + (r[3].indexOf("+") !== -1 ? "c-pos" : "") + '">' + esc(r[3]) + "</td>" +
-              '<td class="' + (r[4].indexOf("+") !== -1 ? "c-pos" : "") + '">' + esc(r[4]) + "</td>" +
-              '<td class="c-pos">' + esc(r[5]) + "</td>" +
+            '<tr class="' + (isBest ? "row-best" : "") + '"' + (animateOpacity ? ' style="opacity:' + rp.toFixed(3) + '"' : "") + ">" +
+              buildTableCell(r[0], W.cols[0], "") +
+              buildTableCell(r[1], W.cols[1], "c-pos") +
+              buildTableCell(r[2], W.cols[2], r[2].indexOf("+") !== -1 ? "c-pos" : "") +
+              buildTableCell(r[3], W.cols[3], r[3].indexOf("+") !== -1 ? "c-pos" : "") +
+              buildTableCell(r[4], W.cols[4], r[4].indexOf("+") !== -1 ? "c-pos" : "") +
+              buildTableCell(r[5], W.cols[5], "c-pos") +
             "</tr>";
         });
         const ths = W.cols.map(function (c) { return "<th>" + esc(c) + "</th>"; }).join("");
-        detailHtml =
+        return (
           '<p class="detail-goal">' + esc(W.goal) + "</p>" +
-          '<div class="table-wrap"><table class="tui-table"><thead><tr>' + ths + "</tr></thead><tbody>" + rowsHtml + "</tbody></table></div>";
+          '<div class="table-wrap"><table class="tui-table"><thead><tr>' + ths + "</tr></thead><tbody>" + rowsHtml + "</tbody></table></div>"
+        );
+      }
+
+      if (isCurve) {
+        const cProg = clamp01(0.12 + ((t - 20.2) / 2.4) * 0.88);
+        if (narrow) {
+          const nr = renderNarrowProgressCurveSvg("sglang", cProg, SCENARIOS[0].defaultNode, "wt");
+          out = nr.svg; svgW = nr.w; svgH = nr.h;
+        } else {
+          out = renderProgressCurveSvg("sglang", cProg, SCENARIOS[0].defaultNode, "wt");
+        }
+        detailHtml = buildWtOverviewHtml(false);
+      } else if (!isTeam) {
+        const w1p = easeOut((t - 10.0) / 0.45);
+        const w2p = easeOut((t - 15.6) / 0.45);
+        const N = [
+          { idx: 0, nid: "0",   x: 18,  y: 132, w: 214, h: 76, kind: "base",    t0: 5.6,  lane: 0 },
+          { idx: 1, nid: "184", x: 272, y: 44,  w: 226, h: 76, kind: "mature",  t0: 8.0,  lane: 0 },
+          { idx: 2, nid: "181", x: 272, y: 134, w: 226, h: 76, kind: "retired", t0: 8.6,  lane: 1 },
+          { idx: 4, nid: "209", x: 536, y: 44,  w: 226, h: 76, kind: "mature",  t0: 11.4, lane: 0 },
+          { idx: 3, nid: "69",  x: 536, y: 224, w: 226, h: 76, kind: t < 15.8 ? "active" : "mature", t0: 12.2, lane: 1 },
+          { idx: 5, nid: "73",  x: 794, y: 132, w: 210, h: 78, kind: "win",     t0: 15.8, lane: 0 },
+        ];
+
+        if (narrow) {
+          const wds = [];
+          if (w1p > 0.01) wds.push({ text: W.wd1, opacity: w1p });
+          if (w2p > 0.01) wds.push({ text: W.wd2, opacity: w2p });
+          const visNodes = [];
+          N.forEach(function (n) {
+            const p = easeOut((t - n.t0) / 0.4);
+            if (p <= 0.01) return;
+            visNodes.push({
+              id: n.nid,
+              kind: n.kind,
+              lines: W.nodes[n.idx],
+              isWin: n.kind === "win",
+              opacity: p,
+              lane: n.lane,
+            });
+          });
+          const visEdges = [
+            { fromId: "0",   toId: "184", color: "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[1].t0) / 0.45) },
+            { fromId: "0",   toId: "181", color: "#94a3b8", dashed: true,  isSynthesis: false, opacity: easeOut((t - N[2].t0) / 0.45) },
+            { fromId: "184", toId: "209", color: "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[3].t0) / 0.45) },
+            { fromId: "184", toId: "69",  color: t < 15.8 ? "#1668dc" : "#64748b", dashed: false, isSynthesis: false, opacity: easeOut((t - N[4].t0) / 0.45) },
+            { fromId: "209", toId: "73",  color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[5].t0) / 0.45) },
+            { fromId: "69",  toId: "73",  color: "#0b7550", dashed: false, isSynthesis: true,  opacity: easeOut((t - N[5].t0) / 0.45) },
+          ];
+          const nd = renderNarrowDagSvg(visNodes, visEdges, wds, null, "wt");
+          out = nd.svg; svgW = nd.w; svgH = nd.h;
+        } else {
+          if (w1p > 0.01) {
+            out +=
+              '<g opacity="' + w1p.toFixed(3) + '" transform="translate(0,' + ((1 - w1p) * -5).toFixed(1) + ')">' +
+                '<rect x="18" y="9.5" width="214" height="24" rx="5" fill="#090d16" fill-opacity="0.028"/>' +
+                '<rect x="18" y="8" width="214" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
+                '<text x="29" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(W.wd1) + "</text>" +
+              "</g>";
+          }
+          if (w2p > 0.01) {
+            out += drawAnimatedEdge(232, 20, 272, 20, "#94a3b8", (t - 15.6) / 0.4, true);
+            out +=
+              '<g opacity="' + w2p.toFixed(3) + '" transform="translate(0,' + ((1 - w2p) * -5).toFixed(1) + ')">' +
+                '<rect x="272" y="9.5" width="220" height="24" rx="5" fill="#090d16" fill-opacity="0.028"/>' +
+                '<rect x="272" y="8" width="220" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
+                '<text x="283" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(W.wd2) + "</text>" +
+              "</g>";
+          }
+
+          if (t >= N[1].t0) out += drawAnimatedEdge(232, 170, 272, 82,  "#64748b", (t - N[1].t0) / 0.45, false, false);
+          if (t >= N[2].t0) out += drawAnimatedEdge(232, 170, 272, 172, "#94a3b8", (t - N[2].t0) / 0.45, true, false);
+          if (t >= N[3].t0) out += drawAnimatedEdge(498, 82,  536, 82,  "#64748b", (t - N[3].t0) / 0.45, false, false);
+          if (t >= N[4].t0) out += drawAnimatedEdge(498, 82,  536, 262, t < 15.8 ? "#1668dc" : "#64748b", (t - N[4].t0) / 0.45, false, t < 15.8);
+          if (t >= N[5].t0) out += drawAnimatedEdge(762, 82,  794, 156, "#0b7550", (t - N[5].t0) / 0.45, false, true);
+          if (t >= N[5].t0) out += drawAnimatedEdge(762, 262, 794, 184, "#0b7550", (t - N[5].t0) / 0.45, false, true);
+
+          N.forEach(function (n) {
+            const p = easeOut((t - n.t0) / 0.4);
+            if (p <= 0.01) return;
+            const lines = W.nodes[n.idx];
+            const isWin = n.kind === "win";
+            const stroke = isWin ? "#0b7550" : (n.kind === "active" ? "#1668dc" : (n.kind === "mature" ? "#cbd5e1" : "#e2e6ef"));
+            const bg = n.kind === "retired" ? "#fafbfc" : "#ffffff";
+            const bBg = isWin ? "#edf9f4" : (n.kind === "mature" ? "#f4f6f9" : (n.kind === "active" ? "#eff6ff" : "#f5f6f9"));
+            const bFg = isWin ? "#0b7550" : (n.kind === "mature" ? "#0b7550" : (n.kind === "active" ? "#1d4ed8" : "#475569"));
+            const dotColor = isWin ? "#0b7550" : (n.kind === "mature" ? "#10b981" : (n.kind === "active" ? "#1668dc" : "#64748b"));
+            const yOff = ((1 - p) * 8).toFixed(1);
+
+            out += '<g class="g-node" data-nid="' + n.nid + '" tabindex="0" role="button" aria-label="' + esc(nodeAriaLabel(lines)) + '" style="cursor:pointer" opacity="' + p.toFixed(3) + '" transform="translate(' + n.x + "," + (n.y + Number(yOff)) + ')">';
+            out += '<rect y="1.6" width="' + n.w + '" height="' + n.h + '" rx="7" fill="#090d16" fill-opacity="0.032"/>';
+            if (isWin) {
+              out += '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="9" fill="none" stroke="#0d9468" stroke-width="1.35" opacity="0.28"/>';
+            }
+            if (n.kind === "active") {
+              out += '<rect class="wt-active-ring" x="-2" y="-2" width="' + (n.w + 4) + '" height="' + (n.h + 4) + '" rx="8.5" fill="none" stroke="#1668dc" stroke-width="1.25"/>';
+            }
+            out +=
+              '<rect width="' + n.w + '" height="' + n.h + '" rx="7" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (isWin ? "1.6" : "1.15") + '"/>' +
+              '<circle cx="13" cy="17.5" r="2.6" fill="' + dotColor + '"/>' +
+              '<text x="21" y="21.5" font-size="11.8" font-weight="650" fill="#090d16">' + esc(lines[0]) + "</text> " +
+              '<text x="12" y="38.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.3" fill="#64748b">' + esc(lines[1]) + "</text> " +
+              '<line x1="10" y1="' + (n.h - 27) + '" x2="' + (n.w - 10) + '" y2="' + (n.h - 27) + '" stroke="#f1f3f8" stroke-width="1"/>' +
+              '<rect x="8" y="' + (n.h - 23) + '" width="' + (n.w - 16) + '" height="16.5" rx="4" fill="' + bBg + '"/>' +
+              '<text x="13" y="' + (n.h - 11.5) + '" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.4" font-weight="650" fill="' + bFg + '">' + esc(lines[2]) + "</text>" +
+            "</g>";
+          });
+        }
+
+        detailHtml = buildWtOverviewHtml(true);
       } else {
         // Act 4: Vector Agent Team + Knowledge
-        const tp = easeOut((t - 23.8) / 0.45);
-        out +=
-          '<g opacity="' + tp.toFixed(3) + '">' +
-            '<text x="20" y="24" font-size="11.8" font-weight="650" fill="#5c5a53">' + esc(W.tCols[0]) + "</text>" +
-            '<text x="348" y="24" font-size="11.8" font-weight="650" fill="#5c5a53">' + esc(W.tCols[1]) + "</text>" +
-            '<text x="712" y="24" font-size="11.8" font-weight="650" fill="#5c5a53">' + esc(W.tCols[2]) + "</text>" +
-          "</g>";
-
-        const coords = [
-          [20, 38, 294, 58], [20, 108, 294, 58], [20, 178, 294, 58], [20, 248, 294, 58],
-          [348, 42, 326, 66], [348, 126, 326, 66], [348, 210, 326, 66],
-          [712, 62, 286, 66], [712, 162, 286, 66],
-        ];
-        W.team.forEach(function (item, idx) {
-          const cp = easeOut((t - (23.8 + idx * 0.08)) / 0.45);
-          if (cp <= 0.01) return;
-          const xyw = coords[idx];
-          if (!xyw) return;
-          const cardH = xyw[3];
-          const cleanName = String(item[0]).replace(/^[✓●○]\s*/, "");
-          const dotCol = item[3] === "#52b788" ? "#0b7550" : (item[3] === "#60a5fa" ? "#1668dc" : (item[3] === "#a78bfa" ? "#6d48c7" : "#5c5a53"));
-          const headY = cardH <= 60 ? 20 : 22;
-          const lineY = cardH <= 60 ? 28 : 31;
-          const descY = cardH <= 60 ? 44 : 48;
+        if (narrow) {
+          function mapWtTeamItem(item, idx) {
+            const cp = easeOut((t - (23.8 + idx * 0.08)) / 0.45);
+            return {
+              name: String(item[0]).replace(/^[✓●○]\s*/, ""),
+              tag: item[1],
+              desc: item[2],
+              dot: item[3] === "#52b788" ? "#0b7550" : (item[3] === "#60a5fa" ? "#1668dc" : (item[3] === "#a78bfa" ? "#6d48c7" : "#5c5a53")),
+              opacity: cp,
+            };
+          }
+          const nt = renderNarrowTeamSvg([
+            { title: W.tCols[0], items: W.team.slice(0, 4).map(function (it, i) { return mapWtTeamItem(it, i); }) },
+            { title: W.tCols[1], items: W.team.slice(4, 7).map(function (it, i) { return mapWtTeamItem(it, i + 4); }) },
+            { title: W.tCols[2], items: W.team.slice(7).map(function (it, i) { return mapWtTeamItem(it, i + 7); }) },
+          ], "wt");
+          out = nt.svg; svgW = nt.w; svgH = nt.h;
+        } else {
+          const tp = easeOut((t - 23.8) / 0.45);
           out +=
-            '<g opacity="' + cp.toFixed(3) + '" transform="translate(' + xyw[0] + "," + (xyw[1] + (1 - cp) * 7) + ')">' +
-              '<rect y="1.6" width="' + xyw[2] + '" height="' + cardH + '" rx="7" fill="#090d16" fill-opacity="0.032"/>' +
-              '<rect width="' + xyw[2] + '" height="' + cardH + '" rx="7" fill="#ffffff" stroke="#dce0ea" stroke-width="1.15"/>' +
-              '<circle cx="13" cy="' + (headY - 4) + '" r="3" fill="' + dotCol + '"/>' +
-              '<text x="22" y="' + headY + '" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.4" font-weight="650" fill="#090d16">' + esc(cleanName) + "</text>" +
-              '<text x="' + (xyw[2] - 12) + '" y="' + headY + '" text-anchor="end" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10" fill="#5c5a53">' + esc(item[1]) + "</text>" +
-              '<line x1="10" y1="' + lineY + '" x2="' + (xyw[2] - 10) + '" y2="' + lineY + '" stroke="#f1f3f8" stroke-width="1"/>' +
-              '<text x="12" y="' + descY + '" font-size="11.1" fill="#475569">' + esc(item[2]) + "</text>" +
+            '<g opacity="' + tp.toFixed(3) + '">' +
+              '<text x="20" y="24" font-size="11.8" font-weight="650" fill="#5c5a53">' + esc(W.tCols[0]) + "</text>" +
+              '<text x="348" y="24" font-size="11.8" font-weight="650" fill="#5c5a53">' + esc(W.tCols[1]) + "</text>" +
+              '<text x="712" y="24" font-size="11.8" font-weight="650" fill="#5c5a53">' + esc(W.tCols[2]) + "</text>" +
             "</g>";
-        });
-        out += drawAnimatedEdge(314, 75, 348, 75, "#94a3b8", (t - 24.1) / 0.4, false);
-        out += drawAnimatedEdge(674, 75, 712, 95, "#1668dc", (t - 24.2) / 0.4, false);
-        out += drawAnimatedEdge(674, 159, 712, 195, "#0d9468", (t - 24.3) / 0.4, false);
+
+          const coords = [
+            [20, 38, 294, 58], [20, 108, 294, 58], [20, 178, 294, 58], [20, 248, 294, 58],
+            [348, 42, 326, 66], [348, 126, 326, 66], [348, 210, 326, 66],
+            [712, 62, 286, 66], [712, 162, 286, 66],
+          ];
+          W.team.forEach(function (item, idx) {
+            const cp = easeOut((t - (23.8 + idx * 0.08)) / 0.45);
+            if (cp <= 0.01) return;
+            const xyw = coords[idx];
+            if (!xyw) return;
+            const cardH = xyw[3];
+            const cleanName = String(item[0]).replace(/^[✓●○]\s*/, "");
+            const dotCol = item[3] === "#52b788" ? "#0b7550" : (item[3] === "#60a5fa" ? "#1668dc" : (item[3] === "#a78bfa" ? "#6d48c7" : "#5c5a53"));
+            const headY = cardH <= 60 ? 20 : 22;
+            const lineY = cardH <= 60 ? 28 : 31;
+            const descY = cardH <= 60 ? 44 : 48;
+            out +=
+              '<g opacity="' + cp.toFixed(3) + '" transform="translate(' + xyw[0] + "," + (xyw[1] + (1 - cp) * 7) + ')">' +
+                '<rect y="1.6" width="' + xyw[2] + '" height="' + cardH + '" rx="7" fill="#090d16" fill-opacity="0.032"/>' +
+                '<rect width="' + xyw[2] + '" height="' + cardH + '" rx="7" fill="#ffffff" stroke="#dce0ea" stroke-width="1.15"/>' +
+                '<circle cx="13" cy="' + (headY - 4) + '" r="3" fill="' + dotCol + '"/>' +
+                '<text x="22" y="' + headY + '" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.4" font-weight="650" fill="#090d16">' + esc(cleanName) + "</text>" +
+                '<text x="' + (xyw[2] - 12) + '" y="' + headY + '" text-anchor="end" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10" fill="#5c5a53">' + esc(item[1]) + "</text>" +
+                '<line x1="10" y1="' + lineY + '" x2="' + (xyw[2] - 10) + '" y2="' + lineY + '" stroke="#f1f3f8" stroke-width="1"/>' +
+                '<text x="12" y="' + descY + '" font-size="11.1" fill="#475569">' + esc(item[2]) + "</text>" +
+              "</g>";
+          });
+          out += drawAnimatedEdge(314, 75, 348, 75, "#94a3b8", (t - 24.1) / 0.4, false);
+          out += drawAnimatedEdge(674, 75, 712, 95, "#1668dc", (t - 24.2) / 0.4, false);
+          out += drawAnimatedEdge(674, 159, 712, 195, "#0d9468", (t - 24.3) / 0.4, false);
+        }
 
         let kHtml = '<div class="kb-list">';
         W.kb.forEach(function (entry, idx) {
@@ -787,6 +1153,7 @@
         detailHtml = kHtml;
       }
 
+      setSvgViewBox(svg, svgW, svgH);
       if (out !== lastWtSvgHtml) {
         svg.innerHTML = out;
         lastWtSvgHtml = out;
@@ -1199,16 +1566,17 @@
     });
 
     if (lowerTab === "overview") {
-      const ths = sc.overviewCols[lang].map(function (c) { return "<th>" + esc(c) + "</th>"; }).join("");
+      const colNames = sc.overviewCols[lang];
+      const ths = colNames.map(function (c) { return "<th>" + esc(c) + "</th>"; }).join("");
       const trs = sc.overviewRows[lang].map(function (r) {
         const best = r[r.length - 1] === true;
-        const cells = r.slice(0, -1).map(function (v) {
+        const cells = r.slice(0, -1).map(function (v, cIdx) {
           const s = String(v);
           let cls = "";
           if (s.indexOf("+") !== -1 || s === "PASS" || s === "通过" || s === "VALID" || s === "有效" || (s.indexOf("(-") !== -1 && sc.id === "kaggle")) cls = "c-pos";
           else if (s.indexOf("Reject") !== -1 || s.indexOf("驳回") !== -1 || s.indexOf("leak") !== -1 || s.indexOf("泄漏") !== -1 || s === "Blocked" || s === "已拦截") cls = "c-rej";
           else if (s.indexOf("Not adopted") !== -1 || s.indexOf("未采纳") !== -1 || s.indexOf("Skip") !== -1 || s.indexOf("未跑") !== -1) cls = "c-muted";
-          return '<td class="' + cls + '">' + esc(s) + "</td>";
+          return buildTableCell(s, colNames[cIdx], cls);
         }).join("");
         return '<tr class="' + (best ? "row-best" : "") + '">' + cells + "</tr>";
       }).join("");
@@ -1261,11 +1629,11 @@
       : ["Role", "Calls", "Total tokens", "Estimated cost"];
     const ths = cols.map(function (c) { return "<th>" + esc(c) + "</th>"; }).join("");
     const trs = sc.cost.rows.map(function (r) {
-      return "<tr>" + r.map(function (v) { return "<td>" + esc(v) + "</td>"; }).join("") + "</tr>";
+      return "<tr>" + r.map(function (v, cIdx) { return buildTableCell(v, cols[cIdx], ""); }).join("") + "</tr>";
     }).join("");
     detail.innerHTML =
       '<div class="cost-kpis">' + kpiHtml + "</div>" +
-      '<div class="table-wrap"><table class="tui-table"><thead><tr>' + ths + "</tr></thead><tbody>" + trs + "</tbody></table></div>";
+      '<div class="table-wrap"><table class="tui-table tui-table-cost"><thead><tr>' + ths + "</tr></thead><tbody>" + trs + "</tbody></table></div>";
   }
 
   function syncInteractiveView(sc) {
@@ -1344,12 +1712,78 @@
     });
 
     const svg = document.getElementById("tui-svg");
-    svg.innerHTML =
-      upperTab === "dag"
-        ? renderDag(sc)
-        : upperTab === "curve"
-          ? renderProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui")
-          : renderTeam(sc);
+    if (isNarrowViewport()) {
+      if (upperTab === "dag") {
+        const L = COPY[lang];
+        const wds = sc.id !== "rsi" ? [{ text: L.wd1, opacity: 1 }, { text: L.wd2, opacity: 1 }] : [];
+        const nNodes = sc.nodes.map(function (n) {
+          return {
+            id: n.id,
+            kind: n.kind,
+            lines: n.card[lang],
+            isWin: n.id === sc.defaultNode && n.kind === "mature",
+            opacity: 1,
+            lane: n.kind === "retired" || n.kind === "rejected" || n.y > 160 ? 1 : 0,
+          };
+        });
+        const nEdges = [];
+        sc.nodes.forEach(function (n) {
+          const parents = n.parents || [];
+          const isSynth = parents.length > 1;
+          const color =
+            isSynth ? "#0b7550" :
+            n.kind === "mature" ? "#64748b" :
+            n.kind === "active" ? "#1668dc" :
+            n.kind === "rejected" ? "#dc2626" : "#94a3b8";
+          parents.forEach(function (pid) {
+            nEdges.push({
+              fromId: pid,
+              toId: n.id,
+              color: color,
+              dashed: n.kind === "retired" || n.kind === "rejected",
+              isSynthesis: isSynth,
+              opacity: 1,
+            });
+          });
+        });
+        const nd = renderNarrowDagSvg(nNodes, nEdges, wds, selectedNodeId, "tui");
+        setSvgViewBox(svg, nd.w, nd.h);
+        svg.innerHTML = nd.svg;
+      } else if (upperTab === "curve") {
+        const nr = renderNarrowProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui");
+        setSvgViewBox(svg, nr.w, nr.h);
+        svg.innerHTML = nr.svg;
+      } else {
+        const T = sc.team;
+        const cols = T.cols[lang];
+        function mapScTeam(list) {
+          return list.map(function (item) {
+            return {
+              name: String(item[0]).replace(/^[✓●○]\s*/, ""),
+              tag: item[1],
+              desc: item[2][lang],
+              dot: mapLightTeamDot(item[3]),
+              opacity: 1,
+            };
+          });
+        }
+        const nt = renderNarrowTeamSvg([
+          { title: cols[0], items: mapScTeam(T.c0) },
+          { title: cols[1], items: mapScTeam(T.c1) },
+          { title: cols[2], items: mapScTeam(T.c2) },
+        ], "tui");
+        setSvgViewBox(svg, nt.w, nt.h);
+        svg.innerHTML = nt.svg;
+      }
+    } else {
+      setSvgViewBox(svg, 1000, 330);
+      svg.innerHTML =
+        upperTab === "dag"
+          ? renderDag(sc)
+          : upperTab === "curve"
+            ? renderProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui")
+            : renderTeam(sc);
+    }
 
     renderDetailPane(sc);
     syncInteractiveView(sc);
@@ -1372,7 +1806,14 @@
         const sc = SCENARIOS[scenarioIdx];
         const svg = document.getElementById("tui-svg");
         if (svg) {
-          svg.innerHTML = renderProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui");
+          if (isNarrowViewport()) {
+            const nr = renderNarrowProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui");
+            setSvgViewBox(svg, nr.w, nr.h);
+            svg.innerHTML = nr.svg;
+          } else {
+            setSvgViewBox(svg, 1000, 330);
+            svg.innerHTML = renderProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui");
+          }
         }
       }
       if (p < 1 && upperTab === "curve" && stageMode === "interactive") {
@@ -1547,7 +1988,14 @@
         window.cancelAnimationFrame(curveAnimId);
         curveAnimId = 0;
         interactiveCurveProg = 1.0;
-        tuiSvgEl.innerHTML = renderProgressCurveSvg(SCENARIOS[scenarioIdx].id, 1.0, selectedNodeId, "tui");
+        if (isNarrowViewport()) {
+          const nr = renderNarrowProgressCurveSvg(SCENARIOS[scenarioIdx].id, 1.0, selectedNodeId, "tui");
+          setSvgViewBox(tuiSvgEl, nr.w, nr.h);
+          tuiSvgEl.innerHTML = nr.svg;
+        } else {
+          setSvgViewBox(tuiSvgEl, 1000, 330);
+          tuiSvgEl.innerHTML = renderProgressCurveSvg(SCENARIOS[scenarioIdx].id, 1.0, selectedNodeId, "tui");
+        }
         if (focusedNid !== null) {
           const nextNode = tuiSvgEl.querySelector('.g-node[data-nid="' + String(focusedNid).replace(/"/g, "") + '"]');
           if (nextNode && typeof nextNode.focus === "function") nextNode.focus();
@@ -1746,6 +2194,16 @@
   })();
 
   syncStaticCopy();
+  if (narrowMq) {
+    const onViewportChange = function () {
+      lastWtSvgHtml = "";
+      lastWtDetailHtml = "";
+      renderWalkthroughFrame(wtTime);
+      renderWorkbench();
+    };
+    if (typeof narrowMq.addEventListener === "function") narrowMq.addEventListener("change", onViewportChange);
+    else if (typeof narrowMq.addListener === "function") narrowMq.addListener(onViewportChange);
+  }
   if ("IntersectionObserver" in window) {
     const wbEl = document.getElementById("workbench");
     if (wbEl) {

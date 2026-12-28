@@ -465,11 +465,6 @@ body {
   margin-top: 12px;
 }
 
-.prose .li-lead {
-  font-weight: 650;
-  color: var(--ink);
-}
-
 .prose a {
   color: var(--brand);
   text-decoration: none;
