@@ -108,6 +108,7 @@ __all__ = [
 ]
 
 _ARTIFACTS_DIR_NAME = "artifacts"
+_MAX_CO_LEASE_STANDBY_PER_GROUP = 1
 _SSH_TRANSPORT_MAX_RETRIES = 2
 _SSH_TRANSPORT_BACKOFF_SECONDS: tuple[float, ...] = (3.0, 8.0)
 _SSH_TRANSPORT_FAULT_SIGNATURES: tuple[str, ...] = (
@@ -274,6 +275,10 @@ class DeterministicEvalScheduler:
     # ------------------------------------------------------------------
     # Read-only eligibility queries and checkpoint serialization
     # ------------------------------------------------------------------
+
+    def is_pending_resume_cleanup(self, exploration_id: str) -> bool:
+        """Return `True` while `exploration_id` awaits 0-token `reconcile_pending_resume_cleanups`."""
+        return exploration_id.strip() in self._pending_resume_cleanup_ids
 
     def covers_item(
         self,
@@ -634,33 +639,36 @@ class DeterministicEvalScheduler:
         if not self._pending_resume_cleanup_ids:
             return
         for eid in list(self._pending_resume_cleanup_ids):
-            self._pending_resume_cleanup_ids.discard(eid)
             lease = self.table.active_leases.get(eid)
             if lease is None or not lease.cleanup_command:
+                self._pending_resume_cleanup_ids.discard(eid)
                 continue
-            ok, summary, _ = await run_lease_cleanup_command(
-                self.workflow.session_directory,
-                self.workflow.runtime_directory,
-                eid,
-                lease.cleanup_command,
-                reason="resume_offline_exited_lease",
-            )
-            if ok:
-                pop_active_lease_and_advance_standby(self.table, eid)
-                self._requeue_unsettled_item_to_front(eid)
-                self.workflow.save_checkpoint()
-                self.workflow.publish_agent_states()
-                self.table.notify_queue()
-            else:
-                self._quarantine_dirty_lease(
+            try:
+                ok, summary, _ = await run_lease_cleanup_command(
+                    self.workflow.session_directory,
+                    self.workflow.runtime_directory,
                     eid,
+                    lease.cleanup_command,
                     reason="resume_offline_exited_lease",
-                    cleanup_detail=summary,
-                    rendered_cleanup=lease.cleanup_command,
                 )
-                self._trip_eval_fault(
-                    f"Offline-exited evaluation lease `#{eid}` cleanup failed on resume: {summary}"
-                )
+                if ok:
+                    pop_active_lease_and_advance_standby(self.table, eid)
+                    self._requeue_unsettled_item_to_front(eid)
+                    self.workflow.save_checkpoint()
+                    self.workflow.publish_agent_states()
+                else:
+                    self._quarantine_dirty_lease(
+                        eid,
+                        reason="resume_offline_exited_lease",
+                        cleanup_detail=summary,
+                        rendered_cleanup=lease.cleanup_command,
+                    )
+                    self._trip_eval_fault(
+                        f"Offline-exited evaluation lease `#{eid}` cleanup failed on resume: {summary}"
+                    )
+            finally:
+                self._pending_resume_cleanup_ids.discard(eid)
+                self.table.notify_queue()
 
     def ensure_wave_supervisor(self) -> None:
         """Start the 0-token wave supervisor and any across-pause preserved PID runners."""
@@ -867,89 +875,99 @@ class DeterministicEvalScheduler:
                 for eid in self.table.ordered_queued_ids(exclude_deferred=True)
                 if self.can_evaluate(eid)
             ]
-            if not candidate_ids:
+            has_stealable_standby = bool(self.table.free_units()) and any(
+                lease.owner == AUTO_EVAL_AGENT_NAME
+                and not lease.interrupted
+                and lease.co_lease_standby
+                and lease.pid is None
+                and not lease.experiment_commands
+                and self._pinned_active_lease(lease.units) is not None
+                for lease in self.table.active_leases.values()
+            )
+            if not candidate_ids and not has_stealable_standby:
                 return
-
-            uses_res_topo = _precheck_uses_resident_topology(contract)
-            if uses_res_topo:
-                topo_set = {
-                    (self._unit_group_effective_topology(grp) or "").strip()
-                    for grp, task in self._wave_runners.items()
-                    if not task.done()
-                } | {t.strip() for t in self.resident_topology_by_group.values() if t.strip()}
-                if self.table.free_units() or not topo_set:
-                    topo_set.add("")
-                target_topos: tuple[str, ...] = tuple(sorted(topo_set))
-            else:
-                target_topos = ("",)
-
-            pool_items = self.workflow.exploration_pool.list()
-            items_by_id = {it.exploration_id: it for it in pool_items if it.exploration_id}
-            need_precheck: list[tuple[str, ExplorationItem, str, str]] = []
-            for eid in candidate_ids:
-                item = items_by_id.get(eid)
-                if item is None or item.status != "queued_for_experiment":
-                    continue
-                entry = self._ensure_wave_entry(eid)
-                fp = item.submitted_workspace_fingerprint or ""
-                for topo_key in target_topos:
-                    if (fp, topo_key) not in entry.precheck_cache:
-                        need_precheck.append((eid, item, fp, topo_key))
-
-            if need_precheck:
-                outcomes = await asyncio.gather(
-                    *(
-                        self._run_item_precheck(
-                            contract,
-                            item,
-                            evaluation_mode=self.table.queued_modes.get(eid, "full"),
-                            resident_topology=(topo_key or None) if uses_res_topo else None,
-                        )
-                        for eid, item, _, topo_key in need_precheck
-                    )
-                )
-                bounced_ids: set[str] = set()
-                for (eid, _, fp, topo_key), outcome in zip(need_precheck, outcomes, strict=True):
-                    if eid in bounced_ids:
-                        continue
-                    if outcome.is_infra_fault:
-                        self._trip_eval_fault(
-                            f"Off-lease pre-check fault on `#{eid}`: {outcome.bounce_reason}"
-                        )
-                        return
-                    if not outcome.ok and eid != BASELINE_ID:
-                        bounced_ids.add(eid)
-                        self.table.return_queued_item(
-                            eid,
-                            reason=outcome.bounce_reason or "Rejected by pre-check.",
-                            retire=False,
-                        )
-                    else:
-                        entry = self._ensure_wave_entry(eid)
-                        entry.precheck_cache[(fp, topo_key)] = outcome
-                if bounced_ids:
-                    self.workflow.explorers.wake_all()
-                    self.workflow.save_checkpoint()
 
             surviving: list[tuple[str, ExplorationItem, str, _QueuedWaveEntry]] = []
-            for eid in self.table.ordered_queued_ids(exclude_deferred=True):
-                if not self.can_evaluate(eid):
-                    continue
-                with suppress(FileNotFoundError):
-                    live_item = self.workflow.exploration_pool.get(eid)
-                    if live_item.status != "queued_for_experiment":
+            if candidate_ids:
+                uses_res_topo = _precheck_uses_resident_topology(contract)
+                if uses_res_topo:
+                    topo_set = {
+                        (self._unit_group_effective_topology(grp) or "").strip()
+                        for grp, task in self._wave_runners.items()
+                        if not task.done()
+                    } | {t.strip() for t in self.resident_topology_by_group.values() if t.strip()}
+                    if self.table.free_units() or not topo_set:
+                        topo_set.add("")
+                    target_topos: tuple[str, ...] = tuple(sorted(topo_set))
+                else:
+                    target_topos = ("",)
+
+                pool_items = self.workflow.exploration_pool.list()
+                items_by_id = {it.exploration_id: it for it in pool_items if it.exploration_id}
+                need_precheck: list[tuple[str, ExplorationItem, str, str]] = []
+                for eid in candidate_ids:
+                    item = items_by_id.get(eid)
+                    if item is None or item.status != "queued_for_experiment":
                         continue
                     entry = self._ensure_wave_entry(eid)
-                    surviving.append(
-                        (
-                            eid,
-                            live_item,
-                            live_item.submitted_workspace_fingerprint or "",
-                            entry,
+                    fp = item.submitted_workspace_fingerprint or ""
+                    for topo_key in target_topos:
+                        if (fp, topo_key) not in entry.precheck_cache:
+                            need_precheck.append((eid, item, fp, topo_key))
+
+                if need_precheck:
+                    outcomes = await asyncio.gather(
+                        *(
+                            self._run_item_precheck(
+                                contract,
+                                item,
+                                evaluation_mode=self.table.queued_modes.get(eid, "full"),
+                                resident_topology=(topo_key or None) if uses_res_topo else None,
+                            )
+                            for eid, item, _, topo_key in need_precheck
                         )
                     )
-            if not surviving:
-                return
+                    bounced_ids: set[str] = set()
+                    for (eid, _, fp, topo_key), outcome in zip(
+                        need_precheck, outcomes, strict=True
+                    ):
+                        if eid in bounced_ids:
+                            continue
+                        if outcome.is_infra_fault:
+                            self._trip_eval_fault(
+                                f"Off-lease pre-check fault on `#{eid}`: {outcome.bounce_reason}"
+                            )
+                            return
+                        if not outcome.ok and eid != BASELINE_ID:
+                            bounced_ids.add(eid)
+                            self.table.return_queued_item(
+                                eid,
+                                reason=outcome.bounce_reason or "Rejected by pre-check.",
+                                retire=False,
+                            )
+                        else:
+                            entry = self._ensure_wave_entry(eid)
+                            entry.precheck_cache[(fp, topo_key)] = outcome
+                    if bounced_ids:
+                        self.workflow.explorers.wake_all()
+                        self.workflow.save_checkpoint()
+
+                for eid in self.table.ordered_queued_ids(exclude_deferred=True):
+                    if not self.can_evaluate(eid):
+                        continue
+                    with suppress(FileNotFoundError):
+                        live_item = self.workflow.exploration_pool.get(eid)
+                        if live_item.status != "queued_for_experiment":
+                            continue
+                        entry = self._ensure_wave_entry(eid)
+                        surviving.append(
+                            (
+                                eid,
+                                live_item,
+                                live_item.submitted_workspace_fingerprint or "",
+                                entry,
+                            )
+                        )
 
             total_units = max(1, len(self.table.resource_units))
             available_free = list(self.table.free_units())
@@ -958,12 +976,30 @@ class DeterministicEvalScheduler:
                 if not runner_task.done():
                     target_groups_by_size.setdefault(len(active_grp), []).append(active_grp)
 
+            standby_count_by_group: dict[tuple[str, ...], int] = {}
+            for lease in self.table.active_leases.values():
+                if (
+                    lease.owner == AUTO_EVAL_AGENT_NAME
+                    and not lease.interrupted
+                    and lease.co_lease_standby
+                    and lease.pid is None
+                    and not lease.experiment_commands
+                ):
+                    standby_count_by_group[lease.units] = (
+                        standby_count_by_group.get(lease.units, 0) + 1
+                    )
+
             assigned_by_group: dict[
                 tuple[str, ...], list[tuple[str, CandidatePrecheckOutcome]]
             ] = {}
             rr_cursor: dict[int, int] = {}
+            blocked_wider_needed = 0
+            blocked_wider_tier: int | None = None
             for eid, item, fp, entry in surviving:
                 needed = max(1, min(int(item.required_units or 1), total_units))
+                tier = self.table.queue_priority_tier(eid, item)
+                if blocked_wider_needed > 0 and needed < blocked_wider_needed:
+                    continue
                 if len(available_free) >= needed:
                     new_grp = tuple(available_free[:needed])
                     del available_free[:needed]
@@ -974,11 +1010,23 @@ class DeterministicEvalScheduler:
                     continue
                 matching_groups = target_groups_by_size.get(needed, [])
                 if not matching_groups:
+                    if needed > 1:
+                        blocked_wider_needed = max(blocked_wider_needed, needed)
+                        blocked_wider_tier = (
+                            tier if blocked_wider_tier is None else min(blocked_wider_tier, tier)
+                        )
+                    continue
+                eligible_groups = [
+                    grp
+                    for grp in matching_groups
+                    if standby_count_by_group.get(grp, 0) < _MAX_CO_LEASE_STANDBY_PER_GROUP
+                ]
+                if not eligible_groups:
                     continue
                 preferred = next(
                     (
                         grp
-                        for grp in matching_groups
+                        for grp in eligible_groups
                         if (eff_topo := self._unit_group_effective_topology(grp))
                         and self._matches_group_affinity(
                             self._lookup_entry_precheck(contract, entry, fp, eff_topo),
@@ -988,28 +1036,116 @@ class DeterministicEvalScheduler:
                     None,
                 )
                 if preferred is None:
-                    idx = rr_cursor.get(needed, 0) % len(matching_groups)
+                    idx = rr_cursor.get(needed, 0) % len(eligible_groups)
                     rr_cursor[needed] = idx + 1
-                    preferred = matching_groups[idx]
+                    preferred = eligible_groups[idx]
+                standby_count_by_group[preferred] = standby_count_by_group.get(preferred, 0) + 1
                 pref_topo = self._unit_group_effective_topology(preferred)
                 outcome = self._lookup_entry_precheck(contract, entry, fp, pref_topo)
                 assigned_by_group.setdefault(preferred, []).append((eid, outcome))
 
+            released_narrow_standby = False
+            if blocked_wider_needed > 0 and blocked_wider_tier is not None:
+                for s_eid, s_lease in list(self.table.active_leases.items()):
+                    if (
+                        s_eid != BASELINE_ID
+                        and s_lease.owner == AUTO_EVAL_AGENT_NAME
+                        and not s_lease.interrupted
+                        and s_lease.co_lease_standby
+                        and s_lease.pid is None
+                        and not s_lease.experiment_commands
+                        and len(s_lease.units) < blocked_wider_needed
+                    ):
+                        s_tier = 3
+                        with suppress(FileNotFoundError):
+                            s_item = self.workflow.exploration_pool.get(s_eid)
+                            s_tier = self.table.queue_priority_tier(
+                                s_eid, s_item, evaluation_mode=s_lease.evaluation_mode
+                            )
+                        if s_tier >= blocked_wider_tier:
+                            self.table.release_item_lease(s_eid, requeue=True)
+                            released_narrow_standby = True
+
+            mature_cal_stolen_modes: dict[str, EvaluationMode] = {}
+            if available_free and blocked_wider_needed == 0:
+                stealable: list[tuple[int, int, str, ActiveExperimentLease]] = []
+                for s_eid, s_lease in list(self.table.active_leases.items()):
+                    if (
+                        s_lease.owner == AUTO_EVAL_AGENT_NAME
+                        and not s_lease.interrupted
+                        and s_lease.co_lease_standby
+                        and s_lease.pid is None
+                        and not s_lease.experiment_commands
+                        and self._pinned_active_lease(s_lease.units) is not None
+                    ):
+                        s_tier = 3
+                        with suppress(FileNotFoundError):
+                            s_item = self.workflow.exploration_pool.get(s_eid)
+                            s_tier = self.table.queue_priority_tier(
+                                s_eid, s_item, evaluation_mode=s_lease.evaluation_mode
+                            )
+                        s_entry = self._ensure_wave_entry(s_eid)
+                        stealable.append((s_tier, s_entry.arrival_order, s_eid, s_lease))
+                stealable.sort(key=lambda row: (row[0], row[1]))
+                for _, _, s_eid, s_lease in stealable:
+                    needed = len(s_lease.units)
+                    if needed <= 0 or len(available_free) < needed:
+                        continue
+                    live_lease = self.table.active_leases.get(s_eid)
+                    if (
+                        live_lease is None
+                        or not live_lease.co_lease_standby
+                        or live_lease.pid is not None
+                        or bool(live_lease.experiment_commands)
+                    ):
+                        continue
+                    s_fp = ""
+                    is_mature_base_cal = False
+                    with suppress(FileNotFoundError):
+                        s_item_now = self.workflow.exploration_pool.get(s_eid)
+                        s_fp = s_item_now.submitted_workspace_fingerprint or ""
+                        is_mature_base_cal = (
+                            s_eid == BASELINE_ID and s_item_now.status == "mature"
+                        )
+                    stolen_mode = live_lease.evaluation_mode
+                    new_grp = tuple(available_free[:needed])
+                    del available_free[:needed]
+                    self.table.release_item_lease(s_eid, requeue=True)
+                    if is_mature_base_cal:
+                        mature_cal_stolen_modes[s_eid] = stolen_mode
+                        self.table.queued_modes[s_eid] = stolen_mode
+                    grp_topo = self.resident_topology_by_group.get(",".join(new_grp))
+                    outcome = self._lookup_entry_precheck(
+                        contract, self._ensure_wave_entry(s_eid), s_fp, grp_topo
+                    )
+                    assigned_by_group.setdefault(new_grp, []).append((s_eid, outcome))
+
             if not assigned_by_group:
+                if released_narrow_standby:
+                    self.workflow.save_checkpoint()
+                    self.workflow.publish_agent_states()
                 return
 
             claimed_any = False
             for unit_group, batch_pairs in assigned_by_group.items():
                 for eid, outcome in batch_pairs:
+                    stolen_cal_mode = mature_cal_stolen_modes.get(eid)
                     with suppress(ValueError):
                         self.table.claim_units(
                             eid,
                             owner=AUTO_EVAL_AGENT_NAME,
                             resource_ids=list(unit_group),
-                            note="0-token deterministic affinity wave",
+                            note=(
+                                f"0-token #0 ladder calibration ({stolen_cal_mode})"
+                                if stolen_cal_mode is not None
+                                else "0-token deterministic affinity wave"
+                            ),
                             experimenter_model=None,
                             topology_key=outcome.topology_key,
+                            allow_mature_baseline_calibration=(stolen_cal_mode is not None),
                         )
+                        if stolen_cal_mode is not None:
+                            self._attempted_baseline_cal_rungs.add(stolen_cal_mode.lower())
                         self._aborted_eval_items.discard(eid)
                         claimed_any = True
                 await self._ensure_group_topology_prechecks(unit_group)
@@ -1027,7 +1163,7 @@ class DeterministicEvalScheduler:
                         else asyncio.create_task
                     )
                     self._wave_runners[unit_group] = spawn(self._run_unit_group_wave(unit_group))
-            if claimed_any:
+            if claimed_any or released_narrow_standby:
                 self.workflow.save_checkpoint()
                 self.workflow.publish_agent_states()
 

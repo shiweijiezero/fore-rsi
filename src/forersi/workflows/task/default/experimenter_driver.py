@@ -1122,7 +1122,9 @@ class ExperimentLeaseTable:
 
         matched: list[str] = []
         for eid, lease in self.active_leases.items():
-            if not lease.interrupted and is_deterministic_lease(lease):
+            if (not lease.interrupted and is_deterministic_lease(lease)) or (
+                self.deterministic.is_pending_resume_cleanup(eid)
+            ):
                 continue
             is_direct_owner = bool(slot_owner and lease.owner == slot_owner)
             is_adopted_orphan = worker_index == 0 and (
