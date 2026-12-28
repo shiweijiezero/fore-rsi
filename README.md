@@ -9,7 +9,7 @@
 
 <p align="center">English | <a href="README_zh.md">简体中文</a> | <a href="https://shiweijiezero.github.io/fore-rsi/">Website</a> | <a href="https://shiweijiezero.github.io/fore-rsi/docs/">Documentation</a> | <a href="https://discord.gg/kqXHuqgfhU">Discord</a> | <a href="https://github.com/shiweijiezero/fore-rsi/discussions">Discussions</a> | <a href="#community-and-contributing">WeChat Group</a></p>
 
-ForeRSI is an open-source CLI and built-in terminal workspace that coordinates your local Claude Code, Codex, Antigravity, and Pi installations as one engineering team. Model weights stay frozen; ForeRSI recursively evolves three layers of code inside isolated Git worktrees: target task code, Python workflow and verification hooks, and ForeRSI's own runtime infrastructure. Agents study primary sources, run fast local probes and real benchmarks, and promote changes only after a fresh cross-family blind reviewer verifies the measured gains.
+ForeRSI is an open-source CLI and built-in terminal workspace that coordinates your local Claude Code, Codex, Antigravity, and Pi installations as one engineering team. Model weights stay frozen; ForeRSI recursively evolves three layers of code inside isolated Git worktrees: target task code, Python workflow and verification hooks, and ForeRSI's own runtime infrastructure. Agents study primary sources, run fast local probes and real benchmarks, and promote changes only after a fresh zero-context blind reviewer (on a different model family whenever one is available) verifies the measured gains.
 
 <p align="center">
   <img src="docs/assets/forersi-demo.svg" alt="ForeRSI terminal workspace showing 24x MetaX C500X 1P2D SGLang evolution, exploration graph, agent team collaboration, and knowledge" width="840">
@@ -30,7 +30,7 @@ forersi --session house-prices --task house-prices-cpu
 forersi --session my-task --harness claude
 ```
 
-ForeRSI installs missing agent CLIs, guides terminal sign-in when needed, and opens the agent panes beside `Work progress`. Pass `--harness` and `--model` to select `claude`, `codex`, `pi`, or `agy` (`agy` defaults to `gemini-4-neon` at `high` effort; other backends default to `medium`).
+ForeRSI installs missing agent CLIs, guides terminal sign-in when needed, and opens the agent panes beside `Work progress`. Sessions run on the default `pi` backend; pass `--harness` and `--model` to select `claude`, `codex`, or `agy` instead (`agy` defaults to `gemini-4-neon` at `high` effort; other backends default to `medium`).
 
 <details>
 <summary>More install options (pip, editable source build, update, HTTP proxy)</summary>
@@ -55,11 +55,13 @@ source "$HOME/.venvs/forersi/bin/activate"
 pip install -e .
 ```
 
-Update or uninstall (first [stop any running sessions](#inspect-progress-and-control-sessions); uninstalling preserves saved session outputs):
+Update or uninstall (first [stop any running sessions](#inspect-progress-and-control-sessions); uninstalling preserves saved session outputs). Use the `pip` lines if you installed with `pip`:
 
 ```bash
 uv tool upgrade forersi
 uv tool uninstall forersi
+pip install --upgrade forersi
+pip uninstall forersi
 ```
 
 After editing dependencies, `setup.py`, or `terminal/` in a source checkout, reinstall in editable mode:
@@ -80,11 +82,11 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ## Verified case studies
 
-All published results below come from independent benchmark runs inside isolated Git worktrees, read-only evaluator harnesses, and fresh cross-family blind reviews.
+All published results below come from independent benchmark runs inside isolated Git worktrees, read-only evaluator harnesses, and fresh zero-context blind reviews (clean-slate `Checker` sessions).
 
 | Case study | Hardware and baseline | Verified outcome | Anti-reward-hacking guard |
 | --- | --- | --- | --- |
-| LLM serving (`24x C500X`) | 24x MetaX C500X `1P2D` (`GLM-5.3-Flash-W8A8` + NextN on SGLang); `#0` enables W8A8, CP8, DeepEP LL, decode graphs, and NextN 5-step drafting (`accept_len 4.78`) | `c=128`: `3633.46` to `6465.21 tok/s` (`+77.94%`, node `#81`); `c=64`: `2978.59` to `4779.39 tok/s` (`+60.46%`, node `#43`); `c=32`: `1818.70` to `3052.80 tok/s` (`+67.85%`, TPOT `8.96 ms`, node `#69`) | 1,792 full ShareGPT requests (`#cached-token=0`), cold-start `--hot-hook 0` (`#69/#73`) and clean `#69` container (`#81`), dual-state KL + GSM8K 29/30 parity (`96.67%`), read-only harness, zero-context blind diff audit |
+| LLM serving (`24x C500X`) | 24x MetaX C500X `1P2D` (`GLM-5.3-Flash-W8A8` + NextN on SGLang); `#0` enables W8A8, CP8, DeepEP LL, decode graphs, and NextN 5-step drafting (`accept_len 4.78`) | `c=128`: `3633.46` to `6465.21 tok/s` (`+77.94%`, node `#81`); `c=64`: `2978.59` to `4779.39 tok/s` (`+60.46%`, node `#43`); `c=32`: `1818.70` to `3052.80 tok/s` (`+67.86%`, TPOT `8.96 ms`, node `#69`) | 1,792 full ShareGPT requests (`#cached-token=0`), cold-start `--hot-hook 0` (`#69/#73`) and clean `#69` container (`#81`), dual-state KL + GSM8K 29/30 parity (`96.67%`), read-only harness, zero-context blind diff audit |
 | Quantum compilation | Kaggle Google Quantum AI reference circuits under exact algebraic equivalence and salted holdout verification | Official overall score lifted from `1.00x` to `33.58x` across 50+ branches via tower-field arithmetic, windowed Bezout decoding, and C99 GVN + IR cancellation | `Checker` blocked approximate small-angle gate pruning (`#14`) on salted holdout exactness |
 | Local CPU starter | 4-thread laptop CPU, bundled MIT Ames Housing dataset (`--task house-prices-cpu`) | Locked holdout log-RMSE lowered by 21.9% (`0.1462` to `0.1142`) in under 10 minutes | `Checker` blocked pre-split target encoding (`#2`) for fold leakage before merge |
 
@@ -95,11 +97,11 @@ All published results below come from independent benchmark runs inside isolated
 <details>
 <summary>24x MetaX C500X 1P2D attribution, anti-reward-hacking guards, and transparent boundaries</summary>
 
-Starting from `#0` (`c=32`: `1818.70 tok/s`, `c=64`: `2978.59 tok/s`, `c=128`: `3633.46 tok/s`, `GSM8K 29/30 = 96.67%` on 1,792 full-length ShareGPT `3072 in / 1024 out` requests), ForeRSI evolved kernels, graph capture, communication, and scheduling continuously across three stages (`61.9 hours` wall-clock).
+Starting from `#0` (`c=32`: `1818.70 tok/s`, `c=64`: `2978.59 tok/s`, `c=128`: `3633.46 tok/s`, `GSM8K 29/30 = 96.67%` on 1,792 full-length ShareGPT `3072 in / 1024 out` requests), ForeRSI evolved kernels, graph capture, communication, and scheduling continuously across three stages (`61.9 hours` of cumulative active runtime).
 
 Seven verified mechanisms drove the throughput jump: a 64-lane `WY6` parallel KDA linear-attention verify kernel, an all-45-layer FFN pre-quantized collective, dual-PCIe-root 4-NIC `200 Gb/s` RoCEv2 Mooncake contiguous-page striping, 4-GPU `MX1` island head sharding with bit-exact int64 argmax, NextN `6x` to `1x` post-KV early activation pruning, lossless dual-stream expert doorbell with in-place dispatch zeroing (`#69`, `c=32` peak `3052.80 tok/s`, TPOT `8.96 ms`, `k3_kl_max = 3.350301` zero drift vs `#43`), and prefill replay slot alignment with `POST_REPLAY` double-buffer desync (`#73`, `6446.34 tok/s`), unified into single promoted trunk `#81` (`c=128` `6465.21 tok/s`, `c=64` `4768.76 tok/s`, `c=32` `3046.75 tok/s`, TPOT `8.95 ms`) via full-bucket prefill barrier gating.
 
-Four physical anti-reward-hacking guards back every promoted score. Formal evaluations disable prefix caching (`--disable-radix-cache` plus explicit `/flush_cache` between stages, verifying `1792 / 1792` full completions and `#cached-token = 0`), with cold-start `--hot-hook 0` scoring on `#69` and `#73` and clean-server `hot_reload` verification on merged trunk `#81`. Output parity checks dual-state teacher-forced KL divergence, GSM8K zero accuracy regression (`#0` and Stage 3 promoted trunk both `29/30 = 96.67%`), and retokenized token counts within `0.034%` of `#0`. Evaluator scripts stay OS read-only with SHA-256 locks, and a cross-family `Checker` audits cumulative diffs against `#0` with zero invalidated cheat nodes.
+Four physical anti-reward-hacking guards back every promoted score. Formal evaluations disable prefix caching (`--disable-radix-cache` plus explicit `/flush_cache` between stages, verifying `1792 / 1792` full completions and `#cached-token = 0`), with cold-start `--hot-hook 0` scoring on `#69` and `#73` and clean-server `hot_reload` verification on merged trunk `#81`. Output parity checks dual-state teacher-forced KL divergence, GSM8K zero accuracy regression (`#0` and Stage 3 promoted trunk both `29/30 = 96.67%`), and retokenized token counts within `0.034%` of `#0`. Evaluator scripts stay OS read-only with SHA-256 locks, and a fresh zero-context `Checker` session audits cumulative diffs against `#0` with zero invalidated cheat nodes (this run used the same `gemini-4-carbon` model for authors and `Checker`; cross-family pairing is configurable).
 
 Two boundaries stay disclosed upfront. Switching the `bfloat16` KDA recurrent state pool halves HBM and cross-node state bandwidth compared to `#0`'s `float32` fallback, introducing minor rounding drift that still requires `32K` to `64K` long-context validation. On networking, `#0` ran on single-NIC default `mlx5_2` while tuned multi-NIC runs used four PCIe-aligned NICs; a matched-code 1-NIC vs 4-NIC ablation (`#184`, `5490.49` vs `5770.30 tok/s`) attributes `+279.81 tok/s` (`+5.10%`) at `c=128` to 4-NIC striping, with the rest coming from kernel, graph, and scheduler gains.
 
@@ -201,7 +203,7 @@ Every built-in workflow shares the same scheduler, pane manager, and exploration
 | `task-default` | Task layer | Direct single-layer workflow for software engineering, tabular ML, competitions, and research tasks |
 | `task-inference` | Task layer | Direct single-layer workflow for LLM serving optimization across kernels, scheduling, KV cache, and multi-GPU concurrency |
 | `forersi-maintain` | Infrastructure layer | Repository maintenance workflow for evolving ForeRSI runtimes, terminal, built-in workflows, and docs in Git worktrees |
-| `sidecar-checker` | Reusable sidecar | Fresh-context cross-family blind verification (attached automatically or run standalone with `--reference`) |
+| `sidecar-checker` | Reusable sidecar | Fresh-context blind verification, preferring a different model family when available (attached automatically or run standalone with `--reference`) |
 | `sidecar-watchdog` | Reusable sidecar | Anomaly-triggered oversight and pool repair for live or saved sessions (attached or standalone with `--reference`) |
 | `sidecar-knowledge-live` | Reusable sidecar | Curates settled empirical trajectories and scouts uncovered primary blind spots into `<session>/knowledge/` during live runs |
 | `sidecar-knowledge-distill` | Reusable sidecar | Distills transferable mechanisms and boundaries from a `--reference` session into a reusable knowledge package |

@@ -9,7 +9,7 @@
 
 <p align="center"><a href="README.md">English</a> | 简体中文 | <a href="https://shiweijiezero.github.io/fore-rsi/">项目主页</a> | <a href="https://shiweijiezero.github.io/fore-rsi/docs/zh/">在线文档</a> | <a href="https://discord.gg/kqXHuqgfhU">Discord</a> | <a href="https://github.com/shiweijiezero/fore-rsi/discussions">社区讨论</a> | <a href="#社区与参与贡献">微信交流群</a></p>
 
-ForeRSI 是一个开源命令行工具与内置终端工作区，把本机已安装的 Claude Code、Codex、Antigravity 与 Pi 组织成协作工程团队。模型权重保持固定不变，系统在隔离的 Git 工作树里递归演进三层真实源码：目标任务代码、调度团队的 Python 工作流与校验钩子，以及 ForeRSI 自身的基础设施源码。成员分头深读一手源码与文献、编写探针并运行真实基准评测，只有通过跨模型家族零上下文盲审的改动才会晋升合流。
+ForeRSI 是一个开源命令行工具与内置终端工作区，把本机已安装的 Claude Code、Codex、Antigravity 与 Pi 组织成协作工程团队。模型权重保持固定不变，系统在隔离的 Git 工作树里递归演进三层真实源码：目标任务代码、调度团队的 Python 工作流与校验钩子，以及 ForeRSI 自身的基础设施源码。成员分头深读一手源码与文献、编写探针并运行真实基准评测，只有通过零上下文全新会话盲审（有可用的异构模型家族时优先选用）的改动才会晋升合流。
 
 <p align="center">
   <img src="docs/assets/forersi-demo_zh.svg" alt="ForeRSI 终端工作区演示：24 卡 MetaX C500X 1P2D SGLang 演进、探索图、Agent 团队协作与知识积累" width="840">
@@ -30,7 +30,7 @@ forersi --session house-prices --task house-prices-cpu_zh
 forersi --session my-task --harness claude
 ```
 
-若本机尚未安装对应 Agent CLI，启动时会自动下载并引导终端登录，随后打开成员窗格与 `Work progress` 界面。通过 `--harness` 与 `--model` 可自由切换 `claude`、`codex`、`pi` 或 `agy`（`agy` 默认 `gemini-4-neon` 与 `high` 推理强度，其余后端默认 `medium`）。
+若本机尚未安装对应 Agent CLI，启动时会自动下载并引导终端登录，随后打开成员窗格与 `Work progress` 界面。默认后端为 `pi`，通过 `--harness` 与 `--model` 可切换为 `claude`、`codex` 或 `agy`（`agy` 默认 `gemini-4-neon` 与 `high` 推理强度，其余后端默认 `medium`）。
 
 <details>
 <summary>更多安装方式（pip、源码可编辑安装、更新卸载与 HTTP 代理）</summary>
@@ -55,11 +55,13 @@ source "$HOME/.venvs/forersi/bin/activate"
 pip install -e .
 ```
 
-更新或卸载（操作前先[停止正在运行的会话](#查看进展与控制会话)；卸载会保留已保存的会话目录）：
+更新或卸载（操作前先[停止正在运行的会话](#查看进展与控制会话)；卸载会保留已保存的会话目录）。若使用 `pip` 安装，改用后两行：
 
 ```bash
 uv tool upgrade forersi
 uv tool uninstall forersi
+pip install --upgrade forersi
+pip uninstall forersi
 ```
 
 在源码目录修改了依赖、`setup.py` 或 `terminal/` 后，回到仓库根目录重新安装：
@@ -80,11 +82,11 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ## 真实硬件与算法实证
 
-下方所有公开成绩均来自独立硬件基准实验、隔离 Git 工作树、只读评测锁与跨模型家族零上下文盲审核验。
+下方所有公开成绩均来自独立硬件基准实验、隔离 Git 工作树、只读评测锁与零上下文全新会话盲审（独立无历史 `Checker`）核验。
 
 | 实证案例 | 硬件与强基线起点 | 经核验结果 | 防评测作弊护栏 |
 | --- | --- | --- | --- |
-| 24 卡大模型推理 | 沐曦 24 卡 C500X `1P2D`（SGLang 运行 `GLM-5.3-Flash-W8A8` + NextN）；`#0` 已开启 W8A8、CP8、DeepEP 低延迟、解码计算图与 NextN 五步投机（接受长度 `4.78`） | `c=128`：`3633.46` 升至 `6465.21 tok/s`（`+77.94%`，节点 `#81`）；`c=64`：`2978.59` 升至 `4779.39 tok/s`（`+60.46%`，节点 `#43`）；`c=32`：`1818.70` 升至 `3052.80 tok/s`（`+67.85%`，TPOT `8.96 ms`，节点 `#69`） | 1,792 条完整 ShareGPT（`#cached-token=0`）、`#69/#73` 无热钩子冷启动 `--hot-hook 0` 与 `#81` 洁净 `#69` 容器验证、双态 KL 与 GSM8K 29/30 持平（`96.67%`）、只读评测锁、零上下文累积 diff 盲审 |
+| 24 卡大模型推理 | 沐曦 24 卡 C500X `1P2D`（SGLang 运行 `GLM-5.3-Flash-W8A8` + NextN）；`#0` 已开启 W8A8、CP8、DeepEP 低延迟、解码计算图与 NextN 五步投机（接受长度 `4.78`） | `c=128`：`3633.46` 升至 `6465.21 tok/s`（`+77.94%`，节点 `#81`）；`c=64`：`2978.59` 升至 `4779.39 tok/s`（`+60.46%`，节点 `#43`）；`c=32`：`1818.70` 升至 `3052.80 tok/s`（`+67.86%`，TPOT `8.96 ms`，节点 `#69`） | 1,792 条完整 ShareGPT（`#cached-token=0`）、`#69/#73` 无热钩子冷启动 `--hot-hook 0` 与 `#81` 洁净 `#69` 容器验证、双态 KL 与 GSM8K 29/30 持平（`96.67%`）、只读评测锁、零上下文累积 diff 盲审 |
 | 容错量子编译 | Kaggle Google Quantum AI 官方参考电路，要求严格代数精确等价与加盐留出集零误差验证 | 50 余分支将官方综合得分从 `1.00x` 推至 `33.58x`（同构塔域算术、窗口贝祖解码与 C99 符号值编号及 IR 门对消） | `Checker` 在加盐留出集拦截破坏精确等价的小角度删门提交（`#14`） |
 | 本地 CPU 示例 | 本机 4 线程 CPU，内置 MIT 许可 Ames 房价数据集（`--task house-prices-cpu_zh`） | 10 分钟内将冻结留出集 log-RMSE 降低 21.9%（`0.1462` 降至 `0.1142`） | `Checker` 在合流前拦截切分前全局目标编码的数据泄漏（`#2`） |
 
@@ -95,11 +97,11 @@ export NO_PROXY=localhost,127.0.0.1,::1
 <details>
 <summary>沐曦 24 卡 1P2D 七项子机制归因、四重防作弊护栏与透明边界</summary>
 
-从全副武装的原版生产强基线 `#0`（1,792 条完整 ShareGPT `3072` 输入 / `1024` 输出零截断压测下，`c=32` `1818.70 tok/s`、`c=64` `2978.59 tok/s`、`c=128` `3633.46 tok/s`，`GSM8K 29/30 = 96.67%`）出发，ForeRSI 经三阶段连续 `61.9 小时`演进打通了算子、静态图、通信与调度全栈瓶颈。
+从已开启全套生产配置的基线 `#0`（1,792 条完整 ShareGPT `3072` 输入 / `1024` 输出零截断压测下，`c=32` `1818.70 tok/s`、`c=64` `2978.59 tok/s`、`c=128` `3633.46 tok/s`，`GSM8K 29/30 = 96.67%`）出发，ForeRSI 经三阶段累计 `61.9 小时`活跃运行时长的演进，在算子、静态图、通信与调度上取得净增益。
 
 核心增益来自七项经核验的子机制：适配 `64-lane` 波前几何的 `WY6` 六阶并行 KDA 线性注意力验证核、全 45 层 FFN 前置 INT8 量化汇聚通信、双 PCIe 根复合体亲和的四张 `200 Gb/s` RoCEv2 网卡 Mooncake 连续页条带化、四卡 `MX1` 头岛分片配保序 64 位整数精确 `argmax`、NextN 写 KV 后 `6x` 到 `1x` 激活早裁剪、无损专家双流即时门铃与原地清零分发计数（`#69`，`c=32` 峰值 `3052.80 tok/s`，TPOT `8.96 ms`，与 `#43` 逐位一致 `k3_kl_max = 3.350301` 零漂移），以及预填重放槽位对齐与 `POST_REPLAY` 双缓冲去同步（`#73`，`6446.34 tok/s`），最终通过满桶门控预填栅栏合流至统一主干 `#81`（`c=128` `6465.21 tok/s`、`c=64` `4768.76 tok/s`、`c=32` `3046.75 tok/s`，TPOT `8.95 ms`）。
 
-每一项晋升成绩都受四重防评测作弊物理护栏约束。正式压测双端关闭前缀缓存（`--disable-radix-cache` 并在各阶段前后显式执行 `/flush_cache`，核验 `1792 / 1792` 零报错且 `#cached-token = 0`），其中 `#69` 与 `#73` 运行无热钩子冷启动 `--hot-hook 0`，合流主干 `#81` 在洁净 `#69` 常驻容器上通过 `hot_reload` 满量验证。输出校验覆盖无缓存与前缀缓存双态 teacher-forced KL 散度、GSM8K 零精度回退（`#0` 与 Stage 3 晋升主干均为 `29/30 = 96.67%` 严格持平）以及客户端重分词误差控制在 `0.034%` 以内。评测脚本加操作系统只读权限与 SHA-256 校验锁，跨模型家族 `Checker` 在零历史上下文中通读相对 `#0` 的累积代码差异，作弊作废节点为 `0` 个。
+每一项晋升成绩都受四重防评测作弊物理护栏约束。正式压测双端关闭前缀缓存（`--disable-radix-cache` 并在各阶段前后显式执行 `/flush_cache`，核验 `1792 / 1792` 零报错且 `#cached-token = 0`），其中 `#69` 与 `#73` 运行无热钩子冷启动 `--hot-hook 0`，合流主干 `#81` 在洁净 `#69` 常驻容器上通过 `hot_reload` 满量验证。输出校验覆盖无缓存与前缀缓存双态 teacher-forced KL 散度、GSM8K 零精度回退（`#0` 与 Stage 3 晋升主干均为 `29/30 = 96.67%` 严格持平）以及客户端重分词误差控制在 `0.034%` 以内。评测脚本加操作系统只读权限与 SHA-256 校验锁，全新零历史会话中的 `Checker` 通读相对 `#0` 的累积代码差异，作弊作废节点为 `0` 个（本场作者与 `Checker` 同为 `gemini-4-carbon`，框架支持另行配置异构模型家族）。
 
 两项透明边界同样前置披露。`bfloat16` KDA 循环状态池相对 `#0` 的 `float32` 回退减半了显存与跨机状态带宽，属于有损精度折中，32K 至 64K 超长上下文递推漂移仍需单独补测覆盖。网卡拓扑方面，`#0` 采用单网卡默认参数 `mlx5_2`，调优阶段启用四张 PCIe 亲和网卡，同代码单网卡对照实验（`#184`，`5490.49` 对比 `5770.30 tok/s`）证实四网卡在 `c=128` 净贡献 `+279.81 tok/s`（`+5.10%`），其余端到端增益均来自算子、静态图与调度架构优化。
 
@@ -201,7 +203,7 @@ ForeRSI 把自主改进拆成三个衔接的层次，并从效果（目标指标
 | `task-default` | 任务层 | 单层直接运行的通用任务工作流，适合软件工程、算法竞赛、表格建模与开放研究课题 |
 | `task-inference` | 任务层 | 单层直接运行的大模型推理优化工作流，覆盖算子、调度、KV 缓存与多卡并发 |
 | `forersi-maintain` | 基础设施层 | 在隔离 Git 工作树中演进 ForeRSI 核心运行时、终端、内置工作流与文档 |
-| `sidecar-checker` | 通用子工作流 | 在全新上下文中执行跨模型家族独立盲审（搭配 `--reference` 单独运行或自动内嵌挂载） |
+| `sidecar-checker` | 通用子工作流 | 在全新上下文中执行独立盲审，有可用的异构模型家族时优先选用（搭配 `--reference` 单独运行或自动内嵌挂载） |
 | `sidecar-watchdog` | 通用子工作流 | 对运行中或已保存会话执行异常触发巡检与状态修复（搭配 `--reference` 或内嵌挂载） |
 | `sidecar-knowledge-live` | 通用子工作流 | 在任务运行期间按结算批次整理实证卡片并异步主动拓荒盲区，写入 `<session>/knowledge/` |
 | `sidecar-knowledge-distill` | 通用子工作流 | 从 `--reference` 历史会话提炼可迁移的通用机制与边界，合入目标持久知识包 |
