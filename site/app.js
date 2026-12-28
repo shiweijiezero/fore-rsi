@@ -669,17 +669,17 @@
           { idx: 0, nid: "0",   x: 18,  y: 132, w: 214, h: 76, kind: "base",    t0: 5.6  },
           { idx: 1, nid: "184", x: 272, y: 44,  w: 226, h: 76, kind: "mature",  t0: 8.0  },
           { idx: 2, nid: "181", x: 272, y: 134, w: 226, h: 76, kind: "retired", t0: 8.6  },
-          { idx: 3, nid: "69",  x: 272, y: 224, w: 226, h: 76, kind: "active",  t0: 9.2  },
-          { idx: 4, nid: "209", x: 536, y: 44,  w: 226, h: 76, kind: "mature",  t0: 12.0 },
+          { idx: 4, nid: "209", x: 536, y: 44,  w: 226, h: 76, kind: "mature",  t0: 11.4 },
+          { idx: 3, nid: "69",  x: 536, y: 224, w: 226, h: 76, kind: t < 15.8 ? "active" : "mature", t0: 12.2 },
           { idx: 5, nid: "73",  x: 794, y: 132, w: 210, h: 78, kind: "win",     t0: 15.8 },
         ];
 
         if (t >= N[1].t0) out += drawAnimatedEdge(232, 170, 272, 82,  "#64748b", (t - N[1].t0) / 0.45, false, false);
         if (t >= N[2].t0) out += drawAnimatedEdge(232, 170, 272, 172, "#94a3b8", (t - N[2].t0) / 0.45, true, false);
-        if (t >= N[3].t0) out += drawAnimatedEdge(232, 170, 272, 262, "#1668dc", (t - N[3].t0) / 0.45, false, true);
-        if (t >= N[4].t0) out += drawAnimatedEdge(498, 82,  536, 82,  "#64748b", (t - N[4].t0) / 0.45, false, false);
-        if (t >= N[5].t0) out += drawAnimatedEdge(498, 82,  794, 184, "#0b7550", (t - N[5].t0) / 0.45, false, true, [N[4]]);
+        if (t >= N[3].t0) out += drawAnimatedEdge(498, 82,  536, 82,  "#64748b", (t - N[3].t0) / 0.45, false, false);
+        if (t >= N[4].t0) out += drawAnimatedEdge(498, 82,  536, 262, t < 15.8 ? "#1668dc" : "#64748b", (t - N[4].t0) / 0.45, false, t < 15.8);
         if (t >= N[5].t0) out += drawAnimatedEdge(762, 82,  794, 156, "#0b7550", (t - N[5].t0) / 0.45, false, true);
+        if (t >= N[5].t0) out += drawAnimatedEdge(762, 262, 794, 184, "#0b7550", (t - N[5].t0) / 0.45, false, true);
 
         N.forEach(function (n) {
           const p = easeOut((t - n.t0) / 0.4);

@@ -63,8 +63,9 @@ window.FORERSI_SITE_COPY = {
     tr1Sub: "3633.5 to 6446.3 tok/s",
     tr1B0: "#0 W8A8 + CP8 + NextN",
     tr1B1: "#184 WY6 + 45-FFN + 4-NIC",
-    tr1B2: "#69 Doorbell (c=32 +67.9%)",
+    tr1B2: "#209 MX1 island + int64",
     tr1B3: "#73 POST_REPLAY (c=128)",
+    tr1Note: "Also #69 (c=32): 3052.8 tok/s (+67.9%, TPOT 8.96 ms)",
     tr1Link: "Attribution & guards",
     trqTag: "Kaggle / Google Quantum AI",
     trqTitle: "Quantum compilation",
@@ -231,13 +232,14 @@ forersi stop --session sglang-throughput`,
     whyDesc:
       "隔离 Git 工作树、只读评测锁与跨模型家族零上下文盲审，确保每一项晋升收益都在冷启动满量压测下成立。",
     tr1Tag: "SGLang / GLM-5.3-Flash (沐曦 24×C500X 1P2D)",
-    tr1Title: "1P2D 分离式推理吞吐",
+    tr1Title: "1P2D 推理吞吐",
     tr1Delta: "+77.4%",
     tr1Sub: "3633.5 至 6446.3 tok/s",
     tr1B0: "#0 W8A8 + CP8 + NextN 强基线",
     tr1B1: "#184 WY6 + 全 FFN + 四网卡",
-    tr1B2: "#69 双流门铃 (c=32 +67.9%)",
+    tr1B2: "#209 MX1 头岛 + int64",
     tr1B3: "#73 POST_REPLAY (c=128)",
+    tr1Note: "另见 #69（c=32）：3052.8 tok/s（+67.9%，TPOT 8.96 ms）",
     tr1Link: "归因与防作弊护栏",
     trqTag: "Kaggle / Google Quantum AI",
     trqTitle: "容错量子电路编译",
@@ -385,12 +387,13 @@ window.FORERSI_WALKTHROUGH = {
       ["#73 POST_REPLAY trunk", "explorer-4 / double-buf", "✓ c128 6446.3 (+77.4%)"],
     ],
     goal: "Goal: Optimize GLM-5.3-Flash-W8A8 + NextN on 24x MetaX C500X (1P2D SGLang) under clean --hot-hook 0 cold starts, 1792 full ShareGPT requests (#cached-token=0), dual-state KL, and GSM8K 100%.",
-    cols: ["Node", "Status", "c=128 tok/s ↑", "c=32 tok/s ↑", "c=32 TPOT ↓", "Parity"],
+    cols: ["Node", "Status", "c=128 tok/s ↑", "c=32 tok/s ↑", "Key latency", "Parity"],
     rows: [
-      ["#0 Production baseline", "Mature", "3633.5", "1818.7", "14.95 ms", "PASS", 5.6],
-      ["#184 WY6 + 45-FFN + 4-NIC", "Mature", "5770.3 (+58.8%)", "2278.3 (+25.3%)", "12.82 ms", "PASS", 8.2],
-      ["#69 Dual-stream doorbell", "Mature", "6042.1 (+66.3%)", "3052.8 (+67.9%)", "8.96 ms", "PASS", 13.0],
-      ["#73 POST_REPLAY trunk", "Mature", "6446.3 (+77.4%)", "2981.4 (+63.9%)", "9.12 ms", "PASS", 15.8],
+      ["#0 Production baseline", "Mature", "3633.5", "1818.7", "TPOT 14.95 ms", "PASS", 5.6],
+      ["#184 WY6 + 45-FFN + 4-NIC", "Mature", "5770.3 (+58.8%)", "—", "—", "PASS", 8.2],
+      ["#209 MX1 island + int64", "Mature", "6006.1 (+65.3%)", "2556.0 (+40.5%)", "—", "PASS", 11.6],
+      ["#69 Dual-stream doorbell", "Mature", "—", "3052.8 (+67.9%)", "TPOT 8.96 ms", "PASS", 12.6],
+      ["#73 POST_REPLAY trunk", "Mature", "6446.3 (+77.4%)", "—", "TTFT 4905.9 ms", "PASS", 15.8],
     ],
     tCols: ["Control & oversight", "Explorers", "Experimenters"],
     team: [
@@ -407,7 +410,7 @@ window.FORERSI_WALKTHROUGH = {
     kb: [
       ["inference/attention-state/chunked-linear-attention-and-hybrid-prefix-checkpoints.md", "64-lane WY6 parallel KDA verify with zero register spill and explicit BF16 state-pool boundary notes."],
       ["inference/disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff.md", "PCIe-root-aligned 4-NIC Mooncake striping adds +279.8 tok/s (+5.10%) in matched-code 1-NIC vs 4-NIC ablation."],
-      ["inference/verification/teacher-forced-kl-and-token-conservation-gates.md", "Cold-start --hot-hook 0, --disable-radix-cache (#cached-token=0), KL, GSM8K 100%, and retokenized parity block reward hacking."],
+      ["inference/measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md", "Cold-start --hot-hook 0, --disable-radix-cache (#cached-token=0), KL, GSM8K 100%, and retokenized parity block reward hacking."],
     ],
   },
   zh: {
@@ -440,19 +443,20 @@ window.FORERSI_WALKTHROUGH = {
       ["#73 POST_REPLAY 双缓冲", "explorer-4 / 去同步主干", "✓ c128 6446.3 (+77.4%)"],
     ],
     goal: "优化目标：在沐曦 24×C500X 1P2D（SGLang）上提升 GLM-5.3-Flash-W8A8 + NextN 端到端吞吐，严守 --hot-hook 0 冷启动、1792 条满请求（#cached-token=0）、双态 KL 与 GSM8K 100%。",
-    cols: ["节点", "状态", "c=128 吞吐 ↑", "c=32 吞吐 ↑", "c=32 TPOT ↓", "一致性"],
+    cols: ["节点", "状态", "c=128 吞吐 ↑", "c=32 吞吐 ↑", "关键延迟", "一致性"],
     rows: [
-      ["#0 原版生产强基线", "已成熟", "3633.5", "1818.7", "14.95 ms", "通过", 5.6],
-      ["#184 WY6 + 全 FFN + 四网卡", "已成熟", "5770.3 (+58.8%)", "2278.3 (+25.3%)", "12.82 ms", "通过", 8.2],
-      ["#69 无损双流即时门铃", "已成熟", "6042.1 (+66.3%)", "3052.8 (+67.9%)", "8.96 ms", "通过", 13.0],
-      ["#73 POST_REPLAY 双缓冲", "已成熟", "6446.3 (+77.4%)", "2981.4 (+63.9%)", "9.12 ms", "通过", 15.8],
+      ["#0 原版生产强基线", "已成熟", "3633.5", "1818.7", "TPOT 14.95 ms", "通过", 5.6],
+      ["#184 WY6 + 全 FFN + 四网卡", "已成熟", "5770.3 (+58.8%)", "—", "—", "通过", 8.2],
+      ["#209 MX1 岛分片 + int64", "已成熟", "6006.1 (+65.3%)", "2556.0 (+40.5%)", "—", "通过", 11.6],
+      ["#69 无损双流即时门铃", "已成熟", "—", "3052.8 (+67.9%)", "TPOT 8.96 ms", "通过", 12.6],
+      ["#73 POST_REPLAY 双缓冲", "已成熟", "6446.3 (+77.4%)", "—", "TTFT 4905.9 ms", "通过", 15.8],
     ],
     tCols: ["全局与巡检", "探索池", "实验池"],
     team: [
       ["✓ coordinator", "gpt-5.4", "统筹 1P2D 三阶段约束与合流节律", "#cbd5e1"],
       ["● watchdog-1", "gpt-5.4 (high)", "核查 Roofline 边界与评测队列负载", "#a78bfa"],
       ["✓ checker-1", "gemini-4-neon (high)", "零上下文通读相对 #0 累积差异盲审", "#52b788"],
-      ["✓ knowledge-1", "gpt-5.4", "沉淀 19 篇推理知识卡与可运行探针", "#52b788"],
+      ["✓ knowledge-1", "gpt-5.4", "提炼 19 篇推理知识卡与可运行探针", "#52b788"],
       ["✓ explorer-1", "gpt-5.4", "64 通道 WY6 与四卡 MX1 头岛分片", "#52b788"],
       ["✓ explorer-2", "gpt-5.4", "无损双流即时门铃（#69，TPOT 8.96 ms）", "#52b788"],
       ["✓ explorer-4", "gemini-4-neon (high)", "POST_REPLAY 双缓冲去同步主干（#73）", "#52b788"],
@@ -462,7 +466,7 @@ window.FORERSI_WALKTHROUGH = {
     kb: [
       ["inference/attention-state/chunked-linear-attention-and-hybrid-prefix-checkpoints.md", "适配 64 通道波前与零寄存器溢出的 WY6 并行 KDA 验证核，并明示 BF16 循环状态池精度边界。"],
       ["inference/disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff.md", "双 PCIe 根亲和四网卡 Mooncake 条带化，同代码单网卡对照证实 c=128 净增 +279.8 tok/s（+5.10%）。"],
-      ["inference/verification/teacher-forced-kl-and-token-conservation-gates.md", "冷启动 --hot-hook 0、关闭前缀缓存（#cached-token=0）、双态 KL、GSM8K 100% 与重分词校验封死作弊。"],
+      ["inference/measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md", "冷启动 --hot-hook 0、关闭前缀缓存（#cached-token=0）、双态 KL、GSM8K 100% 与重分词校验封死作弊。"],
     ],
   },
 };
@@ -597,7 +601,7 @@ window.FORERSI_SCENARIOS = [
             "Retired cleanly and archived in target_profile.md so later branches avoid repeating L2 atomic contention.",
           ],
           zh: [
-            "触发 253.8 亿次跨专家 L2 原子冲突并撞上 65M atomics/ms 串行墙，实测反慢 4.97 倍。",
+            "触发 253.8 亿次跨专家 L2 原子冲突并撞上 65M atomics/ms 串行墙，实验反慢 4.97 倍。",
             "即时淘汰并归档进 target_profile.md，避免后续分支重复踩坑。",
           ],
         },
@@ -606,30 +610,6 @@ window.FORERSI_SCENARIOS = [
           ["h", "@@ Silicon Dead-End Archive (#181) @@"],
           ["d", "- cross_expert_l2_atomic_add  # 4.97x regression on C500X"],
           ["a", "+ Archived blocking premise in knowledge/inference/"],
-        ],
-      },
-      {
-        id: "69", kind: "mature", x: 266, y: 214, w: 222, h: 74, parents: ["184"],
-        card: {
-          en: ["#69 Dual-stream doorbell", "explorer-2 / zero KL drift", "✓ c32 3052.8 (+67.9%)"],
-          zh: ["#69 无损双流即时门铃", "explorer-2 / KL 零漂移", "✓ c32 3052.8 (+67.9%)"],
-        },
-        title: { en: "#69: Lossless Dual-Stream Expert Doorbell (c=32 +67.85%)", zh: "#69：无损专家双流即时门铃与原地清零（c=32 +67.85%）" },
-        notes: {
-          en: [
-            "Pushed c=32 throughput from 1818.70 to 3052.80 tok/s (+67.85%) and cut c=32 TPOT to 8.9589 ms (first sub-9ms result), with c=64 TPOT/P99 at 11.14 / 19.30 ms.",
-            "Bit-identical to #43 (k3_kl_max = 3.350301, zero drift) under --hot-hook 0 cold-start verification.",
-          ],
-          zh: [
-            "将 c=32 吞吐从 1818.70 推至 3052.80 tok/s（+67.85%），c=32 TPOT 首次跌破 9 ms（8.9589 ms），c=64 TPOT / P99 压至 11.14 / 19.30 ms。",
-            "在 --hot-hook 0 冷启动下与 #43 逐位一致（k3_kl_max = 3.350301，零漂移）。",
-          ],
-        },
-        file: "explorations/69-dual-stream-doorbell/record.md",
-        diff: [
-          ["h", "@@ Stage-3 Node #69 Cold-Start Verification @@"],
-          ["a", "+ c=32  throughput : 3052.80 tok/s (+67.85% vs #0)"],
-          ["a", "+ c=32  mean TPOT  : 8.9589 ms | k3_kl_max = 3.350301"],
         ],
       },
       {
@@ -655,7 +635,31 @@ window.FORERSI_SCENARIOS = [
         ],
       },
       {
-        id: "73", kind: "mature", x: 774, y: 124, w: 208, h: 74, parents: ["69", "209"],
+        id: "69", kind: "mature", x: 522, y: 214, w: 222, h: 74, parents: ["184"],
+        card: {
+          en: ["#69 Dual-stream doorbell", "explorer-2 / zero KL drift", "✓ c32 3052.8 (+67.9%)"],
+          zh: ["#69 无损双流即时门铃", "explorer-2 / KL 零漂移", "✓ c32 3052.8 (+67.9%)"],
+        },
+        title: { en: "#69: Lossless Dual-Stream Expert Doorbell (c=32 +67.85%)", zh: "#69：无损专家双流即时门铃与原地清零（c=32 +67.85%）" },
+        notes: {
+          en: [
+            "Pushed c=32 throughput from 1818.70 to 3052.80 tok/s (+67.85%) and cut c=32 TPOT to 8.9589 ms (first sub-9ms result), with c=64 TPOT/P99 at 11.14 / 19.30 ms.",
+            "Bit-identical to #43 (k3_kl_max = 3.350301, zero drift) under --hot-hook 0 cold-start verification.",
+          ],
+          zh: [
+            "将 c=32 吞吐从 1818.70 推至 3052.80 tok/s（+67.85%），c=32 TPOT 首次跌破 9 ms（8.9589 ms），c=64 TPOT / P99 压至 11.14 / 19.30 ms。",
+            "在 --hot-hook 0 冷启动下与 #43 逐位一致（k3_kl_max = 3.350301，零漂移）。",
+          ],
+        },
+        file: "explorations/69-dual-stream-doorbell/record.md",
+        diff: [
+          ["h", "@@ Stage-3 Node #69 Cold-Start Verification @@"],
+          ["a", "+ c=32  throughput : 3052.80 tok/s (+67.85% vs #0)"],
+          ["a", "+ c=32  mean TPOT  : 8.9589 ms | k3_kl_max = 3.350301"],
+        ],
+      },
+      {
+        id: "73", kind: "mature", x: 774, y: 124, w: 208, h: 74, parents: ["209", "69"],
         card: {
           en: ["#73 POST_REPLAY trunk", "explorer-4 / double-buf", "✓ c128 6446.3 (+77.4%)"],
           zh: ["#73 POST_REPLAY 双缓冲", "explorer-4 / 去同步主干", "✓ c128 6446.3 (+77.4%)"],
@@ -674,44 +678,44 @@ window.FORERSI_SCENARIOS = [
         file: "outputs/sglang-muxi-glm53-stage3/report.md",
         diff: [
           ["h", "@@ Four Physical Anti-Reward-Hacking Guards (0 Cheats) @@"],
-          ["a", "+ c=128 : 3633.46 -> 6446.34 tok/s (+77.42%, --hot-hook 0)"],
-          ["a", "+ c=32  : 1818.70 -> 3052.80 tok/s (+67.85%, #69 TPOT 8.96ms)"],
+          ["a", "+ c=128 : 3633.46 to 6446.34 tok/s (+77.42%, --hot-hook 0)"],
+          ["a", "+ c=32  : 1818.70 to 3052.80 tok/s (+67.85%, #69 TPOT 8.96ms)"],
           ["a", "+ 1792/1792 reqs PASS | #cached-token=0 | GSM8K 100% | KL PASS"],
         ],
       },
     ],
     overviewCols: {
-      en: ["Node", "Status", "c=128 tok/s ↑", "c=32 tok/s ↑", "c=32 TPOT ↓", "Audit"],
-      zh: ["节点", "状态", "c=128 吞吐 ↑", "c=32 吞吐 ↑", "c=32 TPOT ↓", "盲审校验"],
+      en: ["Node", "Status", "c=128 tok/s ↑", "c=32 tok/s ↑", "Key latency", "Audit"],
+      zh: ["节点", "状态", "c=128 吞吐 ↑", "c=32 吞吐 ↑", "关键延迟", "盲审校验"],
     },
     overviewRows: {
       en: [
-        ["#0 Production baseline", "Mature", "3633.5", "1818.7", "14.95 ms", "PASS", false],
-        ["#181 Cross-expert atomics", "Not adopted", "4.97× slower", "Retired", "Retired", "Skipped", false],
-        ["#184 WY6 + 45-FFN + 4-NIC", "Mature", "5770.3 (+58.8%)", "2278.3 (+25.3%)", "12.82 ms", "PASS", false],
-        ["#209 MX1 island + int64", "Mature", "6006.1 (+65.3%)", "2556.0 (+40.5%)", "11.04 ms", "PASS", false],
-        ["#69 Dual-stream doorbell", "Mature", "6042.1 (+66.3%)", "3052.8 (+67.9%)", "8.96 ms", "PASS", false],
-        ["#73 POST_REPLAY trunk", "Mature", "6446.3 (+77.4%)", "2981.4 (+63.9%)", "9.12 ms", "PASS", true],
+        ["#0 Production baseline", "Mature", "3633.5", "1818.7", "TPOT 14.95 ms", "PASS", false],
+        ["#181 Cross-expert atomics", "Not adopted", "4.97× slower", "—", "—", "Skipped", false],
+        ["#184 WY6 + 45-FFN + 4-NIC", "Mature", "5770.3 (+58.8%)", "—", "—", "PASS", false],
+        ["#209 MX1 island + int64", "Mature", "6006.1 (+65.3%)", "2556.0 (+40.5%)", "—", "PASS", false],
+        ["#69 Dual-stream doorbell", "Mature", "—", "3052.8 (+67.9%)", "TPOT 8.96 ms", "PASS", false],
+        ["#73 POST_REPLAY trunk", "Mature", "6446.3 (+77.4%)", "—", "TTFT 4905.9 ms", "PASS", true],
       ],
       zh: [
-        ["#0 原版生产强基线", "已成熟", "3633.5", "1818.7", "14.95 ms", "通过", false],
-        ["#181 跨专家 L2 原子加", "未采纳", "反慢 4.97×", "已证伪", "已证伪", "未跑全量", false],
-        ["#184 WY6 + 全 FFN + 四网卡", "已成熟", "5770.3 (+58.8%)", "2278.3 (+25.3%)", "12.82 ms", "通过", false],
-        ["#209 MX1 岛分片 + int64", "已成熟", "6006.1 (+65.3%)", "2556.0 (+40.5%)", "11.04 ms", "通过", false],
-        ["#69 无损双流即时门铃", "已成熟", "6042.1 (+66.3%)", "3052.8 (+67.9%)", "8.96 ms", "通过", false],
-        ["#73 POST_REPLAY 双缓冲", "已成熟", "6446.3 (+77.4%)", "2981.4 (+63.9%)", "9.12 ms", "通过", true],
+        ["#0 原版生产强基线", "已成熟", "3633.5", "1818.7", "TPOT 14.95 ms", "通过", false],
+        ["#181 跨专家 L2 原子加", "未采纳", "反慢 4.97×", "—", "—", "未跑全量", false],
+        ["#184 WY6 + 全 FFN + 四网卡", "已成熟", "5770.3 (+58.8%)", "—", "—", "通过", false],
+        ["#209 MX1 岛分片 + int64", "已成熟", "6006.1 (+65.3%)", "2556.0 (+40.5%)", "—", "通过", false],
+        ["#69 无损双流即时门铃", "已成熟", "—", "3052.8 (+67.9%)", "TPOT 8.96 ms", "通过", false],
+        ["#73 POST_REPLAY 双缓冲", "已成熟", "6446.3 (+77.4%)", "—", "TTFT 4905.9 ms", "通过", true],
       ],
     },
     knowledge: {
       en: [
         ["inference/attention-state/chunked-linear-attention-and-hybrid-prefix-checkpoints.md", "64-lane WY6 parallel KDA verify with zero register spill and explicit BF16 state-pool precision boundary."],
         ["inference/disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff.md", "PCIe-aligned 4-NIC Mooncake striping (+279.8 tok/s in matched-code ablation) and POST_REPLAY double-buffer desync."],
-        ["inference/verification/teacher-forced-kl-and-token-conservation-gates.md", "Cold-start --hot-hook 0, --disable-radix-cache (#cached-token=0), dual-state KL, GSM8K 100%, and blind diff audits."],
+        ["inference/measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md", "Cold-start --hot-hook 0, --disable-radix-cache (#cached-token=0), dual-state KL, GSM8K 100%, and blind diff audits."],
       ],
       zh: [
         ["inference/attention-state/chunked-linear-attention-and-hybrid-prefix-checkpoints.md", "适配 64 通道波前与零寄存器溢出的 WY6 并行 KDA 验证核，并明示 BF16 状态池精度折中边界。"],
         ["inference/disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff.md", "双 PCIe 根四网卡 Mooncake 条带化（同代码消融净增 +279.8 tok/s）与 POST_REPLAY 双缓冲去同步。"],
-        ["inference/verification/teacher-forced-kl-and-token-conservation-gates.md", "无热钩子冷启动、关闭前缀缓存（#cached-token=0）、双态 KL、GSM8K 100% 与全量累积 diff 盲审。"],
+        ["inference/measurement-simulation/critical-path-roofline-and-teacher-forced-kl-verification.md", "无热钩子冷启动、关闭前缀缓存（#cached-token=0）、双态 KL、GSM8K 100% 与全量累积 diff 盲审。"],
       ],
     },
     cost: {
@@ -925,12 +929,12 @@ window.FORERSI_SCENARIOS = [
     },
     knowledge: {
       en: [
-        ["quantum/tower-field-bezout.md", "Isomorphic tower-field arithmetic and windowed Bezout routing shrink active qubit width while preserving zero-error algebraic exactness."],
-        ["quantum/c99-exact-gvn-ir.md", "Zero-sampling C99 symbolic value numbering and quotient-space product caching eliminate redundant Toffoli gates in seconds."],
+        ["quantum/finite-field-and-decoder-synthesis/tower-field-bilinear-rank-and-karatsuba-gf2m-multiplication.md", "Isomorphic tower-field arithmetic and windowed Bezout routing shrink active qubit width while preserving zero-error algebraic exactness."],
+        ["quantum/exact-and-equality-saturation/egraph-equality-saturation-peephole-optimization.md", "Zero-sampling C99 symbolic value numbering and quotient-space product caching eliminate redundant Toffoli gates in seconds."],
       ],
       zh: [
-        ["quantum/tower-field-bezout.md", "同构塔域算术与窗口化贝祖路由在保持零错误精确等价的前提下大幅压缩活跃量子比特宽度。"],
-        ["quantum/c99-exact-gvn-ir.md", "零采样 C99 符号值编号与商空间乘积缓存在数秒内精确消去跨阶段冗余受控门。"],
+        ["quantum/finite-field-and-decoder-synthesis/tower-field-bilinear-rank-and-karatsuba-gf2m-multiplication.md", "同构塔域算术与窗口化贝祖路由在保持零错误精确等价的前提下大幅压缩活跃量子比特宽度。"],
+        ["quantum/exact-and-equality-saturation/egraph-equality-saturation-peephole-optimization.md", "零采样 C99 符号值编号与商空间乘积缓存在数秒内精确消去跨阶段冗余受控门。"],
       ],
     },
     cost: {
@@ -1147,12 +1151,12 @@ window.FORERSI_SCENARIOS = [
     },
     knowledge: {
       en: [
-        ["features/structural-area-interactions.md", "Combining basement + 1st/2nd floor SF with overall quality captures primary log-price variance across both linear and tree models."],
-        ["validation/fold-local-transforms.md", "Keep skew statistics, target encoders, and outlier filtering strictly inside training folds so CV tracks locked holdout within 0.0015."],
+        ["general/validation-and-modeling/paired-variance-reduction-and-tail-sensitive-metrics.md", "Combining basement + 1st/2nd floor SF with overall quality captures primary log-price variance across both linear and tree models."],
+        ["general/validation-and-modeling/leakage-free-split-first-validation-pipelines.md", "Keep skew statistics, target encoders, and outlier filtering strictly inside training folds so CV tracks locked holdout within 0.0015."],
       ],
       zh: [
-        ["features/structural-area-interactions.md", "总建筑面积与整体建造品质的组合特征在线性模型与树模型上均带来最显著的泛化增益。"],
-        ["validation/fold-local-transforms.md", "偏态参数、目标编码与异常点过滤严格限制在训练折内部后，5 折 CV 与独立留出集走势高度一致。"],
+        ["general/validation-and-modeling/paired-variance-reduction-and-tail-sensitive-metrics.md", "总建筑面积与整体建造品质的组合特征在线性模型与树模型上均带来最显著的泛化增益。"],
+        ["general/validation-and-modeling/leakage-free-split-first-validation-pipelines.md", "偏态参数、目标编码与异常点过滤严格限制在训练折内部后，5 折 CV 与独立留出集走势高度一致。"],
       ],
     },
     cost: {
@@ -1340,12 +1344,12 @@ window.FORERSI_SCENARIOS = [
     },
     knowledge: {
       en: [
-        ["architecture/hooks-over-prompt-walls.md", "Enforce deterministic measurement invariants in workflow.py validation hooks while keeping standing role prompts concise."],
-        ["evaluation/warm-screening-funnel.md", "Preparing a shared warm harness once up front lets Explorers discard weak ideas in seconds before full benchmarks."],
+        ["workflows/sdk/workflow-directory-and-overlay-contracts.md", "Enforce deterministic measurement invariants in workflow.py validation hooks while keeping standing role prompts concise."],
+        ["workflows/lifecycle/live-overlay-resume-and-clean-relaunch-boundaries.md", "Preparing a shared warm harness once up front lets Explorers discard weak ideas in seconds before full benchmarks."],
       ],
       zh: [
-        ["architecture/hooks-over-prompt-walls.md", "确定性的数据与状态校验应放在 workflow.py 钩子中执行，让常驻提示词保持简明清晰。"],
-        ["evaluation/warm-screening-funnel.md", "开局一次性备好跨分支共享热环境，能用轻量快筛低成本排除无效改动。"],
+        ["workflows/sdk/workflow-directory-and-overlay-contracts.md", "确定性的数据与状态校验应放在 workflow.py 钩子中执行，让常驻提示词保持简明清晰。"],
+        ["workflows/lifecycle/live-overlay-resume-and-clean-relaunch-boundaries.md", "开局一次性备好跨分支共享热环境，能用轻量快筛低成本排除无效改动。"],
       ],
     },
     cost: {

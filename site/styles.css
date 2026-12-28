@@ -1402,6 +1402,13 @@ html[lang="zh-CN"] .qs-copy h2 {
   margin-bottom: 18px;
 }
 
+.traj-note {
+  margin: -10px 0 14px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+
 .bar-meta {
   display: flex;
   justify-content: space-between;

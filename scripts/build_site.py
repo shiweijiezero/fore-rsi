@@ -582,9 +582,10 @@ def preprocess_markdown(raw_md: str, src_rel: str, lang: str, root_prefix: str) 
             text,
         )
         vid_file = "walkthrough_zh.mp4" if lang == "zh" else "walkthrough.mp4"
+        poster_file = "forersi-demo_zh.svg" if lang == "zh" else "forersi-demo.svg"
         video_block = (
             f'<div class="docs-video-bezel">'
-            f'<video src="{root_prefix}assets/{vid_file}" autoplay loop muted playsinline preload="metadata"></video>'
+            f'<video src="{root_prefix}assets/{vid_file}" poster="{root_prefix}docs/assets/{poster_file}" autoplay loop muted playsinline preload="auto"></video>'
             f"</div>"
         )
         text = re.sub(
@@ -801,10 +802,11 @@ def inject_overview_hero(
 ) -> str:
     """Insert the live walkthrough video and 2x2 quick-navigation cards below the Overview H1."""
     vid_file = "walkthrough_zh.mp4" if lang == "zh" else "walkthrough.mp4"
+    poster_file = "forersi-demo_zh.svg" if lang == "zh" else "forersi-demo.svg"
     hero_block = f"""
       <div class="docs-overview-hero">
         <div class="docs-video-bezel">
-          <video src="{root_prefix}assets/{vid_file}" autoplay loop muted playsinline preload="metadata"></video>
+          <video src="{root_prefix}assets/{vid_file}" poster="{root_prefix}docs/assets/{poster_file}" autoplay loop muted playsinline preload="auto"></video>
         </div>
         <div class="docs-quick-grid">
           <a class="docs-quick-card" href="{root_prefix}{page_rel_url(lang, "quickstart")}">

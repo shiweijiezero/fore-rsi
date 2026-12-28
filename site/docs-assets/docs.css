@@ -661,7 +661,8 @@ body {
   border-bottom: 1px solid var(--line);
   font-weight: 650;
   color: var(--ink);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 
 .prose td {
@@ -670,6 +671,7 @@ body {
   border-bottom: 1px solid var(--rail);
   color: var(--ink-2);
   line-height: 1.62;
+  overflow-wrap: break-word;
 }
 
 .prose table code {
@@ -681,10 +683,21 @@ body {
   border-bottom: none;
 }
 
+/* Two-column reference tables (e.g. Environment variables, Paths, Exit codes) always fit 100% without pushing column 2 off-screen */
+.prose table:has(thead th:first-child:nth-last-child(2)) {
+  table-layout: fixed;
+}
+
+.prose table:has(thead th:first-child:nth-last-child(2)) th:first-child,
+.prose table:has(thead th:first-child:nth-last-child(2)) td:first-child {
+  width: 31%;
+  overflow-wrap: anywhere;
+}
+
 @media (min-width: 640px) {
   .prose td:first-child {
-    min-width: 112px;
-    max-width: 230px;
+    min-width: 106px;
+    max-width: 256px;
     overflow-wrap: break-word;
     font-weight: 500;
     color: var(--ink);
@@ -698,13 +711,28 @@ body {
   .prose table {
     font-size: 12.2px;
   }
-  .prose th {
-    white-space: normal;
-  }
   .prose th,
   .prose td {
     padding: 8px 9px;
-    min-width: 108px;
+  }
+  .prose table:has(thead th:first-child:nth-last-child(2)) th:first-child,
+  .prose table:has(thead th:first-child:nth-last-child(2)) td:first-child {
+    width: 36%;
+  }
+  .prose table:not(:has(thead th:first-child:nth-last-child(2))) th:first-child,
+  .prose table:not(:has(thead th:first-child:nth-last-child(2))) td:first-child {
+    min-width: 48px;
+    max-width: 112px;
+    font-weight: 500;
+    color: var(--ink);
+  }
+  .prose table:not(:has(thead th:first-child:nth-last-child(2))) th:not(:first-child):not(:last-child),
+  .prose table:not(:has(thead th:first-child:nth-last-child(2))) td:not(:first-child):not(:last-child) {
+    min-width: 64px;
+  }
+  .prose table:not(:has(thead th:first-child:nth-last-child(2))) th:last-child,
+  .prose table:not(:has(thead th:first-child:nth-last-child(2))) td:last-child {
+    min-width: 156px;
   }
 }
 

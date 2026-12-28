@@ -281,7 +281,7 @@ To connect `pi` to a self-hosted OpenAI-compatible gateway (such as an internal 
 }
 ```
 
-By default, `agy` selects `gemini-4-neon` at `high` reasoning effort while `codex`, `claude`, and `pi` default to `medium` effort. Team members begin auto-compacting earlier conversation history at 512,000 tokens by default across all four backends (or near the model's physical ceiling on smaller-context models), keeping uncompacted sessions warm for KV-cache hits and rotating to `-2` or `-3` successor seats with a four-dimensional Turn-1 briefing only after compaction rebounds to 55% context usage. You can adjust the compaction token threshold in your task description or by messaging the Coordinator.
+By default, `agy` selects `gemini-4-neon` at `high` reasoning effort while `codex`, `claude`, and `pi` default to `medium` effort. Team members begin auto-compacting earlier conversation history at 512,000 tokens by default across all four backends (or near the model's physical ceiling on smaller-context models). After the first compaction, the active seat performs a lightweight same-window re-anchor to preserve warm KV-cache hits; only after two compactions when context rebounds to the 55% watermark does it rotate at a clean boundary onto a `-2` or `-3` successor seat with a four-dimensional lossless Turn-1 briefing. You can adjust the compaction token threshold in your task description or by messaging the Coordinator.
 
 If your session uses self-hosted or unlisted models alongside a USD cost budget, add per-1M-token USD rates in `~/.config/forersi/pricing.toml`:
 
