@@ -16,6 +16,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
+from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
@@ -65,6 +66,8 @@ from forersi.agent_runtimes.claude_code.record_file import (
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    HEADLESS_LEADER_EXIT_GRACE_SECONDS,
+    HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
     iter_ndjson_objects,
     run_headless_cli,
@@ -474,11 +477,33 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     raise
                 finally:
                     # Reap child tree and bind `<uuid>.jsonl` into workflow storage after FD close.
-                    await wait_for_leader_exit(process)
-                    await terminate_ephemeral_tree(process, job)
-                    err_bytes = await stderr_task
+                    try:
+                        if not await wait_for_leader_exit(
+                            process,
+                            timeout=HEADLESS_LEADER_EXIT_GRACE_SECONDS,
+                        ):
+                            logger.warning(
+                                "Claude Code headless leader PID {} did not exit within {:.1f}s after stream EOF; "
+                                "terminating process tree.",
+                                process.pid,
+                                HEADLESS_LEADER_EXIT_GRACE_SECONDS,
+                            )
+                    finally:
+                        await terminate_ephemeral_tree(process, job)
+                    try:
+                        err_bytes = await asyncio.wait_for(
+                            stderr_task,
+                            timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                        )
+                    except TimeoutError:
+                        stderr_task.cancel()
+                        await asyncio.gather(stderr_task, return_exceptions=True)
+                        err_bytes = b""
                     with suppress(BaseException):
-                        await process.wait()
+                        await asyncio.wait_for(
+                            process.wait(),
+                            timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                        )
                     self.headless_process = None
                     self.headless_job = None
                     self.headless_in_flight_tool_ids.clear()

@@ -77,6 +77,10 @@ type ModelSettings = tuple[CanonicalHarness, str | None, ReasoningEffort | None]
 type Slot = tuple[type[BaseAgent], ModelSettings]
 type AllocationProfileTuple = tuple[str, tuple[str, ...], tuple[str, ...]]
 
+_MAX_STARTUP_CREDENTIAL_FAILOVERS = 8
+_STARTUP_FAILOVER_BACKOFF_BASE_SECONDS = 1.0
+_STARTUP_FAILOVER_BACKOFF_MAX_SECONDS = 15.0
+
 
 class AgentAllocation(BaseModel):
     """Declared backend harness, model, reasoning effort, subagent cap, and concurrency quota for one role."""
@@ -573,10 +577,19 @@ class AgentScheduler:
 
         # Stage 2: launch the native pane outside the lock while holding the slot reservation.
         startup_transient_failures = 0
+        startup_failover_attempts = 0
+        tried_startup_profiles: set[str] = set()
         startup_retry_limit = min(
             max(1, workflow.config.max_attempts),
             BaseAgent.TRANSIENT_TURN_RETRY_LIMIT,
         )
+
+        def _current_startup_profile_id() -> str:
+            stamp = agent.agent_runtime.launched_profile_stamp
+            if stamp is not None and stamp[0] and stamp[0] != SIGNED_OUT_PROFILE_ID:
+                return stamp[0]
+            return agent.agent_runtime.resolve_member_oauth_profile_id()
+
         try:
             while True:
                 try:
@@ -626,14 +639,41 @@ class AgentScheduler:
                     if (
                         is_quota_error
                         and not workflow.shutting_down
-                        and await self.try_failover_member_account_in_place(
+                        and startup_failover_attempts < _MAX_STARTUP_CREDENTIAL_FAILOVERS
+                    ):
+                        failed_profile_id = _current_startup_profile_id()
+                        if failed_profile_id and failed_profile_id != SIGNED_OUT_PROFILE_ID:
+                            tried_startup_profiles.add(failed_profile_id)
+                        switched_profile_id = await self.try_failover_member_account_in_place(
                             agent,
                             reason=str(classified_error or error),
                         )
-                        is not None
-                    ):
-                        agent.agent_runtime.sync_profile_reload_if_needed()
-                        continue
+                        if (
+                            switched_profile_id is not None
+                            and switched_profile_id not in tried_startup_profiles
+                        ):
+                            tried_startup_profiles.add(switched_profile_id)
+                            startup_failover_attempts += 1
+                            # Advance `launched_profile_stamp` immediately so any pre-start failure
+                            # on the new profile attributes exhaustion to it instead of re-looping.
+                            agent.agent_runtime.acknowledge_profile_reload()
+                            failover_delay = min(
+                                _STARTUP_FAILOVER_BACKOFF_MAX_SECONDS,
+                                _STARTUP_FAILOVER_BACKOFF_BASE_SECONDS
+                                * (2 ** (startup_failover_attempts - 1)),
+                            ) * random.uniform(0.80, 1.25)
+                            logger.warning(
+                                "Retrying startup for {} on failover profile {} "
+                                "(attempt {}/{}, backoff {:.1f}s): {}",
+                                agent.get_full_name(),
+                                switched_profile_id,
+                                startup_failover_attempts,
+                                _MAX_STARTUP_CREDENTIAL_FAILOVERS,
+                                failover_delay,
+                                error,
+                            )
+                            await asyncio.sleep(failover_delay)
+                            continue
 
                     if (
                         isinstance(classified_error, AgentTransientTurnError)

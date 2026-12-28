@@ -205,6 +205,10 @@ class BaseAgent:
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     INFLIGHT_USAGE_REFRESH_SECONDS: ClassVar[float] = 2.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
+    CREDENTIAL_RECOVERY_RETRY_LIMIT: ClassVar[int] = 8
+    SAME_PROFILE_CREDENTIAL_RELOAD_LIMIT: ClassVar[int] = 2
+    CREDENTIAL_RECOVERY_BACKOFF_BASE_SECONDS: ClassVar[float] = 1.0
+    CREDENTIAL_RECOVERY_BACKOFF_MAX_SECONDS: ClassVar[float] = 30.0
     CONTEXT_OVERFLOW_RECOVERY_LIMIT: ClassVar[int] = 2
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
     MAX_INBOX_MESSAGES: ClassVar[int] = 16
@@ -255,6 +259,8 @@ class BaseAgent:
         self.delivered_operator_intent_seen_notes: tuple[str, ...] = ()
         self.last_dispatched_operator_intent_seen_notes: tuple[str, ...] = ()
         self.last_unexpected_tool_error: str | None = None
+        self._turn_credential_recovery_attempts: int = 0
+        self._turn_failed_profile_counts: dict[str, int] = {}
         self.inbox: list[InboxMessage] = workgroup.pop_saved_inbox(
             agent_name,
             role_prefix=self.role_name.lower(),
@@ -958,6 +964,8 @@ class BaseAgent:
         local_self_heals = 0
         dispatched_inbox_for_overflow: list[InboxMessage] = []
         status: ToolSubmissionStatus = "not_submitted"
+        self._turn_credential_recovery_attempts = 0
+        self._turn_failed_profile_counts.clear()
         self.active_step_name = step_label
         self.turn_attempt_generation += 1
         active_generation = self.turn_attempt_generation
@@ -1043,6 +1051,8 @@ class BaseAgent:
                         continue
 
                     transient_failures = 0
+                    self._turn_credential_recovery_attempts = 0
+                    self._turn_failed_profile_counts.clear()
                     sent_this_attempt = False
                     with suppress(OSError, ValueError, sqlite3.Error):
                         self.base_workflow.record_member_turn_usage(
@@ -2383,6 +2393,82 @@ class BaseAgent:
                 raise AgentKickedTurnError(kicked, agent=self) from cause
             raise AgentKickedTurnError(kicked, agent=self)
 
+    def _active_recovery_profile_key(self) -> str:
+        """Return the current profile identifier used to detect repeated auth/quota recovery loops."""
+        stamp = self.agent_runtime.launched_profile_stamp
+        if stamp is not None and stamp[0]:
+            return stamp[0]
+        return self.agent_runtime.resolve_member_oauth_profile_id() or "default"
+
+    async def _consume_credential_recovery_backoff(
+        self,
+        *,
+        profile_before: str,
+        profile_after: str,
+        step: str,
+        detail: str,
+    ) -> bool:
+        """Enforce bounded retries and exponential backoff on auth/quota credential recovery.
+
+        Returns `False` when the retry cap is exhausted, the same failing profile has reloaded
+        repeatedly (for example, an external daemon touching credential mtime on a banned account),
+        or profile rotation cycled back onto a profile that already failed during this turn.
+        """
+        if self._turn_credential_recovery_attempts >= self.CREDENTIAL_RECOVERY_RETRY_LIMIT:
+            logger.warning(
+                "{} exhausted credential recovery retry limit ({}) during {}: {}",
+                self.get_full_name(),
+                self.CREDENTIAL_RECOVERY_RETRY_LIMIT,
+                step,
+                detail,
+            )
+            return False
+        prior_before_count = self._turn_failed_profile_counts.get(profile_before, 0) + 1
+        self._turn_failed_profile_counts[profile_before] = prior_before_count
+        if (
+            profile_after == profile_before
+            and prior_before_count > self.SAME_PROFILE_CREDENTIAL_RELOAD_LIMIT
+        ):
+            logger.warning(
+                "{} hit repeated credential reload failures on profile {} ({} times) during {}; "
+                "breaking zero-progress loop.",
+                self.get_full_name(),
+                profile_before,
+                prior_before_count,
+                step,
+            )
+            return False
+        if (
+            profile_after != profile_before
+            and self._turn_failed_profile_counts.get(profile_after, 0) > 0
+        ):
+            logger.warning(
+                "{} credential rotation cycled back to already-failed profile {} during {}; "
+                "breaking loop.",
+                self.get_full_name(),
+                profile_after,
+                step,
+            )
+            return False
+        self._turn_credential_recovery_attempts += 1
+        delay = min(
+            self.CREDENTIAL_RECOVERY_BACKOFF_MAX_SECONDS,
+            self.CREDENTIAL_RECOVERY_BACKOFF_BASE_SECONDS
+            * (2 ** (self._turn_credential_recovery_attempts - 1)),
+        ) * random.uniform(0.80, 1.25)
+        logger.info(
+            "{} credential recovery attempt {}/{} during {} (profile {} -> {}); backing off {:.1f}s.",
+            self.get_full_name(),
+            self._turn_credential_recovery_attempts,
+            self.CREDENTIAL_RECOVERY_RETRY_LIMIT,
+            step,
+            profile_before,
+            profile_after,
+            delay,
+        )
+        await asyncio.sleep(delay)
+        return not self.base_workflow.shutting_down
+
     async def recover_after_turn_error(
         self,
         error: BaseException,
@@ -2410,8 +2496,19 @@ class BaseAgent:
                 raise error
             detail = str(error).strip() or type(error).__name__
             if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
-                if await self.try_rotate_expired_auth_profile(detail):
-                    return max(0, attempt - 1), False
+                profile_before = self._active_recovery_profile_key()
+                if (
+                    self._turn_credential_recovery_attempts < self.CREDENTIAL_RECOVERY_RETRY_LIMIT
+                    and await self.try_rotate_expired_auth_profile(detail)
+                ):
+                    profile_after = self._active_recovery_profile_key()
+                    if await self._consume_credential_recovery_backoff(
+                        profile_before=profile_before,
+                        profile_after=profile_after,
+                        step=step,
+                        detail=detail,
+                    ):
+                        return max(0, attempt - 1), False
                 self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
             typed_error, base_delay = classify_turn_error(
                 label,
@@ -2424,35 +2521,55 @@ class BaseAgent:
                 raise typed_error from error
             if isinstance(typed_error, AgentQuotaExhaustedError):
                 typed_error.agent = self
-                reloaded_ext = await self.agent_runtime.try_reload_mid_turn_credentials()
-                if reloaded_ext and not await asyncio.to_thread(self.has_substantive_work_history):
-                    try:
-                        await self.agent_runtime.discard_unsettled_conversation(
-                            rebind_entry_pane=True
-                        )
-                    except TURN_RUNTIME_EXCEPTIONS as exc:
-                        logger.debug(
-                            "Failed to discard unsettled Turn-1 conversation after mid-turn credential reload for {}: {}",
-                            self.get_full_name(),
-                            exc,
-                        )
-                    self.clear_prompt_observation_state()
-                if reloaded_ext or (
-                    await self.try_switch_quota_exhausted_account_in_place(str(typed_error))
-                ):
-                    self.base_workflow.set_harness_auth_required(
-                        self.agent_runtime.harness_name, False
+                profile_before = self._active_recovery_profile_key()
+                if self._turn_credential_recovery_attempts < self.CREDENTIAL_RECOVERY_RETRY_LIMIT:
+                    current_stamp = self.agent_runtime.current_credential_stamp()
+                    same_profile_reload_exhausted = (
+                        current_stamp[0] == profile_before
+                        and self._turn_failed_profile_counts.get(profile_before, 0)
+                        >= self.SAME_PROFILE_CREDENTIAL_RELOAD_LIMIT
                     )
-                    if not self.agent_runtime.has_saved_conversation():
+                    reloaded_ext = (
+                        False
+                        if same_profile_reload_exhausted
+                        else await self.agent_runtime.try_reload_mid_turn_credentials()
+                    )
+                    if reloaded_ext and not await asyncio.to_thread(self.has_substantive_work_history):
+                        try:
+                            await self.agent_runtime.discard_unsettled_conversation(
+                                rebind_entry_pane=True
+                            )
+                        except TURN_RUNTIME_EXCEPTIONS as exc:
+                            logger.debug(
+                                "Failed to discard unsettled Turn-1 conversation after mid-turn credential reload for {}: {}",
+                                self.get_full_name(),
+                                exc,
+                            )
                         self.clear_prompt_observation_state()
-                    if self.state != AgentState.RUNNING:
-                        self.state = AgentState.READY
-                    logger.info(
-                        "Switched credentials in place on {}; continuing {} on the same conversation without retiring.",
-                        self.agent_runtime.harness_name,
-                        self.get_full_name(),
+                    switched_in_place = reloaded_ext or (
+                        await self.try_switch_quota_exhausted_account_in_place(str(typed_error))
                     )
-                    return max(0, attempt - 1), False
+                    if switched_in_place:
+                        profile_after = self._active_recovery_profile_key()
+                        if await self._consume_credential_recovery_backoff(
+                            profile_before=profile_before,
+                            profile_after=profile_after,
+                            step=step,
+                            detail=str(typed_error),
+                        ):
+                            self.base_workflow.set_harness_auth_required(
+                                self.agent_runtime.harness_name, False
+                            )
+                            if not self.agent_runtime.has_saved_conversation():
+                                self.clear_prompt_observation_state()
+                            if self.state != AgentState.RUNNING:
+                                self.state = AgentState.READY
+                            logger.info(
+                                "Switched credentials in place on {}; continuing {} on the same conversation without retiring.",
+                                self.agent_runtime.harness_name,
+                                self.get_full_name(),
+                            )
+                            return max(0, attempt - 1), False
                 await self.set_state(AgentState.QUOTA_EXHAUSTED)
                 raise typed_error from error
             if isinstance(typed_error, AgentNonRetryableTurnError):
