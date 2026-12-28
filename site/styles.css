@@ -2390,6 +2390,13 @@ html[lang="zh-CN"] .qs-copy h2 {
     color: var(--tui-dim);
     font-size: 10.2px;
   }
+  html[lang="zh-CN"] .tui-table td {
+    gap: 1px;
+  }
+  html[lang="zh-CN"] .tui-table td:nth-child(n+3)::before,
+  html[lang="zh-CN"] .tui-table.tui-table-cost td:nth-child(2)::before {
+    content: attr(data-label) "：";
+  }
 }
 
 @media (max-width: 600px) {

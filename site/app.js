@@ -194,13 +194,13 @@
   function renderNarrowProgressCurveSvg(curveId, prog, selId, ns) {
     const p = ns || "curve";
     const C = CURVES[curveId] || CURVES.sglang;
-    if (!C) return { svg: svgDefs(p), w: 326, h: 304 };
+    if (!C) return { svg: svgDefs(p), w: 326, h: 332 };
     const zh = lang === "zh";
     const W = 326;
     const padL = 48;
     const padR = 12;
-    const topY = 44;
-    const botY = 154;
+    const topY = 58;
+    const botY = 170;
     const plotW = W - padL - padR;
     const plotH = botY - topY;
 
@@ -210,17 +210,17 @@
     function yOf(val) {
       let norm = (val - C.yMin) / ((C.yMax - C.yMin) || 1);
       if (!C.higherBetter) norm = 1 - norm;
-      norm = Math.max(0.08, Math.min(0.92, norm));
+      norm = Math.max(0.08, Math.min(0.93, norm));
       return Math.round((botY - norm * plotH) * 10) / 10;
     }
 
     let out = svgDefs(p);
     out +=
-      '<text x="10" y="17" font-size="11.2" font-weight="650" fill="#090d16">' + esc(C.title[lang]) + "</text>" +
-      '<g transform="translate(10, 26)" font-family="JetBrains Mono, monospace" font-size="9.2" fill="#64748b">' +
-        '<circle cx="4" cy="5" r="3" fill="#1668dc"/><text x="11" y="8">' + (zh ? "有效前沿" : "frontier") + "</text>" +
-        '<rect x="' + (zh ? 72 : 76) + '" y="2" width="6.2" height="6.2" rx="1" fill="#0d9468" transform="rotate(45 ' + (zh ? 75.1 : 79.1) + ' 5.1)"/><text x="' + (zh ? 84 : 88) + '" y="8">' + (zh ? "合流最优" : "merged") + "</text>" +
-        '<text x="' + (zh ? 148 : 146) + '" y="8.5" fill="#dc2626" font-weight="700">✕</text><text x="' + (zh ? 159 : 157) + '" y="8">' + (zh ? "拦截 / 归档" : "gated") + "</text>" +
+      '<text x="10" y="17" font-size="11.5" font-weight="650" fill="#090d16">' + esc(C.title[lang]) + "</text>" +
+      '<g transform="translate(10, 25)" font-family="JetBrains Mono, monospace" font-size="9.4" fill="#64748b">' +
+        '<circle cx="4" cy="5.5" r="3" fill="#1668dc"/><text x="11" y="8.5">' + (zh ? "有效前沿" : "frontier") + "</text>" +
+        '<rect x="' + (zh ? 72 : 76) + '" y="2.5" width="6.2" height="6.2" rx="1" fill="#0d9468" transform="rotate(45 ' + (zh ? 75.1 : 79.1) + ' 5.6)"/><text x="' + (zh ? 84 : 88) + '" y="8.5">' + (zh ? "合流最优" : "merged") + "</text>" +
+        '<text x="' + (zh ? 148 : 146) + '" y="9" fill="#dc2626" font-weight="700">✕</text><text x="' + (zh ? 159 : 157) + '" y="8.5">' + (zh ? "拦截 / 归档" : "gated") + "</text>" +
       "</g>";
 
     out += '<rect x="' + padL + '" y="' + topY + '" width="' + plotW + '" height="' + plotH + '" rx="4" fill="url(#' + p + '-microGrid)" stroke="#e6e9f0" stroke-width="1"/>';
@@ -233,9 +233,9 @@
     const shortTop = String(C.yTop).replace(/\s*tok\/s$/i, "");
     const shortBase = String(C.yBase).replace(/^#0\s+/, "");
     out +=
-      '<text x="' + (padL - 5) + '" y="' + (topY + 6) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="8.8" fill="#64748b">' + esc(shortTop) + "</text>" +
+      '<text x="' + (padL - 5) + '" y="' + (topY + 7) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="9.2" fill="#64748b">' + esc(shortTop) + "</text>" +
       '<line x1="' + padL + '" y1="' + baseY + '" x2="' + (W - padR) + '" y2="' + baseY + '" stroke="#dc2626" stroke-opacity="0.55" stroke-width="1.1" stroke-dasharray="3.5 2.5"/>' +
-      '<text x="' + (padL - 5) + '" y="' + (baseY + 3) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="8.8" font-weight="600" fill="#dc2626">' + esc(shortBase) + "</text>";
+      '<text x="' + (padL - 5) + '" y="' + (baseY + 3.5) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="9.2" font-weight="600" fill="#dc2626">' + esc(shortBase) + "</text>";
 
     const valid = [];
     const gated = [];
@@ -271,11 +271,11 @@
 
     gated.forEach(function (gp) {
       const gx = xOf(gp.t);
-      const gy = Math.min(botY - 10, baseY + 12);
+      const gy = Math.min(botY - 8, baseY + 12);
       out +=
         '<g class="g-node" data-nid="' + esc(gp.id) + '" tabindex="0" role="button" aria-label="' + esc(loc(gp.label)) + '" style="cursor:pointer">' +
           '<path d="M ' + (gx - 3.5) + " " + (gy - 3.5) + " L " + (gx + 3.5) + " " + (gy + 3.5) + " M " + (gx + 3.5) + " " + (gy - 3.5) + " L " + (gx - 3.5) + " " + (gy + 3.5) + '" stroke="#dc2626" stroke-width="1.6" stroke-linecap="round"/>' +
-          '<text x="' + gx + '" y="' + (gy + 11.5) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8.6" font-weight="600" fill="#dc2626">#' + esc(gp.id) + " ✕</text>" +
+          '<text x="' + gx + '" y="' + (gy + 12.5) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.2" font-weight="600" fill="#dc2626" paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">#' + esc(gp.id) + " ✕</text>" +
         "</g>";
     });
 
@@ -285,9 +285,13 @@
       const isWin = vp.kind === "win";
       const isSel = selId && vp.id === selId;
       const isPenultimate = idx === valid.length - 2 && valid.length >= 3;
-      const anchor = idx === valid.length - 1 ? "end" : (idx === 0 ? "start" : "middle");
-      const tx = idx === valid.length - 1 ? Math.min(W - padR, vx + 8) : (idx === 0 ? Math.max(padL + 2, vx - 2) : vx);
-      const ty = isPenultimate ? Math.min(botY - 6, vy + 14) : (isWin ? Math.max(41, vy - 10) : Math.max(54, vy - 9));
+      const anchor = isWin || isPenultimate ? "end" : (idx === 0 ? "start" : "middle");
+      const tx = isWin
+        ? (W - padR)
+        : (isPenultimate ? (vx - 7) : (idx === 0 ? Math.max(padL + 2, vx - 2) : vx));
+      const ty = isWin
+        ? Math.min(topY - 5, vy - 10)
+        : (isPenultimate ? Math.max(topY + 11, vy - 6) : Math.max(topY + 11, vy - 9));
       const fullLbl = String(loc(vp.label));
       const shortLbl = isWin ? fullLbl.replace(/\s+/g, " ") : ("#" + vp.id);
       out += '<g class="g-node" data-nid="' + esc(vp.id) + '" tabindex="0" role="button" aria-label="' + esc(fullLbl) + '" style="cursor:pointer">';
@@ -300,7 +304,7 @@
         out += '<circle cx="' + vx + '" cy="' + vy + '" r="4" fill="' + (vp.kind === "base" ? "#090d16" : "#1668dc") + '" stroke="#ffffff" stroke-width="1.5"/>';
       }
       out +=
-        '<text x="' + tx + '" y="' + ty + '" text-anchor="' + anchor + '" font-family="JetBrains Mono, monospace" font-size="8.8" font-weight="' + (isWin ? "700" : "600") + '" fill="' + (isWin ? "#0b7a56" : (vp.kind === "base" ? "#334155" : "#1668dc")) + '">' +
+        '<text x="' + tx + '" y="' + ty + '" text-anchor="' + anchor + '" font-family="JetBrains Mono, monospace" font-size="9.4" font-weight="' + (isWin ? "700" : "600") + '" fill="' + (isWin ? "#0b7a56" : (vp.kind === "base" ? "#334155" : "#1668dc")) + '" paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">' +
           esc(shortLbl) +
         "</text></g>";
     });
@@ -318,8 +322,9 @@
       return Math.round((trackX + clamp01(t) * trackW) * 10) / 10;
     }
 
-    out += '<line x1="10" y1="166" x2="' + (W - 10) + '" y2="166" stroke="#eaedf3" stroke-width="1"/>';
-    let curY = 180;
+    const dividerY = botY + 16;
+    out += '<line x1="10" y1="' + dividerY + '" x2="' + (W - 10) + '" y2="' + dividerY + '" stroke="#eaedf3" stroke-width="1"/>';
+    let curY = dividerY + 16;
     C.lanes.forEach(function (lane, lIdx) {
       const lKind = lane[4] || (["working", "measuring", "reviewing", "oversight"][lIdx % 4]);
       const hasIntv = lane[1].some(function (s) { return s[3] === "intv"; });
@@ -328,11 +333,12 @@
       const costSummary = lane[3] ? loc(lane[3]) : "";
       const rightSummary = [actSummary, costSummary].filter(Boolean).join(" · ");
       const barY = curY + 5;
+      const barH = 12.5;
       out +=
         '<circle cx="14" cy="' + (curY - 3) + '" r="2.8" fill="' + dotCol + '"/>' +
-        '<text x="21" y="' + curY + '" font-family="JetBrains Mono, monospace" font-size="9.6" font-weight="600" fill="#1e293b">' + esc(lane[0]) + "</text>" +
-        '<text x="' + (W - 10) + '" y="' + curY + '" text-anchor="end" font-size="9" fill="' + (hasIntv ? "#c2410c" : "#475569") + '">' + esc(rightSummary) + "</text>" +
-        '<rect x="' + trackX + '" y="' + barY + '" width="' + trackW + '" height="10" rx="2.5" fill="' + (lIdx % 2 === 0 ? "#f1f5f9" : "#e9eff6") + '"/>';
+        '<text x="21" y="' + curY + '" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="600" fill="#1e293b">' + esc(lane[0]) + "</text>" +
+        '<text x="' + (W - 10) + '" y="' + curY + '" text-anchor="end" font-size="9.4" fill="' + (hasIntv ? "#c2410c" : "#475569") + '">' + esc(rightSummary) + "</text>" +
+        '<rect x="' + trackX + '" y="' + barY + '" width="' + trackW + '" height="' + barH + '" rx="2.5" fill="' + (lIdx % 2 === 0 ? "#f1f5f9" : "#e9eff6") + '"/>';
       lane[1].forEach(function (seg) {
         const s0 = seg[0];
         const s1 = Math.min(seg[1], prog);
@@ -343,20 +349,20 @@
           const nodeTag = seg[2] || "";
           const styleTag = seg[3] || "";
           if (styleTag === "lease") {
-            out += '<rect x="' + sx + '" y="' + barY + '" width="' + sw + '" height="10" rx="2" fill="#14b8a6" fill-opacity="0.28" stroke="#0f766e" stroke-opacity="0.55" stroke-width="0.8"/>';
+            out += '<rect x="' + sx + '" y="' + barY + '" width="' + sw + '" height="' + barH + '" rx="2" fill="#14b8a6" fill-opacity="0.28" stroke="#0f766e" stroke-opacity="0.55" stroke-width="0.8"/>';
           } else {
             const isIntv = styleTag === "intv";
             const barCol = isIntv
               ? "#ea580c"
               : (styleTag === "retired" ? "#64748b" : (styleTag === "mature" ? "#1d4ed8" : (kindColor[lKind] || "#0284c7")));
-            out += '<rect x="' + sx + '" y="' + barY + '" width="' + sw + '" height="10" rx="2" fill="' + barCol + '" fill-opacity="' + (isIntv ? "0.95" : "0.86") + '"/>';
+            out += '<rect x="' + sx + '" y="' + barY + '" width="' + sw + '" height="' + barH + '" rx="2" fill="' + barCol + '" fill-opacity="' + (isIntv ? "0.95" : "0.86") + '"/>';
           }
-          if (nodeTag && sw >= 24) {
-            out += '<text x="' + (sx + sw * 0.5).toFixed(1) + '" y="' + (barY + 7.8) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="7.8" font-weight="600" fill="' + (styleTag === "lease" ? "#0f766e" : "#ffffff") + '">' + esc(nodeTag) + "</text>";
+          if (nodeTag && sw >= 26) {
+            out += '<text x="' + (sx + sw * 0.5).toFixed(1) + '" y="' + (barY + 9.4) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9" font-weight="600" fill="' + (styleTag === "lease" ? "#0f766e" : "#ffffff") + '">' + esc(nodeTag) + "</text>";
           }
         }
       });
-      curY += 30;
+      curY += 32;
     });
 
     return { svg: out, w: W, h: curY + 2 };
@@ -500,10 +506,10 @@
     const C = CURVES[curveId] || CURVES.sglang;
     if (!C) return svgDefs(p);
     const zh = lang === "zh";
-    const padL = 132;
-    const padR = 206;
-    const topY = 42;
-    const botY = 178;
+    const padL = 138;
+    const padR = 224;
+    const topY = 40;
+    const botY = 170;
     const plotW = 1000 - padL - padR;
     const plotH = botY - topY;
 
@@ -521,11 +527,11 @@
 
     // Header & Minimal Instrument Legend
     out +=
-      '<text x="24" y="22" font-size="12" font-weight="650" fill="#090d16">' + esc(C.title[lang]) + "</text>" +
-      '<g transform="translate(684, 12)" font-family="JetBrains Mono, monospace" font-size="10.2" fill="#64748b">' +
-        '<circle cx="0" cy="6" r="3.6" fill="#1668dc"/><text x="9" y="9.5">' + (zh ? "有效前沿" : "frontier") + "</text>" +
-        '<rect x="86" y="2.2" width="7.6" height="7.6" rx="1.2" fill="#0d9468" transform="rotate(45 89.8 6)"/><text x="100" y="9.5">' + (zh ? "合流最优" : "merged") + "</text>" +
-        '<text x="174" y="10" fill="#dc2626" font-weight="700">✕</text><text x="186" y="9.5">' + (zh ? "拦截 / 归档" : "gated / retired") + "</text>" +
+      '<text x="20" y="21" font-size="13" font-weight="650" fill="#090d16">' + esc(C.title[lang]) + "</text>" +
+      '<g transform="translate(642, 11)" font-family="JetBrains Mono, monospace" font-size="11.2" fill="#64748b">' +
+        '<circle cx="0" cy="6" r="3.8" fill="#1668dc"/><text x="10" y="10">' + (zh ? "有效前沿" : "frontier") + "</text>" +
+        '<rect x="92" y="2.2" width="7.8" height="7.8" rx="1.2" fill="#0d9468" transform="rotate(45 95.9 6.1)"/><text x="106" y="10">' + (zh ? "合流最优" : "merged") + "</text>" +
+        '<text x="180" y="10.5" fill="#dc2626" font-weight="700">✕</text><text x="193" y="10">' + (zh ? "拦截 / 归档" : "gated / retired") + "</text>" +
       "</g>";
 
     // Micro-grid Plot Canvas
@@ -539,9 +545,9 @@
 
     const baseY = yOf(C.baseVal);
     out +=
-      '<text x="' + (padL - 12) + '" y="' + (topY + 6) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="10" fill="#64748b">' + esc(C.yTop) + "</text>" +
+      '<text x="' + (padL - 12) + '" y="' + (topY + 8) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="11.2" fill="#64748b">' + esc(C.yTop) + "</text>" +
       '<line x1="' + padL + '" y1="' + baseY + '" x2="' + (1000 - padR) + '" y2="' + baseY + '" stroke="#dc2626" stroke-opacity="0.58" stroke-width="1.15" stroke-dasharray="4 3"/>' +
-      '<text x="' + (padL - 12) + '" y="' + (baseY + 3.5) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="600" fill="#dc2626">' + esc(C.yBase) + "</text>";
+      '<text x="' + (padL - 12) + '" y="' + (baseY + 4) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="11.2" font-weight="600" fill="#dc2626">' + esc(C.yBase) + "</text>";
 
     const valid = [];
     const gated = [];
@@ -578,13 +584,13 @@
     // Gated / retired points
     gated.forEach(function (gp) {
       const gx = xOf(gp.t);
-      const gy = Math.min(botY - 8, baseY + 15);
+      const gy = Math.min(botY - 12, baseY + 13);
       const isSel = selId && gp.id === selId;
       out +=
         '<g class="g-node" data-nid="' + esc(gp.id) + '" tabindex="0" role="button" aria-label="' + esc(loc(gp.label)) + '" style="cursor:pointer">' +
           (isSel ? '<circle cx="' + gx + '" cy="' + gy + '" r="9.5" fill="#dc2626" opacity="0.12"/>' : "") +
           '<path d="M ' + (gx - 4) + " " + (gy - 4) + " L " + (gx + 4) + " " + (gy + 4) + " M " + (gx + 4) + " " + (gy - 4) + " L " + (gx - 4) + " " + (gy + 4) + '" stroke="#dc2626" stroke-width="1.8" stroke-linecap="round"/>' +
-          '<text x="' + gx + '" y="' + (gy + 14.5) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="#dc2626">' + esc(loc(gp.label)) + "</text>" +
+          '<text x="' + gx + '" y="' + (gy + 14.5) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="#dc2626" paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">' + esc(loc(gp.label)) + "</text>" +
         "</g>";
     });
 
@@ -594,10 +600,12 @@
       const vy = yOf(vp.val);
       const isWin = vp.kind === "win";
       const isSel = selId && vp.id === selId;
-      const anchor = idx === valid.length - 1 ? "end" : (idx === 0 ? "start" : "middle");
-      const tx = idx === valid.length - 1 ? vx + 10 : (idx === 0 ? vx - 2 : vx);
+      const isPenultimate = idx === valid.length - 2 && valid.length >= 3;
+      const anchor = isWin || isPenultimate ? "end" : (idx === 0 ? "start" : "middle");
+      const tx = isWin ? (vx + 10) : (isPenultimate ? (vx - 8) : (idx === 0 ? vx - 2 : vx));
+      const ty = Math.max(35, vy - 11);
       out +=
-        '<line x1="' + vx + '" y1="' + vy + '" x2="' + vx + '" y2="304" stroke="#1668dc" stroke-opacity="0.18" stroke-width="1" stroke-dasharray="2.5 2.5"/>' +
+        '<line x1="' + vx + '" y1="' + vy + '" x2="' + vx + '" y2="312" stroke="#1668dc" stroke-opacity="0.18" stroke-width="1" stroke-dasharray="2.5 2.5"/>' +
         '<g class="g-node" data-nid="' + esc(vp.id) + '" tabindex="0" role="button" aria-label="' + esc(loc(vp.label)) + '" style="cursor:pointer">';
       if (isSel || isWin) {
         out += '<circle cx="' + vx + '" cy="' + vy + '" r="9.5" fill="' + (isWin ? "#0d9468" : "#1668dc") + '" opacity="0.15"/>';
@@ -608,7 +616,7 @@
         out += '<circle cx="' + vx + '" cy="' + vy + '" r="4.6" fill="' + (vp.kind === "base" ? "#090d16" : "#1668dc") + '" stroke="#ffffff" stroke-width="1.8"/>';
       }
       out +=
-        '<text x="' + tx + '" y="' + Math.max(35, vy - 11) + '" text-anchor="' + anchor + '" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="' + (isWin ? "700" : "600") + '" fill="' + (isWin ? "#0b7a56" : (vp.kind === "base" ? "#334155" : "#1668dc")) + '">' +
+        '<text x="' + tx + '" y="' + ty + '" text-anchor="' + anchor + '" font-family="JetBrains Mono, monospace" font-size="11.2" font-weight="' + (isWin ? "700" : "600") + '" fill="' + (isWin ? "#0b7a56" : (vp.kind === "base" ? "#334155" : "#1668dc")) + '" paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">' +
           esc(loc(vp.label)) +
         "</text></g>";
     });
@@ -632,19 +640,19 @@
     legendItems.push(["#7c3aed", "0.72", zh ? "定期巡检" : "Routine check", false]);
     legendItems.push(["#ea580c", "0.95", zh ? "巡检干预" : "Intervention", false]);
 
-    out += '<line x1="24" y1="192" x2="982" y2="192" stroke="#eaedf3" stroke-width="1"/>';
+    out += '<line x1="20" y1="184" x2="990" y2="184" stroke="#eaedf3" stroke-width="1"/>';
     let lxCursor = padL;
     legendItems.forEach(function (it) {
       const lbl = it[2];
       out +=
-        '<rect x="' + lxCursor + '" y="199.5" width="9" height="6.5" rx="1.3" fill="' + it[0] + '" fill-opacity="' + it[1] + '"' +
+        '<rect x="' + lxCursor + '" y="192.5" width="10" height="7.5" rx="1.5" fill="' + it[0] + '" fill-opacity="' + it[1] + '"' +
         (it[3] ? ' stroke="#0f766e" stroke-opacity="0.65" stroke-width="0.8"' : "") + "/>" +
-        '<text x="' + (lxCursor + 12.5) + '" y="206" font-size="9.3" fill="#475569">' + esc(lbl) + "</text>";
-      lxCursor += 18 + (zh ? lbl.length * 10.2 : lbl.length * 5.6);
+        '<text x="' + (lxCursor + 13.5) + '" y="200" font-size="11" fill="#475569">' + esc(lbl) + "</text>";
+      lxCursor += 22 + (zh ? lbl.length * 12.2 : lbl.length * 6.8);
     });
 
     C.lanes.forEach(function (lane, lIdx) {
-      const ly = 224 + lIdx * 23;
+      const ly = 222 + lIdx * 26;
       const lKind = lane[4] || (["working", "measuring", "reviewing", "oversight"][lIdx % 4]);
       const hasIntv = lane[1].some(function (s) { return s[3] === "intv"; });
       const dotCol = hasIntv ? "#ea580c" : (lKind === "working" ? "#1d4ed8" : (kindColor[lKind] || "#1d4ed8"));
@@ -652,9 +660,9 @@
       const costSummary = lane[3] ? loc(lane[3]) : "";
       const railFill = lIdx % 2 === 0 ? "#f1f5f9" : "#e9eff6";
       out +=
-        '<text x="' + (padL - 18) + '" y="' + (ly + 3.5) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="10" font-weight="500" fill="#1e293b">' + esc(lane[0]) + "</text>" +
-        '<circle cx="' + (padL - 9) + '" cy="' + ly + '" r="3.2" fill="' + dotCol + '"/>' +
-        '<rect x="' + padL + '" y="' + (ly - 5.5) + '" width="' + plotW + '" height="11" rx="2" fill="' + railFill + '"/>';
+        '<text x="' + (padL - 18) + '" y="' + (ly + 4) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="11.2" font-weight="500" fill="#1e293b">' + esc(lane[0]) + "</text>" +
+        '<circle cx="' + (padL - 9) + '" cy="' + ly + '" r="3.4" fill="' + dotCol + '"/>' +
+        '<rect x="' + padL + '" y="' + (ly - 7) + '" width="' + plotW + '" height="14" rx="2.5" fill="' + railFill + '"/>';
       lane[1].forEach(function (seg) {
         const s0 = seg[0];
         const s1 = Math.min(seg[1], prog);
@@ -666,11 +674,11 @@
           const styleTag = seg[3] || "";
           if (styleTag === "lease") {
             out +=
-              '<rect x="' + sx + '" y="' + (ly - 5.2) + '" width="' + sw + '" height="10.4" rx="1.8" fill="#14b8a6" fill-opacity="0.22" stroke="#0f766e" stroke-opacity="0.48" stroke-width="0.8"/>' +
-              '<rect x="' + sx + '" y="' + (ly - 5.2) + '" width="' + Math.min(5, sw) + '" height="10.4" rx="1.2" fill="#0f766e" fill-opacity="0.9"/>' +
-              (sw > 14 ? '<rect x="' + (ex - 4.5) + '" y="' + (ly - 5.2) + '" width="4.5" height="10.4" rx="1.2" fill="#0f766e" fill-opacity="0.92"/>' : "");
-            if (nodeTag && sw >= 28) {
-              out += '<text x="' + (sx + sw * 0.5).toFixed(1) + '" y="' + (ly + 3.2) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8.8" font-weight="600" fill="#0f766e">' + esc(nodeTag) + "</text>";
+              '<rect x="' + sx + '" y="' + (ly - 7) + '" width="' + sw + '" height="14" rx="2" fill="#14b8a6" fill-opacity="0.22" stroke="#0f766e" stroke-opacity="0.48" stroke-width="0.8"/>' +
+              '<rect x="' + sx + '" y="' + (ly - 7) + '" width="' + Math.min(5, sw) + '" height="14" rx="1.2" fill="#0f766e" fill-opacity="0.9"/>' +
+              (sw > 14 ? '<rect x="' + (ex - 4.5) + '" y="' + (ly - 7) + '" width="4.5" height="14" rx="1.2" fill="#0f766e" fill-opacity="0.92"/>' : "");
+            if (nodeTag && sw >= 32) {
+              out += '<text x="' + (sx + sw * 0.5).toFixed(1) + '" y="' + (ly + 3.8) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="#0f766e">' + esc(nodeTag) + "</text>";
             }
           } else {
             const isIntv = styleTag === "intv";
@@ -678,23 +686,23 @@
               ? "#ea580c"
               : (styleTag === "retired" ? "#64748b" : (styleTag === "mature" ? "#1d4ed8" : (kindColor[lKind] || "#0284c7")));
             const barOp = isIntv ? "0.95" : (styleTag === "retired" ? "0.72" : (lKind === "oversight" ? "0.72" : "0.90"));
-            const barH = isIntv ? 13 : 10.6;
-            out += '<rect x="' + sx + '" y="' + (ly - barH / 2).toFixed(1) + '" width="' + sw + '" height="' + barH + '" rx="1.8" fill="' + barCol + '" fill-opacity="' + barOp + '"/>';
-            if (nodeTag && sw >= 26) {
-              out += '<text x="' + (sx + sw * 0.5).toFixed(1) + '" y="' + (ly + 3.2) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8.8" font-weight="600" fill="#ffffff">' + esc(nodeTag) + "</text>";
+            const barH = isIntv ? 15.6 : 14.4;
+            out += '<rect x="' + sx + '" y="' + (ly - barH / 2).toFixed(1) + '" width="' + sw + '" height="' + barH + '" rx="2" fill="' + barCol + '" fill-opacity="' + barOp + '"/>';
+            if (nodeTag && sw >= 32) {
+              out += '<text x="' + (sx + sw * 0.5).toFixed(1) + '" y="' + (ly + 3.8) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="#ffffff">' + esc(nodeTag) + "</text>";
             }
           }
         }
       });
       if (actSummary) {
         out +=
-          '<text x="' + (padL + plotW + 12) + '" y="' + (ly + 3.5) + '" text-anchor="start" font-size="9.4" font-weight="' + (hasIntv ? "600" : "450") + '" fill="' + (hasIntv ? "#c2410c" : "#475569") + '">' +
+          '<text x="' + (padL + plotW + 10) + '" y="' + (ly + 4) + '" text-anchor="start" font-size="11" font-weight="' + (hasIntv ? "600" : "450") + '" fill="' + (hasIntv ? "#c2410c" : "#475569") + '">' +
             esc(actSummary) +
           "</text>";
       }
       if (costSummary) {
         out +=
-          '<text x="982" y="' + (ly + 3.5) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="9.4" font-weight="500" fill="#334155">' +
+          '<text x="990" y="' + (ly + 4) + '" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="11" font-weight="500" fill="#334155">' +
             esc(costSummary) +
           "</text>";
       }
@@ -703,7 +711,7 @@
     if (prog < 0.985) {
       const scanX = xOf(prog);
       out +=
-        '<line x1="' + scanX + '" y1="' + topY + '" x2="' + scanX + '" y2="306" stroke="#1668dc" stroke-opacity="0.34" stroke-width="1.2" stroke-dasharray="3 2"/>' +
+        '<line x1="' + scanX + '" y1="' + topY + '" x2="' + scanX + '" y2="312" stroke="#1668dc" stroke-opacity="0.34" stroke-width="1.2" stroke-dasharray="3 2"/>' +
         '<circle cx="' + scanX + '" cy="' + topY + '" r="2.6" fill="#1668dc"/>';
     }
 
