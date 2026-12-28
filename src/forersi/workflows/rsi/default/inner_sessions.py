@@ -860,6 +860,14 @@ async def resume_paused_managed_inner_sessions(workflow: RsiDefaultWorkflow) -> 
                 break
             pending_dirs = still_waiting
             await asyncio.sleep(0.15)
+        terminal_names: set[str] = set()
+        for target_dir in resumed_dirs:
+            rec = WorkflowRunner.read_workflow_session(target_dir)
+            state = str((rec or {}).get("state") or "").strip().lower()
+            if state in (WorkflowState.FAILED.value, WorkflowState.COMPLETED.value):
+                terminal_names.add(target_dir.name)
+        if terminal_names:
+            resumed = [name for name in resumed if name not in terminal_names]
     return resumed
 
 

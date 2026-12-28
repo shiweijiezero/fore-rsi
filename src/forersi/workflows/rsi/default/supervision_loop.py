@@ -1043,6 +1043,35 @@ async def run_supervision_subflow(
             supervisor.blind_check_candidate_id = None
             workflow.publish_agent_states()
 
+        if cid and cid != BASELINE_ID:
+            latest_cand = None
+            with suppress(FileNotFoundError):
+                latest_cand = workflow.exploration_pool.get(cid)
+            if latest_cand is None or latest_cand.status == "retired":
+                workflow.checkpoint.first_lap_hypothesis = None
+                last_reviewed_overlay_settled = 0
+                if workflow.checkpoint.observing_candidate_id == cid:
+                    workflow.checkpoint.observing_candidate_id = None
+                if supervisor.active_candidate_id == cid:
+                    supervisor.active_candidate_id = None
+                await asyncio.to_thread(
+                    revert_inner_workflow_if_active,
+                    workflow,
+                    inner_dir,
+                    cid,
+                    reason="Candidate retired out-of-band during blind review",
+                )
+                wake_reasons = ["candidate_retired_during_blind_check"]
+                feedback = (
+                    f"Workflow candidate `#{cid}` was retired out-of-band during blind review; "
+                    "discarding the stale blind verdict."
+                )
+                RSI_STATE_GRAPH.validate_transition(RsiStep.BLIND_CHECK, RsiStep.DIAGNOSE_INNER)
+                state = RsiStep.DIAGNOSE_INNER
+                workflow.checkpoint.current_stage = state.value
+                workflow.save_checkpoint()
+                continue
+
         if verdict.approved:
             workflow.checkpoint.first_lap_hypothesis = None
             last_reviewed_overlay_settled = 0

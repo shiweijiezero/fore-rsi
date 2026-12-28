@@ -305,7 +305,10 @@ async def run_maintainer_graph_cycle(
         started_steering_rev,
     ]
     if (
-        "slice_checkpoint_relay" in wake_reasons
+        any(
+            reason in wake_reasons
+            for reason in ("slice_checkpoint_relay", "quota_failover_retry", "session_resumed")
+        )
         and not feedback
         and isinstance(workflow.checkpoint.pending_cycle_state.get("plan"), dict)
     ):
@@ -554,6 +557,14 @@ async def run_maintainer_graph_cycle(
                                 touched=execution.touched_or_reviewed_files,
                             )
                             cycle.saved_cycle.pop("execution", None)
+                            saved_sig_now = cycle.saved_cycle.get("context_signature")
+                            if isinstance(saved_sig_now, list) and len(saved_sig_now) == 4:
+                                cycle.saved_cycle["context_signature"] = [
+                                    saved_sig_now[0],
+                                    "",
+                                    saved_sig_now[2],
+                                    saved_sig_now[3],
+                                ]
                             workflow.persist_cycle_step(
                                 cycle.saved_cycle,
                                 expected_steering_revision=started_steering_rev,

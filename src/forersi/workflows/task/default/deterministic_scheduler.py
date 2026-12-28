@@ -994,11 +994,29 @@ class DeterministicEvalScheduler:
             ] = {}
             rr_cursor: dict[int, int] = {}
             blocked_wider_needed = 0
-            blocked_wider_tier: int | None = None
+            blocked_wider_key: tuple[int, int] | None = None
+            for eid, item, _, _ in surviving:
+                needed = max(1, min(int(item.required_units or 1), total_units))
+                if (
+                    needed > 1
+                    and len(available_free) < needed
+                    and not target_groups_by_size.get(needed)
+                ):
+                    key = self.table.queue_priority_key(eid, item)
+                    if blocked_wider_key is None or key < blocked_wider_key:
+                        blocked_wider_key = key
+                        blocked_wider_needed = needed
+                    elif key == blocked_wider_key:
+                        blocked_wider_needed = max(blocked_wider_needed, needed)
+
             for eid, item, fp, entry in surviving:
                 needed = max(1, min(int(item.required_units or 1), total_units))
-                tier = self.table.queue_priority_tier(eid, item)
-                if blocked_wider_needed > 0 and needed < blocked_wider_needed:
+                key = self.table.queue_priority_key(eid, item)
+                if (
+                    blocked_wider_key is not None
+                    and needed < blocked_wider_needed
+                    and key >= blocked_wider_key
+                ):
                     continue
                 if len(available_free) >= needed:
                     new_grp = tuple(available_free[:needed])
@@ -1011,10 +1029,11 @@ class DeterministicEvalScheduler:
                 matching_groups = target_groups_by_size.get(needed, [])
                 if not matching_groups:
                     if needed > 1:
-                        blocked_wider_needed = max(blocked_wider_needed, needed)
-                        blocked_wider_tier = (
-                            tier if blocked_wider_tier is None else min(blocked_wider_tier, tier)
-                        )
+                        if blocked_wider_key is None or key < blocked_wider_key:
+                            blocked_wider_key = key
+                            blocked_wider_needed = needed
+                        elif key == blocked_wider_key:
+                            blocked_wider_needed = max(blocked_wider_needed, needed)
                     continue
                 eligible_groups = [
                     grp
@@ -1045,7 +1064,7 @@ class DeterministicEvalScheduler:
                 assigned_by_group.setdefault(preferred, []).append((eid, outcome))
 
             released_narrow_standby = False
-            if blocked_wider_needed > 0 and blocked_wider_tier is not None:
+            if blocked_wider_needed > 0 and blocked_wider_key is not None:
                 for s_eid, s_lease in list(self.table.active_leases.items()):
                     if (
                         s_eid != BASELINE_ID
@@ -1056,19 +1075,19 @@ class DeterministicEvalScheduler:
                         and not s_lease.experiment_commands
                         and len(s_lease.units) < blocked_wider_needed
                     ):
-                        s_tier = 3
+                        s_key: tuple[int, int] = (3, 0)
                         with suppress(FileNotFoundError):
                             s_item = self.workflow.exploration_pool.get(s_eid)
-                            s_tier = self.table.queue_priority_tier(
+                            s_key = self.table.queue_priority_key(
                                 s_eid, s_item, evaluation_mode=s_lease.evaluation_mode
                             )
-                        if s_tier >= blocked_wider_tier:
+                        if s_key >= blocked_wider_key:
                             self.table.release_item_lease(s_eid, requeue=True)
                             released_narrow_standby = True
 
             mature_cal_stolen_modes: dict[str, EvaluationMode] = {}
             if available_free and blocked_wider_needed == 0:
-                stealable: list[tuple[int, int, str, ActiveExperimentLease]] = []
+                stealable: list[tuple[tuple[int, int], int, str, ActiveExperimentLease]] = []
                 for s_eid, s_lease in list(self.table.active_leases.items()):
                     if (
                         s_lease.owner == AUTO_EVAL_AGENT_NAME
@@ -1078,14 +1097,14 @@ class DeterministicEvalScheduler:
                         and not s_lease.experiment_commands
                         and self._pinned_active_lease(s_lease.units) is not None
                     ):
-                        s_tier = 3
+                        s_key = (3, 0)
                         with suppress(FileNotFoundError):
                             s_item = self.workflow.exploration_pool.get(s_eid)
-                            s_tier = self.table.queue_priority_tier(
+                            s_key = self.table.queue_priority_key(
                                 s_eid, s_item, evaluation_mode=s_lease.evaluation_mode
                             )
                         s_entry = self._ensure_wave_entry(s_eid)
-                        stealable.append((s_tier, s_entry.arrival_order, s_eid, s_lease))
+                        stealable.append((s_key, s_entry.arrival_order, s_eid, s_lease))
                 stealable.sort(key=lambda row: (row[0], row[1]))
                 for _, _, s_eid, s_lease in stealable:
                     needed = len(s_lease.units)
@@ -1126,8 +1145,12 @@ class DeterministicEvalScheduler:
                     self.workflow.publish_agent_states()
                 return
 
+            # Phase 1 (synchronous, zero `await`): atomically claim all assigned & stolen leases
+            # so no freed unit or requeued work-steal item can be observed half-claimed across awaits.
             claimed_any = False
+            claimed_groups: list[tuple[str, ...]] = []
             for unit_group, batch_pairs in assigned_by_group.items():
+                group_claimed = False
                 for eid, outcome in batch_pairs:
                     stolen_cal_mode = mature_cal_stolen_modes.get(eid)
                     with suppress(ValueError):
@@ -1148,7 +1171,22 @@ class DeterministicEvalScheduler:
                             self._attempted_baseline_cal_rungs.add(stolen_cal_mode.lower())
                         self._aborted_eval_items.discard(eid)
                         claimed_any = True
+                        group_claimed = True
+                if group_claimed:
+                    claimed_groups.append(unit_group)
+
+            # Phase 2: run topology pre-checks, replan wave order, and spawn runners; if an earlier
+            # group's pre-check trips `fault_reason`, release all unstarted leases on remaining groups.
+            for idx, unit_group in enumerate(claimed_groups):
+                if self.fault_reason is not None or self.contract is None:
+                    for rem_group in claimed_groups[idx:]:
+                        self._release_unstarted_group_leases(rem_group)
+                    break
                 await self._ensure_group_topology_prechecks(unit_group)
+                if self.fault_reason is not None or self.contract is None:
+                    for rem_group in claimed_groups[idx:]:
+                        self._release_unstarted_group_leases(rem_group)
+                    break
                 self._replan_unit_group_wave_order(unit_group)
                 existing_runner = self._wave_runners.get(unit_group)
                 if (existing_runner is None or existing_runner.done()) and any(
@@ -1531,7 +1569,7 @@ class DeterministicEvalScheduler:
         bounced = False
         for (eid, _, fp), outcome in zip(targets, outcomes, strict=True):
             if outcome.is_infra_fault:
-                self._release_wave_standby_leases(unit_group)
+                self._release_unstarted_group_leases(unit_group)
                 self._trip_eval_fault(f"Group pre-check fault on `#{eid}`: {outcome.bounce_reason}")
                 return
             if not outcome.ok and eid != BASELINE_ID:
@@ -2350,6 +2388,21 @@ class DeterministicEvalScheduler:
                 f"incomplete cleanup: {failure_detail}",
             )
         self.table.notify_queue()
+
+    def _release_unstarted_group_leases(self, unit_group: tuple[str, ...]) -> None:
+        """Release all unstarted 0-token leases on `unit_group` without disturbing any live running PID."""
+        pinned = self._pinned_active_lease(unit_group)
+        for other_eid, other_lease in list(self.table.active_leases.items()):
+            if (
+                other_lease.owner == AUTO_EVAL_AGENT_NAME
+                and other_lease.units == unit_group
+                and not other_lease.interrupted
+                and other_lease is not pinned
+                and other_lease.pid is None
+                and not other_lease.experiment_commands
+            ):
+                self._wave_entries.pop(other_eid, None)
+                self.table.release_item_lease(other_eid, requeue=True)
 
     def _release_wave_standby_leases(self, unit_group: tuple[str, ...]) -> None:
         for other_eid, other_lease in list(self.table.active_leases.items()):
