@@ -1637,7 +1637,7 @@ class WorkflowRunner:
             ownership_deadline = monotonic() + 2.0
             while True:
                 await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
-                if stop_request.is_file():
+                if stop_request.is_file() or self.workflow.is_operator_host_stopping():
                     self.workflow.mark_host_cancelled()
                     cancel_workflow_once()
                     return

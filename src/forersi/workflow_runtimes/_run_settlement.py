@@ -340,6 +340,7 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
     settlement_ctl = workflow._run_settlement
     current_task, entry_cancelling = settlement_ctl.begin_run(workflow)
     raw_outcome: WorkflowState | None = None
+    caught_unlatched_cancel = False
     workflow.active_workspace_id = workspace_id
     if not workflow.standby:
         try:
@@ -364,6 +365,10 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                 raw_outcome = await workflow.run_workflow(workspace_id)
             except BaseException as exc:
                 settlement_ctl.latch_exception(workflow, exc)
+                if not settlement_ctl.is_latched and isinstance(exc, asyncio.CancelledError):
+                    caught_unlatched_cancel = True
+                    if raw_outcome is None and not workflow.standby:
+                        raw_outcome = WorkflowState.STOPPED
                 if (
                     not settlement_ctl.is_latched
                     and workflow.is_operator_host_stopping()
@@ -387,6 +392,10 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                 await run_teardown_sequence(workflow.close_workflow)
     except BaseException as exc:
         settlement_ctl.latch_exception(workflow, exc)
+        if not settlement_ctl.is_latched and isinstance(exc, asyncio.CancelledError):
+            caught_unlatched_cancel = True
+            if raw_outcome is None and not workflow.standby:
+                raw_outcome = WorkflowState.STOPPED
     finally:
         workflow.shutting_down = True
 
@@ -467,6 +476,14 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
 
         teardown_task = asyncio.create_task(_complete_run_teardown())
         await drain_tasks_uncancelled((teardown_task,), cancel=False)
+        if teardown_task.done() and not teardown_task.cancelled():
+            teardown_exc = teardown_task.exception()
+            if teardown_exc is not None and not isinstance(teardown_exc, asyncio.CancelledError):
+                logger.opt(exception=teardown_exc).warning(
+                    "Unexpected error during workflow run teardown for {!r}: {}",
+                    workflow.terminal_session_name,
+                    teardown_exc,
+                )
 
     settled = settlement_ctl.settlement
     if settled is not None:
@@ -480,7 +497,10 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
         raise asyncio.CancelledError()
     if workflow.standby and workflow.prior_state is not None:
         return workflow.prior_state
-    return settlement_ctl.apply_before_persistence(workflow, fallback_outcome=raw_outcome)
+    fallback_outcome = (
+        WorkflowState.STOPPED if caught_unlatched_cancel and raw_outcome is None else raw_outcome
+    )
+    return settlement_ctl.apply_before_persistence(workflow, fallback_outcome=fallback_outcome)
 
 
 def format_unhandled_workflow_failure(workflow: BaseWorkflow, error: BaseException) -> str:
