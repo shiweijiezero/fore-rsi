@@ -25,6 +25,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     has_local_probe_disproof,
     is_unprobed_draft_retirement,
+    resolve_item_knowledge_refs,
 )
 from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     CHECKPOINT_FILENAME,
@@ -322,7 +323,8 @@ async def wait_for_watchdog_anomaly(
                 for it in newly_settled_slice
                 if has_local_probe_disproof(it)
                 and (
-                    "knowledge/" in it.causal_notes
+                    any(is_disproved for _, is_disproved in resolve_item_knowledge_refs(it))
+                    or "knowledge/" in it.causal_notes
                     or ".md" in it.causal_notes
                     or "target_profile" in it.causal_notes
                 )
