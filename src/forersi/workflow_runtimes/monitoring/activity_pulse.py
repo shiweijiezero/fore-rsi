@@ -635,15 +635,15 @@ class InFlightPulseMonitor:
                     "select_direction",
                     "implement_and_probe",
                 )
-                idle_eval_explorer_grind = (
-                    all_eval_units_idle
-                    and is_explorer_active_step
-                    and (pulse.turn_micro_slice_reads > 0 or pulse.turn_exec_calls == 0)
-                )
+                idle_eval_explorer_grind = all_eval_units_idle and is_explorer_active_step
                 if crit.step_churn_tool_calls <= 0:
                     effective_churn_stride = 0
-                elif idle_eval_explorer_grind:
+                elif idle_eval_explorer_grind and (
+                    pulse.turn_micro_slice_reads > 0 or pulse.turn_exec_calls == 0
+                ):
                     effective_churn_stride = max(1, crit.step_churn_tool_calls // 2)
+                elif idle_eval_explorer_grind:
+                    effective_churn_stride = max(1, round(crit.step_churn_tool_calls * 0.65))
                 elif clean_full_block_turn:
                     effective_churn_stride = crit.step_churn_tool_calls * 2
                 else:

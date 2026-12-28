@@ -84,9 +84,9 @@ from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     record_operator_intent,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
-    DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     ExplorationCadencePolicy,
     read_reference_landmarks,
+    resolve_default_knowledge_curation_interval,
     resolve_exploration_cadence_policy,
 )
 from forersi.workflow_runtimes.handoffs.briefing import (
@@ -857,7 +857,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if self.checkpoint.knowledge_curation_interval_override is None and (
             rev is None or rev.task_submission.constraints.knowledge_curation_interval is None
         ):
-            dyn_kb = max(DEFAULT_KNOWLEDGE_CURATION_INTERVAL, self.authorized_explorer_slots())
+            dyn_kb = resolve_default_knowledge_curation_interval(
+                self.session_directory,
+                payload=rev.task_submission.model_dump(mode="json") if rev is not None else None,
+                explorer_slots=self.authorized_explorer_slots(),
+            )
             if dyn_kb != policy.knowledge_curation_interval:
                 return ExplorationCadencePolicy(
                     max_inflight_syntheses=policy.max_inflight_syntheses,

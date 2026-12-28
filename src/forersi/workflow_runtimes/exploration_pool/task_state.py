@@ -935,18 +935,35 @@ def resolve_default_knowledge_curation_interval(
     session_directory: Path | None = None,
     *,
     payload: Mapping[str, object] | None = None,
+    explorer_slots: int | None = None,
 ) -> int:
-    """Resolve adaptive default `max(6, explorer_slots)` for `sidecar-knowledge-live` batch curation."""
+    """Resolve horizon-scaled default curation interval (`2..max(6, explorer_slots)` via `ProportionalPacingSnapshot`)."""
     effective_payload = payload
     if effective_payload is None and session_directory is not None:
         effective_payload = read_latest_task_revision(session_directory.expanduser().resolve())
-    return max(
-        DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
-        count_active_or_configured_explorer_slots(
-            session_directory,
-            payload=effective_payload,
-        ),
+    resolved_slots = (
+        max(1, int(explorer_slots))
+        if explorer_slots is not None
+        else max(
+            1,
+            count_active_or_configured_explorer_slots(
+                session_directory,
+                payload=effective_payload,
+            ),
+        )
     )
+    time_budget = resolve_effective_time_budget(
+        session_directory,
+        payload=effective_payload,
+    )
+    if time_budget is None:
+        return max(DEFAULT_KNOWLEDGE_CURATION_INTERVAL, resolved_slots)
+    from forersi.workflow_runtimes.monitoring.budget_pacing import compute_proportional_pacing
+
+    return compute_proportional_pacing(
+        time_budget_seconds=time_budget,
+        explorer_slots=resolved_slots,
+    ).default_knowledge_curation_interval
 
 
 def parse_task_exploration_policy(

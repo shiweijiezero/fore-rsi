@@ -69,6 +69,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     count_cached_corpus_entries,
     extract_target_profile_top_bottleneck,
     list_cached_corpus_entries,
+    list_cached_literature_stubs,
 )
 from forersi.workflow_runtimes.knowledge.skills import (
     load_snapshotted_session_skills,
@@ -695,6 +696,7 @@ def collect_session_telemetry_metrics(
     t_budget = ctx.eff_budget.budgets.time_budget
     lit_dir, repos_dir = resolve_cache_subdirs(ctx.session_dir)
     papers_n, repos_n = count_cached_corpus_entries(literature_dir=lit_dir, repos_dir=repos_dir)
+    stubs_n = len(list_cached_literature_stubs(lit_dir))
     durs = [
         d
         for it in ctx.settled_candidates
@@ -765,6 +767,7 @@ def collect_session_telemetry_metrics(
         "study_rounds": _coerce_int(ctx.checkpoint_data.get("study_rounds")),
         "network_reachability": net_state,
         "cached_fulltext_papers": papers_n,
+        "cached_literature_stubs": stubs_n,
         "cached_external_repos": repos_n,
         "compactions": sum(p.compaction_events for p in pulses),
         "node_duration_p50_sec": round(float(median(durs)), 1) if durs else 0.0,
@@ -1061,8 +1064,15 @@ def _format_research_and_anchors_line(
     include_spend: bool,
 ) -> str:
     sh_root = ctx.session_dir / SHARED_DIR_NAME
+    stub_n = _coerce_int(metrics.get("cached_literature_stubs"))
+    stub_tail = (
+        f" (plus {stub_n} abstract/landing HTML stub(s) excluded from full-text count)"
+        if stub_n > 0
+        else ""
+    )
     cache_txt = (
-        f"{metrics['cached_fulltext_papers']} unpacked full-text paper(s) in `cache/literature/`, "
+        f"{metrics['cached_fulltext_papers']} unpacked full-text paper(s) in `cache/literature/`"
+        f"{stub_tail}, "
         f"{metrics['cached_external_repos']} cloned external repo(s) in `cache/repos/`"
         f"{_format_cache_recency_clause(ctx)}"
     )
@@ -2122,6 +2132,9 @@ def _format_pulse_genuine_use_clause(
         )
     elif total_cached_entries > 0 and role_low in ("explorer", "") and pulse.tool_calls_total >= 6:
         bits.append(f"external cache opened: 0/{total_cached_entries}")
+    if role_low == "explorer" and pulse.tool_calls_total >= 4:
+        own_ext_fetches = pulse.external_research_calls + pulse.external_fetch_commands
+        bits.append(f"independent ext search/fetch: {own_ext_fetches}")
     if mounted_skills:
         read_sk = [s for s in mounted_skills if s in pulse.mounted_skills_read]
         if read_sk:

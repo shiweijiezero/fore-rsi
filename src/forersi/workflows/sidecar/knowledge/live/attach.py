@@ -411,11 +411,18 @@ class AttachedKnowledgeLiveSidecar:
                     items,
                     active_seconds=self.parent.task.elapsed_seconds,
                 )
+                eval_durs = sorted(
+                    float(it.total_experiment_seconds())
+                    for it in items
+                    if it.reused_from is None and it.total_experiment_seconds() > 0
+                )
+                eval_p50 = eval_durs[len(eval_durs) // 2] if eval_durs else None
                 pacing = await asyncio.to_thread(
                     resolve_session_proportional_pacing,
                     self.parent.session_directory,
                     usage=self.parent.cached_usage_summary,
                     active_seconds=self.parent.task.elapsed_seconds,
+                    eval_duration_p50_seconds=eval_p50,
                     node_duration_p50_seconds=full_node_p50,
                 )
                 net_state: str | None = None
@@ -464,9 +471,13 @@ class AttachedKnowledgeLiveSidecar:
                     if (item := items_by_id.get(nid)) is not None
                     for _, is_disproved in resolve_item_knowledge_refs(item)
                 )
+                knowledge_over_budget = (
+                    pacing.spend_confidence >= 0.35
+                    and pacing.knowledge_share > pacing.target_knowledge_share
+                )
                 effective_interval = (
                     max(interval, round(interval * pacing.overhead_dilation))
-                    if interval > 0 and pacing.overhead_dilation > 1.2
+                    if interval > 0 and (knowledge_over_budget or pacing.overhead_dilation > 1.35)
                     else interval
                 )
                 batch_due = bool(unprocessed) and (

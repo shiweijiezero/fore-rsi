@@ -330,6 +330,7 @@ async def wait_for_watchdog_anomaly(
                     pulses=pulses,
                     state_rows=state_rows,
                     pacing=pacing,
+                    baseline_settled=baseline_settled_now,
                 )
             )
             disk_severity = str(q_metrics.get("disk_waterline") or "ok")
@@ -1000,8 +1001,9 @@ def _evaluate_queue_circuit_breakers(
     pulses: Sequence[MemberInFlightPulse],
     state_rows: Sequence[Mapping[str, object]],
     pacing: ProportionalPacingSnapshot | None = None,
+    baseline_settled: bool = False,
 ) -> list[str]:
-    """Check Priority-0 idle-hardware-with-queue and sustained queue-backlog circuit breakers."""
+    """Check Priority-0 idle-hardware-with-queue, sustained idle-empty-queue, and queue-backlog circuit breakers."""
     from .checkpoint import SidecarWatchdogCheckpoint
 
     assert isinstance(ckpt, SidecarWatchdogCheckpoint)
@@ -1010,6 +1012,7 @@ def _evaluate_queue_circuit_breakers(
     tier1_q = int(q_metrics.get("tier1_screen_verified_full_queued_nodes") or 0)
     free_u = int(q_metrics.get("free_experiment_units") or 0)
     idle_gap_s = int(q_metrics.get("idle_units_with_queue_seconds") or 0)
+    idle_empty_q_s = int(q_metrics.get("idle_hardware_empty_queue_seconds") or 0)
     oldest_q_s = int(q_metrics.get("oldest_queued_wait_seconds") or 0)
     exp_launching = any(
         (p.role or "") == "Experimenter"
@@ -1095,6 +1098,67 @@ def _evaluate_queue_circuit_breakers(
                 f"off_node_idle_hardware_imbalance(off_node={off_pct:.0f}%,"
                 f"hw_idle={hw_idle_pct:.0f}%,cost=${tot_cost:.2f})"
             )
+
+        active_explorers = [
+            p
+            for p in pulses
+            if (p.role or "") == "Explorer"
+            and p.state == "running"
+            and (p.step or "").strip().lower() in ("implement_and_probe", "select_direction")
+        ]
+        if baseline_settled and total_u > 0 and free_u >= total_u and non_def_q == 0 and active_explorers:
+            est_cycle = pacing.estimated_node_cycle_seconds if pacing is not None else 180.0
+            dilation = pacing.overhead_dilation if pacing is not None else 1.0
+            rem_time = pacing.remaining_time_seconds if pacing is not None else None
+            tb = pacing.time_budget_seconds if pacing is not None else None
+            min_actionable_rem = max(45.0, min(120.0, est_cycle * 0.45))
+            has_time_to_act = rem_time is None or rem_time >= min_actionable_rem
+            if tb is not None and rem_time is not None:
+                grace_s = min(
+                    480,
+                    max(
+                        90,
+                        round(min(tb * 0.24, rem_time * 0.55, est_cycle * 1.5)),
+                    ),
+                )
+            else:
+                grace_s = min(600, max(240, round(est_cycle * 1.5 * dilation)))
+            max_step_age = max(
+                (
+                    max(0, round(elapsed_s - float(p.turn_started_at_seconds)))
+                    for p in active_explorers
+                    if p.turn_started_at_seconds is not None
+                ),
+                default=0,
+            )
+            last_checkin_epoch = (
+                ckpt.checkin_history[-1].wall_epoch if ckpt.checkin_history else 0.0
+            )
+            since_last_checkin = (
+                max(0.0, time.time() - last_checkin_epoch) if last_checkin_epoch > 0.0 else float(grace_s)
+            )
+            min_checkin_gap = max(60.0, round(grace_s * 0.55))
+            stride_s = max(150, round(grace_s * max(1.0, dilation)))
+            if (
+                has_time_to_act
+                and idle_empty_q_s >= grace_s
+                and max_step_age >= min(90, grace_s)
+                and since_last_checkin >= min_checkin_gap
+                and (
+                    ckpt.seen_idle_empty_hw_watermark == 0
+                    or idle_empty_q_s >= ckpt.seen_idle_empty_hw_watermark + stride_s
+                )
+            ):
+                ckpt.seen_idle_empty_hw_watermark = idle_empty_q_s
+                ckpt.unsnooze_role_members(pulses, "Explorer")
+                rem_clause = f",remaining={int(rem_time)}s" if rem_time is not None else ""
+                reasons.append(
+                    f"idle_hardware_empty_queue_explorer_grind("
+                    f"free_units={free_u}/{total_u},idle_seconds={idle_empty_q_s},"
+                    f"max_explorer_step_s={max_step_age}{rem_clause})"
+                )
+        else:
+            ckpt.seen_idle_empty_hw_watermark = 0
     return reasons
 
 

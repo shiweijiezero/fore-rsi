@@ -532,8 +532,15 @@ def evaluate_proactive_scout_plan(
     effective_pacing = pacing
     if effective_pacing is None:
         full_node_p50, _ = summarize_full_evaluation_durations(items)
+        eval_durs = sorted(
+            float(it.total_experiment_seconds())
+            for it in items
+            if it.reused_from is None and it.total_experiment_seconds() > 0
+        )
+        eval_p50 = eval_durs[len(eval_durs) // 2] if eval_durs else None
         effective_pacing = resolve_session_proportional_pacing(
             resolved_session,
+            eval_duration_p50_seconds=eval_p50,
             node_duration_p50_seconds=full_node_p50,
         )
     if not effective_pacing.proactive_knowledge_scout_allowed:
