@@ -379,7 +379,7 @@ class BaseAgent:
         return self.base_workflow.workflow_accessible_directories()
 
     def mounted_skills(self) -> tuple["SnapshottedSkill", ...]:
-        """Return session skills mounted onto this member (empty when `mounts_session_skills` is `False`)."""
+        """Return session skills mounted onto this member (empty when `mounts_session_skills` is `False` or `['none']`)."""
         if not self.mounts_session_skills:
             return ()
         all_skills = self.base_workflow.session_skills
@@ -392,6 +392,8 @@ class BaseAgent:
         )
         if not requested:
             return all_skills
+        if any(tok.strip().lower() == "none" for tok in requested):
+            return ()
         requested_set = set(requested)
         return tuple(
             skill
@@ -421,10 +423,20 @@ class BaseAgent:
         )
         if not requested:
             return tuple((kb, None, kb.directory) for kb in all_kbs)
+        if any(tok.strip().lower() == "none" for tok in requested):
+            return ()
 
         slices: list[tuple[SnapshottedKnowledge, str | None, Path]] = []
         seen: set[tuple[str, str | None]] = set()
-        for raw_spec in requested:
+        effective_specs = list(requested)
+        # Preserve `general/research-and-learning` meta-knowledge automatically on narrowed seats
+        # whenever `general` is snapshotted on the session (unless `['none']` was requested).
+        if not any(
+            spec.strip().lower() in ("general", "general/research-and-learning")
+            for spec in effective_specs
+        ):
+            effective_specs.append("general/research-and-learning")
+        for raw_spec in effective_specs:
             pkg_tok, subtopic = parse_knowledge_slice_spec(raw_spec)
             pkg_low = pkg_tok.lower()
             matched = next(
@@ -439,6 +451,12 @@ class BaseAgent:
                 None,
             )
             if matched is None:
+                continue
+            if (
+                subtopic
+                and raw_spec not in requested
+                and not matched.resolve_focus_directory(subtopic).is_dir()
+            ):
                 continue
             key = (matched.slug, subtopic)
             if key in seen:

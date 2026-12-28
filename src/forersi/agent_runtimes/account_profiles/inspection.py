@@ -507,8 +507,9 @@ def inspect_profile_directory(
         identity = email if has_oauth else ("api-key" if file_key and not is_default else "")
         quota_seed = json.dumps([account_id or None, access_token]) if access_token else ""
         digest = sha256(seed.encode()).hexdigest() if seed else ""
+        signed_in = has_oauth or (is_default and has_api_key)
         return ProfileDirectoryInspection(
-            has_oauth or has_api_key, has_oauth, has_api_key, identity, digest, quota_seed
+            signed_in, has_oauth, has_api_key, identity, digest, quota_seed
         )
 
     if normalized == "claude":

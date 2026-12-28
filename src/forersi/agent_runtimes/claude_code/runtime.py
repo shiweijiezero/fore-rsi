@@ -57,6 +57,7 @@ from forersi.agent_runtimes.claude_code.record_file import (
     reconcile_claude_relocated_storage,
     remove_claude_workflow_storage,
     remove_project_link,
+    sanitize_claude_cross_org_thinking_signatures,
     session_directory,
     snapshot_claude_member_transcript,
     snapshot_claude_portable_storage,
@@ -496,6 +497,18 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         )
                         with suppress(OSError):
                             await asyncio.to_thread(heal_dangling_claude_tool_uses, owned_path)
+                        err_summary = " ".join(
+                            (
+                                result_error or "",
+                                err_bytes.decode("utf-8", errors="replace")[-600:],
+                            )
+                        ).lower()
+                        if "signature" in err_summary and "thinking" in err_summary:
+                            with suppress(OSError):
+                                await asyncio.to_thread(
+                                    sanitize_claude_cross_org_thinking_signatures,
+                                    owned_path,
+                                )
 
                 rc = process.returncode or 0
                 async with self.changed:

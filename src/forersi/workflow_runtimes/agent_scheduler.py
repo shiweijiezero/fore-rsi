@@ -969,19 +969,62 @@ class AgentScheduler:
             self.subagent_limits = dict(updated_subagents)
             self.allocation_profiles = dict(normalized_profiles)
             self.transfer_depleted_role_quotas()
+            from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
+
+            members_by_slot: dict[Slot, list[BaseAgent]] = {}
             for member, slot in (
                 *tuple(self.active_agents.items()),
                 *tuple(self.dormant_agents.items()),
             ):
                 if slot[0] not in self.entry_roles or slot[0].role_name in role_allocations:
+                    members_by_slot.setdefault(slot, []).append(member)
+
+            for slot, slot_members in members_by_slot.items():
+                profiles = self.allocation_profiles.get(slot, ())
+                ordered_members = sorted(
+                    slot_members,
+                    key=lambda m: parse_member_seat_and_generation(m.agent_name)[1:],
+                )
+                profile_cursor = 0
+                profile_used = 0
+                for member in ordered_members:
                     cfg = member.agent_runtime.agent_config
                     new_cap = self.subagent_limits.get(slot, AgentConfig.DEFAULT_MAX_SUBAGENTS)
                     cap_changed = cfg.max_subagents != new_cap
                     member_ctx_changed = cfg.auto_compact_tokens != next_compact_tokens
-                    if cap_changed or member_ctx_changed:
+                    mount_changed = False
+                    if profiles:
+                        while (
+                            profile_cursor < len(profiles) - 1
+                            and profiles[profile_cursor].quota != "unlimited"
+                            and profile_used >= int(profiles[profile_cursor].quota)
+                        ):
+                            profile_cursor += 1
+                            profile_used = 0
+                        chosen_profile = profiles[profile_cursor]
+                        profile_used += 1
+                        new_specialty = chosen_profile.specialty.strip()
+                        new_skills = tuple(chosen_profile.skills)
+                        new_knowledge = tuple(chosen_profile.knowledge)
+                        if (
+                            member.specialty != new_specialty
+                            or cfg.specialty != new_specialty
+                            or cfg.skills != new_skills
+                            or cfg.knowledge != new_knowledge
+                        ):
+                            member.specialty = new_specialty
+                            cfg.specialty = new_specialty
+                            cfg.skills = new_skills
+                            cfg.knowledge = new_knowledge
+                            member._allocated_skill_names = new_skills
+                            member._allocated_knowledge_names = new_knowledge
+                            mount_changed = True
+                    if cap_changed or member_ctx_changed or mount_changed:
                         cfg.max_subagents = new_cap
                         cfg.auto_compact_tokens = next_compact_tokens
                         member.agent_runtime.refresh_agent_config()
+                        if mount_changed:
+                            member.refresh_system_prompt()
                         if cap_changed:
                             async with member.subagent_condition:
                                 member.subagent_condition.notify_all()
