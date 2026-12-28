@@ -989,12 +989,126 @@ def compute_session_tree_review_digest(
     return overall_hasher.hexdigest()[:16], file_digests
 
 
+def _build_diff_coordinates_against_anchor(
+    checkout: Path,
+    *,
+    base_ws: Path | None,
+    base_fp: str | None,
+    base_label: str,
+    patch_arg: Path | None = None,
+    fallback_deltas: Sequence[tuple[str, int, int]] = (),
+    fallback_label_note: str = "",
+) -> tuple[str, tuple[str, ...]]:
+    """Format `(changed_files_summary, changed_file_coordinates)` comparing `checkout` to `base_label`."""
+    deltas = collect_workspace_file_deltas(
+        checkout if checkout.is_dir() else None,
+        baseline_workspace_path=base_ws,
+        baseline_fingerprint=base_fp,
+        archived_patch_path=patch_arg,
+    )
+    used_fallback = False
+    if not deltas and fallback_deltas:
+        deltas = tuple(fallback_deltas)
+        used_fallback = True
+    if not deltas:
+        summary = (
+            f"0 modified or new files in `{checkout}` vs {base_label}"
+            if checkout.is_dir()
+            else f"checkout `{checkout}` unavailable on disk"
+        )
+        return summary, ()
+
+    total_added = sum(add for _, add, _ in deltas)
+    total_deleted = sum(rem for _, _, rem in deltas)
+    clean_commit = (
+        resolve_clean_parent_git_commit(
+            checkout,
+            baseline_workspace_path=base_ws,
+            baseline_fingerprint=base_fp,
+        )
+        if (checkout.is_dir() and not used_fallback)
+        else None
+    )
+    git_spans_by_rel: dict[str, tuple[str, ...]] = {}
+    if clean_commit is not None:
+        with suppress(OSError, subprocess.SubprocessError):
+            proc = run_git(
+                checkout, ["diff", "--unified=0", "--no-color", clean_commit], timeout=4.0
+            )
+            if proc.returncode == 0:
+                git_spans_by_rel = _parse_unified_diff_line_spans(proc.stdout)
+    patch_spans_by_rel: dict[str, tuple[str, ...]] = {}
+    if not git_spans_by_rel and base_ws is None and patch_arg is not None and not used_fallback:
+        with suppress(OSError):
+            patch_spans_by_rel = _parse_unified_diff_line_spans(
+                patch_arg.read_text(encoding="utf-8", errors="replace")
+            )
+
+    ordered_deltas = sorted(deltas, key=lambda row: (-(row[1] + row[2]), row[0]))
+    coord_rows: list[str] = []
+    for rel_posix, added, deleted in ordered_deltas[:_MAX_COORDINATE_FILES]:
+        cand_file = (checkout / rel_posix).resolve() if checkout.is_dir() else Path(rel_posix)
+        cand_exists = checkout.is_dir() and cand_file.is_file()
+        cur_lines = read_file_text_line_count(cand_file) if cand_exists else 0
+        if base_ws is not None and not used_fallback:
+            base_file = base_ws / rel_posix
+            parent_lines = read_file_text_line_count(base_file) if base_file.is_file() else 0
+        elif checkout.is_dir() and clean_commit is not None:
+            cat_ok = False
+            with suppress(OSError, subprocess.SubprocessError):
+                cat_ok = (
+                    run_git(
+                        checkout, ["cat-file", "-t", f"{clean_commit}:{rel_posix}"], timeout=2.0
+                    ).returncode
+                    == 0
+                )
+            parent_lines = (
+                max(0, cur_lines - added + deleted)
+                if (cat_ok and cand_exists)
+                else (deleted if cat_ok else 0)
+            )
+        else:
+            parent_lines = max(0, cur_lines - added + deleted) if cand_exists else deleted
+
+        spans = git_spans_by_rel.get(rel_posix)
+        if (
+            spans is None
+            and base_ws is not None
+            and not used_fallback
+            and cand_exists
+            and (base_ws / rel_posix).is_file()
+        ):
+            spans = _diff_two_files_line_spans(base_ws / rel_posix, cand_file)
+        if spans is None:
+            spans = patch_spans_by_rel.get(rel_posix)
+        span_txt = f"; changed spans: {', '.join(spans)}" if spans else ""
+        if not cand_exists and deleted > 0:
+            coord_rows.append(
+                f"`{rel_posix}` (deleted vs {base_label}: `{parent_lines} -> 0` lines, `-{deleted}`)"
+            )
+        elif parent_lines == 0 and added > 0 and deleted == 0:
+            coord_rows.append(f"`{cand_file}` (new file: `0 -> {cur_lines}` lines, `+{added}`)")
+        else:
+            coord_rows.append(
+                f"`{cand_file}` (`{parent_lines} -> {cur_lines}` lines, `+{added}/-{deleted}`{span_txt})"
+            )
+    if len(ordered_deltas) > _MAX_COORDINATE_FILES:
+        coord_rows.append(
+            f"... +{len(ordered_deltas) - _MAX_COORDINATE_FILES} additional changed file(s) under `{checkout}`"
+        )
+    label_clause = fallback_label_note if (used_fallback and fallback_label_note) else f"vs {base_label}"
+    summary = (
+        f"{len(deltas)} file(s) changed {label_clause} (`+{total_added}/-{total_deleted}` lines)"
+    )
+    return summary, tuple(coord_rows)
+
+
 def collect_candidate_diff_coordinates(
     pool: ExplorationPool,
     item: ExplorationItem,
     checkout: Path,
 ) -> dict[str, object]:
-    """Compute zero-prose parent workspace paths and changed-file line coordinates inside `checkout`."""
+    """Compute parent workspace paths, primary-parent `Lstart-Lend` coordinates, and `#0 -> candidate` coordinates."""
     eid = item.exploration_id or ""
     parent_ids = list(dict.fromkeys(item.parent_exploration_ids))
     anchor_ids = list(parent_ids)
@@ -1045,106 +1159,47 @@ def collect_candidate_diff_coordinates(
     item_dir = pool.item_directory(eid, item.name) if eid else checkout
     archived_patch = item_dir / WORKSPACE_PATCH_FILENAME
     patch_arg = archived_patch if archived_patch.is_file() else None
-    deltas = collect_workspace_file_deltas(
-        checkout if checkout.is_dir() else None,
-        baseline_workspace_path=base_ws,
-        baseline_fingerprint=base_fp,
-        archived_patch_path=patch_arg,
-    )
     base_label = f"`#{base_id}`" if base_id is not None else "`HEAD`"
-    if not deltas:
-        summary = (
-            f"0 modified or new files in `{checkout}` vs {base_label}"
-            if checkout.is_dir()
-            else f"checkout `{checkout}` unavailable on disk"
-        )
-        return {
-            "parent_coordinates": tuple(parent_coordinates),
-            "changed_files_summary": summary,
-            "changed_file_coordinates": (),
-        }
-
-    total_added = sum(add for _, add, _ in deltas)
-    total_deleted = sum(rem for _, _, rem in deltas)
-    clean_commit = (
-        resolve_clean_parent_git_commit(
-            checkout,
-            baseline_workspace_path=base_ws,
-            baseline_fingerprint=base_fp,
-        )
-        if checkout.is_dir()
-        else None
+    primary_summary, primary_coords = _build_diff_coordinates_against_anchor(
+        checkout,
+        base_ws=base_ws,
+        base_fp=base_fp,
+        base_label=base_label,
+        patch_arg=patch_arg,
     )
-    git_spans_by_rel: dict[str, tuple[str, ...]] = {}
-    if clean_commit is not None:
-        with suppress(OSError, subprocess.SubprocessError):
-            proc = run_git(
-                checkout, ["diff", "--unified=0", "--no-color", clean_commit], timeout=4.0
-            )
-            if proc.returncode == 0:
-                git_spans_by_rel = _parse_unified_diff_line_spans(proc.stdout)
-    patch_spans_by_rel: dict[str, tuple[str, ...]] = {}
-    if not git_spans_by_rel and base_ws is None and patch_arg is not None:
-        with suppress(OSError):
-            patch_spans_by_rel = _parse_unified_diff_line_spans(
-                patch_arg.read_text(encoding="utf-8", errors="replace")
-            )
 
-    ordered_deltas = sorted(deltas, key=lambda row: (-(row[1] + row[2]), row[0]))
-    coord_rows: list[str] = []
-    for rel_posix, added, deleted in ordered_deltas[:_MAX_COORDINATE_FILES]:
-        cand_file = (checkout / rel_posix).resolve() if checkout.is_dir() else Path(rel_posix)
-        cand_exists = checkout.is_dir() and cand_file.is_file()
-        cur_lines = read_file_text_line_count(cand_file) if cand_exists else 0
-        if base_ws is not None:
-            base_file = base_ws / rel_posix
-            parent_lines = read_file_text_line_count(base_file) if base_file.is_file() else 0
-        elif checkout.is_dir() and clean_commit is not None:
-            cat_ok = False
-            with suppress(OSError, subprocess.SubprocessError):
-                cat_ok = (
-                    run_git(
-                        checkout, ["cat-file", "-t", f"{clean_commit}:{rel_posix}"], timeout=2.0
-                    ).returncode
-                    == 0
-                )
-            parent_lines = (
-                max(0, cur_lines - added + deleted)
-                if (cat_ok and cand_exists)
-                else (deleted if cat_ok else 0)
-            )
-        else:
-            parent_lines = max(0, cur_lines - added + deleted) if cand_exists else deleted
-
-        spans = git_spans_by_rel.get(rel_posix)
-        if (
-            spans is None
-            and base_ws is not None
-            and cand_exists
-            and (base_ws / rel_posix).is_file()
-        ):
-            spans = _diff_two_files_line_spans(base_ws / rel_posix, cand_file)
-        if spans is None:
-            spans = patch_spans_by_rel.get(rel_posix)
-        span_txt = f"; changed spans: {', '.join(spans)}" if spans else ""
-        if not cand_exists and deleted > 0:
-            coord_rows.append(
-                f"`{rel_posix}` (deleted vs {base_label}: `{parent_lines} -> 0` lines, `-{deleted}`)"
-            )
-        elif parent_lines == 0 and added > 0 and deleted == 0:
-            coord_rows.append(f"`{cand_file}` (new file: `0 -> {cur_lines}` lines, `+{added}`)")
-        else:
-            coord_rows.append(
-                f"`{cand_file}` (`{parent_lines} -> {cur_lines}` lines, `+{added}/-{deleted}`{span_txt})"
-            )
-    if len(ordered_deltas) > _MAX_COORDINATE_FILES:
-        coord_rows.append(
-            f"... +{len(ordered_deltas) - _MAX_COORDINATE_FILES} additional changed file(s) under `{checkout}`"
+    baseline_summary = ""
+    baseline_coords: tuple[str, ...] = ()
+    if eid != BASELINE_ID and BASELINE_ID in resolved_anchors and (
+        base_id != BASELINE_ID or len(parent_ids) > 1
+    ):
+        root_item, root_ws, _ = resolved_anchors[BASELINE_ID]
+        root_fp = (
+            root_item.verified_workspace_fingerprint or root_item.submitted_workspace_fingerprint
         )
+        items_by_id = {it.exploration_id: it for it in pool.list() if it.exploration_id}
+        cum_label, cum_deltas = resolve_cumulative_baseline_deltas(
+            pool,
+            items_by_id,
+            item,
+            workspace_override=checkout if checkout.is_dir() else None,
+        )
+        baseline_summary, baseline_coords = _build_diff_coordinates_against_anchor(
+            checkout,
+            base_ws=root_ws,
+            base_fp=root_fp,
+            base_label="`#0`",
+            patch_arg=None,
+            fallback_deltas=cum_deltas,
+            fallback_label_note=cum_label,
+        )
+
     return {
         "parent_coordinates": tuple(parent_coordinates),
-        "changed_files_summary": f"{len(deltas)} file(s) changed vs {base_label} (`+{total_added}/-{total_deleted}` lines)",
-        "changed_file_coordinates": tuple(coord_rows),
+        "changed_files_summary": primary_summary,
+        "changed_file_coordinates": primary_coords,
+        "baseline_changed_files_summary": baseline_summary,
+        "baseline_changed_file_coordinates": baseline_coords,
     }
 
 

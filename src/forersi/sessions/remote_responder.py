@@ -110,6 +110,7 @@ EXCLUDED_DIRECTORY_NAMES: frozenset[str] = frozenset(
 )
 EXCLUDED_FILE_NAMES: frozenset[str] = frozenset(
     {
+        ".account-control.jsonl",
         ".client-kitty",
         ".client-light",
         ".client-ssh",
@@ -266,6 +267,8 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     known_signatures: dict[str, tuple[int, ...]] = {}
     streamed_offsets: dict[str, tuple[int, int, int, int, int]] = {}
     codex_rollout_cache: dict[str, tuple[Path | None, float]] = {}
+    refresh_remote_account_pools_snapshot(session_directory)
+    last_account_snapshot_at = time.monotonic()
     host_resources_bytes = _serialize_host_resources(session_directory)
     last_host_sample_at = time.monotonic()
     initial_updates, initial_appends, initial_removed = collect_session_delta(
@@ -309,6 +312,9 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
         if now_monotonic - last_host_sample_at >= HOST_RESOURCES_POLL_INTERVAL_SECONDS:
             host_resources_bytes = _serialize_host_resources(session_directory)
             last_host_sample_at = now_monotonic
+        if now_monotonic - last_account_snapshot_at >= 30.0:
+            refresh_remote_account_pools_snapshot(session_directory, background=True)
+            last_account_snapshot_at = now_monotonic
         updates, appends, removed = collect_session_delta(
             session_directory,
             known_signatures,
@@ -1601,6 +1607,69 @@ def handle_remote_control_command(
             record_file=record_file,
             command_message=command_message,
         )
+    elif command_kind == "account_control":
+        payload_b64 = str(command_message.get("payload_b64") or "").strip()
+        if payload_b64:
+            raw_record = read_json_dictionary(record_file)
+            remote_python = resolve_workflow_record_python(
+                raw_record,
+                session_directory=target_workflow_dir,
+            )
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    [
+                        remote_python,
+                        "-m",
+                        "forersi.agent_runtimes.session_profiles",
+                        "--apply-account-control",
+                        str(target_workflow_dir),
+                        payload_b64,
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=30.0,
+                    check=False,
+                    creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+                )
+
+
+def refresh_remote_account_pools_snapshot(
+    session_directory: Path,
+    *,
+    background: bool = False,
+) -> None:
+    """Invoke `forersi.agent_runtimes.session_profiles --snapshot-remote-accounts` on the remote host."""
+    record_file = session_directory / "runtime" / "workflow.json"
+    raw_record = read_json_dictionary(record_file)
+    remote_python = resolve_workflow_record_python(
+        raw_record,
+        session_directory=session_directory,
+    )
+    argv = [
+        remote_python,
+        "-m",
+        "forersi.agent_runtimes.session_profiles",
+        "--snapshot-remote-accounts",
+        str(session_directory),
+    ]
+    with suppress(OSError, subprocess.SubprocessError):
+        if background:
+            subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+            )
+        else:
+            subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+                creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+            )
 
 
 def resolve_target_workflow_directory(

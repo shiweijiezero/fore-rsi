@@ -70,9 +70,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     SubmissionFileInput,
     TaskSubmissionInput,
     resolve_coordinator_task_submission,
-    resume_pool_workflow,
     scrub_unauthorized_quota_switches,
-    stop_pool_workflow,
 )
 from forersi.workflow_runtimes.task_state import CADENCE_CONSTRAINT_FIELDS
 from forersi.workflow_runtimes.telemetry_header import (
@@ -274,8 +272,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             coordinator_tools=(
                 self.submit_task,
                 self.steer_supervisor,
-                self.resume_workflow,
-                self.stop_workflow,
             ),
         )
 
@@ -369,21 +365,14 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             workflow.checkpoint.auto_launch_inner_session = bool(auto_launch_inner_session)
         workflow.save_checkpoint()
         workflow.sync_outer_operator_intent_to_inner()
-        clean_scout_focus = " ".join((knowledge_scout_focus or "").split()) or None
-        if flush_knowledge_curation or clean_scout_focus is not None:
-            workflow.request_knowledge_curation_flush(
-                reason="Coordinator requested live knowledge curation or blind-spot scouting.",
-                scout_focus=clean_scout_focus,
-                flush_unsettled_batch=bool(flush_knowledge_curation),
-                target_layer=knowledge_target_layer,
-            )
-        else:
-            workflow.notify_knowledge_curation_progress()
         return {
             **result,
-            "knowledge_curation_flushed": bool(flush_knowledge_curation),
-            "knowledge_scout_focus": clean_scout_focus,
-            "knowledge_target_layer": knowledge_target_layer,
+            **workflow.apply_coordinator_knowledge_curation_directive(
+                reason="Coordinator requested live knowledge curation or blind-spot scouting.",
+                flush_knowledge_curation=flush_knowledge_curation,
+                knowledge_scout_focus=knowledge_scout_focus,
+                target_layer=knowledge_target_layer,
+            ),
         }
 
     async def steer_supervisor(
@@ -401,22 +390,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             expanded_checks=expanded_checks,
             workflow=workflow,
         )
-
-    async def resume_workflow(self, *, workflow: RsiDefaultWorkflow) -> dict[str, int]:
-        """Resume a paused `rsi-default` session."""
-        rev = await resume_pool_workflow(workflow)
-        await workflow.activate_from_coordinator()
-        return {"resumed_revision_number": rev.revision_number}
-
-    async def stop_workflow(
-        self,
-        reason: str,
-        *,
-        finish_task: bool = False,
-        workflow: RsiDefaultWorkflow,
-    ) -> dict[str, object]:
-        """Pause or conclude `rsi-default`."""
-        return stop_pool_workflow(workflow, reason, finish_task=finish_task)
 
 
 class SupervisorAgent(BaseAgent):
@@ -452,24 +425,8 @@ class SupervisorAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
 
-    def refresh_system_prompt(self) -> None:
-        """Render `common/system.j2` + `supervisor/system.j2` with mounted seat knowledge and skills."""
-        prompt = merge_prompts(
-            [
-                self.workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
-                self.workflow.render_role_prompt(
-                    "supervisor/system.j2",
-                    {
-                        "role_name": self.role_name,
-                        "member_specialty": self.specialty,
-                        "principle_paths": supervisor_principle_file_paths(),
-                        "mounted_skills": self.mounted_skills(),
-                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_store),
-                    },
-                ),
-            ]
-        )
-        self.update_system_prompt(prompt)
+    def extra_system_prompt_context(self) -> dict[str, object]:
+        return {"principle_paths": supervisor_principle_file_paths()}
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Expose the active unsettled or blind-checked candidate ID for `agent_states.json` and usage."""

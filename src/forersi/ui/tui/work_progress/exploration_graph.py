@@ -64,6 +64,7 @@ from .dag_layout import (
     bake_node_card,
     cell_width,
     compact_condition_label,
+    filter_distinct_reference_measurements,
     format_card_delta,
     format_card_metric,
     format_compact_metric_row,
@@ -169,6 +170,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         self._last_sidecar_projection: SidecarViewProjection | None = None
         self._last_sidecar_width: int = -1
         self._last_prov_width_cap: int | None = None
+        self._last_provisional_keys: frozenset[str] = frozenset()
         self._body_rows_cache: dict[tuple[object, ...], tuple[Text, ...]] = {}
         self._baked_card_cache: dict[tuple[object, ...], BakedCometBox] = {}
 
@@ -443,26 +445,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         else:
             positions = base_positions
 
-        incoming: dict[str, list[object]] = defaultdict(list)
-        for source, target in edges:
-            if isinstance(target, str):
-                incoming[target].append(source)
-        for sources in incoming.values():
-            sources.sort(key=lambda source: node_midpoint(positions[source][1], heights[source]))
-
-        column_sources: dict[int, list[object]] = defaultdict(list)
-        for source, _ in edges:
-            source_x = positions[source][0]
-            if source not in column_sources[source_x]:
-                column_sources[source_x].append(source)
-        source_channels: dict[tuple[int, object], int] = {}
-        usable_channels = max(1, gutter_width - 5)
-        for source_x, group in column_sources.items():
-            ordered = sorted(group, key=lambda key: node_midpoint(positions[key][1], heights[key]))
-            start_lane = max(0, (usable_channels - min(len(ordered), usable_channels)) // 2)
-            for index, source in enumerate(ordered):
-                source_channels[source_x, source] = (start_lane + index) % usable_channels
-
         self.edge_bits = {}
         self.junction_cells = set()
         self.bridge_cells = {}
@@ -476,82 +458,15 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         self.cards = []
         self.active_nodes = []
         self.node_regions = {}
-
-        waypoint_lineages: dict[tuple[str, int], set[tuple[str, str]]] = defaultdict(set)
-        for (source, target), pairs in edge_lineages.items():
-            if isinstance(source, tuple):
-                waypoint_lineages[source].update(pairs)
-            if isinstance(target, tuple):
-                waypoint_lineages[target].update(pairs)
-
-        for key, (wx, wy) in positions.items():
-            if isinstance(key, tuple):
-                parent_id = str(key[0])
-                pairs = waypoint_lineages.get(key, set())
-                self.draw_skip_level_bridge(
-                    wx,
-                    wy,
-                    parent_id,
-                    pairs,
-                    box_width=column_widths[depths[key]],
-                )
-
-        for source, target in edges:
-            if isinstance(target, str):
-                continue
-            source_x, source_y = positions[source]
-            target_x, target_y = positions[target]
-            start_x = source_x + column_widths[depths[source]]
-            start_y = node_midpoint(source_y, heights[source])
-            mid_x = start_x + 1 + source_channels[source_x, source]
-            self.draw_routed_edge(
-                (start_x, start_y),
-                (target_x - 1, target_y),
-                mid_x,
-                edge_lineages.get((source, target), set()),
-            )
-
-        for target, sources in incoming.items():
-            target_x, target_y = positions[target]
-            target_h = heights[target]
-            center_y = node_midpoint(target_y, target_h)
-            arrow_x = target_x - 2
-            if len(sources) == 1:
-                source = sources[0]
-                source_x, source_y = positions[source]
-                start_x = source_x + column_widths[depths[source]]
-                start_y = node_midpoint(source_y, heights[source])
-                mid_x = start_x + 1 + source_channels[source_x, source]
-                pairs = edge_lineages.get((source, target), set())
-                self.edge_arrows.add((arrow_x, center_y))
-                self.record_cell_lineages(arrow_x, center_y, pairs)
-                self.draw_routed_edge((start_x, start_y), (arrow_x - 1, center_y), mid_x, pairs)
-                continue
-
-            merge_x = target_x - 3
-            branch_rows = merge_branch_rows(target_y, target_h, len(sources))
-            merged_pairs: set[tuple[str, str]] = set()
-            for attach_y, source in zip(branch_rows, sources, strict=True):
-                source_x, source_y = positions[source]
-                start_x = source_x + column_widths[depths[source]]
-                start_y = node_midpoint(source_y, heights[source])
-                mid_x = start_x + 1 + source_channels[source_x, source]
-                pairs = edge_lineages.get((source, target), set())
-                merged_pairs.update(pairs)
-                self.draw_routed_edge((start_x, start_y), (merge_x - 1, attach_y), mid_x, pairs)
-                self.add_edge_bits(merge_x, attach_y, LINE_LEFT, pairs)
-                self.junction_cells.add((merge_x, attach_y))
-                if attach_y != center_y:
-                    step = 1 if center_y > attach_y else -1
-                    out_bit = LINE_DOWN if step > 0 else LINE_UP
-                    in_bit = LINE_UP if step > 0 else LINE_DOWN
-                    for y in range(attach_y, center_y, step):
-                        self.add_edge_bits(merge_x, y, out_bit, pairs)
-                        self.add_edge_bits(merge_x, y + step, in_bit, pairs)
-                self.add_edge_bits(merge_x, center_y, LINE_RIGHT, pairs)
-            self.junction_cells.add((merge_x, center_y))
-            self.edge_arrows.add((arrow_x, center_y))
-            self.record_cell_lineages(arrow_x, center_y, merged_pairs)
+        self.draw_routed_dag_wires(
+            positions=positions,
+            edges=edges,
+            heights=heights,
+            depths=depths,
+            column_widths=column_widths,
+            gutter_width=gutter_width,
+            edge_lineages=edge_lineages,
+        )
 
         for key, (x, y) in positions.items():
             if not isinstance(key, str):
@@ -869,9 +784,17 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             )
             dur_label = format_minute_duration(elapsed_s) if has_elapsed else ""
             timing_sig = provisional_timing_signature(elapsed_s, has_elapsed=has_elapsed)
-            sub_tag = ""
+            sub_parts: list[str] = []
+            if pnode.parent_anchor_ids and not is_mini:
+                sub_parts.append(
+                    format_parent_lineage_tag(
+                        pnode.parent_anchor_ids,
+                        max_cells=14,
+                        language=self.app.language,
+                    )
+                )
             if working and pnode.active_subagents > 0 and not is_mini:
-                sub_tag = (
+                sub_parts.append(
                     self.app.tr("sub {active}/{limit}").format(
                         active=pnode.active_subagents,
                         limit=pnode.max_subagents,
@@ -879,6 +802,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     if pnode.max_subagents is not None and pnode.max_subagents > 0
                     else self.app.tr("sub {active}").format(active=pnode.active_subagents)
                 )
+            sub_tag = "  ".join(p for p in sub_parts if p)
             if not is_mini and prov_min_width < prov_max_width:
                 owner_preview = compact_provisional_owner_badge(
                     pnode.agent,
@@ -910,6 +834,12 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
 
         if positions:
             provisional_gap = 4 if is_mini else (5 if is_compact else max(6, round(7 * scale)))
+            explicit_anchor_keys = [
+                pid
+                for pnode, *_ in prov_specs
+                for pid in pnode.parent_anchor_ids
+                if pid in positions
+            ]
             active_keys = [
                 k
                 for k in positions
@@ -919,7 +849,10 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 )
                 and not (by_id.get(k) is not None and by_id[k].branch_stop_reason)
             ]
-            if active_keys:
+            if explicit_anchor_keys:
+                deepest_explicit = max(depths[k] for k in explicit_anchor_keys)
+                anchor_keys = [k for k in explicit_anchor_keys if depths[k] == deepest_explicit]
+            elif active_keys:
                 deepest_active = max(depths[k] for k in active_keys)
                 anchor_keys = [k for k in active_keys if depths[k] == deepest_active]
             else:
@@ -1013,7 +946,27 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             cursor_y += prov_height + row_gap
 
         prov_bottom = cursor_y - row_gap if prov_specs else 0
-        return (prov_x + prov_col_width + CANVAS_PAD_X, prov_bottom)
+        current_prov_keys = frozenset(f"{p.workgroup}/{p.agent}" for p, *_ in prov_specs)
+        newly_added_prov = bool(current_prov_keys - self._last_provisional_keys)
+        self._last_provisional_keys = current_prov_keys
+        prov_right = prov_x + prov_col_width + CANVAS_PAD_X
+        if (
+            live
+            and newly_added_prov
+            and self.initial_viewport_centered
+            and (view_w := (self.scrollable_content_region.width or self.size.width)) > 0
+            and prov_right > int(self.scroll_offset.x) + view_w
+        ):
+            target_x = max(0.0, float(prov_right - view_w))
+            self.call_after_refresh(
+                lambda tx=target_x: self.scroll_to(
+                    x=min(float(self.max_scroll_x), tx),
+                    y=float(self.scroll_offset.y),
+                    animate=False,
+                    immediate=True,
+                )
+            )
+        return (prov_right, prov_bottom)
 
     def update_selection(self, selected: GraphNode | None) -> None:
         """Update deselected/selected card borders and connected lineage wires without re-layout."""
@@ -1216,6 +1169,118 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             cx = x0 + offset
             self.bridge_cells[cx, y] = ch
             self.record_cell_lineages(cx, y, pairs)
+
+    def draw_routed_dag_wires(
+        self,
+        *,
+        positions: Mapping[object, tuple[int, int]],
+        edges: Sequence[tuple[object, object]],
+        heights: Mapping[object, int],
+        depths: Mapping[object, int],
+        column_widths: Mapping[int, int],
+        gutter_width: int,
+        edge_lineages: Mapping[tuple[object, object], set[tuple[str, str]]],
+        bridge_label_prefix_strip: str = "",
+    ) -> None:
+        """Route skip-level bridges, staggered column lanes, and incoming merge junctions onto `self`."""
+        incoming: dict[str, list[object]] = defaultdict(list)
+        for src, dst in edges:
+            if isinstance(dst, str):
+                incoming[dst].append(src)
+        for srcs in incoming.values():
+            srcs.sort(key=lambda s: node_midpoint(positions[s][1], heights[s]))
+
+        col_sources: dict[int, list[object]] = defaultdict(list)
+        for src, _ in edges:
+            sx = positions[src][0]
+            if src not in col_sources[sx]:
+                col_sources[sx].append(src)
+        source_channels: dict[tuple[int, object], int] = {}
+        usable = max(1, gutter_width - 5)
+        for sx, grp in col_sources.items():
+            ordered = sorted(grp, key=lambda k: node_midpoint(positions[k][1], heights[k]))
+            start_lane = max(0, (usable - min(len(ordered), usable)) // 2)
+            for idx, s_node in enumerate(ordered):
+                source_channels[sx, s_node] = (start_lane + idx) % usable
+
+        waypoint_lineages: dict[tuple[str, int], set[tuple[str, str]]] = defaultdict(set)
+        for (src, dst), pairs in edge_lineages.items():
+            if isinstance(src, tuple):
+                waypoint_lineages[src].update(pairs)
+            if isinstance(dst, tuple):
+                waypoint_lineages[dst].update(pairs)
+        for key, (wx, wy) in positions.items():
+            if isinstance(key, tuple):
+                lbl = str(key[0])
+                if bridge_label_prefix_strip:
+                    lbl = lbl.removeprefix(bridge_label_prefix_strip)
+                self.draw_skip_level_bridge(
+                    wx,
+                    wy,
+                    lbl,
+                    waypoint_lineages.get(key, set()),
+                    box_width=column_widths[depths[key]],
+                )
+
+        for src, dst in edges:
+            if isinstance(dst, str):
+                continue
+            sx, sy = positions[src]
+            tx, ty = positions[dst]
+            start_x = sx + column_widths[depths[src]]
+            self.draw_routed_edge(
+                (start_x, node_midpoint(sy, heights[src])),
+                (tx - 1, ty),
+                start_x + 1 + source_channels[sx, src],
+                edge_lineages.get((src, dst), set()),
+            )
+
+        for target, srcs in incoming.items():
+            tx, ty = positions[target]
+            th = heights[target]
+            center_y = node_midpoint(ty, th)
+            arrow_x = tx - 2
+            if len(srcs) == 1:
+                src = srcs[0]
+                sx, sy = positions[src]
+                start_x = sx + column_widths[depths[src]]
+                pairs = edge_lineages.get((src, target), set())
+                self.edge_arrows.add((arrow_x, center_y))
+                self.record_cell_lineages(arrow_x, center_y, pairs)
+                self.draw_routed_edge(
+                    (start_x, node_midpoint(sy, heights[src])),
+                    (arrow_x - 1, center_y),
+                    start_x + 1 + source_channels[sx, src],
+                    pairs,
+                )
+                continue
+
+            merge_x = tx - 3
+            merged_pairs: set[tuple[str, str]] = set()
+            for attach_y, src in zip(merge_branch_rows(ty, th, len(srcs)), srcs, strict=True):
+                sx, sy = positions[src]
+                start_x = sx + column_widths[depths[src]]
+                pairs = edge_lineages.get((src, target), set())
+                merged_pairs.update(pairs)
+                self.draw_routed_edge(
+                    (start_x, node_midpoint(sy, heights[src])),
+                    (merge_x - 1, attach_y),
+                    start_x + 1 + source_channels[sx, src],
+                    pairs,
+                )
+                self.add_edge_bits(merge_x, attach_y, LINE_LEFT, pairs)
+                self.junction_cells.add((merge_x, attach_y))
+                if attach_y != center_y:
+                    step = 1 if center_y > attach_y else -1
+                    out_b = LINE_DOWN if step > 0 else LINE_UP
+                    in_b = LINE_UP if step > 0 else LINE_DOWN
+                    for wy in range(attach_y, center_y, step):
+                        self.add_edge_bits(merge_x, wy, out_b, pairs)
+                        self.add_edge_bits(merge_x, wy + step, in_b, pairs)
+                self.add_edge_bits(merge_x, center_y, LINE_RIGHT, pairs)
+            self.junction_cells.add((merge_x, center_y))
+            self.edge_arrows.add((arrow_x, center_y))
+            self.record_cell_lineages(arrow_x, center_y, merged_pairs)
 
     def draw_routed_edge(
         self,
@@ -1615,7 +1680,11 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         """
         is_reference = measurement.status == "reference"
         key = comparison_key(measurement)
-        condition = compact_condition_label(measurement.condition) if multi_condition else ""
+        condition = (
+            measurement.scope.strip()
+            if (measurement.scope and measurement.scope.strip().lower() != "global")
+            else ""
+        ) or (compact_condition_label(measurement.condition) if multi_condition else "")
         metric = abbreviate_metric_name(measurement.metric, language)
         primary_gain: float | None = None
         base_gain: float | None = None
@@ -1696,9 +1765,10 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         valid_measured = [
             m for m in item.measurements if m.status == "valid" and m.value is not None
         ]
-        reference_measured = [
-            m for m in item.measurements if m.status == "reference" and m.value is not None
-        ]
+        reference_measured = filter_distinct_reference_measurements(
+            valid_measured,
+            [m for m in item.measurements if m.status == "reference" and m.value is not None],
+        )
         failed_count = sum(1 for m in item.measurements if m.status == "failed")
         multi_condition = self.has_multiple_conditions(item)
         is_baseline = item.exploration_id == BASELINE_ID
@@ -1895,13 +1965,26 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             self.scroll_to_region(region, animate=False, immediate=True)
 
     def center_initial_viewport(self) -> None:
-        """Center `#0` (or the initial selected card) vertically at the left edge on first open."""
+        """Center active/provisional frontier on live runs, or `#0` at the left edge on replays."""
         if self.initial_viewport_centered or not self.node_regions:
             return
         view_h = self.scrollable_content_region.height or self.size.height
+        view_w = self.scrollable_content_region.width or self.size.width
         if view_h <= 0:
             return
-        target_region = next(
+        prov_region = (
+            next(
+                (
+                    region
+                    for region, node in self.node_regions.items()
+                    if isinstance(node, ProvisionalNode)
+                ),
+                None,
+            )
+            if self.app.show_live_progress
+            else None
+        )
+        target_region = prov_region or next(
             (
                 region
                 for region, node in self.node_regions.items()
@@ -1915,11 +1998,19 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         self.initial_viewport_centered = True
         center_y = target_region.y + target_region.height // 2
         target_y = max(0.0, min(float(self.max_scroll_y), float(center_y - view_h // 2)))
-        target_x = (
-            0.0
-            if target_region.x <= CANVAS_PAD_X + 2
-            else max(0.0, min(float(self.max_scroll_x), float(target_region.x - CANVAS_PAD_X)))
-        )
+        if prov_region is not None and view_w > 0:
+            right_edge = prov_region.x + prov_region.width + CANVAS_PAD_X
+            target_x = (
+                0.0
+                if right_edge <= view_w
+                else max(0.0, min(float(self.max_scroll_x), float(right_edge - view_w)))
+            )
+        else:
+            target_x = (
+                0.0
+                if target_region.x <= CANVAS_PAD_X + 2
+                else max(0.0, min(float(self.max_scroll_x), float(target_region.x - CANVAS_PAD_X)))
+            )
         self.scroll_to(x=target_x, y=target_y, animate=False, immediate=True)
 
     def action_move_node(self, direction: str) -> None:

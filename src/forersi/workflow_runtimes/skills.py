@@ -602,15 +602,30 @@ def stage_merged_codex_home(
     merged_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     source_home = real_codex_home.expanduser().resolve()
     manifest_path = merged_home / ".forersi-mirrored"
-    reserved_names = frozenset({"skills", "sessions", "archived_sessions", ".forersi-mirrored"})
+    reserved_names = frozenset(
+        {
+            "skills",
+            "sessions",
+            "archived_sessions",
+            ".forersi-mirrored",
+            "sqlite",
+            "ipc",
+            "app-server-control",
+            "app-server-daemon",
+            "process_manager",
+            "thread-writer-locks",
+            "tmp",
+            ".tmp",
+        }
+    )
     source_entries: dict[str, Path] = {}
     if source_home.is_dir():
         with suppress(OSError):
             for entry in source_home.iterdir():
                 if (
                     entry.name in reserved_names
-                    or entry.name.startswith("..")
-                    or entry.name.endswith(".lock")
+                    or entry.name.startswith(("..", ".sqlite", ".codex-global-state"))
+                    or entry.name.endswith((".lock", ".sqlite", ".sqlite-wal", ".sqlite-shm"))
                 ):
                     continue
                 source_entries[entry.name] = entry

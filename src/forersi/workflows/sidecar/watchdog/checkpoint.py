@@ -63,6 +63,8 @@ _ROLLBACK_WATERMARK_FIELDS: set[str] = {
     "seen_closed_door_streak_watermark",
     "seen_idle_queue_gap_watermark",
     "seen_queue_backlog_watermark",
+    "seen_zero_eval_burn_watermark",
+    "seen_off_node_imbalance_watermark",
     "seen_experiment_blocker",
     "seen_target_settled_turns",
     "seen_inner_watchdog_stopped_state",
@@ -273,6 +275,8 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_closed_door_streak_watermark: int = 0
     seen_idle_queue_gap_watermark: int = 0
     seen_queue_backlog_watermark: int = 0
+    seen_zero_eval_burn_watermark: int = 0
+    seen_off_node_imbalance_watermark: int = 0
     seen_experiment_blocker: str = ""
     seen_target_settled_turns: int = 0
     seen_inner_watchdog_stopped_state: str = ""

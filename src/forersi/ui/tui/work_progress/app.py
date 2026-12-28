@@ -707,7 +707,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                         zoom_btn = Button(Text(btn_label), id=btn_id, action=btn_action)
                         zoom_btn.can_focus = False
                         yield zoom_btn
-                toggle_btn = Button(Text("[▼]"), id="toggle-details")
+                toggle_btn = Button(self._details_toggle_label(), id="toggle-details")
                 toggle_btn.can_focus = False
                 yield toggle_btn
             yield ProgressDetails()
@@ -2318,6 +2318,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     def apply_language(self, language: UiLanguage) -> None:
         """Update all static headings and tab titles to `language` and schedule off-thread re-poll."""
         self.language = language
+        with suppress(NoMatches, WrongType):
+            self.query_one("#toggle-details", Button).label = self._details_toggle_label()
         self._refresh_local_node_projection()
         self.sync_tab_labels()
         self.update_pause_action_bar()
@@ -2569,12 +2571,18 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.split_ratio = upper / available
         self.apply_split()
 
+    def _details_toggle_label(self) -> Text:
+        """Return the unified `[▴ 收起]` / `[▸ 展开]` fold indicator for `#toggle-details`."""
+        icon = "▴" if self.details_visible else "▸"
+        word = self.tr("Collapse" if self.details_visible else "Expand")
+        return Text(f"[{icon} {word}]")
+
     @on(Button.Pressed, "#toggle-details")
     async def action_toggle_details(self) -> None:
         """Collapse or expand the lower `#details` pane via the divider button."""
         self.details_visible = not self.details_visible
         button = self.query_one("#toggle-details", Button)
-        button.label = Text("[▼]" if self.details_visible else "[▲]")
+        button.label = self._details_toggle_label()
         self.query_one(ProgressDivider).disabled = not self.details_visible
         self.apply_split()
         if self.details_visible:

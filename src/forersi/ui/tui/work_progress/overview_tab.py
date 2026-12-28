@@ -236,7 +236,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                     collapse_line = Text("  ")
                     collapse_line.append_text(
                         format_action_button(
-                            f"▾ {app.tr('Collapse goal')}",
+                            f"▴ {app.tr('Collapse goal')}",
                             action="app.toggle_section('overview:goal_full', False)",
                         )
                     )

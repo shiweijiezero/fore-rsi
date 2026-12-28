@@ -1018,6 +1018,9 @@ def resolve_node_phase_timings(
     eid = item.exploration_id
     co_lease_standby = is_co_lease_standby_node(item, context)
 
+    has_live_review_turn = any(
+        ph == "reviewing" for ph, _ in context.live_turn_starts_by_node.get(eid, ())
+    )
     active_phase: ActiveNodePhase | None = None
     if (
         show_live_progress
@@ -1029,14 +1032,10 @@ def resolve_node_phase_timings(
             active_phase = "queued"
         elif status == "experimenting":
             active_phase = "experimenting"
-        elif subphase == "reviewing":
-            active_phase = "reviewing"
-        elif status == "pending_confirmation":
-            active_phase = (
-                "reviewing"
-                if any(ph == "reviewing" for ph, _ in context.live_turn_starts_by_node.get(eid, ()))
-                else None
-            )
+        elif subphase == "queued_for_review":
+            active_phase = "queued"
+        elif subphase == "reviewing" or status == "pending_confirmation":
+            active_phase = "reviewing" if has_live_review_turn else "queued"
         elif status in ("exploring", "approved") and subphase is None:
             active_phase = "exploring"
 
@@ -1281,7 +1280,11 @@ def resolve_node_phase_timings(
                 live_active_seconds=live_active_seconds,
                 now_epoch=now_epoch,
             )
-    elif item.status == "queued_for_experiment" or status == "queued_for_experiment":
+    elif (
+        item.status == "queued_for_experiment"
+        or status == "queued_for_experiment"
+        or active_phase == "queued"
+    ):
         live_queued = _live_open_queue_wait(
             item,
             eid=eid,
@@ -1294,25 +1297,13 @@ def resolve_node_phase_timings(
         )
     queued_float = base_queued + live_queued
 
-    # 4. Review phase seconds
+    # 4. Review phase seconds (strictly active blind-review turns; lock-queue wait accrues to Queue)
     rev_intervals = list(closed_rev)
     if active_phase == "reviewing" and live_active_seconds is not None:
-        live_rev_starts = [ts for ph, ts in live_turns if ph == "reviewing"]
-        if live_rev_starts:
-            for ts in live_rev_starts:
-                if live_active_seconds > ts:
-                    rev_intervals = merge_closed_active_work_interval(
-                        rev_intervals, ts, live_active_seconds
-                    )
-        else:
-            rev_anchor = max(
-                closed_exp[-1][1] if closed_exp else 0.0,
-                float(item.measured_at_seconds or 0.0),
-                float(item.started_at_seconds or 0.0),
-            )
-            if rev_anchor > 0.0 and live_active_seconds > rev_anchor:
+        for ts in (ts for ph, ts in live_turns if ph == "reviewing"):
+            if live_active_seconds > ts:
                 rev_intervals = merge_closed_active_work_interval(
-                    rev_intervals, rev_anchor, live_active_seconds
+                    rev_intervals, ts, live_active_seconds
                 )
     review_float = sum(max(0.0, e - s) for s, e in rev_intervals) + float(
         context.multi_review_credit_by_node.get(eid, 0.0)
@@ -1399,22 +1390,22 @@ def _live_open_queue_wait(
         last_exp_end = closed_exp[-1][1] if closed_exp else 0.0
         post_handoff_meas_ends = (
             [e for s, e in closed_meas if s >= last_exp_end - 1.0]
-            if eid in context.recorded_queued_by_node
+            if (eid in context.recorded_queued_by_node or item.status == "pending_confirmation")
             else []
         )
-        q_anchor = (
-            max(post_handoff_meas_ends)
-            if post_handoff_meas_ends
-            else (
-                last_exp_end
-                if closed_exp
-                else (
-                    float(item.started_at_seconds)
-                    if item.started_at_seconds is not None
-                    else live_active_seconds
-                )
-            )
+        meas_at = (
+            float(item.measured_at_seconds)
+            if (item.status == "pending_confirmation" and item.measured_at_seconds is not None)
+            else 0.0
         )
+        q_anchor = max(
+            max(post_handoff_meas_ends) if post_handoff_meas_ends else 0.0,
+            last_exp_end,
+            meas_at,
+            float(item.started_at_seconds) if item.started_at_seconds is not None else 0.0,
+        )
+        if q_anchor <= 0.0:
+            q_anchor = live_active_seconds
         return max(0.0, live_active_seconds - q_anchor)
     return 0.0
 

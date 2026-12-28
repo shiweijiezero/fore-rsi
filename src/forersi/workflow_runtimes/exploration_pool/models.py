@@ -58,7 +58,6 @@ __all__ = [
     "claim_uncovered_active_work_window",
     "clip_record_lines_bytes",
     "exploration_item_directory",
-    "format_compact_duration",
     "format_item_execution_efficiency",
     "format_minute_duration",
     "format_seconds",
@@ -76,7 +75,7 @@ EXPLORATION_DB_FILENAME = "lineage.sqlite3"
 EXPLORATION_RECORD_FILENAME = "record.md"
 PROGRESS_FILENAME = "progress.md"
 MAX_EXPLORATION_NAME_CELLS = 64
-MAX_STRUCTURED_RECORD_BYTES = 2900
+MAX_STRUCTURED_RECORD_BYTES = 8192
 _RECORD_SUPPLEMENT_SEPARATOR = "\n\n---\n\n"
 _RECORD_PROSE_SCALES: tuple[float, ...] = (1.0, 0.6, 0.38, 0.25)
 _WORKSPACE_META_LINE_RE = re.compile(
@@ -347,6 +346,10 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Execution launch mode ('hot_reload', 'warm_reuse', or 'cold_start') of the latest evaluation.",
     )
+    topology_key: SingleLineText = Field(
+        default="default",
+        description="Service or build topology key ('default' when homogeneous) of the latest evaluation.",
+    )
     startup_load_seconds: FiniteFloat | None = Field(
         default=None,
         ge=0,
@@ -404,17 +407,22 @@ class ExplorationItem(ExplorationSubmission):
 
     @property
     def adoptable_conditions(self) -> list[str]:
-        """Return condition names whose reported metrics are all `valid`, in first-observed order.
+        """Return canonical condition names whose reported metrics are all `valid` and global-scoped.
 
-        Consumed by `submit_next_action` and reporting views so Explorers only adopt
-        workload conditions backed exclusively by valid measurements.
+        Consumed by `submit_next_action`, `CheckerAgent`, and reporting views so global
+        condition-adopting `mature` promotions require aligned canonical measurements, while
+        non-canonical or scoped ladder wins (`scope != 'global'`) promote with
+        `adopted_conditions=[]` as orthogonal stepping stones.
         """
         if not self.experiment_result:
             return []
         valid: dict[str, bool] = {}
         for measurement in self.measurements:
             condition = measurement.condition
-            valid[condition] = valid.get(condition, True) and measurement.status == "valid"
+            is_canonical_valid = measurement.status == "valid" and (
+                not measurement.scope or measurement.scope.strip().lower() == "global"
+            )
+            valid[condition] = valid.get(condition, True) and is_canonical_valid
         return [condition for condition, all_valid in valid.items() if all_valid]
 
     def drifted_during_measurement(self) -> bool:
@@ -877,21 +885,6 @@ def format_minute_duration(seconds: int | float) -> str:
     return f"{minutes}m"
 
 
-def format_compact_duration(seconds: int) -> str:
-    """Format duration seconds compactly (`42s`, `7m20s`, `23m`, `1h12m`) for badges and charts."""
-    total = max(0, int(seconds))
-    if total < 60:
-        return f"{total}s"
-    if total < 600:
-        minutes, remaining_seconds = divmod(total, 60)
-        return f"{minutes}m{remaining_seconds:02d}s" if remaining_seconds else f"{minutes}m"
-    rounded_minutes = round(total / 60)
-    if rounded_minutes < 60:
-        return f"{rounded_minutes}m"
-    hours, remaining_minutes = divmod(rounded_minutes, 60)
-    return f"{hours}h{remaining_minutes:02d}m" if remaining_minutes else f"{hours}h"
-
-
 def progress_markdown(item: ExplorationItem) -> str:
     """Render `item`'s human-readable `progress.md` summary placed alongside `record.md`."""
     parents = ", ".join(f"#{parent}" for parent in item.parent_exploration_ids) or "None"
@@ -1248,12 +1241,21 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
             out_parts.append("\n".join(m_lines))
         headline = (item.analysis_summary or item.experiment_summary or "").strip()
         if headline:
-            out_parts.append(_clip_prose_bytes(headline, max_bytes=max(140, round(360 * scale))))
+            out_parts.append(_clip_prose_bytes(headline, max_bytes=max(240, round(720 * scale))))
         norm_causal = " ".join(item.causal_notes.split())
         if norm_causal and norm_causal not in (norm_analysis, norm_stop):
-            out_parts.append(
-                _clip_prose_bytes(item.causal_notes, max_bytes=max(240, round(680 * scale)))
+            causal_clean = item.causal_notes.replace("**", "").strip()
+            has_card_or_profile_ref = (
+                "knowledge/" in causal_clean
+                or ".md" in causal_clean
+                or "target_profile" in causal_clean
             )
+            causal_budget = (
+                max(2400, round(4200 * scale))
+                if has_card_or_profile_ref
+                else max(900, round(2400 * scale))
+            )
+            out_parts.append(_clip_prose_bytes(causal_clean, max_bytes=causal_budget))
         if item.reusable_contributions:
             contrib_txt = _clip_prose_bytes(
                 "; ".join(item.reusable_contributions[:6]),

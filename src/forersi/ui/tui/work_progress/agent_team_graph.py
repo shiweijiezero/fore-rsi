@@ -2005,11 +2005,15 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     return self.app.tr("{item} awaiting instruction").format(item=item_tag)
                 return self.app.tr("Awaiting instruction")
             if eff_state in ("waiting", "queued", "sleeping"):
-                if item_tag:
-                    if member.item_id is not None and self._item_awaiting_conclusion(
-                        member.item_id
-                    ):
+                if item_tag and member.item_id is not None:
+                    if self._item_awaiting_conclusion(member.item_id):
                         return self.app.tr("{item} awaiting conclusion").format(item=item_tag)
+                    bound_it = self.app.effective_items_by_id.get(member.item_id)
+                    if bound_it is not None:
+                        if bound_it.status in ("queued_for_experiment", "experimenting"):
+                            return self.app.tr("Awaiting {item} eval").format(item=item_tag)
+                        if bound_it.status == "pending_confirmation":
+                            return self.app.tr("Awaiting {item} review").format(item=item_tag)
                     if (
                         eff_state == "queued"
                         or member.workgroup == "explorers"
@@ -2017,8 +2021,19 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     ):
                         return self.app.tr("{item} awaiting slot").format(item=item_tag)
                 if member.workgroup == "experimenters" or member.role == "Experimenter":
+                    if queued_ids:
+                        first_q = next(iter(queued_ids))
+                        return self.app.tr("Awaiting {item} eval").format(item=f"#{first_q}")
                     return self.app.tr("Awaiting experiment queue")
                 if member.workgroup == "checkers" or member.role == "Checker":
+                    ck_q = next(
+                        (qs for wg, qs in self.snapshot.pool_queues if wg == "checkers"),
+                        (),
+                    )
+                    if ck_q:
+                        first_ck = str(ck_q[0]).strip()
+                        tag_ck = first_ck if first_ck.startswith("#") else f"#{first_ck}"
+                        return self.app.tr("Awaiting {item} review").format(item=tag_ck)
                     return self.app.tr("Awaiting review queue")
                 if member.workgroup == "watchdogs" or member.role == "Watchdog":
                     return self.app.tr("Oversight standby")

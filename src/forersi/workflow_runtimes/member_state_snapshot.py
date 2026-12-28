@@ -152,11 +152,11 @@ def build_member_state_entry(
         "activity_kind": activity_kind,
         "harness": harness_name,
         "state": effective_state,
-        "step": None if inactive_all else step,
+        "step": None if completed_all else step,
         "turn_started_at_seconds": (
             turn_started_at_seconds if (not inactive_all and effective_state == "running") else None
         ),
-        "item_ids": [] if inactive_all else [nid for nid in item_ids if nid],
+        "item_ids": [] if completed_all else [nid for nid in item_ids if nid],
         "model": model,
         "effort": effort,
         "specialty": clean_specialty,
@@ -702,10 +702,11 @@ def publish_workflow_agent_states(
                             "state"
                         ) not in PRESERVED_PAUSE_MEMBER_STATES:
                             entry["state"] = "paused"
-                        if inactive_all:
+                        if effective_completed:
                             entry["step"] = None
-                            entry["turn_started_at_seconds"] = None
                             entry["item_ids"] = []
+                        if inactive_all:
+                            entry["turn_started_at_seconds"] = None
                             entry["active_subagents"] = 0
                             entry["rotation_recommended"] = False
                         entry_wg = str(entry.get("workgroup") or "")
@@ -733,9 +734,10 @@ def publish_workflow_agent_states(
                                 entry["state"] = "retired"
                         elif entry.get("state") not in PRESERVED_PAUSE_MEMBER_STATES:
                             entry["state"] = "paused"
-                        entry["step"] = None
+                        if effective_completed:
+                            entry["step"] = None
+                            entry["item_ids"] = []
                         entry["turn_started_at_seconds"] = None
-                        entry["item_ids"] = []
                         entry["active_subagents"] = 0
                         entry["rotation_recommended"] = False
                         entry_wg = str(entry.get("workgroup") or "")
@@ -906,7 +908,14 @@ def _schedule_pane_badge_updates(
                 continue
             if agent.active_step_name is not None or agent.agent_runtime.turn_active:
                 continue
-            await agent.agent_runtime.publish_agent_state_to_pane(desired_state)
+            await agent.agent_runtime.publish_agent_state_to_pane(
+                desired_state,
+                seat_tool_calls=workflow.accumulated_seat_tool_calls(
+                    agent.workgroup.workgroup_name,
+                    agent.agent_name,
+                ),
+                wait_target=workflow.effective_sidebar_wait_target(agent, desired_state),
+            )
 
     task = loop.create_task(_apply())
     workflow.auth_badge_sync_tasks.add(task)

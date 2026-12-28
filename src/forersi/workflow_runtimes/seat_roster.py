@@ -414,20 +414,11 @@ def reconcile_checkpoint_seat_rosters(
 
     raw_wg_members = raw_checkpoint.get("workgroup_members")
     if isinstance(raw_wg_members, Mapping):
-        explicit_by_wg_role: dict[tuple[str, str], str] = {}
-        for ck_key, ck_val in raw_checkpoint.items():
-            if not (ck_key.endswith("_name") and isinstance(ck_val, str) and ck_val.strip()):
-                continue
-            role_stem = ck_key.removesuffix("_name")
-            if role_stem == "coordinator":
-                continue
-            wg_hint, bare_ag = split_member_reference(ck_val)
-            default_wg, default_prefix = _stem_to_workgroup_and_prefix(role_stem)
-            wg_clean = wg_hint or default_wg
-            ag_clean = bare_ag or ck_val.strip()
-            role_prefix = parse_member_seat_and_generation(ag_clean)[0] or default_prefix
-            if (wg_clean, ag_clean) not in retired_pairs:
-                explicit_by_wg_role[wg_clean, role_prefix] = ag_clean
+        explicit_by_wg_role = {
+            key: val
+            for key, val in _extract_checkpoint_scalar_role_names(raw_checkpoint).items()
+            if (key[0], val) not in retired_pairs
+        }
 
         grouped_wg_members: dict[tuple[str, str], list[str]] = {}
         for wg_key, ag_list in raw_wg_members.items():
@@ -462,19 +453,9 @@ def reconcile_checkpoint_seat_rosters(
             )
         return (active_pairs, retired_pairs)
 
-    explicit_scalars: dict[tuple[str, str], str | None] = {}
-    for ck_key, ck_val in raw_checkpoint.items():
-        if not (ck_key.endswith("_name") and isinstance(ck_val, str) and ck_val.strip()):
-            continue
-        role_stem = ck_key.removesuffix("_name")
-        if role_stem == "coordinator":
-            continue
-        wg_hint, bare_ag = split_member_reference(ck_val)
-        default_wg, default_prefix = _stem_to_workgroup_and_prefix(role_stem)
-        wg_name = wg_hint or default_wg
-        ag_name = bare_ag or ck_val.strip()
-        role_prefix = parse_member_seat_and_generation(ag_name)[0] or default_prefix
-        explicit_scalars[wg_name, role_prefix] = ag_name
+    explicit_scalars: dict[tuple[str, str], str | None] = dict(
+        _extract_checkpoint_scalar_role_names(raw_checkpoint)
+    )
 
     for disc_wg, disc_ag in (*discovered_pairs, *recorded_state_pairs):
         if not disc_wg or disc_wg == "global" or not disc_ag:
@@ -752,6 +733,30 @@ def _reconcile_workgroup_role_candidates(
             continue
         active_pairs.add((wg_name, cand_name))
         kept_count += 1
+
+
+def _extract_checkpoint_scalar_role_names(
+    raw_checkpoint: Mapping[str, object],
+) -> dict[tuple[str, str], str]:
+    """Extract `(workgroup, role_prefix) -> agent_name` from non-coordinator `*_name` checkpoint fields."""
+    extracted: dict[tuple[str, str], str] = {}
+    for ck_key, ck_val in raw_checkpoint.items():
+        if not (ck_key.endswith("_name") and isinstance(ck_val, str) and ck_val.strip()):
+            continue
+        role_stem = ck_key.removesuffix("_name")
+        if role_stem == "coordinator":
+            continue
+        wg_hint, bare_ag = split_member_reference(ck_val)
+        default_wg, default_prefix = _stem_to_workgroup_and_prefix(role_stem)
+        ag_clean = bare_ag or ck_val.strip()
+        parsed_prefix = parse_member_seat_and_generation(ag_clean)[0]
+        if not wg_hint and parsed_prefix and parsed_prefix != default_prefix:
+            wg_clean, role_prefix = _stem_to_workgroup_and_prefix(parsed_prefix)
+        else:
+            wg_clean = wg_hint or default_wg
+            role_prefix = parsed_prefix or default_prefix
+        extracted[wg_clean, role_prefix] = ag_clean
+    return extracted
 
 
 def _stem_to_workgroup_and_prefix(role_stem: str) -> tuple[str, str]:

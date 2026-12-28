@@ -214,6 +214,7 @@ class ParentMetricAnchor:
     value: float
     status: Literal["valid", "reference"]
     is_ancestor_fallback: bool = False
+    evidence: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -772,18 +773,29 @@ def _select_item_key_measurement(
     key: ComparisonKey,
     *,
     allow_reference: bool,
-) -> tuple[float, Literal["valid", "reference"]] | None:
-    """Return `(value, status)` on `candidate` for `key`, preferring `'valid'` over `'reference'`."""
-    matches = [
-        m for m in candidate.measurements if comparison_key(m) == key and m.value is not None
-    ]
-    for m in matches:
-        if m.status == "valid" and m.value is not None:
-            return float(m.value), "valid"
-    if allow_reference:
+) -> tuple[float, Literal["valid", "reference"], str] | None:
+    """Return `(value, status, evidence)` on `candidate` for `key`, preferring `'valid'` over `'reference'`."""
+
+    def _pick(
+        rows: Sequence[ExperimentMetricResult],
+    ) -> tuple[float, Literal["valid", "reference"], str] | None:
+        matches = [m for m in rows if comparison_key(m) == key and m.value is not None]
         for m in matches:
-            if m.status == "reference" and m.value is not None:
-                return float(m.value), "reference"
+            if m.status == "valid" and m.value is not None:
+                return float(m.value), "valid", m.evidence
+        if allow_reference:
+            for m in matches:
+                if m.status == "reference" and m.value is not None:
+                    return float(m.value), "reference", m.evidence
+        return None
+
+    if (hit := _pick(candidate.measurements)) is not None:
+        return hit
+    if any(comparison_key(m) == key and m.status == "failed" for m in candidate.measurements):
+        return None
+    for stage_rec in reversed(candidate.prior_stage_evaluations):
+        if (stage_hit := _pick(stage_rec.measurements)) is not None:
+            return stage_hit
     return None
 
 
@@ -796,20 +808,12 @@ def resolve_parent_metric_anchors(
     allow_reference: bool = False,
     candidate_is_reference: bool = False,
 ) -> ParentComparisonSummary:
-    """Resolve non-`#0` parent benchmarks (with nearest non-`#0` ancestor fallback) and strongest parent.
-
-    For each non-`#0` ID in `item.parent_exploration_ids`:
-      1. Prefer an explicit same-run `ParentControlResult` for that parent ID.
-      2. Otherwise check the direct parent's recorded measurements on `key`.
-      3. When a direct parent never measured `key` (for instance a fast-screen sub-condition),
-         walk BFS level-by-level up `parent_exploration_ids` (stopping before `#0`) to find the
-         nearest measured non-`#0` ancestor, picking the strongest value if siblings tie in hop depth.
-    """
+    """Resolve non-`#0` parent benchmarks (with nearest non-`#0` ancestor fallback) and strongest parent."""
     if item.exploration_id == BASELINE_ID:
         return ParentComparisonSummary(key=key, by_direct_parent={})
 
     higher_is_better = key[3] == "higher"
-    control_by_id = {c.exploration_id: float(c.value) for c in same_run_controls}
+    control_by_id = {c.exploration_id: (float(c.value), c.evidence) for c in same_run_controls}
     control_status: Literal["valid", "reference"] = (
         "reference" if (candidate_is_reference and allow_reference) else "valid"
     )
@@ -822,12 +826,14 @@ def resolve_parent_metric_anchors(
         if not direct_pid or direct_pid == BASELINE_ID:
             continue
         if direct_pid in control_by_id:
+            ctrl_val, ctrl_ev = control_by_id[direct_pid]
             by_direct[direct_pid] = ParentMetricAnchor(
                 direct_parent_id=direct_pid,
                 resolved_id=direct_pid,
-                value=control_by_id[direct_pid],
+                value=ctrl_val,
                 status=control_status,
                 is_ancestor_fallback=False,
+                evidence=ctrl_ev,
             )
             continue
         direct_item = items_by_id.get(direct_pid)
@@ -845,6 +851,7 @@ def resolve_parent_metric_anchors(
                 value=direct_hit[0],
                 status=direct_hit[1],
                 is_ancestor_fallback=False,
+                evidence=direct_hit[2],
             )
             continue
         if any(comparison_key(m) == key and m.status == "failed" for m in direct_item.measurements):
@@ -856,16 +863,17 @@ def resolve_parent_metric_anchors(
             if pid and pid != BASELINE_ID
         ]
         visited: set[str] = {direct_pid}
-        best_anc: tuple[str, float, Literal["valid", "reference"]] | None = None
+        best_anc: tuple[str, float, Literal["valid", "reference"], str] | None = None
         while frontier_ids and best_anc is None:
             next_frontier: list[str] = []
-            hop_hits: list[tuple[str, float, Literal["valid", "reference"]]] = []
+            hop_hits: list[tuple[str, float, Literal["valid", "reference"], str]] = []
             for anc_id in frontier_ids:
                 if anc_id in visited or anc_id == BASELINE_ID:
                     continue
                 visited.add(anc_id)
                 if anc_id in control_by_id:
-                    hop_hits.append((anc_id, control_by_id[anc_id], control_status))
+                    ctrl_val, ctrl_ev = control_by_id[anc_id]
+                    hop_hits.append((anc_id, ctrl_val, control_status, ctrl_ev))
                     continue
                 anc_item = items_by_id.get(anc_id)
                 if anc_item is None:
@@ -876,8 +884,10 @@ def resolve_parent_metric_anchors(
                     allow_reference=allow_reference,
                 )
                 if hit is not None:
-                    hop_hits.append((anc_id, hit[0], hit[1]))
-                else:
+                    hop_hits.append((anc_id, hit[0], hit[1], hit[2]))
+                elif not any(
+                    comparison_key(m) == key and m.status == "failed" for m in anc_item.measurements
+                ):
                     next_frontier.extend(
                         p
                         for p in dict.fromkeys(anc_item.parent_exploration_ids)
@@ -894,6 +904,7 @@ def resolve_parent_metric_anchors(
                 value=best_anc[1],
                 status=best_anc[2],
                 is_ancestor_fallback=True,
+                evidence=best_anc[3],
             )
 
     dedup_by_resolved: dict[str, ParentMetricAnchor] = {}
@@ -969,7 +980,8 @@ def format_declared_expected_vs_parents(
         )
         return f"{role_prefix}no numeric `expected_value` declared in `target_metrics`{mode_note}"
 
-    prefer_ref = evaluation_mode == "screen"
+    is_canon_req = not evaluation_mode or evaluation_mode.strip().lower() in ("full", "canonical")
+    prefer_ref = not is_canon_req
     clauses: list[str] = []
     for tm in targets_with_exp[:max_targets]:
         assert tm.expected_value is not None
@@ -1032,19 +1044,23 @@ def format_declared_expected_vs_parents(
     declared_conds = {tm.condition.strip().lower() for tm in targets_with_exp}
     mismatch = ""
     if (
-        evaluation_mode == "screen"
+        prefer_ref
         and known_ref_conditions
         and declared_conds
         and declared_conds <= (known_valid_conditions - known_ref_conditions)
     ):
-        mismatch = " [condition mismatch: `evaluation_mode='screen'` requested, but `expected_value` only covers canonical `full` condition(s)]"
+        mismatch = (
+            f" [condition mismatch: `evaluation_mode={evaluation_mode!r}` requested, "
+            "but `expected_value` only covers canonical `full` condition(s)]"
+        )
     elif (
-        evaluation_mode == "full"
+        is_canon_req
+        and evaluation_mode
         and known_valid_conditions
         and declared_conds
         and declared_conds <= (known_ref_conditions - known_valid_conditions)
     ):
-        mismatch = " [condition mismatch: `evaluation_mode='full'` requested, but `expected_value` only covers fast-screen `reference` condition(s)]"
+        mismatch = " [condition mismatch: canonical `evaluation_mode` requested, but `expected_value` only covers non-canonical `reference` condition(s)]"
     sep = ", " if include_role_tag else "; "
     return role_prefix + sep.join(clauses) + mismatch
 

@@ -29,7 +29,7 @@ from forersi.agent_runtimes.account_profiles import (
     remove_isolated_profile_storage,
 )
 from forersi.agent_runtimes.account_profiles.provisioning import write_active_profile_marker
-from forersi.config import CanonicalHarness, user_state_dir
+from forersi.config import CanonicalHarness, ReasoningEffort, user_state_dir
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
@@ -39,6 +39,7 @@ __all__ = [
     "CANCELLED_SIGN_IN",
     "STANDBY_HARNESS_MODELS",
     "cached_account_auth_probe",
+    "default_harness_effort",
     "has_fast_local_harness_credentials",
     "prompt_login_choice",
     "prompt_secret",
@@ -52,9 +53,14 @@ AUTH_PROBE_CACHE_TTL_SECONDS = 1800.0
 STANDBY_HARNESS_MODELS: tuple[tuple[CanonicalHarness, str, str], ...] = (
     ("codex", "gpt-5.4", "gpt-5.4"),
     ("claude", "claude-opus-4-6", "claude-sonnet-4-6"),
-    ("antigravity", "gemini-4-carbon", "gemini-4-neon"),
+    ("antigravity", "gemini-4-neon", "gemini-4-neon"),
     ("pi", "gpt-5.4", "gpt-5.4"),
 )
+
+
+def default_harness_effort(harness: str) -> ReasoningEffort:
+    """Return default reasoning effort (`high` for `antigravity`/`agy`, `medium` elsewhere; never `xhigh`)."""
+    return "high" if normalize_budget_harness_key(harness) == "antigravity" else "medium"
 
 
 async def cached_account_auth_probe(

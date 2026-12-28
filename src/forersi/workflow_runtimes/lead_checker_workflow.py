@@ -16,12 +16,14 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import sys
 from abc import abstractmethod
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
 
+from jinja2 import TemplateError
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -31,10 +33,13 @@ from forersi.agent_runtimes.saved_transcript import (
     discover_saved_members,
     list_saved_member_transcript_files,
 )
-from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
+from forersi.agent_runtimes.usage_store import (
+    parse_member_seat_and_generation,
+    resolve_canonical_member_target,
+)
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
-from forersi.utils.prompt_renderer import merge_prompts
+from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.workflow_runtimes.agent_scheduler import (
     AgentAllocation,
     AllocationProfileTuple,
@@ -42,6 +47,7 @@ from forersi.workflow_runtimes.agent_scheduler import (
     infer_model_family,
 )
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
 from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -52,32 +58,32 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.member_state_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.seat_heritage import persist_rotation_seat_heritage
 from forersi.workflow_runtimes.seat_roster import reconcile_checkpoint_seat_rosters
 from forersi.workflow_runtimes.session_location import rebase_session_internal_path
+from forersi.workflow_runtimes.shared_docs import SharedDocs
 from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.step_tools import StepModelValidator
-from forersi.workflow_runtimes.task import Task, TaskRevision, TaskStop, TaskSubmission
+from forersi.workflow_runtimes.task import TaskRevision, TaskStop, TaskSubmission
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
     TaskPoolWorkflow,
     commit_coordinator_task_submission,
+    format_operator_steering_directive,
     record_operator_intent,
     resolve_coordinator_task_submission,
-)
-from forersi.workflow_runtimes.task_state import (
-    is_cadence_override_superseded,
-    read_task_cadence_revisions,
 )
 from forersi.workflow_runtimes.telemetry_header import write_workflow_telemetry_summary
 from forersi.workflow_runtimes.turn1_briefing import (
     HandoffSection,
     Turn1Briefing,
     VerifiedFact,
+    archive_unspawned_member_retirement,
     build_default_boundary_briefing,
     check_boundary_rotation_due,
+    finalize_quota_failover_handoff,
+    prepare_quota_failover_successor,
     retire_agent_onto_successor_seat,
-    write_pending_turn1_briefing,
+    utf8_clip,
 )
 from forersi.workflow_runtimes.turn_errors import (
     AgentQuotaExhaustedError,
@@ -89,7 +95,7 @@ from forersi.workflow_runtimes.turn_errors import (
 )
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
+from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint, Workgroup
 from forersi.workflow_runtimes.workspace_reclamation import reclaim_retired_workspaces
 
 CHECKERS_WORKGROUP_NAME = "checkers"
@@ -169,6 +175,9 @@ class LeadCheckerPoolWorkflow[
         cache_directory: Path | None = None,
     ) -> None:
         """Initialize `TaskPoolWorkflow` stores, typed `checkpoint`, and `operator_interrupt`."""
+        self.attached_parent: TaskPoolWorkflow | None = None
+        self.parent_prompts_dirs: tuple[Path, ...] = ()
+        self._cached_target_shared_docs: tuple[Path, SharedDocs] | None = None
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.checkpoint: CheckpointT = cast("CheckpointT", self.checkpoint_cls())
         self.operator_interrupt = asyncio.Event()
@@ -199,6 +208,25 @@ class LeadCheckerPoolWorkflow[
                 elapsed_clock=lambda: self.task.elapsed_seconds,
             )
             self.exploration_pool.on_update = self.request_report_refresh
+
+    def resolve_target_session_dir(self) -> Path | None:
+        """Return the primary target session directory monitored or curated by this workflow."""
+        return self.session_directory.resolve()
+
+    def target_shared_docs(self) -> SharedDocs:
+        """Return `SharedDocs` bound to `attached_parent` or `resolve_target_session_dir()`."""
+        if self.attached_parent is not None:
+            return self.attached_parent.shared_docs
+        target_dir = self.resolve_target_session_dir()
+        if target_dir is None or target_dir.resolve() == self.session_directory.resolve():
+            return self.shared_docs
+        resolved_target = target_dir.resolve()
+        if (
+            self._cached_target_shared_docs is None
+            or self._cached_target_shared_docs[0] != resolved_target
+        ):
+            self._cached_target_shared_docs = (resolved_target, SharedDocs(resolved_target))
+        return self._cached_target_shared_docs[1]
 
     @abstractmethod
     async def run_lead_subflow(self, workspace_id: str) -> None:
@@ -401,33 +429,7 @@ class LeadCheckerPoolWorkflow[
             ) from error
 
     @classmethod
-    async def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
-        """Finalize an already-paused session offline when terminated from `forersi stop` or the UI."""
-        task = Task(session_directory, auto_start_clock=False)
-        if task.current_task is None:
-            return
-        stop = task.record_operator_stop(reason.strip())
-        db_path = session_directory / "explorations" / "lineage.sqlite3"
-        has_owned_pool = cls.owns_exploration_pool or db_path.is_file()
-        pool = ExplorationPool(
-            session_directory,
-            read_only=not has_owned_pool,
-            elapsed_clock=lambda: task.elapsed_seconds,
-        )
-        if has_owned_pool:
-            pool.clear_open_active_work_spans()
-            for item in pool.list():
-                if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
-                    pool.update(
-                        item.exploration_id,
-                        status="retired",
-                        branch_stop_reason=stop.reason,
-                    )
-        await cls.cleanup_stopped_session_resources(
-            session_directory,
-            reason=f"Workflow finalized (operator): {stop.reason}",
-            retire=True,
-        )
+    def _reset_paused_stop_checkpoint(cls, session_directory: Path) -> None:
         saved_checkpoint = load_pool_checkpoint(session_directory, cls.checkpoint_cls)
         save_pool_checkpoint(
             session_directory,
@@ -440,13 +442,6 @@ class LeadCheckerPoolWorkflow[
                     "pending_cycle_state": {},
                 }
             ),
-        )
-        await asyncio.to_thread(
-            cls.finalize_stopped_pool_artifacts,
-            session_directory,
-            pool,
-            task.current_task.task_submission.goal,
-            stop.reason,
         )
 
     def effective_team_roles(
@@ -780,11 +775,27 @@ class LeadCheckerPoolWorkflow[
                 if lead_error is not None:
                     raise lead_error
         finally:
+            active_exc = sys.exc_info()[1]
             for background_task in (lead_task, stop_task):
                 if not background_task.done():
                     background_task.cancel()
             await asyncio.gather(lead_task, stop_task, return_exceptions=True)
             await self.after_lead_subflow()
+            if isinstance(active_exc, asyncio.CancelledError) and not self.standby:
+                task_stop = self.task.recorded_stop
+                self.report_outcome = (
+                    task_stop.reason
+                    if task_stop is not None
+                    else (
+                        self.operator_pause_reason
+                        or self.report_outcome
+                        or "Workflow paused before completion. Run `forersi resume` to continue."
+                    )
+                )
+                if task_stop is not None and not task_stop.is_budget_limit:
+                    self.retire_active_candidates(task_stop.reason)
+                    self.workgroups.clear_pending_inboxes()
+                self.save_checkpoint()
 
         task_stop = self.task.recorded_stop
         if (
@@ -829,6 +840,14 @@ class LeadCheckerPoolWorkflow[
     # ------------------------------------------------------------------
     # Team member provisioning (cross-vendor family preference) & failover
     # ------------------------------------------------------------------
+
+    @property
+    def has_distinct_checker_role(self) -> bool:
+        """Return `True` when `checker_role_cls` or `checker_workgroup_name` is distinct from `lead`."""
+        return not (
+            self.checker_role_cls is self.lead_role_cls
+            and self.checker_workgroup_name == self.lead_workgroup_name
+        )
 
     @property
     def saved_lead_agent_name(self) -> str | None:
@@ -1188,32 +1207,14 @@ class LeadCheckerPoolWorkflow[
             )
             excess = max(0, len(live_names) + len(unspawned) - cap_int)
             for trimmed_name in unspawned[:excess]:
-                group.consume_saved_member_name(trimmed_name)
                 if group.saved_agent_names.get(role_cls.role_name) == trimmed_name:
                     group.saved_agent_names.pop(role_cls.role_name, None)
-                files = tuple(
-                    await asyncio.to_thread(
-                        list_saved_member_transcript_files,
-                        self.session_directory,
-                        group.workgroup_name,
-                        trimmed_name,
-                    )
+                await asyncio.to_thread(
+                    archive_unspawned_member_retirement,
+                    self,
+                    group,
+                    trimmed_name,
                 )
-                has_history = bool(files) or bool(
-                    await asyncio.to_thread(
-                        find_saved_member_harnesses,
-                        self.session_directory,
-                        group.workgroup_name,
-                        trimmed_name,
-                    )
-                )
-                if has_history:
-                    full_key = f"{group.workgroup_name}/{trimmed_name}"
-                    merged_files = tuple(
-                        dict.fromkeys((*group.retired_records.get(full_key, ()), *files))
-                    )
-                    group.retired_records[full_key] = merged_files
-                    self.checkpoint.retired_records[full_key] = [str(p) for p in merged_files]
                 if (
                     self.checkpoint.workgroup_members
                     and group.workgroup_name in self.checkpoint.workgroup_members
@@ -1253,9 +1254,11 @@ class LeadCheckerPoolWorkflow[
         error: AgentQuotaExhaustedError,
         *,
         required_roles: tuple[type[BaseAgent], ...],
+        fallback_agent: BaseAgent | None = None,
+        sync_target_scheduler: Any | None = None,
     ) -> bool:
         """Mark the exhausted agent's model depleted; replace onto `-2/-3` with 4D heritage when backup quota exists."""
-        exhausted_agent = error.agent
+        exhausted_agent = error.agent or fallback_agent
         prior_name = exhausted_agent.agent_name if exhausted_agent is not None else ""
         prior_full = exhausted_agent.get_full_name() if exhausted_agent is not None else ""
         successor_name = ""
@@ -1267,24 +1270,12 @@ class LeadCheckerPoolWorkflow[
             if exhausted_agent is None:
                 return
             workgroup = exhausted_agent.workgroup
-            prior_files = exhausted_agent.agent_runtime.conversation_files() or tuple(
-                await asyncio.to_thread(
-                    list_saved_member_transcript_files,
-                    self.session_directory,
-                    workgroup.workgroup_name,
-                    prior_name,
-                )
+            had_saved_history, successor_name = await prepare_quota_failover_successor(
+                self,
+                exhausted_agent,
             )
-            had_saved_history = prior_name in workgroup.agents or bool(prior_files)
             if not had_saved_history:
-                successor_name = prior_name
                 return
-            workgroup.consume_saved_member_name(prior_name)
-            if prior_name not in workgroup.agents and prior_files:
-                workgroup.retired_records[prior_full] = tuple(
-                    dict.fromkeys((*workgroup.retired_records.get(prior_full, ()), *prior_files))
-                )
-            successor_name = workgroup.allocate_successor_member_name(prior_name)
             if exhausted_agent.role_name != "Checker":
                 failover_briefing = await asyncio.to_thread(
                     self.build_quota_failover_briefing,
@@ -1294,7 +1285,9 @@ class LeadCheckerPoolWorkflow[
             if self.saved_lead_agent_name == prior_name:
                 setattr(self.checkpoint, self.lead_checkpoint_field, successor_name)
                 workgroup.saved_agent_names[exhausted_agent.role_name] = successor_name
-            if self.checkpoint.checker_name == prior_name:
+            if self.checkpoint.checker_name in (None, prior_name) and (
+                exhausted_agent.role_name == self.checker_role_cls.role_name
+            ):
                 self.checkpoint.checker_name = successor_name
                 workgroup.saved_agent_names[exhausted_agent.role_name] = successor_name
             if successor_name not in workgroup.saved_member_names:
@@ -1312,6 +1305,7 @@ class LeadCheckerPoolWorkflow[
             live_to_discard,
             error,
             required_roles=required_roles,
+            sync_target_scheduler=sync_target_scheduler,
             before_replace=assign_successor_before_replace,
         )
         if replaced:
@@ -1319,35 +1313,16 @@ class LeadCheckerPoolWorkflow[
                 exhausted_agent is not None
                 and exhausted_agent.role_name != "Checker"
                 and had_saved_history
-                and prior_name
-                and successor_name
-                and successor_name != prior_name
             ):
-                if moved_inbox := exhausted_agent.workgroup.saved_inboxes.pop(prior_name, None):
-                    exhausted_agent.workgroup.stash_saved_inbox(
-                        successor_name,
-                        moved_inbox,
-                        prepend=True,
-                    )
-                await asyncio.to_thread(
-                    persist_rotation_seat_heritage,
+                await finalize_quota_failover_handoff(
+                    self,
                     exhausted_agent,
-                    predecessor_member=prior_full,
-                    target_agent_name=successor_name,
-                )
-                successor_full = f"{exhausted_agent.workgroup.workgroup_name}/{successor_name}"
-                write_pending_turn1_briefing(
-                    self.workflow_runtime_directory,
-                    successor_full,
-                    kind="boundary",
-                    reason=f"Quota failover from {prior_full}: {error}",
-                    role=exhausted_agent.role_name,
-                    slot_reserved=True,
+                    prior_short=prior_name,
+                    prior_full=prior_full,
+                    successor_short=successor_name,
+                    error=error,
                     briefing=failover_briefing,
-                    predecessor_member=prior_full,
-                    ledger_member=prior_full,
                 )
-                self.save_checkpoint()
             logger.warning("Failing over after model quota exhaustion: {}", error)
         return replaced
 
@@ -1358,40 +1333,85 @@ class LeadCheckerPoolWorkflow[
         *,
         explicit_checker: CheckerT | None = None,
         acquire_checker: Callable[[], Awaitable[CheckerT]] | None = None,
-        release_checker: Callable[[CheckerT], Awaitable[None]] | None = None,
+        release_checker: Callable[[CheckerT], Awaitable[object]] | None = None,
+        retire_faulted_checker: Callable[[CheckerT, str], Awaitable[None]] | None = None,
+        on_acquired: Callable[[CheckerT], None] | None = None,
+        on_attempt_end: Callable[[], None] | None = None,
+        after_quota_failover: Callable[[], Awaitable[None]] | None = None,
+        sync_target_scheduler: Any | None = None,
+        is_stopping: Callable[[], bool] | None = None,
         retry_delay_seconds: float = 30.0,
     ) -> tuple[CheckerT, VerdictT]:
         """Execute `invoke(checker)` with transient backoff, 1-shot fresh blank-slate respawn, and quota failover."""
         transient_failures = 0
         local_respawns = 0
         lead_label = self.lead_role_cls.role_name
-        while True:
-            active_checker = (
-                explicit_checker
-                if explicit_checker is not None
-                else (
-                    await acquire_checker()
-                    if acquire_checker is not None
-                    else await self.ensure_checker_member(workspace_id)
-                )
+
+        def _workflow_stopping() -> bool:
+            return (
+                bool(is_stopping and is_stopping())
+                or self.shutting_down
+                or self.stop_requested.is_set()
+                or self.task.should_stop
             )
+
+        async def _retire_checker(target: CheckerT, reason: str) -> None:
+            if retire_faulted_checker is not None:
+                await retire_faulted_checker(target, reason)
+            else:
+                await self._retire_faulted_checker_member(target, reason=reason)
+
+        while True:
+            active_checker: CheckerT | None = None
             try:
+                active_checker = (
+                    explicit_checker
+                    if explicit_checker is not None
+                    else (
+                        await acquire_checker()
+                        if acquire_checker is not None
+                        else await self.ensure_checker_member(workspace_id)
+                    )
+                )
+                if on_acquired is not None:
+                    on_acquired(active_checker)
                 verdict = await invoke(active_checker)
                 return active_checker, verdict
             except AgentTransientTurnError as transient_error:
                 transient_failures += 1
                 self.save_checkpoint()
+                if (
+                    explicit_checker is None
+                    and active_checker is not None
+                    and (active_checker.agent_runtime.closed or active_checker.state.is_terminal)
+                ):
+                    await _retire_checker(
+                        active_checker,
+                        f"Closed/terminal Checker runtime on {active_checker.get_full_name()}: {transient_error}",
+                    )
                 if transient_failures >= self.config.max_attempts:
-                    if explicit_checker is None and local_respawns < 1:
+                    verified = (
+                        active_checker.ensure_model_verified_from_history()
+                        if active_checker is not None
+                        else True
+                    )
+                    if (
+                        explicit_checker is None
+                        and local_respawns < 1
+                        and not _workflow_stopping()
+                        and is_conversation_local_turn_fault(
+                            transient_error,
+                            model_verified=verified,
+                            include_exhausted_transient=True,
+                        )
+                    ):
                         local_respawns += 1
                         transient_failures = 0
-                        await self._retire_faulted_checker_member(
-                            active_checker,
-                            reason=(
-                                f"Transient fault exhausted on {active_checker.get_full_name()}: "
-                                f"{transient_error}"
-                            ),
-                        )
+                        if active_checker is not None:
+                            await _retire_checker(
+                                active_checker,
+                                f"Transient fault exhausted on {active_checker.get_full_name()}: {transient_error}",
+                            )
                         continue
                     raise
                 logger.warning(
@@ -1407,40 +1427,61 @@ class LeadCheckerPoolWorkflow[
                 if explicit_checker is not None or not await self.failover_exhausted_agent(
                     quota_error,
                     required_roles=(self.checker_role_cls,),
+                    fallback_agent=active_checker,
+                    sync_target_scheduler=sync_target_scheduler,
                 ):
                     raise
-            except AgentTurnError as turn_error:
+                if after_quota_failover is not None:
+                    await after_quota_failover()
+            except (AgentTurnError, RuntimeError) as turn_error:
+                stopping = _workflow_stopping()
                 if (
-                    explicit_checker is None
-                    and local_respawns < 1
-                    and is_conversation_local_turn_fault(turn_error)
-                ):
-                    local_respawns += 1
-                    logger.warning(
-                        "Checker {} hit conversation-local turn fault ({}); archiving spend and retrying once in a fresh blank-slate Checker conversation.",
-                        active_checker.get_full_name(),
-                        turn_error,
+                    isinstance(turn_error, RuntimeError)
+                    and explicit_checker is None
+                    and is_closed_runtime_turn_race(
+                        turn_error, active_checker, workflow_stopping=stopping
                     )
-                    await self._retire_faulted_checker_member(
-                        active_checker,
-                        reason=f"Conversation-local Checker fault: {turn_error}",
-                    )
-                    continue
-                raise
-            except RuntimeError as rt_err:
-                if explicit_checker is None and is_closed_runtime_turn_race(
-                    rt_err,
-                    active_checker,
-                    workflow_stopping=(
-                        self.shutting_down or self.stop_requested.is_set() or self.task.should_stop
-                    ),
                 ):
-                    if active_checker.agent_name in active_checker.workgroup.agents:
+                    if (
+                        active_checker is not None
+                        and active_checker.agent_name in active_checker.workgroup.agents
+                    ):
                         await active_checker.workgroup.discard_member(active_checker)
                     continue
+                verified = (
+                    active_checker.ensure_model_verified_from_history()
+                    if active_checker is not None
+                    else True
+                )
+                if (
+                    explicit_checker is None
+                    and not stopping
+                    and is_conversation_local_turn_fault(turn_error, model_verified=verified)
+                ):
+                    if active_checker is not None:
+                        await _retire_checker(
+                            active_checker,
+                            f"Conversation-local Checker fault: {turn_error}",
+                        )
+                    if local_respawns < 1:
+                        local_respawns += 1
+                        logger.warning(
+                            "Checker {} hit conversation-local turn fault ({}); archived usage and retrying once in a fresh blank-slate Checker session.",
+                            active_checker.get_full_name()
+                            if active_checker is not None
+                            else "sidecar-checker",
+                            turn_error,
+                        )
+                        continue
                 raise
             finally:
-                if explicit_checker is None and release_checker is not None:
+                if on_attempt_end is not None:
+                    on_attempt_end()
+                if (
+                    explicit_checker is None
+                    and release_checker is not None
+                    and active_checker is not None
+                ):
                     await release_checker(active_checker)
 
     async def _retire_faulted_checker_member(
@@ -1460,7 +1501,17 @@ class LeadCheckerPoolWorkflow[
                 planned=False,
             )
         else:
-            workgroup.consume_saved_member_name(prior_name)
+            if prior_name in workgroup.agents:
+                workgroup.consume_saved_member_name(prior_name)
+                await workgroup.discard_member(checker, forget_saved_name=True)
+            else:
+                await asyncio.to_thread(
+                    archive_unspawned_member_retirement,
+                    self,
+                    workgroup,
+                    prior_name,
+                    explicit_files=checker.agent_runtime.conversation_files() or None,
+                )
             discovered = await asyncio.to_thread(discover_saved_members, self.session_directory)
             historical_wg_names = tuple(
                 ag_name for wg_name, ag_name in discovered if wg_name == workgroup.workgroup_name
@@ -1469,29 +1520,6 @@ class LeadCheckerPoolWorkflow[
                 prior_name,
                 historical_names=historical_wg_names,
             )
-            if prior_name in workgroup.agents:
-                await workgroup.discard_member(checker, forget_saved_name=True)
-            else:
-                prior_full = checker.get_full_name()
-                prior_files = checker.agent_runtime.conversation_files() or tuple(
-                    await asyncio.to_thread(
-                        list_saved_member_transcript_files,
-                        self.session_directory,
-                        workgroup.workgroup_name,
-                        prior_name,
-                    )
-                )
-                if prior_files or await asyncio.to_thread(
-                    find_saved_member_harnesses,
-                    self.session_directory,
-                    workgroup.workgroup_name,
-                    prior_name,
-                ):
-                    workgroup.retired_records[prior_full] = tuple(
-                        dict.fromkeys(
-                            (*workgroup.retired_records.get(prior_full, ()), *prior_files)
-                        )
-                    )
         if successor_name not in workgroup.saved_member_names:
             workgroup.saved_member_names.append(successor_name)
         if self.checkpoint.checker_name in (None, prior_name):
@@ -1626,21 +1654,11 @@ class LeadCheckerPoolWorkflow[
         lead_group = self.workgroups.ensure(self.lead_workgroup_name)
         if lead_group.agents:
             return None
-        lead_prefix = f"{self.lead_workgroup_name}/"
-        for full_key, raw_paths in self.checkpoint.retired_records.items():
-            if full_key.startswith(lead_prefix) and full_key not in lead_group.retired_records:
-                lead_group.retired_records[full_key] = tuple(
-                    Path(rebase_session_internal_path(p, self.session_directory)) for p in raw_paths
-                )
-        historical_names = tuple(
-            ag_name
-            for wg_name, ag_name in discover_saved_members(self.session_directory)
-            if wg_name == self.lead_workgroup_name
-        )
-        return lead_group.resolve_logical_seat_member_name(
+        return self.resolve_workgroup_seat_name(
+            self.lead_workgroup_name,
             self.lead_role_cls.role_name.lower(),
             1,
-            historical_names=historical_names,
+            rebase_paths=True,
         )
 
     def _effective_active_role_member_names(
@@ -2185,16 +2203,13 @@ class LeadCheckerPoolWorkflow[
             expanded_checks=expanded_checks,
         )
         self.save_checkpoint()
-        message_parts = [cleaned]
-        if interpreted_intent and interpreted_intent.strip():
-            message_parts.append(interpreted_intent.strip())
-        if expanded_checks:
-            clean_checks = [check.strip() for check in expanded_checks if check and check.strip()]
-            if clean_checks:
-                message_parts.append("Make sure we cover: " + "; ".join(clean_checks))
         await self.wake_lead_member(
             "operator_steering",
-            "\n".join(message_parts),
+            format_operator_steering_directive(
+                cleaned,
+                interpreted_intent=interpreted_intent,
+                expanded_checks=expanded_checks,
+            ),
             steer=True,
         )
 
@@ -2213,67 +2228,260 @@ class LeadCheckerPoolWorkflow[
         current: TaskRevision | None,
     ) -> None:
         """Yield Watchdog knowledge and reflection cadence overrides when a newer revision edits `TaskConstraints`."""
-        rev = current or self.task.current_task
-        ckpt: Any = self.checkpoint
-        if rev is None or not (
-            hasattr(ckpt, "knowledge_curation_interval_override")
-            or hasattr(ckpt, "watchdog_reflection_interval_override")
-        ):
-            return
-        kb_override = getattr(ckpt, "knowledge_curation_interval_override", None)
-        wd_override = getattr(ckpt, "watchdog_reflection_interval_override", None)
-        if kb_override is None and wd_override is None:
-            if hasattr(ckpt, "exploration_policy_revision"):
-                ckpt.exploration_policy_revision = 0
-            return
-        policy_rev = int(getattr(ckpt, "exploration_policy_revision", 0) or 0)
-        recorded_rev = (
-            next(
-                (cand for cand in self.task.task_revisions if cand.revision_number == policy_rev),
-                previous,
-            )
-            if policy_rev > 0
-            else previous
+        self._sync_checkpoint_cadence_overrides(
+            ("knowledge_curation_interval", "watchdog_reflection_interval"),
+            previous=previous,
+            current=current,
         )
-        recorded_c = recorded_rev.task_submission.constraints if recorded_rev is not None else None
-        curr_c = rev.task_submission.constraints
-        explicit_revs = read_task_cadence_revisions(self.session_directory)
-        eff_policy_rev = (
-            policy_rev
-            if policy_rev > 0
-            else (previous.revision_number if previous is not None else 0)
+
+    async def execute_watchdog_steers(
+        self,
+        steers: Mapping[str, str],
+        *,
+        sender: str,
+        preempt: bool = True,
+    ) -> list[str]:
+        """Deliver `Watchdog` guidance to `self.lead_role_cls` via queued `inbox` or `preempt_and_steer`."""
+        delivered: list[str] = []
+        queued_for_next_turn = False
+        group = self.workgroups.ensure(self.lead_workgroup_name)
+        live_members = tuple(
+            m
+            for m in group.members_of_role(cast(type[LeadT], self.lead_role_cls))
+            if not m.agent_runtime.closed
+            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+            and m.role_name in self.watchdog_preemptable_role_names
         )
-        if hasattr(ckpt, "knowledge_curation_interval_override") and is_cadence_override_superseded(
-            "knowledge_curation_interval",
-            policy_revision=eff_policy_rev,
-            latest_revision=rev.revision_number,
-            current_value=curr_c.knowledge_curation_interval,
-            recorded_value=(
-                recorded_c.knowledge_curation_interval if recorded_c is not None else None
-            ),
-            explicit_cadence_revisions=explicit_revs,
-            has_recorded_revision=recorded_c is not None,
-        ):
-            ckpt.knowledge_curation_interval_override = None
-        if hasattr(
-            ckpt, "watchdog_reflection_interval_override"
-        ) and is_cadence_override_superseded(
-            "watchdog_reflection_interval",
-            policy_revision=eff_policy_rev,
-            latest_revision=rev.revision_number,
-            current_value=curr_c.watchdog_reflection_interval,
-            recorded_value=(
-                recorded_c.watchdog_reflection_interval if recorded_c is not None else None
-            ),
-            explicit_cadence_revisions=explicit_revs,
-        ):
-            ckpt.watchdog_reflection_interval_override = None
-        if hasattr(ckpt, "exploration_policy_revision"):
-            has_any = (
-                getattr(ckpt, "knowledge_curation_interval_override", None) is not None
-                or getattr(ckpt, "watchdog_reflection_interval_override", None) is not None
-            )
-            ckpt.exploration_policy_revision = rev.revision_number if has_any else 0
+        members_by_full = {m.get_full_name(): m for m in live_members}
+        saved_names = self.saved_workgroup_member_names(self.lead_workgroup_name)
+        saved_by_full = {
+            f"{self.lead_workgroup_name}/{short_name}": short_name
+            for short_name in saved_names
+            if f"{self.lead_workgroup_name}/{short_name}" not in members_by_full
+        }
+        root_wf = self.team_root_workflow()
+        for raw_target, text in steers.items():
+            target = raw_target.strip().strip("\"'`").strip()
+            matched_full = resolve_canonical_member_target(target, tuple(members_by_full))
+            member = members_by_full.get(matched_full) if matched_full is not None else None
+            if member is not None:
+                full_name = member.get_full_name()
+                if preempt:
+                    steered_in_turn = await member.preempt_and_steer(text, sender=sender)
+                    delivered.append(full_name)
+                    if not steered_in_turn:
+                        queued_for_next_turn = True
+                else:
+                    root_wf.shared_docs.append_message(
+                        sender=sender,
+                        scope="member",
+                        audience=full_name,
+                        message=text,
+                    )
+                    if await self.deliver_agent_notice(
+                        member,
+                        text,
+                        sender=sender,
+                        steer=False,
+                        recipient=full_name,
+                    ):
+                        delivered.append(full_name)
+                        queued_for_next_turn = True
+                continue
+            if not preempt and saved_by_full:
+                resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
+                if resolved_saved is not None:
+                    saved_short = saved_by_full[resolved_saved]
+                    root_wf.shared_docs.append_message(
+                        sender=sender,
+                        scope="member",
+                        audience=resolved_saved,
+                        message=text,
+                    )
+                    group.stash_saved_inbox(
+                        saved_short,
+                        [{"sender": sender, "message": text, "recipient": resolved_saved}],
+                    )
+                    delivered.append(resolved_saved)
+                    queued_for_next_turn = True
+        if queued_for_next_turn:
+            if "watchdog_queued_steer" not in self.checkpoint.pending_wake_reasons:
+                self.checkpoint.pending_wake_reasons.append("watchdog_queued_steer")
+            self.save_checkpoint()
+            self.notify_operator_interrupt()
+        return delivered
+
+    def render_attached_sidecar_prompt(
+        self,
+        template: str,
+        context: Mapping[str, Any] | None = None,
+        *,
+        allowed_prefixes: tuple[str, ...],
+        exploration_id: str | None = None,
+        use_node_overlay: bool = True,
+        shared_docs: Any = None,
+        knowledge_store: Any = None,
+        include_overview_report: bool = False,
+        inherit_parent_node_context: bool = False,
+    ) -> str:
+        """Render an attached sidecar prompt across parent/overlay roots with `<1ms` fault rollback."""
+        parent = getattr(self, "attached_parent", None)
+        parent_dirs: tuple[Path, ...] = tuple(getattr(self, "parent_prompts_dirs", ()) or ())
+        if (parent is not None or parent_dirs) and template.startswith(allowed_prefixes):
+            eff_docs = shared_docs if shared_docs is not None else self.shared_docs
+            eff_kb = knowledge_store if knowledge_store is not None else self.knowledge_store
+            merged: dict[str, Any] = {
+                "session_directory": self.session_directory,
+                "workspaces_directory": self.workspaces_directory,
+                "shared_directory": self.shared_directory,
+                "shared_docs": eff_docs,
+                "shared_cache": self.shared_cache,
+                "knowledge_store": eff_kb,
+                "frontier_brief_path": self.frontier_brief_path,
+                "reference_sessions": self.reference_sessions,
+                **self.extra_prompt_context(),
+            }
+            if include_overview_report:
+                merged["overview_report_path"] = self.overview_report_path
+            if (
+                inherit_parent_node_context
+                and parent is not None
+                and exploration_id is not None
+                and callable(ctx_hook := getattr(parent, "active_prompt_context", None))
+            ):
+                node_ctx = ctx_hook(exploration_id)
+                if isinstance(node_ctx, Mapping):
+                    merged.update(node_ctx)
+                    merged.pop("overview_report_path", None)
+                    merged["session_directory"] = self.session_directory
+                    merged["workspaces_directory"] = self.workspaces_directory
+                    merged["shared_docs"] = eff_docs
+            if context:
+                merged.update(context)
+            target_overlay = None
+            eff_parent_dirs = parent_dirs
+            if parent is not None and callable(
+                ov_hook := getattr(parent, "overlay_for_node", None)
+            ):
+                target_overlay = ov_hook(exploration_id if use_node_overlay else None)
+                if target_overlay is not None and getattr(target_overlay, "prompts_dirs", None):
+                    eff_parent_dirs = tuple(Path(p).resolve() for p in target_overlay.prompts_dirs)
+                elif not eff_parent_dirs or use_node_overlay:
+                    eff_parent_dirs = tuple(Path(p).resolve() for p in parent.prompts_dirs)
+            search_dirs = tuple(dict.fromkeys((*eff_parent_dirs, *self.prompts_dirs)))
+            try:
+                return render_prompt_from_dirs(template, search_dirs, merged)
+            except (TemplateError, TypeError, ValueError) as error:
+                if (
+                    parent is not None
+                    and target_overlay is not None
+                    and callable(rb_hook := getattr(parent, "rollback_overlay", None))
+                ):
+                    rb_hook(
+                        target_overlay,
+                        f"{self.workflow_name}.render_role_prompt({template})",
+                        error,
+                    )
+                logger.warning(
+                    "Falling back to built-in {} template {}: {}",
+                    self.workflow_name,
+                    template,
+                    error,
+                )
+                return render_prompt_from_dirs(template, self.prompts_dirs, merged)
+        return super().render_role_prompt(template, context, exploration_id=exploration_id)
+
+    def _resolve_lead_watchdog_kick_target(
+        self,
+        target_member: str,
+    ) -> tuple[Workgroup, LeadT | None, str | None]:
+        """Resolve `(lead_workgroup, live_lead_or_none, unspawned_saved_short_or_none)` for Watchdog kicks."""
+        target = target_member.strip().strip("\"'`").strip()
+        group = self.workgroups.ensure(self.lead_workgroup_name)
+        live_members = tuple(
+            m
+            for m in group.members_of_role(cast(type[LeadT], self.lead_role_cls))
+            if not m.agent_runtime.closed
+            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
+            and m.role_name in self.watchdog_preemptable_role_names
+        )
+        members_by_full = {m.get_full_name(): m for m in live_members}
+        matched_full = resolve_canonical_member_target(target, tuple(members_by_full))
+        if matched_full is not None and (member := members_by_full.get(matched_full)) is not None:
+            return (group, member, None)
+        saved_by_full = {
+            f"{self.lead_workgroup_name}/{short_name}": short_name
+            for short_name in self.saved_workgroup_member_names(self.lead_workgroup_name)
+        }
+        resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
+        return (group, None, saved_by_full[resolved_saved] if resolved_saved is not None else None)
+
+    async def _retire_unspawned_lead_watchdog_kick(
+        self,
+        group: Workgroup,
+        saved_short: str,
+        *,
+        briefing: Turn1Briefing,
+        reason: str,
+    ) -> None:
+        """Retire an unspawned `Lead` seat onto its `-2/-3` successor and publish updated team state."""
+        from forersi.workflow_runtimes.turn1_briefing import (
+            retire_unspawned_member_onto_successor_seat,
+        )
+
+        next_short = await asyncio.to_thread(
+            retire_unspawned_member_onto_successor_seat,
+            self,
+            group,
+            saved_short,
+            role_name=self.lead_role_cls.role_name,
+            reason=reason,
+            briefing=briefing,
+            kind=briefing.kind,
+        )
+        self.set_saved_lead_agent_name(next_short)
+        self.mark_prenode_cycle_settled()
+        self.save_checkpoint()
+        self.publish_agent_states()
+        await sync_workflow_sidebar_panes(self)
+        self.operator_interrupt.set()
+
+    async def _execute_lead_watchdog_pool_repair(
+        self,
+        *,
+        invalidate_node_ids: Sequence[str],
+        demote_mature_node_ids: Sequence[str],
+        role_quotas: Mapping[str, int | Literal["unlimited"]],
+        reason: str,
+        active_id_attr: str,
+        on_demoted: Callable[[], Awaitable[object]] | None = None,
+    ) -> dict[str, object]:
+        """Shared Watchdog pool invalidation, `mature` demotion, and role-quota repair for Lead+Checker workflows."""
+        invalidated, demoted = await asyncio.to_thread(
+            self._apply_watchdog_pool_mutations,
+            invalidate_node_ids=invalidate_node_ids,
+            demote_mature_node_ids=demote_mature_node_ids,
+            reason=reason,
+            active_id_attr=active_id_attr,
+        )
+        updated_quotas = await self.apply_watchdog_role_quotas(
+            role_quotas,
+            required_role_names=(self.lead_role_cls.role_name, self.checker_role_cls.role_name),
+        )
+        if invalidated or demoted or updated_quotas:
+            await asyncio.to_thread(self.save_checkpoint)
+            if demoted and on_demoted is not None:
+                await on_demoted()
+            if demoted or updated_quotas:
+                self.notify_knowledge_curation_progress()
+            if updated_quotas:
+                self.watchdog_wake.set()
+            self.operator_interrupt.set()
+        return {
+            "invalidated_node_ids": invalidated,
+            "demoted_mature_node_ids": demoted,
+            "updated_role_quotas": updated_quotas,
+        }
 
     async def notify_task_revision_updated(
         self,
@@ -2336,13 +2544,14 @@ class LeadCheckerPoolWorkflow[
 
     def retire_active_candidates(self, reason: str) -> None:
         """Archive, retire, and reclaim unfinished candidate checkouts when the session concludes."""
+        worker_reason = redact_worker_budget_figures(reason)
         if not self.exploration_pool.read_only:
             for item in self.exploration_pool.list():
                 if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
                     self.exploration_pool.update(
                         item.exploration_id,
                         status="retired",
-                        branch_stop_reason=reason,
+                        branch_stop_reason=worker_reason,
                     )
         self.extra_retire_cleanup()
         if not self.exploration_pool.read_only:
@@ -2382,18 +2591,10 @@ class LeadCheckerPoolWorkflow[
             if wg_name == self.config.GLOBAL_WORKGROUP_NAME:
                 continue
             group = self.workgroups.ensure(wg_name)
-            group.consume_saved_member_name(ag_name)
-            full_key = f"{wg_name}/{ag_name}"
-            if full_key not in group.retired_records:
-                files = tuple(
-                    list_saved_member_transcript_files(self.session_directory, wg_name, ag_name)
-                )
-                if files or self._has_saved_member_history(wg_name, ag_name):
-                    merged_files = tuple(
-                        dict.fromkeys((*group.retired_records.get(full_key, ()), *files))
-                    )
-                    group.retired_records[full_key] = merged_files
-                    self.checkpoint.retired_records[full_key] = [str(p) for p in merged_files]
+            if f"{wg_name}/{ag_name}" in group.retired_records:
+                group.consume_saved_member_name(ag_name)
+            else:
+                archive_unspawned_member_retirement(self, group, ag_name)
             if self.checkpoint.workgroup_members and wg_name in self.checkpoint.workgroup_members:
                 self.checkpoint.workgroup_members[wg_name] = [
                     m for m in self.checkpoint.workgroup_members[wg_name] if m != ag_name
@@ -2487,25 +2688,12 @@ class LeadCheckerPoolWorkflow[
                         item.exploration_id,
                         status=self.recover_interrupted_confirmation_status(item),
                     )
-        self.agent_scheduler.agent_name_counters.update(self.checkpoint.agent_name_counters)
-        for member_name, paths in self.checkpoint.retired_records.items():
-            workgroup_name, separator, _ = member_name.partition("/")
-            group = (
-                self.workgroups.global_workgroup
-                if not separator or workgroup_name == self.config.GLOBAL_WORKGROUP_NAME
-                else self.workgroups.ensure(workgroup_name)
-            )
-            group.retired_records[member_name] = tuple(
-                Path(rebase_session_internal_path(record_path, self.session_directory))
-                for record_path in paths
-            )
-        if self.checkpoint.coordinator_name:
-            self.workgroups.global_workgroup.saved_agent_names[
-                self.coordinator_role_cls.role_name
-            ] = self.checkpoint.coordinator_name
+        self._restore_common_checkpoint_fields(
+            self.checkpoint,
+            coordinator_role_name=self.coordinator_role_cls.role_name,
+        )
         self._reconcile_restored_workgroup_seats()
         self._calibrate_scheduler_seat_counters()
-        self.workgroups.restore_pending_inboxes(self.checkpoint.pending_agent_inboxes)
         self.after_checkpoint_restored()
 
     def telemetry_progress_lines(self) -> tuple[str, ...]:
@@ -2516,25 +2704,7 @@ class LeadCheckerPoolWorkflow[
         """Refresh `self.checkpoint` in memory from live workgroup and coordinator state on the event loop."""
         if self.standby or self.storage_abandoned:
             return None
-        retired_records: dict[str, list[str]] = {
-            name: list(paths) for name, paths in self.checkpoint.retired_records.items()
-        }
-        for group in tuple(self.workgroups.values()):
-            for name, paths in tuple(group.retired_records.items()):
-                wg_part, sep, ag_part = name.partition("/")
-                wg_name = wg_part.strip() if sep and wg_part.strip() else group.workgroup_name
-                ag_name = ag_part.strip() if sep else name.strip()
-                if paths or (
-                    wg_name
-                    and ag_name
-                    and find_saved_member_harnesses(self.session_directory, wg_name, ag_name)
-                ):
-                    existing_paths = retired_records.get(name, [])
-                    retired_records[name] = list(
-                        dict.fromkeys(
-                            (*existing_paths, *(str(record_path) for record_path in paths))
-                        )
-                    )
+        retired_records = self._collect_checkpoint_retired_records(self.checkpoint.retired_records)
         self._calibrate_scheduler_seat_counters()
         workgroup_members = self.workgroups.snapshot_member_names(
             exclude_workgroups=(self.config.GLOBAL_WORKGROUP_NAME,),
@@ -2555,22 +2725,26 @@ class LeadCheckerPoolWorkflow[
                 else None
             )
         )
-        checker_prefix = self.checker_role_cls.role_name.lower()
-        checker_members = [
-            name
-            for name in workgroup_members.get(self.checker_workgroup_name, ())
-            if parse_member_seat_and_generation(name)[0] == checker_prefix
-        ]
-        next_checker_name = (
-            checker_members[0]
-            if checker_members
-            else (
-                saved_ck
-                if (saved_ck := self.checkpoint.checker_name)
-                and f"{self.checker_workgroup_name}/{saved_ck}" not in retired_records
-                else None
+        if self.has_distinct_checker_role:
+            checker_prefix = self.checker_role_cls.role_name.lower()
+            checker_members = [
+                name
+                for name in workgroup_members.get(self.checker_workgroup_name, ())
+                if parse_member_seat_and_generation(name)[0] == checker_prefix
+            ]
+            next_checker_name = (
+                checker_members[0]
+                if checker_members
+                else (
+                    saved_ck
+                    if (saved_ck := self.checkpoint.checker_name)
+                    and parse_member_seat_and_generation(saved_ck)[0] == checker_prefix
+                    and f"{self.checker_workgroup_name}/{saved_ck}" not in retired_records
+                    else None
+                )
             )
-        )
+        else:
+            next_checker_name = None
         coordinator_role = self.coordinator_role_cls.role_name
         checkpoint_updates: dict[str, object] = {
             "agent_name_counters": dict(self.agent_scheduler.agent_name_counters),
@@ -2894,16 +3068,6 @@ async def steer_lead_member_tool(
     return {"steered": note}
 
 
-def truncate_utf8_text(text: str, max_bytes: int) -> str:
-    """Truncate `text` safely on a UTF-8 boundary within `max_bytes`."""
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    if max_bytes <= 4:
-        return encoded[:max_bytes].decode("utf-8", errors="ignore")
-    return encoded[: max_bytes - 3].decode("utf-8", errors="ignore").rstrip() + "..."
-
-
 def format_bounded_state_card(
     *,
     active_lines: Sequence[str],
@@ -2924,15 +3088,12 @@ def format_bounded_state_card(
     if len(full_text.encode("utf-8")) <= max_bytes:
         return full_text
 
-    # Reserve up to 45% of the budget for carryover items when present so unresolved cross-cycle
-    # defects never vanish when the active cycle section grows long.
     carry_budget = int(max_bytes * 0.45) if carry_list else 0
     kept_carry: list[str] = []
     if carry_list:
-        carry_header_bytes = len(b"\n\n## Carryover Open Items\n")
-        used_carry = carry_header_bytes
+        used_carry = len(b"\n\n## Carryover Open Items\n")
         for item in carry_list:
-            clipped = truncate_utf8_text(item, 140)
+            clipped = utf8_clip(item, 140)
             line_bytes = len(f"- {clipped}\n".encode())
             if used_carry + line_bytes > carry_budget and kept_carry:
                 break
@@ -2949,30 +3110,30 @@ def format_bounded_state_card(
         else 0
     )
     active_budget = max(128, max_bytes - carry_block_bytes - len(b"## Active Cycle\n\n"))
-    # Preserve the first and last lines of `active_list` while trimming middle lines if needed.
-    kept_active: list[str] = []
     if len(active_list) <= 2:
         per_line = max(48, active_budget // max(1, len(active_list)))
-        kept_active = [truncate_utf8_text(line, per_line) for line in active_list]
+        kept_active = [utf8_clip(line, per_line) for line in active_list]
     else:
-        head_line = truncate_utf8_text(active_list[0], min(220, active_budget // 3))
-        tail_line = truncate_utf8_text(active_list[-1], min(220, active_budget // 3))
+        head_line = utf8_clip(active_list[0], min(220, active_budget // 3))
+        tail_line = utf8_clip(active_list[-1], min(220, active_budget // 3))
         middle_budget = active_budget - len(f"{head_line}\n{tail_line}\n".encode())
         kept_middle: list[str] = []
         used_middle = 0
         omitted_middle = False
         for mid_line in active_list[1:-1]:
-            clipped = truncate_utf8_text(mid_line, 200)
+            clipped = utf8_clip(mid_line, 200)
             line_bytes = len(f"{clipped}\n".encode())
             if used_middle + line_bytes + 24 > middle_budget:
                 omitted_middle = True
                 break
             kept_middle.append(clipped)
             used_middle += line_bytes
-        kept_active = [head_line, *kept_middle]
-        if omitted_middle:
-            kept_active.append("- ...(middle lines omitted)")
-        kept_active.append(tail_line)
+        kept_active = [
+            head_line,
+            *kept_middle,
+            *(["- ...(middle lines omitted)"] if omitted_middle else []),
+            tail_line,
+        ]
 
     result = render_sections(kept_active, kept_carry)
     while len(result.encode("utf-8")) > max_bytes and len(kept_carry) > 1:
@@ -2982,5 +3143,5 @@ def format_bounded_state_card(
         kept_active.pop(max(0, len(kept_active) - 2))
         result = render_sections(kept_active, kept_carry)
     if len(result.encode("utf-8")) > max_bytes:
-        result = truncate_utf8_text(result.rstrip(), max_bytes - 1) + "\n"
+        result = utf8_clip(result.rstrip(), max_bytes - 1) + "\n"
     return result

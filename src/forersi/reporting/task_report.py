@@ -145,6 +145,35 @@ def write_task_report(
         current_elapsed_seconds=usage.active_seconds,
     )
     groups = comparable_groups(items, groups)
+    canonical_base_sigs = {
+        (
+            obs.measurement.metric.strip().lower(),
+            obs.measurement.unit.strip().lower(),
+            f"{float(obs.measurement.value):.6g}",
+        )
+        for obs_list in groups.values()
+        for obs in obs_list
+        if obs.exploration_id == BASELINE_ID
+        and obs.measurement.status == "valid"
+        and obs.measurement.value is not None
+    }
+    groups = {
+        k: obs_list
+        for k, obs_list in groups.items()
+        if any(obs.exploration_id != BASELINE_ID for obs in obs_list)
+        or any(obs.measurement.status == "valid" for obs in obs_list)
+        or not all(
+            obs.measurement.value is not None
+            and not (obs.measurement.scope and obs.measurement.scope.strip().lower() != "global")
+            and (
+                obs.measurement.metric.strip().lower(),
+                obs.measurement.unit.strip().lower(),
+                f"{float(obs.measurement.value):.6g}",
+            )
+            in canonical_base_sigs
+            for obs in obs_list
+        )
+    }
     is_zh = contains_cjk(goal)
     paused = bool(outcome)
     explorations = build_report_exploration_rows(
@@ -214,8 +243,13 @@ def write_task_report(
             explorations,
             leader_ids=leader_ids,
         )
-        metric_progress = build_metric_progress_rows(catalog_entries, is_zh=is_zh)
-        has_external_landmarks = any(bool(row.get("external")) for row in metric_progress)
+        canonical_catalog = [e for e in catalog_entries if e.is_canonical_series]
+        scoped_catalog = [e for e in catalog_entries if not e.is_canonical_series]
+        metric_progress = build_metric_progress_rows(canonical_catalog, is_zh=is_zh)
+        scoped_ladder_progress = build_metric_progress_rows(scoped_catalog, is_zh=is_zh)
+        has_external_landmarks = any(
+            bool(row.get("external")) for row in (*metric_progress, *scoped_ladder_progress)
+        )
         eff_budget = resolve_effective_session_budget_and_usage(directory, own_usage=usage)
         efficiency_cost = build_efficiency_cost_context(
             usage,
@@ -252,6 +286,7 @@ def write_task_report(
                 "operator_blocker": operator_blocker,
                 "latest_watchdog": latest_watchdog,
                 "metric_progress": metric_progress,
+                "scoped_ladder_progress": scoped_ladder_progress,
                 "has_external_landmarks": has_external_landmarks,
                 "efficiency_cost": efficiency_cost,
                 "explorations": displayed_explorations,
@@ -576,7 +611,10 @@ def build_metric_progress_rows(
     for entry in entries:
         arrow = "↑" if entry.direction == "higher" else "↓"
         unit_lbl = f" ({entry.unit})" if entry.unit else ""
-        label = f"{entry.condition} · {entry.metric}{unit_lbl} {arrow}"
+        scope_prefix = (
+            f"[{entry.scope}] " if entry.scope and entry.scope.lower() != "global" else ""
+        )
+        label = f"{scope_prefix}{entry.condition} · {entry.metric}{unit_lbl} {arrow}"
 
         if entry.baseline_value is not None:
             src_note = (

@@ -475,9 +475,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             mirrored_inner_stop = inner_mirror_dir / "runtime" / "task" / "stop.json"
             assert mirrored_inner_stop.is_file()
             mirrored_inner_stop.unlink()
-            newer_inner_stop = (
-                '{"cause":"condition","reason":"Inner goal met","revision_number":2,"evidence":"ok"}\n'
-            )
+            newer_inner_stop = '{"cause":"condition","reason":"Inner goal met","revision_number":2,"evidence":"ok"}\n'
             write_private_text(inner_runtime / "task" / "stop.json", newer_inner_stop)
             await mirror.forward_local_controls()
             stale_clear_acks: list[str] = []
@@ -565,7 +563,8 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             try:
                 async with asyncio.timeout(10.0):
                     while (
-                        tail_record not in mirrored_inner_activity.read_text(encoding="utf-8")[-512:]
+                        tail_record
+                        not in mirrored_inner_activity.read_text(encoding="utf-8")[-512:]
                     ):
                         frame = await read_next_protocol_frame(
                             mirror.process,

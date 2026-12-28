@@ -40,6 +40,11 @@ from forersi.agent_runtimes.quota_monitor import (
     peek_cached_account_quota,
     refresh_account,
 )
+from forersi.agent_runtimes.session_profiles import (
+    REMOTE_ACCOUNT_POOLS_FILENAME,
+    apply_account_pool_action,
+    load_account_pool_snapshot,
+)
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     TokenUsage,
@@ -596,6 +601,16 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self._desktop_agy_status.fingerprint if self._desktop_agy_status is not None else ""
         )
         self._active_quotas: dict[str, AccountQuota] = {}
+        self._remote_pools_mtime_ns: int = self._current_remote_pools_mtime_ns()
+
+    def _current_remote_pools_mtime_ns(self) -> int:
+        if not self.is_remote_ssh:
+            return 0
+        for cand_dir in (self.root_session_directory, self.session_directory):
+            snap_file = cand_dir / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_POOLS_FILENAME
+            with suppress(OSError):
+                return snap_file.stat().st_mtime_ns
+        return 0
 
     def _read_recorded_pool_counts(self) -> dict[str, int]:
         """Read recorded `oauth_pools` enabled counts from `runtime/agent_states.json` without probing host auth."""
@@ -678,6 +693,47 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         if self.owns_local_harness_storage:
             self.query_subscription_quota(force=False)
             self._schedule_next_external_poll()
+        elif self.is_remote_ssh:
+            self._sync_snapshot_active_quotas()
+            self.set_interval(0.5, self._poll_remote_account_pools_delta)
+
+    def _sync_snapshot_active_quotas(self) -> None:
+        """Render single-account active quota windows from unified `AccountPoolSnapshot`."""
+        snap = load_account_pool_snapshot(
+            self.session_directory,
+            remote_ssh=self.is_remote_ssh,
+            remote_ssh_target=self.remote_ssh_target,
+            owns_local_storage=self.owns_local_harness_storage,
+        )
+        is_narrow = self._is_narrow_viewport()
+        for harness_key in ALL_HARNESS_KEYS:
+            view = snap.harnesses.get(harness_key)
+            quota_obj = view.active_quota if view is not None else None
+            with suppress(NoMatches, WrongType):
+                label = self.query_one(f"#quota-{harness_key}", Static)
+                if quota_obj is not None and quota_obj.readings:
+                    self._active_quotas[harness_key] = quota_obj
+                    if self._pool_row_displays_quotas(harness_key):
+                        label.display = False
+                    elif text := format_account_quota(
+                        quota_obj,
+                        is_zh=self.is_zh,
+                        narrow=is_narrow,
+                    ):
+                        label.update(Text(text))
+                        label.display = True
+                else:
+                    self._active_quotas.pop(harness_key, None)
+                    label.display = False
+
+    async def _poll_remote_account_pools_delta(self) -> None:
+        """Refresh remote account badges, pool cards, and seat bindings when SSH sync delivers an update."""
+        if not self.is_mounted or not self.is_remote_ssh:
+            return
+        next_mtime = self._current_remote_pools_mtime_ns()
+        if next_mtime and next_mtime != self._remote_pools_mtime_ns:
+            self._remote_pools_mtime_ns = next_mtime
+            await self.refresh_account_statuses()
 
     def _schedule_next_external_poll(self) -> None:
         """Schedule the next jittered local file/Desktop check (`6.0s..10.0s`) without burst polling."""
@@ -879,11 +935,13 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         label.display = True
 
     def caps_toggle_label(self) -> Text:
-        """Return the bracketed label for the collapsible per-backend cap toggle."""
+        """Return the unified `[▴ 收起...]` / `[▸ 展开...]` label for the per-backend cap toggle."""
         if self.is_zh:
-            return bracket_button_label("− 收起分项限额" if self.caps_expanded else "+ 分项限额")
+            return bracket_button_label(
+                "▴ 收起分项限额" if self.caps_expanded else "▸ 展开分项限额"
+            )
         return bracket_button_label(
-            "− Hide per-backend caps" if self.caps_expanded else "+ Per-backend caps"
+            "▴ Collapse per-backend caps" if self.caps_expanded else "▸ Expand per-backend caps"
         )
 
     def auto_resume_toggle_label(self) -> Text:
@@ -905,7 +963,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         with Vertical(id="budget-dialog"):
             with Horizontal(id="budget-title-row"):
                 yield Static(title, id="budget-title")
-                if alternate_target is not None or self.owns_local_harness_storage:
+                if (
+                    alternate_target is not None
+                    or self.owns_local_harness_storage
+                    or self.is_remote_ssh
+                ):
                     with Horizontal(id="budget-title-actions"):
                         if alternate_target is not None:
                             is_to_root = alternate_target == self.root_session_directory
@@ -928,7 +990,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                                 id="btn-switch-target-session",
                                 classes="quick-btn",
                             )
-                        if self.owns_local_harness_storage:
+                        if self.owns_local_harness_storage or self.is_remote_ssh:
                             yield Button(
                                 bracket_button_label("↻ 刷新状态" if is_zh else "↻ Refresh"),
                                 id="btn-refresh-auth",
@@ -975,25 +1037,27 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                         )
 
                 if not self.owns_local_harness_storage:
-                    if self.is_remote_ssh:
-                        remote_note = (
-                            f"当前连接远端主机 ({self.remote_ssh_target})，账号登录与多账号切换请在远端主机操作；下方模型配额与预算修改会同步至远端。"
+                    remote_note = (
+                        (
+                            f"当前连接计算节点 ({self.remote_ssh_target})：下方可直接查看并管理各节点并发账号池、主号切换、按节点/按席位分流与模型桶余量；首次浏览器授权登录请在计算节点执行。"
                             if is_zh
-                            else f"Connected to remote host ({self.remote_ssh_target}); manage account sign-in and profile switching on the remote host. Role and budget edits below sync to the remote session."
+                            else f"Connected to compute node ({self.remote_ssh_target}): view and manage account pools, primary account, per-node/per-seat routing, and model-bucket quotas below; run browser sign-in on the compute node."
                         )
-                    else:
-                        remote_note = (
+                        if self.is_remote_ssh
+                        else (
                             "当前为跨机或离线回放会话副本，仅展示会话落盘快照，不读取当前机器账号凭据。"
                             if is_zh
                             else "Viewing a relocated or offline session copy; displaying recorded session snapshots without probing local host credentials."
                         )
+                    )
                     yield Static(Text(remote_note, style="dim"), id="remote-ssh-account-note")
-                    for harness_key in ALL_HARNESS_KEYS:
-                        account_status = self.account_statuses[harness_key]
-                        with (
-                            Container(classes="account-row"),
-                            Container(classes="account-identity-row"),
-                        ):
+
+                show_live_pool = self.owns_local_harness_storage or self.is_remote_ssh
+                for harness_key in ALL_HARNESS_KEYS:
+                    account_status = self.account_statuses[harness_key]
+                    supports_sign_out = harness_key in ISOLATED_PROFILE_HARNESSES
+                    with Container(classes="account-row"):
+                        with Container(classes="account-identity-row"):
                             yield Static(
                                 account_status.provider_title,
                                 classes="account-provider",
@@ -1003,38 +1067,19 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                                 id=f"acct-head-{harness_key}",
                                 classes="account-status",
                             )
-                else:
-                    for harness_key in ALL_HARNESS_KEYS:
-                        account_status = self.account_statuses[harness_key]
-                        supports_sign_out = harness_key in ISOLATED_PROFILE_HARNESSES
-                        logout_spacer = Static(
-                            "",
-                            id=f"spacer-logout-{harness_key}",
-                            classes="logout-spacer",
-                        )
-                        logout_spacer.display = (not supports_sign_out) or (
-                            not account_status.signed_in
-                        )
-                        with Container(classes="account-row"):
-                            with Container(classes="account-identity-row"):
-                                yield Static(
-                                    account_status.provider_title,
-                                    classes="account-provider",
-                                )
-                                yield Static(
-                                    self._account_status_text(harness_key),
-                                    id=f"acct-head-{harness_key}",
-                                    classes="account-status",
-                                )
+                        if self.owns_local_harness_storage:
+                            logout_spacer = Static(
+                                "",
+                                id=f"spacer-logout-{harness_key}",
+                                classes="logout-spacer",
+                            )
+                            logout_spacer.display = (not supports_sign_out) or (
+                                not account_status.signed_in
+                            )
                             with Horizontal(classes="account-actions-row"):
                                 key_active = (
                                     describe_session_auth(harness_key, self.session_directory).mode
                                     == "api_key"
-                                )
-                                key_toggle_classes = (
-                                    "apikey-toggle-btn -key-active"
-                                    if key_active
-                                    else "apikey-toggle-btn"
                                 )
                                 yield Button(
                                     apikey_toggle_action_label(
@@ -1043,7 +1088,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                                         expanded=(harness_key in self.expanded_key_harnesses),
                                     ),
                                     id=f"btn-keytoggle-{harness_key}",
-                                    classes=key_toggle_classes,
+                                    classes=(
+                                        "apikey-toggle-btn -key-active"
+                                        if key_active
+                                        else "apikey-toggle-btn"
+                                    ),
                                 )
                                 yield Button(
                                     primary_login_action_label(
@@ -1064,12 +1113,14 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                                     yield logout_button
                                 yield logout_spacer
 
+                    if show_live_pool:
                         quota_static = Static(
                             id=f"quota-{harness_key}",
                             classes="account-quota",
                         )
                         quota_static.display = False
                         yield quota_static
+                    if self.owns_local_harness_storage:
                         auth_row = Container(
                             id=f"auth-row-{harness_key}",
                             classes="harness-auth-row",
@@ -1115,23 +1166,25 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                                 session_directory=self.session_directory,
                                 desktop_status=self._desktop_agy_status,
                             )
-                        if harness_key in ISOLATED_PROFILE_HARNESSES:
-                            desktop_match = (
-                                self._desktop_agy_status.matched_profile_id
-                                if (
-                                    harness_key == "antigravity"
-                                    and self._desktop_agy_status is not None
-                                    and self._desktop_agy_status.signed_in
-                                )
-                                else None
+                    if show_live_pool and harness_key in ISOLATED_PROFILE_HARNESSES:
+                        desktop_match = (
+                            self._desktop_agy_status.matched_profile_id
+                            if (
+                                self.owns_local_harness_storage
+                                and harness_key == "antigravity"
+                                and self._desktop_agy_status is not None
+                                and self._desktop_agy_status.signed_in
                             )
-                            yield SavedProfileRow(
-                                harness_key,
-                                is_zh=is_zh,
-                                narrow=(self.size.width > 0 and self.size.width < 88),
-                                desktop_matched_profile_id=desktop_match,
-                                session_directory=self.session_directory,
-                            )
+                            else None
+                        )
+                        yield SavedProfileRow(
+                            harness_key,
+                            is_zh=is_zh,
+                            narrow=(self.size.width > 0 and self.size.width < 88),
+                            desktop_matched_profile_id=desktop_match,
+                            session_directory=self.session_directory,
+                            remote_ssh=self.is_remote_ssh,
+                        )
 
                 if submission is not None:
                     caps_box = Vertical(id="per-backend-caps-box")
@@ -1373,6 +1426,26 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 count_active_role_slots(parsed_allocations)
             )
 
+    async def _finish_account_mutation(
+        self,
+        *,
+        notice_text: str = "",
+        refresh_harness: str | None = None,
+        clear_quota: bool = False,
+        force_quota: bool = False,
+    ) -> None:
+        """Commit post-mutation UI refresh and toast notification across local and `--ssh` modes."""
+        self.account_pool_mutated = True
+        self.query_one("#budget-error", Static).update("")
+        if self.owns_local_harness_storage:
+            if clear_quota and refresh_harness:
+                self.clear_account_quota(refresh_harness)
+            await self.refresh_account_statuses()
+            if refresh_harness:
+                self.query_account_quota(refresh_harness, force=force_quota)
+        if notice_text:
+            self.app.notify(notice_text, timeout=4.0, markup=False)
+
     @on(Button.Pressed)
     async def handle_button(self, event: Button.Pressed) -> None:
         """Dispatch account, isolated profile, role preset, budget, and save actions."""
@@ -1397,6 +1470,21 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 await self.reprobe_active_session_key_pools()
                 await self.refresh_account_statuses()
                 self.query_subscription_quota(force=True)
+            elif self.is_remote_ssh:
+                self.account_pool_mutated = True
+                await asyncio.to_thread(
+                    apply_account_pool_action,
+                    self.session_directory,
+                    {"action": "refresh_quotas"},
+                    remote_ssh=True,
+                )
+                self.app.notify(
+                    "正在刷新远端节点账号与额度状态…"
+                    if self.is_zh
+                    else "Refreshing remote node account and quota status…",
+                    timeout=3.5,
+                    markup=False,
+                )
             return
         if button_id == "btn-toggle-backend-caps":
             self.caps_expanded = not self.caps_expanded
@@ -1420,95 +1508,79 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             if imported is None:
                 self.query_one("#budget-error", Static).update(notice_text)
                 return
-            self.account_pool_mutated = True
-            self.query_one("#budget-error", Static).update("")
-            if activate:
-                self.clear_account_quota("antigravity")
-            await self.refresh_account_statuses()
-            self.query_account_quota("antigravity", force=True)
-            self.app.notify(notice_text, timeout=4.0, markup=False)
-            return
-        if isinstance(event.button, SeatAssignmentCycleButton):
-            if not self.owns_local_harness_storage:
-                return
-            ok, notice_text = await execute_seat_account_assignment(
-                event.button.seat,
-                target_profile_id=event.button.next_profile_id,
-                is_zh=self.is_zh,
+            await self._finish_account_mutation(
+                notice_text=notice_text,
+                refresh_harness="antigravity",
+                clear_quota=activate,
+                force_quota=True,
             )
+            return
+        if isinstance(
+            event.button,
+            (
+                SeatAssignmentCycleButton,
+                SeatAssignmentAutoButton,
+                SeatAssignmentResetAllButton,
+                SavedProfilePoolToggleButton,
+                SavedProfileButton,
+            ),
+        ):
+            if not (self.owns_local_harness_storage or self.is_remote_ssh):
+                return
+            btn = event.button
+            refresh_harness: str | None = None
+            clear_quota = False
+            if isinstance(btn, SeatAssignmentCycleButton):
+                ok, notice_text = await execute_seat_account_assignment(
+                    btn.seat,
+                    target_profile_id=btn.next_profile_id,
+                    is_zh=self.is_zh,
+                    remote_ssh=self.is_remote_ssh,
+                    session_directory=self.session_directory,
+                    per_node_scope=btn.per_node_scope,
+                )
+            elif isinstance(btn, SeatAssignmentAutoButton):
+                ok, notice_text = await execute_seat_account_assignment(
+                    btn.seat,
+                    target_profile_id=None,
+                    is_zh=self.is_zh,
+                    remote_ssh=self.is_remote_ssh,
+                    session_directory=self.session_directory,
+                    per_node_scope=btn.per_node_scope,
+                )
+            elif isinstance(btn, SeatAssignmentResetAllButton):
+                ok, notice_text = await execute_clear_all_seat_assignments(
+                    btn.harness,
+                    session_directory=self.session_directory,
+                    is_zh=self.is_zh,
+                    remote_ssh=self.is_remote_ssh,
+                )
+            elif isinstance(btn, SavedProfilePoolToggleButton):
+                ok, notice_text = await execute_saved_profile_pool_toggle(
+                    btn.profile,
+                    session_directory=self.session_directory,
+                    enable=not btn.in_pool,
+                    is_zh=self.is_zh,
+                    remote_ssh=self.is_remote_ssh,
+                )
+            else:
+                ok, notice_text = await execute_saved_profile_switch(
+                    btn.profile,
+                    session_directory=self.session_directory,
+                    is_zh=self.is_zh,
+                    remote_ssh=self.is_remote_ssh,
+                )
+                refresh_harness = btn.profile.harness
+                clear_quota = True
             if not ok:
-                self.query_one("#budget-error", Static).update(notice_text)
+                if notice_text:
+                    self.query_one("#budget-error", Static).update(notice_text)
                 return
-            self.account_pool_mutated = True
-            self.query_one("#budget-error", Static).update("")
-            await self.refresh_account_statuses()
-            self.app.notify(notice_text, timeout=4.0, markup=False)
-            return
-        if isinstance(event.button, SeatAssignmentAutoButton):
-            if not self.owns_local_harness_storage:
-                return
-            ok, notice_text = await execute_seat_account_assignment(
-                event.button.seat,
-                target_profile_id=None,
-                is_zh=self.is_zh,
+            await self._finish_account_mutation(
+                notice_text=notice_text,
+                refresh_harness=refresh_harness,
+                clear_quota=clear_quota,
             )
-            if not ok:
-                self.query_one("#budget-error", Static).update(notice_text)
-                return
-            self.account_pool_mutated = True
-            self.query_one("#budget-error", Static).update("")
-            await self.refresh_account_statuses()
-            self.app.notify(notice_text, timeout=4.0, markup=False)
-            return
-        if isinstance(event.button, SeatAssignmentResetAllButton):
-            if not self.owns_local_harness_storage:
-                return
-            ok, notice_text = await execute_clear_all_seat_assignments(
-                event.button.harness,
-                session_directory=self.session_directory,
-                is_zh=self.is_zh,
-            )
-            if not ok:
-                self.query_one("#budget-error", Static).update(notice_text)
-                return
-            self.account_pool_mutated = True
-            self.query_one("#budget-error", Static).update("")
-            await self.refresh_account_statuses()
-            self.app.notify(notice_text, timeout=4.0, markup=False)
-            return
-        if isinstance(event.button, SavedProfilePoolToggleButton):
-            if not self.owns_local_harness_storage:
-                return
-            profile = event.button.profile
-            toggled, notice_text = await execute_saved_profile_pool_toggle(
-                profile,
-                session_directory=self.session_directory,
-                enable=not event.button.in_pool,
-                is_zh=self.is_zh,
-            )
-            if not toggled:
-                self.query_one("#budget-error", Static).update(notice_text)
-                return
-            self.account_pool_mutated = True
-            self.query_one("#budget-error", Static).update("")
-            await self.refresh_account_statuses()
-            self.app.notify(notice_text, timeout=4.0, markup=False)
-            return
-        if isinstance(event.button, SavedProfileButton):
-            if not self.owns_local_harness_storage:
-                return
-            profile = event.button.profile
-            switched, notice_text = await execute_saved_profile_switch(
-                profile,
-                session_directory=self.session_directory,
-                is_zh=self.is_zh,
-            )
-            if switched:
-                self.account_pool_mutated = True
-                self.clear_account_quota(profile.harness)
-                await self.refresh_account_statuses()
-                self.query_account_quota(profile.harness, force=False)
-                self.app.notify(notice_text, timeout=4.0, markup=False)
             return
         if isinstance(event.button, SavedProfileDeleteButton):
             if not self.owns_local_harness_storage:
@@ -1519,10 +1591,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 is_zh=self.is_zh,
             )
             if deleted:
-                self.account_pool_mutated = True
-                await self.refresh_account_statuses()
-                self.query_account_quota(profile.harness, force=False)
-                self.app.notify(notice_text, timeout=4.0, markup=False)
+                await self._finish_account_mutation(
+                    notice_text=notice_text,
+                    refresh_harness=profile.harness,
+                )
             return
         if button_id.startswith("btn-keytoggle-"):
             if self.owns_local_harness_storage:
@@ -1567,9 +1639,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 return
             harness_key = button_id.removeprefix("btn-logout-")
             await asyncio.to_thread(sign_out_active_profile, harness_key)
-            self.account_pool_mutated = True
-            self.clear_account_quota(harness_key)
-            await self.refresh_account_statuses()
+            await self._finish_account_mutation(refresh_harness=harness_key, clear_quota=True)
             return
         if button_id.startswith("role-dec-"):
             self.adjust_role_concurrency(int(button_id.removeprefix("role-dec-")), -1)
@@ -1592,21 +1662,12 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self.prune_zero_quota_slots()
             return
         if button_id == "preset-switch-agy":
-            depleted_agy_models = {
-                model_name
-                for notice in self.quota_notices
-                if notice.harness == "antigravity"
-                for model_name in notice.models
-            }
             self.apply_backend_preset(
                 "antigravity",
-                lead_model=(
-                    "gemini-4-neon"
-                    if "gemini-4-carbon" in depleted_agy_models
-                    else "gemini-4-carbon"
-                ),
+                lead_model="gemini-4-neon",
                 pool_model="gemini-4-neon",
-                lead_effort="medium",
+                lead_effort="high",
+                pool_effort="high",
             )
             return
         if button_id == "preset-agy-hybrid":
@@ -1629,11 +1690,14 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             await self.commit_changes(resume_after=True)
 
     async def refresh_account_statuses(self) -> None:
-        """Re-probe local CLI auth status in place without closing the modal."""
-        if not self.owns_local_harness_storage:
+        """Refresh account badges, multi-account pools, and seat bindings via `AccountPoolSnapshot`."""
+        if not (self.owns_local_harness_storage or self.is_remote_ssh):
             return
         is_zh = self.is_zh
-        paused_harnesses = self.current_paused_quota_harnesses()
+        recorded_pool_counts = self._read_recorded_pool_counts()
+        paused_harnesses = (
+            self.current_paused_quota_harnesses() if self.owns_local_harness_storage else set()
+        )
         for harness_key in ALL_HARNESS_KEYS:
             account_status = await asyncio.to_thread(
                 probe_harness_account_status,
@@ -1646,45 +1710,58 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 pause_diag=self.pause_diag,
                 paused_on_quota=(harness_key in paused_harnesses),
                 session_directory=self.session_directory,
+                remote_ssh=self.is_remote_ssh,
+                owns_local_storage=self.owns_local_harness_storage,
+                recorded_pool_count=recorded_pool_counts.get(harness_key, 0),
             )
             self.account_statuses[harness_key] = account_status
-            self.query_one(f"#acct-head-{harness_key}", Static).update(
-                self._account_status_text(harness_key)
-            )
-            next_stamp = (
-                active_account_profile_stamp(harness_key),
-                account_status.status_badge,
-            )
-            if next_stamp != self._account_quota_stamps.get(harness_key):
-                self._account_quota_stamps[harness_key] = next_stamp
-                self.query_account_quota(harness_key, force=False)
-            self.query_one(f"#btn-login-{harness_key}", Button).label = primary_login_action_label(
-                harness_key,
-                signed_in=account_status.signed_in,
-                is_zh=is_zh,
-            )
-            if harness_key in ISOLATED_PROFILE_HARNESSES:
-                logout_btn = self.query_one(f"#btn-logout-{harness_key}", Button)
-                logout_btn.label = logout_action_label(is_zh=is_zh)
-                logout_btn.display = account_status.signed_in
+            with suppress(NoMatches, WrongType):
+                self.query_one(f"#acct-head-{harness_key}", Static).update(
+                    self._account_status_text(harness_key)
+                )
+            if self.owns_local_harness_storage:
+                next_stamp = (
+                    active_account_profile_stamp(harness_key),
+                    account_status.status_badge,
+                )
+                if next_stamp != self._account_quota_stamps.get(harness_key):
+                    self._account_quota_stamps[harness_key] = next_stamp
+                    self.query_account_quota(harness_key, force=False)
                 self.query_one(
-                    f"#spacer-logout-{harness_key}", Static
-                ).display = not account_status.signed_in
+                    f"#btn-login-{harness_key}", Button
+                ).label = primary_login_action_label(
+                    harness_key,
+                    signed_in=account_status.signed_in,
+                    is_zh=is_zh,
+                )
+                if harness_key in ISOLATED_PROFILE_HARNESSES:
+                    logout_btn = self.query_one(f"#btn-logout-{harness_key}", Button)
+                    logout_btn.label = logout_action_label(is_zh=is_zh)
+                    logout_btn.display = account_status.signed_in
+                    self.query_one(
+                        f"#spacer-logout-{harness_key}", Static
+                    ).display = not account_status.signed_in
+
         desktop_matched_id: str | None = None
-        with suppress(NoMatches, WrongType):
-            desktop_row = self.query_one(DesktopAgySyncRow)
-            desktop_status = await desktop_row.reload_desktop_status()
-            self._desktop_agy_status = desktop_status
-            self._desktop_agy_fingerprint = desktop_status.fingerprint
-            if desktop_status.signed_in:
-                desktop_matched_id = desktop_status.matched_profile_id
+        if self.owns_local_harness_storage:
+            with suppress(NoMatches, WrongType):
+                desktop_row = self.query_one(DesktopAgySyncRow)
+                desktop_status = await desktop_row.reload_desktop_status()
+                self._desktop_agy_status = desktop_status
+                self._desktop_agy_fingerprint = desktop_status.fingerprint
+                if desktop_status.signed_in:
+                    desktop_matched_id = desktop_status.matched_profile_id
         for row in self.query(SavedProfileRow):
             matched_id = desktop_matched_id if row.harness == "antigravity" else None
-            if await row.reload_profiles(desktop_matched_profile_id=matched_id):
+            changed = await row.reload_profiles(desktop_matched_profile_id=matched_id)
+            if changed and self.owns_local_harness_storage:
                 if row.shows_pool_cards:
                     with suppress(NoMatches, WrongType):
                         self.query_one(f"#quota-{row.harness}", Static).display = False
                 self.query_account_quota(row.harness, force=False)
+        if not self.owns_local_harness_storage:
+            self._sync_snapshot_active_quotas()
+            return
         for harness_key in ALL_HARNESS_KEYS:
             with suppress(NoMatches, WrongType):
                 snap = describe_session_auth(harness_key, self.session_directory)
@@ -1777,21 +1854,21 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         except OSError as exc:
             error_widget.update(str(exc))
             return
-        error_widget.update("")
         warning_widget.update("")
-        self.account_pool_mutated = True
         with suppress(NoMatches, WrongType):
             self.query_one(f"#in-apikeys-{harness_key}", Input).value = ""
-        self.clear_account_quota(harness_key)
-        await self.refresh_account_statuses()
-        self.query_account_quota(harness_key, force=True)
         badge = display_harness_badge(harness_key)
         notice_text = (
             f"已切换 {badge} 为本机 OAuth / 账号模式（运行中成员下一轮热生效）"
             if self.is_zh
             else f"Switched {badge} to local OAuth / account mode (live on next turn)"
         )
-        self.app.notify(notice_text, timeout=4.0, markup=False)
+        await self._finish_account_mutation(
+            notice_text=notice_text,
+            refresh_harness=harness_key,
+            clear_quota=True,
+            force_quota=True,
+        )
 
     async def apply_harness_api_keys_from_input(self, harness_key: str) -> bool:
         """Run 1-token generation checks and persist slot-pinned API keys (`0o600`) for `harness_key`."""
@@ -1923,7 +2000,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         )
 
     def apply_agy_hybrid_preset(self) -> None:
-        """Configure Explorers as `1 Carbon@medium + (N-1) Neon@medium` and other roles on `agy`."""
+        """Configure Explorers as `1 Carbon@medium + (N-1) Neon@high` and other roles on `agy`."""
         self.map_role_inputs(build_agy_hybrid_role_spec)
 
     def apply_limit_action(self, button_id: str) -> bool:
@@ -1966,6 +2043,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         lead_model: str,
         pool_model: str,
         lead_effort: str | None = None,
+        pool_effort: str | None = None,
     ) -> None:
         """Rebind every role row onto `harness_alias` while preserving active concurrency totals."""
         self.map_role_inputs(
@@ -1976,6 +2054,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 lead_model=lead_model,
                 pool_model=pool_model,
                 lead_effort=lead_effort,
+                pool_effort=pool_effort,
             )
         )
 

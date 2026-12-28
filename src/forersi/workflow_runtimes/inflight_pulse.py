@@ -24,14 +24,13 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
-import psutil
-
 from forersi.agent_runtimes.saved_transcript import (
     encode_member_stem,
     list_saved_member_transcript_files,
 )
 from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.agent_runtimes.usage_store import MemberUsage, stat_sig
+from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -1537,11 +1536,11 @@ def read_agent_state_rows(session_dir: Path) -> list[dict[str, object]]:
 
 def is_live_pid(raw_pid: object) -> bool:
     """Return `True` when `raw_pid` is a positive OS process ID alive right now."""
-    if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
-        return False
-    with suppress(OSError, ValueError):
-        return psutil.pid_exists(raw_pid)
-    return False
+    return (
+        is_pid_alive(raw_pid)
+        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool)
+        else False
+    )
 
 
 @dataclass(frozen=True, slots=True)

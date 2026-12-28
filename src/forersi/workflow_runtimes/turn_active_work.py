@@ -184,29 +184,6 @@ class TurnActiveWorkTracker:
             self.span_started_clock = now
             workflow.begin_member_active_work(new_ids, started_at_elapsed=now)
 
-    def attribute_unbound(self, workflow: BaseWorkflow, exploration_id: str) -> None:
-        """Flush any currently unbound turn segment onto `exploration_id` (triage / return / `#0`)."""
-        clean_id = exploration_id.strip().lstrip("#")
-        if not clean_id or not self.attempt_active or self.bound_ids:
-            return
-        if not self.activity_slice_ids:
-            self.activity_slice_ids = (clean_id,)
-        now = workflow.sample_active_work_clock()
-        segment_start = self.segment_started_clock
-        earliest_unbound = self.first_unbound_started_clock
-        self.flush_unbound_segments(workflow, (clean_id,))
-        self.first_unbound_started_clock = now
-        self.segment_started_clock = now
-        self.last_unbound_target_id = clean_id
-        if now > segment_start:
-            self.record_multi_node_credit(
-                workflow,
-                (clean_id,),
-                started_clock=segment_start,
-                ended_clock=now,
-                earliest_started_at=earliest_unbound,
-            )
-
     def close_bound_segment(
         self,
         workflow: BaseWorkflow,

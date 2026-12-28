@@ -187,7 +187,7 @@ ToastRack, ToastRack:ansi {
 #graph-zoom { width: auto; height: 1; padding: 0 1; }
 #graph-zoom > Button { width: 5; min-width: 5; margin-left: 1; padding: 0; color: $text; }
 #graph-zoom > #graph-zoom-reset { width: 8; min-width: 8; color: #2f6fed; }
-#toggle-details { width: 5; min-width: 5; margin-right: 2; padding: 0; color: #2f6fed; }
+#toggle-details { width: auto; min-width: 5; margin-right: 2; padding: 0; color: #2f6fed; }
 #toggle-details:hover, #graph-zoom > Button:hover {
     background: $background !important;
     color: #2f6fed !important;

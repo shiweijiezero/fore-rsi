@@ -707,9 +707,7 @@ def build_agy_member_usage(
             strict_io=strict_io,
         )
         acc.merge_model_usage(snap.by_model, snap.model_order)
-        acc.record_root_prompt_trace(
-            replace(snap.prompt_trace, conversation_key=f"agy:{norm_cid}")
-        )
+        acc.record_root_prompt_trace(replace(snap.prompt_trace, conversation_key=f"agy:{norm_cid}"))
         if active_norm and norm_cid == active_norm:
             active_prompt_trace = replace(
                 snap.prompt_trace,

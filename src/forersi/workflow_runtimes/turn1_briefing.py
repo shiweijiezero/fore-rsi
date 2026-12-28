@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -46,42 +46,24 @@ from forersi.workflows.principles import read_core_principles_text
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem
     from forersi.workflow_runtimes.workgroup import Workgroup
 
 BRIEFINGS_DIR_NAME = "briefings"
-MAX_TURN1_BRIEFING_BYTES = 32_768
+MAX_TURN1_BRIEFING_BYTES = 12_288
+MAX_KICK_TURN1_BRIEFING_BYTES = 24_576
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 FENCED_CODE_BLOCK_RE = re.compile(r"```")
 TURN1_DISK_VERIFICATION_CONTRACT = (
-    "Turn-1 disk reality check: before editing files, trusting inherited summaries, or "
-    "dispatching actions, run one parallel read-only batch checking live `git status`, "
-    "`git diff --stat` (strictly to locate touched paths, never inspecting diff hunks alone), "
-    "`git log -n 5`, `shared/operator_intent.md`, complete post-edit target source modules "
-    "plus upstream callers and downstream consumers, full rendered prompts and doc sections, "
-    "raw `artifacts/` outputs/logs, and relevant principle/style files on disk; align in 1-2 "
-    "natural sentences on the real bottleneck and remaining gap to target, share your concrete "
-    "reasoning plainly, and call the step exit tool in that same turn."
+    "Turn-1 disk reality check: verify `shared/operator_intent.md`, your seat working register, "
+    "full target modules (with callers/consumers), and raw `artifacts/` on disk before editing; "
+    "state your causal reasoning plainly and call the step exit tool in the same turn."
 )
 
 CORE_HANDOFF_PRINCIPLES: tuple[str, ...] = (
-    "Answer solely to the real end user and long-term subsystem simplicity: inspect firsthand raw "
-    "content beyond `git diff` (`git diff` only locates changed files): read "
-    "`shared/operator_intent.md`, complete post-edit target modules (`<= 800` lines in parallel) "
-    "plus upstream callers and downstream consumers end to end, full rendered prompts and doc "
-    "chapters outside the diff, raw `artifacts/` behavior distributions and logs, and primary "
-    "principle/style files; share your concrete technical findings plainly and call the step exit "
-    "tool in that same turn.",
-    "Study official framework tutorials first, stand on the highest permissible floor, and train "
-    "thoroughly to the expected target level: before coding or reviewing, study the target language, "
-    "framework, or solver's official tutorial and flagship ecosystem primitives rather than inventing "
-    "private dialects; compare `#0`, permissible external open-source codebases/solvers, and target "
-    "ceilings side by side; test capability headroom with `~10-15s` probes and early `Experimenter` "
-    "`screen` checks; drive converging runs to target level; and dissect raw `artifacts/`.",
-    "Maintain single-owner deep modules with net subtraction, PEP 8 `_name` private internals paired "
-    "with explicit `__all__` public contracts, synchronized reader-facing docs, and zero new isolated "
-    "unit tests: clean up inherited wrapper bloat in one cut while cherishing hard-won `git log` "
-    "physical invariants, and verify via ephemeral real-data probes (deleted before commit), "
-    "full-module causal logic checks, and existing E2E flows.",
+    "Inspect firsthand files, full modules, and raw `artifacts/` beyond `git diff`, test any "
+    "inherited note or knowledge card with a `<15s` probe when premises shifted, and keep "
+    "single-owner modules clean with net subtraction.",
 )
 
 type HandoffSection = tuple[str, tuple[str, ...]]
@@ -96,6 +78,7 @@ type AttributionCategory = Literal[
 __all__ = [
     "BRIEFINGS_DIR_NAME",
     "CORE_HANDOFF_PRINCIPLES",
+    "MAX_KICK_TURN1_BRIEFING_BYTES",
     "MAX_TURN1_BRIEFING_BYTES",
     "TURN1_DISK_VERIFICATION_CONTRACT",
     "AttributionCategory",
@@ -105,19 +88,22 @@ __all__ = [
     "KickDirective",
     "Turn1Briefing",
     "VerifiedFact",
+    "archive_unspawned_member_retirement",
     "build_agent_compaction_note",
     "build_default_boundary_briefing",
     "check_boundary_rotation_due",
     "clear_pending_turn1_briefing",
+    "collect_recent_dead_end_autopsies",
     "consume_pending_turn1_briefing",
+    "finalize_quota_failover_handoff",
     "has_pending_turn1_briefing",
     "observe_agent_prompt_tokens",
+    "prepare_quota_failover_successor",
     "read_kick_respawn_counts",
     "read_planned_rotation_counts",
     "render_turn1_briefing_markdown",
     "retire_agent_onto_successor_seat",
     "retire_unspawned_member_onto_successor_seat",
-    "rotate_agent_conversation",
     "write_pending_turn1_briefing",
 ]
 
@@ -367,68 +353,117 @@ def render_turn1_briefing_markdown(
     if not merged_sections:
         return utf8_clip(f"{clean_head}\n{footer}", max_bytes)
 
-    avail = max(0, max_bytes - len(clean_head.encode("utf-8")) - len(footer.encode("utf-8")) - 4)
-    active: list[tuple[str, list[str], str]] = []
-    for raw_title, rows in merged_sections:
-        title = utf8_clip(raw_title, 120)
-        header_cost = 6 + len(title.encode("utf-8"))
+    indexed_entries: list[tuple[int, str, list[str], str, bool]] = []
+    protected_entries: list[tuple[int, str, list[str], str]] = []
+    for sec_idx, (raw_title, rows) in enumerate(merged_sections):
+        is_protected = raw_title.strip().startswith("Four-Dimensional Lossless")
+        title = raw_title.strip() if is_protected else utf8_clip(raw_title.strip(), 120)
+        body = "\n".join(rows)
+        if is_protected:
+            protected_entries.append((sec_idx, title, rows, body))
+        indexed_entries.append((sec_idx, title, rows, body, is_protected))
+
+    protected_cost = sum(
+        7 + len(title.encode("utf-8")) + len(body.encode("utf-8"))
+        for _, title, _, body in protected_entries
+    )
+    if protected_entries and (
+        len(clean_head.encode("utf-8")) + len(footer.encode("utf-8")) + protected_cost + 4
+        > max_bytes
+    ):
+        rem_for_chrome = max(0, max_bytes - protected_cost - 4)
+        clean_head = utf8_clip(clean_head, max(24, (rem_for_chrome * 2) // 3))
+        footer = utf8_clip(
+            footer,
+            max(0, rem_for_chrome - len(clean_head.encode("utf-8"))),
+        )
+
+    avail = max(
+        0,
+        max_bytes
+        - len(clean_head.encode("utf-8"))
+        - len(footer.encode("utf-8"))
+        - protected_cost
+        - 4,
+    )
+
+    active_clippable: list[tuple[int, str, list[str], str]] = []
+    for sec_idx, title, rows, body, is_protected in indexed_entries:
+        if is_protected:
+            continue
+        header_cost = 7 + len(title.encode("utf-8"))
         if header_cost + 16 > avail:
             break
         avail -= header_cost
-        active.append((title, rows, "\n".join(rows)))
+        active_clippable.append((sec_idx, title, rows, body))
 
-    if not active:
+    if not protected_entries and not active_clippable:
         return utf8_clip(f"{clean_head}\n{footer}", max_bytes)
 
-    sizes = [len(body.encode("utf-8")) for _, _, body in active]
-    caps = [0] * len(active)
-    for pos, idx in enumerate(sorted(range(len(active)), key=sizes.__getitem__)):
-        caps[idx] = min(sizes[idx], avail // (len(active) - pos))
-        avail = max(0, avail - caps[idx])
+    rendered_by_idx: dict[int, str] = {
+        sec_idx: f"### {title}\n{body}".rstrip()
+        for sec_idx, title, _, body in protected_entries
+    }
+    if active_clippable:
+        sizes = [len(body.encode("utf-8")) for _, _, _, body in active_clippable]
+        caps = [0] * len(active_clippable)
+        for pos, idx in enumerate(sorted(range(len(active_clippable)), key=sizes.__getitem__)):
+            caps[idx] = min(sizes[idx], avail // (len(active_clippable) - pos))
+            avail = max(0, avail - caps[idx])
 
-    blocks = [clean_head]
-    for (title, rows, body), size, cap in zip(active, sizes, caps, strict=True):
-        if size > cap:
-            logical_lines = [
-                sub.rstrip() for row in rows for sub in row.splitlines() if sub.strip()
-            ]
-            kept_lines: list[str] = []
-            used = 0
-            for line in logical_lines:
-                encoded = line.encode("utf-8")
-                sep = 1 if kept_lines else 0
-                if used + sep + len(encoded) <= max(0, cap - 12):
-                    kept_lines.append(line)
-                    used += sep + len(encoded)
-                else:
-                    break
-            body = (
-                utf8_clip("\n".join([*kept_lines, "- ..."]), cap)
-                if kept_lines
-                else utf8_clip(body, cap)
-            )
-        blocks.append(f"### {title}\n{body}".rstrip())
-    return utf8_clip("\n\n".join([*blocks, footer]), max_bytes)
+        for (sec_idx, title, rows, body), size, cap in zip(
+            active_clippable, sizes, caps, strict=True
+        ):
+            if size > cap:
+                logical_lines = [
+                    sub.rstrip() for row in rows for sub in row.splitlines() if sub.strip()
+                ]
+                kept_lines: list[str] = []
+                used = 0
+                for line in logical_lines:
+                    encoded = line.encode("utf-8")
+                    sep = 1 if kept_lines else 0
+                    if used + sep + len(encoded) <= max(0, cap - 12):
+                        kept_lines.append(line)
+                        used += sep + len(encoded)
+                    else:
+                        break
+                body = (
+                    utf8_clip("\n".join([*kept_lines, "- ..."]), cap)
+                    if kept_lines
+                    else utf8_clip(body, cap)
+                )
+            rendered_by_idx[sec_idx] = f"### {title}\n{body}".rstrip()
+
+    ordered_blocks = [rendered_by_idx[sec_idx] for sec_idx in sorted(rendered_by_idx)]
+    parts = [p for p in (clean_head, *ordered_blocks, footer) if p]
+    combined = "\n\n".join(parts)
+    if protected_entries or len(combined.encode("utf-8")) <= max_bytes:
+        return combined
+    return utf8_clip(combined, max_bytes)
 
 
 def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int | None = None) -> str:
-    """Build a 100% uncapped 4D re-anchor briefing after intra-seat context compaction."""
+    """Build an unclipped active-shift `<42KB` slice re-anchor briefing after `512K` compaction."""
+    if agent.role_name == "Checker":
+        return ""
     from forersi.workflow_runtimes.seat_heritage import build_compaction_heritage_lines
 
     if agent.agent_runtime.operator_chat_owned or agent.role_name == "Coordinator":
         msg = (
-            "Your earlier conversation context was just compacted. Active task requirements from "
-            "`shared/operator_intent.md` and your persistent `coordinator_register.md` are "
-            "included inline in this prompt; review your four-dimensional pre-compaction dialogue "
-            "heritage below before updating task requirements or steering teammates."
+            "Your earlier conversation context was just compacted at the 512K token ceiling. "
+            "Active task requirements from `shared/operator_intent.md` and your persistent "
+            "`coordinator_register.md` are included inline; before updating task requirements or "
+            "steering teammates, issue parallel `read_file` calls across every mandatory `<42KB` "
+            "(`StartLine..EndLine`) slice below for this shift's pre-compaction live heritage."
         )
     else:
         msg = (
-            "Your earlier conversation context was just compacted. Active task requirements from "
-            "`shared/operator_intent.md` and your full live working register are included inline "
-            "in this prompt; re-open as needed the primary source, artifact, or log files you are "
-            "working on and the relevant principle guides on disk before acting so verified facts "
-            "stay exact."
+            "Your earlier conversation context was just compacted at the 512K token ceiling. "
+            "Before editing files or submitting decisions, issue parallel `read_file` calls across "
+            "every mandatory `<42KB` (`StartLine..EndLine`) slice below for this shift's "
+            "pre-compaction live heritage, your seat working register, and your active primary "
+            "anchors/standards on disk so verified facts stay 100% exact."
         )
     head = format_agent_focus_headline(agent, msg)
     heritage_rows = build_compaction_heritage_lines(agent)
@@ -438,11 +473,11 @@ def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int | None = Non
             "### Four-Dimensional Lossless Pre-Compaction Handoff Index (100% Preserved on Disk)\n"
             + "\n".join(heritage_rows)
         )
-    refs = list(agent.compaction_reanchor_paths())
-    if refs:
-        blocks.append(
-            "Session reference files on disk (open as needed): " + ", ".join(f"`{p}`" for p in refs)
-        )
+    blocks.append(
+        "Mandatory post-compaction re-anchor rule: execute all mandatory `<42KB` `read_file` "
+        "slices above in parallel in your very first tool batch (retired prior shifts stay in "
+        "Dimension 2's `<= 8 KB` TOC to preserve your post-compaction `55%` token runway)."
+    )
     combined = "\n\n".join(blocks)
     return utf8_clip(combined, max_bytes) if (max_bytes and max_bytes > 0) else combined
 
@@ -483,7 +518,8 @@ def observe_agent_prompt_tokens(
         compaction_events is not None and compaction_events > agent.observed_compaction_events
     )
     by_ratio = (
-        clamped_tokens > 0
+        compaction_events is None
+        and clamped_tokens > 0
         and prior >= COMPACTION_PEAK_FLOOR_TOKENS
         and clamped_tokens < int(prior * COMPACTION_DROP_RATIO)
     )
@@ -595,6 +631,134 @@ async def retire_agent_onto_successor_seat(
     return successor_name
 
 
+def archive_unspawned_member_retirement(
+    workflow: BaseWorkflow,
+    workgroup_or_name: Workgroup | str,
+    agent_name: str,
+    *,
+    explicit_files: Sequence[Path] | None = None,
+) -> bool:
+    """Consume `agent_name` from saved member lists and archive any saved transcripts onto `retired_records`."""
+    from forersi.agent_runtimes import find_saved_member_harnesses
+    from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
+
+    wg_name = (
+        workgroup_or_name.workgroup_name
+        if isinstance(workgroup_or_name, Workgroup)
+        else workgroup_or_name.strip()
+    )
+    clean_agent = agent_name.strip()
+    if not wg_name or not clean_agent:
+        return False
+    session_dir = workflow.session_directory
+    files = (
+        tuple(explicit_files)
+        if explicit_files
+        else tuple(list_saved_member_transcript_files(session_dir, wg_name, clean_agent))
+    )
+    has_history = bool(files) or bool(
+        find_saved_member_harnesses(session_dir, wg_name, clean_agent)
+    )
+    group = (
+        workgroup_or_name
+        if isinstance(workgroup_or_name, Workgroup)
+        else workflow.workgroups.workgroups_by_name.get(wg_name)
+    )
+    if has_history:
+        target_group = group or workflow.workgroups.ensure(wg_name)
+        target_group.consume_saved_member_name(clean_agent)
+        full_key = f"{wg_name}/{clean_agent}"
+        merged_files = tuple(
+            dict.fromkeys((*target_group.retired_records.get(full_key, ()), *files))
+        )
+        target_group.retired_records[full_key] = merged_files
+        retired_map = getattr(getattr(workflow, "checkpoint", None), "retired_records", None)
+        if isinstance(retired_map, dict):
+            retired_map[full_key] = [str(p) for p in merged_files]
+        return True
+    if group is not None:
+        group.consume_saved_member_name(clean_agent)
+    return False
+
+
+async def prepare_quota_failover_successor(
+    workflow: BaseWorkflow,
+    agent: BaseAgent,
+    *,
+    require_settled_turn: bool = False,
+) -> tuple[bool, str]:
+    """Purge any Turn-1 `429` shell, archive unspawned history, and allocate a `-2/-3` successor on real history."""
+    import asyncio
+
+    from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
+
+    await agent._discard_unverified_turn1_shell_if_needed()
+    workgroup = agent.workgroup
+    prior_short = agent.agent_name
+    prior_files = agent.agent_runtime.conversation_files() or tuple(
+        await asyncio.to_thread(
+            list_saved_member_transcript_files,
+            workflow.session_directory,
+            workgroup.workgroup_name,
+            prior_short,
+        )
+    )
+    had_history = (
+        (bool(prior_files) or agent._turns_settled_in_window > 0)
+        if require_settled_turn
+        else (prior_short in workgroup.agents or bool(prior_files))
+    )
+    if not had_history:
+        return (False, prior_short)
+    workgroup.consume_saved_member_name(prior_short)
+    if prior_short not in workgroup.agents and prior_files:
+        prior_full = agent.get_full_name()
+        workgroup.retired_records[prior_full] = tuple(
+            dict.fromkeys((*workgroup.retired_records.get(prior_full, ()), *prior_files))
+        )
+    return (True, workgroup.allocate_successor_member_name(prior_short))
+
+
+async def finalize_quota_failover_handoff(
+    workflow: BaseWorkflow,
+    agent: BaseAgent,
+    *,
+    prior_short: str,
+    prior_full: str,
+    successor_short: str,
+    error: BaseException,
+    briefing: Turn1Briefing | None,
+) -> None:
+    """Transfer saved inboxes, persist 4D rotation heritage, and arm the successor's Turn-1 briefing."""
+    import asyncio
+
+    from forersi.workflow_runtimes.seat_heritage import persist_rotation_seat_heritage
+
+    if not (prior_short and successor_short and successor_short != prior_short):
+        return
+    workgroup = agent.workgroup
+    if moved_inbox := workgroup.saved_inboxes.pop(prior_short, None):
+        workgroup.stash_saved_inbox(successor_short, moved_inbox, prepend=True)
+    await asyncio.to_thread(
+        persist_rotation_seat_heritage,
+        agent,
+        predecessor_member=prior_full,
+        target_agent_name=successor_short,
+    )
+    write_pending_turn1_briefing(
+        workflow.workflow_runtime_directory,
+        f"{workgroup.workgroup_name}/{successor_short}",
+        kind="boundary",
+        reason=f"Quota failover from {prior_full}: {error}",
+        role=agent.role_name,
+        slot_reserved=True,
+        briefing=briefing,
+        predecessor_member=prior_full,
+        ledger_member=prior_full,
+    )
+    workflow.save_checkpoint()
+
+
 def retire_unspawned_member_onto_successor_seat(
     workflow: BaseWorkflow,
     workgroup: Workgroup,
@@ -624,18 +788,14 @@ def retire_unspawned_member_onto_successor_seat(
     should_advance = force_advance or has_history or workgroup.is_member_retired(prior_short)
 
     if should_advance:
-        workgroup.consume_saved_member_name(prior_short)
+        archive_unspawned_member_retirement(
+            workflow,
+            workgroup,
+            prior_short,
+            explicit_files=files,
+        )
         if workgroup.saved_agent_names.get(role_name) == prior_short:
             workgroup.saved_agent_names.pop(role_name, None)
-        if has_history:
-            merged_files = tuple(
-                dict.fromkeys((*workgroup.retired_records.get(prior_full, ()), *files))
-            )
-            workgroup.retired_records[prior_full] = merged_files
-            ckpt = getattr(workflow, "checkpoint", None)
-            retired_map = getattr(ckpt, "retired_records", None)
-            if isinstance(retired_map, dict):
-                retired_map[prior_full] = [str(p) for p in merged_files]
         historical_wg_names = tuple(
             ag_name
             for disc_wg, ag_name in discover_saved_members(session_dir)
@@ -669,40 +829,6 @@ def retire_unspawned_member_onto_successor_seat(
             ledger_member=prior_full,
         )
     return next_short
-
-
-async def rotate_agent_conversation(
-    agent: BaseAgent,
-    *,
-    expected_wait_seconds: float = 0.0,
-    at_node_boundary: bool = False,
-) -> bool:
-    """Rotate `agent` to a fresh conversation and arm a Turn-1 briefing marker when warranted."""
-    reason = check_boundary_rotation_due(
-        agent,
-        expected_wait_seconds=expected_wait_seconds,
-        at_node_boundary=at_node_boundary,
-    )
-    if reason is None:
-        return False
-    from forersi.workflow_runtimes.turn_errors import TURN_RUNTIME_EXCEPTIONS
-
-    reset_ok = False
-    with suppress(*TURN_RUNTIME_EXCEPTIONS):
-        reset_ok = await agent.reset_conversation()
-    if not reset_ok:
-        return False
-    name = agent.get_full_name()
-    write_pending_turn1_briefing(
-        agent.base_workflow.workflow_runtime_directory,
-        name,
-        kind="boundary",
-        reason=reason,
-        role=agent.role_name,
-        planned=True,
-    )
-    logger.info("Rotated {} at clean boundary ({}) with pending Turn-1 briefing.", name, reason)
-    return True
 
 
 def write_pending_turn1_briefing(
@@ -1016,31 +1142,17 @@ def ensure_turn1_verification_contract(
     *,
     reanchor_files: Sequence[Path] = (),
 ) -> Turn1Briefing:
-    """Guarantee core firsthand/principle/hygiene rules and `TURN1_DISK_VERIFICATION_CONTRACT` are present on `briefing`."""
+    """Guarantee concise firsthand verification principles and `TURN1_DISK_VERIFICATION_CONTRACT` on `briefing`."""
     principles = list(briefing.applicable_principles)
-    existing_lower = " ".join(principles).lower()
-    if (
-        "firsthand raw content" not in existing_lower
-        and "state the governing principles aloud" not in existing_lower
-    ):
-        principles.insert(0, CORE_HANDOFF_PRINCIPLES[0])
-    if (
-        "highest permissible floor" not in existing_lower
-        and "strongest permissible external floor" not in existing_lower
-    ):
-        principles.append(CORE_HANDOFF_PRINCIPLES[1])
-    if (
-        "single-owner deep modules" not in existing_lower
-        and "zero new unit tests" not in existing_lower
-    ):
-        principles.append(CORE_HANDOFF_PRINCIPLES[2])
+    if not principles:
+        principles.append(CORE_HANDOFF_PRINCIPLES[0])
     if reanchor_files and not any(
         "standards on disk" in item.lower() or "sensitive surfaces" in item.lower()
         for item in principles
     ):
         principles.append(
             "Re-read full primary standards on disk before editing sensitive surfaces: "
-            + ", ".join(f"`{p}`" for p in reanchor_files[:6])
+            + ", ".join(f"`{p}`" for p in reanchor_files[:4])
         )
     invariants = list(briefing.invariants_and_acceptance)
     if not any("Turn-1 disk reality" in item for item in invariants):
@@ -1242,47 +1354,12 @@ def build_agent_turn1_briefing(
         else None
     )
     if heritage is not None:
-        handoff_anchor_lines = list(build_seat_heritage_handoff_lines(heritage))
-        ecosystem_files = [
-            f"`{cand}`"
-            for rel_doc in (
-                "shared/operator_intent.md",
-                "shared/codebase_hotspots.md",
-                "explorations/frontier_brief.md",
-                "knowledge/index.md",
-                "shared/target_profile.md",
-                "shared/experiment_runbook.md",
-            )
-            if (cand := (target_session_dir / rel_doc).resolve()).is_file()
-        ]
-        companion_file_anchors: list[Path] = []
-        if (session_kb_dir := (target_session_dir / "knowledge").resolve()).is_dir():
-            for comp_file in list_knowledge_companion_files(session_kb_dir):
-                resolved_file = comp_file.resolve()
-                if resolved_file not in companion_file_anchors:
-                    companion_file_anchors.append(resolved_file)
-        for kb, sub, _ in agent.mounted_knowledge_slices():
-            kb_idx_token = f"`{kb.index_path.resolve()}`"
-            if kb.index_path.is_file() and kb_idx_token not in ecosystem_files:
-                ecosystem_files.append(kb_idx_token)
-            for comp_file in list_knowledge_companion_files(kb.directory, category=sub)[:24]:
-                resolved_file = comp_file.resolve()
-                if resolved_file not in companion_file_anchors:
-                    companion_file_anchors.append(resolved_file)
-        for comp_file in companion_file_anchors[:24]:
-            file_token = f"`{comp_file}`"
-            if file_token not in ecosystem_files:
-                ecosystem_files.append(file_token)
-        if ecosystem_files:
-            handoff_anchor_lines.append(
-                "- Dimension 4 (Lossless Session Ecosystem Archives & Companion `<category>/<slug>/*.py` Scripts on Disk, inspect targeted sections on demand): "
-                + ", ".join(ecosystem_files)
-            )
+        handoff_anchor_lines = build_seat_heritage_handoff_lines(heritage, agent=agent)
         if handoff_anchor_lines:
             sections.append(
                 (
                     "Four-Dimensional Lossless Handoff Index (100% Preserved on Disk)",
-                    tuple(handoff_anchor_lines),
+                    handoff_anchor_lines,
                 )
             )
 
@@ -1312,18 +1389,18 @@ def build_agent_turn1_briefing(
         if missing_anchors:
             sections.append(("Shared Probe & Cache Anchors", missing_anchors))
 
-    if kind in ("boundary", "overflow") and target_session_dir.is_dir():
+    if target_session_dir.is_dir():
         hot_index_text = ""
         with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
             hot_index_text = build_screen1_hot_index(
                 target_session_dir,
-                max_bytes=2_300,
+                max_bytes=3_200 if kind == "kick" else 2_300,
                 include_spend=(agent.role_name in ("Coordinator", "Watchdog", "Supervisor")),
             ).strip()
         if hot_index_text:
             sections.append(
                 (
-                    "Screen-1 Frontier, Stepping-Stone & Dead-End Hot Index",
+                    "Screen-1 Global Frontier, Stepping-Stone & Dead-End Hot Index",
                     tuple(line for line in hot_index_text.splitlines() if line.strip()),
                 )
             )
@@ -1340,20 +1417,29 @@ def build_agent_turn1_briefing(
         if archived not in ref_paths:
             ref_paths.append(archived)
 
+    target_max_bytes = (
+        MAX_KICK_TURN1_BRIEFING_BYTES if kind == "kick" else MAX_TURN1_BRIEFING_BYTES
+    )
     rendered = render_turn1_briefing_markdown(
         full_headline,
         sections,
         tuple(ref_paths[:8]),
         briefing=effective_briefing,
         include_core_principles=include_core_principles,
-        max_bytes=(MAX_TURN1_BRIEFING_BYTES if kind == "kick" else None),
+        max_bytes=target_max_bytes,
     )
-    if kind == "kick" and agent.role_name != "Checker":
+    if (
+        kind == "kick"
+        and agent.role_name != "Checker"
+        and not (target_session_dir / "shared" / "operator_intent.md").is_file()
+    ):
         goal, constraint_lines = read_task_goal_and_constraints(target_session_dir)
         intent_blocks = [*([f"- North-star goal: {goal}"] if goal else []), *constraint_lines]
         if intent_blocks:
-            rendered = f"{rendered.rstrip()}\n\n## Task Goal & Hard Constraints\n" + "\n".join(
-                intent_blocks
+            rendered = utf8_clip(
+                f"{rendered.rstrip()}\n\n## Task Goal & Hard Constraints\n"
+                + "\n".join(intent_blocks),
+                target_max_bytes,
             )
     return rendered
 
@@ -1394,10 +1480,83 @@ def format_agent_focus_headline(agent: BaseAgent, headline: str) -> str:
 
 
 def utf8_clip(text: str, budget: int) -> str:
-    """Clamp `text` to at most `budget` UTF-8 bytes with `...` when truncated."""
+    """Clamp `text` to `budget` UTF-8 bytes at a clean line or whitespace boundary without splitting paths."""
     raw = text.encode("utf-8")
     if len(raw) <= budget:
         return text
     if budget < 4:
         return raw[: max(0, budget)].decode("utf-8", "ignore")
-    return raw[: budget - 3].decode("utf-8", "ignore").rstrip() + "..."
+    prefix = raw[: budget - 3].decode("utf-8", "ignore")
+    nl_pos = prefix.rfind("\n")
+    if nl_pos >= max(16, int(len(prefix) * 0.55)):
+        return prefix[:nl_pos].rstrip() + "\n..."
+    ws_pos = max(prefix.rfind(" "), prefix.rfind("\t"))
+    if ws_pos >= max(8, int(len(prefix) * 0.5)):
+        candidate = prefix[:ws_pos].rstrip()
+        if candidate.count("`") % 2 == 1:
+            open_tick = candidate.rfind("`")
+            if open_tick > 0:
+                candidate = candidate[:open_tick].rstrip()
+        if candidate:
+            return candidate + "..."
+    if prefix.count("`") % 2 == 1 and (open_tick := prefix.rfind("`")) > 0:
+        prefix = prefix[:open_tick]
+    return prefix.rstrip() + "..."
+
+
+def _normalize_candidate_title(title: str) -> str:
+    return " ".join(title.split()).lower()
+
+
+def _sanitize_autopsy_field(text: str, *, max_chars: int | None = None) -> str:
+    cleaned = " ".join(text.replace("```", "`").split())
+    return cleaned[:max_chars] if (max_chars is not None and len(cleaned) > max_chars) else cleaned
+
+
+def collect_recent_dead_end_autopsies(
+    pool_items: Sequence[ExplorationItem],
+    *,
+    max_entries: int = 6,
+    latest_autopsy: DeadEndAutopsy | None = None,
+    latest_candidate_key: tuple[str, str] | None = None,
+    patch_path_resolver: Callable[[ExplorationItem], Path | None] | None = None,
+) -> tuple[DeadEndAutopsy, ...]:
+    """Collect deduplicated recent `DeadEndAutopsy` entries directly from `ExplorationPool`."""
+    dead_ends: list[DeadEndAutopsy] = []
+    seen_keys: set[tuple[str, str]] = set()
+    if latest_autopsy is not None:
+        dead_ends.append(latest_autopsy)
+        if latest_candidate_key is not None:
+            seen_keys.add(
+                (latest_candidate_key[0], _normalize_candidate_title(latest_candidate_key[1]))
+            )
+    for settled_item in reversed(pool_items):
+        if len(dead_ends) >= max_entries:
+            break
+        if (
+            settled_item.exploration_id
+            and settled_item.exploration_id != "0"
+            and settled_item.status == "retired"
+            and settled_item.branch_stop_reason
+        ):
+            key = (settled_item.exploration_id, _normalize_candidate_title(settled_item.name))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            route = _sanitize_autopsy_field(f"#{settled_item.exploration_id} ({settled_item.name})")
+            if any(existing.attempted_route == route for existing in dead_ends):
+                continue
+            patch_file = patch_path_resolver(settled_item) if patch_path_resolver else None
+            falsification = (
+                _sanitize_autopsy_field(settled_item.branch_stop_reason, max_chars=400) or route
+            )
+            dead_ends.append(
+                DeadEndAutopsy(
+                    attempted_route=route,
+                    physical_falsification=falsification,
+                    archived_patch_path=(
+                        str(patch_file) if patch_file is not None and patch_file.is_file() else None
+                    ),
+                )
+            )
+    return tuple(dead_ends)

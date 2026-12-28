@@ -12,8 +12,10 @@ from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
 
 from forersi.agent_runtimes.base_runtime import (
+    AGENT_SEAT_TOOL_CALLS_METADATA_KEY,
     AGENT_STATE_METADATA_KEY,
     AGENT_TOOL_CALLS_METADATA_KEY,
+    AGENT_WAIT_TARGET_METADATA_KEY,
     member_pane_key,
 )
 from forersi.agent_runtimes.saved_transcript import (
@@ -69,9 +71,15 @@ async def sync_workflow_sidebar_panes(
                     active_files=agent.agent_runtime.conversation_files(),
                 )
                 workflow.member_tool_call_counts[agent.get_full_name()] = live_steps
+                eff_state = resolve_effective_member_state(workflow, agent)
                 await agent.agent_runtime.publish_agent_state_to_pane(
-                    resolve_effective_member_state(workflow, agent),
+                    eff_state,
                     tool_calls=live_steps,
+                    seat_tool_calls=workflow.accumulated_seat_tool_calls(
+                        group.workgroup_name,
+                        agent.agent_name,
+                    ),
+                    wait_target=workflow.effective_sidebar_wait_target(agent, eff_state),
                 )
 
     if not workflow.active_workspace_id or workflow.shutting_down:
@@ -180,6 +188,7 @@ async def sync_workflow_sidebar_panes(
         updates = []
         for pane_key, (wg_name, ag_name, target_state) in desired_by_key.items():
             target_steps = step_tokens_by_pair.get((wg_name, ag_name), "0")
+            target_seat_steps = str(workflow.accumulated_seat_tool_calls(wg_name, ag_name))
             existing = panes_by_key.get(pane_key)
             if existing is not None:
                 pane_id = existing.get("pane_id")
@@ -194,7 +203,16 @@ async def sync_workflow_sidebar_panes(
                     if isinstance(tokens, Mapping)
                     else None
                 )
-                if current_state != target_state or current_steps != target_steps:
+                current_seat_steps = (
+                    tokens.get(AGENT_SEAT_TOOL_CALLS_METADATA_KEY)
+                    if isinstance(tokens, Mapping)
+                    else None
+                )
+                if (
+                    current_state != target_state
+                    or current_steps != target_steps
+                    or current_seat_steps != target_seat_steps
+                ):
                     updates.append(
                         report_terminal_metadata(
                             workflow.terminal_session_name,
@@ -203,6 +221,8 @@ async def sync_workflow_sidebar_panes(
                             {
                                 AGENT_STATE_METADATA_KEY: target_state,
                                 AGENT_TOOL_CALLS_METADATA_KEY: target_steps,
+                                AGENT_SEAT_TOOL_CALLS_METADATA_KEY: target_seat_steps,
+                                AGENT_WAIT_TARGET_METADATA_KEY: "",
                             },
                         )
                     )
@@ -227,6 +247,7 @@ async def sync_workflow_sidebar_panes(
                 "forersi_member": ag_name,
                 AGENT_STATE_METADATA_KEY: target_state,
                 AGENT_TOOL_CALLS_METADATA_KEY: target_steps,
+                AGENT_SEAT_TOOL_CALLS_METADATA_KEY: target_seat_steps,
             }
             if inner_prefix:
                 pane_tokens["forersi_inner_session"] = inner_prefix

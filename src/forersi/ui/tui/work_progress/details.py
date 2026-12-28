@@ -940,7 +940,7 @@ class ProgressDetails(Vertical):
                                 )
                                 asset_preview = cached_asset[3]
                             collapse_file_btn = format_action_button(
-                                f"▲ {self.app.tr('Collapse file')}",
+                                f"▴ {self.app.tr('Collapse file')}",
                                 action=f"app.collapse_knowledge_asset({asset_key!r})",
                             )
                             expanded_blocks.append(
@@ -963,7 +963,7 @@ class ProgressDetails(Vertical):
                 expanded_blocks.append(Text(""))
                 expanded_blocks.append(
                     format_action_button(
-                        f"▲ {self.app.tr('Collapse entry')}",
+                        f"▴ {self.app.tr('Collapse entry')}",
                         action=f"app.collapse_knowledge_entry({entry_key!r})",
                     )
                 )

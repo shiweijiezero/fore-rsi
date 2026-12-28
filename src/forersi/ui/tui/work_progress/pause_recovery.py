@@ -1061,7 +1061,7 @@ def render_overview_pause_card(
 
     actions: list[Text] = []
     if is_long:
-        toggle_lbl = f"▾ {app.tr('Collapse')}" if show_full else f"▸ {app.tr('Show full reason')}"
+        toggle_lbl = f"▴ {app.tr('Collapse')}" if show_full else f"▸ {app.tr('Show full reason')}"
         default_flag = "True" if diagnostic.kind == "fault" else "False"
         actions.append(
             format_action_button(

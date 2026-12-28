@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -18,14 +19,20 @@ from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
-from forersi.utils.prompt_renderer import format_human_list, merge_prompts
+from forersi.utils.prompt_renderer import format_human_list
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
+from forersi.workflow_runtimes.experiment_report import (
+    EXPERIMENT_REPORT_FILENAME,
+    ExperimentReportSubmission,
+    validate_local_evidence,
+)
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.knowledge_store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     LOCAL_OVERLAY_SNAPSHOT_PREFIX,
     KnowledgeTurnDiff,
     cleanup_knowledge_bytecode_artifacts,
+    verify_knowledge_turn_precheck,
 )
 from forersi.workflow_runtimes.lead_checker_workflow import (
     steer_lead_member_tool,
@@ -36,8 +43,6 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     SubmissionFileInput,
     TaskSubmissionInput,
     operator_intent_file_path,
-    resume_pool_workflow,
-    stop_pool_workflow,
 )
 from forersi.workflow_runtimes.telemetry_header import build_checker_telemetry_header
 from forersi.workflow_runtimes.turn_errors import AgentStepSubmissionError
@@ -131,6 +136,14 @@ class PublicationVerdict(BaseModel):
     made_progress: bool = False
     adopted_conditions: list[SingleLineText] = Field(default_factory=list)
     invalidate_measurements: bool = False
+    warm_state_hygiene_verified: bool | None = Field(
+        default=None,
+        description=(
+            "Set `True` when approving a non-`#0` `warm_reuse` or `hot_reload` candidate after "
+            "verifying `warm_state_hygiene` (resident cache/KV flush, zero `cached_hit_residual`, "
+            "and workload output conservation) in `experiment_report.json` and raw `artifacts/`."
+        ),
+    )
     falsified_landmark_labels: list[SingleLineText] = Field(
         default_factory=list,
         description=(
@@ -220,6 +233,8 @@ class _KnowledgeReviewRequest:
 
     spec: KnowledgeReviewSpec
     verdict: KnowledgeCheckVerdict | None = None
+    probe_precheck_error: str = ""
+    executed_companion_probes: tuple[str, ...] = ()
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
@@ -241,8 +256,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             coordinator_tools=(
                 self.submit_task,
                 self.steer_checker,
-                self.resume_workflow,
-                self.stop_workflow,
             ),
         )
 
@@ -287,22 +300,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             expanded_checks=expanded_checks,
             workflow=workflow,
         )
-
-    async def resume_workflow(self, *, workflow: SidecarCheckerWorkflow) -> dict[str, int]:
-        """Resume a paused `sidecar-checker` session."""
-        rev = await resume_pool_workflow(workflow)
-        await workflow.activate_from_coordinator()
-        return {"resumed_revision_number": rev.revision_number}
-
-    async def stop_workflow(
-        self,
-        reason: str,
-        *,
-        finish_task: bool = False,
-        workflow: SidecarCheckerWorkflow,
-    ) -> dict[str, object]:
-        """Pause or stop `sidecar-checker`."""
-        return stop_pool_workflow(workflow, reason, finish_task=finish_task)
 
 
 class CheckerAgent(BaseAgent):
@@ -443,6 +440,24 @@ class CheckerAgent(BaseAgent):
             )
             diff_coords = collect_candidate_diff_coordinates(pool, item, checkout)
             artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
+            report_json_path = item_dir / EXPERIMENT_REPORT_FILENAME
+            eff_exec_mode = item.execution_mode or ""
+            warm_hygiene_summary = ""
+            if report_json_path.is_file():
+                with suppress(OSError, ValueError):
+                    rep_sub = ExperimentReportSubmission.model_validate_json(
+                        report_json_path.read_text(encoding="utf-8")
+                    )
+                    if rep_sub.execution_mode:
+                        eff_exec_mode = rep_sub.execution_mode
+                    if rep_sub.warm_state_hygiene is not None:
+                        hyg = rep_sub.warm_state_hygiene
+                        surfaces = ", ".join(f"`{s}`" for s in hyg.flushed_surfaces)
+                        warm_hygiene_summary = (
+                            f"flushed {surfaces}, residual `{hyg.cached_hit_residual:g}`, "
+                            f"workload `{hyg.observed_workload_units:g}/{hyg.expected_workload_units:g}` "
+                            f"`{hyg.workload_unit}` (evidence `{hyg.evidence}`)"
+                        )
             candidate_entries.append(
                 {
                     "exploration_id": spec.exploration_id,
@@ -454,9 +469,23 @@ class CheckerAgent(BaseAgent):
                     "parent_coordinates": diff_coords["parent_coordinates"],
                     "changed_files_summary": diff_coords["changed_files_summary"],
                     "changed_file_coordinates": diff_coords["changed_file_coordinates"],
+                    "baseline_changed_files_summary": diff_coords[
+                        "baseline_changed_files_summary"
+                    ],
+                    "baseline_changed_file_coordinates": diff_coords[
+                        "baseline_changed_file_coordinates"
+                    ],
+                    "execution_mode": eff_exec_mode,
+                    "warm_hygiene_required": bool(
+                        not spec.is_baseline and eff_exec_mode in ("warm_reuse", "hot_reload")
+                    ),
+                    "warm_hygiene_summary": warm_hygiene_summary,
                     "artifacts_dir": artifacts_dir,
                     "artifacts_inventory": artifacts_inventory,
-                    "experiment_report_json_path": item_dir / "experiment_report.json",
+                    "artifacts_inventory_text": (
+                        ", ".join(artifacts_inventory) if artifacts_inventory else "empty"
+                    ),
+                    "experiment_report_json_path": report_json_path,
                     "claim_file_path": claim_file,
                     "exploration_record_path": item_dir / item.exploration_record_path,
                 }
@@ -678,6 +707,21 @@ class CheckerAgent(BaseAgent):
                     )
                     else None
                 )
+                changed_rels = (*spec.turn_diff.added, *spec.turn_diff.modified)
+                executed_probes: tuple[str, ...] = ()
+                probe_precheck_error = ""
+                if spec.target_knowledge_dir.is_dir() and changed_rels:
+                    try:
+                        _, executed_probes = await asyncio.to_thread(
+                            verify_knowledge_turn_precheck,
+                            spec.target_knowledge_dir,
+                            overlay_root=active_overlay_dir,
+                            changed_rel_paths=changed_rels,
+                        )
+                    except ValueError as precheck_err:
+                        probe_precheck_error = str(precheck_err)
+                request.probe_precheck_error = probe_precheck_error
+                request.executed_companion_probes = executed_probes
                 prompt = self.workflow.render_role_prompt(
                     "checker/verify_knowledge.j2",
                     {
@@ -693,6 +737,8 @@ class CheckerAgent(BaseAgent):
                         "modified_paths": list(spec.turn_diff.modified),
                         "deleted_paths": list(spec.turn_diff.removed),
                         "touched_files": touched_files,
+                        "executed_companion_probes": list(executed_probes),
+                        "probe_precheck_error": probe_precheck_error,
                         "diff_file_path": diff_file,
                         "dossier_path": spec.dossier_path,
                         "evidence_paths": [p.resolve() for p in spec.evidence_paths if p.exists()],
@@ -731,25 +777,6 @@ class CheckerAgent(BaseAgent):
                         cleanup_knowledge_bytecode_artifacts,
                         spec.overlay_knowledge_dir,
                     )
-
-    def refresh_system_prompt(self, *, exploration_id: str | None = None) -> None:
-        """Render `common/system.j2` + `checker/system.j2` across active overlay/parent prompt roots."""
-        role_context = {"role_name": self.role_name}
-        prompt = merge_prompts(
-            [
-                self.workflow.render_role_prompt(
-                    "common/system.j2",
-                    role_context,
-                    exploration_id=exploration_id,
-                ),
-                self.workflow.render_role_prompt(
-                    "checker/system.j2",
-                    role_context,
-                    exploration_id=exploration_id,
-                ),
-            ]
-        )
-        self.update_system_prompt(prompt)
 
     async def submit_reference_check(
         self,
@@ -796,6 +823,35 @@ class CheckerAgent(BaseAgent):
                 raise ToolError(
                     f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
                 )
+        if verdict.approved:
+            if active_req.probe_precheck_error:
+                raise ToolError(
+                    "Cannot approve knowledge turn while deterministic `<15s` probe or tree "
+                    f"verification failed: {active_req.probe_precheck_error}"
+                )
+            spec = active_req.spec
+            changed_rels = (*spec.turn_diff.added, *spec.turn_diff.modified)
+            if spec.target_knowledge_dir.is_dir() and changed_rels:
+                active_overlay_dir = (
+                    spec.overlay_knowledge_dir.resolve()
+                    if (
+                        spec.overlay_knowledge_dir is not None
+                        and spec.overlay_knowledge_dir.is_dir()
+                    )
+                    else None
+                )
+                try:
+                    await asyncio.to_thread(
+                        verify_knowledge_turn_precheck,
+                        spec.target_knowledge_dir,
+                        overlay_root=active_overlay_dir,
+                        changed_rel_paths=changed_rels,
+                    )
+                except ValueError as precheck_err:
+                    raise ToolError(
+                        "Cannot approve knowledge turn: `<15s` companion probe or tree check "
+                        f"failed ({precheck_err})."
+                    ) from precheck_err
         active_req.verdict = verdict
         return {"recorded": True, "approved": verdict.approved}
 
@@ -843,8 +899,71 @@ class CheckerAgent(BaseAgent):
             adopted = [c.strip() for c in verdict.adopted_conditions if c.strip()]
             if not verdict.approved or spec.is_baseline:
                 adopted = []
+            cand_item: ExplorationItem | None = None
+            if verdict.approved and not spec.is_baseline:
+                cand_item = pool.get(cid)
+                cand_dir = pool.item_directory(cid, cand_item.name)
+                rep_file = cand_dir / EXPERIMENT_REPORT_FILENAME
+                rep_sub: ExperimentReportSubmission | None = None
+                if rep_file.is_file():
+                    try:
+                        rep_sub = ExperimentReportSubmission.model_validate_json(
+                            rep_file.read_text(encoding="utf-8")
+                        )
+                    except (OSError, ValueError) as rep_err:
+                        raise ToolError(
+                            f"Cannot approve `#{cid}`: `{rep_file}` failed validation ({rep_err})."
+                        ) from rep_err
+                eff_exec_mode = (
+                    rep_sub.execution_mode
+                    if (rep_sub is not None and rep_sub.execution_mode is not None)
+                    else cand_item.execution_mode
+                )
+                has_comparable = any(
+                    m.status in ("valid", "reference") and m.value is not None
+                    for m in cand_item.measurements
+                )
+                if eff_exec_mode in ("warm_reuse", "hot_reload") and has_comparable:
+                    if rep_sub is None or rep_sub.warm_state_hygiene is None:
+                        raise ToolError(
+                            f"Cannot approve `{eff_exec_mode}` candidate `#{cid}` without a valid "
+                            f"structured `warm_state_hygiene` receipt in `{rep_file}` proving "
+                            "mutable cache/KV flush and workload output conservation."
+                        )
+                    local_roots = [cand_dir, target_dir]
+                    if cand_item.code_workspace_path and Path(cand_item.code_workspace_path).is_dir():
+                        local_roots.append(Path(cand_item.code_workspace_path).resolve())
+                    try:
+                        validate_local_evidence(
+                            rep_sub.warm_state_hygiene.evidence,
+                            local_roots=tuple(local_roots),
+                            relative_base=cand_dir,
+                        )
+                    except ValueError as ev_err:
+                        raise ToolError(
+                            f"Cannot approve `{eff_exec_mode}` candidate `#{cid}`: "
+                            f"`warm_state_hygiene.evidence` is invalid ({ev_err})."
+                        ) from ev_err
+                    if verdict.warm_state_hygiene_verified is not True:
+                        raise ToolError(
+                            f"Candidate `#{cid}` was measured via `{eff_exec_mode}`; inspect "
+                            f"`warm_state_hygiene` in `{rep_file}` and `{rep_sub.warm_state_hygiene.evidence}` "
+                            "directly, then pass `warm_state_hygiene_verified=True` on approval "
+                            "(or reject if resident state leaked or workload volume drifted)."
+                        )
+            if verdict.approved and not spec.is_baseline and adopted:
+                item = cand_item or pool.get(cid)
+                adoptable = set(item.adoptable_conditions)
+                unbacked = [cond for cond in adopted if cond not in adoptable]
+                if unbacked:
+                    raise ToolError(
+                        f"Cannot adopt global condition(s) {unbacked!r} on `#{cid}` without aligned "
+                        f"canonical (`status='valid'`, `scope='global'`) measurements "
+                        f"(canonical adoptable conditions: {sorted(adoptable)!r}); pass "
+                        "`adopted_conditions=[]` for scoped ladder or stepping-stone wins."
+                    )
             if verdict.approved and active_req.conclusion_validator is not None:
-                item = pool.get(cid)
+                item = cand_item or pool.get(cid)
                 try:
                     active_req.conclusion_validator(item, adopted, spec.publish, verdict.reason)
                 except ValueError as error:

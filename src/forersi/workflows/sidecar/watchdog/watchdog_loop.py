@@ -567,7 +567,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 horizon_seconds=resolved_horizon,
                 wake_reasons=wake_reasons,
             )
-            auditor.note_unit_settled_in_window()
             workflow.save_checkpoint()
             await workflow.rotate_lead_if_needed(
                 auditor,

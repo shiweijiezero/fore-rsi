@@ -20,7 +20,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -31,11 +30,15 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal, Self
 
-import psutil
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
 from forersi.utils.paths import write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
+from forersi.utils.process import (
+    BACKGROUND_PROCESS_FLAGS,
+    is_pid_alive,
+    terminate_local_pid_tree,
+    terminate_process_tree,
+)
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     ExecutionMode,
@@ -54,6 +57,8 @@ __all__ = [
     "CandidatePrecheckOutcome",
     "DeterministicEvalContract",
     "DeterministicEvalResult",
+    "EvaluationLadder",
+    "EvaluationRung",
     "PlannedWaveRun",
     "ReadonlyIntegrityManifest",
     "WaveCandidateDescriptor",
@@ -107,7 +112,7 @@ _IGNORED_WORKSPACE_DIRS = frozenset(
 _PLACEHOLDER_TOKEN_RE = re.compile(
     r"\{(workspace|parent_workspace|resident_topology|expected_execution_mode|topology_key|"
     r"artifacts_dir|report_json|milestones_file|item_dir|"
-    r"exploration_id|evaluation_mode|session_dir|shared_dir|units|unit_count)\}"
+    r"exploration_id|evaluation_mode|rung_id|evaluation_scope|session_dir|shared_dir|units|unit_count)\}"
 )
 _SHARED_SCRIPT_REF_RE = re.compile(
     r"""(?:(?:\{shared_dir\}|\$\{?FRSI_SHARED_DIR\}?|\{session_dir\}/shared|\$\{?FRSI_SESSION_DIR\}?/shared)/|(?:^|[\s"'`=])(?:\./)?shared/)([A-Za-z0-9._/-]+)"""
@@ -140,7 +145,7 @@ _POSIX_INFRA_STDERR_SIGNATURES = (
     "host key verification failed",
 )
 
-type _DeterministicEvalMode = Literal["screen", "full"]
+type _DeterministicEvalMode = str
 type _DeterministicOutcomeKind = Literal[
     "settled",
     "candidate_bounced",
@@ -151,18 +156,175 @@ type _DeterministicOutcomeKind = Literal[
 ]
 
 
-class DeterministicEvalContract(BaseModel):
-    """Domain-neutral parameterized 0-token evaluation, pre-check, affinity, and read-only contract."""
+class EvaluationRung(BaseModel):
+    """One optional progressive or scoped tier inside an `EvaluationLadder`."""
 
     model_config = ConfigDict(extra="forbid")
 
-    screen_command: str | None = Field(
-        default=None,
-        description="Parameterized shell command template for `evaluation_mode='screen'`.",
+    rung_id: str = Field(
+        description=(
+            "Unique rung identifier (for example `'probe'`, `'screen'`, `'screen:dqi'`, "
+            "`'screen:prefill'`, or `'full'`)."
+        ),
     )
-    full_command: str | None = Field(
+    tier: int = Field(
+        default=100,
+        ge=0,
+        le=100,
+        description=(
+            "Progressive fidelity tier: `0` for `<15s` micro-probes/algebraic checks, `1..99` "
+            "for scoped or fast-screen proxy rungs, and `100` for canonical formal evaluation."
+        ),
+    )
+    scope: str = Field(
+        default="global",
+        description=(
+            "Explicit applicability scope (`'global'` for whole-task canonical evaluation, or "
+            "a sub-problem/stage name such as `'invsqrt'`, `'dqi'`, `'prefill'`, `'fold-0'`)."
+        ),
+    )
+    is_canonical: bool | None = Field(
         default=None,
-        description="Parameterized shell command template for `evaluation_mode='full'`.",
+        description=(
+            "Whether this rung produces canonical `status='valid'` measurements eligible for "
+            "global condition-adopting `mature` promotion (defaults to `True` when `tier == 100` "
+            "or `rung_id in ('full', 'canonical')` with `scope == 'global'`)."
+        ),
+    )
+    derives_from_canonical: bool = Field(
+        default=False,
+        description=(
+            "Set `True` when `#0`'s canonical run already covers this rung's baseline metrics "
+            "so `#0` never runs a redundant second calibration pass."
+        ),
+    )
+    command: str = Field(
+        description="Parameterized shell command template executed at 0 LLM tokens for this rung.",
+    )
+    declared_seconds: FiniteFloat | None = Field(default=None, gt=0)
+    timeout_seconds: FiniteFloat | None = Field(default=None, ge=1.0)
+    metrics: tuple[str, ...] = Field(
+        default=(),
+        description="Optional subset of metric names evaluated by this rung.",
+    )
+
+    @model_validator(mode="after")
+    def _normalize_rung(self) -> Self:
+        clean_id = self.rung_id.strip()
+        if not clean_id:
+            raise ValueError("`EvaluationRung.rung_id` must be non-empty.")
+        clean_cmd = self.command.strip()
+        if not clean_cmd:
+            raise ValueError(f"`EvaluationRung.command` for `{clean_id}` must be non-empty.")
+        clean_scope = " ".join(self.scope.split()).strip() or "global"
+        if clean_id in ("full", "canonical") and "tier" not in self.model_fields_set:
+            self.tier = 100
+        elif clean_id == "probe" and "tier" not in self.model_fields_set:
+            self.tier = 0
+        elif (
+            clean_id != "full"
+            and "tier" not in self.model_fields_set
+            and self.is_canonical is not True
+        ):
+            self.tier = 10
+        resolved_canonical = (
+            bool(self.is_canonical)
+            if self.is_canonical is not None
+            else (self.tier == 100 and clean_scope.lower() == "global")
+        )
+        if self.timeout_seconds is None:
+            self.timeout_seconds = 7200.0 if resolved_canonical else 300.0
+        self.rung_id = clean_id
+        self.command = clean_cmd
+        self.scope = clean_scope
+        self.is_canonical = resolved_canonical
+        self.metrics = tuple(dict.fromkeys(m.strip() for m in self.metrics if str(m).strip()))
+        return self
+
+
+class EvaluationLadder(BaseModel):
+    """Optional multi-tier, scoped `EvaluationLadder` unifying micro-probes, scoped screens, and canonical eval."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rungs: tuple[EvaluationRung, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_unique_rungs(self) -> Self:
+        seen: set[str] = set()
+        ordered: list[EvaluationRung] = []
+        for rung in self.rungs:
+            key = rung.rung_id.lower()
+            if key in seen:
+                raise ValueError(f"Duplicate `rung_id` {rung.rung_id!r} in `EvaluationLadder`.")
+            seen.add(key)
+            ordered.append(rung)
+        ordered.sort(key=lambda r: (1 if r.is_canonical else 0, r.tier, r.rung_id))
+        self.rungs = tuple(ordered)
+        return self
+
+    def canonical_rungs(self) -> tuple[EvaluationRung, ...]:
+        """Return all top-level canonical rungs (`is_canonical=True`)."""
+        return tuple(r for r in self.rungs if r.is_canonical)
+
+    def non_canonical_rungs(self) -> tuple[EvaluationRung, ...]:
+        """Return all optional micro-probe or scoped/fast-screen rungs (`is_canonical=False`)."""
+        return tuple(r for r in self.rungs if not r.is_canonical)
+
+    def resolve_rung(self, mode: str) -> EvaluationRung | None:
+        """Resolve an `EvaluationRung` by exact `rung_id`, `'full'`/`'canonical'`, `'screen'`, or `scope`."""
+        cleaned = (mode or "").strip()
+        lowered = cleaned.lower()
+        if not lowered:
+            lowered = "full"
+        for rung in self.rungs:
+            if rung.rung_id.lower() == lowered:
+                return rung
+        if lowered in ("full", "canonical"):
+            canon = self.canonical_rungs()
+            return canon[-1] if canon else None
+        if lowered == "screen":
+            non_canon = [r for r in self.rungs if not r.is_canonical and r.tier > 0]
+            if non_canon:
+                global_non_canon = [r for r in non_canon if r.scope.lower() == "global"]
+                return global_non_canon[0] if global_non_canon else non_canon[0]
+            probes = [r for r in self.rungs if not r.is_canonical]
+            return probes[0] if probes else None
+        if lowered.startswith("screen:"):
+            target_scope = lowered.removeprefix("screen:").strip()
+            for rung in self.rungs:
+                if not rung.is_canonical and rung.scope.lower() == target_scope:
+                    return rung
+        for rung in self.rungs:
+            if not rung.is_canonical and rung.scope.lower() == lowered:
+                return rung
+        return None
+
+
+def _command_varies_by_rung(command: str) -> bool:
+    return any(
+        tok in command
+        for tok in (
+            "FRSI_EVALUATION_MODE",
+            "FRSI_EVALUATION_RUNG",
+            "FRSI_EVALUATION_SCOPE",
+            "{evaluation_mode}",
+            "{rung_id}",
+            "{evaluation_scope}",
+        )
+    )
+
+
+class DeterministicEvalContract(BaseModel):
+    """Domain-neutral parameterized 0-token evaluation ladder, pre-check, affinity, and read-only contract."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ladder: EvaluationLadder = Field(
+        description=(
+            "Single-owner `EvaluationLadder` (`rungs=[...]`). Supports canonical-only single-tier "
+            "setups (zero forced `#0` double-run) as well as progressive or scoped rungs."
+        ),
     )
     precheck_command: str | None = Field(
         default=None,
@@ -193,25 +355,30 @@ class DeterministicEvalContract(BaseModel):
     exclusive_service: bool = False
     supports_hot_reload: bool = False
     supports_warm_reuse: bool = False
-    declared_screen_seconds: FiniteFloat | None = Field(default=None, gt=0)
-    declared_full_seconds: FiniteFloat | None = Field(default=None, gt=0)
-    screen_timeout_seconds: FiniteFloat = Field(default=300.0, ge=1.0)
-    full_timeout_seconds: FiniteFloat = Field(default=7200.0, ge=1.0)
     stall_timeout_seconds: FiniteFloat | None = Field(default=None, ge=1.0)
     early_stop_max_regression_pct: FiniteFloat | None = Field(default=None, gt=0)
     milestone_file: str = Field(default=_DEFAULT_MILESTONES_RELPATH)
     cleanup_command: str = ""
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_ladder_rungs_input(cls, data: object) -> object:
+        if not isinstance(data, Mapping):
+            return data
+        copied = dict(data)
+        raw_rungs = copied.pop("rungs", None)
+        if copied.get("ladder") is None and raw_rungs is not None:
+            rungs_list = (
+                list(raw_rungs)
+                if isinstance(raw_rungs, Sequence) and not isinstance(raw_rungs, str | bytes)
+                else [raw_rungs]
+            )
+            copied["ladder"] = {"rungs": rungs_list}
+        return copied
+
     @model_validator(mode="after")
     def _validate_commands_and_paths(self) -> Self:
-        self.screen_command = (self.screen_command or "").strip() or None
-        self.full_command = (self.full_command or "").strip() or None
         self.precheck_command = (self.precheck_command or "").strip() or None
-        if self.screen_command is None and self.full_command is None:
-            raise ValueError(
-                "Provide at least one non-empty `screen_command` or `full_command` in "
-                "`DeterministicEvalContract`."
-            )
         clean_milestone = self.milestone_file.strip().replace("\\", "/").lstrip("/")
         if not clean_milestone or ".." in Path(clean_milestone).parts:
             raise ValueError(
@@ -246,14 +413,66 @@ class DeterministicEvalContract(BaseModel):
         self.cleanup_command = self.cleanup_command.strip()
         return self
 
+    def resolve_rung(self, mode: _DeterministicEvalMode) -> EvaluationRung | None:
+        """Return the `EvaluationRung` matching `mode` (`rung_id`, `'full'`, `'screen'`, or `scope`)."""
+        return self.ladder.resolve_rung(mode)
+
+    def is_canonical_mode(self, mode: _DeterministicEvalMode) -> bool:
+        """Return `True` when `mode` resolves to a canonical formal evaluation rung."""
+        if (rung := self.ladder.resolve_rung(mode)) is not None:
+            return bool(rung.is_canonical)
+        return (mode or "").strip().lower() in ("", "full", "canonical")
+
+    def scope_for(self, mode: _DeterministicEvalMode) -> str:
+        """Return the explicit applicability `scope` configured for `mode` (default `'global'`)."""
+        if (rung := self.ladder.resolve_rung(mode)) is not None:
+            return rung.scope
+        cleaned = (mode or "").strip()
+        return (
+            (cleaned.split(":", 1)[1].strip() or "global")
+            if cleaned.lower().startswith("screen:")
+            else "global"
+        )
+
+    def declared_seconds_for(self, mode: _DeterministicEvalMode) -> float | None:
+        """Return declared wall-clock seconds for `mode`, if configured."""
+        rung = self.ladder.resolve_rung(mode)
+        return float(rung.declared_seconds) if rung and rung.declared_seconds is not None else None
+
+    def calibration_rungs_for_baseline(self) -> tuple[EvaluationRung, ...]:
+        """Return non-canonical rungs requiring a separate `#0` reference baseline calibration run."""
+        canon_cmds = {r.command for r in self.ladder.canonical_rungs()}
+        return tuple(
+            rung
+            for rung in self.ladder.non_canonical_rungs()
+            if rung.tier > 0
+            and not rung.derives_from_canonical
+            and not (
+                rung.command in canon_cmds
+                and rung.declared_seconds is None
+                and not _command_varies_by_rung(rung.command)
+            )
+        )
+
+    def all_commands(self) -> tuple[str, ...]:
+        """Return all distinct shell command templates across `ladder` and `precheck_command`."""
+        cmds = [r.command for r in self.ladder.rungs if r.command]
+        if self.precheck_command:
+            cmds.append(self.precheck_command)
+        return tuple(dict.fromkeys(cmds))
+
     def command_for(self, mode: _DeterministicEvalMode) -> str | None:
         """Return the configured shell command template for `mode`, or `None` if unconfigured."""
-        return self.screen_command if mode == "screen" else self.full_command
+        rung = self.ladder.resolve_rung(mode)
+        return rung.command if rung is not None else None
 
     def timeout_for(self, mode: _DeterministicEvalMode, *, inline: bool = False) -> float:
         """Return the bounded monotonic wall-clock timeout in seconds for `mode`."""
-        limit = float(
-            self.screen_timeout_seconds if mode == "screen" else self.full_timeout_seconds
+        rung = self.ladder.resolve_rung(mode)
+        limit = (
+            float(rung.timeout_seconds)
+            if rung is not None and rung.timeout_seconds is not None
+            else (7200.0 if self.is_canonical_mode(mode) else 300.0)
         )
         return min(limit, _MAX_INLINE_SCREEN_TIMEOUT_SECONDS) if inline else limit
 
@@ -497,6 +716,12 @@ async def run_candidate_wave_precheck(
         parent_workspace_path=parent_workspace_path,
         exploration_id=exploration_id,
         evaluation_mode=evaluation_mode,
+        rung_id=(
+            resolved_rung.rung_id
+            if (resolved_rung := contract.resolve_rung(evaluation_mode)) is not None
+            else evaluation_mode
+        ),
+        evaluation_scope=contract.scope_for(evaluation_mode),
         leased_units=(),
         resident_topology=resident_topology,
         topology_key=static_outcome.topology_key,
@@ -600,6 +825,8 @@ def render_contract_cleanup_command(
     expected_execution_mode: ExecutionMode | None = None,
     topology_key: str = "default",
     milestone_file: str = _DEFAULT_MILESTONES_RELPATH,
+    rung_id: str | None = None,
+    evaluation_scope: str = "global",
 ) -> str:
     """Render a contract `cleanup_command` template so persisted leases hold executable shell text."""
     cleaned = template.strip()
@@ -617,6 +844,8 @@ def render_contract_cleanup_command(
         parent_workspace_path=parent_workspace_path,
         exploration_id=exploration_id,
         evaluation_mode=evaluation_mode,
+        rung_id=rung_id or evaluation_mode,
+        evaluation_scope=evaluation_scope,
         leased_units=leased_units,
         resident_topology=resident_topology,
         expected_execution_mode=expected_execution_mode,
@@ -641,6 +870,8 @@ def _render_deterministic_command(
     resident_topology: str | None = None,
     expected_execution_mode: ExecutionMode | None = None,
     topology_key: str = "default",
+    rung_id: str | None = None,
+    evaluation_scope: str = "global",
 ) -> tuple[str, dict[str, str]]:
     """Substitute known placeholders safely and build the isolated `FRSI_*` environment mapping."""
     session_str = str(session_directory.resolve())
@@ -656,6 +887,8 @@ def _render_deterministic_command(
     resident_topo_str = (resident_topology or "").strip()
     expected_mode_str = expected_execution_mode or "cold_start"
     clean_topo_key = topology_key.strip() or "default"
+    clean_rung_id = (rung_id or evaluation_mode or "full").strip() or "full"
+    clean_scope = (evaluation_scope or "global").strip() or "global"
     units_csv = ",".join(str(u).strip() for u in leased_units if str(u).strip())
     unit_count_str = str(max(1, len(leased_units))) if leased_units else "0"
 
@@ -671,6 +904,8 @@ def _render_deterministic_command(
         "item_dir": item_str,
         "exploration_id": exploration_id,
         "evaluation_mode": evaluation_mode,
+        "rung_id": clean_rung_id,
+        "evaluation_scope": clean_scope,
         "session_dir": session_str,
         "shared_dir": shared_str,
         "units": units_csv,
@@ -708,6 +943,8 @@ def _render_deterministic_command(
         "FRSI_TOPOLOGY_KEY": clean_topo_key,
         "FRSI_EXPLORATION_ID": exploration_id,
         "FRSI_EVALUATION_MODE": evaluation_mode,
+        "FRSI_EVALUATION_RUNG": clean_rung_id,
+        "FRSI_EVALUATION_SCOPE": clean_scope,
         "FRSI_LEASED_UNITS": units_csv,
         "FRSI_UNIT_COUNT": unit_count_str,
     }
@@ -799,6 +1036,23 @@ def _verify_readonly_integrity_manifest(
     return None
 
 
+def _is_abs_posix_or_drive(norm_path: str) -> bool:
+    return norm_path.startswith("/") or (
+        len(norm_path) >= 2 and norm_path[0].isalpha() and norm_path[1] == ":"
+    )
+
+
+def _split_shared_tail(norm_path: str) -> tuple[str, str] | None:
+    trimmed = norm_path.rstrip("/")
+    if trimmed.endswith("/shared"):
+        return trimmed[: -len("/shared")], "shared"
+    if "/shared/" in trimmed:
+        prefix, tail = trimmed.rsplit("/shared/", 1)
+        clean_tail = tail.lstrip("/")
+        return prefix, (f"shared/{clean_tail}" if clean_tail else "shared")
+    return None
+
+
 def rebase_readonly_manifest_dict(
     raw_manifest: Mapping[str, object],
     session_root: Path,
@@ -807,71 +1061,51 @@ def rebase_readonly_manifest_dict(
     resolved_session = session_root.resolve()
     updated = dict(raw_manifest)
     changed = False
-    old_session_prefixes: set[str] = set()
-    known_in_session_rels: set[str] = set()
+    old_prefixes: set[str] = set()
+    known_rels: set[str] = set()
 
-    def _split_shared_tail(norm_path: str) -> tuple[str, str] | None:
-        trimmed = norm_path.rstrip("/")
-        if trimmed.endswith("/shared"):
-            return trimmed[: -len("/shared")], "shared"
-        if "/shared/" in trimmed:
-            prefix, tail = trimmed.rsplit("/shared/", 1)
-            clean_tail = tail.lstrip("/")
-            return prefix, (f"shared/{clean_tail}" if clean_tail else "shared")
-        return None
-
-    def _record_known_shared(raw_item: str) -> None:
-        norm_item = raw_item.strip().replace("\\", "/")
-        if not norm_item:
+    def _seed_shared(raw_item: str) -> None:
+        norm = raw_item.strip().replace("\\", "/")
+        if not norm:
             return
-        if not (
-            norm_item.startswith("/")
-            or (len(norm_item) >= 2 and norm_item[0].isalpha() and norm_item[1] == ":")
-        ):
-            rel_clean = norm_item.rstrip("/")
-            if rel_clean == "shared" or rel_clean.startswith("shared/"):
-                known_in_session_rels.add(rel_clean)
-            return
-        if (split_pair := _split_shared_tail(norm_item)) is not None:
-            prefix, rel_target = split_pair
-            if prefix:
-                old_session_prefixes.add(prefix)
-            known_in_session_rels.add(rel_target)
+        if not _is_abs_posix_or_drive(norm):
+            rel = norm.rstrip("/")
+            if rel == "shared" or rel.startswith("shared/"):
+                known_rels.add(rel)
+        elif (pair := _split_shared_tail(norm)) is not None:
+            if pair[0]:
+                old_prefixes.add(pair[0])
+            known_rels.add(pair[1])
 
     if isinstance(raw_locked := updated.get("locked_shared_dirs"), list):
         for item in raw_locked:
             if isinstance(item, str):
-                _record_known_shared(item)
-    if isinstance(raw_entries_scan := updated.get("entries"), list):
-        for entry in raw_entries_scan:
+                _seed_shared(item)
+    if isinstance(raw_entries := updated.get("entries"), list):
+        for entry in raw_entries:
             if (
                 isinstance(entry, Mapping)
-                and bool(entry.get("in_session_shared"))
+                and entry.get("in_session_shared")
                 and isinstance(entry.get("path"), str)
             ):
-                _record_known_shared(str(entry["path"]))
+                _seed_shared(str(entry["path"]))
 
     def _rebase_one(raw_path: str, *, force_shared: bool = False) -> str:
         cleaned = raw_path.strip()
         norm = cleaned.replace("\\", "/")
-        if not cleaned or not (
-            norm.startswith("/") or (len(norm) >= 2 and norm[0].isalpha() and norm[1] == ":")
-        ):
+        if not cleaned or not _is_abs_posix_or_drive(norm):
             return norm or raw_path
         cand = Path(cleaned)
         with suppress(OSError):
             resolved = cand.resolve()
             if resolved.is_relative_to(resolved_session):
                 return resolved.relative_to(resolved_session).as_posix()
-        if (split_pair := _split_shared_tail(norm)) is not None:
-            prefix, target_rel = split_pair
-            matches_known_session_shared = (bool(prefix) and prefix in old_session_prefixes) or any(
-                rel == target_rel or rel.startswith(f"{target_rel}/")
-                for rel in known_in_session_rels
-            )
+        if (pair := _split_shared_tail(norm)) is not None:
+            prefix, target_rel = pair
             if (
                 force_shared
-                or matches_known_session_shared
+                or (bool(prefix) and prefix in old_prefixes)
+                or any(r == target_rel or r.startswith(f"{target_rel}/") for r in known_rels)
                 or ((resolved_session / target_rel).exists() and not cand.exists())
             ):
                 return target_rel
@@ -880,29 +1114,25 @@ def rebase_readonly_manifest_dict(
     for key in ("declared_roots", "locked_shared_dirs"):
         if isinstance(raw_list := updated.get(key), list):
             new_list = [
-                _rebase_one(item, force_shared=(key == "locked_shared_dirs"))
-                if isinstance(item, str)
-                else item
-                for item in raw_list
+                _rebase_one(it, force_shared=(key == "locked_shared_dirs"))
+                if isinstance(it, str)
+                else it
+                for it in raw_list
             ]
             if new_list != raw_list:
                 updated[key] = new_list
                 changed = True
 
     if isinstance(raw_entries := updated.get("entries"), list):
-        new_entries: list[object] = []
-        entries_changed = False
-        for entry in raw_entries:
-            if isinstance(entry, Mapping) and isinstance(entry.get("path"), str):
-                new_p = _rebase_one(
-                    str(entry["path"]), force_shared=bool(entry.get("in_session_shared"))
-                )
-                if new_p != entry["path"]:
-                    new_entries.append({**entry, "path": new_p})
-                    entries_changed = True
-                    continue
-            new_entries.append(entry)
-        if entries_changed:
+        new_entries = [
+            {**e, "path": new_p}
+            if isinstance(e, Mapping)
+            and isinstance(e.get("path"), str)
+            and (new_p := _rebase_one(str(e["path"]), force_shared=bool(e.get("in_session_shared")))) != e["path"]
+            else e
+            for e in raw_entries
+        ]
+        if new_entries != raw_entries:
             updated["entries"] = new_entries
             changed = True
     return updated, changed
@@ -1125,6 +1355,11 @@ async def execute_deterministic_evaluation(
     log_path = (item_directory / DETERMINISTIC_EVAL_LOG_RELPATH).resolve()
     run_tmp_dir = (runtime_directory / "eval_tmp" / f"eval-{exploration_id}").resolve()
 
+    resolved_rung = contract.resolve_rung(evaluation_mode)
+    effective_rung_id = resolved_rung.rung_id if resolved_rung is not None else evaluation_mode
+    effective_scope = contract.scope_for(evaluation_mode)
+    is_canonical_rung = contract.is_canonical_mode(evaluation_mode)
+
     def _render(tmpl: str) -> tuple[str, dict[str, str]]:
         return _render_deterministic_command(
             tmpl,
@@ -1138,6 +1373,8 @@ async def execute_deterministic_evaluation(
             parent_workspace_path=parent_workspace_path,
             exploration_id=exploration_id,
             evaluation_mode=evaluation_mode,
+            rung_id=effective_rung_id,
+            evaluation_scope=effective_scope,
             leased_units=leased_units,
             resident_topology=resident_topology,
             expected_execution_mode=planned_execution_mode,
@@ -1213,7 +1450,7 @@ async def execute_deterministic_evaluation(
                 on_cleanup_result(ok, detail, rendered_cleanup)
 
     def _is_running() -> bool:
-        return (not wait_task.done()) if wait_task is not None else _is_os_pid_alive(reattach_pid)
+        return (not wait_task.done()) if wait_task is not None else is_pid_alive(reattach_pid)
 
     async def _terminate_target() -> None:
         nonlocal target_terminated
@@ -1224,7 +1461,7 @@ async def execute_deterministic_evaluation(
                 with suppress(BaseException):
                     await wait_task
         elif reattach_pid is not None:
-            await asyncio.to_thread(_terminate_detached_pid_group, reattach_pid)
+            await terminate_local_pid_tree(reattach_pid, grace_seconds=0.8)
 
     try:
         while _is_running():
@@ -1244,7 +1481,7 @@ async def execute_deterministic_evaluation(
                     break
             else:
                 await asyncio.sleep(min(0.5, remaining))
-                if not _is_os_pid_alive(reattach_pid):
+                if not is_pid_alive(reattach_pid):
                     break
 
             milestone_offset, stop_note = await asyncio.to_thread(
@@ -1253,6 +1490,9 @@ async def execute_deterministic_evaluation(
                 milestone_offset,
                 collected_milestones,
                 evaluation_mode=evaluation_mode,
+                is_canonical_rung=is_canonical_rung,
+                rung_id=effective_rung_id,
+                evaluation_scope=effective_scope,
                 exploration_id=exploration_id,
                 max_regression_pct=contract.early_stop_max_regression_pct,
                 ancestor_baselines=baselines,
@@ -1287,6 +1527,9 @@ async def execute_deterministic_evaluation(
                 milestone_offset,
                 collected_milestones,
                 evaluation_mode=evaluation_mode,
+                is_canonical_rung=is_canonical_rung,
+                rung_id=effective_rung_id,
+                evaluation_scope=effective_scope,
                 exploration_id=exploration_id,
                 max_regression_pct=contract.early_stop_max_regression_pct,
                 ancestor_baselines=baselines,
@@ -1338,7 +1581,7 @@ async def execute_deterministic_evaluation(
 
     except asyncio.CancelledError:
         still_alive = (proc is not None and proc.returncode is None) or (
-            proc is None and _is_os_pid_alive(reattach_pid)
+            proc is None and is_pid_alive(reattach_pid)
         )
         preserve_live_proc = bool(
             not inline
@@ -1479,6 +1722,9 @@ async def execute_deterministic_evaluation(
             report_json_path=report_json_path,
             exploration_id=exploration_id,
             evaluation_mode=evaluation_mode,
+            is_canonical_rung=is_canonical_rung,
+            rung_id=effective_rung_id,
+            evaluation_scope=effective_scope,
             executed_command=rendered_cmd,
             default_execution_mode=planned_execution_mode,
             wall_seconds=wall_seconds,
@@ -1550,40 +1796,6 @@ def _is_non_destructive_candidate_bounce(
             ):
                 return not bool(obj.get("resident_service_stopped", False))
     return exit_code == _CANDIDATE_BOUNCE_EXIT_CODE
-
-
-def _is_os_pid_alive(pid: int | None) -> bool:
-    if pid is None or isinstance(pid, bool) or pid <= 0:
-        return False
-    with suppress(OSError, ValueError, OverflowError):
-        return psutil.pid_exists(pid)
-    return False
-
-
-def _terminate_detached_pid_group(pid: int) -> None:
-    host_pid = os.getpid()
-    if pid <= 0 or pid == host_pid or not _is_os_pid_alive(pid):
-        return
-    children: list[psutil.Process] = []
-    root: psutil.Process | None = None
-    with suppress(psutil.Error, OSError):
-        root = psutil.Process(pid)
-        children = [c for c in root.children(recursive=True) if c.pid != host_pid]
-    safe_pgid = False
-    if sys.platform != "win32":
-        with suppress(OSError):
-            safe_pgid = os.getpgid(pid) == pid and os.getpgid(pid) != os.getpgid(host_pid)
-    for sig in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
-        if sys.platform != "win32":
-            with suppress(OSError):
-                (os.killpg if safe_pgid else os.kill)(pid, sig)
-        for proc_item in (*children, *([root] if root is not None else [])):
-            with suppress(psutil.Error, OSError):
-                proc_item.terminate() if sig == signal.SIGTERM else proc_item.kill()
-        with suppress(psutil.Error, OSError):
-            psutil.wait_procs([*children, *([root] if root is not None else [])], timeout=0.8)
-        if not _is_os_pid_alive(pid):
-            return
 
 
 def _matches_any_glob(rel_posix: str, patterns: Sequence[str]) -> bool:
@@ -1827,21 +2039,18 @@ def _resolve_manifest_path(
 ) -> Path:
     cleaned = raw_path.strip()
     norm = cleaned.replace("\\", "/")
-    if not (norm.startswith("/") or (len(norm) >= 2 and norm[0].isalpha() and norm[1] == ":")):
+    if not _is_abs_posix_or_drive(norm):
         return session_root / norm
     cand = Path(cleaned)
-    if "/shared/" in norm:
+    if (pair := _split_shared_tail(norm)) is not None:
+        rebased = session_root / pair[1]
         if in_session_shared:
             with suppress(OSError):
                 if cand.exists() and cand.resolve().is_relative_to(session_root):
                     return cand
-            tail = norm.rsplit("/shared/", 1)[1].lstrip("/")
-            return (session_root / "shared" / tail) if tail else (session_root / "shared")
-        if not cand.exists():
-            tail = norm.rsplit("/shared/", 1)[1].lstrip("/")
-            rebased = (session_root / "shared" / tail) if tail else (session_root / "shared")
-            if rebased.exists():
-                return rebased
+            return rebased
+        if not cand.exists() and rebased.exists():
+            return rebased
     return cand
 
 
@@ -1918,7 +2127,7 @@ def _collect_contract_readonly_roots(
         p = Path(expanded_entry).expanduser()
         _add(p if p.is_absolute() else (session_root / p), explicit=True)
 
-    for cmd in (contract.screen_command, contract.full_command, contract.precheck_command):
+    for cmd in contract.all_commands():
         if not cmd:
             continue
         for match in _SHARED_SCRIPT_REF_RE.finditer(cmd):
@@ -2039,6 +2248,9 @@ def _poll_milestones_file(
     collected: dict[tuple[str, str], ExperimentMetricResult],
     *,
     evaluation_mode: _DeterministicEvalMode,
+    is_canonical_rung: bool = False,
+    rung_id: str | None = None,
+    evaluation_scope: str = "global",
     exploration_id: str,
     max_regression_pct: float | None,
     ancestor_baselines: Mapping[tuple[str, str, str], tuple[ParentMetricValue, ...]],
@@ -2076,6 +2288,9 @@ def _poll_milestones_file(
                 _normalize_raw_measurement_dict(
                     m_obj,
                     evaluation_mode=evaluation_mode,
+                    is_canonical_rung=is_canonical_rung,
+                    rung_id=rung_id,
+                    evaluation_scope=evaluation_scope,
                     exploration_id=exploration_id,
                     ancestor_baselines=ancestor_baselines,
                 )
@@ -2116,16 +2331,26 @@ def _normalize_raw_measurement_dict(
     raw: Mapping[str, object],
     *,
     evaluation_mode: _DeterministicEvalMode,
+    is_canonical_rung: bool = False,
+    rung_id: str | None = None,
+    evaluation_scope: str = "global",
     exploration_id: str,
     ancestor_baselines: Mapping[tuple[str, str, str], tuple[ParentMetricValue, ...]],
 ) -> dict[str, object]:
     row = dict(raw)
     if (
-        evaluation_mode == "screen"
+        not is_canonical_rung
+        and evaluation_mode not in ("full", "canonical")
         and exploration_id != BASELINE_ID
         and row.get("status") == "valid"
     ):
         row["status"] = "reference"
+    clean_rung = (rung_id or "").strip()
+    if clean_rung and clean_rung not in ("full", "canonical") and not row.get("rung_id"):
+        row["rung_id"] = clean_rung
+    clean_scope = (evaluation_scope or "").strip()
+    if clean_scope and clean_scope.lower() != "global" and not row.get("scope"):
+        row["scope"] = clean_scope
     if not row.get("parents") and exploration_id != BASELINE_ID:
         key = (
             str(row.get("condition") or "").strip(),
@@ -2192,6 +2417,9 @@ def _normalize_and_validate_report_file(
     report_json_path: Path,
     exploration_id: str,
     evaluation_mode: _DeterministicEvalMode,
+    is_canonical_rung: bool = False,
+    rung_id: str | None = None,
+    evaluation_scope: str = "global",
     executed_command: str,
     default_execution_mode: ExecutionMode,
     wall_seconds: float,
@@ -2260,6 +2488,9 @@ def _normalize_and_validate_report_file(
             _normalize_raw_measurement_dict(
                 r,
                 evaluation_mode=evaluation_mode,
+                is_canonical_rung=is_canonical_rung,
+                rung_id=rung_id,
+                evaluation_scope=evaluation_scope,
                 exploration_id=exploration_id,
                 ancestor_baselines=ancestor_baselines,
             )

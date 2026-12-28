@@ -67,6 +67,7 @@ __all__ = [
     "cleanup_deleted_session_git_refs",
     "clone_git_workspace_from_bundle",
     "collect_existing_checkouts",
+    "collect_validated_extra_paths",
     "commit_workspace_snapshot_ref",
     "compute_refs_digest",
     "ensure_session_snapshot_namespace",
@@ -1883,6 +1884,7 @@ def collect_validated_extra_paths(
     base_env: Mapping[str, str],
     max_untracked_file_bytes: int,
     max_untracked_total_bytes: int,
+    skip_oversized: bool = False,
 ) -> SnapshotWorktreeInspection:
     """Collect sorted non-ignored untracked and staged-new paths enforcing symlink and byte caps."""
     selected: list[str] = []
@@ -1895,16 +1897,16 @@ def collect_validated_extra_paths(
             return None
         decoded = raw_entry.decode("utf-8", errors="surrogateescape")
         if decoded.endswith("/"):
-            return f"nested directory or git repository `{decoded}`"
+            return None if skip_oversized else f"nested directory or git repository `{decoded}`"
         rel_posix = Path(decoded).as_posix()
         if rel_posix in seen or is_ignored_fingerprint_rel_path(rel_posix, untracked=untracked):
             return None
         candidate = safe_checkout_entry(resolved, rel_posix)
         if candidate is None:
-            return f"unsafe checkout entry `{rel_posix}`"
+            return None if skip_oversized else f"unsafe checkout entry `{rel_posix}`"
         if candidate.is_symlink():
             if not is_safe_snapshot_symlink(resolved, candidate):
-                return f"escaping or absolute symlink `{rel_posix}`"
+                return None if skip_oversized else f"escaping or absolute symlink `{rel_posix}`"
             seen.add(rel_posix)
             selected.append(rel_posix)
             return None
@@ -1913,18 +1915,23 @@ def collect_validated_extra_paths(
         try:
             file_size = candidate.stat().st_size
         except OSError as error:
-            return f"unreadable file `{rel_posix}`: {error}"
+            return None if skip_oversized else f"unreadable file `{rel_posix}`: {error}"
         if file_size > max_untracked_file_bytes:
+            if skip_oversized:
+                return None
             return (
                 f"untracked or staged file `{rel_posix}` ({file_size} bytes) exceeds "
                 f"max_untracked_file_bytes ({max_untracked_file_bytes})"
             )
-        total_extra_bytes += file_size
-        if total_extra_bytes > max_untracked_total_bytes:
+        if total_extra_bytes + file_size > max_untracked_total_bytes:
+            if skip_oversized:
+                return None
+            total_extra_bytes += file_size
             return (
                 f"total untracked/staged bytes ({total_extra_bytes}) exceed "
                 f"max_untracked_total_bytes ({max_untracked_total_bytes})"
             )
+        total_extra_bytes += file_size
         seen.add(rel_posix)
         selected.append(rel_posix)
         return None
@@ -1935,7 +1942,7 @@ def collect_validated_extra_paths(
             ["ls-files", "--others", "--exclude-standard", "-z"],
             env=base_env,
             timeout=30,
-            check=True,
+            check=not skip_oversized,
             binary=True,
         )
     except (OSError, subprocess.SubprocessError) as error:
@@ -1943,9 +1950,10 @@ def collect_validated_extra_paths(
             extra_paths=(), rejection_reason=f"git ls-files failed: {error}"
         )
 
-    for raw_entry in untracked_proc.stdout.split(b"\x00"):
-        if (reason := register_extra(raw_entry, untracked=True)) is not None:
-            return SnapshotWorktreeInspection(extra_paths=(), rejection_reason=reason)
+    if untracked_proc.returncode == 0 and untracked_proc.stdout:
+        for raw_entry in untracked_proc.stdout.split(b"\x00"):
+            if (reason := register_extra(raw_entry, untracked=True)) is not None:
+                return SnapshotWorktreeInspection(extra_paths=(), rejection_reason=reason)
 
     staged_args = (
         ["diff", "--cached", "--name-only", "--diff-filter=ACR", "-z"]

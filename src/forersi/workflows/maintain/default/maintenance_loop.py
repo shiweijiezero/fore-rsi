@@ -196,7 +196,6 @@ async def run_maintenance_subflow(
                 workspace_id=workspace_id,
                 maintainer=maintainer,
             )
-            maintainer.note_unit_settled_in_window()
             completed_turn = True
         except AgentKickedTurnError:
             workflow.mark_prenode_cycle_settled()
@@ -555,8 +554,6 @@ async def run_maintainer_graph_cycle(
                             for s in latest_planned
                             if s.slice_id not in workflow.checkpoint.completed_slice_ids
                         ]
-                        if execution.completed_slice_ids:
-                            maintainer.note_unit_settled_in_window()
                         rotation_reason = check_boundary_rotation_due(
                             maintainer,
                             at_node_boundary=True,

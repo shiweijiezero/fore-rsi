@@ -1902,12 +1902,26 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "explorers",
             "3",
             "explorer-9",
-            "running",
+            "waiting",
             false,
         );
         inner_member
             .tokens
             .push(("forersi_inner_session".into(), "inner-live".into()));
+        inner_member
+            .tokens
+            .push(("forersi_wait_target".into(), "eval:#12".into()));
+        let mut old_retired_6 = make_member(
+            "pane_old_exp_6",
+            "explorers",
+            "3",
+            "explorer-6",
+            "retired",
+            false,
+        );
+        old_retired_6
+            .tokens
+            .push(("forersi_inner_session".into(), "inner-old".into()));
         let mut old_member = make_member(
             "pane_old_exp",
             "explorers",
@@ -1919,6 +1933,9 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         old_member
             .tokens
             .push(("forersi_inner_session".into(), "inner-old".into()));
+        old_member
+            .tokens
+            .push(("forersi_tool_calls".into(), "12".into()));
         let mut old_member_8 = make_member(
             "pane_old_exp_8",
             "explorers",
@@ -1941,7 +1958,47 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         old_member_7_2
             .tokens
             .push(("forersi_inner_session".into(), "inner-old".into()));
+        old_member_7_2
+            .tokens
+            .push(("forersi_tool_calls".into(), "5".into()));
+        let mut top_wd_1 = make_member(
+            "pane_wd_1",
+            "watchdogs",
+            "1",
+            "watchdog-1",
+            "retired",
+            false,
+        );
+        top_wd_1
+            .tokens
+            .push(("forersi_tool_calls".into(), "9".into()));
+        let mut top_wd_2 = make_member(
+            "pane_wd_2",
+            "watchdogs",
+            "1",
+            "watchdog-1-2",
+            "retired",
+            false,
+        );
+        top_wd_2
+            .tokens
+            .push(("forersi_tool_calls".into(), "6".into()));
+        let mut top_wd_3 = make_member(
+            "pane_wd_3",
+            "watchdogs",
+            "1",
+            "watchdog-1-3",
+            "sleeping",
+            false,
+        );
+        top_wd_3
+            .tokens
+            .push(("forersi_tool_calls".into(), "7".into()));
+        rsi_snap.panes.push(top_wd_1);
+        rsi_snap.panes.push(top_wd_2);
+        rsi_snap.panes.push(top_wd_3);
         rsi_snap.panes.push(inner_member);
+        rsi_snap.panes.push(old_retired_6);
         rsi_snap.panes.push(old_member);
         rsi_snap.panes.push(old_member_8);
         rsi_snap.panes.push(old_member_7_2);
@@ -1953,11 +2010,22 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let rsi_rows = rendered_lines(&rsi_frame);
         let rsi_text = rsi_rows.join("\n");
         assert!(rsi_text.contains("子会话"), "{rsi_text}");
+        assert!(
+            member_row(&rsi_rows, "watchdog-1 22", "休眠中")
+                .or_else(|| member_row(&rsi_rows, "watchdog-1 22", "休眠"))
+                .is_some(),
+            "expected top-level watchdog-1..3 folded with 22 accumulated steps:\n{rsi_text}"
+        );
+        assert!(
+            !rsi_text.contains("watchdog-1-2") && !rsi_text.contains("watchdog-1-3"),
+            "{rsi_text}"
+        );
         assert!(rsi_text.contains("▾ ● inner-live"), "{rsi_text}");
         assert!(rsi_text.contains("#1"), "{rsi_text}");
         assert!(
-            member_row(&rsi_rows, "explorer-9", "运行中")
-                .or_else(|| member_row(&rsi_rows, "explorer-9", "运行"))
+            member_row(&rsi_rows, "explorer-9", "等 #12 评测")
+                .or_else(|| member_row(&rsi_rows, "explorer-9", "等#12评测"))
+                .or_else(|| member_row(&rsi_rows, "explorer-9", "等#12测"))
                 .is_some(),
             "{rsi_text}"
         );
@@ -2014,20 +2082,26 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .frame;
         let expanded_old_rows = rendered_lines(&expanded_old_frame);
         let expanded_old_text = expanded_old_rows.join("\n");
-        let (pos_7, x_7) = member_row(&expanded_old_rows, "explorer-7", "已退役")
-            .or_else(|| member_row(&expanded_old_rows, "explorer-7", "退役"))
-            .expect("explorer-7 retired row");
-        let (pos_7_2, x_7_2) = member_row(&expanded_old_rows, "explorer-7-2", "已暂停")
-            .or_else(|| member_row(&expanded_old_rows, "explorer-7-2", "暂停"))
-            .expect("explorer-7-2 successor row");
+        let (pos_6, x_6) = member_row(&expanded_old_rows, "explorer-6", "已换班")
+            .or_else(|| member_row(&expanded_old_rows, "explorer-6", "换班"))
+            .expect("explorer-6 rotated row");
+        let (pos_7, x_7) = member_row(&expanded_old_rows, "explor…-7 17", "暂停")
+            .or_else(|| member_row(&expanded_old_rows, "explo…-7 17", "暂停"))
+            .or_else(|| member_row(&expanded_old_rows, "explorer-7 17", "已暂停"))
+            .or_else(|| member_row(&expanded_old_rows, "explorer-7 17", "暂停"))
+            .unwrap_or_else(|| panic!("expected folded explorer-7 17 row:\n{expanded_old_text}"));
+        assert!(
+            !expanded_old_text.contains("explorer-7-2"),
+            "expected explorer-7-2 folded into canonical explorer-7:\n{expanded_old_text}"
+        );
         let (pos_8, x_8) = member_row(&expanded_old_rows, "explorer-8", "额度耗尽")
             .or_else(|| member_row(&expanded_old_rows, "explorer-8", "缺额度"))
             .expect("explorer-8 quota_exhausted row");
         assert!(
-            pos_7 < pos_7_2 && pos_7_2 < pos_8,
-            "expected explorer-7-2 directly below explorer-7 and above explorer-8:\n{expanded_old_text}"
+            pos_6 < pos_7 && pos_7 < pos_8,
+            "expected explorer-7 directly below explorer-6 and above explorer-8:\n{expanded_old_text}"
         );
-        assert!(x_7 == x_7_2 && x_7_2 == x_8, "{expanded_old_text}");
+        assert!(x_6 == x_7 && x_7 == x_8, "{expanded_old_text}");
 
         // Clicking the top outer `◈ 工作进展` writes `root\n` and restores top `◉ 工作进展`.
         let root_switch = state

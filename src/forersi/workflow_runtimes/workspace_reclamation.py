@@ -80,10 +80,13 @@ __all__ = [
     "DEFAULT_RECENT_MATURE_WORKSPACE_RETENTION",
     "WorkspaceReplacement",
     "archive_pool_item_workspace",
+    "promote_provisioned_workspace",
     "provision_workspace_from_parent",
     "reclaim_retired_workspaces",
+    "register_active_switch_temp_path",
     "resolve_live_item_checkout",
     "resolve_parent_checkout_source",
+    "unregister_active_switch_temp_path",
 ]
 
 DEFAULT_RECENT_MATURE_WORKSPACE_RETENTION = 8
@@ -1266,14 +1269,35 @@ def claim_checkout_for_reclamation(target: Path) -> Generator[bool]:
                 RECLAIMING_CHECKOUT_PATHS.discard(resolved)
 
 
+def promote_provisioned_workspace(source_workspace: Path, dest_workspace: Path) -> bool:
+    """Atomically promote a pre-provisioned scratch CoW checkout or Git worktree to `dest_workspace`."""
+    resolved_src = source_workspace.resolve()
+    resolved_dst = dest_workspace.resolve()
+    if not resolved_src.is_dir() or resolved_dst.exists():
+        return False
+    resolved_dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if (resolved_src / ".git").is_file():
+        common_dir = resolve_git_common_dir(resolved_src)
+        if common_dir is None:
+            return False
+        return move_git_worktree(common_dir, resolved_src, resolved_dst)
+    try:
+        replace_path(resolved_src, resolved_dst)
+        return True
+    except OSError:
+        return False
+
+
 def sweep_orphaned_switch_temp_dirs(workspaces_root: Path) -> set[Path]:
-    """Remove crashed `.switch-backup-*` / `.switch-admin-*` dirs not owned by an active switch."""
+    """Remove crashed `.switch-backup-*`, `.switch-admin-*`, or unowned `.select-slot-*` dirs."""
     affected_common_dirs: set[Path] = set()
     with suppress(OSError), os.scandir(workspaces_root) as entries:
         for entry in entries:
             name = entry.name
             if not name.startswith(".") or (
-                ".switch-backup-" not in name and ".switch-admin-" not in name
+                ".switch-backup-" not in name
+                and ".switch-admin-" not in name
+                and not name.startswith(".select-slot-")
             ):
                 continue
             candidate = Path(entry.path)

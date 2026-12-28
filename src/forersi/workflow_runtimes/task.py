@@ -419,7 +419,7 @@ class Task:
         publish_task() [revision 1 starts monotonic clock]
             --> wait_for_revision() wakes workflow & revision-relay listeners
             --> publish_task() [revision N updates goal/quotas/budgets without resetting usage or clock]
-            --> confirm_stop_condition() OR deadline/token_budget/cost_budget reached
+            --> operator/closeout stop OR deadline/token_budget/cost_budget reached
                 --> record_stop() (`runtime/task/stop.json`)
             --> close_submissions() --> all `wait_for_revision()` / `wait_for_stop()` callers settle
     """
@@ -665,29 +665,6 @@ class Task:
             except TimeoutError:
                 pass  # Re-evaluate `stop_decision` against the latest revision's deadline.
         return stop if not self.submissions_closed else self.stop_decision
-
-    def confirm_stop_condition(self, revision: TaskRevision, condition: str, reason: str) -> bool:
-        """Latch a Checker-verified stop condition if `revision` is still current and not yet stopped.
-
-        Called by `CheckerAgent.apply_task_stop` after the reviewing branch writes its
-        item outcome to `ExplorationPool`. Returns True iff this call latched the stop.
-        """
-        if (
-            self.should_stop
-            or revision is not self.current_task
-            or condition not in revision.task_submission.constraints.stop_conditions
-            or not reason.strip()
-        ):
-            return False
-        self.record_stop(
-            TaskStop(
-                "condition",
-                f"Confirmed task stop condition: {condition}",
-                revision.revision_number,
-                reason,
-            )
-        )
-        return True
 
     def record_operator_stop(self, reason: str) -> TaskStop:
         """Latch an explicit user-requested whole-task stop routed via the Coordinator or UI `Terminate`."""

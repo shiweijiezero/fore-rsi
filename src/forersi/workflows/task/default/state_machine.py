@@ -279,6 +279,8 @@ class ExplorerSlot:
     study_mode: TargetProfileStudyMode | None = None
     active_item_id: str | None = None
     continuation_parent_id: str | None = None
+    scratch_workspace_path: str | None = None
+    scratch_parent_id: str | None = None
     suggested_direction: str | None = None
     feedback: str | None = None
     prose_fix_used: bool = False

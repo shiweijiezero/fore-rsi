@@ -20,7 +20,7 @@ import threading
 import time
 import tomllib
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
@@ -648,150 +648,129 @@ _PI_CONFIG_CACHE: OrderedDict[
 ] = OrderedDict()
 
 
+def _read_stat_cached_config[ValueT](
+    path: Path,
+    cache: OrderedDict[Path, tuple[tuple[int, int], ValueT]],
+    default: ValueT,
+    parse_fn: Callable[[Path], ValueT],
+) -> ValueT:
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+    except OSError:
+        return default
+    sig = (st.st_mtime_ns, st.st_size)
+    with _ENDPOINT_CONFIG_CACHE_LOCK:
+        cached = cache.get(resolved)
+        if cached is not None and cached[0] == sig:
+            cache.move_to_end(resolved)
+            return cached[1]
+    result = parse_fn(resolved)
+    with _ENDPOINT_CONFIG_CACHE_LOCK:
+        cache[resolved] = (sig, result)
+        cache.move_to_end(resolved)
+        while len(cache) > 64:
+            cache.popitem(last=False)
+    return result
+
+
 def _read_cached_codex_toml_hints(
     config_toml: Path,
 ) -> tuple[str | None, str | None, str | None]:
     """Return `(provider_name, base_url, cache_retention)` from Codex `config.toml`."""
-    try:
-        resolved = config_toml.resolve()
-        st = resolved.stat()
-    except OSError:
-        return None, None, None
-    sig = (st.st_mtime_ns, st.st_size)
-    with _ENDPOINT_CONFIG_CACHE_LOCK:
-        cached = _CODEX_TOML_CACHE.get(resolved)
-        if cached is not None and cached[0] == sig:
-            _CODEX_TOML_CACHE.move_to_end(resolved)
-            return cached[1]
 
-    prov_name: str | None = None
-    base_url: str | None = None
-    retention: str | None = None
-    with suppress(OSError, UnicodeError, tomllib.TOMLDecodeError):
-        parsed = tomllib.loads(resolved.read_text(encoding="utf-8"))
-        raw_top_url = str(parsed.get("openai_base_url") or parsed.get("base_url") or "").strip()
-        if raw_top_url:
-            base_url = raw_top_url
-        raw_ret = str(parsed.get("prompt_cache_retention") or "").strip()
-        if raw_ret:
-            retention = raw_ret.lower()
-        raw_prov = str(parsed.get("model_provider") or "").strip()
-        if raw_prov:
-            prov_name = raw_prov.lower()
-            provs = parsed.get("model_providers")
-            if isinstance(provs, Mapping):
-                prov_cfg = provs.get(raw_prov) or provs.get(prov_name)
+    def _parse(resolved: Path) -> tuple[str | None, str | None, str | None]:
+        prov_name: str | None = None
+        base_url: str | None = None
+        retention: str | None = None
+        with suppress(OSError, UnicodeError, tomllib.TOMLDecodeError):
+            parsed = tomllib.loads(resolved.read_text(encoding="utf-8"))
+            if raw_top := str(
+                parsed.get("openai_base_url") or parsed.get("base_url") or ""
+            ).strip():
+                base_url = raw_top
+            if raw_ret := str(parsed.get("prompt_cache_retention") or "").strip():
+                retention = raw_ret.lower()
+            if raw_prov := str(parsed.get("model_provider") or "").strip():
+                prov_name = raw_prov.lower()
+                provs = parsed.get("model_providers")
+                prov_cfg = (
+                    (provs.get(raw_prov) or provs.get(prov_name))
+                    if isinstance(provs, Mapping)
+                    else None
+                )
                 if isinstance(prov_cfg, Mapping):
-                    prov_url = str(
+                    if prov_url := str(
                         prov_cfg.get("base_url") or prov_cfg.get("baseUrl") or ""
-                    ).strip()
-                    if prov_url:
+                    ).strip():
                         base_url = prov_url
-                    if not retention:
-                        prov_ret = str(prov_cfg.get("prompt_cache_retention") or "").strip()
-                        if prov_ret:
-                            retention = prov_ret.lower()
+                    if not retention and (
+                        prov_ret := str(prov_cfg.get("prompt_cache_retention") or "").strip()
+                    ):
+                        retention = prov_ret.lower()
+        return (prov_name, base_url, retention)
 
-    result = (prov_name, base_url, retention)
-    with _ENDPOINT_CONFIG_CACHE_LOCK:
-        _CODEX_TOML_CACHE[resolved] = (sig, result)
-        _CODEX_TOML_CACHE.move_to_end(resolved)
-        while len(_CODEX_TOML_CACHE) > 64:
-            _CODEX_TOML_CACHE.popitem(last=False)
-    return result
+    return _read_stat_cached_config(config_toml, _CODEX_TOML_CACHE, (None, None, None), _parse)
 
 
 def _read_cached_claude_settings_hints(
     settings_json: Path,
 ) -> tuple[str | None, str | None]:
     """Return `(base_url, cache_ttl)` from Claude Code `settings.json`."""
-    try:
-        resolved = settings_json.resolve()
-        st = resolved.stat()
-    except OSError:
-        return None, None
-    sig = (st.st_mtime_ns, st.st_size)
-    with _ENDPOINT_CONFIG_CACHE_LOCK:
-        cached = _CLAUDE_SETTINGS_CACHE.get(resolved)
-        if cached is not None and cached[0] == sig:
-            _CLAUDE_SETTINGS_CACHE.move_to_end(resolved)
-            return cached[1]
 
-    base_url: str | None = None
-    cache_ttl: str | None = None
-    with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
-        parsed = json.loads(resolved.read_text(encoding="utf-8"))
-        if isinstance(parsed, Mapping):
-            raw_env = parsed.get("env")
-            cfg_env = raw_env if isinstance(raw_env, Mapping) else {}
-            raw_url = str(
-                cfg_env.get("ANTHROPIC_BASE_URL")
-                or parsed.get("apiBaseUrl")
-                or parsed.get("baseUrl")
-                or ""
-            ).strip()
-            if raw_url:
-                base_url = raw_url
-            raw_ttl = str(
-                cfg_env.get("ANTHROPIC_CACHE_TTL")
-                or cfg_env.get("CLAUDE_CODE_CACHE_TTL")
-                or cfg_env.get("FORERSI_ANTHROPIC_CACHE_TTL")
-                or ""
-            ).strip()
-            if raw_ttl:
-                cache_ttl = raw_ttl.lower()
+    def _parse(resolved: Path) -> tuple[str | None, str | None]:
+        base_url: str | None = None
+        cache_ttl: str | None = None
+        with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+            parsed = json.loads(resolved.read_text(encoding="utf-8"))
+            if isinstance(parsed, Mapping):
+                cfg_env = raw_env if isinstance(raw_env := parsed.get("env"), Mapping) else {}
+                if raw_url := str(
+                    cfg_env.get("ANTHROPIC_BASE_URL")
+                    or parsed.get("apiBaseUrl")
+                    or parsed.get("baseUrl")
+                    or ""
+                ).strip():
+                    base_url = raw_url
+                if raw_ttl := str(
+                    cfg_env.get("ANTHROPIC_CACHE_TTL")
+                    or cfg_env.get("CLAUDE_CODE_CACHE_TTL")
+                    or cfg_env.get("FORERSI_ANTHROPIC_CACHE_TTL")
+                    or ""
+                ).strip():
+                    cache_ttl = raw_ttl.lower()
+        return (base_url, cache_ttl)
 
-    result = (base_url, cache_ttl)
-    with _ENDPOINT_CONFIG_CACHE_LOCK:
-        _CLAUDE_SETTINGS_CACHE[resolved] = (sig, result)
-        _CLAUDE_SETTINGS_CACHE.move_to_end(resolved)
-        while len(_CLAUDE_SETTINGS_CACHE) > 64:
-            _CLAUDE_SETTINGS_CACHE.popitem(last=False)
-    return result
+    return _read_stat_cached_config(settings_json, _CLAUDE_SETTINGS_CACHE, (None, None), _parse)
 
 
 def _read_cached_pi_models_catalog(
     models_json: Path,
 ) -> dict[str, tuple[str, frozenset[str]]]:
     """Return `{provider_lower: (base_url, frozenset(declared_model_ids_lower))}` from Pi `models.json`."""
-    try:
-        resolved = models_json.resolve()
-        st = resolved.stat()
-    except OSError:
-        return {}
-    sig = (st.st_mtime_ns, st.st_size)
-    with _ENDPOINT_CONFIG_CACHE_LOCK:
-        cached = _PI_CONFIG_CACHE.get(resolved)
-        if cached is not None and cached[0] == sig:
-            _PI_CONFIG_CACHE.move_to_end(resolved)
-            return dict(cached[1])
 
-    catalog: dict[str, tuple[str, frozenset[str]]] = {}
-    with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
-        payload = json.loads(resolved.read_text(encoding="utf-8"))
-        providers = payload.get("providers") if isinstance(payload, Mapping) else None
-        if isinstance(providers, Mapping):
-            for prov_name, prov_cfg in providers.items():
-                if not (isinstance(prov_name, str) and isinstance(prov_cfg, Mapping)):
-                    continue
-                raw_url = str(prov_cfg.get("baseUrl") or prov_cfg.get("base_url") or "").strip()
-                declared_ids: set[str] = set()
-                raw_models = prov_cfg.get("models")
-                if isinstance(raw_models, list):
-                    for item in raw_models:
-                        if isinstance(item, Mapping) and (
-                            mid := str(item.get("id") or "").strip().lower()
-                        ):
-                            declared_ids.add(mid)
-                if raw_url or declared_ids:
-                    catalog[prov_name.strip().lower()] = (raw_url, frozenset(declared_ids))
+    def _parse(resolved: Path) -> dict[str, tuple[str, frozenset[str]]]:
+        catalog: dict[str, tuple[str, frozenset[str]]] = {}
+        with suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+            payload = json.loads(resolved.read_text(encoding="utf-8"))
+            providers = payload.get("providers") if isinstance(payload, Mapping) else None
+            if isinstance(providers, Mapping):
+                for prov_name, prov_cfg in providers.items():
+                    if not (isinstance(prov_name, str) and isinstance(prov_cfg, Mapping)):
+                        continue
+                    raw_url = str(prov_cfg.get("baseUrl") or prov_cfg.get("base_url") or "").strip()
+                    raw_models = prov_cfg.get("models")
+                    declared_ids = {
+                        mid
+                        for item in (raw_models if isinstance(raw_models, list) else ())
+                        if isinstance(item, Mapping)
+                        and (mid := str(item.get("id") or "").strip().lower())
+                    }
+                    if raw_url or declared_ids:
+                        catalog[prov_name.strip().lower()] = (raw_url, frozenset(declared_ids))
+        return catalog
 
-    with _ENDPOINT_CONFIG_CACHE_LOCK:
-        _PI_CONFIG_CACHE[resolved] = (sig, catalog)
-        _PI_CONFIG_CACHE.move_to_end(resolved)
-        while len(_PI_CONFIG_CACHE) > 64:
-            _PI_CONFIG_CACHE.popitem(last=False)
-    return dict(catalog)
+    return dict(_read_stat_cached_config(models_json, _PI_CONFIG_CACHE, {}, _parse))
 
 
 def resolve_runtime_endpoint_hints(

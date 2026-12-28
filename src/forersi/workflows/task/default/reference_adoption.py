@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     from .workflow import TaskDefaultWorkflow
 
 __all__ = [
+    "ADOPTED_TARGET_PROFILE_STUB_MARKER",
     "PlannedReferenceNode",
     "ReferenceAdoptionPlan",
     "ReferenceAdoptionSubmission",
@@ -105,8 +106,13 @@ __all__ = [
     "commit_reference_adoption",
     "copy_reference_shared_docs",
     "format_adoption_plan_for_review",
+    "import_reference_session_knowledge",
+    "is_uncalibrated_shell_target_profile",
     "plan_reference_adoption",
 ]
+
+ADOPTED_TARGET_PROFILE_STUB_MARKER = "# Target Profile (Adopted Baseline `#0`)"
+_MAX_IMPORTED_SHARED_HELPER_FILES = 24
 
 MAX_COPIED_ARTIFACT_BYTES = 64 * 1024 * 1024
 AUTHORITATIVE_SHARED_DOCS: tuple[str, ...] = (
@@ -1086,6 +1092,39 @@ def require_reference_session(
     return matched
 
 
+def is_uncalibrated_shell_target_profile(profile_path: Path) -> bool:
+    """Return `True` when `profile_path` is absent, empty, or an uncalibrated `--reference` shell stub."""
+    if not profile_path.is_file() or profile_path.is_symlink():
+        return True
+    try:
+        text = profile_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return True
+    if not text:
+        return True
+    if (
+        ADOPTED_TARGET_PROFILE_STUB_MARKER in text
+        or "Refresh active bottleneck shares and ceiling bounds in place against `#0`" in text
+    ):
+        return True
+    return not any(
+        line.strip() and not line.lstrip().startswith("#") for line in text.splitlines()
+    )
+
+
+def import_reference_session_knowledge(workflow: TaskDefaultWorkflow) -> int:
+    """Pre-import valid 9-section `<reference>/knowledge/` cards idempotently at `t = 0` startup."""
+    if not workflow.reference_sessions:
+        return 0
+    total_imported = 0
+    dest_kb = workflow.knowledge_store.directory
+    for ref in workflow.reference_sessions:
+        total_imported += _import_reference_knowledge(ref.directory, dest_kb)
+    if total_imported > 0:
+        workflow.on_session_knowledge_refreshed()
+    return total_imported
+
+
 def _import_reference_knowledge(reference_dir: Path, destination_root: Path) -> int:
     """Merge valid 9-section `<reference>/knowledge/<category>/<slug>.md` cards into `destination_root`."""
     src_kb = reference_dir / KNOWLEDGE_DIR_NAME
@@ -1308,6 +1347,12 @@ def copy_reference_shared_docs(
         eligible_by_rel[rel_posix] = resolved
 
     selected_rel_paths = collect_referenced_shared_files(eligible_by_rel, seed_docs)
+    if len(selected_rel_paths) > _MAX_IMPORTED_SHARED_HELPER_FILES:
+        authoritative_only = {rel for rel in selected_rel_paths if rel in AUTHORITATIVE_SHARED_DOCS}
+        non_auth = sorted(selected_rel_paths - authoritative_only)[
+            :_MAX_IMPORTED_SHARED_HELPER_FILES
+        ]
+        selected_rel_paths = authoritative_only | set(non_auth)
     dest_name = dest_session_resolved.name
     sessions_pattern = (
         re.compile(rf"/sessions/{re.escape(ref_label)}(?=$|[/\\:;,)'\"\s`])")

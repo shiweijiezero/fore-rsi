@@ -313,6 +313,8 @@ class WorkflowRunner:
         except BaseException as error:
             if isinstance(error, asyncio.CancelledError):
                 self.host_cancelled = True
+                if stop_request.exists():
+                    self.workflow.host_stopping = True
             # Invariant: never recreate `runtime/workflow.json` if the session directory was deleted
             # or superseded by another host while this process was shutting down.
             if not self.workflow.storage_abandoned and self.record_path.is_file():
@@ -1626,10 +1628,12 @@ class WorkflowRunner:
                 ownership_deadline = monotonic() + 2.0
                 while True:
                     await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
-                    if os.name == "nt" and stop_request.exists():
-                        if not workflow.cancelling():
-                            workflow.cancel()
-                        return
+                    if stop_request.exists():
+                        self.workflow.host_stopping = True
+                        if os.name == "nt":
+                            if not workflow.cancelling():
+                                workflow.cancel()
+                            return
                     now = monotonic()
                     if now < ownership_deadline:
                         continue

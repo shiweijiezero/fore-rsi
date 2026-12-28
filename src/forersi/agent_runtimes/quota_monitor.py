@@ -43,20 +43,21 @@ from forersi.agent_runtimes.account_profiles import (
     default_harness_config_dir,
     find_claude_cli,
     find_pi_cli,
+    inspect_profile_directory,
     is_offline_verification_sandbox,
     isolated_profiles_directory,
     models_match_quota_key,
+    pi_profile_model_tier,
     profile_exhausted_models,
     read_json_dict,
     resolve_profile_config_dir,
     state_root_for_home,
 )
-from forersi.agent_runtimes.account_profiles.inspection import inspect_profile_directory
-from forersi.agent_runtimes.account_profiles.profiles import pi_profile_model_tier
 from forersi.agent_runtimes.account_profiles.provisioning import (
     is_promoted_profile_dir,
     resolve_effective_profile_id,
 )
+from forersi.agent_runtimes.account_profiles.quota_state import CODEX_SPARK_TIER_TOKENS
 from forersi.agent_runtimes.ephemeral import run_headless_cli
 from forersi.agent_runtimes.installation import find_installed_cli
 from forersi.agent_runtimes.pi.quota import pi_balance_keys, query_pi_balances
@@ -74,6 +75,7 @@ __all__ = [
     "currency_pool_matches_model",
     "ensure_session_pool_quotas_fresh",
     "evaluate_profile_runway_slack",
+    "has_depleted_model_bucket",
     "is_profile_quota_healthy",
     "parse_account_windows",
     "peek_cached_account_quota",
@@ -223,6 +225,12 @@ def quota_window_policy_for_harness(harness_key: str) -> QuotaWindowPolicy:
     )
 
 
+def _is_codex_spark_label(raw_label: str) -> bool:
+    """Return whether `raw_label` names Codex's independent `Codex Spark` (`bengalfox`) bucket."""
+    tokens = set(re.findall(r"[a-z0-9]+", raw_label.lower()))
+    return bool(tokens & CODEX_SPARK_TIER_TOKENS)
+
+
 def quota_pool_matches_model(
     pool: str,
     model: str | None,
@@ -231,12 +239,23 @@ def quota_pool_matches_model(
 ) -> bool:
     """Return whether a native quota window `pool` governs `model` without cross-tier false positives."""
     pool_lower = pool.lower().strip()
-    if pool_lower in ("codex", "claude"):
-        return True
     normalized_harness = normalize_budget_harness_key(harness) if harness else ""
     pool_tokens = set(re.findall(r"[a-z0-9]+", pool_lower))
     model_clean = (model or "").lower().removesuffix("[1m]").strip()
     model_tokens = set(re.findall(r"[a-z0-9]+", model_clean))
+    pool_is_codex_spark = bool(pool_tokens & CODEX_SPARK_TIER_TOKENS) and (
+        "codex" in pool_tokens or normalized_harness == "codex"
+    )
+    model_is_codex_spark = bool(model_tokens & CODEX_SPARK_TIER_TOKENS)
+    if pool_is_codex_spark:
+        return model_is_codex_spark
+    if pool_lower == "codex" or (
+        ("codex" in pool_tokens or normalized_harness == "codex")
+        and not (pool_tokens - _GENERIC_POOL_TOKENS)
+    ):
+        return not model_is_codex_spark
+    if pool_lower == "claude":
+        return True
     if not model_tokens:
         if pool_lower == "3p" or pool_lower.startswith(("3p-", "3p_")):
             return False
@@ -412,6 +431,70 @@ def is_profile_quota_healthy(
         )
         is not None
     )
+
+
+def has_depleted_model_bucket(
+    harness_key: str,
+    profile: SavedAccountProfile | None,
+    *,
+    target_models: Sequence[str | None] = (None,),
+    quota_override: AccountQuota | None = None,
+    home: Path | None = None,
+    now: float | None = None,
+    future_resets_out: list[float] | None = None,
+) -> bool:
+    """Return whether `profile` (or `quota_override`) has any depleted bucket matching `target_models`."""
+    normalized = normalize_budget_harness_key(harness_key)
+    base_now = time() if now is None else now
+    depleted = False
+    if profile is not None:
+        for recorded_key, reset_ts in profile.exhausted_models:
+            if (reset_ts is None or reset_ts > base_now) and any(
+                models_match_quota_key(tm, recorded_key) for tm in target_models
+            ):
+                depleted = True
+                if future_resets_out is not None and reset_ts is not None and reset_ts > base_now:
+                    future_resets_out.append(reset_ts)
+    cached = (
+        quota_override
+        if quota_override is not None
+        else (
+            peek_cached_account_quota(
+                normalized,
+                profile_id=profile.profile_id,
+                home=home,
+                now=base_now,
+            )
+            if profile is not None
+            else None
+        )
+    )
+    if cached is not None:
+        prof_dir = profile.config_directory if profile is not None else None
+        for row in cached.readings:
+            if row.resets_at is not None and row.resets_at <= base_now:
+                continue
+            matched = (
+                any(quota_pool_matches_model(row.pool, tm, harness=normalized) for tm in target_models)
+                if row.unit == "%"
+                else any(
+                    currency_pool_matches_model(row.pool, tm, profile_dir=prof_dir)
+                    for tm in target_models
+                )
+            )
+            if not matched:
+                continue
+            if (row.unit == "%" and row.remaining <= _DEPLETED_PERCENT_THRESHOLD) or (
+                row.unit != "%" and row.remaining <= 0.0
+            ):
+                depleted = True
+                if (
+                    future_resets_out is not None
+                    and row.resets_at is not None
+                    and row.resets_at > base_now
+                ):
+                    future_resets_out.append(float(row.resets_at))
+    return depleted
 
 
 def evaluate_profile_runway_slack(
@@ -973,10 +1056,17 @@ def parse_account_windows(harness: str, payload: dict[str, Any]) -> list[QuotaRe
         pools = pools if isinstance(pools, dict) and pools else {"codex": payload.get("rateLimits")}
         for key, pool in pools.items():
             if isinstance(pool, dict):
+                raw_pool_id = str(pool.get("limitId") or key or "codex").strip()
+                raw_limit_name = str(pool.get("limitName") or "").strip()
+                pool_id = (
+                    "codex-spark"
+                    if _is_codex_spark_label(raw_pool_id) or _is_codex_spark_label(raw_limit_name)
+                    else raw_pool_id
+                )
                 for name in ("primary", "secondary"):
                     if isinstance(window := pool.get(name), dict):
                         record(
-                            pool.get("limitId") or key,
+                            pool_id,
                             window.get("windowDurationMins"),
                             window.get("usedPercent"),
                             window.get("resetsAt"),

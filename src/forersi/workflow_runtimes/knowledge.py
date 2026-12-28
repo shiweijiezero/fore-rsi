@@ -1190,11 +1190,7 @@ def _discover_package_companion_overlays(
                 tier_candidates.append(resolved_cand)
 
     candidates: list[Path] = []
-    if (
-        sibling_ov is not None
-        and sibling_ov != canonical_dir
-        and sibling_ov not in tier_candidates
-    ):
+    if sibling_ov is not None and sibling_ov != canonical_dir and sibling_ov not in tier_candidates:
         candidates.append(sibling_ov)
     candidates.extend(tier_candidates)
 

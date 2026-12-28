@@ -198,7 +198,11 @@ def run_host_fast_pulse(
     )
     unread_set = set(unread_post_compaction)
     for std_path in matched_standards:
-        flag = " [UNREAD SINCE COMPACTION - READ IN FULL NOW]" if std_path in unread_set else ""
+        flag = (
+            " (unread since latest compaction; read in full now)"
+            if std_path in unread_set
+            else ""
+        )
         out_lines.append(f"- `{std_path}`{flag}")
 
     if export_handoff_path is not None:
@@ -658,18 +662,18 @@ def evaluate_host_transcript_watermark(
     ]
     if unread_post_compaction:
         lines.append(
-            f"- [RE-ANCHOR REQUIRED] {compaction_events} compaction(s) detected and "
-            f"{len(unread_post_compaction)} matched standard(s) have NOT been re-read in full "
-            "since the latest compaction. Call `read_file` in full on every flagged path in [4] "
+            f"- Re-anchor needed after {compaction_events} compaction(s): "
+            f"{len(unread_post_compaction)} matched standard(s) in [4] have not yet been re-read "
+            "in full since the latest compaction. Call `read_file` in full on every flagged path "
             "and reconcile against `git diff` before writing further edits."
         )
     if rotation_reason is not None:
         lines.append(
-            f"- [ROTATION DUE] ({rotation_reason}) Context degradation watermark reached. "
-            "Finish stabilizing the current slice (`<3s` probe green, clean slice boundary), "
-            "overwrite the live working register, export a noise-stripped Turn-1 handoff via "
-            "`uv run --no-sync python scripts/verify_local.py --pulse --export-handoff /tmp/forersi_handoff.md`, "
-            "and hand off to a fresh 0-compaction session."
+            f"- Clean-boundary handoff recommended ({rotation_reason}): context degradation "
+            "watermark reached. Finish stabilizing the current slice (`<3s` probe green, clean "
+            "slice boundary), overwrite the live working register, export a noise-stripped Turn-1 "
+            "handoff via `uv run --no-sync python scripts/verify_local.py --pulse "
+            "--export-handoff tmp/forersi_handoff.md`, and hand off to a fresh 0-compaction session."
         )
     return lines, rotation_reason, unread_post_compaction
 

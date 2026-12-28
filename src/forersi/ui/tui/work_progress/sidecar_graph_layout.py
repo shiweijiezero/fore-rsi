@@ -39,7 +39,6 @@ from .dag_layout import (
     layout_card_rows,
     layout_parent_dag,
     measure_card_natural_width,
-    merge_branch_rows,
     nodes_equal,
     wrap_card_title,
 )
@@ -737,101 +736,16 @@ def _render_checker_sidecar_graph(
         column_x[d] = cursor_x
         cursor_x += cw + gutter_w
     positions = {k: (column_x[depths[k]], y) for k, (_, y) in base_positions.items()}
-
-    waypoint_lineages: dict[tuple[str, int], set[tuple[str, str]]] = defaultdict(set)
-    for (src, dst), pairs in edge_lineages.items():
-        if isinstance(src, tuple):
-            waypoint_lineages[src].update(pairs)
-        if isinstance(dst, tuple):
-            waypoint_lineages[dst].update(pairs)
-
-    for key, (wx, wy) in positions.items():
-        if isinstance(key, tuple):
-            parent_label = str(key[0]).removeprefix("chk:")
-            graph.draw_skip_level_bridge(
-                wx,
-                wy,
-                parent_label,
-                waypoint_lineages.get(key, set()),
-                box_width=column_widths[depths[key]],
-            )
-
-    incoming: dict[str, list[object]] = defaultdict(list)
-    for src, dst in edges:
-        if isinstance(dst, str):
-            incoming[dst].append(src)
-    for srcs in incoming.values():
-        srcs.sort(key=lambda s: node_midpoint(positions[s][1], heights[s]))
-
-    col_sources: dict[int, list[object]] = defaultdict(list)
-    for src, _ in edges:
-        sx = positions[src][0]
-        if src not in col_sources[sx]:
-            col_sources[sx].append(src)
-    source_channels: dict[tuple[int, object], int] = {}
-    usable_channels = max(1, gutter_w - 5)
-    for sx, group in col_sources.items():
-        ordered = sorted(group, key=lambda k: node_midpoint(positions[k][1], heights[k]))
-        start_lane = max(0, (usable_channels - min(len(ordered), usable_channels)) // 2)
-        for idx, s_node in enumerate(ordered):
-            source_channels[sx, s_node] = (start_lane + idx) % usable_channels
-
-    for src, dst in edges:
-        if isinstance(dst, str):
-            continue
-        sx, sy = positions[src]
-        tx, ty = positions[dst]
-        start_x = sx + column_widths[depths[src]]
-        start_y = node_midpoint(sy, heights[src])
-        mid_x = start_x + 1 + source_channels[sx, src]
-        graph.draw_routed_edge(
-            (start_x, start_y),
-            (tx - 1, ty),
-            mid_x,
-            edge_lineages.get((src, dst), set()),
-        )
-
-    for target, srcs in incoming.items():
-        tx, ty = positions[target]
-        th = heights[target]
-        center_y = node_midpoint(ty, th)
-        arrow_x = tx - 2
-        if len(srcs) == 1:
-            src = srcs[0]
-            sx, sy = positions[src]
-            start_x = sx + column_widths[depths[src]]
-            start_y = node_midpoint(sy, heights[src])
-            mid_x = start_x + 1 + source_channels[sx, src]
-            pairs = edge_lineages.get((src, target), set())
-            graph.edge_arrows.add((arrow_x, center_y))
-            graph.record_cell_lineages(arrow_x, center_y, pairs)
-            graph.draw_routed_edge((start_x, start_y), (arrow_x - 1, center_y), mid_x, pairs)
-            continue
-
-        merge_x = tx - 3
-        branch_rows = merge_branch_rows(ty, th, len(srcs))
-        merged_pairs: set[tuple[str, str]] = set()
-        for attach_y, src in zip(branch_rows, srcs, strict=True):
-            sx, sy = positions[src]
-            start_x = sx + column_widths[depths[src]]
-            start_y = node_midpoint(sy, heights[src])
-            mid_x = start_x + 1 + source_channels[sx, src]
-            pairs = edge_lineages.get((src, target), set())
-            merged_pairs.update(pairs)
-            graph.draw_routed_edge((start_x, start_y), (merge_x - 1, attach_y), mid_x, pairs)
-            graph.add_edge_bits(merge_x, attach_y, LINE_LEFT, pairs)
-            graph.junction_cells.add((merge_x, attach_y))
-            if attach_y != center_y:
-                step = 1 if center_y > attach_y else -1
-                out_b = LINE_DOWN if step > 0 else LINE_UP
-                in_b = LINE_UP if step > 0 else LINE_DOWN
-                for wy in range(attach_y, center_y, step):
-                    graph.add_edge_bits(merge_x, wy, out_b, pairs)
-                    graph.add_edge_bits(merge_x, wy + step, in_b, pairs)
-            graph.add_edge_bits(merge_x, center_y, LINE_RIGHT, pairs)
-        graph.junction_cells.add((merge_x, center_y))
-        graph.edge_arrows.add((arrow_x, center_y))
-        graph.record_cell_lineages(arrow_x, center_y, merged_pairs)
+    graph.draw_routed_dag_wires(
+        positions=positions,
+        edges=edges,
+        heights=heights,
+        depths=depths,
+        column_widths=column_widths,
+        gutter_width=gutter_w,
+        edge_lineages=edge_lineages,
+        bridge_label_prefix_strip="chk:",
+    )
 
     for key, (x, y) in positions.items():
         if not isinstance(key, str) or key not in by_key:

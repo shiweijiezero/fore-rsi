@@ -82,6 +82,8 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     staged_inner_task_file: str | None = None
     auto_launch_inner_session: bool | None = None
     last_reviewed_graduation_bytes: int = 0
+    last_zero_eval_burn_bucket: int = 0
+    last_process_imbalance_bucket: int = 0
 
     @field_validator("wake_after_inner_events", mode="after")
     @classmethod

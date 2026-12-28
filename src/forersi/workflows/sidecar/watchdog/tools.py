@@ -16,7 +16,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage_store import resolve_canonical_member_target
 from forersi.config import AgentConfig, WorkflowConfig
-from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes import task_state
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.inflight_pulse import read_agent_state_rows
@@ -32,8 +31,6 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
-    resume_pool_workflow,
-    stop_pool_workflow,
 )
 from forersi.workflow_runtimes.turn1_briefing import Turn1Briefing
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
@@ -218,8 +215,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             coordinator_tools=(
                 self.submit_task,
                 self.steer_watchdog,
-                self.resume_workflow,
-                self.stop_workflow,
             ),
         )
 
@@ -254,22 +249,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             workflow=workflow,
         )
 
-    async def resume_workflow(self, *, workflow: SidecarWatchdogWorkflow) -> dict[str, int]:
-        """Resume a paused `sidecar-watchdog` session."""
-        rev = await resume_pool_workflow(workflow)
-        await workflow.activate_from_coordinator()
-        return {"resumed_revision_number": rev.revision_number}
-
-    async def stop_workflow(
-        self,
-        reason: str,
-        *,
-        finish_task: bool = False,
-        workflow: SidecarWatchdogWorkflow,
-    ) -> dict[str, object]:
-        """Pause or stop `sidecar-watchdog`."""
-        return stop_pool_workflow(workflow, reason, finish_task=finish_task)
-
 
 class AuditorAgent(BaseAgent):
     """Zero-idle-token Priority-0 work-logic supervisor (`Watchdog`)."""
@@ -295,25 +274,10 @@ class AuditorAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
 
-    def refresh_system_prompt(self) -> None:
-        """Render `common/system.j2` + `auditor/system.j2` across active overlay/parent prompt roots."""
-        prompt = merge_prompts(
-            [
-                self.workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
-                self.workflow.render_role_prompt(
-                    "auditor/system.j2",
-                    {
-                        "role_name": self.role_name,
-                        "standalone_readonly_mode": self.workflow.attached_parent is None,
-                        "mounted_skills": self.mounted_skills(),
-                        **self.seat_prompt_knowledge_context(
-                            self.workflow.target_knowledge_store()
-                        ),
-                    },
-                ),
-            ]
-        )
-        self.update_system_prompt(prompt)
+    system_template_dir = "auditor"
+
+    def extra_system_prompt_context(self) -> dict[str, object]:
+        return {"standalone_readonly_mode": self.workflow.attached_parent is None}
 
     def handoff_state_lines(self) -> tuple[str, ...]:
         """Include live review cadence and expected physical delta across lossless context rotations."""

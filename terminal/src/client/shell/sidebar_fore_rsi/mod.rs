@@ -33,9 +33,10 @@ pub(in crate::client::shell) use controls::{
 };
 use controls::{
     effective_viewed_inner_session, parse_inner_catalog, root_session_dir_for, token,
-    InnerCatalogEntry, AGENT_STATE_METADATA_KEY, AGENT_TOOL_CALLS_METADATA_KEY, ENTRY_TOKEN,
-    GROUP_ORDER_TOKEN, GROUP_TOKEN, INNER_CATALOG_TOKEN, INNER_SESSIONS_GROUP_KEY,
-    INNER_SESSION_TOKEN, LEGACY_TRUNCATED_TOKEN_VALUE_LEN, MEMBER_TOKEN, VIEW_TOKEN,
+    InnerCatalogEntry, AGENT_SEAT_TOOL_CALLS_METADATA_KEY, AGENT_STATE_METADATA_KEY,
+    AGENT_TOOL_CALLS_METADATA_KEY, AGENT_WAIT_TARGET_METADATA_KEY, ENTRY_TOKEN, GROUP_ORDER_TOKEN,
+    GROUP_TOKEN, INNER_CATALOG_TOKEN, INNER_SESSIONS_GROUP_KEY, INNER_SESSION_TOKEN,
+    LEGACY_TRUNCATED_TOKEN_VALUE_LEN, MEMBER_TOKEN, VIEW_TOKEN,
 };
 pub(in crate::client::shell) use graphics::{
     brand_logo_placement, charts_overlay_blocks_surface_patch, charts_overlay_changed_on_disk,
@@ -138,12 +139,38 @@ impl MemberStateColumn {
         }
     }
 
-    fn state_text(self, state: &str, is_zh: bool) -> &str {
-        if self.compact {
+    fn resolve_row_state<'a>(
+        self,
+        member: Member<'a>,
+        state: &'a str,
+        free_after_full_name: u16,
+        is_zh: bool,
+    ) -> Cow<'a, str> {
+        let max_non_truncating = free_after_full_name.max(self.width);
+        if matches!(state, "waiting" | "queued" | "sleeping") {
+            if let Some(target) = member
+                .token(AGENT_WAIT_TARGET_METADATA_KEY)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                for tier in [
+                    WaitLabelTier::Full,
+                    WaitLabelTier::Compact,
+                    WaitLabelTier::Tight,
+                ] {
+                    if let Some(cand) = format_wait_target_tier(target, tier, is_zh) {
+                        if display_width(&cand) <= max_non_truncating {
+                            return cand;
+                        }
+                    }
+                }
+            }
+        }
+        Cow::Borrowed(if self.compact {
             compact_agent_state(state, is_zh)
         } else {
             localized_agent_state(state, is_zh)
-        }
+        })
     }
 }
 
@@ -153,6 +180,8 @@ struct Member<'a> {
     pane: &'a ClientShellPane,
     agent: Option<&'a ClientShellAgent>,
     tab_label: Option<&'a str>,
+    seat_label_override: Option<&'a str>,
+    accumulated_steps: Option<u64>,
 }
 
 impl<'a> Member<'a> {
@@ -883,6 +912,8 @@ fn navigation_rows<'a>(
             pane,
             agent: agents.get(pane.pane_id.as_str()).copied(),
             tab_label: None,
+            seat_label_override: None,
+            accumulated_steps: None,
         };
         if let Some(inner_name) = member.token(INNER_SESSION_TOKEN).filter(|s| !s.is_empty()) {
             if member.token(VIEW_TOKEN) == Some("progress") {
@@ -974,6 +1005,9 @@ fn navigation_rows<'a>(
                     depth,
                     inner_rail: false,
                 });
+                if config.fore_rsi {
+                    group.members = consolidate_fore_rsi_seat_members(group.members, snapshot);
+                }
             }
             group.members.sort_by_key(|m| {
                 let member_key = workflow_member_sort_key(m.token(MEMBER_TOKEN));
@@ -1063,6 +1097,10 @@ fn navigation_rows<'a>(
                                     depth: 1,
                                     inner_rail: true,
                                 });
+                                if config.fore_rsi {
+                                    group.members =
+                                        consolidate_fore_rsi_seat_members(group.members, snapshot);
+                                }
                             }
                             group.members.sort_by_key(|m| {
                                 let member_key = workflow_member_sort_key(m.token(MEMBER_TOKEN));
@@ -1258,12 +1296,35 @@ fn render_row(
             );
             let status_icon_width = display_width(status_icon);
             let name_x = content.x.saturating_add(status_icon_width + 1);
+            let step_badge = member_tool_calls(*member).map(|steps| steps.to_string());
+            let full_label_and_steps_w = display_width(label).saturating_add(
+                step_badge
+                    .as_deref()
+                    .map_or(0, |b| 1u16.saturating_add(display_width(b))),
+            );
+            let free_after_full_name = rect.right().saturating_sub(
+                name_x
+                    .saturating_add(full_label_and_steps_w)
+                    .saturating_add(MEMBER_STATE_GAP),
+            );
             // The state word sits in the sidebar-wide column so every row shares one left edge;
-            // only the member name yields width (with an ellipsis) when the row is too narrow.
+            // explicit wait targets (`等 #12 评测`) right-expand into spare slack without truncating names.
             let state_text = agent_state
                 .filter(|_| context.state_column.width > 0)
-                .map(|state| context.state_column.state_text(state, is_zh));
-            let state_x = rect.right().saturating_sub(context.state_column.width);
+                .map(|state| {
+                    context.state_column.resolve_row_state(
+                        *member,
+                        state,
+                        free_after_full_name,
+                        is_zh,
+                    )
+                });
+            let eff_state_col_w = state_text
+                .as_deref()
+                .map_or(context.state_column.width, |txt| {
+                    display_width(txt).max(context.state_column.width)
+                });
+            let state_x = rect.right().saturating_sub(eff_state_col_w);
             let min_name_w = u16::try_from(min_member_label_budget(label))
                 .unwrap_or(4)
                 .min(rect.right().saturating_sub(name_x));
@@ -1294,7 +1355,6 @@ fn render_row(
                 status_icon,
                 icon_style,
             );
-            let step_badge = member_tool_calls(*member).map(|steps| steps.to_string());
             let step_style = if agent_state == Some("retired") {
                 Style::default()
                     .fg(palette.overlay0)
@@ -1326,7 +1386,7 @@ fn render_row(
                     step_style,
                 );
             }
-            if let Some(state_text) = state_text.filter(|_| show_state) {
+            if let Some(ref state_text) = state_text.filter(|_| show_state) {
                 put_text(
                     buffer,
                     state_x,
@@ -1533,10 +1593,11 @@ fn member_indent(depth: u16, inner_rail: bool) -> u16 {
     }
 }
 
-/// Name shown for a member row: workflow member, detected agent, pane label, or tab name.
+/// Name shown for a member row: canonical logical seat override, workflow member, detected agent, pane label, or tab name.
 fn member_label<'a>(member: Member<'a>, is_zh: bool) -> &'a str {
     member
-        .token(MEMBER_TOKEN)
+        .seat_label_override
+        .or_else(|| member.token(MEMBER_TOKEN))
         .or_else(|| {
             member.agent.and_then(|agent| {
                 agent
@@ -1635,13 +1696,124 @@ fn member_agent_state<'a>(
     }
 }
 
-fn member_tool_calls(member: Member<'_>) -> Option<u64> {
+fn raw_member_tool_calls(member: Member<'_>) -> Option<u64> {
     member
         .token(AGENT_TOOL_CALLS_METADATA_KEY)?
         .trim()
         .parse::<u64>()
         .ok()
-        .filter(|&steps| steps > 0)
+}
+
+fn raw_member_seat_tool_calls(member: Member<'_>) -> Option<u64> {
+    member
+        .token(AGENT_SEAT_TOOL_CALLS_METADATA_KEY)?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+fn member_tool_calls(member: Member<'_>) -> Option<u64> {
+    member
+        .accumulated_steps
+        .or_else(|| raw_member_seat_tool_calls(member))
+        .or_else(|| raw_member_tool_calls(member))
+}
+
+fn canonical_logical_seat_slice(raw_name: &str) -> Option<((&str, u64), &str, u64)> {
+    let (prefix, seat_num, generation) = parse_workflow_member_name(raw_name);
+    if seat_num == 0 || prefix.is_empty() {
+        return None;
+    }
+    if generation > 1 {
+        if let Some((canonical, _)) = raw_name.rsplit_once('-') {
+            return Some(((prefix, seat_num), canonical, generation));
+        }
+    }
+    Some(((prefix, seat_num), raw_name, generation))
+}
+
+type SeatKey<'a> = (&'a str, u64);
+type SeatShiftPriority = (u8, u8, u64, u8);
+type SeatMemberCandidate<'a> = (Member<'a>, &'a str, &'a str, u64);
+type BestSeatMember<'a> = (Member<'a>, &'a str, SeatShiftPriority);
+
+fn seat_shift_priority(
+    member: Member<'_>,
+    generation: u64,
+    snapshot: &ClientShellSnapshot,
+) -> SeatShiftPriority {
+    let focused_rank = u8::from(member.pane.focused);
+    let state_rank = match member_agent_state(member, snapshot) {
+        Some("running" | "queued") => 5,
+        Some("waiting" | "sleeping" | "ready") => 4,
+        Some("quota_exhausted" | "auth_required" | "failed") => 3,
+        Some("paused" | "pausing") => 2,
+        Some("retired") => 1,
+        _ => 0,
+    };
+    let live_term = u8::from(!member.pane.terminal_id.is_empty());
+    (focused_rank, state_rank, generation, live_term)
+}
+
+/// Fold multi-generation shift panes (`watchdog-1..watchdog-1-22`) into one canonical logical seat row
+/// displaying accumulated tool-call steps across rotations.
+fn consolidate_fore_rsi_seat_members<'a>(
+    members: Vec<Member<'a>>,
+    snapshot: &'a ClientShellSnapshot,
+) -> Vec<Member<'a>> {
+    let mut passthrough: Vec<Member<'a>> = Vec::new();
+    let mut seat_order: Vec<SeatKey<'a>> = Vec::new();
+    let mut by_seat: HashMap<SeatKey<'a>, Vec<SeatMemberCandidate<'a>>> = HashMap::new();
+    for member in members {
+        let Some(raw_name) = member.token(MEMBER_TOKEN) else {
+            passthrough.push(member);
+            continue;
+        };
+        let Some((seat_key, canonical_label, generation)) = canonical_logical_seat_slice(raw_name)
+        else {
+            passthrough.push(member);
+            continue;
+        };
+        by_seat
+            .entry(seat_key)
+            .or_insert_with(|| {
+                seat_order.push(seat_key);
+                Vec::new()
+            })
+            .push((member, raw_name, canonical_label, generation));
+    }
+    for seat_key in seat_order {
+        let Some(group) = by_seat.remove(&seat_key) else {
+            continue;
+        };
+        let mut per_shift_steps: HashMap<&'a str, u64> = HashMap::new();
+        let mut max_seat_token_steps: u64 = 0;
+        let mut saw_step_token = false;
+        let mut best: Option<BestSeatMember<'a>> = None;
+        for (m, raw_name, canonical_label, generation) in group {
+            if let Some(steps) = raw_member_tool_calls(m) {
+                saw_step_token = true;
+                let slot = per_shift_steps.entry(raw_name).or_insert(0);
+                *slot = (*slot).max(steps);
+            }
+            if let Some(seat_steps) = raw_member_seat_tool_calls(m) {
+                saw_step_token = true;
+                max_seat_token_steps = max_seat_token_steps.max(seat_steps);
+            }
+            let prio = seat_shift_priority(m, generation, snapshot);
+            if best.as_ref().is_none_or(|(_, _, cur_p)| prio > *cur_p) {
+                best = Some((m, canonical_label, prio));
+            }
+        }
+        if let Some((mut incumbent, canonical_label, _)) = best {
+            let summed_steps: u64 = per_shift_steps.values().copied().sum();
+            let total_steps = summed_steps.max(max_seat_token_steps);
+            incumbent.seat_label_override = Some(canonical_label);
+            incumbent.accumulated_steps = saw_step_token.then_some(total_steps);
+            passthrough.push(incumbent);
+        }
+    }
+    passthrough
 }
 
 fn min_member_label_budget(label: &str) -> usize {
@@ -1754,6 +1926,138 @@ fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WaitLabelTier {
+    Full,
+    Compact,
+    Tight,
+}
+
+fn member_state_display<'a>(
+    member: Member<'a>,
+    state: &'a str,
+    compact: bool,
+    is_zh: bool,
+) -> Cow<'a, str> {
+    if matches!(state, "waiting" | "queued" | "sleeping") {
+        if let Some(target) = member
+            .token(AGENT_WAIT_TARGET_METADATA_KEY)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let tier = if compact {
+                WaitLabelTier::Compact
+            } else {
+                WaitLabelTier::Full
+            };
+            if let Some(formatted) = format_wait_target_tier(target, tier, is_zh) {
+                return formatted;
+            }
+        }
+    }
+    Cow::Borrowed(if compact {
+        compact_agent_state(state, is_zh)
+    } else {
+        localized_agent_state(state, is_zh)
+    })
+}
+
+fn format_wait_target_tier<'a>(
+    target: &'a str,
+    tier: WaitLabelTier,
+    is_zh: bool,
+) -> Option<Cow<'a, str>> {
+    if let Some(item_tag) = target.strip_prefix("eval:") {
+        let item = item_tag.trim();
+        if !item.is_empty() {
+            return Some(Cow::Owned(match (is_zh, tier) {
+                (true, WaitLabelTier::Full) => format!("等 {item} 评测"),
+                (true, WaitLabelTier::Compact) => format!("等{item}评测"),
+                (true, WaitLabelTier::Tight) => format!("等{item}测"),
+                (false, WaitLabelTier::Full) => format!("await {item} eval"),
+                (false, WaitLabelTier::Compact) => format!("{item} eval"),
+                (false, WaitLabelTier::Tight) => format!("{item}ev"),
+            }));
+        }
+    }
+    if let Some(item_tag) = target.strip_prefix("review:") {
+        let item = item_tag.trim();
+        if !item.is_empty() {
+            return Some(Cow::Owned(match (is_zh, tier) {
+                (true, WaitLabelTier::Full) => format!("等 {item} 盲审"),
+                (true, WaitLabelTier::Compact) => format!("等{item}盲审"),
+                (true, WaitLabelTier::Tight) => format!("等{item}审"),
+                (false, WaitLabelTier::Full) => format!("await {item} review"),
+                (false, WaitLabelTier::Compact) => format!("{item} rev"),
+                (false, WaitLabelTier::Tight) => format!("{item}rv"),
+            }));
+        }
+    }
+    if let Some(item_tag) = target.strip_prefix("closeout:") {
+        let item = item_tag.trim();
+        if !item.is_empty() {
+            return Some(Cow::Owned(match (is_zh, tier) {
+                (true, WaitLabelTier::Full) => format!("等 {item} 结项"),
+                (true, WaitLabelTier::Compact) => format!("等{item}结项"),
+                (true, WaitLabelTier::Tight) => format!("等{item}结"),
+                (false, WaitLabelTier::Full) => format!("await {item} close"),
+                (false, WaitLabelTier::Compact) => format!("{item} close"),
+                (false, WaitLabelTier::Tight) => format!("{item}cl"),
+            }));
+        }
+    }
+    let compact = !matches!(tier, WaitLabelTier::Full);
+    match target {
+        "eval" => Some(Cow::Borrowed(if is_zh {
+            "等评测"
+        } else if compact {
+            "eval"
+        } else {
+            "await eval"
+        })),
+        "review" => Some(Cow::Borrowed(if is_zh {
+            "等盲审"
+        } else if compact {
+            "review"
+        } else {
+            "await review"
+        })),
+        "closeout" => Some(Cow::Borrowed(if is_zh {
+            "等结项"
+        } else if compact {
+            "closeout"
+        } else {
+            "await closeout"
+        })),
+        "inner" => Some(Cow::Borrowed(if is_zh {
+            "盯内层"
+        } else if compact {
+            "inner"
+        } else {
+            "watch inner"
+        })),
+        "curation" => Some(Cow::Borrowed(if is_zh {
+            if compact {
+                "等整理"
+            } else {
+                "等知识整理"
+            }
+        } else if compact {
+            "curate"
+        } else {
+            "await curation"
+        })),
+        "slot" => Some(Cow::Borrowed(if is_zh {
+            "等槽位"
+        } else if compact {
+            "slot"
+        } else {
+            "await slot"
+        })),
+        _ => None,
+    }
+}
+
 fn compact_agent_state(state: &str, is_zh: bool) -> &str {
     if !is_zh {
         return match state {
@@ -1771,7 +2075,8 @@ fn compact_agent_state(state: &str, is_zh: bool) -> &str {
         "waiting" => "等待",
         "sleeping" => "休眠",
         "pausing" | "paused" => "暂停",
-        "retired" => "退役",
+        "retired" => "换班",
+        "completed" => "完成",
         "failed" => "失败",
         _ => state,
     }
@@ -1795,7 +2100,8 @@ fn localized_agent_state(state: &str, is_zh: bool) -> &str {
         "sleeping" => "休眠",
         "pausing" => "暂停中",
         "paused" => "已暂停",
-        "retired" => "已退役",
+        "retired" => "已换班",
+        "completed" => "已完成",
         "failed" => "失败",
         _ => state,
     }
@@ -1989,7 +2295,7 @@ pub(in crate::client::shell) fn render_fore_rsi_mobile_summary(
         ),
         (
             retired,
-            "退役",
+            "换班",
             "retired",
             st(palette.overlay0, Modifier::DIM),
         ),
@@ -2129,12 +2435,14 @@ pub(in crate::client::shell) fn collect_fore_rsi_mobile_rows(
                     config.status_indicators,
                     Some(bg),
                 );
-                let state_word = agent_state.map_or("", |st| localized_agent_state(st, is_zh));
+                let state_word = agent_state.map_or(Cow::Borrowed(""), |st| {
+                    member_state_display(member, st, false, is_zh)
+                });
                 let lead = if inner_rail { "  │ " } else { "  " };
                 let lead_w = display_width(lead)
                     .saturating_add(display_width(icon))
                     .saturating_add(1);
-                let state_w = display_width(state_word);
+                let state_w = display_width(&state_word);
                 let avail_before_state = content_width
                     .saturating_sub(lead_w)
                     .saturating_sub(state_w.saturating_add(u16::from(state_w > 0) * 2))
@@ -2176,7 +2484,7 @@ pub(in crate::client::shell) fn collect_fore_rsi_mobile_rows(
                         " ".repeat(usize::from(pad_cells)),
                         Style::default().bg(bg),
                     ));
-                    spans.push(Span::styled(state_word.to_owned(), state_style));
+                    spans.push(Span::styled(state_word.into_owned(), state_style));
                 }
                 items.push(ForeRsiMobileRow {
                     lines: vec![Line::from(spans)],

@@ -34,6 +34,7 @@ from pydantic import Field, ValidationError
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.authentication import (
     STANDBY_HARNESS_MODELS,
+    default_harness_effort,
     has_fast_local_harness_credentials,
 )
 from forersi.agent_runtimes.base_runtime import member_pane_key
@@ -84,7 +85,6 @@ from forersi.workflow_runtimes.oversight_spend import (
     read_parent_outer_session_dir,
     resolve_effective_session_budget_and_usage,
 )
-from forersi.workflow_runtimes.pool_handoff import build_task_pool_handoff_sections
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_snapshots import (
     snapshot_external_baseline_workspace,
@@ -106,9 +106,11 @@ from forersi.workflow_runtimes.task import (
 from forersi.workflow_runtimes.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
     CADENCE_DEFAULT_VALUES,
+    is_cadence_override_superseded,
     knowledge_curation_requests_path,
     pop_knowledge_curation_request,
     read_latest_task_revision_with_number,
+    read_task_cadence_revisions,
     resolve_exploration_cadence_policy,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
@@ -167,6 +169,7 @@ __all__ = [
     "coordinator_events_path",
     "coordinator_transcript_paths",
     "enqueue_coordinator_event",
+    "format_operator_steering_directive",
     "operator_intent_digest",
     "operator_intent_file_path",
     "record_operator_intent",
@@ -264,6 +267,11 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.report_outcome: str | None = None
         self.cached_standby_targets: tuple[tuple[CanonicalHarness, str, str], ...] | None = None
         self._watchdog_quota_overrides: tuple[int, dict[str, int | Literal["unlimited"]]] = (0, {})
+        self.watchdog_sidecar_running = False
+        self.watchdog_wake = asyncio.Event()
+        self._watchdog_wake_reasons: list[str] = []
+        self._watchdog_urgent_reasons: set[str] = set()
+        self._watchdog_accountability_queue: list[tuple[str, str]] = []
         self._workspace_reclaim_dirty = False
         self._workspace_reclaim_task: asyncio.Task[None] | None = None
         self._event_loop: asyncio.AbstractEventLoop | None = None
@@ -520,12 +528,37 @@ class TaskPoolWorkflow(BaseWorkflow):
         return tuple(paths)
 
     def handoff_sections(self, agent: BaseAgent) -> tuple[HandoffSection, ...]:
-        """Return task directives and pool history for non-blind roles."""
-        return build_task_pool_handoff_sections(
-            self,
-            agent,
-            intent_path=operator_intent_file_path(self.session_directory),
-        )
+        """Return non-duplicated task revision directives and `operator_intent.md` pointer for non-blind roles."""
+        if agent.role_name == "Checker":
+            return ()
+        from forersi.workflow_runtimes.working_register import build_operator_intent_pointer_lines
+
+        directive_lines: list[str] = []
+        intent_path = operator_intent_file_path(self.session_directory)
+        if (current_rev := self.task.current_task) is not None:
+            intent_exists = intent_path.is_file()
+            rev_path = current_rev.revision_file_path.resolve()
+            if intent_exists:
+                directive_lines.append(
+                    f"- Active task revision: r{current_rev.revision_number} (`{rev_path}`)"
+                )
+            else:
+                full_goal = " ".join(current_rev.task_submission.goal.split())
+                directive_lines.append(
+                    f"- Task r{current_rev.revision_number} (`{rev_path}`): {full_goal}"
+                )
+            if joined_stops := "; ".join(
+                " ".join(str(c).split())
+                for c in current_rev.task_submission.constraints.stop_conditions
+                if str(c).strip()
+            ):
+                directive_lines.append(f"- Stop conditions: {joined_stops}")
+            if current_rev.task_submission.task_comments and not intent_exists:
+                for comment in current_rev.task_submission.task_comments:
+                    if cleaned := " ".join(str(comment).split()):
+                        directive_lines.append(f"- Task comment: {cleaned}")
+        directive_lines.extend(build_operator_intent_pointer_lines(self.session_directory))
+        return (("Task Requirements & Notes", tuple(directive_lines)),) if directive_lines else ()
 
     def effective_team_roles(
         self,
@@ -656,7 +689,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     AgentAllocation(
                         harness=hk,
                         model=chosen_model,
-                        effort="medium",
+                        effort=default_harness_effort(hk),
                         quota=0,
                     )
                 )
@@ -684,7 +717,8 @@ class TaskPoolWorkflow(BaseWorkflow):
                 if donor is not None
                 else AgentAllocation(
                     model=self.config.entry_model or "gpt-5.4",
-                    effort=self.config.entry_effort or "medium",
+                    effort=self.config.entry_effort
+                    or default_harness_effort(self.config.harness_or_default),
                     quota=quota,
                 )
             ]
@@ -990,6 +1024,211 @@ class TaskPoolWorkflow(BaseWorkflow):
                 await self.relay_operator_intent_update(ev.summary, sender=ev.source)
         return len(events)
 
+    def record_node_queued_wait(self, exploration_id: str, wait_seconds: float) -> None:
+        """Optional single-owner hook crediting lock-queue wait seconds onto `exploration_id`."""
+        _ = (exploration_id, wait_seconds)
+
+    def mark_watchdog_sidecar_running(self, *, running: bool) -> None:
+        """Record whether the attached `sidecar-watchdog` subworkflow is currently active."""
+        self.watchdog_sidecar_running = running
+
+    def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
+        """Wake attached `sidecar-watchdog` on an explicit anomaly or Checker rejection signal."""
+        cleaned = reason.strip()
+        if cleaned:
+            if cleaned not in self._watchdog_wake_reasons:
+                self._watchdog_wake_reasons.append(cleaned)
+            if urgent:
+                self._watchdog_urgent_reasons.add(cleaned)
+        self.watchdog_wake.set()
+
+    def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
+        """Drain pending explicit anomaly wake reasons for attached `sidecar-watchdog`."""
+        self.watchdog_wake.clear()
+        reasons = tuple(self._watchdog_wake_reasons)
+        self._watchdog_wake_reasons.clear()
+        return reasons
+
+    def consume_watchdog_urgent_reasons(self) -> frozenset[str]:
+        """Drain explicit wake reasons marked `urgent=True` since the last Watchdog poll."""
+        urgent_set = frozenset(self._watchdog_urgent_reasons)
+        self._watchdog_urgent_reasons.clear()
+        return urgent_set
+
+    def record_checker_directional_rejection(self, exploration_id: str, reason: str) -> None:
+        """Queue a `premise_or_bloat` Checker rejection for Watchdog joint-accountability review."""
+        self._watchdog_accountability_queue.append((exploration_id, reason))
+        if self.watchdog_sidecar_running:
+            self.request_watchdog_review(
+                f"Checker rejected candidate #{exploration_id} on premise_or_bloat; check joint accountability.",
+                urgent=True,
+            )
+
+    def consume_watchdog_accountability_faults(
+        self,
+        observed_node_ids: Sequence[str],
+    ) -> list[tuple[str, str]]:
+        """Pop `(node_id, reason)` pairs where `Watchdog` previously passed `node_id` via `observe`."""
+        observed = set(observed_node_ids)
+        matched = [pair for pair in self._watchdog_accountability_queue if pair[0] in observed]
+        self._watchdog_accountability_queue.clear()
+        return matched
+
+    def notify_knowledge_curation_progress(self) -> None:
+        """Wake attached `AttachedKnowledgeLiveSidecar` when settled candidates or intervals change."""
+        kb_sidecar = getattr(self, "knowledge_live_sidecar", None)
+        if not self.shutting_down and kb_sidecar is not None:
+            kb_sidecar.notify_progress()
+
+    def on_coordinator_resumed(self) -> None:
+        """Wake waiting role loops after `Coordinator.resume_workflow` activates execution."""
+        notify_fn = getattr(self, "notify_operator_interrupt", None)
+        if callable(notify_fn):
+            notify_fn()
+
+    def request_knowledge_curation_flush(
+        self,
+        *,
+        reason: str = "",
+        scout_focus: str | None = None,
+        flush_unsettled_batch: bool = True,
+        target_layer: Literal["auto", "inner", "outer"] = "auto",
+    ) -> None:
+        """Request an immediate `AttachedKnowledgeLiveSidecar` curation flush and/or scout."""
+        _ = (reason, target_layer)
+        kb_sidecar = getattr(self, "knowledge_live_sidecar", None)
+        if self.shutting_down or kb_sidecar is None:
+            return
+        if flush_unsettled_batch:
+            kb_sidecar.request_flush(scout_focus=scout_focus)
+        elif scout_focus and scout_focus.strip():
+            kb_sidecar.request_scout(scout_focus)
+
+    def apply_coordinator_knowledge_curation_directive(
+        self,
+        *,
+        reason: str,
+        flush_knowledge_curation: bool = False,
+        knowledge_scout_focus: str | None = None,
+        target_layer: Literal["auto", "inner", "outer"] | None = None,
+    ) -> dict[str, object]:
+        """Dispatch Coordinator `flush_knowledge_curation` / `knowledge_scout_focus` and format response fields."""
+        clean_focus = " ".join((knowledge_scout_focus or "").split()) or None
+        if flush_knowledge_curation or clean_focus is not None:
+            self.request_knowledge_curation_flush(
+                reason=reason,
+                scout_focus=clean_focus,
+                flush_unsettled_batch=bool(flush_knowledge_curation),
+                target_layer=target_layer or "auto",
+            )
+        else:
+            self.notify_knowledge_curation_progress()
+        out: dict[str, object] = {
+            "knowledge_curation_flushed": bool(flush_knowledge_curation),
+            "knowledge_scout_focus": clean_focus,
+        }
+        if target_layer is not None:
+            out["knowledge_target_layer"] = target_layer
+        return out
+
+    def _apply_watchdog_cadence_overrides(
+        self,
+        *,
+        max_inflight_syntheses: int | None = None,
+        min_non_merge_nodes_between_syntheses: int | None = None,
+        impasse_restudy_streak: int | None = None,
+        knowledge_curation_interval: int | None = None,
+        watchdog_reflection_interval: int | None = None,
+        persist_synthesis_fields: bool = False,
+    ) -> dict[str, int]:
+        """Validate Watchdog cadence values and persist supported `*_override` fields onto `self.checkpoint`."""
+        specs: tuple[tuple[str, int | None, int, bool], ...] = (
+            ("max_inflight_syntheses", max_inflight_syntheses, 0, persist_synthesis_fields),
+            (
+                "min_non_merge_nodes_between_syntheses",
+                min_non_merge_nodes_between_syntheses,
+                0,
+                persist_synthesis_fields,
+            ),
+            ("impasse_restudy_streak", impasse_restudy_streak, 1, persist_synthesis_fields),
+            ("knowledge_curation_interval", knowledge_curation_interval, 0, True),
+            ("watchdog_reflection_interval", watchdog_reflection_interval, 0, True),
+        )
+        applied: dict[str, int] = {}
+        persisted_any = False
+        ckpt: Any = getattr(self, "checkpoint", None)
+        for field_name, raw_val, floor, should_persist in specs:
+            if raw_val is None:
+                continue
+            cleaned = max(floor, int(raw_val))
+            applied[field_name] = cleaned
+            if should_persist and ckpt is not None and hasattr(ckpt, f"{field_name}_override"):
+                setattr(ckpt, f"{field_name}_override", cleaned)
+                persisted_any = True
+        if persisted_any and ckpt is not None:
+            rev = self.task.current_task
+            ckpt.exploration_policy_revision = rev.revision_number if rev is not None else 1
+            self.save_checkpoint()
+        if "knowledge_curation_interval" in applied:
+            self.notify_knowledge_curation_progress()
+        return applied
+
+    def _sync_checkpoint_cadence_overrides(
+        self,
+        fields: Sequence[str],
+        *,
+        previous: TaskRevision | None = None,
+        current: TaskRevision | None = None,
+    ) -> TaskRevision | None:
+        """Yield Watchdog cadence overrides on `self.checkpoint` when superseded by `TaskConstraints`."""
+        rev = current or self.task.current_task
+        ckpt: Any = getattr(self, "checkpoint", None)
+        if rev is None or ckpt is None:
+            return rev
+        tracked = [f for f in fields if hasattr(ckpt, f"{f}_override")]
+        if not tracked:
+            return rev
+        if not any(getattr(ckpt, f"{f}_override", None) is not None for f in tracked):
+            if hasattr(ckpt, "exploration_policy_revision"):
+                ckpt.exploration_policy_revision = 0
+            return rev
+        policy_rev = int(getattr(ckpt, "exploration_policy_revision", 0) or 0)
+        recorded_rev = (
+            next(
+                (cand for cand in self.task.task_revisions if cand.revision_number == policy_rev),
+                previous,
+            )
+            if policy_rev > 0
+            else previous
+        )
+        recorded_c = recorded_rev.task_submission.constraints if recorded_rev is not None else None
+        curr_c = rev.task_submission.constraints
+        explicit_revs = read_task_cadence_revisions(self.session_directory)
+        eff_policy_rev = (
+            policy_rev
+            if policy_rev > 0
+            else (previous.revision_number if previous is not None else 0)
+        )
+        for field_name in tracked:
+            if is_cadence_override_superseded(
+                field_name,
+                policy_revision=eff_policy_rev,
+                latest_revision=rev.revision_number,
+                current_value=getattr(curr_c, field_name),
+                recorded_value=(
+                    getattr(recorded_c, field_name) if recorded_c is not None else None
+                ),
+                explicit_cadence_revisions=explicit_revs,
+                has_recorded_revision=(
+                    recorded_c is not None if field_name == "knowledge_curation_interval" else True
+                ),
+            ):
+                setattr(ckpt, f"{field_name}_override", None)
+        if hasattr(ckpt, "exploration_policy_revision"):
+            still_has = any(getattr(ckpt, f"{f}_override", None) is not None for f in tracked)
+            ckpt.exploration_policy_revision = rev.revision_number if still_has else 0
+        return rev
+
     def render_role_prompt(
         self,
         template: str,
@@ -1009,7 +1248,6 @@ class TaskPoolWorkflow(BaseWorkflow):
             "knowledge_store": self.knowledge_store,
             "operator_intent_path": intent_file,
             "operator_intent_exists": intent_file.is_file(),
-            "overview_report_path": self.overview_report_path,
             "frontier_brief_path": self.frontier_brief_path,
             "reference_sessions": self.reference_sessions,
             "session_skills": self.session_skills,
@@ -1022,6 +1260,10 @@ class TaskPoolWorkflow(BaseWorkflow):
             ),
             **self.extra_prompt_context(),
         }
+        if template.startswith(("coordinator/", "watchdog/", "supervisor/")):
+            merged.setdefault("overview_report_path", self.overview_report_path)
+        else:
+            merged.pop("overview_report_path", None)
         if template.startswith("coordinator/"):
             merged.setdefault("global_situation_snapshot", self.global_situation_snapshot())
             merged.setdefault("discoverable_skills", self.discoverable_optional_skills())
@@ -1679,13 +1921,19 @@ class TaskPoolWorkflow(BaseWorkflow):
             )
             role_names = tuple(self.agent_roles.keys())
 
-            should_snapshot_harnesses = (
+            now_mono = time.monotonic()
+            recently_snapshotted = (
+                self.last_portable_snapshot_at is not None
+                and (now_mono - self.last_portable_snapshot_at) < 5.0
+            )
+            should_snapshot_harnesses = not recently_snapshotted and (
                 effective_outcome is not None
                 or self.shutting_down
                 or self.last_portable_snapshot_at is None
-                or (time.monotonic() - self.last_portable_snapshot_at)
+                or (now_mono - self.last_portable_snapshot_at)
                 >= self.PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS
             )
+            skip_baseline_copy = self._is_host_stopping()
 
             def render_snapshot() -> SessionUsageSummary:
                 items = self.exploration_pool.list()
@@ -1714,7 +1962,8 @@ class TaskPoolWorkflow(BaseWorkflow):
                     knowledge_store=self.knowledge_store,
                     write_brief=False,
                 )
-                snapshot_external_baseline_workspace(self.session_directory)
+                if not skip_baseline_copy:
+                    snapshot_external_baseline_workspace(self.session_directory)
                 if should_snapshot_harnesses:
                     snapshot_portable_harness_storage(self.session_directory)
                 return usage
@@ -1784,6 +2033,61 @@ class TaskPoolWorkflow(BaseWorkflow):
                 return True
 
     @classmethod
+    def _reset_paused_stop_checkpoint(cls, session_directory: Path) -> None:
+        """Hook for subclasses to clear pending inboxes/cycle state in `checkpoint.json` on offline stop."""
+        _ = session_directory
+
+    @classmethod
+    async def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
+        """Finalize an already-paused pool session offline from `forersi stop` or the UI."""
+        from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
+        from forersi.workflow_runtimes.exploration_pool import ACTIVE_EXPLORATION_STATUSES
+        from forersi.workflow_runtimes.types import BASELINE_ID
+
+        task = Task(session_directory, auto_start_clock=False)
+        if task.current_task is None:
+            return
+        stop = task.record_operator_stop(reason.strip())
+        db_path = session_directory / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+        has_owned_pool = cls.owns_exploration_pool or db_path.is_file()
+        pool = ExplorationPool(
+            session_directory,
+            read_only=not has_owned_pool,
+            elapsed_clock=lambda: task.elapsed_seconds,
+        )
+        if has_owned_pool:
+            pool.clear_open_active_work_spans()
+            worker_stop_reason = redact_worker_budget_figures(stop.reason)
+            for item in pool.list():
+                if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
+                    baseline_ok = (
+                        cls.owns_exploration_pool
+                        and item.exploration_id == BASELINE_ID
+                        and (
+                            not item.experiment_spec
+                            or any(m.status == "valid" for m in item.measurements)
+                        )
+                    )
+                    pool.update(
+                        item.exploration_id,
+                        status="mature" if baseline_ok else "retired",
+                        branch_stop_reason=worker_stop_reason,
+                    )
+        await cls.cleanup_stopped_session_resources(
+            session_directory,
+            reason=f"Workflow finalized (operator): {stop.reason}",
+            retire=True,
+        )
+        cls._reset_paused_stop_checkpoint(session_directory)
+        await asyncio.to_thread(
+            cls.finalize_stopped_pool_artifacts,
+            session_directory,
+            pool,
+            task.current_task.task_submission.goal,
+            stop.reason,
+        )
+
+    @classmethod
     def finalize_stopped_pool_artifacts(
         cls,
         session_directory: Path,
@@ -1817,6 +2121,158 @@ class TaskPoolWorkflow(BaseWorkflow):
                 session_directory,
                 package_roots=persisted_roots or cls.knowledge_dirs,
             ),
+        )
+
+    def _collect_checkpoint_retired_records(
+        self,
+        seed_records: Mapping[str, Sequence[str]],
+    ) -> dict[str, list[str]]:
+        """Merge persisted `seed_records` with live `workgroup.retired_records` owning saved transcripts."""
+        from forersi.agent_runtimes import find_saved_member_harnesses
+
+        retired_records: dict[str, list[str]] = {
+            name: list(paths) for name, paths in seed_records.items()
+        }
+        for group in tuple(self.workgroups.values()):
+            for name, paths in tuple(group.retired_records.items()):
+                wg_part, sep, ag_part = name.partition("/")
+                wg_name = wg_part.strip() if sep and wg_part.strip() else group.workgroup_name
+                ag_name = ag_part.strip() if sep else name.strip()
+                if paths or (
+                    wg_name
+                    and ag_name
+                    and find_saved_member_harnesses(self.session_directory, wg_name, ag_name)
+                ):
+                    retired_records[name] = list(
+                        dict.fromkeys((*retired_records.get(name, ()), *(str(p) for p in paths)))
+                    )
+        return retired_records
+
+    def _restore_common_checkpoint_fields(
+        self,
+        checkpoint: Any,
+        *,
+        coordinator_role_name: str = "Coordinator",
+    ) -> None:
+        """Restore `agent_name_counters`, `retired_records`, `coordinator_name`, and `pending_agent_inboxes`."""
+        from forersi.workflow_runtimes.session_location import rebase_session_internal_path
+
+        self.coordinator_decision_log = list(getattr(checkpoint, "coordinator_decision_log", ()))
+        self.coordinator_open_watchpoints = list(
+            getattr(checkpoint, "coordinator_open_watchpoints", ())
+        )
+        self.agent_scheduler.agent_name_counters.update(checkpoint.agent_name_counters)
+        if checkpoint.coordinator_name:
+            self.workgroups.global_workgroup.saved_agent_names[coordinator_role_name] = (
+                checkpoint.coordinator_name
+            )
+        for member_name, paths in checkpoint.retired_records.items():
+            wg_name, sep, _ = member_name.partition("/")
+            group = (
+                self.workgroups.global_workgroup
+                if not sep or wg_name == self.config.GLOBAL_WORKGROUP_NAME
+                else self.workgroups.ensure(wg_name)
+            )
+            group.retired_records[member_name] = tuple(
+                Path(rebase_session_internal_path(p, self.session_directory)) for p in paths
+            )
+        self.workgroups.restore_pending_inboxes(checkpoint.pending_agent_inboxes)
+
+    def _apply_watchdog_pool_mutations(
+        self,
+        *,
+        invalidate_node_ids: Sequence[str],
+        demote_mature_node_ids: Sequence[str],
+        reason: str,
+        active_id_attr: str = "",
+    ) -> tuple[list[str], list[str]]:
+        """Invalidate flawed measurements or demote `mature` candidates synchronously."""
+        from forersi.workflow_runtimes.types import BASELINE_ID
+
+        ckpt = getattr(self, "checkpoint", None)
+        invalidated: list[str] = []
+        demoted: list[str] = []
+        for raw_id in invalidate_node_ids:
+            eid = raw_id.strip().lstrip("#")
+            if eid and eid != BASELINE_ID:
+                with suppress(FileNotFoundError):
+                    self.exploration_pool.invalidate_measurements(
+                        eid,
+                        f"Watchdog invalidated measurements: {reason}",
+                    )
+                    invalidated.append(eid)
+                    if (
+                        ckpt is not None
+                        and active_id_attr
+                        and getattr(ckpt, active_id_attr, None) == eid
+                        and self.exploration_pool.get(eid).status != "mature"
+                    ):
+                        setattr(ckpt, active_id_attr, None)
+        for raw_id in demote_mature_node_ids:
+            eid = raw_id.strip().lstrip("#")
+            if eid and eid != BASELINE_ID:
+                with suppress(FileNotFoundError):
+                    item = self.exploration_pool.get(eid)
+                    if item.status == "mature":
+                        self.exploration_pool.update(
+                            eid,
+                            status="retired",
+                            adopted_conditions=[],
+                            branch_stop_reason=f"Demoted by Watchdog: {reason}",
+                        )
+                        demoted.append(eid)
+                        if (
+                            ckpt is not None
+                            and active_id_attr
+                            and getattr(ckpt, active_id_attr, None) == eid
+                        ):
+                            setattr(ckpt, active_id_attr, None)
+        return invalidated, demoted
+
+    def resolve_workgroup_seat_name(
+        self,
+        workgroup_name: str,
+        role_prefix: str,
+        seat_number: int,
+        *,
+        explicit_name: str | None = None,
+        rebase_paths: bool = False,
+    ) -> str:
+        """Sync `checkpoint.retired_records` onto `workgroup_name` and resolve the active logical seat name."""
+        from forersi.agent_runtimes.saved_transcript import discover_saved_members
+        from forersi.workflow_runtimes.session_location import rebase_session_internal_path
+
+        group = self.workgroups.ensure(workgroup_name)
+        prefix = f"{workgroup_name}/"
+        retired_map = getattr(getattr(self, "checkpoint", None), "retired_records", {})
+        if isinstance(retired_map, Mapping):
+            for full_key, raw_paths in retired_map.items():
+                if full_key.startswith(prefix) and full_key not in group.retired_records:
+                    group.retired_records[full_key] = tuple(
+                        Path(
+                            rebase_session_internal_path(p, self.session_directory)
+                            if rebase_paths
+                            else p
+                        )
+                        for p in raw_paths
+                    )
+        clean_explicit = (explicit_name or "").strip()
+        if clean_explicit and not group.is_member_retired(clean_explicit):
+            return clean_explicit
+        historical_names = tuple(
+            ag_name
+            for wg_name, ag_name in discover_saved_members(self.session_directory)
+            if wg_name == workgroup_name
+        )
+        if clean_explicit:
+            return group.allocate_successor_member_name(
+                clean_explicit,
+                historical_names=historical_names,
+            )
+        return group.resolve_logical_seat_member_name(
+            role_prefix,
+            seat_number,
+            historical_names=historical_names,
         )
 
     @staticmethod
@@ -1863,6 +2319,9 @@ class BaseCoordinatorAgent(BaseAgent):
         self.operator_rotation_requested_at = 0.0
         self.operator_rotation_in_flight = False
         tools = [register_agent_tool(tool, workflow=workflow) for tool in coordinator_tools]
+        for builtin_tool in (self.resume_workflow, self.stop_workflow):
+            if not any(existing.__name__ == builtin_tool.__name__ for existing in tools):
+                tools.append(register_agent_tool(builtin_tool, workflow=workflow))
         if not any(tool.__name__ == rotate_coordinator_session.__name__ for tool in tools):
             tools.append(register_agent_tool(rotate_coordinator_session, coordinator=self))
         if workflow.is_resident_coordinator_enabled():
@@ -1897,6 +2356,61 @@ class BaseCoordinatorAgent(BaseAgent):
             return
         self.add_to_inbox(cleaned, sender=sender, coalesce_key=coalesce_key)
 
+    async def resume_workflow(self, *, workflow: TaskPoolWorkflow) -> dict[str, object]:
+        """Resume execution of a paused, stopped, or standby workflow session."""
+        rev = await resume_pool_workflow(workflow)
+        await workflow.activate_from_coordinator()
+        workflow.on_coordinator_resumed()
+        return {
+            "resumed": True,
+            "revision_number": rev.revision_number,
+            "resumed_revision_number": rev.revision_number,
+        }
+
+    async def stop_workflow(
+        self,
+        reason: str,
+        *,
+        finish_task: bool = False,
+        workflow: TaskPoolWorkflow,
+    ) -> dict[str, object]:
+        """Pause resumably (`finish_task=False`) or conclude (`finish_task=True`) the active session."""
+        cleaned = reason.strip()
+        if not cleaned:
+            raise ToolError("`reason` must be non-empty.")
+        return stop_pool_workflow(workflow, cleaned, finish_task=finish_task)
+
+    def _prepare_coordinator_settlement(
+        self,
+        tool_name: str,
+        summary: str,
+        followup_directions: Sequence[str] | None,
+    ) -> tuple[str, list[str]]:
+        self.require_tool_submission(tool_name)
+        cleaned_summary = summary.strip()
+        if not cleaned_summary:
+            raise ToolError("`summary` must be non-empty.")
+        cleaned_dirs = [
+            item.strip() for item in (followup_directions or ()) if item and item.strip()
+        ]
+        return cleaned_summary, cleaned_dirs
+
+    def _finalize_coordinator_settlement(
+        self,
+        step: CoordinatorStep,
+        log_label: str,
+        cleaned_summary: str,
+    ) -> None:
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+        self.workflow.coordinator_decision_log.append(f"[{stamp}] {log_label}: {cleaned_summary}")
+        write_coordinator_register(
+            self.workflow,
+            active_state=step,
+            recent_decisions=tuple(self.workflow.coordinator_decision_log),
+            open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
+        )
+        self.workflow.save_checkpoint()
+
     async def complete_escalation_arbitration(
         self,
         summary: str,
@@ -1905,16 +2419,8 @@ class BaseCoordinatorAgent(BaseAgent):
         followup_directions: list[str] | None = None,
     ) -> dict[str, object]:
         """Settle `ARBITRATE_ESCALATION` with a primary-evidence decision and optional team follow-up."""
-        self.require_tool_submission("complete_escalation_arbitration")
-        cleaned_summary = summary.strip()
-        if not cleaned_summary:
-            raise ToolError("`summary` must be non-empty.")
-        cleaned_directions = [
-            item.strip() for item in (followup_directions or []) if item and item.strip()
-        ]
-        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
-        self.workflow.coordinator_decision_log.append(
-            f"[{stamp}] ARBITRATE_ESCALATION: {cleaned_summary}"
+        cleaned_summary, cleaned_directions = self._prepare_coordinator_settlement(
+            "complete_escalation_arbitration", summary, followup_directions
         )
         if clarified_intent_update and clarified_intent_update.strip():
             clarified = clarified_intent_update.strip()
@@ -1932,13 +2438,9 @@ class BaseCoordinatorAgent(BaseAgent):
                 cleaned_directions,
                 source_summary=cleaned_summary,
             )
-        write_coordinator_register(
-            self.workflow,
-            active_state=CoordinatorStep.ARBITRATE_ESCALATION,
-            recent_decisions=tuple(self.workflow.coordinator_decision_log),
-            open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
+        self._finalize_coordinator_settlement(
+            CoordinatorStep.ARBITRATE_ESCALATION, "ARBITRATE_ESCALATION", cleaned_summary
         )
-        self.workflow.save_checkpoint()
         return {"arbitrated": True, "summary": cleaned_summary}
 
     async def complete_checkpoint_review(
@@ -1950,22 +2452,13 @@ class BaseCoordinatorAgent(BaseAgent):
         open_watchpoints: list[str] | None = None,
     ) -> dict[str, object]:
         """Settle `REVIEW_CHECKPOINT` after auditing stage alignment against original user intent and budget."""
-        self.require_tool_submission("complete_checkpoint_review")
-        cleaned_summary = summary.strip()
-        if not cleaned_summary:
-            raise ToolError("`summary` must be non-empty.")
-        cleaned_directions = [
-            item.strip() for item in (followup_directions or []) if item and item.strip()
-        ]
+        cleaned_summary, cleaned_directions = self._prepare_coordinator_settlement(
+            "complete_checkpoint_review", summary, followup_directions
+        )
         if open_watchpoints is not None:
             self.workflow.coordinator_open_watchpoints = [
                 wp.strip() for wp in open_watchpoints if wp and wp.strip()
             ]
-        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
-        status_tag = "aligned" if aligned_with_user_intent else "course-corrected"
-        self.workflow.coordinator_decision_log.append(
-            f"[{stamp}] REVIEW_CHECKPOINT ({status_tag}): {cleaned_summary}"
-        )
         if not aligned_with_user_intent or cleaned_directions:
             if cleaned_directions:
                 self.workflow.enqueue_coordinator_followup_directions(
@@ -1976,17 +2469,13 @@ class BaseCoordinatorAgent(BaseAgent):
                 cleaned_summary,
                 sender=self.get_full_name(),
             )
-        write_coordinator_register(
-            self.workflow,
-            active_state=CoordinatorStep.REVIEW_CHECKPOINT,
-            recent_decisions=tuple(self.workflow.coordinator_decision_log),
-            open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
+        status_tag = "aligned" if aligned_with_user_intent else "course-corrected"
+        self._finalize_coordinator_settlement(
+            CoordinatorStep.REVIEW_CHECKPOINT,
+            f"REVIEW_CHECKPOINT ({status_tag})",
+            cleaned_summary,
         )
-        self.workflow.save_checkpoint()
-        return {
-            "reviewed": True,
-            "aligned_with_user_intent": bool(aligned_with_user_intent),
-        }
+        return {"reviewed": True, "aligned_with_user_intent": bool(aligned_with_user_intent)}
 
     async def complete_closeout_verification(
         self,
@@ -1997,14 +2486,10 @@ class BaseCoordinatorAgent(BaseAgent):
         followup_directions: list[str] | None = None,
     ) -> dict[str, object]:
         """Settle `VERIFY_CLOSEOUT` by approving final closeout hooks + `TaskStop` or returning gaps to workers."""
-        self.require_tool_submission("complete_closeout_verification")
-        cleaned_summary = summary.strip()
-        if not cleaned_summary:
-            raise ToolError("`summary` must be non-empty.")
-        cleaned_paths = [
-            raw.strip() for raw in (inspected_primary_paths or []) if raw and raw.strip()
-        ]
-        for raw_path in cleaned_paths:
+        cleaned_summary, cleaned_directions = self._prepare_coordinator_settlement(
+            "complete_closeout_verification", summary, followup_directions
+        )
+        for raw_path in (p.strip() for p in (inspected_primary_paths or ()) if p and p.strip()):
             resolved = Path(raw_path).expanduser()
             if not resolved.is_absolute():
                 resolved = (self.workflow.session_directory / resolved).resolve()
@@ -2012,13 +2497,10 @@ class BaseCoordinatorAgent(BaseAgent):
                 raise ToolError(
                     f"`inspected_primary_paths` entry `{raw_path}` does not exist on disk."
                 )
-        cleaned_directions = [
-            item.strip() for item in (followup_directions or []) if item and item.strip()
-        ]
         if not approved and not cleaned_directions:
             cleaned_directions = [cleaned_summary]
-        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
         verdict_tag = "approved" if approved else "rejected_for_followup"
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
         self.workflow.coordinator_decision_log.append(
             f"[{stamp}] VERIFY_CLOSEOUT ({verdict_tag}): {cleaned_summary}"
         )
@@ -3049,12 +3531,20 @@ def record_task_submission_intent(
         if comments:
             interpreted_parts.append(comments)
         if submission.constraints.stop_conditions:
-            stop_line = f"Stop conditions: {list(submission.constraints.stop_conditions)}"
-            if stop_line not in existing_text:
+            joined_stops = "; ".join(
+                str(s).strip() for s in submission.constraints.stop_conditions if str(s).strip()
+            )
+            stop_line = f"Stop conditions: {joined_stops}"
+            if joined_stops and stop_line not in existing_text:
                 interpreted_parts.append(stop_line)
         if submission.constraints.common_constraints:
-            common_line = f"Common invariants: {dict(submission.constraints.common_constraints)}"
-            if common_line not in existing_text:
+            joined_common = "; ".join(
+                f"{k}={v}"
+                for k, v in submission.constraints.common_constraints.items()
+                if str(k).strip()
+            )
+            common_line = f"Common invariants: {joined_common}"
+            if joined_common and common_line not in existing_text:
                 interpreted_parts.append(common_line)
         if raw_parts or interpreted_parts:
             record_operator_intent(
@@ -3084,11 +3574,11 @@ def record_task_submission_intent(
         added_stops = [s for s in curr_stops if s not in prev_stops]
         removed_stops = [s for s in prev_stops if s not in curr_stops]
         if added_stops:
-            deltas.append(f"- Added `stop_conditions`: {added_stops}")
+            deltas.append("- Added stop conditions: " + "; ".join(added_stops))
         if removed_stops:
-            deltas.append(f"- Removed `stop_conditions`: {removed_stops}")
-        if not added_stops and not removed_stops:
-            deltas.append(f"- Reordered `stop_conditions`: {curr_stops}")
+            deltas.append("- Removed stop conditions: " + "; ".join(removed_stops))
+        if not added_stops and not removed_stops and curr_stops:
+            deltas.append("- Reordered stop conditions: " + "; ".join(curr_stops))
     if (
         submission.constraints.common_constraints
         != previous_submission.constraints.common_constraints
@@ -3109,6 +3599,23 @@ def record_task_submission_intent(
             source=f"Task revision #{current.revision_number} update",
             note="\n".join(deltas),
         )
+
+
+def format_operator_steering_directive(
+    note: str,
+    *,
+    interpreted_intent: str | None = None,
+    expanded_checks: Sequence[str] | None = None,
+) -> str:
+    """Combine a verbatim user note with optional interpreted intent and concrete checks."""
+    parts = [note.strip()]
+    if interpreted_intent and interpreted_intent.strip():
+        parts.append(interpreted_intent.strip())
+    if expanded_checks:
+        checks = [c.strip() for c in expanded_checks if c and c.strip()]
+        if checks:
+            parts.append("Make sure we cover: " + "; ".join(checks))
+    return "\n".join(part for part in parts if part).strip()
 
 
 async def rotate_coordinator_session(*, coordinator: BaseCoordinatorAgent) -> dict[str, object]:

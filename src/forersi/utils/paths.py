@@ -4,24 +4,29 @@
 """Git-root path resolution and atomic owner-only (`0700`) UTF-8 file writes."""
 
 import errno
+import json
 import os
 import secrets
 import shutil
 import stat
+import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Generator, Iterable, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import BinaryIO
 
 __all__ = [
     "append_unique_lines",
+    "exclusive_file_lock",
     "is_link_or_junction",
     "link_directory",
     "link_or_copy_shared_file",
     "merge_and_link_shared_subdir",
     "prune_covered_directories",
+    "read_json_object",
+    "read_jsonl_objects",
     "read_unique_lines",
     "remove_directory_tree",
     "replace_path",
@@ -149,6 +154,34 @@ def write_private_bytes(path: Path, data: bytes) -> None:
         if temporary_path is not None:
             with suppress(OSError):
                 temporary_path.unlink(missing_ok=True)
+
+
+def read_json_object(path: Path) -> dict[str, object] | None:
+    """Read a top-level JSON dictionary from UTF-8 `path`, returning `None` if absent or malformed."""
+    if not path.is_file():
+        return None
+    with suppress(OSError, UnicodeError, ValueError):
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def read_jsonl_objects(path: Path) -> list[dict[str, object]]:
+    """Read valid JSON dictionary rows from JSONL `path`, skipping blank or truncated lines."""
+    if not path.is_file():
+        return []
+    rows: list[dict[str, object]] = []
+    with suppress(OSError):
+        for raw_line in path.read_bytes().splitlines():
+            stripped = raw_line.strip()
+            if not stripped or not stripped.startswith(b"{"):
+                continue
+            with suppress(UnicodeDecodeError, ValueError):
+                parsed = json.loads(stripped.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    rows.append(parsed)
+    return rows
 
 
 def read_unique_lines(path: Path) -> list[str]:
@@ -417,6 +450,66 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
     except OSError:
         if not ignore_errors:
             raise
+
+
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_FILE_LOCKS: dict[Path, tuple[threading.RLock, list[int], list[BinaryIO | None]]] = {}
+
+
+@contextmanager
+def exclusive_file_lock(
+    lock_path: Path,
+    *,
+    timeout_seconds: float = 15.0,
+) -> Generator[None]:
+    """Acquire a thread-reentrant and cross-process exclusive OS lock on `lock_path`.
+
+    Serializes both multi-threaded callers inside the current Python process (via a per-path
+    `threading.RLock`, allowing deadlock-free same-thread re-entry) and separate OS processes (via
+    `try_lock_file_nonblocking` / `unlock_file`) within a bounded monotonic `timeout_seconds`.
+    """
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    canonical = lock_path.resolve()
+    with _PROCESS_LOCKS_GUARD:
+        entry = _PROCESS_FILE_LOCKS.get(canonical)
+        if entry is None:
+            entry = (threading.RLock(), [0], [None])
+            _PROCESS_FILE_LOCKS[canonical] = entry
+    rlock, depth_cell, handle_cell = entry
+    deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+    remaining = max(0.05, deadline - time.monotonic())
+    if not rlock.acquire(timeout=remaining):
+        raise TimeoutError(f"Timed out waiting for in-process lock on {canonical}")
+    try:
+        if depth_cell[0] == 0:
+            handle = canonical.open("a+b")
+            locked = False
+            try:
+                while not (locked := try_lock_file_nonblocking(handle)):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for file lock on {canonical}")
+                    time.sleep(0.02)
+            except BaseException:
+                if locked:
+                    unlock_file(handle)
+                handle.close()
+                raise
+            handle_cell[0] = handle
+        depth_cell[0] += 1
+        try:
+            yield
+        finally:
+            depth_cell[0] -= 1
+            if depth_cell[0] == 0:
+                active_handle = handle_cell[0]
+                handle_cell[0] = None
+                if active_handle is not None:
+                    try:
+                        unlock_file(active_handle)
+                    finally:
+                        active_handle.close()
+    finally:
+        rlock.release()
 
 
 def try_lock_file_nonblocking(handle: BinaryIO) -> bool:

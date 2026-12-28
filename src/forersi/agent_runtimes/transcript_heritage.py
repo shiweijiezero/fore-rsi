@@ -48,6 +48,23 @@ CLAUDE_LOCAL_COMMAND_TAG_RE = re.compile(
     r"</(?:local-command-caveat|local-command-stdout|command-name|command-message|command-args)>",
     flags=re.DOTALL | re.IGNORECASE,
 )
+_INJECTED_TURN1_OR_COMPACTION_PREFIXES = (
+    "Clean-boundary conversation rotation (",
+    "Context overflow reset:",
+    "Fresh restart after a mid-turn reset (",
+    "Your earlier conversation context was just compacted.",
+)
+_INJECTED_HANDOFF_END_MARKERS = (
+    "Turn-1 mandatory reread (`shared/operator_intent.md` + session reference files on disk):",
+    "Re-read `shared/operator_intent.md` and raw primary files directly in full from the paths given in your step prompt before acting.",
+    "Mandatory post-compaction re-anchor rule:",
+    "Session reference files on disk (open as needed):",
+)
+_INJECTED_PROMPT_TAIL_MARKERS = (
+    "\n# Live Working Register",
+    "\n# Active Task Requirements",
+    "\n# Task Requirements Update",
+)
 FAST_SKIP_LINE_MARKERS = (
     '"type":"GENERIC"',
     '"type": "GENERIC"',
@@ -179,11 +196,32 @@ class TranscriptTurnRecord:
 
 
 def strip_injected_prompt_wrappers(raw_text: str) -> str:
-    """Remove `<USER_REQUEST>`, `<system-reminder>`, and local CLI command tags from user prose."""
+    """Remove `<USER_REQUEST>`, `<system-reminder>`, Turn-1 handoff headers, and tail registers."""
     unwrapped = extract_user_request(raw_text)
     without_reminders = SYSTEM_REMINDER_BLOCK_RE.sub("", unwrapped)
-    without_cli_meta = CLAUDE_LOCAL_COMMAND_TAG_RE.sub("", without_reminders)
-    return without_cli_meta.strip()
+    cleaned = CLAUDE_LOCAL_COMMAND_TAG_RE.sub("", without_reminders).strip()
+    while cleaned.startswith(_INJECTED_TURN1_OR_COMPACTION_PREFIXES):
+        cut_after = -1
+        for marker in _INJECTED_HANDOFF_END_MARKERS:
+            pos = cleaned.find(marker)
+            if pos >= 0:
+                line_end = cleaned.find("\n", pos)
+                cand_end = len(cleaned) if line_end < 0 else line_end
+                cut_after = max(cut_after, cand_end)
+        if cut_after >= 0:
+            cleaned = cleaned[cut_after:].strip()
+            continue
+        split_parts = cleaned.split("\n\n", 1)
+        if len(split_parts) == 2 and "### " not in split_parts[0]:
+            cleaned = split_parts[1].strip()
+        break
+    for tail_marker in _INJECTED_PROMPT_TAIL_MARKERS:
+        if tail_marker in cleaned:
+            cleaned = cleaned.split(tail_marker, 1)[0].strip()
+        bare_head = tail_marker.lstrip("\n")
+        if cleaned.startswith(bare_head):
+            return ""
+    return cleaned
 
 
 def resolve_logical_seat_identity(
@@ -212,14 +250,27 @@ def resolve_logical_seat_identity(
 def extract_human_dialogue_heritage(
     transcript_paths: Sequence[Path],
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Extract 100% uncapped chronological human inputs and visible Q&A at zero tokens.
+    """Extract 100% uncapped chronological human inputs plus autonomous Coordinator turns at zero tokens.
 
-    Rapid-fire consecutive human messages (sent before the assistant emits a visible prose reply)
-    are coalesced into one turn so bursty chat never fragments the Q&A record.
+    Preserves both human user remarks (in the verbatim user input spine and Q&A log) and
+    autonomous `Coordinator` turns executed during quiet non-human periods (bootstrap task
+    submissions, checkpoint/escalation arbitrations, and direction steers) while stripping injected
+    working-register / operator-intent blocks so handoffs never duplicate prompt wrappers.
     """
     turns: list[TranscriptTurnRecord] = []
     for path in resolve_heritage_transcript_paths(transcript_paths):
         turns.extend(parse_transcript_turn_records(path))
+
+    def _clean_human_prompt(raw: str) -> str:
+        cleaned = raw.strip()
+        for marker in (
+            "\n# Live Working Register",
+            "\n# Active Task Requirements",
+            "\n# Task Requirements Update",
+        ):
+            if marker in cleaned:
+                cleaned = cleaned.split(marker, 1)[0].strip()
+        return cleaned
 
     human_turns = [
         turn
@@ -228,36 +279,63 @@ def extract_human_dialogue_heritage(
         and not turn.is_automated_bootstrap
         and not looks_like_machine_wakeup_payload(turn.user_text)
     ]
-    if not human_turns:
-        return (), ()
-
     spine_lines = tuple(
-        f"User turn {idx}: {turn.user_text}" for idx, turn in enumerate(human_turns, start=1)
+        f"User turn {idx}: {_clean_human_prompt(turn.user_text)}"
+        for idx, turn in enumerate(human_turns, start=1)
+        if _clean_human_prompt(turn.user_text)
     )
-    answered_pairs: list[tuple[int, TranscriptTurnRecord]] = []
-    trailing_unanswered: list[tuple[int, TranscriptTurnRecord]] = []
-    for idx, turn in enumerate(human_turns, start=1):
-        if turn.assistant_visible_text.strip() or turn.structured_submissions:
-            answered_pairs.append((idx, turn))
-            trailing_unanswered.clear()
-        else:
-            trailing_unanswered.append((idx, turn))
 
     qa_entries: list[str] = []
-    for turn_no, turn in answered_pairs:
-        parts = [f"Turn {turn_no} (User):\n{turn.user_text}"]
-        if turn.structured_submissions:
-            parts.extend(f"- Action: {sub}" for sub in turn.structured_submissions)
-        if turn.assistant_visible_text.strip():
-            parts.append(f"Turn {turn_no} (Assistant):\n{turn.assistant_visible_text.strip()}")
-        qa_entries.append("\n".join(parts))
+    trailing_unanswered: list[tuple[int, str]] = []
+    turn_counter = 0
+    for turn in turns:
+        is_auto = (
+            not turn.user_text
+            or turn.is_automated_bootstrap
+            or looks_like_machine_wakeup_payload(turn.user_text)
+        )
+        has_assistant_work = bool(
+            turn.assistant_visible_text.strip() or turn.structured_submissions
+        )
+        if is_auto and not has_assistant_work:
+            continue
+        turn_counter += 1
+        if is_auto:
+            parts = [f"Turn {turn_counter} (Autonomous Coordinator):"]
+            if turn.peer_notices:
+                parts.extend(f"- Trigger notice: {notice}" for notice in turn.peer_notices)
+            if turn.structured_submissions:
+                parts.extend(f"- Action: {sub}" for sub in turn.structured_submissions)
+            if turn.assistant_visible_text.strip():
+                parts.append(
+                    f"Turn {turn_counter} (Assistant):\n{turn.assistant_visible_text.strip()}"
+                )
+            qa_entries.append("\n".join(parts))
+            continue
+
+        cleaned_user = _clean_human_prompt(turn.user_text) or turn.user_text.strip()
+        if has_assistant_work:
+            trailing_unanswered.clear()
+            parts = [f"Turn {turn_counter} (User):\n{cleaned_user}"]
+            if turn.structured_submissions:
+                parts.extend(f"- Action: {sub}" for sub in turn.structured_submissions)
+            if turn.assistant_visible_text.strip():
+                parts.append(
+                    f"Turn {turn_counter} (Assistant):\n{turn.assistant_visible_text.strip()}"
+                )
+            qa_entries.append("\n".join(parts))
+        else:
+            trailing_unanswered.append((turn_counter, cleaned_user))
+
     if trailing_unanswered:
         pending_text = "\n\n".join(
-            f"Turn {turn_no} (User):\n{turn.user_text}" for turn_no, turn in trailing_unanswered
+            f"Turn {turn_no} (User):\n{u_text}" for turn_no, u_text in trailing_unanswered
         )
         qa_entries.append(
             f"Latest user message still awaiting a prose reply before handoff:\n{pending_text}"
         )
+    if not spine_lines and not qa_entries:
+        return (), ()
     return spine_lines, tuple(qa_entries)
 
 
@@ -299,10 +377,10 @@ def inspect_transcript_principle_reads(
                 continue
             rtype = rec.get("type")
             payload = rec.get("payload")
-            is_codex_compact = rtype == "compacted" or (
+            is_codex_compact = rtype in ("compacted", "context_compacted") or (
                 rtype == "event_msg"
                 and isinstance(payload, Mapping)
-                and payload.get("type") == "context_compacted"
+                and payload.get("type") in ("compacted", "context_compacted")
             )
             is_compact = (
                 is_codex_compact
@@ -394,11 +472,19 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
 
     def push_assistant(raw_reply: str) -> None:
         cleaned = raw_reply.strip()
-        if cleaned and (not assistant_parts or assistant_parts[-1] != cleaned):
-            assistant_parts.append(cleaned)
+        if not cleaned:
+            return
+        if assistant_parts:
+            prev = assistant_parts[-1]
+            if cleaned == prev or prev.startswith(cleaned):
+                return
+            if cleaned.startswith(prev):
+                assistant_parts[-1] = cleaned
+                return
+        assistant_parts.append(cleaned)
 
     for rec in entries:
-        if rec.get("isMeta"):
+        if rec.get("isMeta") or rec.get("isCompactSummary"):
             continue
         rtype = rec.get("type")
         payload = rec.get("payload")
@@ -455,6 +541,9 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
             "model_change",
             "thinking_level_change",
             "compaction",
+            "compacted",
+            "context_compacted",
+            "CHECKPOINT",
         ):
             continue
         raw_content = msg.get("content") if msg.get("content") is not None else msg.get("text")

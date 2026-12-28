@@ -803,30 +803,29 @@ def _extract_raw_knowledge_curation_interval(payload: Mapping[str, object] | Non
     return None
 
 
-def resolve_default_knowledge_curation_interval(
+def count_active_or_configured_explorer_slots(
     session_directory: Path | None = None,
     *,
     payload: Mapping[str, object] | None = None,
 ) -> int:
-    """Resolve adaptive default `max(6, explorer_slots)` for `sidecar-knowledge-live` batch curation."""
+    """Return active or configured `Explorer` slot concurrency (`0` if unconfigured)."""
     explorer_slots = 0
     if session_directory is not None:
         resolved = session_directory.expanduser().resolve()
         states_file = resolved / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
         if states_file.is_file():
-            try:
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
                 raw_states = json.loads(states_file.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                raw_states = None
-            members = raw_states.get("members") if isinstance(raw_states, Mapping) else None
-            if isinstance(members, list):
-                explorer_slots = sum(
-                    1
-                    for entry in members
-                    if isinstance(entry, Mapping)
-                    and entry.get("role") == "Explorer"
-                    and str(entry.get("state") or "").strip().lower() not in ("retired", "failed")
-                )
+                members = raw_states.get("members") if isinstance(raw_states, Mapping) else None
+                if isinstance(members, list):
+                    explorer_slots = sum(
+                        1
+                        for entry in members
+                        if isinstance(entry, Mapping)
+                        and entry.get("role") == "Explorer"
+                        and str(entry.get("state") or "").strip().lower()
+                        not in ("retired", "failed")
+                    )
         if explorer_slots <= 0 and payload is None:
             payload = read_latest_task_revision(resolved)
 
@@ -841,7 +840,19 @@ def resolve_default_knowledge_curation_interval(
                     quota = alloc.get("quota")
                     if isinstance(quota, int) and not isinstance(quota, bool) and quota > 0:
                         explorer_slots += quota
-    return max(DEFAULT_KNOWLEDGE_CURATION_INTERVAL, explorer_slots)
+    return explorer_slots
+
+
+def resolve_default_knowledge_curation_interval(
+    session_directory: Path | None = None,
+    *,
+    payload: Mapping[str, object] | None = None,
+) -> int:
+    """Resolve adaptive default `max(6, explorer_slots)` for `sidecar-knowledge-live` batch curation."""
+    return max(
+        DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
+        count_active_or_configured_explorer_slots(session_directory, payload=payload),
+    )
 
 
 def parse_task_exploration_policy(

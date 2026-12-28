@@ -67,6 +67,7 @@ __all__ = [
     "bake_node_card",
     "cell_width",
     "compact_condition_label",
+    "filter_distinct_reference_measurements",
     "format_card_delta",
     "format_card_metric",
     "format_compact_metric_row",
@@ -100,6 +101,7 @@ class ProvisionalNode:
     active_subagents: int = 0
     max_subagents: int | None = None
     prior_agents: tuple[str, ...] = ()
+    parent_anchor_ids: tuple[str, ...] = ()
 
 
 type GraphNode = (
@@ -1017,6 +1019,45 @@ def measure_card_natural_width(
     return min(max_width, max(min_width, desired_outer))
 
 
+def filter_distinct_reference_measurements(
+    valid_rows: Sequence[ExperimentMetricResult],
+    reference_rows: Sequence[ExperimentMetricResult],
+) -> list[ExperimentMetricResult]:
+    """Drop `reference` rows duplicating an existing `valid` row's metric, formatted value, and scope.
+
+    Eliminates duplicate 4-blue + 4-orange `#0` rows when a screen calibration produces the exact
+    same metric names and formatted numbers as canonical `#0`, while retaining reference rows whose
+    formatted value or explicit applicability `scope` genuinely differs from canonical rows.
+    """
+    if not valid_rows or not reference_rows:
+        return list(reference_rows)
+
+    def _norm_scope(raw_scope: str | None) -> str:
+        clean = (raw_scope or "").strip().lower()
+        return "" if clean == "global" else clean
+
+    valid_sigs = {
+        (
+            m.metric.strip().lower(),
+            format_card_metric(m.value, m.unit),
+            _norm_scope(m.scope),
+        )
+        for m in valid_rows
+        if m.value is not None
+    }
+    return [
+        m
+        for m in reference_rows
+        if m.value is not None
+        and (
+            m.metric.strip().lower(),
+            format_card_metric(m.value, m.unit),
+            _norm_scope(m.scope),
+        )
+        not in valid_sigs
+    ]
+
+
 def count_default_body_rows(item: ExplorationItem | None) -> int:
     """Estimate the number of phase + metric rows for `item` when `layout()` runs standalone."""
     if item is None:
@@ -1028,7 +1069,8 @@ def count_default_body_rows(item: ExplorationItem | None) -> int:
     )
     phase_extra = 1 if has_phase else 0
     valid = [m for m in item.measurements if m.status == "valid" and m.value is not None]
-    ref = [m for m in item.measurements if m.status == "reference" and m.value is not None]
+    raw_ref = [m for m in item.measurements if m.status == "reference" and m.value is not None]
+    ref = filter_distinct_reference_measurements(valid, raw_ref)
     is_base = item.exploration_id == "0"
     if is_base:
         valid_count = (

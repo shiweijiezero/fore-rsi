@@ -189,9 +189,7 @@ _SQL_CTE_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _DOLLAR_TAG_RE = re.compile(r"\$[A-Za-z0-9_]*\$")
-_BRACE_LEX_TOKEN_RE = re.compile(
-    r'//|/\*|"""|[bc]?r#+"|[bc]?r"|R"[^()\\\s]{0,16}\(|["\'`{};\[\]]'
-)
+_BRACE_LEX_TOKEN_RE = re.compile(r'//|/\*|"""|[bc]?r#+"|[bc]?r"|R"[^()\\\s]{0,16}\(|["\'`{};\[\]]')
 _DOUBLE_QUOTE_SCAN_RE = re.compile(r'\\.|"')
 _SINGLE_QUOTE_SCAN_RE = re.compile(r"\\.|'")
 _BACKTICK_SCAN_RE = re.compile(r"\\.|`")

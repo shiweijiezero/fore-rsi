@@ -61,7 +61,7 @@ from forersi.workflow_runtimes.session_location import is_foreign_os_path
 from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.task import TASK_DIR_NAME, Task
 from forersi.workflow_runtimes.task_state import (
-    read_latest_task_revision,
+    count_active_or_configured_explorer_slots,
     read_reference_landmarks,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
@@ -939,40 +939,7 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
 
 def read_active_explorer_slot_count(session_dir: Path) -> int:
     """Return active `Explorer` slot concurrency from `agent_states.json` or latest task revision."""
-    states_file = WorkflowRunner.runtime_directory(session_dir) / "agent_states.json"
-    if states_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            payload = json.loads(states_file.read_text(encoding="utf-8"))
-            members = payload.get("members") if isinstance(payload, dict) else None
-            if isinstance(members, list):
-                count = sum(
-                    1
-                    for entry in members
-                    if isinstance(entry, dict)
-                    and entry.get("role") == "Explorer"
-                    and entry.get("state") not in ("retired", "failed")
-                )
-                if count > 0:
-                    return count
-    revision = read_latest_task_revision(session_dir)
-    if isinstance(revision, Mapping):
-        submission = revision.get("task_submission", revision)
-        roles = (
-            submission.get("agent_team", {}).get("roles", {})
-            if isinstance(submission, Mapping) and isinstance(submission.get("agent_team"), Mapping)
-            else {}
-        )
-        if isinstance(roles, Mapping) and isinstance(roles.get("Explorer"), list):
-            total = sum(
-                max(0, int(allocation["quota"]))
-                for allocation in roles["Explorer"]
-                if isinstance(allocation, Mapping)
-                and isinstance(allocation.get("quota"), int)
-                and not isinstance(allocation.get("quota"), bool)
-            )
-            if total > 0:
-                return total
-    return 1
+    return max(1, count_active_or_configured_explorer_slots(session_dir))
 
 
 def normalize_workflow_source_targets(workflow_dir: str) -> frozenset[str]:

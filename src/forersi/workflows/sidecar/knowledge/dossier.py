@@ -27,7 +27,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     compute_settled_since_primary_advance,
-    is_zero_hardware_local_retirement,
+    is_unprobed_draft_retirement,
     summarize_research_grounding,
 )
 from forersi.workflow_runtimes.knowledge_store import (
@@ -80,7 +80,7 @@ def collect_settled_empirical_node_ids(
         if not include_reused and item.reused_from is not None:
             continue
         if item.status == "mature" or (
-            item.status == "retired" and not is_zero_hardware_local_retirement(item)
+            item.status == "retired" and not is_unprobed_draft_retirement(item)
         ):
             settled_ids.append(eid)
     return settled_ids
@@ -170,9 +170,7 @@ def write_empirical_dossier(
             candidate = session_dir / rel_shared
             if candidate.is_file():
                 lines.append(f"- `{rel_shared}`: `{candidate.resolve()}`")
-        archive_root = (
-            session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "reference_shared_archive"
-        )
+        archive_root = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "reference_shared_archive"
         if archive_root.is_dir():
             archived_profiles = sorted(archive_root.glob("*/target_profile.md"))
             if archived_profiles:

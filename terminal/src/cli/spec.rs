@@ -150,8 +150,11 @@ fn server_command() -> Command {
 
 fn api_command() -> Command {
     Command::new("api")
-        .about("Inspect live runtime state over the socket API")
+        .about("Inspect or invoke live runtime state over the socket API")
         .subcommand(Command::new("snapshot").about("Print the live session snapshot"))
+        .subcommand(
+            Command::new("call").about("Read one JSON-RPC request from stdin and print its reply"),
+        )
 }
 
 fn workspace_command() -> Command {

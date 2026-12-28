@@ -781,7 +781,7 @@ async def _maybe_auto_rotate_idle_coordinator(
     workflow: TaskPoolWorkflow,
     coordinator: BaseCoordinatorAgent,
 ) -> None:
-    """Losslessly rotate `Coordinator` after `>= 3` compactions refill 85% window during 60s operator idle."""
+    """Losslessly rotate `Coordinator` at the post-compaction 55% watermark during 60s operator idle."""
     await workflow.poll_operator_chat_lifecycle()
     trigger = coordinator.evaluate_window_lifecycle_decision().reason
     if trigger is None:

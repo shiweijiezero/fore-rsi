@@ -257,7 +257,14 @@ def build_agent_team_snapshot(
 
     resolved_explorer_slots = explorer_slots
     raw_queued_ids: list[str] = []
+    select_direction_anchors: dict[str, str] = {}
     if isinstance(raw_states, Mapping):
+        if isinstance(raw_sda := raw_states.get("select_direction_anchors"), Mapping):
+            for raw_ag, raw_pid in raw_sda.items():
+                ag_k = str(raw_ag or "").strip()
+                pid_v = str(raw_pid or "").strip().lstrip("#")
+                if ag_k and pid_v:
+                    select_direction_anchors[ag_k] = pid_v
         if (
             resolved_explorer_slots is None
             and isinstance(raw_es := raw_states.get("explorer_slots"), list)
@@ -462,42 +469,11 @@ def build_agent_team_snapshot(
             )
             role_title = infer_role_name(f"{resolved_wg}/{ag_clean}", {})
             saved_members[resolved_wg, ag_clean] = (role_title, "paused")
-            if role_title == "Supervisor":
-                raw_sup_stage = str(raw_checkpoint.get("current_stage") or "").strip()
-                sup_stage_low = raw_sup_stage.lower()
-                if closeout_due:
-                    if closeout_cid:
-                        checkpoint_agent_items.setdefault(ag_clean, closeout_cid)
-                    slot_meta.setdefault(ag_clean, ("await_closeout", closeout_cid))
-                elif sup_stage_low == "blind_check":
-                    blind_cid = (
-                        raw_blind_cid
-                        or (live_checker_cids[0] if live_checker_cids else None)
-                        or observing_cid
-                        or (pending_confirm_ids[0] if pending_confirm_ids else None)
-                        or (mature_non_base_ids[-1] if mature_non_base_ids else None)
-                        or ("0" if has_baseline_zero else None)
-                    )
-                    if blind_cid:
-                        checkpoint_agent_items.setdefault(ag_clean, blind_cid)
-                    slot_meta.setdefault(ag_clean, ("blind_check", blind_cid))
-                elif sup_stage_low == "sleep_monitor_inner" or observing_cid:
-                    if observing_cid:
-                        checkpoint_agent_items.setdefault(ag_clean, observing_cid)
-                    eff_sup_stage = (
-                        "sleep_monitor_inner"
-                        if (sup_stage_low == "sleep_monitor_inner" or not raw_sup_stage)
-                        else raw_sup_stage
-                    )
-                    slot_meta.setdefault(ag_clean, (eff_sup_stage, observing_cid))
-                elif raw_sup_stage:
-                    slot_meta.setdefault(ag_clean, (raw_sup_stage, None))
-                elif raw_member_states.get(ag_clean) in ("quota_exhausted", "auth_required"):
-                    sup_stage = "bootstrap_baseline" if not items else "diagnose_inner"
-                    slot_meta.setdefault(ag_clean, (sup_stage, None))
-            elif role_title == "Maintainer":
-                raw_maint_stage = str(raw_checkpoint.get("current_stage") or "").strip()
-                maint_stage_low = raw_maint_stage.lower()
+            if role_title in ("Supervisor", "Maintainer"):
+                is_sup = role_title == "Supervisor"
+                lead_cid = observing_cid if is_sup else active_maint_cid
+                raw_lead_stage = str(raw_checkpoint.get("current_stage") or "").strip()
+                lead_stage_low = raw_lead_stage.lower()
                 has_pending_cycle = bool(
                     isinstance(raw_cycle := raw_checkpoint.get("pending_cycle_state"), Mapping)
                     and raw_cycle
@@ -506,45 +482,61 @@ def build_agent_team_snapshot(
                     if closeout_cid:
                         checkpoint_agent_items.setdefault(ag_clean, closeout_cid)
                     slot_meta.setdefault(ag_clean, ("await_closeout", closeout_cid))
-                elif maint_stage_low == "blind_check":
-                    blind_maint_cid = (
+                elif lead_stage_low == "blind_check":
+                    blind_cid = (
                         raw_blind_cid
                         or (live_checker_cids[0] if live_checker_cids else None)
-                        or active_maint_cid
+                        or lead_cid
                         or (pending_confirm_ids[0] if pending_confirm_ids else None)
                         or (mature_non_base_ids[-1] if mature_non_base_ids else None)
                         or ("0" if has_baseline_zero else None)
                     )
-                    if blind_maint_cid:
-                        checkpoint_agent_items.setdefault(ag_clean, blind_maint_cid)
-                    slot_meta.setdefault(ag_clean, ("blind_check", blind_maint_cid))
-                elif maint_stage_low == "await_instruction":
-                    if active_maint_cid:
-                        checkpoint_agent_items.setdefault(ag_clean, active_maint_cid)
-                    slot_meta.setdefault(ag_clean, ("await_instruction", active_maint_cid))
-                elif active_maint_cid:
-                    checkpoint_agent_items.setdefault(ag_clean, active_maint_cid)
-                    eff_maint_stage = (
+                    if blind_cid:
+                        checkpoint_agent_items.setdefault(ag_clean, blind_cid)
+                    slot_meta.setdefault(ag_clean, ("blind_check", blind_cid))
+                elif is_sup and (lead_stage_low == "sleep_monitor_inner" or lead_cid):
+                    if lead_cid:
+                        checkpoint_agent_items.setdefault(ag_clean, lead_cid)
+                    eff_stage = (
+                        "sleep_monitor_inner"
+                        if (lead_stage_low == "sleep_monitor_inner" or not raw_lead_stage)
+                        else raw_lead_stage
+                    )
+                    slot_meta.setdefault(ag_clean, (eff_stage, lead_cid))
+                elif not is_sup and (lead_stage_low == "await_instruction" or lead_cid):
+                    if lead_cid:
+                        checkpoint_agent_items.setdefault(ag_clean, lead_cid)
+                    eff_stage = (
                         "await_instruction"
-                        if (not has_pending_cycle and maint_stage_low == "settle_turn")
-                        else (raw_maint_stage or None)
+                        if (
+                            lead_stage_low == "await_instruction"
+                            or (not has_pending_cycle and lead_stage_low == "settle_turn")
+                        )
+                        else (raw_lead_stage or None)
                     )
-                    slot_meta.setdefault(ag_clean, (eff_maint_stage, active_maint_cid))
-                elif (
-                    has_pending_cycle
-                    and raw_maint_stage
-                    and maint_stage_low not in ("settle_turn", "blind_check", "await_instruction")
-                ):
-                    slot_meta.setdefault(ag_clean, (raw_maint_stage, None))
-                elif raw_member_states.get(ag_clean) in ("quota_exhausted", "auth_required"):
-                    maint_stage = (
-                        raw_maint_stage
-                        if raw_maint_stage
-                        and maint_stage_low
+                    slot_meta.setdefault(ag_clean, (eff_stage, lead_cid))
+                elif raw_lead_stage and (
+                    is_sup
+                    or (
+                        has_pending_cycle
+                        and lead_stage_low
                         not in ("settle_turn", "blind_check", "await_instruction")
-                        else "scope_and_design"
                     )
-                    slot_meta.setdefault(ag_clean, (maint_stage, None))
+                ):
+                    slot_meta.setdefault(ag_clean, (raw_lead_stage, None))
+                elif raw_member_states.get(ag_clean) in ("quota_exhausted", "auth_required"):
+                    fb_stage = (
+                        ("bootstrap_baseline" if not items else "diagnose_inner")
+                        if is_sup
+                        else (
+                            raw_lead_stage
+                            if raw_lead_stage
+                            and lead_stage_low
+                            not in ("settle_turn", "blind_check", "await_instruction")
+                            else "scope_and_design"
+                        )
+                    )
+                    slot_meta.setdefault(ag_clean, (fb_stage, None))
         for ck_key, ck_val in raw_checkpoint.items():
             if ck_key.endswith("_orders") and isinstance(ck_val, list):
                 for order in ck_val:
@@ -1200,6 +1192,7 @@ def build_agent_team_snapshot(
     members, seat_alias_map, consolidated_reports = _consolidate_logical_seats(
         unconsolidated,
         items_by_id=items_by_id,
+        select_direction_anchors=select_direction_anchors,
         authored_deliveries_by_agent=authored_deliveries_by_agent,
         measured_by_experimenter=measured_by_experimenter,
         reviewed_by_checker=reviewed_by_checker,
@@ -1297,6 +1290,7 @@ def _consolidate_logical_seats(
     entries: Sequence[tuple[AgentMemberSnapshot, bool]],
     *,
     items_by_id: Mapping[str, ExplorationItem],
+    select_direction_anchors: Mapping[str, str],
     authored_deliveries_by_agent: Mapping[str, int],
     measured_by_experimenter: Mapping[str, int],
     reviewed_by_checker: Mapping[str, int],
@@ -1390,6 +1384,8 @@ def _consolidate_logical_seats(
             parent_anchors = tuple(
                 dict.fromkeys(pid for pid in active_item.parent_exploration_ids if pid)
             )
+        elif anchor_pid := select_direction_anchors.get(incumbent.agent):
+            parent_anchors = (anchor_pid,)
 
         inherited_model = incumbent.model or next(
             (m.model for m, _, _ in reversed(group) if m.model),
@@ -1407,6 +1403,13 @@ def _consolidate_logical_seats(
             (m.account_label for m, _, _ in reversed(group) if m.account_label),
             None,
         )
+        steps_by_shift: dict[str, int] = {}
+        for m, _, _ in group:
+            steps_by_shift[m.agent] = max(
+                steps_by_shift.get(m.agent, 0),
+                max(0, int(m.tool_calls)),
+            )
+        accumulated_steps = sum(steps_by_shift.values())
         consolidated.append(
             replace(
                 incumbent,
@@ -1414,6 +1417,7 @@ def _consolidate_logical_seats(
                 effort=inherited_effort,
                 account_profile=inherited_acct_profile,
                 account_label=inherited_acct_label,
+                tool_calls=accumulated_steps,
                 generation=max_gen,
                 prior_agents=prior_agents,
                 delivered_count=delivered,
@@ -2485,6 +2489,7 @@ def _project_provisional_nodes(
                     active_subagents=member.active_subagents,
                     max_subagents=member.max_subagents,
                     prior_agents=member.prior_agents,
+                    parent_anchor_ids=member.parent_anchor_ids,
                 ),
             )
         )

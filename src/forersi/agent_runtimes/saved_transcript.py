@@ -131,6 +131,21 @@ TRANSCRIPT_HEADING_RE = re.compile(r"^(\s*)#{1,6}\s+(.+?)\s*$")
 TRANSCRIPT_BULLET_RE = re.compile(r"^(\s*)[-*+]\s+(.+)$")
 TRANSCRIPT_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 TRANSCRIPT_BOLD_RE = re.compile(r"\*\*([^\*\n]+?)\*\*")
+_CANONICAL_UUID_RE = re.compile(
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    flags=re.IGNORECASE,
+)
+
+
+def _transcript_dedup_key(resolved_path: Path) -> str:
+    """Return a canonical conversation/thread identity key across native and mirrored paths."""
+    if ".system_generated" in resolved_path.parts:
+        sys_idx = resolved_path.parts.index(".system_generated")
+        if sys_idx >= 1 and (conv_id := resolved_path.parts[sys_idx - 1].strip().lower()):
+            return f"agy:{conv_id}"
+    if match := _CANONICAL_UUID_RE.search(resolved_path.stem):
+        return f"uuid:{match.group(1).lower()}"
+    return f"path:{resolved_path}"
 
 
 async def mount_saved_member_panes(
@@ -651,18 +666,28 @@ def list_saved_member_transcript_files(
                     harnesses.append(harness_key)
 
     discovered: list[Path] = []
-    seen: set[Path] = set()
+    index_by_key: dict[str, int] = {}
 
     def add_path(candidate: Path) -> None:
         try:
             if not candidate.is_file():
                 return
             resolved = candidate.resolve()
+            cand_size = resolved.stat().st_size
         except OSError:
             return
-        if resolved not in seen:
-            seen.add(resolved)
+        dedup_key = _transcript_dedup_key(resolved)
+        existing_idx = index_by_key.get(dedup_key)
+        if existing_idx is None:
+            index_by_key[dedup_key] = len(discovered)
             discovered.append(resolved)
+            return
+        existing_path = discovered[existing_idx]
+        if existing_path == resolved:
+            return
+        with suppress(OSError):
+            if cand_size > existing_path.stat().st_size:
+                discovered[existing_idx] = resolved
 
     for raw in read_checkpoint_retired_records(session_directory).get(
         f"{workgroup_name}/{agent_name}", ()
@@ -862,7 +887,6 @@ def list_saved_member_transcript_files(
             for rollout in merge_codex_rollout_files(native_rollouts, mirrored_rollouts):
                 add_path(rollout)
 
-    discovered.sort(key=_safe_mtime)
     return discovered
 
 
@@ -1621,24 +1645,77 @@ def format_tool_input_hint(raw_input: object) -> str:
 def coalesce_streaming_message_entries(
     entries: Sequence[dict[str, object]],
 ) -> list[dict[str, object]]:
-    """Merge streaming Claude Code JSONL rows sharing `message.id` without duplicating or dropping blocks."""
+    """Merge streaming JSONL rows sharing message/step IDs across Claude, Pi, Codex, and Agy."""
     result: list[dict[str, object]] = []
     index_by_message_id: dict[str, int] = {}
     for entry in entries:
+        rtype = entry.get("type")
+        if rtype == "PLANNER_RESPONSE" and entry.get("step_index") is not None:
+            step_key = f"agy:step:{entry.get('step_index')}"
+            existing_idx = index_by_message_id.get(step_key)
+            if existing_idx is None:
+                index_by_message_id[step_key] = len(result)
+                result.append(dict(entry))
+            else:
+                prev_entry = result[existing_idx]
+                prev_text = str(prev_entry.get("content") or prev_entry.get("response") or "")
+                new_text = str(entry.get("content") or entry.get("response") or "")
+                merged_entry = {**prev_entry, **entry}
+                if len(prev_text) > len(new_text) and prev_text.startswith(new_text):
+                    if "content" in prev_entry:
+                        merged_entry["content"] = prev_text
+                    if "response" in prev_entry:
+                        merged_entry["response"] = prev_text
+                prev_calls = prev_entry.get("tool_calls")
+                new_calls = entry.get("tool_calls")
+                if isinstance(prev_calls, list) and not isinstance(new_calls, list):
+                    merged_entry["tool_calls"] = prev_calls
+                result[existing_idx] = merged_entry
+            continue
+        if (
+            rtype == "response_item"
+            and isinstance(payload := entry.get("payload"), dict)
+            and payload.get("type") == "message"
+            and isinstance(payload_id := payload.get("id"), str)
+            and payload_id.strip()
+            and isinstance(p_content := payload.get("content"), list)
+        ):
+            codex_key = f"codex:msg:{payload_id.strip()}"
+            existing_idx = index_by_message_id.get(codex_key)
+            if existing_idx is None:
+                index_by_message_id[codex_key] = len(result)
+                result.append({**entry, "payload": {**payload, "content": list(p_content)}})
+            else:
+                prev_payload = result[existing_idx].get("payload")
+                prev_blocks = (
+                    prev_content
+                    if isinstance(prev_payload, dict)
+                    and isinstance(prev_content := prev_payload.get("content"), list)
+                    else []
+                )
+                merged_blocks = merge_streaming_content_blocks(prev_blocks, p_content)
+                merged_payload = (
+                    {**prev_payload, **payload, "content": merged_blocks}
+                    if isinstance(prev_payload, dict)
+                    else {**payload, "content": merged_blocks}
+                )
+                result[existing_idx] = {**result[existing_idx], **entry, "payload": merged_payload}
+            continue
         raw_message = entry.get("message")
         if not isinstance(raw_message, dict):
             result.append(entry)
             continue
-        role = raw_message.get("role") or entry.get("type")
-        message_id = str(raw_message.get("id") or "").strip()
+        role = raw_message.get("role") or rtype
+        message_id = str(raw_message.get("id") or entry.get("id") or "").strip()
         content = raw_message.get("content")
         if role not in ("assistant", "agent") or not message_id or not isinstance(content, list):
             result.append(entry)
             continue
-        existing_idx = index_by_message_id.get(message_id)
+        msg_key = f"msg:{message_id}"
+        existing_idx = index_by_message_id.get(msg_key)
         if existing_idx is None:
             copied_message = {**raw_message, "content": list(content)}
-            index_by_message_id[message_id] = len(result)
+            index_by_message_id[msg_key] = len(result)
             result.append({**entry, "message": copied_message})
             continue
         existing_entry = result[existing_idx]
@@ -1696,11 +1773,11 @@ def merge_streaming_content_blocks(
                         break
             if not replaced:
                 merged.append(block)
-        elif block_type == "text":
+        elif block_type in ("text", "output_text", "input_text"):
             new_text = str(block.get("text") or "")
             replaced = False
             for idx, existing in enumerate(merged):
-                if isinstance(existing, dict) and existing.get("type") == "text":
+                if isinstance(existing, dict) and existing.get("type") == block_type:
                     old_text = str(existing.get("text") or "")
                     if new_text.startswith(old_text) or old_text.startswith(new_text):
                         merged[idx] = block if len(new_text) >= len(old_text) else existing

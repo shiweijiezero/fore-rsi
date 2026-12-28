@@ -36,8 +36,6 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     TaskSubmissionInput,
     operator_intent_file_path,
     resolve_coordinator_task_submission,
-    resume_pool_workflow,
-    stop_pool_workflow,
 )
 from forersi.workflow_runtimes.turn1_briefing import check_boundary_rotation_due
 from forersi.workflow_runtimes.types import RequiredText
@@ -296,8 +294,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 self.submit_task,
                 self.steer_maintainer,
                 self.authorize_remote_pr_actions,
-                self.resume_workflow,
-                self.stop_workflow,
             ),
         )
 
@@ -335,20 +331,14 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 "and `knowledge_curation_interval > 0`)."
             ),
         )
-        clean_scout_focus = " ".join((knowledge_scout_focus or "").split()) or None
-        if flush_knowledge_curation or clean_scout_focus is not None:
-            workflow.request_knowledge_curation_flush(
-                reason="Coordinator requested live knowledge curation or blind-spot scouting.",
-                scout_focus=clean_scout_focus,
-                flush_unsettled_batch=bool(flush_knowledge_curation),
-            )
-        else:
-            workflow.notify_knowledge_curation_progress()
         return {
             **result,
             "allow_remote_pr_actions": workflow.checkpoint.allow_remote_pr_actions,
-            "knowledge_curation_flushed": bool(flush_knowledge_curation),
-            "knowledge_scout_focus": clean_scout_focus,
+            **workflow.apply_coordinator_knowledge_curation_directive(
+                reason="Coordinator requested live knowledge curation or blind-spot scouting.",
+                flush_knowledge_curation=flush_knowledge_curation,
+                knowledge_scout_focus=knowledge_scout_focus,
+            ),
         }
 
     async def authorize_remote_pr_actions(
@@ -392,23 +382,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             workflow=workflow,
         )
 
-    async def resume_workflow(self, *, workflow: ForersiMaintainWorkflow) -> dict[str, object]:
-        """Resume execution of a paused, stopped, or standby `forersi-maintain` session."""
-        revision = await resume_pool_workflow(workflow)
-        await workflow.activate_from_coordinator()
-        workflow.notify_operator_interrupt()
-        return {"resumed": True, "revision_number": revision.revision_number}
-
-    async def stop_workflow(
-        self,
-        reason: RequiredText,
-        *,
-        finish_task: bool = False,
-        workflow: ForersiMaintainWorkflow,
-    ) -> dict[str, object]:
-        """Pause (`finish_task=False`) or conclude (`finish_task=True`) the `forersi-maintain` session."""
-        return stop_pool_workflow(workflow, reason, finish_task=finish_task)
-
 
 class MaintainerAgent(BaseAgent):
     """Primary Infrastructure-layer maintainer executing `MAINTAIN_STATE_GRAPH` with slice relay."""
@@ -436,24 +409,6 @@ class MaintainerAgent(BaseAgent):
         tools = [register_agent_tool(create_maintenance_candidate, maintainer=self)]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
-
-    def refresh_system_prompt(self) -> None:
-        """Render `common/system.j2` + `maintainer/system.j2` with mounted seat knowledge and skills."""
-        prompt = merge_prompts(
-            [
-                self.workflow.render_role_prompt("common/system.j2", {"role_name": self.role_name}),
-                self.workflow.render_role_prompt(
-                    "maintainer/system.j2",
-                    {
-                        "role_name": self.role_name,
-                        "member_specialty": self.specialty,
-                        "mounted_skills": self.mounted_skills(),
-                        **self.seat_prompt_knowledge_context(self.workflow.knowledge_store),
-                    },
-                ),
-            ]
-        )
-        self.update_system_prompt(prompt)
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Attribute maintainer token spend and team state to the active or blind-checked candidate."""

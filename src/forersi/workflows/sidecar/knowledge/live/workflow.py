@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +17,6 @@ from loguru import logger
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -39,9 +38,7 @@ from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from ..agents import (
-    KNOWLEDGE_WORKGROUP_NAME,
     KnowledgeAgent,
-    KnowledgeCoordinatorAgent,
     KnowledgeTurnOutcome,
     KnowledgeWorkflowBase,
 )
@@ -97,15 +94,7 @@ class SidecarKnowledgeLiveWorkflow(
 
     workflow_name = "sidecar-knowledge-live"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, COMMON_PROMPTS_DIR)
-    agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
-        KnowledgeCoordinatorAgent.role_name: KnowledgeCoordinatorAgent,
-        KnowledgeAgent.role_name: KnowledgeAgent,
-    }
     checkpoint_cls = SidecarKnowledgeLiveCheckpoint
-    lead_role_cls = KnowledgeAgent
-    checker_role_cls = KnowledgeAgent
-    lead_workgroup_name = KNOWLEDGE_WORKGROUP_NAME
-    checker_workgroup_name = KNOWLEDGE_WORKGROUP_NAME
     knowledge_review_mode = "live"
     session_concluded_reason = "Live knowledge curation concluded."
 

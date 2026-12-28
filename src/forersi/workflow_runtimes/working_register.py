@@ -27,7 +27,8 @@ from forersi.agent_runtimes.transcript_heritage import (
 )
 from forersi.agent_runtimes.usage_store import encode_member_stem
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
+from forersi.utils.prompt_renderer import format_human_kv, format_human_list
 from forersi.workflow_runtimes import task_state
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
@@ -81,20 +82,11 @@ _WORKING_REGISTERS_DIR_NAME = "registers"
 _INTENT_DELIVERY_DIRNAME = "intent_delivery"
 _MEMBER_SLUG_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _PROBE_CMD_RE = re.compile(
-    r"`([^`\n]{6,220})`|(?:^|\n)\s*(?:\$\s*)?((?:pytest|uv run|python|bash|mpirun|cargo|bench|eval|\./)[^\n]{2,200})",
-    re.IGNORECASE,
+    r"`((?:[A-Z_][A-Z0-9_]*=\S+\s+)*(?:uv\s+run|pytest|python3?|bash|sh|mpirun|torchrun|cargo|forersi|\./\S+)[^`\n]{1,200})`"
+    r"|(?:^|\n)\s*(?:\$\s*)?((?:[A-Z_][A-Z0-9_]*=\S+\s+)*(?:uv\s+run|pytest|python3?|bash|sh|mpirun|torchrun|cargo|forersi|\./\S+)[^\n]{1,200})",
 )
-_PROBE_CMD_TOKENS = (
-    "pytest",
-    "python",
-    "uv ",
-    "bench",
-    "eval",
-    "probe",
-    "cargo",
-    "./",
-    "bash",
-    "forersi ",
+_PROBE_CMD_LEADING_RE = re.compile(
+    r"^(?:[A-Z_][A-Z0-9_]*=\S+\s+)*(?:uv\s+run|pytest|python3?|bash|sh|mpirun|torchrun|cargo|forersi|\./\S+)(?:\s|$)"
 )
 _DELIVERED_INTENT_SOURCE_RE = re.compile(
     r"^- Source:\s+`[^`\n]+`\s+\((?:revision=\d+,\s+)?sha256=`([0-9a-f]{16})`\)",
@@ -128,6 +120,7 @@ _STANDARD_WORKING_REGISTER_HEADINGS = frozenset(
         "1. Task Goal, Requirements & Invariants",
         "2. Recent Task & Watchdog Notes",
         "Agent / Maintainer Live Scratch Register",
+        "Seat Working Notes",
         "Verified Fast Probes, Code Footprint & Primary Research Anchors",
         "Recently Falsified Dead Ends (Do Not Repeat)",
         "Mandatory Self-Verification Standards on Disk (Full Modules, Callers, Rendered Prompts & Raw Outputs Beyond `git diff`)",
@@ -207,8 +200,9 @@ def extract_live_probe_commands(shared_dir: Path) -> list[str]:
             if (
                 cmd
                 and (" " in cmd or "/" in cmd)
+                and not cmd.endswith((".", ",", ":", ";"))
+                and _PROBE_CMD_LEADING_RE.match(cmd) is not None
                 and cmd not in seen
-                and any(t in cmd.lower() for t in _PROBE_CMD_TOKENS)
             ):
                 seen.add(cmd)
                 commands.append(f"`{doc_name}`: `{cmd}`")
@@ -250,13 +244,17 @@ def read_task_goal_and_constraints(session_dir: Path) -> tuple[str, list[str]]:
     details: list[str] = []
     if isinstance(constraints := sub.get("constraints"), Mapping):
         if isinstance(stops := constraints.get("stop_conditions"), list) and stops:
-            details.append(f"- Stop conditions: {stops}")
+            clean_stops = [
+                " ".join(str(s).split()) for s in stops if s is not None and str(s).strip()
+            ]
+            if clean_stops:
+                details.append(f"- Stop conditions: {format_human_list(clean_stops)}")
         if (
             not intent_exists
             and isinstance(common := constraints.get("common_constraints"), Mapping)
             and common
         ):
-            details.append(f"- Common invariants: {dict(common)}")
+            details.append(f"- Common invariants: {format_human_kv(common)}")
     return goal, details
 
 
@@ -539,7 +537,8 @@ def persist_operator_intent_delivery(
     }
     with suppress(OSError):
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(target, json.dumps(payload, ensure_ascii=False) + "\n")
+        with exclusive_file_lock(target.with_suffix(".json.lock")):
+            write_private_text(target, json.dumps(payload, ensure_ascii=False) + "\n")
 
 
 def clear_operator_intent_delivery(
@@ -952,125 +951,137 @@ def build_and_persist_working_register(
     papers_n, repos_n = count_cached_corpus_entries(literature_dir=lit_dir, repos_dir=repos_dir)
 
     reg_file = working_register_path(resolved, active_member)
-    note_cands = [
-        reg_file.with_name(f"{reg_file.stem}.notes.md"),
-        resolved / WorkflowConfig.RUNTIME_DIR_NAME / WORKING_REGISTER_NOTE_FILENAME,
-        shared_dir / WORKING_REGISTER_NOTE_FILENAME,
-        target_session / WorkflowConfig.RUNTIME_DIR_NAME / WORKING_REGISTER_NOTE_FILENAME,
-        *([resolved_ws / ".git" / "forersi_register.md"] if resolved_ws is not None else []),
-    ]
-    agent_notes = ""
-    for cand in note_cands:
-        if cand.is_file():
-            with suppress(OSError, UnicodeDecodeError):
-                if raw_note := cand.read_text(encoding="utf-8", errors="replace").strip():
-                    agent_notes = f"Source `{cand}`:\n{raw_note}"
-                    break
-
-    reanchor_paths = match_sensitive_principle_paths(
-        touched_paths,
-        planned_paths=planned_paths,
-        repository_root=repository_root
-        or (resolved_ws if resolved_ws and (resolved_ws / "docs").is_dir() else None),
-        compacted=compaction_reanchor_due,
-        default_topics=default_topics,
-    )
-    focus_bits = [
-        f"session=`{resolved.name}`",
-        *([f"member=`{active_member}`"] if active_member else []),
-        *([f"step=`{active_step}`"] if active_step else []),
-        f"compactions={compaction_events}",
-        f"reanchor_due={'yes' if compaction_reanchor_due else 'no'}",
-    ]
-    lines: list[str] = [WORKING_REGISTER_HEADING, "- Live focus: " + " | ".join(focus_bits)]
-    if goal or constraint_lines or intent_ptr:
-        lines.extend(
-            [
-                "\n## 1. Task Goal, Requirements & Invariants",
-                *([f"- Goal: {goal}"] if goal else []),
-                *constraint_lines,
-                *intent_ptr,
-            ]
-        )
-    if clean_steers := [s.strip() for s in latest_steers if s and s.strip()]:
-        lines.extend(["\n## 2. Recent Task & Watchdog Notes", *(f"- {s}" for s in clean_steers)])
-    for sec_title, sec_rows in dynamic_sections:
-        if sec_title.strip() and (clean_rows := [r.rstrip() for r in sec_rows if r and r.strip()]):
-            lines.extend([f"\n## {sec_title.strip()}", *clean_rows])
-    if agent_notes:
-        lines.extend(["\n## Agent / Maintainer Live Scratch Register", agent_notes])
-
-    knowledge_anchor_lines: list[str] = []
-    kb_roots: list[tuple[str, Path]] = []
-    seen_kb_roots: set[Path] = set()
-
-    def _register_kb_root(label: str, path: Path) -> None:
-        resolved_kb = path.resolve()
-        if resolved_kb not in seen_kb_roots:
-            seen_kb_roots.add(resolved_kb)
-            kb_roots.append((label, resolved_kb))
-
-    scan_sessions: tuple[tuple[str, Path], ...] = (
-        (("", target_session), ("local:", resolved))
-        if resolved != target_session
-        else (("", target_session),)
-    )
-    for prefix, sess_root in scan_sessions:
-        session_kb_index = sess_root / "knowledge" / "index.md"
-        if session_kb_index.is_file():
-            _register_kb_root(f"{prefix}session" if prefix else "session", session_kb_index.parent)
-        runtime_kb_root = sess_root / WorkflowConfig.RUNTIME_DIR_NAME / "knowledge"
-        if runtime_kb_root.is_dir():
-            with suppress(OSError):
-                for pkg_dir in sorted(runtime_kb_root.iterdir()):
-                    pkg_index = pkg_dir / "index.md"
-                    if not pkg_dir.is_symlink() and pkg_dir.is_dir() and pkg_index.is_file():
-                        _register_kb_root(pkg_dir.name, pkg_dir)
-    for kb_label, kb_root in kb_roots:
-        comp_files = list_knowledge_companion_files(kb_root)
-        if comp_files:
-            rel_companions = [
-                f"`{(comp_file.resolve().relative_to(kb_root).as_posix() if comp_file.resolve().is_relative_to(kb_root) else comp_file.resolve().as_posix())}`"
-                for comp_file in comp_files[:24]
-            ]
-            more_suffix = f" (+{len(comp_files) - 24} more)" if len(comp_files) > 24 else ""
-            comp_clause = (
-                "companion `<category>/<slug>/*` scripts & `<15s` probes under root: "
-                + ", ".join(rel_companions)
-                + more_suffix
-            )
-        else:
-            comp_clause = "inspect `<category>/<slug>.md` cards and any sibling `<category>/<slug>/*.py` companion scripts/probes"
-        knowledge_anchor_lines.append(
-            f"- Knowledge `{kb_label}` (`{kb_root / 'index.md'}`): {comp_clause}"
-        )
-
-    lines.extend(
-        [
-            "\n## Verified Fast Probes, Code Footprint & Primary Research Anchors",
-            *(
-                f"- Fast probe / command anchor: {c}"
-                for c in extract_live_probe_commands(shared_dir)
-            ),
-            *footprint_lines,
-            *knowledge_anchor_lines,
-            f"- Primary cache inventory: literature=`{lit_dir}` ({papers_n} unpacked) | repos=`{repos_dir}` ({repos_n} cloned)",
-        ]
-    )
-    if dead_ends:
-        lines.extend(["\n## Recently Falsified Dead Ends (Do Not Repeat)", *dead_ends])
-    if reanchor_paths:
-        lines.extend(
-            [
-                "\n## Mandatory Self-Verification Standards on Disk (Full Modules, Callers, Rendered Prompts & Raw Outputs Beyond `git diff`)",
-                *(f"- `{p}`" for p in reanchor_paths),
-            ]
-        )
-
-    rendered = "\n".join(lines).rstrip() + "\n"
+    reg_lock_path = reg_file.with_suffix(f"{reg_file.suffix}.lock")
     with suppress(OSError):
         reg_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(reg_file, rendered)
+    with exclusive_file_lock(reg_lock_path):
+        preserved_inline_notes = _extract_inline_scratch_notes(reg_file)
+        note_cands = [
+            reg_file.with_name(f"{reg_file.stem}.notes.md"),
+            resolved / WorkflowConfig.RUNTIME_DIR_NAME / WORKING_REGISTER_NOTE_FILENAME,
+            shared_dir / WORKING_REGISTER_NOTE_FILENAME,
+            target_session / WorkflowConfig.RUNTIME_DIR_NAME / WORKING_REGISTER_NOTE_FILENAME,
+            *([resolved_ws / ".git" / "forersi_register.md"] if resolved_ws is not None else []),
+        ]
+        agent_notes = ""
+        for cand in note_cands:
+            if cand.is_file():
+                with suppress(OSError, UnicodeDecodeError):
+                    if raw_note := cand.read_text(encoding="utf-8", errors="replace").strip():
+                        agent_notes = f"Source `{cand}`:\n{raw_note}"
+                        break
+        if preserved_inline_notes and preserved_inline_notes not in agent_notes:
+            agent_notes = (
+                f"{agent_notes}\n\n{preserved_inline_notes}".strip()
+                if agent_notes
+                else preserved_inline_notes
+            )
+
+        reanchor_paths = match_sensitive_principle_paths(
+            touched_paths,
+            planned_paths=planned_paths,
+            repository_root=repository_root
+            or (resolved_ws if resolved_ws and (resolved_ws / "docs").is_dir() else None),
+            compacted=compaction_reanchor_due,
+            default_topics=default_topics,
+        )
+        focus_bits = [
+            f"session=`{resolved.name}`",
+            *([f"member=`{active_member}`"] if active_member else []),
+            *([f"step=`{active_step}`"] if active_step else []),
+            f"compactions={compaction_events}",
+            f"reanchor_due={'yes' if compaction_reanchor_due else 'no'}",
+        ]
+        lines: list[str] = [WORKING_REGISTER_HEADING, "- Live focus: " + " | ".join(focus_bits)]
+        if goal or constraint_lines or intent_ptr:
+            lines.extend(
+                [
+                    "\n## 1. Task Goal, Requirements & Invariants",
+                    *([f"- Goal: {goal}"] if goal else []),
+                    *constraint_lines,
+                    *intent_ptr,
+                ]
+            )
+        if clean_steers := [s.strip() for s in latest_steers if s and s.strip()]:
+            lines.extend(["\n## 2. Recent Task & Watchdog Notes", *(f"- {s}" for s in clean_steers)])
+        for sec_title, sec_rows in dynamic_sections:
+            if sec_title.strip() and (
+                clean_rows := [r.rstrip() for r in sec_rows if r and r.strip()]
+            ):
+                lines.extend([f"\n## {sec_title.strip()}", *clean_rows])
+        if agent_notes:
+            lines.extend(["\n## Agent / Maintainer Live Scratch Register", agent_notes])
+
+        knowledge_anchor_lines: list[str] = []
+        kb_roots: list[tuple[str, Path]] = []
+        seen_kb_roots: set[Path] = set()
+
+        def _register_kb_root(label: str, path: Path) -> None:
+            resolved_kb = path.resolve()
+            if resolved_kb not in seen_kb_roots:
+                seen_kb_roots.add(resolved_kb)
+                kb_roots.append((label, resolved_kb))
+
+        scan_sessions: tuple[tuple[str, Path], ...] = (
+            (("", target_session), ("local:", resolved))
+            if resolved != target_session
+            else (("", target_session),)
+        )
+        for prefix, sess_root in scan_sessions:
+            session_kb_index = sess_root / "knowledge" / "index.md"
+            if session_kb_index.is_file():
+                _register_kb_root(f"{prefix}session" if prefix else "session", session_kb_index.parent)
+            runtime_kb_root = sess_root / WorkflowConfig.RUNTIME_DIR_NAME / "knowledge"
+            if runtime_kb_root.is_dir():
+                with suppress(OSError):
+                    for pkg_dir in sorted(runtime_kb_root.iterdir()):
+                        pkg_index = pkg_dir / "index.md"
+                        if not pkg_dir.is_symlink() and pkg_dir.is_dir() and pkg_index.is_file():
+                            _register_kb_root(pkg_dir.name, pkg_dir)
+        for kb_label, kb_root in kb_roots:
+            comp_files = list_knowledge_companion_files(kb_root)
+            if comp_files:
+                rel_companions = [
+                    f"`{(comp_file.resolve().relative_to(kb_root).as_posix() if comp_file.resolve().is_relative_to(kb_root) else comp_file.resolve().as_posix())}`"
+                    for comp_file in comp_files[:24]
+                ]
+                more_suffix = f" (+{len(comp_files) - 24} more)" if len(comp_files) > 24 else ""
+                comp_clause = (
+                    "companion `<category>/<slug>/*` scripts & `<15s` probes under root: "
+                    + ", ".join(rel_companions)
+                    + more_suffix
+                )
+            else:
+                comp_clause = "inspect `<category>/<slug>.md` cards and any sibling `<category>/<slug>/*.py` companion scripts/probes"
+            knowledge_anchor_lines.append(
+                f"- Knowledge `{kb_label}` (`{kb_root / 'index.md'}`): {comp_clause}"
+            )
+
+        lines.extend(
+            [
+                "\n## Verified Fast Probes, Code Footprint & Primary Research Anchors",
+                *(
+                    f"- Fast probe / command anchor: {c}"
+                    for c in extract_live_probe_commands(shared_dir)
+                ),
+                *footprint_lines,
+                *knowledge_anchor_lines,
+                f"- Primary cache inventory: literature=`{lit_dir}` ({papers_n} unpacked) | repos=`{repos_dir}` ({repos_n} cloned)",
+            ]
+        )
+        if dead_ends:
+            lines.extend(["\n## Recently Falsified Dead Ends (Do Not Repeat)", *dead_ends])
+        if reanchor_paths:
+            lines.extend(
+                [
+                    "\n## Mandatory Self-Verification Standards on Disk (Full Modules, Callers, Rendered Prompts & Raw Outputs Beyond `git diff`)",
+                    *(f"- `{p}`" for p in reanchor_paths),
+                ]
+            )
+
+        rendered = "\n".join(lines).rstrip() + "\n"
+        with suppress(OSError):
+            write_private_text(reg_file, rendered)
     return rendered, reanchor_paths
 
 
@@ -1181,6 +1192,26 @@ def _build_compact_working_register_pointer(
     return "\n".join(lines)
 
 
+def _extract_inline_scratch_notes(register_file: Path) -> str:
+    """Preserve agent-authored scratch notes inside `<seat>.md` across workflow overwrites."""
+    if not register_file.is_file():
+        return ""
+    text = ""
+    with suppress(OSError, UnicodeDecodeError):
+        text = register_file.read_text(encoding="utf-8", errors="replace")
+    if not text.strip():
+        return ""
+    notes: list[str] = []
+    for chunk in re.split(r"(?m)^##\s+", text)[1:]:
+        head, _, body = chunk.partition("\n")
+        title = head.strip()
+        if title in ("Agent / Maintainer Live Scratch Register", "Seat Working Notes"):
+            cleaned_body = body.strip()
+            if cleaned_body and not cleaned_body.startswith("Source `"):
+                notes.append(cleaned_body)
+    return "\n\n".join(notes).strip()
+
+
 def _extract_persisted_dynamic_sections(register_file: Path) -> list[tuple[str, list[str]]]:
     """Read custom driver `dynamic_sections` from an existing `<seat>.md` before upgrading a compact pointer."""
     if not register_file.is_file():
@@ -1234,22 +1265,27 @@ def append_working_register_reminder(
             reg_file = working_register_path(session_directory, active_member)
             effective_dynamic = _extract_persisted_dynamic_sections(reg_file)
 
-    register_md, reanchor_paths = build_and_persist_working_register(
-        session_directory,
-        target_session_directory=target_session_directory,
-        active_step=active_step,
-        active_member=active_member,
-        compaction_events=compaction_events,
-        compaction_reanchor_due=compaction_reanchor_due,
-        latest_steers=latest_steers,
-        dynamic_sections=effective_dynamic,
-        touched_paths=touched_paths,
-        planned_paths=planned_paths,
-        active_workspace=active_workspace,
-        repository_root=repository_root,
-        default_topics=default_topics,
-        items=items,
-    )
+    reg_file = working_register_path(session_directory, active_member)
+    if needs_full_register or not reg_file.is_file() or bool(touched_paths or planned_paths):
+        register_md, reanchor_paths = build_and_persist_working_register(
+            session_directory,
+            target_session_directory=target_session_directory,
+            active_step=active_step,
+            active_member=active_member,
+            compaction_events=compaction_events,
+            compaction_reanchor_due=compaction_reanchor_due,
+            latest_steers=latest_steers,
+            dynamic_sections=effective_dynamic,
+            touched_paths=touched_paths,
+            planned_paths=planned_paths,
+            active_workspace=active_workspace,
+            repository_root=repository_root,
+            default_topics=default_topics,
+            items=items,
+        )
+    else:
+        register_md = ""
+        reanchor_paths = ()
     if needs_full_register:
         tail_body = register_md
     else:

@@ -10,7 +10,6 @@ import re
 import sqlite3
 import subprocess
 import tempfile
-from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,7 +34,7 @@ from forersi.utils.paths import write_private_bytes
 from forersi.workflow_runtimes.git_lineage import (
     MAX_SNAPSHOT_UNTRACKED_FILE_BYTES,
     MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES,
-    is_safe_snapshot_symlink,
+    collect_validated_extra_paths,
 )
 from forersi.workflow_runtimes.turn1_briefing import KickDirective
 from forersi.workflow_runtimes.workspace_patches import (
@@ -44,11 +43,9 @@ from forersi.workflow_runtimes.workspace_patches import (
 )
 from forersi.workflow_runtimes.workspace_provisioning import (
     clean_git_subprocess_env,
-    is_ignored_fingerprint_rel_path,
     is_populated_checkout_directory,
     resolve_git_head,
     run_git,
-    safe_checkout_entry,
 )
 
 if TYPE_CHECKING:
@@ -526,77 +523,6 @@ def extract_turn_faults(error: BaseException) -> list[AgentTurnError]:
 # ------------------------------------------------------------------
 
 
-def _collect_bounded_patch_extra_paths(
-    resolved: Path,
-    *,
-    has_head: bool,
-    base_env: Mapping[str, str],
-    max_untracked_file_bytes: int,
-    max_untracked_total_bytes: int,
-) -> tuple[str, ...]:
-    """Collect non-ignored untracked and staged-new paths within byte caps, skipping oversized scratch artifacts."""
-    selected: list[str] = []
-    seen: set[str] = set()
-    total_extra_bytes = 0
-
-    def try_select(raw_entry: bytes, *, untracked: bool) -> None:
-        nonlocal total_extra_bytes
-        if not raw_entry:
-            return
-        decoded = raw_entry.decode("utf-8", errors="surrogateescape")
-        if decoded.endswith("/"):
-            return
-        rel_posix = Path(decoded).as_posix()
-        if rel_posix in seen or is_ignored_fingerprint_rel_path(rel_posix, untracked=untracked):
-            return
-        candidate = safe_checkout_entry(resolved, rel_posix)
-        if candidate is None:
-            return
-        if candidate.is_symlink():
-            if not is_safe_snapshot_symlink(resolved, candidate):
-                return
-            seen.add(rel_posix)
-            selected.append(rel_posix)
-            return
-        if not candidate.is_file():
-            return
-        try:
-            file_size = candidate.stat().st_size
-        except OSError:
-            return
-        if file_size > max_untracked_file_bytes:
-            return
-        if total_extra_bytes + file_size > max_untracked_total_bytes:
-            return
-        total_extra_bytes += file_size
-        seen.add(rel_posix)
-        selected.append(rel_posix)
-
-    untracked_proc = run_git(
-        resolved,
-        ["ls-files", "--others", "--exclude-standard", "-z"],
-        env=base_env,
-        timeout=30,
-        binary=True,
-    )
-    if untracked_proc.returncode == 0 and untracked_proc.stdout:
-        for raw_entry in untracked_proc.stdout.split(b"\x00"):
-            try_select(raw_entry, untracked=True)
-
-    staged_args = (
-        ["diff", "--cached", "--name-only", "--diff-filter=ACR", "-z"]
-        if has_head
-        else ["ls-files", "--cached", "-z"]
-    )
-    staged_proc = run_git(resolved, staged_args, env=base_env, timeout=30, binary=True)
-    if staged_proc.returncode == 0 and staged_proc.stdout:
-        for raw_entry in staged_proc.stdout.split(b"\x00"):
-            try_select(raw_entry, untracked=False)
-
-    selected.sort()
-    return tuple(selected)
-
-
 def snapshot_git_workspace_patch(
     workspace_path: Path,
     archive_patch_path: Path,
@@ -663,13 +589,14 @@ def snapshot_git_workspace_patch(
             if check_commit.returncode == 0:
                 verified_base = candidate_commit
 
-    extra_paths = _collect_bounded_patch_extra_paths(
+    extra_paths = collect_validated_extra_paths(
         resolved,
         has_head=(head_rev is not None),
         base_env=base_env,
         max_untracked_file_bytes=max_untracked_file_bytes,
         max_untracked_total_bytes=max_untracked_total_bytes,
-    )
+        skip_oversized=True,
+    ).extra_paths
     diff_target = verified_base or head_rev or EMPTY_GIT_TREE_SHA
 
     try:

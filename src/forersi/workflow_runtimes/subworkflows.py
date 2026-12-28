@@ -16,7 +16,7 @@ import asyncio
 import json
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,9 +34,11 @@ if TYPE_CHECKING:
 __all__ = [
     "SubworkflowBinding",
     "SubworkflowResult",
+    "await_attached_sidecar_ready",
     "build_subworkflow_result",
     "discover_session_subworkflows",
     "materialize_subworkflow_task",
+    "publish_attached_sidecar_submission",
     "read_persisted_session_references",
     "reclaim_disabled_subworkflow_if_empty",
     "remove_subworkflow_binding",
@@ -44,7 +46,9 @@ __all__ = [
     "resolve_resumable_subworkflow_name",
     "resolve_root_owning_session_dir",
     "resolve_session_sibling_root",
+    "resolve_sidecar_target_session_dir",
     "resolve_subworkflow_target",
+    "stop_and_reclaim_attached_sidecar",
     "subworkflow_has_recorded_history",
     "subworkflows_directory",
     "subworkflows_record_path",
@@ -377,6 +381,66 @@ async def reclaim_disabled_subworkflow_if_empty(
     return True
 
 
+async def stop_and_reclaim_attached_sidecar(
+    *,
+    parent: Any,
+    subworkflow: Any,
+    runner_task: asyncio.Task[Any] | None,
+    subworkflow_name: str,
+    reason: str,
+) -> None:
+    """Stop an attached sidecar subworkflow and reclaim its directory if zero history exists."""
+    if subworkflow is not None:
+        subworkflow.attached_close_event.set()
+        subworkflow.request_operator_stop(reason)
+    if runner_task is not None and not runner_task.done():
+        with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
+            await asyncio.wait_for(runner_task, timeout=10.0)
+        if not runner_task.done():
+            runner_task.cancel()
+            await asyncio.gather(runner_task, return_exceptions=True)
+    await reclaim_disabled_subworkflow_if_empty(
+        parent.session_directory,
+        subworkflow_name,
+        terminal_session_name=(
+            parent.terminal_session_name if parent.active_workspace_id else None
+        ),
+    )
+
+
+async def await_attached_sidecar_ready(
+    *,
+    parent: Any,
+    runner_task: asyncio.Task[Any],
+    get_subworkflow: Callable[[], Any],
+    is_closing: Callable[[], bool],
+    sidecar_name: str,
+    raise_on_stop: bool,
+) -> Any:
+    """Wait up to 30s for an attached sidecar's `attached_ready` event or cancel cleanly on stop."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 30.0
+    while True:
+        sub_wf = get_subworkflow()
+        if sub_wf is not None and sub_wf.attached_ready.is_set():
+            return sub_wf
+        if is_closing() or parent.shutting_down or parent.stop_requested.is_set():
+            if not runner_task.done():
+                runner_task.cancel()
+                await asyncio.gather(runner_task, return_exceptions=True)
+            if raise_on_stop:
+                raise asyncio.CancelledError(f"`{sidecar_name}` startup cancelled on parent stop.")
+            return None
+        if runner_task.done():
+            runner_task.result()
+            if raise_on_stop:
+                raise RuntimeError(f"`{sidecar_name}` exited before becoming ready.")
+            return None
+        if loop.time() >= deadline:
+            raise TimeoutError(f"Timed out waiting for `{sidecar_name}` startup.")
+        await asyncio.sleep(0.02)
+
+
 # ----------------------------------------------------------------------
 # Subworkflow launch staging, naming, and result assembly helpers
 # ----------------------------------------------------------------------
@@ -671,6 +735,84 @@ def read_persisted_session_references(session_directory: Path) -> tuple[str, ...
         if target:
             persisted.append(target)
     return tuple(persisted)
+
+
+async def publish_attached_sidecar_submission(
+    parent: Any,
+    sub_wf: Any,
+    *,
+    new_submission: Any,
+    constraints: Any,
+    zero_preserve_role: str,
+) -> None:
+    """Apply `new_submission` role quotas (preserving explicit `quota=0` roles) onto an attached sidecar."""
+    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+
+    sub_wf.cached_standby_targets = parent.cached_standby_targets
+    effective = await sub_wf.with_standby_harness_allocations(
+        sub_wf.effective_team_roles(new_submission.agent_team.roles),
+        constraints=constraints,
+    )
+    role_allocs = tuple(new_submission.agent_team.roles.get(zero_preserve_role, ()))
+    if not any(a.quota != 0 for a in role_allocs):
+        zeroed = [
+            a.model_copy(update={"quota": 0})
+            for a in (role_allocs or effective.get(zero_preserve_role, ()))
+        ]
+        effective[zero_preserve_role] = zeroed or [
+            AgentAllocation(
+                model=parent.config.entry_model or "gpt-5.4",
+                effort=parent.config.entry_effort or "medium",
+                quota=0,
+            )
+        ]
+    async with sub_wf.agent_scheduler.role_quota_update(
+        effective,
+        auto_compact_tokens=new_submission.agent_team.effective_auto_compact_tokens,
+        elastic_slots=new_submission.agent_team.elastic_slots,
+    ):
+        sub_wf.task.publish_task(new_submission)
+
+
+def resolve_sidecar_target_session_dir(
+    workflow: Any,
+    *,
+    persist_checkpoint: bool = True,
+    fallback_own_session: bool = True,
+) -> Path | None:
+    """Resolve attached parent, `--reference`, enclosing parent, or checkpoint `target_session`."""
+    from forersi.workflow_runtimes.session_monitor import resolve_monitored_session_target
+
+    if workflow.attached_parent is not None:
+        return workflow.attached_parent.session_directory.resolve()
+    own_dir = workflow.session_directory
+    enclosing = resolve_enclosing_parent_session_dir(own_dir)
+    sibling_root = enclosing.parent if enclosing is not None else own_dir.parent
+    persisted_refs = read_persisted_session_references(own_dir) or tuple(
+        r.strip() for r in workflow.config.references if r and r.strip()
+    )
+    ckpt = getattr(workflow, "checkpoint", None)
+    resolved: Path | None = None
+    if workflow.reference_sessions:
+        _, _, resolved = resolve_monitored_session_target(
+            sibling_root,
+            str(workflow.reference_sessions[0].directory),
+        )
+    elif enclosing is not None and not persisted_refs:
+        resolved = enclosing
+    else:
+        raw_target = (getattr(ckpt, "target_session", None) or "").strip() if ckpt is not None else ""
+        if raw_target:
+            _, _, cand = resolve_monitored_session_target(sibling_root, raw_target)
+            if cand.is_dir() or not persisted_refs:
+                resolved = cand
+        if resolved is None and persisted_refs:
+            _, _, resolved = resolve_monitored_session_target(sibling_root, persisted_refs[0])
+    if resolved is not None:
+        if persist_checkpoint and ckpt is not None and hasattr(ckpt, "target_session"):
+            ckpt.target_session = str(resolved)
+        return resolved
+    return own_dir.resolve() if fallback_own_session else None
 
 
 def subworkflows_directory(session_directory: Path) -> Path:

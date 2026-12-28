@@ -81,6 +81,8 @@ class CatalogMetricEntry:
     best_reference_source: str | None
     best_reference_vs_baseline: str | None
     baseline_settled: bool = False
+    is_canonical_series: bool = True
+    scope: str = ""
     strongest_floor: Mapping[str, object] | None = None
     strongest_target: Mapping[str, object] | None = None
     best_vs_floor: Mapping[str, object] | None = None
@@ -152,6 +154,8 @@ def parse_catalog_entries(
                 best_reference_source=str(ref_src) if ref_src is not None else None,
                 best_reference_vs_baseline=str(ref_delta) if ref_delta else None,
                 baseline_settled=bool(raw.get("baseline_settled")),
+                is_canonical_series=bool(raw.get("is_canonical_series", True)),
+                scope=str(raw.get("scope") or "").strip(),
                 strongest_floor=raw_floor if isinstance(raw_floor, Mapping) else None,
                 strongest_target=raw_target if isinstance(raw_target, Mapping) else None,
                 best_vs_floor=raw_vs_floor if isinstance(raw_vs_floor, Mapping) else None,

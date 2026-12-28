@@ -39,6 +39,7 @@ __all__ = [
     "ParentMetricValue",
     "RetryEvaluationRecord",
     "StageEvaluationRecord",
+    "WarmStateHygieneReceipt",
 ]
 
 type ExecutionMode = Literal["hot_reload", "warm_reuse", "cold_start"]
@@ -66,13 +67,21 @@ class MetricTarget(BaseModel):
         default=None,
         description=(
             "Optional pre-run predicted metric outcome for this specific candidate node on the "
-            "condition actually requested for evaluation (`evaluation_mode='screen'` aligns to "
-            "the fast-screen `reference` baseline; `evaluation_mode='full'` aligns to canonical "
-            "full baselines), bounded by the targeted sub-component's measured cost or loss share "
-            "in `target_profile.md`, diagnostic outputs (`shared/findings.json`), or `<5-15s` "
-            "probes (omit on baseline #0; bugfix or parity-decoupling nodes state honest expected "
-            "post-fix or parity values)."
+            "evaluation rung and condition actually requested (non-canonical ladder rungs align "
+            "to matching `reference` or canonical sub-slice baselines; canonical rungs align to "
+            "canonical baselines), bounded by the targeted sub-component's measured cost or loss "
+            "share in `target_profile.md`, diagnostic outputs (`shared/findings.json`), or "
+            "`<5-15s` probes (omit on baseline #0; bugfix or parity-decoupling nodes state honest "
+            "expected post-fix or parity values)."
         ),
+    )
+    rung_id: SingleLineText | None = Field(
+        default=None,
+        description="Optional evaluation ladder rung ID (`'probe'`, `'screen'`, `'screen:dqi'`, `'full'`).",
+    )
+    scope: SingleLineText | None = Field(
+        default=None,
+        description="Optional applicability scope (`'global'`, `'invsqrt'`, `'dqi'`, `'prefill'`, `'fold-0'`).",
     )
 
     def comparison_key(self) -> tuple[str, str, str, str]:
@@ -145,6 +154,14 @@ class ExperimentMetricResult(BaseModel):
         default_factory=list,
         description="Ancestor configurations (such as baseline #0 or direct parents) actually measured under this row's condition, metric and unit.",
     )
+    rung_id: SingleLineText | None = Field(
+        default=None,
+        description="Optional evaluation ladder rung ID that produced this measurement.",
+    )
+    scope: SingleLineText | None = Field(
+        default=None,
+        description="Optional applicability scope (`'global'` or a sub-problem/stage slice such as `'dqi'` or `'prefill'`).",
+    )
 
     @model_validator(mode="after")
     def check_value(self) -> Self:
@@ -153,6 +170,93 @@ class ExperimentMetricResult(BaseModel):
             raise ValueError("A valid measurement requires a value.")
         if self.status == "failed" and self.value is not None:
             raise ValueError("A failed measurement cannot have a value.")
+        return self
+
+
+class WarmStateHygieneReceipt(BaseModel):
+    """Structured state-flush and workload-conservation receipt for `warm_reuse` / `hot_reload` runs."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    mutable_state_flushed: bool = Field(
+        description=(
+            "True when mutable resident caches, KV/radix buffers, and per-request session state "
+            "were explicitly flushed or reset before active benchmark scoring began."
+        )
+    )
+    flushed_surfaces: list[SingleLineText] = Field(
+        min_length=1,
+        description=(
+            "Concrete resident state surfaces flushed or reset before scoring (for example "
+            "`kv_cache`, `radix_prefix_cache`, `cudagraph_workspace`, or `query_plan_cache`)."
+        ),
+    )
+    cached_hit_residual: FiniteFloat = Field(
+        default=0.0,
+        ge=0,
+        description=(
+            "Observed residual cross-run cache hit count or fraction at run start after flush "
+            "(must equal `0.0` so prior-candidate resident state never leaks into active scoring)."
+        ),
+    )
+    expected_workload_units: FiniteFloat = Field(
+        gt=0,
+        description=(
+            "Baseline `#0` or rung target workload volume for the evaluated slice "
+            "(such as request count, prompt/output tokens, samples, or circuit shots)."
+        ),
+    )
+    observed_workload_units: FiniteFloat = Field(
+        gt=0,
+        description="Actual workload volume processed and scored during this warm/hot evaluation.",
+    )
+    workload_unit: SingleLineText = Field(
+        default="units",
+        description=(
+            "Physical unit of `expected_workload_units` and `observed_workload_units` "
+            "(such as `requests`, `tokens`, `samples`, or `shots`)."
+        ),
+    )
+    max_workload_drift_pct: FiniteFloat = Field(
+        default=0.0,
+        ge=0,
+        le=5.0,
+        description=(
+            "Maximum permitted relative drift percentage between `observed_workload_units` and "
+            "`expected_workload_units` (`0.0` for exact counts; up to `5.0` only when stochastic "
+            "output length varies within `#0` parity rules)."
+        ),
+    )
+    evidence: RequiredText = Field(
+        description=(
+            "Local `artifacts/...` log or JSON citation recording the pre-run state flush "
+            "and post-run processed workload count."
+        )
+    )
+
+    @model_validator(mode="after")
+    def check_hygiene_and_workload_conservation(self) -> Self:
+        """Enforce explicit state flush, zero cross-run cache residual, and workload conservation."""
+        if not self.mutable_state_flushed:
+            raise ValueError(
+                "`warm_state_hygiene.mutable_state_flushed` must be `true` for comparable warm/hot evaluations."
+            )
+        if float(self.cached_hit_residual) != 0.0:
+            raise ValueError(
+                "`warm_state_hygiene.cached_hit_residual` must equal `0.0` after flushing mutable "
+                f"resident state (got {self.cached_hit_residual})."
+            )
+        drift_pct = (
+            abs(float(self.observed_workload_units) - float(self.expected_workload_units))
+            / float(self.expected_workload_units)
+            * 100.0
+        )
+        if drift_pct > float(self.max_workload_drift_pct) + 1e-6:
+            raise ValueError(
+                f"`warm_state_hygiene` workload drift {drift_pct:.3f}% "
+                f"(`observed={self.observed_workload_units}` vs `expected={self.expected_workload_units}` "
+                f"{self.workload_unit}) exceeds `max_workload_drift_pct={self.max_workload_drift_pct}%`."
+            )
         return self
 
 
@@ -169,6 +273,7 @@ class StageEvaluationRecord(BaseModel):
     measured_at_seconds: FiniteFloat | None = Field(default=None, ge=0)
     evaluation_step: PositiveInt | None = None
     execution_mode: ExecutionMode | None = None
+    topology_key: SingleLineText = "default"
     startup_load_seconds: NonNegativeSeconds | None = None
     active_eval_seconds: NonNegativeSeconds | None = None
     profile_paths: list[RequiredText] = Field(default_factory=list)
@@ -207,6 +312,7 @@ class ExperimentReport:
     startup_load_seconds: float | None = None
     active_eval_seconds: float | None = None
     profile_paths: list[str] = field(default_factory=list)
+    warm_state_hygiene: WarmStateHygieneReceipt | None = None
 
     def validate_measurements(
         self,
@@ -255,6 +361,12 @@ class ExperimentReport:
         for profile_path in self.profile_paths:
             validate_local_profile_path(
                 profile_path,
+                local_roots=local_roots,
+                relative_base=relative_base,
+            )
+        if self.warm_state_hygiene is not None:
+            validate_local_evidence(
+                self.warm_state_hygiene.evidence,
                 local_roots=local_roots,
                 relative_base=relative_base,
             )
@@ -322,6 +434,15 @@ class ExperimentReportSubmission(BaseModel):
             "during this evaluation (such as `artifacts/...` or `shared/findings.json`)."
         ),
     )
+    warm_state_hygiene: WarmStateHygieneReceipt | None = Field(
+        default=None,
+        description=(
+            "Required structured state-flush and workload-conservation receipt for completed "
+            "non-`#0` `warm_reuse` and `hot_reload` evaluations (`mutable_state_flushed=true`, "
+            "`flushed_surfaces=[...]`, `cached_hit_residual=0.0`, `expected_workload_units`, "
+            "`observed_workload_units`, and local `artifacts/...` `evidence`)."
+        ),
+    )
     experiment_summary: SingleLineText
     resources_released: bool
     measurements: list[ExperimentMetricResult]
@@ -342,6 +463,14 @@ class ExperimentReportSubmission(BaseModel):
             lines.append(
                 "- Profile & diagnostic artifacts: "
                 + ", ".join(f"`{p}`" for p in self.profile_paths)
+            )
+        if self.warm_state_hygiene is not None:
+            hyg = self.warm_state_hygiene
+            surfaces = ", ".join(f"`{s}`" for s in hyg.flushed_surfaces)
+            lines.append(
+                f"- Warm-state hygiene: flushed {surfaces} (residual={hyg.cached_hit_residual:g}), "
+                f"workload {hyg.observed_workload_units:g}/{hyg.expected_workload_units:g} "
+                f"{hyg.workload_unit} (evidence: `{hyg.evidence}`)"
             )
         if self.experiment_commands:
             lines.append(
@@ -391,6 +520,7 @@ class ExperimentReportSubmission(BaseModel):
             float(self.startup_load_seconds) if self.startup_load_seconds is not None else None,
             float(self.active_eval_seconds) if self.active_eval_seconds is not None else None,
             list(self.profile_paths),
+            self.warm_state_hygiene,
         )
 
 

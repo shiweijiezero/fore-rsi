@@ -61,7 +61,6 @@ __all__ = [
     "configure_session_oauth_mode",
     "describe_session_auth",
     "deterministic_member_slot_index",
-    "evict_api_key_probe_cache",
     "has_explicit_env_credentials",
     "infer_enclosing_session_dir",
     "invalidate_cached_private_json",
@@ -71,7 +70,6 @@ __all__ = [
     "normalize_member_base_seat",
     "parse_member_seat_and_generation",
     "parse_session_api_keys_input",
-    "quarantine_session_api_key",
     "read_cached_private_json",
     "resolve_owning_pool_session_dir",
     "select_ephemeral_session_api_key",
@@ -502,23 +500,37 @@ def match_seat_assignment[T](
     base_agent: str,
     base_full_seat: str,
     session_scope: str = "",
+    node_label: str = "",
 ) -> T | None:
-    """Look up the most specific explicit assignment matching a member seat, role, or group."""
+    """Look up the most specific explicit assignment matching a node, session scope, seat, or role."""
     if not assignments:
         return None
     full_exact = f"{clean_group}/{clean_agent}" if clean_group else clean_agent
     role_prefix = parse_member_seat_and_generation(base_agent)[0]
+    clean_node = node_label.strip().lower()
+    clean_scope = session_scope.strip().lower()
+    node_selectors = (
+        (
+            f"{clean_node}:{full_exact}",
+            f"{clean_node}:{base_full_seat}",
+            f"{clean_node}:{clean_agent}",
+            f"{clean_node}:{base_agent}",
+        )
+        if clean_node
+        else ()
+    )
     scoped_selectors = (
         (
-            f"{session_scope}:{full_exact}",
-            f"{session_scope}:{base_full_seat}",
-            f"{session_scope}:{clean_agent}",
-            f"{session_scope}:{base_agent}",
+            f"{clean_scope}:{full_exact}",
+            f"{clean_scope}:{base_full_seat}",
+            f"{clean_scope}:{clean_agent}",
+            f"{clean_scope}:{base_agent}",
         )
-        if session_scope
+        if clean_scope
         else ()
     )
     for selector in (
+        *node_selectors,
         *scoped_selectors,
         full_exact,
         base_full_seat,
@@ -760,54 +772,6 @@ def session_key_launch_overrides(
     if auth_mode == "oauth":
         return unsets_pi
     return {"PI_API_KEYS": None}
-
-
-def quarantine_session_api_key(
-    harness_key: str,
-    session_directory: Path | None,
-    entry: SessionApiKeyEntry,
-    *,
-    http_status: int,
-    kind: Literal["quota_exhausted", "unauthorized", "forbidden"],
-    reason: str,
-) -> bool:
-    """Record `entry` into `<session>/runtime/harnesses/<harness>/api_keys.json` `disabled_keys`.
-
-    Returns `True` when at least one healthy sibling key remains active in the session pool so
-    affected member slots can immediately reload onto a working key without pausing the session.
-    """
-    if session_directory is None:
-        return False
-    normalized = normalize_budget_harness_key(harness_key)
-    snapshot = describe_session_auth(normalized, session_directory)
-    if snapshot.mode != "api_key" or not snapshot.all_keys:
-        return False
-    target_session = resolve_owning_pool_session_dir(normalized, session_directory)
-    updated_disabled = dict(snapshot.disabled_keys)
-    updated_disabled[entry.fingerprint] = DisabledKeyRecord(
-        fingerprint=entry.fingerprint,
-        http_status=http_status,
-        kind=kind,
-        reason=reason.strip()[:240],
-        disabled_at=time.time(),
-    )
-    configure_session_api_keys(
-        normalized,
-        target_session,
-        snapshot.all_keys,
-        disabled_keys=updated_disabled,
-        assignments=snapshot.assignments,
-    )
-    evict_api_key_probe_cache()
-    refreshed = describe_session_auth(normalized, target_session)
-    return bool(refreshed.healthy_keys)
-
-
-def evict_api_key_probe_cache(*, home: Path | None = None) -> None:
-    """Clear cached 1-token probe digests so subsequent auth checks query fresh provider status."""
-    cache_file = state_root_for_home(home) / "account_profiles" / API_KEY_PROBE_CACHE_FILENAME
-    with suppress(OSError):
-        cache_file.unlink(missing_ok=True)
 
 
 def resolve_owning_pool_session_dir(

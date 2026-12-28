@@ -250,6 +250,7 @@ class _ParsedPythonModule:
     class_attr_types: Mapping[str, Mapping[str, str]]
     functions: tuple[_FunctionRecord, ...]
     fn_by_qual: Mapping[str, _FunctionRecord]
+    source: str = ""
 
 
 def clear_static_contract_caches() -> None:
@@ -1694,7 +1695,8 @@ def analyze_state_latches(
             _walk_latch(ch, display_path)
 
     for mod in all_modules:
-        _walk_latch(mod.tree, mod.display_path)
+        if any(k in mod.source for k in latches):
+            _walk_latch(mod.tree, mod.display_path)
 
     findings: list[LatchClosureFinding] = []
     violations: list[str] = []
@@ -2655,6 +2657,32 @@ def _fast_dotted_name(expr: ast.AST) -> str:
     return ""
 
 
+_FAULT_CONDITION_TOKENS: tuple[str, ...] = (
+    "rollback",
+    "fault",
+    "crash",
+    "abort",
+    "cancel",
+    "cleanup",
+)
+
+
+def _expr_mentions_fault_token(node: ast.AST) -> bool:
+    """Return whether an AST expression mentions a fault/rollback/cancel identifier or string."""
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name):
+            low = sub.id.lower()
+        elif isinstance(sub, ast.Attribute):
+            low = sub.attr.lower()
+        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            low = sub.value.lower()
+        else:
+            continue
+        if any(tok in low for tok in _FAULT_CONDITION_TOKENS):
+            return True
+    return False
+
+
 def _load_parsed_python_module(path: Path) -> _ParsedPythonModule | None:
     """Parse and index a Python file once in a single linear AST pass (cached by `mtime_ns`)."""
     try:
@@ -2705,11 +2733,7 @@ def _load_parsed_python_module(path: Path) -> _ParsedPythonModule | None:
                     _walk_fn(ch, loop_depth=loop_depth, if_depth=if_depth, in_exc=True)
                     continue
                 if isinstance(ch, ast.If):
-                    t_low = ast.unparse(ch.test).lower()
-                    is_fault = any(
-                        w in t_low
-                        for w in ("rollback", "fault", "crash", "abort", "cancel", "cleanup")
-                    )
+                    is_fault = _expr_mentions_fault_token(ch.test)
                     _walk_fn(
                         ch.test, loop_depth=loop_depth, if_depth=if_depth, in_exc=in_exc or is_fault
                     )
@@ -2920,6 +2944,7 @@ def _load_parsed_python_module(path: Path) -> _ParsedPythonModule | None:
         class_attr_types=class_attr_types,
         functions=tuple(functions),
         fn_by_qual={f.qualname: f for f in functions},
+        source=source,
     )
     _PARSED_MODULE_CACHE[cache_key] = parsed_mod
     return parsed_mod

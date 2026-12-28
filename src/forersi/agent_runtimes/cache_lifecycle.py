@@ -62,20 +62,13 @@ __all__ = [
 
 _MAX_ENDPOINT_CACHE_SAMPLES = 64
 
-_DEFAULT_LEAN_WAKE_PROMPT_TOKENS = 16_000
+_DEFAULT_LEAN_WAKE_PROMPT_TOKENS = 12_000
 _MIN_CALIBRATED_PROMPT_TOKENS = 2_048
 _MIN_COLD_CONTRACTION_GAP_SECONDS = 5.0
 _TIMESCALE_EVIDENCE_RATIO = 0.85
-_MIN_UNLOAD_WINDOW_TOKENS = 48_000
 _WARM_HIT_RATIO_FLOOR = 0.45
 _COLD_MISS_RATIO_CEILING = 0.20
-_WAIT_HORIZON_CLEAR_MARGIN = 1.15
-_LEAN_WAKE_COST_SAVINGS_RATIO = 0.55
-_NODE_BOUNDARY_REUSE_BUDGET_RATIO = 0.42
-_NODE_BOUNDARY_COMPACTED_BUDGET_RATIO = 0.30
-_NODE_BOUNDARY_MIN_BLOAT_TOKENS = 140_000
-_EVICTION_PRESSURE_BLOAT_TOKENS = 96_000
-_ROTATION_PROMPT_BUDGET_RATIO = 0.85
+_POST_COMPACTION_ROTATION_RATIO = 0.55
 _UNCOMPACTED_ROTATION_RATIO = 1.15
 
 _LOCAL_HOST_SUFFIXES = (
@@ -280,6 +273,11 @@ class WindowLifecycleDecision:
     predicted_hit_ratio: float
     keep_wake_cost_units: float
     lean_wake_cost_units: float
+
+    @property
+    def should_rotate(self) -> bool:
+        """Alias `should_recycle` for post-compaction `55%` rotation callers."""
+        return self.should_recycle
 
 
 # ------------------------------------------------------------------
@@ -614,25 +612,21 @@ def evaluate_window_lifecycle(
     model: str | None = None,
     expected_wait_seconds: float = 0.0,
     at_node_boundary: bool = False,
-    completed_nodes_in_window: int = 0,
     lean_wake_prompt_tokens: int = _DEFAULT_LEAN_WAKE_PROMPT_TOKENS,
 ) -> WindowLifecycleDecision:
-    """Decide whether to keep a warm conversation window or archive and open a lean hot-index window.
+    """Decide whether to retain a warm conversation window or rotate at the post-compaction 55% watermark.
 
     Single repository-wide owner for conversation window lifecycle across all roles (`Coordinator`,
     `Explorer`, `Experimenter`, `Supervisor`, `Watchdog`, `Knowledge`, `Maintainer`, and host CLI
-    pulses). Evaluates three strictly separated conditions:
-      1. Hard context degradation ceiling (`compactions >= 3` at `85%` budget or `0` compactions
-         above `115%` budget): always recycle to prevent attention collapse.
-      2. Clean unit/node-settlement boundary (`at_node_boundary=True`, `completed_nodes_in_window >= 1`):
-         keeps lean warm conversations alive across consecutive fast units, recycling only when
-         accumulated multi-unit build/probe history exceeds the healthy reuse ceiling (or when
-         active VRAM eviction pressure already forfeits cache hits on a heavy window).
-      3. Pre-wait evaluation or monitoring boundary (`expected_wait_seconds > 0`): recycles before
-         sleeping strictly when `expected_wait_seconds` clearly exceeds the backend's calibrated
-         cache lifetime AND opening a lean Turn-1 context costs at least 45% less in rate-weighted
-         input spend than waking the expired window.
+    pulses) across Layers 1-3 and sidecars:
+      1. Uncompacted conversations (`compaction_events == 0`) stay alive across consecutive nodes
+         and passive waits to preserve warm KV caches and longitudinal seat memory, recycling only
+         above the `115%` overflow safety ceiling (`_UNCOMPACTED_ROTATION_RATIO`).
+      2. Once a conversation has compacted at least once (`compaction_events >= 1`) and refilled to
+         `55%` of `auto_compact_tokens` (`_POST_COMPACTION_ROTATION_RATIO`), it recycles cleanly at
+         the current small-step boundary with a four-dimensional lossless on-disk handoff.
     """
+    _ = at_node_boundary
     eff_profile = profile or _DEFAULT_NEUTRAL_PROFILE
     calibration = calibrate_effective_cache_horizon(eff_profile, samples)
     horizon = calibration.effective_horizon_seconds
@@ -671,13 +665,18 @@ def evaluate_window_lifecycle(
         re_writes_ephemeral=(eff_profile.mechanism == "ephemeral_ttl"),
     )
 
-    # 1. Hard context degradation watermark.
     if auto_compact_tokens > 0:
-        refill_ceiling = max(1, int(auto_compact_tokens * _ROTATION_PROMPT_BUDGET_RATIO))
-        if compaction_events >= 3 and cur_tokens >= refill_ceiling:
+        post_compaction_ceiling = max(
+            1,
+            int(auto_compact_tokens * _POST_COMPACTION_ROTATION_RATIO),
+        )
+        if compaction_events >= 1 and cur_tokens >= post_compaction_ceiling:
             return WindowLifecycleDecision(
                 should_recycle=True,
-                reason=f"compactions={compaction_events},prompt_tokens={cur_tokens}/{auto_compact_tokens}",
+                reason=(
+                    f"post_compaction_55pct_watermark(compactions={compaction_events},"
+                    f"prompt_tokens={cur_tokens}/{auto_compact_tokens})"
+                ),
                 effective_horizon_seconds=horizon,
                 predicted_hit_ratio=hit_ratio,
                 keep_wake_cost_units=keep_cost,
@@ -690,70 +689,12 @@ def evaluate_window_lifecycle(
         if compaction_events == 0 and cur_tokens >= uncompacted_ceiling:
             return WindowLifecycleDecision(
                 should_recycle=True,
-                reason=f"prompt_tokens={cur_tokens}/{auto_compact_tokens}",
+                reason=f"uncompacted_overflow_safety(prompt_tokens={cur_tokens}/{auto_compact_tokens})",
                 effective_horizon_seconds=horizon,
                 predicted_hit_ratio=hit_ratio,
                 keep_wake_cost_units=keep_cost,
                 lean_wake_cost_units=lean_cost,
             )
-
-    # 2. Clean inter-unit boundary (`at_node_boundary=True` after settling >= 1 unit in this window).
-    if at_node_boundary and completed_nodes_in_window >= 1 and auto_compact_tokens > 0:
-        node_bloat_ceiling = max(
-            _NODE_BOUNDARY_MIN_BLOAT_TOKENS,
-            int(auto_compact_tokens * _NODE_BOUNDARY_REUSE_BUDGET_RATIO),
-        )
-        compacted_node_ceiling = max(
-            _EVICTION_PRESSURE_BLOAT_TOKENS,
-            int(auto_compact_tokens * _NODE_BOUNDARY_COMPACTED_BUDGET_RATIO),
-        )
-        if cur_tokens >= node_bloat_ceiling or (
-            compaction_events >= 1 and cur_tokens >= compacted_node_ceiling
-        ):
-            return WindowLifecycleDecision(
-                should_recycle=True,
-                reason=(
-                    f"node_boundary_bloat(prompt_tokens={cur_tokens},settled_nodes="
-                    f"{completed_nodes_in_window},compactions={compaction_events})"
-                ),
-                effective_horizon_seconds=horizon,
-                predicted_hit_ratio=hit_ratio,
-                keep_wake_cost_units=keep_cost,
-                lean_wake_cost_units=lean_cost,
-            )
-        if calibration.eviction_pressure_detected and cur_tokens >= _EVICTION_PRESSURE_BLOAT_TOKENS:
-            return WindowLifecycleDecision(
-                should_recycle=True,
-                reason=(
-                    f"node_boundary_eviction_pressure(vendor={eff_profile.vendor_family},"
-                    f"horizon={int(horizon)}s,prompt_tokens={cur_tokens})"
-                ),
-                effective_horizon_seconds=horizon,
-                predicted_hit_ratio=hit_ratio,
-                keep_wake_cost_units=keep_cost,
-                lean_wake_cost_units=lean_cost,
-            )
-
-    # 3. Pre-wait unload check (`AWAIT_EXPERIMENT`, `CHECK_EXPERIMENTS` wait, or outer sleep).
-    if (
-        profile is not None
-        and expected_wait_seconds > horizon * _WAIT_HORIZON_CLEAR_MARGIN
-        and cur_tokens >= _MIN_UNLOAD_WINDOW_TOKENS
-        and keep_cost > 0.0
-        and lean_cost <= keep_cost * _LEAN_WAKE_COST_SAVINGS_RATIO
-    ):
-        return WindowLifecycleDecision(
-            should_recycle=True,
-            reason=(
-                f"pre_wait_cache_expiry(vendor={eff_profile.vendor_family},"
-                f"expected_wait={int(expected_wait_seconds)}s>horizon={int(horizon)}s,"
-                f"prompt_tokens={cur_tokens},hit_pred={hit_ratio:.2f})"
-            ),
-            effective_horizon_seconds=horizon,
-            predicted_hit_ratio=hit_ratio,
-            keep_wake_cost_units=keep_cost,
-            lean_wake_cost_units=lean_cost,
-        )
 
     return WindowLifecycleDecision(
         should_recycle=False,

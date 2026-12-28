@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
+from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.utils.text import contains_cjk
 
 __all__ = [
@@ -73,7 +73,6 @@ __all__ = [
     "list_knowledge_companion_directories",
     "list_knowledge_companion_files",
     "locate_public_knowledge_anchor",
-    "mirror_knowledge_tree",
     "parse_knowledge_markdown",
     "read_snapshot_package_provenance",
     "rebuild_knowledge_index",
@@ -244,14 +243,6 @@ class KnowledgeTurnDiff:
     def net_lines_delta(self) -> int:
         """Return net line-count delta (`added_lines - removed_lines`)."""
         return self.added_lines - self.removed_lines
-
-    def compact_badge(self) -> str:
-        """Format a concise summary line (`cards 4 -> 3 | +1 ~1 -2 | -48 net lines`)."""
-        return (
-            f"cards {self.cards_before} -> {self.cards_after} | "
-            f"+{len(self.added)} ~{len(self.modified)} -{len(self.removed)} files | "
-            f"{self.net_lines_delta:+d} net lines (+{self.added_lines}/-{self.removed_lines})"
-        )
 
 
 class KnowledgeStore:
@@ -1410,41 +1401,6 @@ def list_knowledge_companion_files(
     return tuple(interleaved)
 
 
-def mirror_knowledge_tree(source_dir: Path, target_dir: Path) -> Path:
-    """Validate `source_dir` and atomically swap it into `target_dir`."""
-    src = source_dir.expanduser().resolve()
-    dst = target_dir.expanduser().resolve()
-    validate_knowledge_tree(src, source="builtin")
-    if src == dst:
-        return dst
-
-    dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    staging = dst.parent / f".{dst.name}.staging"
-    backup = dst.parent / f".{dst.name}.backup"
-    if staging.exists():
-        remove_directory_tree(staging)
-    if backup.exists():
-        remove_directory_tree(backup)
-
-    copy_knowledge_tree(src, staging)
-    validate_knowledge_tree(staging, source="builtin")
-    had_existing = dst.exists()
-    if had_existing:
-        replace_path(dst, backup)
-    try:
-        replace_path(staging, dst)
-    except BaseException:
-        if had_existing and backup.exists() and not dst.exists():
-            replace_path(backup, dst)
-        raise
-    finally:
-        if staging.exists():
-            remove_directory_tree(staging)
-        if backup.exists():
-            remove_directory_tree(backup)
-    return dst
-
-
 def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
     """Return snapshotted `<session>/runtime/knowledge/<slug>/` package roots on disk."""
     runtime_kb_root = session_directory.expanduser().resolve() / "runtime" / KNOWLEDGE_DIR_NAME
@@ -1790,7 +1746,7 @@ def _verify_entry_companion_probes(
             raise ValueError(
                 f"{py_file}:{error.lineno}: Python syntax error: {error.msg}"
             ) from error
-        if py_file.name == "verify_probe.py":
+        if py_file.name == "verify_probe.py" or "probe" in py_file.stem.lower():
             has_falsification = any(
                 isinstance(node, ast.Assert | ast.Raise)
                 and not (
@@ -1802,8 +1758,8 @@ def _verify_entry_companion_probes(
             )
             if not has_falsification:
                 raise ValueError(
-                    f"{py_file}: explicit `verify_probe.py` must contain at least one non-trivial "
-                    "`assert` or `raise` falsification check (not a bare exit-0 stub)."
+                    f"{py_file}: companion verification probe `{py_file.name}` must contain at "
+                    "least one non-trivial `assert` or `raise` falsification check (not a bare exit-0 stub)."
                 )
             probe_targets.append((py_file, owning_assets_dir, rel_label))
 

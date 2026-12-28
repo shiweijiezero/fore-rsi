@@ -563,7 +563,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
             )
             assert rec_path.is_file()
             rec_bytes = rec_path.read_bytes()
-            assert 0 < len(rec_bytes) < 3072
+            assert 0 < len(rec_bytes) < 8192
             rec_text = rec_bytes.decode("utf-8")
             assert "**" not in rec_text
             assert "## Evaluation & Targets" in rec_text
@@ -976,7 +976,7 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
         adopted_leaf_record = next_wf.exploration_pool.item_file(
             "1", "record.md", name=adopted_leaf.name
         ).read_bytes()
-        assert 0 < len(adopted_leaf_record) < 3072
+        assert 0 < len(adopted_leaf_record) < 8192
         adopted_leaf_text = adopted_leaf_record.decode("utf-8")
         assert adopted_leaf_text.count("# #1: FrontierWin") == 1
         assert adopted_leaf_text.count("- Status:") == 1

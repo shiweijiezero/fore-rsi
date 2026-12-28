@@ -12,9 +12,8 @@ import random
 import subprocess
 import sys
 import tempfile
-import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +31,6 @@ from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     DesktopAgyAccountStatus,
     SavedAccountProfile,
-    activate_account_profile,
     active_account_profile_stamp,
     clear_session_auth_override,
     configure_session_oauth_mode,
@@ -41,7 +39,6 @@ from forersi.agent_runtimes.account_profiles import (
     has_explicit_env_credentials,
     import_desktop_agy_account,
     inspect_desktop_agy_account,
-    inspect_local_harness_account,
     list_account_profiles,
     models_match_quota_key,
     parse_member_seat_and_generation,
@@ -50,19 +47,16 @@ from forersi.agent_runtimes.account_profiles import (
 from forersi.agent_runtimes.authentication import run_isolated_or_default_sign_in
 from forersi.agent_runtimes.quota_monitor import (
     AccountQuota,
-    currency_pool_matches_model,
-    peek_cached_account_quota,
-    quota_pool_matches_model,
+    has_depleted_model_bucket,
     refresh_account,
 )
 from forersi.agent_runtimes.session_profiles import (
     SeatAccountBinding,
-    clear_session_seat_assignments,
+    apply_account_pool_action,
     describe_session_oauth_pool,
-    discover_session_seat_bindings,
-    set_session_profile_enabled,
-    set_session_seat_assignment,
-    summarize_session_oauth_pool_health,
+    format_seat_model_family,
+    load_account_pool_snapshot,
+    summarize_matched_model_bucket_quota,
 )
 from forersi.agent_runtimes.usage import TokenUsage, format_token_count, format_usd
 from forersi.ui.tui.tui_runner import active_terminal_session_name
@@ -224,20 +218,29 @@ class SeatAssignmentCycleButton(Button):
         *,
         profiles: Sequence[SavedAccountProfile],
         is_zh: bool,
+        per_node_scope: bool = False,
     ) -> None:
         raw = "⇄ 换号" if is_zh else "⇄ Account"
         super().__init__(bracket_button_label(raw), classes="quick-btn")
         self.seat = seat
         self.next_profile_id = _next_cycled_seat_profile_id(seat, profiles)
+        self.per_node_scope = per_node_scope
 
 
 class SeatAssignmentAutoButton(Button):
     """One-click return of an explicitly pinned seat back to `Auto` optimal quota routing."""
 
-    def __init__(self, seat: SeatAccountBinding, *, is_zh: bool) -> None:
+    def __init__(
+        self,
+        seat: SeatAccountBinding,
+        *,
+        is_zh: bool,
+        per_node_scope: bool = False,
+    ) -> None:
         raw = "自动" if is_zh else "Auto"
         super().__init__(bracket_button_label(raw), classes="quick-btn")
         self.seat = seat
+        self.per_node_scope = per_node_scope
 
 
 class SeatAssignmentResetAllButton(Button):
@@ -429,7 +432,7 @@ class SavedProfileRow(Vertical):
             align-vertical: top;
         }
         .seat-assign-name {
-            width: 32;
+            width: 38;
             min-width: 0;
             height: auto;
             text-wrap: wrap;
@@ -525,6 +528,7 @@ class SavedProfileRow(Vertical):
         narrow: bool = False,
         desktop_matched_profile_id: str | None = None,
         session_directory: Path | None = None,
+        remote_ssh: bool = False,
     ) -> None:
         super().__init__(id=f"profiles-{harness}", classes="profile-row")
         self.harness = harness
@@ -533,6 +537,9 @@ class SavedProfileRow(Vertical):
         self.set_class(narrow, "-narrow")
         self.desktop_matched_profile_id = desktop_matched_profile_id
         self.session_directory = _owning_budget_session_dir(session_directory)
+        self.remote_ssh = remote_ssh
+        self.node_label: str = "local"
+        self.node_labels: tuple[str, ...] = ()
         self.profiles: tuple[SavedAccountProfile, ...] = ()
         self.enabled_profile_ids: set[str] = set()
         self.seats_by_profile: dict[str, tuple[str, ...]] = {}
@@ -552,37 +559,27 @@ class SavedProfileRow(Vertical):
         """Populate profile cards asynchronously without blocking `BudgetHarnessModal.__init__`."""
         await self.reload_profiles(desktop_matched_profile_id=self.desktop_matched_profile_id)
 
-    def _resolve_pool_and_seat_state(
-        self,
-    ) -> tuple[set[str], bool, tuple[SeatAccountBinding, ...], dict[str, tuple[str, ...]]]:
-        """Load enabled pool IDs, auth mode, logical seat bindings, and grouped seats per profile."""
-        pool = describe_session_oauth_pool(self.harness, self.session_directory)
-        enabled_ids = {p.profile_id for p in pool.enabled_profiles}
-        api_mode = (
-            self.session_directory is not None
-            and describe_session_auth(self.harness, self.session_directory).mode == "api_key"
-        )
-        bindings = (
-            ()
-            if (self.session_directory is None or api_mode)
-            else discover_session_seat_bindings(self.harness, self.session_directory)
-        )
+    @staticmethod
+    def _group_seats_by_profile(
+        bindings: Sequence[SeatAccountBinding],
+    ) -> dict[str, tuple[str, ...]]:
         base_counts = Counter(b.base_agent for b in bindings)
+        distinct_nodes = {b.node_label for b in bindings if b.node_label}
         by_pid: dict[str, list[str]] = {}
         for seat in bindings:
-            pid = seat.active_profile_id
-            if not pid:
+            if not seat.active_profile_id:
                 continue
             disp = (
                 f"{seat.session_scope_label}/{seat.base_agent}"
                 if (seat.session_scope_label and base_counts[seat.base_agent] > 1)
                 else seat.base_agent
             )
-            bucket = by_pid.setdefault(pid, [])
+            if len(distinct_nodes) > 1 and seat.node_label:
+                disp = f"{seat.node_label}:{disp}"
+            bucket = by_pid.setdefault(seat.active_profile_id, [])
             if disp not in bucket:
                 bucket.append(disp)
-        grouped = {pid: tuple(names) for pid, names in by_pid.items()}
-        return (enabled_ids, api_mode, bindings, grouped)
+        return {pid: tuple(names) for pid, names in by_pid.items()}
 
     @property
     def inactive_profiles(self) -> list[SavedAccountProfile]:
@@ -612,10 +609,11 @@ class SavedProfileRow(Vertical):
             return
         total_count = len(self.profiles)
         enabled_count = len(self.enabled_profile_ids & {p.profile_id for p in self.profiles})
+        nodes_disp = ", ".join(self.node_labels or (self.node_label,))
         header = (
-            f"  会话并发账号池（已启用 {enabled_count}/{total_count}）"
+            f"  会话并发账号池 · 节点 {nodes_disp}（已启用 {enabled_count}/{total_count}）"
             if self.is_zh
-            else f"  Concurrent account pool ({enabled_count}/{total_count} enabled)"
+            else f"  Concurrent account pool · node {nodes_disp} ({enabled_count}/{total_count} enabled)"
         )
         with Horizontal(classes="backup-section-head"):
             yield Static(Text(header, style="dim"), classes="backup-section-label")
@@ -636,7 +634,7 @@ class SavedProfileRow(Vertical):
                             )
                         if not profile.is_active:
                             yield SavedProfileButton(profile, is_zh=self.is_zh)
-                            if profile.profile_id != "default":
+                            if profile.profile_id != "default" and not self.remote_ssh:
                                 yield SavedProfileDeleteButton(profile)
                 yield Static(
                     self.render_profile_quota(profile),
@@ -647,10 +645,15 @@ class SavedProfileRow(Vertical):
         if self.session_directory is not None and not self._api_key_mode and self.seat_bindings:
             any_pinned = any(s.assignment_mode == "pinned" for s in self.seat_bindings)
             seat_count = len(self.seat_bindings)
+            distinct_nodes = tuple(
+                dict.fromkeys(s.node_label for s in self.seat_bindings if s.node_label)
+            )
+            multi_node = len(distinct_nodes) > 1
+            node_count = max(1, len(distinct_nodes))
             seat_hdr = (
-                f"  按席位分配账号（共 {seat_count} 席）"
+                f"  多节点分席位账号与模型桶余量（{node_count} 节点 · {seat_count} 席）"
                 if self.is_zh
-                else f"  Seat account assignment ({seat_count} seats)"
+                else f"  Per-node & per-seat account routing ({node_count} node(s) · {seat_count} seats)"
             )
             with Container(classes="seat-section-head"):
                 yield Static(Text(seat_hdr, style="dim"), classes="seat-section-label")
@@ -681,9 +684,14 @@ class SavedProfileRow(Vertical):
                             seat,
                             profiles=ordered,
                             is_zh=self.is_zh,
+                            per_node_scope=multi_node,
                         )
                         if seat.assignment_mode == "pinned":
-                            yield SeatAssignmentAutoButton(seat, is_zh=self.is_zh)
+                            yield SeatAssignmentAutoButton(
+                                seat,
+                                is_zh=self.is_zh,
+                                per_node_scope=multi_node,
+                            )
 
     def render_profile_identity(self, profile: SavedAccountProfile) -> Text:
         """Render the account's email/label, CLI-default/Desktop tags, pool state, and logical seats."""
@@ -718,8 +726,10 @@ class SavedProfileRow(Vertical):
         *,
         qualify_scope: bool = False,
     ) -> Text:
-        """Render logical seat name (noting context generation if rotated) and live `#ID` state."""
+        """Render execution `[node/host]`, logical seat name, and live `#ID` state."""
         line = Text(no_wrap=False, overflow="fold")
+        node_tag = seat.node_label or self.node_label or "local"
+        line.append(f"[{node_tag}] ", style=COLOR_SKY)
         title = (
             f"{seat.session_scope_label}/{seat.base_agent}"
             if (qualify_scope and seat.session_scope_label)
@@ -798,88 +808,77 @@ class SavedProfileRow(Vertical):
         )
         line = Text(no_wrap=False, overflow="fold")
         if seat.assignment_mode == "auto":
-            line.append("自动最优: " if self.is_zh else "Auto optimal: ", style=COLOR_GREEN)
+            line.append("自动: " if self.is_zh else "Auto: ", style=COLOR_GREEN)
             line.append(active_chip, style="bold")
-            return line
-        if not seat.pending_boundary_switch:
-            line.append("固定指定: " if self.is_zh else "Pinned: ", style=f"bold {COLOR_BLUE}")
+        elif not seat.pending_boundary_switch:
+            line.append("指定: " if self.is_zh else "Pinned: ", style=f"bold {COLOR_BLUE}")
             line.append(pinned_chip, style="bold")
-            return line
-        assigned_quota = (
-            self.quotas_by_profile.get(seat.assigned_profile_id)
-            if seat.assigned_profile_id
-            else None
-        )
-        assigned_prof = (
-            self._find_profile(seat.assigned_profile_id) if seat.assigned_profile_id else None
-        )
-        now = time.time()
-        pinned_cooling = bool(
-            (
-                assigned_prof is not None
-                and any(
-                    models_match_quota_key(seat.model, key) and (reset_at is None or reset_at > now)
-                    for key, reset_at in assigned_prof.exhausted_models
-                )
-            )
-            or (
-                assigned_quota is not None
-                and any(
-                    (r.resets_at is None or r.resets_at > now)
-                    and (
-                        (
-                            r.unit == "%"
-                            and r.remaining <= 0.5
-                            and quota_pool_matches_model(
-                                r.pool,
-                                seat.model,
-                                harness=self.harness,
-                            )
-                        )
-                        or (
-                            r.unit != "%"
-                            and r.remaining <= 0.0
-                            and currency_pool_matches_model(
-                                r.pool,
-                                seat.model,
-                                profile_dir=(
-                                    assigned_prof.config_directory
-                                    if assigned_prof is not None
-                                    else None
-                                ),
-                            )
-                        )
-                    )
-                    for r in assigned_quota.readings
-                )
-            )
-        )
-        if pinned_cooling:
-            if self.is_zh:
-                line.append("固定 ", style=COLOR_BLUE)
-                line.append(pinned_chip, style=f"bold {COLOR_BLUE}")
-                line.append(" → 接力 ", style=COLOR_GREEN)
-                line.append(active_chip, style="bold")
-                line.append("（重置后切回）", style="dim")
-            else:
-                line.append("Pinned ", style=COLOR_BLUE)
-                line.append(pinned_chip, style=f"bold {COLOR_BLUE}")
-                line.append(" → Relay ", style=COLOR_GREEN)
-                line.append(active_chip, style="bold")
-                line.append(" (until reset)", style="dim")
-            return line
-        if self.is_zh:
-            line.append("当前 ", style="dim")
-            line.append(active_chip, style="bold")
-            line.append(" → 固定 ", style=COLOR_SKY)
-            line.append(pinned_chip, style=f"bold {COLOR_SKY}")
-            line.append("（下一轮生效）", style="dim")
         else:
-            line.append("Active ", style="dim")
-            line.append(active_chip, style="bold")
-            line.append(" → Pinned ", style=COLOR_SKY)
-            line.append(pinned_chip, style=f"bold {COLOR_SKY}")
-            line.append(" (next turn)", style="dim")
+            assigned_quota = (
+                self.quotas_by_profile.get(seat.assigned_profile_id)
+                if seat.assigned_profile_id
+                else None
+            )
+            assigned_prof = (
+                self._find_profile(seat.assigned_profile_id) if seat.assigned_profile_id else None
+            )
+            pinned_cooling = has_depleted_model_bucket(
+                self.harness,
+                assigned_prof,
+                target_models=(seat.model,),
+                quota_override=assigned_quota,
+            )
+            if pinned_cooling:
+                if self.is_zh:
+                    line.append("固定 ", style=COLOR_BLUE)
+                    line.append(pinned_chip, style=f"bold {COLOR_BLUE}")
+                    line.append(" → 接力 ", style=COLOR_GREEN)
+                    line.append(active_chip, style="bold")
+                    line.append("（重置后切回）", style="dim")
+                else:
+                    line.append("Pinned ", style=COLOR_BLUE)
+                    line.append(pinned_chip, style=f"bold {COLOR_BLUE}")
+                    line.append(" → Relay ", style=COLOR_GREEN)
+                    line.append(active_chip, style="bold")
+                    line.append(" (until reset)", style="dim")
+            elif self.is_zh:
+                line.append("当前 ", style="dim")
+                line.append(active_chip, style="bold")
+                line.append(" → 固定 ", style=COLOR_SKY)
+                line.append(pinned_chip, style=f"bold {COLOR_SKY}")
+                line.append("（下一轮生效）", style="dim")
+            else:
+                line.append("Active ", style="dim")
+                line.append(active_chip, style="bold")
+                line.append(" → Pinned ", style=COLOR_SKY)
+                line.append(pinned_chip, style=f"bold {COLOR_SKY}")
+                line.append(" (next turn)", style="dim")
+
+        family_lbl = seat.model_family or format_seat_model_family(self.harness, seat.model)
+        active_prof = self._find_profile(seat.active_profile_id) if seat.active_profile_id else None
+        active_quota = (
+            self.quotas_by_profile.get(seat.active_profile_id) if seat.active_profile_id else None
+        )
+        live_bucket = (
+            summarize_matched_model_bucket_quota(
+                self.harness,
+                active_prof,
+                active_quota,
+                seat.model,
+            )
+            or seat.matched_quota_summary
+        )
+        if family_lbl or live_bucket:
+            line.append(" · ", style="dim")
+            if family_lbl:
+                line.append(family_lbl, style=COLOR_SKY)
+            if live_bucket:
+                bucket_style = (
+                    f"bold {COLOR_AMBER}"
+                    if live_bucket.startswith("0%")
+                    else (COLOR_GREEN if "%" in live_bucket or "$" in live_bucket or "¥" in live_bucket else "dim")
+                )
+                line.append(f" {live_bucket}" if family_lbl else live_bucket, style=bucket_style)
         return line
 
     def render_profile_quota(self, profile: SavedAccountProfile) -> Text:
@@ -916,12 +915,16 @@ class SavedProfileRow(Vertical):
         if not targets:
             return
         if requested <= 0.0:
-            cached_map = await asyncio.to_thread(
-                self._peek_many_quotas,
-                [p.profile_id for p in targets],
+            snap = await asyncio.to_thread(
+                load_account_pool_snapshot,
+                session_directory,
+                remote_ssh=self.remote_ssh,
+                target_harness=self.harness,
             )
-            for pid, cached in cached_map.items():
-                self.update_profile_quota(pid, cached)
+            view = snap.harnesses.get(self.harness)
+            if view is not None:
+                for pid, cached in view.quotas_by_profile.items():
+                    self.update_profile_quota(pid, cached)
             return
 
         for idx, profile in enumerate(targets):
@@ -973,23 +976,27 @@ class SavedProfileRow(Vertical):
             )
         if (profile := self._find_profile(profile_id)) is not None:
             self._refresh_card_widgets(profile)
+        self._refresh_seat_widgets()
 
     async def reload_profiles(
         self,
         *,
         desktop_matched_profile_id: str | None = None,
     ) -> bool:
-        """Reload profiles, seat bindings, and cached snapshots off-thread; recompose on change."""
-        profiles = await asyncio.to_thread(list_account_profiles, self.harness)
-        (
-            next_enabled,
-            next_api_mode,
-            next_bindings,
-            next_seats,
-        ) = await asyncio.to_thread(self._resolve_pool_and_seat_state)
-        all_ids = [p.profile_id for p in profiles]
-        cached_map = await asyncio.to_thread(self._peek_many_quotas, all_ids)
-        for pid, cached in cached_map.items():
+        """Reload unified `AccountPoolSnapshot` profiles, seats, and quotas off-thread."""
+        snap = await asyncio.to_thread(
+            load_account_pool_snapshot,
+            self.session_directory,
+            remote_ssh=self.remote_ssh,
+            target_harness=self.harness,
+        )
+        view = snap.harnesses[self.harness]
+        profiles = view.profiles
+        next_enabled = set(view.enabled_profile_ids)
+        next_api_mode = view.auth_mode == "api_key"
+        next_bindings = view.seat_bindings
+        next_seats = self._group_seats_by_profile(next_bindings)
+        for pid, cached in view.quotas_by_profile.items():
             if cached is not None or pid not in self.quotas_by_profile:
                 self.quotas_by_profile[pid] = cached
 
@@ -1000,9 +1007,12 @@ class SavedProfileRow(Vertical):
             or next_api_mode != self._api_key_mode
             or next_seats != self.seats_by_profile
             or next_bindings != self.seat_bindings
+            or view.node_labels != self.node_labels
         )
         desktop_changed = desktop_matched_profile_id != self.desktop_matched_profile_id
         exhaustion_changed = profiles != self.profiles
+        self.node_label = view.node_label
+        self.node_labels = view.node_labels
         self.profiles = profiles
         self.enabled_profile_ids = next_enabled
         self._api_key_mode = next_api_mode
@@ -1019,11 +1029,8 @@ class SavedProfileRow(Vertical):
         if desktop_changed or exhaustion_changed:
             for profile in self.display_profiles:
                 self._refresh_card_widgets(profile)
+            self._refresh_seat_widgets()
         return False
-
-    def _peek_many_quotas(self, profile_ids: list[str]) -> dict[str, AccountQuota | None]:
-        """Read on-disk quota cache snapshots for `profile_ids` in `<1ms`."""
-        return {pid: peek_cached_account_quota(self.harness, profile_id=pid) for pid in profile_ids}
 
     def _find_profile(self, profile_id: str) -> SavedAccountProfile | None:
         """Return the `SavedAccountProfile` matching `profile_id`, if present."""
@@ -1179,6 +1186,30 @@ def switch_session_to_local_oauth(harness_key: str, session_directory: Path) -> 
     switch_fn(harness_key, owning_dir)
 
 
+async def _run_pool_action(
+    session_directory: Path | None,
+    payload: Mapping[str, object],
+    *,
+    remote_ssh: bool = False,
+    zh_value_error: str | None = None,
+) -> tuple[Path | None, bool, bool, int, str]:
+    owning_dir = _owning_budget_session_dir(session_directory) or session_directory
+    if owning_dir is None:
+        return (None, False, False, 0, "Missing session directory.")
+    try:
+        ok, deferred, count = await asyncio.to_thread(
+            apply_account_pool_action,
+            owning_dir,
+            payload,
+            remote_ssh=remote_ssh,
+        )
+    except ValueError as err:
+        return (owning_dir, False, False, 0, zh_value_error or str(err))
+    except OSError as err:
+        return (owning_dir, False, False, 0, str(err))
+    return (owning_dir, ok, deferred, count, "")
+
+
 async def execute_desktop_agy_import(
     *,
     activate: bool,
@@ -1188,7 +1219,6 @@ async def execute_desktop_agy_import(
     add_to_pool: bool = True,
 ) -> tuple[SavedAccountProfile | None, str]:
     """Import or switch to Desktop `Antigravity.app`'s current account off-thread in `<50ms`."""
-    owning_dir = _owning_budget_session_dir(session_directory) or session_directory
     imported = await asyncio.to_thread(import_desktop_agy_account, activate=activate)
     if imported is None:
         return (
@@ -1197,52 +1227,48 @@ async def execute_desktop_agy_import(
             if is_zh
             else "No valid Desktop Antigravity OAuth sign-in found.",
         )
-    if activate and describe_session_auth("antigravity", owning_dir).mode == "api_key":
-        await asyncio.to_thread(switch_session_to_local_oauth, "antigravity", owning_dir)
-    if add_to_pool:
-        pool = await asyncio.to_thread(describe_session_oauth_pool, "antigravity", owning_dir)
-        if pool.restrict_profiles and all(
-            p.profile_id != imported.profile_id for p in pool.enabled_profiles
-        ):
-            pool = await asyncio.to_thread(
-                set_session_profile_enabled,
-                "antigravity",
-                owning_dir,
-                imported.profile_id,
-                enabled=True,
-            )
-        pool_count = len(pool.enabled_profiles)
-    else:
-        pool_count = 0
+    pool_count = 0
     if activate:
-        notice = (
-            (
-                f"已切换 agy 默认主号至桌面账号 ({imported.label})"
-                if already_saved
-                else f"已收录桌面账号 ({imported.label}) 并设为 agy 主号"
-            )
-            if is_zh
-            else (
-                f"Switched agy primary account to Desktop ({imported.label})"
-                if already_saved
-                else f"Imported & switched agy primary to Desktop ({imported.label})"
-            )
+        _, _, _, pool_count, _ = await _run_pool_action(
+            session_directory,
+            {
+                "action": "activate_profile",
+                "harness": "antigravity",
+                "profile_id": imported.profile_id,
+            },
         )
-    else:
-        notice = (
-            (
-                f"已将桌面账号 ({imported.label}) 加入 agy 会话并发池（共 {pool_count} 号并发）"
-                if already_saved
-                else f"已收录桌面账号 ({imported.label}) 并加入 agy 会话并发池（共 {pool_count} 号并发）"
-            )
-            if is_zh
-            else (
-                f"Added Desktop account ({imported.label}) to agy session pool ({pool_count} active)"
-                if already_saved
-                else f"Imported Desktop account ({imported.label}) into agy session pool ({pool_count} active)"
-            )
+    elif add_to_pool:
+        _, _, _, pool_count, _ = await _run_pool_action(
+            session_directory,
+            {
+                "action": "set_profile_enabled",
+                "harness": "antigravity",
+                "profile_id": imported.profile_id,
+                "enabled": True,
+            },
         )
-    return imported, notice
+    lbl = imported.label
+    if activate:
+        zh_verb, en_verb = (
+            ("已切换 agy 默认主号至桌面账号", "Switched agy primary account to Desktop")
+            if already_saved
+            else ("已收录桌面账号", "Imported & switched agy primary to Desktop")
+        )
+        zh_tail = "" if already_saved else " 并设为 agy 主号"
+        return (imported, f"{zh_verb} ({lbl}){zh_tail}" if is_zh else f"{en_verb} ({lbl})")
+    zh_verb, en_verb = (
+        ("已将桌面账号", "Added Desktop account")
+        if already_saved
+        else ("已收录桌面账号", "Imported Desktop account")
+    )
+    zh_join = "加入" if already_saved else "并加入"
+    en_prep = "to" if already_saved else "into"
+    return (
+        imported,
+        f"{zh_verb} ({lbl}) {zh_join} agy 会话并发池（共 {pool_count} 号并发）"
+        if is_zh
+        else f"{en_verb} ({lbl}) {en_prep} agy session pool ({pool_count} active)",
+    )
 
 
 async def execute_seat_account_assignment(
@@ -1250,51 +1276,75 @@ async def execute_seat_account_assignment(
     *,
     target_profile_id: str | None,
     is_zh: bool,
+    remote_ssh: bool = False,
+    session_directory: Path | None = None,
+    per_node_scope: bool = False,
 ) -> tuple[bool, str]:
-    """Assign `seat` to `target_profile_id` (or `None` for Auto) via `session_profiles` off-thread."""
-    try:
-        pool, deferred = await asyncio.to_thread(
-            set_session_seat_assignment,
-            seat.harness,
-            seat.session_directory,
-            seat.workgroup,
-            seat.active_agent,
-            profile_id=target_profile_id,
-            default_model=seat.model,
-            defer_if_mid_conversation=seat.is_mid_conversation,
-        )
-    except (ValueError, OSError) as err:
-        return (False, str(err))
-
+    """Assign `seat` to `target_profile_id` (or `None` for Auto) via unified `apply_account_pool_action`."""
+    owning_dir = _owning_budget_session_dir(session_directory or seat.session_directory)
+    if owning_dir is None:
+        return (False, "Missing session directory.")
     badge = display_harness_badge(seat.harness)
-    seat_title = (
+    base_title = (
         f"{seat.session_scope_label}/{seat.base_agent}"
         if seat.session_scope_label
         else seat.base_agent
     )
+    seat_title = (
+        f"[{seat.node_label}] {base_title}" if per_node_scope and seat.node_label else base_title
+    )
+    _, ok, deferred, _, err = await _run_pool_action(
+        owning_dir,
+        {
+            "action": "set_seat_assignment",
+            "harness": seat.harness,
+            "seat_session_name": (
+                seat.session_directory.name if seat.session_directory != owning_dir else ""
+            ),
+            "workgroup": seat.workgroup,
+            "active_agent": seat.active_agent,
+            "profile_id": target_profile_id,
+            "model": seat.model,
+            "is_mid_conversation": seat.is_mid_conversation,
+            "node_label": seat.node_label if per_node_scope else None,
+        },
+        remote_ssh=remote_ssh,
+    )
+    if not ok:
+        return (False, err)
+
+    acct_lbl = target_profile_id or ""
+    if target_profile_id:
+        snap = await asyncio.to_thread(
+            load_account_pool_snapshot,
+            owning_dir,
+            remote_ssh=remote_ssh,
+            target_harness=seat.harness,
+        )
+        view = snap.harnesses.get(seat.harness)
+        matched = (
+            next((p for p in view.profiles if p.profile_id == target_profile_id), None)
+            if view is not None
+            else None
+        )
+        if matched is not None:
+            acct_lbl = matched.label
+
     if target_profile_id is None:
-        notice = (
+        msg = (
             f"已将 {seat_title} 恢复为 {badge} 自动最优分流"
             if is_zh
             else f"Restored {seat_title} to {badge} automatic quota routing"
         )
-        return (True, notice)
-
-    matched = next((p for p in pool.enabled_profiles if p.profile_id == target_profile_id), None)
-    acct_lbl = matched.label if matched is not None else target_profile_id
-    if deferred:
-        notice = (
+    elif deferred:
+        msg = (
             f"已为 {seat_title} 设定 {acct_lbl}（当前在途节点或回合完成后原地切换生效）"
             if is_zh
             else f"Pinned {seat_title} to {acct_lbl} (applies in place at next clean boundary)"
         )
     else:
-        notice = (
-            f"已将 {seat_title} 切换至 {acct_lbl}"
-            if is_zh
-            else f"Assigned {seat_title} to {acct_lbl}"
-        )
-    return (True, notice)
+        msg = f"已将 {seat_title} 切换至 {acct_lbl}" if is_zh else f"Assigned {seat_title} to {acct_lbl}"
+    return (True, msg)
 
 
 async def execute_clear_all_seat_assignments(
@@ -1302,20 +1352,23 @@ async def execute_clear_all_seat_assignments(
     *,
     session_directory: Path,
     is_zh: bool,
+    remote_ssh: bool = False,
 ) -> tuple[bool, str]:
     """Reset all explicit seat pins on `harness_key` back to automatic quota-window routing."""
-    owning_dir = _owning_budget_session_dir(session_directory) or session_directory
-    try:
-        await asyncio.to_thread(clear_session_seat_assignments, harness_key, owning_dir)
-    except (ValueError, OSError) as err:
-        return (False, str(err))
     badge = display_harness_badge(harness_key)
-    notice = (
+    _, ok, _, _, err = await _run_pool_action(
+        session_directory,
+        {"action": "clear_seat_assignments", "harness": harness_key},
+        remote_ssh=remote_ssh,
+    )
+    if not ok:
+        return (False, err)
+    return (
+        True,
         f"已将 {badge} 全部席位恢复为自动最优分流"
         if is_zh
-        else f"Restored all {badge} seats to automatic quota routing"
+        else f"Restored all {badge} seats to automatic quota routing",
     )
-    return (True, notice)
 
 
 async def execute_saved_profile_switch(
@@ -1323,32 +1376,23 @@ async def execute_saved_profile_switch(
     *,
     session_directory: Path,
     is_zh: bool,
+    remote_ssh: bool = False,
 ) -> tuple[bool, str]:
-    """Activate `profile` off-thread and ensure it is enabled in `session_directory`'s pool."""
-    owning_dir = _owning_budget_session_dir(session_directory) or session_directory
-    harness_key = profile.harness
-    if not await asyncio.to_thread(activate_account_profile, harness_key, profile.profile_id):
-        return False, ""
-    if describe_session_auth(harness_key, owning_dir).mode == "api_key":
-        await asyncio.to_thread(switch_session_to_local_oauth, harness_key, owning_dir)
-    pool = await asyncio.to_thread(describe_session_oauth_pool, harness_key, owning_dir)
-    if pool.restrict_profiles and all(
-        p.profile_id != profile.profile_id for p in pool.enabled_profiles
-    ):
-        await asyncio.to_thread(
-            set_session_profile_enabled,
-            harness_key,
-            owning_dir,
-            profile.profile_id,
-            enabled=True,
-        )
-    badge = display_harness_badge(harness_key)
-    notice = (
+    """Activate `profile` off-thread via unified `apply_account_pool_action`."""
+    badge = display_harness_badge(profile.harness)
+    _, ok, _, _, err = await _run_pool_action(
+        session_directory,
+        {"action": "activate_profile", "harness": profile.harness, "profile_id": profile.profile_id},
+        remote_ssh=remote_ssh,
+    )
+    if not ok:
+        return (False, err)
+    return (
+        True,
         f"已切换 {badge} 主号 ({profile.label})"
         if is_zh
-        else f"Switched {badge} primary account to {profile.label}"
+        else f"Switched {badge} primary account to {profile.label}",
     )
-    return True, notice
 
 
 async def execute_saved_profile_pool_toggle(
@@ -1357,37 +1401,40 @@ async def execute_saved_profile_pool_toggle(
     session_directory: Path,
     enable: bool,
     is_zh: bool,
+    remote_ssh: bool = False,
 ) -> tuple[bool, str]:
     """Toggle `profile` in or out of `session_directory`'s concurrent OAuth sharding pool."""
-    owning_dir = _owning_budget_session_dir(session_directory) or session_directory
-    try:
-        pool = await asyncio.to_thread(
-            set_session_profile_enabled,
-            profile.harness,
-            owning_dir,
-            profile.profile_id,
-            enabled=enable,
-        )
-    except ValueError as err:
-        return (
-            False,
-            "会话并发池至少需保留 1 个启用账号。" if is_zh else str(err),
-        )
     badge = display_harness_badge(profile.harness)
-    count = len(pool.enabled_profiles)
-    if enable:
-        notice = (
-            f"已将 {profile.label} 加入 {badge} 会话并发池（共启用 {count} 个账号）"
+    _, ok, _, count, err = await _run_pool_action(
+        session_directory,
+        {
+            "action": "set_profile_enabled",
+            "harness": profile.harness,
+            "profile_id": profile.profile_id,
+            "enabled": enable,
+        },
+        remote_ssh=remote_ssh,
+        zh_value_error="会话并发池至少需保留 1 个启用账号。" if is_zh else None,
+    )
+    if not ok:
+        return (False, err)
+    count_clause = (
+        (f"（共启用 {count} 个账号）" if is_zh else f" ({count} active)") if count > 0 else ""
+    )
+    msg = (
+        (
+            f"已将 {profile.label} 加入 {badge} 会话并发池{count_clause}"
             if is_zh
-            else f"Enabled {profile.label} in {badge} session pool ({count} active)"
+            else f"Enabled {profile.label} in {badge} session pool{count_clause}"
         )
-    else:
-        notice = (
+        if enable
+        else (
             f"已从 {badge} 会话并发池停用 {profile.label}（在跑席位下一轮平滑切走）"
             if is_zh
             else f"Removed {profile.label} from {badge} session pool (seats migrate next turn)"
         )
-    return True, notice
+    )
+    return (True, msg)
 
 
 async def execute_saved_profile_delete(
@@ -1446,6 +1493,44 @@ def resolve_paused_quota_harnesses(
     return set(blocked)
 
 
+def _format_api_key_badge(
+    healthy_count: int,
+    total_count: int,
+    *,
+    is_zh: bool,
+    remote: bool = False,
+) -> tuple[str, str, bool]:
+    prefix = ("远端 " if is_zh else "Remote ") if remote else ""
+    key_word = "API Key" if is_zh else "API key"
+    if healthy_count <= 0:
+        if remote:
+            lbl = (
+                f"! {prefix}{key_word} (0/{total_count} 可用)"
+                if is_zh
+                else f"! {prefix}{key_word} (0/{total_count} usable)"
+            )
+        elif total_count > 1:
+            lbl = (
+                f"! {key_word} (0/{total_count} 把可用，需更换)"
+                if is_zh
+                else f"! {key_word} (0/{total_count} usable, replace)"
+            )
+        else:
+            lbl = "! API Key 限流或失效，需更换" if is_zh else "! API key capped/invalid, replace"
+        return (lbl, COLOR_AMBER, False)
+    if total_count > 1 and (remote or healthy_count < total_count):
+        tail = (
+            f" ({healthy_count}/{total_count} 把按槽位分流)"
+            if is_zh
+            else f" ({healthy_count}/{total_count} slot-pinned)"
+        )
+    elif healthy_count > 1:
+        tail = f" ({healthy_count} 把按槽位分流)" if is_zh else f" ({healthy_count} slot-pinned)"
+    else:
+        tail = ""
+    return (f"✓ {prefix}{key_word}{tail}", COLOR_GREEN, True)
+
+
 def probe_harness_account_status(
     harness_key: str,
     *,
@@ -1459,20 +1544,29 @@ def probe_harness_account_status(
     owns_local_storage: bool = True,
     recorded_pool_count: int = 0,
 ) -> HarnessAccountStatus:
-    """Inspect local CLI binary and credential metadata in `<3ms` without spawning subprocesses."""
+    """Inspect CLI and multi-account status via unified `load_account_pool_snapshot` in `<3ms`."""
     session_directory = _owning_budget_session_dir(session_directory)
     normalized = normalize_budget_harness_key(harness_key)
     provider_title = HARNESS_PROVIDER_TITLES.get(normalized, normalized)
-    if not remote_ssh and not owns_local_storage:
-        if recorded_pool_count >= 2:
-            badge = (
+    snap = load_account_pool_snapshot(
+        session_directory,
+        remote_ssh=remote_ssh,
+        owns_local_storage=owns_local_storage,
+        target_harness=normalized,
+    )
+    view = snap.harnesses[normalized]
+    if view.source_mode == "offline_snapshot":
+        badge = (
+            (
                 f"会话快照（{recorded_pool_count} 号并发）"
                 if is_zh
                 else f"Session snapshot ({recorded_pool_count} pooled)"
             )
-        else:
-            badge = "离线会话快照" if is_zh else "Offline session snapshot"
+            if recorded_pool_count >= 2
+            else ("离线会话快照" if is_zh else "Offline session snapshot")
+        )
         return HarnessAccountStatus(normalized, provider_title, badge, "#64748b", False, False)
+
     effective_paused = (
         paused_on_quota
         if paused_on_quota is not None
@@ -1483,11 +1577,12 @@ def probe_harness_account_status(
                 session_directory=session_directory,
                 paused_at=paused_at,
             )
-            if owns_local_storage and not remote_ssh
+            if view.source_mode == "local"
             else False
         )
     )
-    if remote_ssh:
+    is_remote_view = view.source_mode == "remote_ssh"
+    if is_remote_view and not view.has_synced_data:
         pool_suffix = (
             (f"（{recorded_pool_count} 号并发）" if is_zh else f" ({recorded_pool_count} pooled)")
             if recorded_pool_count >= 2
@@ -1499,190 +1594,143 @@ def probe_harness_account_status(
             and quota_notice.active_fallbacks
             and not effective_paused
         ):
-            badge = (
-                f"远端接力运行中{pool_suffix}" if is_zh else f"Remote failover active{pool_suffix}"
-            )
-            color = COLOR_GREEN
-        elif quota_notice is not None or effective_paused:
+            badge = f"远端接力运行中{pool_suffix}" if is_zh else f"Remote failover active{pool_suffix}"
+            return HarnessAccountStatus(normalized, provider_title, badge, COLOR_GREEN, False, False)
+        if quota_notice is not None or effective_paused:
             badge = f"远端额度用尽{pool_suffix}" if is_zh else f"Remote quota out{pool_suffix}"
-            color = COLOR_AMBER
-        else:
-            badge = (
-                f"远端主机管理{pool_suffix}" if is_zh else f"Managed on remote host{pool_suffix}"
-            )
-            color = "#64748b"
-        return HarnessAccountStatus(normalized, provider_title, badge, color, False, False)
-    snapshot = inspect_local_harness_account(normalized)
-    session_auth = describe_session_auth(normalized, session_directory)
-    has_session_keys = session_auth.mode == "api_key" and bool(session_auth.all_keys)
-    healthy_session_keys = session_auth.healthy_keys if has_session_keys else ()
-    explicit_oauth = session_auth.mode == "oauth"
+            return HarnessAccountStatus(normalized, provider_title, badge, COLOR_AMBER, False, False)
+        badge = f"远端主机管理{pool_suffix}" if is_zh else f"Managed on remote host{pool_suffix}"
+        return HarnessAccountStatus(normalized, provider_title, badge, "#64748b", False, False)
 
-    if has_session_keys and not healthy_session_keys:
-        total_keys = len(session_auth.all_keys)
-        if is_zh:
-            capped_badge = (
-                f"! API Key (0/{total_keys} 把可用，需更换)"
-                if total_keys > 1
-                else "! API Key 限流或失效，需更换"
-            )
-        else:
-            capped_badge = (
-                f"! API key (0/{total_keys} usable, replace)"
-                if total_keys > 1
-                else "! API key capped/invalid, replace"
-            )
-        return HarnessAccountStatus(
-            normalized,
-            provider_title,
-            capped_badge,
-            COLOR_AMBER,
-            snapshot.cli_installed,
-            False,
+    has_session_keys = view.auth_mode == "api_key" and view.total_key_count > 0
+    if has_session_keys and view.healthy_key_count <= 0:
+        lbl, clr, ok = _format_api_key_badge(
+            0,
+            view.total_key_count,
+            is_zh=is_zh,
+            remote=is_remote_view,
         )
+        return HarnessAccountStatus(normalized, provider_title, lbl, clr, view.cli_installed, ok)
 
-    effective_signed_in = bool(healthy_session_keys) or (
-        snapshot.has_oauth if explicit_oauth else snapshot.signed_in
+    explicit_oauth = view.auth_mode == "oauth"
+    effective_signed_in = (view.healthy_key_count > 0 and has_session_keys) or (
+        view.has_oauth if (explicit_oauth and not is_remote_view) else view.signed_in
     )
-    if not snapshot.cli_installed and not effective_signed_in:
-        return HarnessAccountStatus(
-            normalized,
-            provider_title,
-            "○ 未安装" if is_zh else "○ Not installed",
-            "#64748b",
-            False,
-            False,
+    if not view.cli_installed and not effective_signed_in:
+        lbl = (
+            ("○ 远端未安装" if is_remote_view else "○ 未安装")
+            if is_zh
+            else ("○ Not installed on remote" if is_remote_view else "○ Not installed")
         )
-    if effective_signed_in:
-        effective_notice = quota_notice
-        if effective_notice is not None and not healthy_session_keys:
-            _, profile_generation, _ = active_account_profile_stamp(normalized)
-            if normalized in ISOLATED_PROFILE_HARNESSES:
-                profiles = list_account_profiles(normalized)
-                active_profile = next(
-                    (p for p in profiles if p.profile_id == snapshot.active_profile_id), None
-                )
-                has_rotated = profile_generation > 0 or any(
-                    p.exhausted_models
-                    for p in profiles
-                    if p.profile_id != snapshot.active_profile_id
-                )
-                active_exhausted = active_profile.exhausted_models if active_profile else ()
-            else:
-                active_profile = None
-                has_rotated = profile_generation > 0
-                active_exhausted = profile_exhausted_models(normalized, "default")
-            if (
-                active_profile is not None or normalized not in ISOLATED_PROFILE_HARNESSES
-            ) and has_rotated:
-                notice_models = effective_notice.models or (None,)
-                if not any(
-                    any(models_match_quota_key(m, k) for k, _ in active_exhausted)
-                    for m in notice_models
-                ):
-                    effective_notice = None
-        if healthy_session_keys:
-            healthy_count = len(healthy_session_keys)
-            total_count = len(session_auth.all_keys)
-            if total_count > 1 and healthy_count < total_count:
-                base = (
-                    f"✓ API Key ({healthy_count}/{total_count} 把按槽位分流)"
-                    if is_zh
-                    else f"✓ API key ({healthy_count}/{total_count} slot-pinned)"
-                )
-            elif healthy_count > 1:
-                base = (
-                    f"✓ API Key ({healthy_count} 把按槽位分流)"
-                    if is_zh
-                    else f"✓ API key ({healthy_count} slot-pinned)"
-                )
-            else:
-                base = "✓ API Key" if is_zh else "✓ API key"
-            email_suffix = ""
-        else:
-            api_only = (
-                not explicit_oauth
-                and normalized != "pi"
-                and snapshot.has_api_key
-                and not snapshot.has_oauth
+        return HarnessAccountStatus(normalized, provider_title, lbl, "#64748b", False, False)
+    if not effective_signed_in:
+        lbl = (
+            ("○ 远端未登录" if is_remote_view else "○ 未登录")
+            if is_zh
+            else ("○ Not signed in on remote" if is_remote_view else "○ Not signed in")
+        )
+        return HarnessAccountStatus(normalized, provider_title, lbl, COLOR_AMBER, view.cli_installed, False)
+
+    effective_notice = quota_notice
+    if effective_notice is not None and not has_session_keys and not is_remote_view:
+        _, profile_generation, _ = active_account_profile_stamp(normalized)
+        if normalized in ISOLATED_PROFILE_HARNESSES:
+            active_profile = next(
+                (p for p in view.profiles if p.profile_id == view.active_profile_id),
+                None,
             )
+            has_rotated = profile_generation > 0 or any(
+                p.exhausted_models for p in view.profiles if p.profile_id != view.active_profile_id
+            )
+            active_exhausted = active_profile.exhausted_models if active_profile else ()
+        else:
+            active_profile = None
+            has_rotated = profile_generation > 0
+            active_exhausted = profile_exhausted_models(normalized, "default")
+        if (active_profile is not None or normalized not in ISOLATED_PROFILE_HARNESSES) and has_rotated:
+            notice_models = effective_notice.models or (None,)
+            if not any(
+                any(models_match_quota_key(m, k) for k, _ in active_exhausted)
+                for m in notice_models
+            ):
+                effective_notice = None
+
+    pool_health = view.pool_health
+    if has_session_keys:
+        base, _, _ = _format_api_key_badge(
+            view.healthy_key_count,
+            view.total_key_count,
+            is_zh=is_zh,
+            remote=is_remote_view,
+        )
+        email_suffix = ""
+    else:
+        api_only = not explicit_oauth and normalized != "pi" and view.has_api_key and not view.has_oauth
+        if is_remote_view:
+            base = f"✓ 远端 {view.node_label}" if is_zh else f"✓ Remote {view.node_label}"
+        else:
             base = (
                 ("✓ API Key" if api_only else "✓ 已登录")
                 if is_zh
                 else ("✓ API key" if api_only else "✓ Signed in")
             )
-            display_identity = snapshot.identity
-            pool_count = 0
-            pool_health = None
-            if not api_only and normalized in ISOLATED_PROFILE_HARNESSES:
-                pool = describe_session_oauth_pool(normalized, session_directory)
-                if len(pool.enabled_profiles) > 1:
-                    pool_count = len(pool.enabled_profiles)
-                    pool_health = summarize_session_oauth_pool_health(
-                        normalized,
-                        session_directory,
-                    )
-                elif len(pool.enabled_profiles) == 1 and pool.restrict_profiles:
-                    display_identity = pool.enabled_profiles[0].label or display_identity
-            pool_label = ""
-            if pool_count > 1:
-                if (
-                    pool_health is not None
-                    and pool_health.cooling_count > 0
-                    and pool_health.healthy_count > 0
-                    and not effective_paused
-                ):
-                    pool_label = (
-                        f"{pool_count} 号并发，{pool_health.healthy_count}/{pool_count} 可用已接力"
-                        if is_zh
-                        else f"{pool_count} pooled, {pool_health.healthy_count}/{pool_count} relaying"
-                    )
-                else:
-                    pool_label = f"{pool_count} 号并发" if is_zh else f"{pool_count} pooled"
-            if pool_label:
-                email_suffix = f"（{pool_label}）" if is_zh else f" ({pool_label})"
-            elif display_identity:
-                masked = mask_email_short(display_identity, max_len=28)
-                email_suffix = f"（{masked}）" if is_zh else f" ({masked})"
+        pool_count = len(view.enabled_profile_ids) if normalized in ISOLATED_PROFILE_HARNESSES else 0
+        if is_remote_view and pool_count == 0:
+            pool_count = recorded_pool_count
+        display_identity = view.identity
+        if pool_count == 1 and view.profiles:
+            only_id = next(iter(view.enabled_profile_ids), "")
+            matched_only = next((p for p in view.profiles if p.profile_id == only_id), None)
+            if matched_only is not None and matched_only.label:
+                display_identity = matched_only.label
+        if pool_count > 1:
+            if (
+                pool_health is not None
+                and pool_health.cooling_count > 0
+                and pool_health.healthy_count > 0
+                and not effective_paused
+            ):
+                pool_lbl = (
+                    f"{pool_count} 号并发，{pool_health.healthy_count}/{pool_count} 可用已接力"
+                    if is_zh
+                    else f"{pool_count} pooled, {pool_health.healthy_count}/{pool_count} relaying"
+                )
             else:
-                email_suffix = ""
-        has_healthy_pool_relay = bool(
-            not healthy_session_keys
-            and pool_health is not None
-            and pool_health.enabled_count >= 2
-            and pool_health.healthy_count > 0
-            and not effective_paused
-        )
-        if (effective_notice is None and not effective_paused) or has_healthy_pool_relay:
-            badge, color = f"{base}{email_suffix}", COLOR_GREEN
-        elif (
-            effective_notice
-            and not effective_notice.whole_harness
-            and effective_notice.active_fallbacks
-            and not effective_paused
-        ):
-            tag = "部分限流，已接力" if is_zh else "partial quota, failover active"
-            sep = "，" if is_zh else ", "
-            detail = (
-                f" ({mask_email_short(snapshot.identity)}{sep}{tag})"
-                if (snapshot.identity and not healthy_session_keys)
-                else f" ({tag})"
-            )
-            badge, color = f"{base}{detail}", COLOR_GREEN
+                pool_lbl = f"{pool_count} 号并发" if is_zh else f"{pool_count} pooled"
+            email_suffix = f"（{pool_lbl}）" if is_zh else f" ({pool_lbl})"
+        elif display_identity:
+            masked = mask_email_short(display_identity, max_len=28)
+            email_suffix = f"（{masked}）" if is_zh else f" ({masked})"
         else:
-            tag = "额度用尽，需处理" if is_zh else "quota out, action needed"
-            badge, color = f"{base}{email_suffix} ({tag})", COLOR_AMBER
-        return HarnessAccountStatus(
-            normalized, provider_title, badge, color, snapshot.cli_installed, True
-        )
-    return HarnessAccountStatus(
-        normalized,
-        provider_title,
-        "○ 未登录" if is_zh else "○ Not signed in",
-        COLOR_AMBER,
-        snapshot.cli_installed,
-        False,
+            email_suffix = ""
+
+    has_healthy_pool_relay = bool(
+        not has_session_keys
+        and pool_health is not None
+        and pool_health.enabled_count >= 2
+        and pool_health.healthy_count > 0
+        and not effective_paused
     )
+    if (effective_notice is None and not effective_paused) or has_healthy_pool_relay:
+        badge, color = f"{base}{email_suffix}", COLOR_GREEN
+    elif (
+        effective_notice
+        and not effective_notice.whole_harness
+        and effective_notice.active_fallbacks
+        and not effective_paused
+    ):
+        tag = "部分限流，已接力" if is_zh else "partial quota, failover active"
+        sep = "，" if is_zh else ", "
+        detail = (
+            f" ({mask_email_short(view.identity)}{sep}{tag})"
+            if (view.identity and not has_session_keys)
+            else f" ({tag})"
+        )
+        badge, color = f"{base}{detail}", COLOR_GREEN
+    else:
+        tag = "额度用尽，需处理" if is_zh else "quota out, action needed"
+        badge, color = f"{base}{email_suffix} ({tag})", COLOR_AMBER
+    return HarnessAccountStatus(normalized, provider_title, badge, color, view.cli_installed, True)
 
 
 async def open_harness_login_pane(

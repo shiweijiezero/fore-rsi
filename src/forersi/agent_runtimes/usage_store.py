@@ -63,7 +63,6 @@ __all__ = [
     "decode_member_entry",
     "encode_member_stem",
     "infer_role_name",
-    "localize_role_label",
     "localize_role_noun",
     "lookup_cached_member",
     "merge_codex_rollout_files",
@@ -351,9 +350,7 @@ class MemberUsage:
     usage: TokenUsage
     by_model: dict[str, TokenUsage] = field(default_factory=dict)
     active_prompt_trace: PromptTokenTrace | None = field(default=None, compare=False, repr=False)
-    root_prompt_traces: tuple[PromptTokenTrace, ...] = field(
-        default=(), compare=False, repr=False
-    )
+    root_prompt_traces: tuple[PromptTokenTrace, ...] = field(default=(), compare=False, repr=False)
 
     def to_dict(self) -> dict[str, object]:
         """Serialize member usage for `runtime/usage.json`."""
@@ -1281,17 +1278,6 @@ def infer_role_name(agent_name: str, role_lookup: Mapping[str, str]) -> str:
             if candidate in BUILTIN_ROLE_NAMES:
                 return BUILTIN_ROLE_NAMES[candidate]
     return stem.replace("_", " ").replace("-", " ").title() or target or agent_name
-
-
-def localize_role_label(role: str, language: str) -> str:
-    """Return concise role action/badge label (`探索`, `实验`, `审查` in Chinese; canonical title in English)."""
-    raw = (role or "").strip()
-    if not raw:
-        return ""
-    canonical = raw if raw in ROLE_LABELS_ZH else infer_role_name(raw, {})
-    if language == "zh":
-        return ROLE_LABELS_ZH.get(canonical, raw)
-    return canonical if canonical in ROLE_LABELS_ZH or "/" in raw else raw
 
 
 def localize_role_noun(role: str, language: str) -> str:

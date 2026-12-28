@@ -6,17 +6,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
 from pathlib import Path
 from typing import ClassVar
 
 from forersi.config import WorkflowConfig
-from forersi.workflow_runtimes.base_agent import BaseAgent
 
 from ..agents import (
-    KNOWLEDGE_WORKGROUP_NAME,
     KnowledgeAgent,
-    KnowledgeCoordinatorAgent,
     KnowledgeWorkflowBase,
 )
 from ..dossier import write_empirical_dossier
@@ -33,15 +29,7 @@ class SidecarKnowledgeDistillWorkflow(
 
     workflow_name = "sidecar-knowledge-distill"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, COMMON_PROMPTS_DIR)
-    agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
-        KnowledgeCoordinatorAgent.role_name: KnowledgeCoordinatorAgent,
-        KnowledgeAgent.role_name: KnowledgeAgent,
-    }
     checkpoint_cls = SidecarKnowledgeDistillCheckpoint
-    lead_role_cls = KnowledgeAgent
-    checker_role_cls = KnowledgeAgent
-    lead_workgroup_name = KNOWLEDGE_WORKGROUP_NAME
-    checker_workgroup_name = KNOWLEDGE_WORKGROUP_NAME
     knowledge_review_mode = "distill"
     session_concluded_reason = "Reference knowledge distillation completed."
 
