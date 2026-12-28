@@ -106,24 +106,35 @@ PRINCIPLE_REANCHOR_TOKENS = (
 )
 EXIT_CODE_RE = re.compile(r"(?:exit[ _-]?code|returncode)\s*[:=]\s*(-?\d+)", re.IGNORECASE)
 _SHELL_SED_SLICE_RE = re.compile(
-    r"\bsed\s+-n\s+['\"]?(\d+)\s*,\s*(\d+)p(?:;\s*\d+q)?['\"]?(?:\s+['\"]?([^\s;&|><'\"]+)['\"]?)?",
-    re.IGNORECASE,
+    r"(?:^|[;&]\s*)sed\s+-n\s+['\"]?(\d+)\s*,\s*(\d+)p(?:;\s*\d+q)?['\"]?\s+"
+    r"['\"]?([^\s;&|><'\"-]+[^\s;&|><'\"]*)['\"]?",
+)
+_SHELL_PIPE_SED_SLICE_RE = re.compile(
+    r"(?:^|[;&]\s*)(?:cat|nl(?:\s+-[^\s;&|]+)*)\s+"
+    r"['\"]?([^\s;&|><'\"-]+[^\s;&|><'\"]*)['\"]?\s*\|\s*"
+    r"sed\s+-n\s+['\"]?(\d+)\s*,\s*(\d+)p(?:;\s*\d+q)?['\"]?",
 )
 _SHELL_HEAD_SLICE_RE = re.compile(
-    r"\bhead\s+(?:-n\s*|-?)(\d+)\b(?:\s+['\"]?([^\s;&|><'\"]+)['\"]?)?",
-    re.IGNORECASE,
+    r"(?:^|[;&|]\s*)head\s+(?:-n\s*|-?)(\d+)\s+"
+    r"['\"]?([^\s;&|><'\"-]+[^\s;&|><'\"]*)['\"]?",
+)
+_SHELL_PIPE_HEAD_SLICE_RE = re.compile(
+    r"(?:^|[;&]\s*)(?:cat|nl(?:\s+-[^\s;&|]+)*)\s+"
+    r"['\"]?([^\s;&|><'\"-]+[^\s;&|><'\"]*)['\"]?\s*\|\s*"
+    r"head\s+(?:-n\s*|-?)(\d+)\b",
 )
 _SHELL_TAIL_HEAD_SLICE_RE = re.compile(
-    r"\btail\s+-n\s*\+?(\d+)\s+['\"]?([^\s;&|><'\"]+)['\"]?\s*\|\s*head\s+(?:-n\s*|-?)(\d+)\b",
-    re.IGNORECASE,
+    r"(?:^|[;&]\s*)tail\s+-n\s*\+?(\d+)\s+"
+    r"['\"]?([^\s;&|><'\"-]+[^\s;&|><'\"]*)['\"]?\s*\|\s*"
+    r"head\s+(?:-n\s*|-?)(\d+)\b",
 )
 _SHELL_AWK_RANGE_SLICE_RE = re.compile(
-    r"\bawk\b[^;|]*NR\s*>=?\s*(\d+)[^;|]*NR\s*<=?\s*(\d+)[^;|]*['\"]\s+['\"]?([^\s;&|><'\"]+)['\"]?",
-    re.IGNORECASE,
+    r"(?:^|[;&]\s*)awk\b[^;|]*NR\s*>=?\s*(\d+)[^;|]*NR\s*<=?\s*(\d+)[^;|]*['\"]\s+"
+    r"['\"]?([^\s;&|><'\"-]+[^\s;&|><'\"]*)['\"]?",
 )
 _SHELL_PYTHON_SLICE_RE = re.compile(
-    r"\bpython3?\s+-c\b[^\n]*(?:readlines\(\)|splitlines\(\))\s*\[\s*(\d*)\s*:\s*(\d+)\s*\]",
-    re.IGNORECASE,
+    r"\bpython3?\s+-c\b[^\n]*(?:open\s*\(|read_text\s*\(|Path\s*\()[^\n]*"
+    r"(?:readlines\(\)|splitlines\(\))\s*\[\s*(\d*)\s*:\s*(\d+)\s*\]",
 )
 _LOG_STREAM_SUFFIXES = (".log", ".out", ".err", ".jsonl")
 _CACHE_PATH_RE = re.compile(
@@ -1465,14 +1476,21 @@ def record_tool_invocation(
                 matched_tail_head = True
         for sed_m in _SHELL_SED_SLICE_RE.finditer(cmd):
             s_start, s_end = int(sed_m.group(1)), int(sed_m.group(2))
-            if s_end >= s_start and not (sed_m.group(3) or "").lower().endswith(
-                _LOG_STREAM_SUFFIXES
-            ):
+            if s_end >= s_start and not sed_m.group(3).lower().endswith(_LOG_STREAM_SUFFIXES):
+                _bump_slice_counters(cursor, s_end - s_start + 1)
+        for psed_m in _SHELL_PIPE_SED_SLICE_RE.finditer(cmd):
+            s_start, s_end = int(psed_m.group(2)), int(psed_m.group(3))
+            if s_end >= s_start and not psed_m.group(1).lower().endswith(_LOG_STREAM_SUFFIXES):
                 _bump_slice_counters(cursor, s_end - s_start + 1)
         if not matched_tail_head:
             for head_m in _SHELL_HEAD_SLICE_RE.finditer(cmd):
                 span = int(head_m.group(1))
-                h_path = head_m.group(2) or ""
+                h_path = head_m.group(2)
+                if span > 0 and not h_path.lower().endswith(_LOG_STREAM_SUFFIXES):
+                    _bump_slice_counters(cursor, span)
+            for phead_m in _SHELL_PIPE_HEAD_SLICE_RE.finditer(cmd):
+                h_path = phead_m.group(1)
+                span = int(phead_m.group(2))
                 if span > 0 and not h_path.lower().endswith(_LOG_STREAM_SUFFIXES):
                     _bump_slice_counters(cursor, span)
         for awk_m in _SHELL_AWK_RANGE_SLICE_RE.finditer(cmd):

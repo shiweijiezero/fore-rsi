@@ -2282,6 +2282,7 @@ class LeadCheckerPoolWorkflow[
         *,
         interpreted_intent: str | None = None,
         expanded_checks: list[str] | None = None,
+        urgent: bool = False,
     ) -> None:
         """Persist verbatim + interpreted/expanded intent to `shared/operator_intent.md` and queue wake."""
         cleaned = note.strip()
@@ -2302,7 +2303,7 @@ class LeadCheckerPoolWorkflow[
                 interpreted_intent=interpreted_intent,
                 expanded_checks=expanded_checks,
             ),
-            steer=False,
+            steer=urgent,
         )
 
     def live_protected_workspace_ids(self) -> set[str]:
@@ -3147,38 +3148,18 @@ async def steer_lead_member_tool(
     workflow: LeadCheckerPoolWorkflow[Any],
 ) -> dict[str, str]:
     """Validate active task state and deliver an operator steering note to `workflow.lead_role_cls`."""
-    import inspect
-
     lead_role = workflow.lead_role_cls.role_name
     if (stop_reason := workflow.task.stop_reason) is not None:
         raise ToolError(stop_reason)
     if workflow.task.current_task is None or workflow.task.submissions_closed:
         raise ToolError(f"Submit a task with `submit_task` before steering {lead_role}.")
     await workflow.activate_from_coordinator()
-    sig = inspect.signature(workflow.deliver_lead_steering)
-    if "urgent" in sig.parameters:
-        await cast(Any, workflow.deliver_lead_steering)(
-            note,
-            interpreted_intent=interpreted_intent,
-            expanded_checks=expanded_checks,
-            urgent=urgent,
-        )
-    else:
-        await workflow.deliver_lead_steering(
-            note,
-            interpreted_intent=interpreted_intent,
-            expanded_checks=expanded_checks,
-        )
-        if urgent:
-            await workflow.wake_lead_member(
-                "operator_steering",
-                format_operator_steering_directive(
-                    note.strip(),
-                    interpreted_intent=interpreted_intent,
-                    expanded_checks=expanded_checks,
-                ),
-                steer=True,
-            )
+    await workflow.deliver_lead_steering(
+        note,
+        interpreted_intent=interpreted_intent,
+        expanded_checks=expanded_checks,
+        urgent=urgent,
+    )
     return {"steered": note}
 
 

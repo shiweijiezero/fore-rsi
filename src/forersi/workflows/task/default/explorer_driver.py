@@ -2392,6 +2392,7 @@ class ExplorerPoolDriver:
                 "preserving candidate and retrying in a fresh Checker window: {}",
                 eid,
                 streak,
+                max_outer_attempts,
                 error,
             )
             await asyncio.sleep(2.0)

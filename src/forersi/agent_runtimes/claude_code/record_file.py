@@ -42,6 +42,7 @@ __all__ = [
     "remove_claude_workflow_storage",
     "remove_project_link",
     "sanitize_claude_cross_org_thinking_signatures",
+    "sanitize_claude_session_thinking_signatures",
     "session_directory",
     "snapshot_claude_member_transcript",
     "snapshot_claude_portable_storage",
@@ -137,14 +138,8 @@ def prepare_claude_session(member: Path, profile: Path) -> tuple[list[str], str]
             binding["native_profile"] = str(resolved_profile)
             write_private_text(record, json.dumps(binding))
         owned_transcript = directory / f"{conversation}.jsonl"
-        if owned_transcript.is_file():
-            with suppress(OSError):
-                sanitize_claude_cross_org_thinking_signatures(owned_transcript)
-        owned_sub_root = directory / conversation
-        if owned_sub_root.is_dir():
-            for sub_jsonl in sorted(owned_sub_root.rglob("*.jsonl")):
-                with suppress(OSError):
-                    sanitize_claude_cross_org_thinking_signatures(sub_jsonl)
+        with suppress(OSError):
+            sanitize_claude_session_thinking_signatures(owned_transcript)
 
     if "transcript_link" in binding:
         bind_session_transcript(member, Path(str(binding["transcript_link"])))
@@ -357,6 +352,19 @@ def sanitize_claude_cross_org_thinking_signatures(transcript_path: Path) -> int:
     if modified_rows > 0:
         write_private_text(transcript_path, "\n".join(rewritten_lines) + "\n")
     return modified_rows
+
+
+def sanitize_claude_session_thinking_signatures(owned_transcript: Path) -> int:
+    """Sanitize org-bound thinking blocks across a root Claude JSONL and all nested subagent JSONLs."""
+    total = 0
+    if owned_transcript.is_file():
+        total += sanitize_claude_cross_org_thinking_signatures(owned_transcript)
+    sub_root = owned_transcript.with_suffix("")
+    if sub_root.is_dir():
+        for sub_jsonl in sorted(sub_root.rglob("*.jsonl")):
+            with suppress(OSError):
+                total += sanitize_claude_cross_org_thinking_signatures(sub_jsonl)
+    return total
 
 
 def remove_claude_workflow_storage(workflow_directory: Path, claude_directory: Path) -> None:

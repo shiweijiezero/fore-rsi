@@ -438,10 +438,15 @@ def pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None
     if not providers:
         return 0
     raw = (target_model or "").strip()
+    is_bare_gemini = False
+    settings_default_provider = ""
     if "/" in raw:
         requested_provider = raw.split("/", 1)[0].strip().lower()
     elif raw.lower().startswith("gemini"):
         requested_provider = "google-ai-ultra"
+        is_bare_gemini = True
+        settings = read_json_object(profile.config_directory / "settings.json") or {}
+        settings_default_provider = str(settings.get("defaultProvider") or "").strip().lower()
     elif not raw:
         settings = read_json_object(profile.config_directory / "settings.json") or {}
         requested_provider = str(settings.get("defaultProvider") or "").strip().lower()
@@ -449,7 +454,16 @@ def pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None
         requested_provider = ""
 
     if requested_provider == "google-ai-ultra":
-        return 0 if "google-ai-ultra" in providers else None
+        if "google-ai-ultra" in providers:
+            return 0
+        if (
+            is_bare_gemini
+            and profile.profile_id == "default"
+            and settings_default_provider == "google"
+            and "google" in providers
+        ):
+            return 0
+        return None
     if requested_provider == "google":
         return 0 if "google" in providers else None
     if requested_provider:

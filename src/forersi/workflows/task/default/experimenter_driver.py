@@ -2665,7 +2665,7 @@ class ExperimentLeaseTable:
         is_mature_base_cal = bool(
             allow_mature_baseline_calibration
             and eid == BASELINE_ID
-            and item.status not in ("queued_for_experiment", "experimenting")
+            and item.status == "mature"
             and any(m.status == "valid" and m.value is not None for m in item.measurements)
         )
         if not is_mature_base_cal and item.status not in ("queued_for_experiment", "experimenting"):
@@ -2888,26 +2888,38 @@ class ExperimentLeaseTable:
     ) -> None:
         """Release any hardware units held by `exploration_id`."""
         eid = exploration_id.strip()
-        had_lease = pop_active_lease_and_advance_standby(self, eid) is not None
-        if had_lease:
+        released_lease = pop_active_lease_and_advance_standby(self, eid)
+        if released_lease is not None:
             self.last_hardware_busy_epoch = time.time()
             self.last_hardware_busy_elapsed = round(self.workflow.sample_active_work_clock(), 3)
             self.deferred_until_queue_change.clear()
         if deferred:
             self.deferred_until_queue_change.add(eid)
         if requeue:
+            requeued_normal = False
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
-                if item.status == "experimenting":
-                    self.workflow.exploration_pool.update(
-                        eid,
-                        status="queued_for_experiment",
-                        estimated_seconds=None,
-                    )
-                self.open_queue_wait(eid)
-                if eid not in self.fifo_queue:
-                    self.fifo_queue.append(eid)
+                if item.status in ("queued_for_experiment", "experimenting"):
+                    if item.status == "experimenting":
+                        self.workflow.exploration_pool.update(
+                            eid,
+                            status="queued_for_experiment",
+                            estimated_seconds=None,
+                        )
+                    self.open_queue_wait(eid)
+                    if eid not in self.fifo_queue:
+                        self.fifo_queue.append(eid)
                     self.deterministic.on_item_released(eid, requeued=True)
+                    requeued_normal = True
+            if not requeued_normal:
+                self.queued_modes.pop(eid, None)
+                self.deterministic.on_item_released(
+                    eid,
+                    requeued=False,
+                    aborted_calibration_mode=(
+                        released_lease.evaluation_mode if released_lease is not None else None
+                    ),
+                )
         else:
             self.deterministic.on_item_released(eid, requeued=False)
         self.workflow.publish_agent_states()

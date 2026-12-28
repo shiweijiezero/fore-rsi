@@ -482,12 +482,21 @@ class DeterministicEvalScheduler:
         """Record deterministic arrival order when `exploration_id` enters `fifo_queue`."""
         self._ensure_wave_entry(exploration_id)
 
-    def on_item_released(self, exploration_id: str, *, requeued: bool = False) -> None:
+    def on_item_released(
+        self,
+        exploration_id: str,
+        *,
+        requeued: bool = False,
+        aborted_calibration_mode: str | None = None,
+    ) -> None:
         """Reconcile wave tracking when `exploration_id` leaves `active_leases` or `fifo_queue`."""
+        eid = exploration_id.strip()
         if requeued:
-            self._ensure_wave_entry(exploration_id)
+            self._ensure_wave_entry(eid)
         else:
-            self._wave_entries.pop(exploration_id.strip(), None)
+            self._wave_entries.pop(eid, None)
+        if eid == BASELINE_ID and aborted_calibration_mode:
+            self._attempted_baseline_cal_rungs.discard(aborted_calibration_mode.strip().lower())
 
     def mark_aborted(self, exploration_id: str) -> None:
         """Signal any running 0-token evaluation on `exploration_id` to terminate immediately."""
@@ -693,7 +702,7 @@ class DeterministicEvalScheduler:
             base_item = self.workflow.exploration_pool.get(BASELINE_ID)
         except FileNotFoundError:
             return ()
-        if base_item.status in ("queued_for_experiment", "experimenting"):
+        if base_item.status != "mature":
             return ()
         if not any(m.status == "valid" and m.value is not None for m in base_item.measurements):
             return ()
@@ -822,9 +831,9 @@ class DeterministicEvalScheduler:
                             None,
                         )
                     if cal_group is not None:
-                        self._attempted_baseline_cal_rungs.add(next_cal_rung.lower())
-                        with suppress(ValueError):
-                            self.table.queued_modes[BASELINE_ID] = next_cal_rung
+                        prev_queued_mode = self.table.queued_modes.get(BASELINE_ID)
+                        self.table.queued_modes[BASELINE_ID] = next_cal_rung
+                        try:
                             self.table.claim_units(
                                 BASELINE_ID,
                                 owner=AUTO_EVAL_AGENT_NAME,
@@ -832,6 +841,13 @@ class DeterministicEvalScheduler:
                                 note=f"0-token #0 ladder calibration ({next_cal_rung})",
                                 allow_mature_baseline_calibration=True,
                             )
+                        except ValueError:
+                            if prev_queued_mode is None:
+                                self.table.queued_modes.pop(BASELINE_ID, None)
+                            else:
+                                self.table.queued_modes[BASELINE_ID] = prev_queued_mode
+                        else:
+                            self._attempted_baseline_cal_rungs.add(next_cal_rung.lower())
                             self._replan_unit_group_wave_order(cal_group)
                             existing_runner = self._wave_runners.get(cal_group)
                             if existing_runner is None or existing_runner.done():
@@ -1607,7 +1623,7 @@ class DeterministicEvalScheduler:
                     )
                     self._wave_entries.pop(eid, None)
                     if cal_rows_reattached:
-                        with suppress(ValueError, OSError, RuntimeError):
+                        try:
                             await asyncio.to_thread(
                                 self.table.record_baseline_reference_measurements,
                                 cal_rows_reattached,
@@ -1617,6 +1633,13 @@ class DeterministicEvalScheduler:
                                 ),
                                 experimenter_name=AUTO_EVAL_AGENT_NAME,
                                 experimenter_model=None,
+                            )
+                        except (ValueError, OSError, RuntimeError) as cal_err:
+                            logger.warning(
+                                "Failed to persist #0 auto-calibrated reference measurements "
+                                "({} mode): {}",
+                                eval_mode,
+                                cal_err,
                             )
                     cur_cal_lease = self.table.active_leases.get(eid)
                     if cur_cal_lease is not None and cur_cal_lease.interrupted:
@@ -1948,12 +1971,23 @@ class DeterministicEvalScheduler:
         attempt = 0
         cur_reattach = reattach_pid
         cur_prior_elapsed = prior_elapsed_seconds
+        active_contract = contract
         try:
             while True:
                 await self._shared_rw_lock.acquire_read()
                 try:
+                    if attempt > 0:
+                        latest_contract = self.contract
+                        if (
+                            latest_contract is None
+                            or self.fault_reason is not None
+                            or self.workflow.should_stop_execution()
+                            or eid in self._aborted_eval_items
+                        ):
+                            break
+                        active_contract = latest_contract
                     result = await execute_deterministic_evaluation(
-                        contract=contract,
+                        contract=active_contract,
                         manifest=self.readonly_manifest,
                         session_directory=self.workflow.session_directory,
                         shared_directory=self.workflow.shared_directory,
@@ -2012,7 +2046,12 @@ class DeterministicEvalScheduler:
                         ),
                         timeout=backoff,
                     )
-                if self.workflow.should_stop_execution() or eid in self._aborted_eval_items:
+                if (
+                    self.workflow.should_stop_execution()
+                    or eid in self._aborted_eval_items
+                    or self.contract is None
+                    or self.fault_reason is not None
+                ):
                     break
                 cur_reattach = None
                 cur_prior_elapsed = 0.0
@@ -2055,7 +2094,7 @@ class DeterministicEvalScheduler:
                 fallback_started_monotonic=started_monotonic,
             )
             if eid == BASELINE_ID and baseline_reference_rows:
-                with suppress(ValueError, OSError, RuntimeError):
+                try:
                     await asyncio.to_thread(
                         self.table.record_baseline_reference_measurements,
                         baseline_reference_rows,
@@ -2065,6 +2104,12 @@ class DeterministicEvalScheduler:
                         ),
                         experimenter_name=AUTO_EVAL_AGENT_NAME,
                         experimenter_model=None,
+                    )
+                except (ValueError, OSError, RuntimeError) as cal_err:
+                    logger.warning(
+                        "Failed to persist #0 auto-calibrated reference measurements during "
+                        "wave settlement: {}",
+                        cal_err,
                     )
             self.workflow.save_checkpoint()
             self.workflow.explorers.wake_all()

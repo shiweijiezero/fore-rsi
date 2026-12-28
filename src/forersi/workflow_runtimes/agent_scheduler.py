@@ -798,56 +798,73 @@ class AgentScheduler:
                     dict.fromkeys(s.strip() for s in allocation.skills if s and s.strip())
                 )
                 if clean_skills:
-                    if not self.available_session_skill_names:
-                        raise ValueError(
-                            f"Role {name!r} allocation requested skills {list(clean_skills)}, "
-                            "but no session skills are mounted (pass --skill or leave skills empty)."
-                        )
-                    unknown_skills = [
-                        s for s in clean_skills if s not in self.available_session_skill_names
-                    ]
-                    if unknown_skills:
-                        raise ValueError(
-                            f"Unknown skill(s) {unknown_skills} in role {name!r} allocation; "
-                            f"available session skills: {sorted(self.available_session_skill_names)}."
-                        )
+                    if any(s.lower() == "none" for s in clean_skills):
+                        if len(clean_skills) > 1:
+                            raise ValueError(
+                                f"Role {name!r} allocation cannot combine 'none' with other "
+                                f"skills: {list(clean_skills)}."
+                            )
+                        clean_skills = ("none",)
+                    else:
+                        if not self.available_session_skill_names:
+                            raise ValueError(
+                                f"Role {name!r} allocation requested skills {list(clean_skills)}, "
+                                "but no session skills are mounted (pass --skill, use ['none'], "
+                                "or leave skills empty)."
+                            )
+                        unknown_skills = [
+                            s for s in clean_skills if s not in self.available_session_skill_names
+                        ]
+                        if unknown_skills:
+                            raise ValueError(
+                                f"Unknown skill(s) {unknown_skills} in role {name!r} allocation; "
+                                f"available session skills: {sorted(self.available_session_skill_names)}."
+                            )
                 clean_kbs = tuple(
                     dict.fromkeys(kb.strip() for kb in allocation.knowledge if kb and kb.strip())
                 )
                 if clean_kbs:
-                    available_kbs_lower = {
-                        item.lower() for item in self.available_session_knowledge_names
-                    }
-                    if not available_kbs_lower:
-                        raise ValueError(
-                            f"Role {name!r} allocation requested knowledge {list(clean_kbs)}, "
-                            "but no session knowledge packages are mounted (pass --knowledge, "
-                            "extra_knowledge, or leave knowledge empty)."
-                        )
-                    unknown_kbs: list[str] = []
-                    for kb in clean_kbs:
-                        pkg_tok, sub_tok = parse_knowledge_slice_spec(kb)
-                        if (
-                            pkg_tok not in self.available_session_knowledge_names
-                            and pkg_tok.lower() not in available_kbs_lower
-                        ):
-                            unknown_kbs.append(kb)
-                            continue
-                        if sub_tok is not None:
-                            avail_cats = self.available_session_knowledge_categories.get(
-                                pkg_tok.lower(), frozenset()
+                    if any(kb.lower() == "none" for kb in clean_kbs):
+                        if len(clean_kbs) > 1:
+                            raise ValueError(
+                                f"Role {name!r} allocation cannot combine 'none' with other "
+                                f"knowledge packages: {list(clean_kbs)}."
                             )
-                            if sub_tok not in avail_cats:
-                                raise ValueError(
-                                    f"Unknown knowledge subtopic {kb!r} in role {name!r} allocation; "
-                                    f"available categories under {pkg_tok!r}: {sorted(avail_cats)}."
+                        clean_kbs = ("none",)
+                    else:
+                        available_kbs_lower = {
+                            item.lower() for item in self.available_session_knowledge_names
+                        }
+                        if not available_kbs_lower:
+                            raise ValueError(
+                                f"Role {name!r} allocation requested knowledge {list(clean_kbs)}, "
+                                "but no session knowledge packages are mounted (pass --knowledge, "
+                                "extra_knowledge, use ['none'], or leave knowledge empty)."
+                            )
+                        unknown_kbs: list[str] = []
+                        for kb in clean_kbs:
+                            pkg_tok, sub_tok = parse_knowledge_slice_spec(kb)
+                            if (
+                                pkg_tok not in self.available_session_knowledge_names
+                                and pkg_tok.lower() not in available_kbs_lower
+                            ):
+                                unknown_kbs.append(kb)
+                                continue
+                            if sub_tok is not None:
+                                avail_cats = self.available_session_knowledge_categories.get(
+                                    pkg_tok.lower(), frozenset()
                                 )
-                    if unknown_kbs:
-                        raise ValueError(
-                            f"Unknown knowledge package(s) {unknown_kbs} in role {name!r} allocation; "
-                            "available session knowledge: "
-                            f"{sorted(self.available_session_knowledge_names)}."
-                        )
+                                if sub_tok not in avail_cats:
+                                    raise ValueError(
+                                        f"Unknown knowledge subtopic {kb!r} in role {name!r} allocation; "
+                                        f"available categories under {pkg_tok!r}: {sorted(avail_cats)}."
+                                    )
+                        if unknown_kbs:
+                            raise ValueError(
+                                f"Unknown knowledge package(s) {unknown_kbs} in role {name!r} allocation; "
+                                "available session knowledge: "
+                                f"{sorted(self.available_session_knowledge_names)}."
+                            )
                 if allocation.elastic_slots is not None:
                     saw_explicit_elastic = True
                     alloc_elastic = bool(allocation.elastic_slots)
@@ -988,11 +1005,10 @@ class AgentScheduler:
                 profile_cursor = 0
                 profile_used = 0
                 for member in ordered_members:
-                    cfg = member.agent_runtime.agent_config
                     new_cap = self.subagent_limits.get(slot, AgentConfig.DEFAULT_MAX_SUBAGENTS)
-                    cap_changed = cfg.max_subagents != new_cap
-                    member_ctx_changed = cfg.auto_compact_tokens != next_compact_tokens
-                    mount_changed = False
+                    new_specialty: str | None = None
+                    new_skills: tuple[str, ...] | None = None
+                    new_knowledge: tuple[str, ...] | None = None
                     if profiles:
                         while (
                             profile_cursor < len(profiles) - 1
@@ -1006,28 +1022,16 @@ class AgentScheduler:
                         new_specialty = chosen_profile.specialty.strip()
                         new_skills = tuple(chosen_profile.skills)
                         new_knowledge = tuple(chosen_profile.knowledge)
-                        if (
-                            member.specialty != new_specialty
-                            or cfg.specialty != new_specialty
-                            or cfg.skills != new_skills
-                            or cfg.knowledge != new_knowledge
-                        ):
-                            member.specialty = new_specialty
-                            cfg.specialty = new_specialty
-                            cfg.skills = new_skills
-                            cfg.knowledge = new_knowledge
-                            member._allocated_skill_names = new_skills
-                            member._allocated_knowledge_names = new_knowledge
-                            mount_changed = True
-                    if cap_changed or member_ctx_changed or mount_changed:
-                        cfg.max_subagents = new_cap
-                        cfg.auto_compact_tokens = next_compact_tokens
-                        member.agent_runtime.refresh_agent_config()
-                        if mount_changed:
-                            member.refresh_system_prompt()
-                        if cap_changed:
-                            async with member.subagent_condition:
-                                member.subagent_condition.notify_all()
+                    cap_changed = member.apply_allocation_update(
+                        specialty=new_specialty,
+                        skills=new_skills,
+                        knowledge=new_knowledge,
+                        max_subagents=new_cap,
+                        auto_compact_tokens=next_compact_tokens,
+                    )
+                    if cap_changed:
+                        async with member.subagent_condition:
+                            member.subagent_condition.notify_all()
             if (
                 self.quotas != prior_quotas
                 or companions_changed

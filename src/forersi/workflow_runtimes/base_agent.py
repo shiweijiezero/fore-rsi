@@ -3034,6 +3034,51 @@ class BaseAgent:
         """Refresh `self.agent_runtime` accessible directory roots when target workspaces change."""
         self.agent_runtime.set_extra_directories(self.extra_accessible_directories())
 
+    def apply_allocation_update(
+        self,
+        *,
+        specialty: str | None = None,
+        skills: tuple[str, ...] | None = None,
+        knowledge: tuple[str, ...] | None = None,
+        max_subagents: int | None,
+        auto_compact_tokens: int,
+    ) -> bool:
+        """Apply live scheduler allocation changes in order: mounts/skills -> prompt -> runtime config.
+
+        Returns `True` when `max_subagents` changed so the scheduler can wake subagent waiters.
+        """
+        cfg = self.agent_runtime.agent_config
+        cap_changed = cfg.max_subagents != max_subagents
+        ctx_changed = cfg.auto_compact_tokens != auto_compact_tokens
+        mount_changed = False
+        if specialty is not None or skills is not None or knowledge is not None:
+            new_specialty = specialty.strip() if specialty is not None else self.specialty
+            new_skills = skills if skills is not None else cfg.skills
+            new_knowledge = knowledge if knowledge is not None else cfg.knowledge
+            if (
+                self.specialty != new_specialty
+                or cfg.specialty != new_specialty
+                or cfg.skills != new_skills
+                or cfg.knowledge != new_knowledge
+                or self._allocated_skill_names != new_skills
+                or self._allocated_knowledge_names != new_knowledge
+            ):
+                self.specialty = new_specialty
+                cfg.specialty = new_specialty
+                cfg.skills = new_skills
+                cfg.knowledge = new_knowledge
+                self._allocated_skill_names = new_skills
+                self._allocated_knowledge_names = new_knowledge
+                self.agent_runtime.skill_directories = self.mounted_skill_directories()
+                mount_changed = True
+        cfg.max_subagents = max_subagents
+        cfg.auto_compact_tokens = auto_compact_tokens
+        if mount_changed:
+            self.refresh_system_prompt()
+        if mount_changed or cap_changed or ctx_changed:
+            self.agent_runtime.refresh_agent_config()
+        return cap_changed
+
     def update_system_prompt(self, system_prompt: str) -> None:
         """Update `self.system_prompt` and refresh on-disk/runtime instructions when bytes change."""
         if (

@@ -1201,6 +1201,12 @@ class ExplorerAgent(BaseAgent):
             updates["reusable_contributions"] = [
                 " ".join(entry.split()) for entry in reusable_contributions if str(entry).strip()
             ]
+        validated_supersede_ids: tuple[str, ...] = ()
+        if not has_experiment and disproof_summary and eid != BASELINE_ID and supersede_queued_ids:
+            raise ToolError(
+                "Cannot pass `supersede_queued_ids` when retiring a candidate via `disproof_summary`."
+            )
+        effective_parents = item.parent_exploration_ids
         if parent_exploration_ids is not None and eid != BASELINE_ID:
             try:
                 updated_parents, _ = validate_and_select_parent_anchors(
@@ -1209,28 +1215,54 @@ class ExplorerAgent(BaseAgent):
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
+            effective_parents = updated_parents
+            updates["parent_exploration_ids"] = updated_parents
+
+        if eid != BASELINE_ID and not (not has_experiment and disproof_summary):
             pool_items_now = self.workflow.exploration_pool.list()
             items_by_id = {
                 item_id: existing_item
                 for existing_item in pool_items_now
                 if (item_id := (existing_item.exploration_id or "").strip())
             }
-            if is_multi_parent_synthesis(updated_parents, items_by_id):
-                self._enforce_synthesis_cadence_guard(
-                    updated_parents,
-                    pool_items=pool_items_now,
+            ancestors_by_id = compute_ancestors_map(pool_items_now)
+            cleaned_explicit_sup = _clean_supersede_ids(supersede_queued_ids, exclude_eid=eid)
+            if cleaned_explicit_sup:
+                validated_supersede_ids = self._validate_direction_supersede_ids(
+                    cleaned_explicit_sup,
+                    candidate_parents=effective_parents,
                     items_by_id=items_by_id,
-                    superseded_queued_ids=_clean_supersede_ids(
-                        supersede_queued_ids,
-                        exclude_eid=eid,
-                    ),
-                    exclude_exploration_id=eid,
-                    check_cadence_limits=not is_multi_parent_synthesis(
-                        item.parent_exploration_ids,
-                        items_by_id,
-                    ),
+                    ancestors_by_id=ancestors_by_id,
                 )
-            updates["parent_exploration_ids"] = updated_parents
+            if is_multi_parent_synthesis(effective_parents, items_by_id):
+                auto_superseded = tuple(
+                    sid
+                    for sid in self._find_covered_queued_subset_merges(
+                        effective_parents,
+                        pool_items=pool_items_now,
+                        items_by_id=items_by_id,
+                        ancestors_by_id=ancestors_by_id,
+                        already_superseded=validated_supersede_ids,
+                    )
+                    if sid != eid
+                )
+                if auto_superseded:
+                    validated_supersede_ids = tuple(
+                        dict.fromkeys((*validated_supersede_ids, *auto_superseded))
+                    )
+                if parent_exploration_ids is not None:
+                    self._enforce_synthesis_cadence_guard(
+                        effective_parents,
+                        pool_items=pool_items_now,
+                        items_by_id=items_by_id,
+                        ancestors_by_id=ancestors_by_id,
+                        superseded_queued_ids=validated_supersede_ids,
+                        exclude_exploration_id=eid,
+                        check_cadence_limits=not is_multi_parent_synthesis(
+                            item.parent_exploration_ids,
+                            items_by_id,
+                        ),
+                    )
         current_fp: str | None = None
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
             current_fp = await asyncio.to_thread(
@@ -1259,11 +1291,6 @@ class ExplorerAgent(BaseAgent):
         if not has_experiment and disproof_summary and eid != BASELINE_ID:
             reason_text = disproof_summary.strip()
             self.workflow.exploration_pool.update(eid, updates)
-            if supersede_queued_ids:
-                await self._retire_superseded_queued_items(
-                    _clean_supersede_ids(supersede_queued_ids, exclude_eid=eid),
-                    superseded_by_id=eid,
-                )
             updated_item = self.workflow.exploration_pool.get(eid)
             if self.bound_slot is not None:
                 await self.workflow.explorers.settle_retired_candidate(
@@ -1310,9 +1337,9 @@ class ExplorerAgent(BaseAgent):
         except ValueError as error:
             raise ToolError(str(error)) from error
 
-        if supersede_queued_ids:
+        if validated_supersede_ids:
             await self._retire_superseded_queued_items(
-                _clean_supersede_ids(supersede_queued_ids, exclude_eid=eid),
+                validated_supersede_ids,
                 superseded_by_id=eid,
             )
         has_unarchived_attempt = bool(
