@@ -936,6 +936,11 @@ def prune_stale_remote_mirrors(
 
 
 _REMOTE_PYTHON_MISSING_MARKER = "FORERSI_REMOTE_PYTHON_MISSING:"
+_OPENSSH_TRANSPORT_ERROR_EXIT_CODE = 255
+_POSIX_COMMAND_NOT_FOUND_EXIT_CODE = 127
+# Windows `cmd.exe` and the Microsoft Store app-execution alias exit with 9009 when a
+# command is missing; POSIX `ssh` clients expose only the low 8 bits (`9009 & 0xFF == 49`).
+_WINDOWS_MISSING_PYTHON_EXIT_CODES: frozenset[int] = frozenset({9009, 9009 & 0xFF})
 _SSH_FATAL_ERROR_PATTERNS: tuple[str, ...] = (
     "permission denied",
     "connection refused",
@@ -959,6 +964,9 @@ _WINDOWS_MISSING_PYTHON_PATTERNS: tuple[str, ...] = (
     "the term 'python' is not recognized",
     "the term 'py' is not recognized",
     "the term 'sh' is not recognized",
+    "commandnotfoundexception",
+    "cmdlet",
+    "applet de commande",
     "python was not found",
     "microsoft store",
     "windowsapps",
@@ -971,6 +979,21 @@ _POSIX_MISSING_OR_OLD_PYTHON_PATTERNS: tuple[str, ...] = (
     "syntaxerror",
     "future feature annotations is not defined",
 )
+
+
+class _RemoteConnectionClosedError(RuntimeError):
+    """Raised when an SSH responder process closes stdout before sending a protocol frame."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        returncode: int | None = None,
+        stderr_text: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr_text = stderr_text
 
 
 def _encode_remote_payload(payload: Mapping[str, object]) -> str:
@@ -1065,20 +1088,28 @@ def _remote_posix_discovery_shell_command(payload: Mapping[str, object]) -> str:
 def _classify_remote_launch_failure(
     error: Exception,
 ) -> Literal["fatal", "posix_missing", "windows_missing", "posix_exhausted", "empty_close"]:
-    """Classify a remote handshake failure so real SSH/responder errors never trigger blind fallback."""
+    """Classify a remote handshake failure using exit code and stderr without swallowing real errors."""
     message = str(error)
     if _REMOTE_PYTHON_MISSING_MARKER in message:
         return "posix_exhausted"
+    returncode = error.returncode if isinstance(error, _RemoteConnectionClosedError) else None
+    stderr_text = error.stderr_text if isinstance(error, _RemoteConnectionClosedError) else message
     lowered = message.lower()
     if "traceback (most recent call last):" in lowered and "syntaxerror" not in lowered:
         return "fatal"
+    if returncode == _OPENSSH_TRANSPORT_ERROR_EXIT_CODE:
+        return "fatal"
     if any(pattern in lowered for pattern in _SSH_FATAL_ERROR_PATTERNS):
         return "fatal"
-    if any(pattern in lowered for pattern in _WINDOWS_MISSING_PYTHON_PATTERNS):
+    if returncode in _WINDOWS_MISSING_PYTHON_EXIT_CODES or any(
+        pattern in lowered for pattern in _WINDOWS_MISSING_PYTHON_PATTERNS
+    ):
         return "windows_missing"
-    if any(pattern in lowered for pattern in _POSIX_MISSING_OR_OLD_PYTHON_PATTERNS):
+    if returncode == _POSIX_COMMAND_NOT_FOUND_EXIT_CODE or any(
+        pattern in lowered for pattern in _POSIX_MISSING_OR_OLD_PYTHON_PATTERNS
+    ):
         return "posix_missing"
-    if message.rstrip().endswith("closed unexpectedly"):
+    if not stderr_text.strip() and message.rstrip().endswith("closed unexpectedly"):
         return "empty_close"
     return "fatal"
 
@@ -1294,8 +1325,16 @@ async def read_next_protocol_frame(
                 with suppress(OSError, TimeoutError):
                     stderr_bytes = await asyncio.wait_for(process.stderr.read(), timeout=1.0)
                     stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+            returncode = process.returncode
+            if returncode is None:
+                with suppress(OSError, TimeoutError):
+                    returncode = await asyncio.wait_for(process.wait(), timeout=1.0)
             detail = f": {stderr_text}" if stderr_text else ""
-            raise RuntimeError(f"SSH connection to {ssh_target} closed unexpectedly{detail}")
+            raise _RemoteConnectionClosedError(
+                f"SSH connection to {ssh_target} closed unexpectedly{detail}",
+                returncode=returncode,
+                stderr_text=stderr_text,
+            )
         prefix_offset = raw_line.find(prefix_bytes)
         if prefix_offset == -1:
             continue

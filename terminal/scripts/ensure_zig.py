@@ -10,6 +10,7 @@ import argparse
 import bz2
 import errno
 import gzip
+import http.client
 import lzma
 import os
 import re
@@ -38,6 +39,7 @@ _DOWNLOAD_ERRORS = (
     OSError,
     EOFError,
     URLError,
+    http.client.HTTPException,
     ValueError,
     tarfile.TarError,
     zipfile.BadZipFile,
@@ -261,6 +263,7 @@ def download_file(url: str, destination: Path, *, verify_archive: bool = True) -
     destination.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(3):
         temporary = destination.with_name(f".{destination.name}.{os.getpid()}.{attempt}")
+        replaced = False
         try:
             request = urllib.request.Request(
                 url,
@@ -286,12 +289,15 @@ def download_file(url: str, destination: Path, *, verify_archive: bool = True) -
             if verify_archive:
                 verify_archive_integrity(temporary, archive_name=destination.name)
             temporary.replace(destination)
+            replaced = True
             return
         except _DOWNLOAD_ERRORS as error:
-            temporary.unlink(missing_ok=True)
             if attempt == 2:
                 raise
             print(f"download attempt {attempt + 1} failed; retrying: {error}", file=sys.stderr)
+        finally:
+            if not replaced:
+                temporary.unlink(missing_ok=True)
 
 
 def install_compiler(url: str, destination: Path) -> None:
@@ -430,8 +436,14 @@ def prepare_dependencies(zig: Path, vendor_dir: Path, global_cache: Path) -> Non
             expected_manifest = "\n".join(urls) + "\n"
             if not manifest.is_file() or manifest.read_text(encoding="utf-8") != expected_manifest:
                 temp_manifest = manifest.with_name(f".{manifest.name}.{os.getpid()}.tmp")
-                temp_manifest.write_text(expected_manifest, encoding="utf-8")
-                temp_manifest.replace(manifest)
+                manifest_replaced = False
+                try:
+                    temp_manifest.write_text(expected_manifest, encoding="utf-8")
+                    temp_manifest.replace(manifest)
+                    manifest_replaced = True
+                finally:
+                    if not manifest_replaced:
+                        temp_manifest.unlink(missing_ok=True)
             return
         for url in pending:
             download, filename = archive_url(url)
