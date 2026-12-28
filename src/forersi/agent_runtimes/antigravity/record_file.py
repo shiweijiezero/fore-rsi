@@ -16,6 +16,7 @@ from forersi.agent_runtimes.account_profiles import (
     isolated_profiles_directory,
     resolve_host_home,
 )
+from forersi.sessions.location import owns_native_harness_storage
 from forersi.utils.paths import (
     append_unique_lines,
     is_link_or_junction,
@@ -25,7 +26,6 @@ from forersi.utils.paths import (
     unlink_link_or_junction,
     write_private_text,
 )
-from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
 __all__ = [
     "AGY_BRAIN_STORES",

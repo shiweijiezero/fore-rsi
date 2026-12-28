@@ -20,9 +20,8 @@ from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.base_agent import BaseAgent
-from forersi.workflow_runtimes.codebase_hotspots import write_codebase_hotspots
-from forersi.workflow_runtimes.deterministic_evaluator import DeterministicEvalContract
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.ladder import DeterministicEvalContract
+from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExecutionMode,
@@ -41,9 +40,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     summarize_synthesis_cadence,
     validate_and_select_parent_anchors,
 )
-from forersi.workflow_runtimes.shared_docs import probe_network_reachability
-from forersi.workflow_runtimes.task import ReferenceBenchmark
-from forersi.workflow_runtimes.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.task import ReferenceBenchmark
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
@@ -51,19 +49,21 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     record_operator_intent,
     resolve_coordinator_task_submission,
 )
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     ReferenceLandmark,
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
     write_discovered_landmarks,
 )
-from forersi.workflow_runtimes.turn_errors import (
+from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentTurnError,
     is_conversation_local_turn_fault,
 )
+from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
-from forersi.workflow_runtimes.workspace_reclamation import (
+from forersi.workflow_runtimes.workspaces.hotspots import write_codebase_hotspots
+from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
+from forersi.workflow_runtimes.workspaces.reclamation import (
     WorkspaceReplacement,
     promote_provisioned_workspace,
     provision_workspace_from_parent,
@@ -1746,6 +1746,7 @@ class ExperimenterAgent(BaseAgent):
         self.claimed_in_turn: set[str] = set()
         self.settled_in_turn: set[str] = set()
         self.tracked_in_turn: set[str] = set()
+        self.completed_infra_ready: bool | None = None
         self.run_turn_started_monotonic: float | None = None
 
         tools = [
@@ -1837,6 +1838,7 @@ class ExperimenterAgent(BaseAgent):
         resource_units: dict[str, str] | None = None,
         summary: str = "",
         *,
+        infra_ready: bool | None = None,
         evaluation_contract: DeterministicEvalContract | None = None,
         clear_evaluation_contract: bool = False,
     ) -> dict[str, object]:
@@ -1876,6 +1878,7 @@ class ExperimenterAgent(BaseAgent):
                 sealed_files = len(manifest.entries)
             except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(str(error)) from error
+        self.completed_infra_ready = None if infra_ready is None else bool(infra_ready)
         self.workflow.experiments.runbook_ready = True
         self.workflow.experiments.deterministic.ensure_wave_supervisor()
         self.workflow.experiments.notify_queue()
@@ -1883,6 +1886,7 @@ class ExperimenterAgent(BaseAgent):
         self.workflow.save_checkpoint()
         payload: dict[str, object] = {
             "runbook_ready": True,
+            "infra_ready": bool(self.completed_infra_ready),
             "units": list(self.workflow.experiments.resource_units),
             "deterministic_contract_active": (
                 self.workflow.experiments.deterministic.contract is not None

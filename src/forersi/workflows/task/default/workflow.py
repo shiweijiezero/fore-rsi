@@ -48,14 +48,21 @@ from forersi.reporting import (
     group_measurements,
 )
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
+from forersi.sessions.location import (
+    PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
+    PORTABLE_WORKFLOW_DIR_NAME,
+    read_session_workflow_record,
+    rebase_session_internal_path,
+    resolve_archived_workflow_source,
+    resolve_local_workflow_spec_dir,
+)
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
-from forersi.workflow_runtimes.codebase_hotspots import write_codebase_hotspots
-from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
-from forersi.workflow_runtimes.experiment_report import ExperimentReport
+from forersi.workflow_runtimes.evaluation.metrics import evaluate_landmark_gaps
+from forersi.workflow_runtimes.evaluation.report import ExperimentReport
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
@@ -64,67 +71,62 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.exploration_pool import (
     record_markdown as render_exploration_record_markdown,
 )
-from forersi.workflow_runtimes.knowledge import (
-    snapshot_session_knowledge,
-)
-from forersi.workflow_runtimes.loader import (
-    append_workflow_transition_history,
-    archive_prior_session_workflow,
-    evict_dynamic_workflow_package,
-)
-from forersi.workflow_runtimes.member_state_snapshot import build_saved_member_state_entry
-from forersi.workflow_runtimes.metric_comparisons import evaluate_landmark_gaps
-from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_location import (
-    PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
-    PORTABLE_WORKFLOW_DIR_NAME,
-    read_session_workflow_record,
-    rebase_session_internal_path,
-    resolve_archived_workflow_source,
-    resolve_local_workflow_spec_dir,
-)
-from forersi.workflow_runtimes.shared_docs import (
-    CODEBASE_HOTSPOTS_FILENAME,
-    NETWORK_REACHABILITY_ENV_VAR,
-)
-from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.skills import snapshot_session_skills
-from forersi.workflow_runtimes.task import TaskRevision, TaskStop
-from forersi.workflow_runtimes.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskStop
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     SESSION_RECOVERY_COALESCE_KEY,
     TaskPoolWorkflow,
     operator_intent_file_path,
     record_operator_intent,
 )
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     ExplorationCadencePolicy,
     read_reference_landmarks,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.turn1_briefing import (
+from forersi.workflow_runtimes.handoffs.briefing import (
     KickDirective,
     Turn1Briefing,
     VerifiedFact,
     retire_unspawned_member_onto_successor_seat,
 )
-from forersi.workflow_runtimes.turn_errors import (
+from forersi.workflow_runtimes.handoffs.turn_errors import (
     archive_and_reset_git_workspace,
     snapshot_git_workspace_patch,
 )
+from forersi.workflow_runtimes.knowledge.resolver import (
+    snapshot_session_knowledge,
+)
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    CODEBASE_HOTSPOTS_FILENAME,
+    NETWORK_REACHABILITY_ENV_VAR,
+)
+from forersi.workflow_runtimes.knowledge.skills import snapshot_session_skills
+from forersi.workflow_runtimes.loader import (
+    append_workflow_transition_history,
+    archive_prior_session_workflow,
+    evict_dynamic_workflow_package,
+)
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    resolve_effective_session_budget_and_usage,
+)
+from forersi.workflow_runtimes.monitoring.coordinator_loop import run_resident_coordinator_loop
+from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
+from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-from forersi.workflow_runtimes.workspace_change_ledger import (
+from forersi.workflow_runtimes.workspaces.change_summary import (
     collect_workspace_file_deltas,
     collect_workspace_numstat_lines,
     resolve_clean_parent_git_commit,
 )
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.workspaces.hotspots import write_codebase_hotspots
+from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     is_git_working_tree_dirty,
     resolve_git_head,
 )
-from forersi.workflow_runtimes.workspace_reclamation import (
+from forersi.workflow_runtimes.workspaces.reclamation import (
     reclaim_retired_workspaces,
 )
 from forersi.workflows.sidecar.checker.attach import AttachedCheckerSidecar
@@ -1496,6 +1498,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     self.checkpoint.coordinator_name,
                 ),
                 "experimenter_pool_agents": self.experiments.snapshot_agent_names(),
+                "last_infra_frontier_id": self.experiments.last_infra_frontier_id,
+                "proactive_infra_ready": self.experiments.proactive_infra_ready,
+                "proactive_infra_settled_eval_count": (
+                    self.experiments.proactive_infra_settled_eval_count
+                ),
                 "deterministic_scheduler": self.experiments.deterministic.snapshot(),
                 "explorer_pool_slots": self.explorers.snapshot_slot_checkpoints(),
                 "queued_experiments": self.experiments.snapshot_queue(),
@@ -1673,6 +1680,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if self.watchdog_sidecar_running:
             self.request_watchdog_review("operator_intent_updated")
         self.explorers.wake_all()
+        self.experiments.mark_proactive_infra_dirty()
         self.save_checkpoint()
         return []
 
@@ -1732,6 +1740,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await self.relay_operator_intent_update(notice, sender="coordinator")
             return
         self.explorers.wake_all()
+        self.experiments.mark_proactive_infra_dirty()
         self.save_checkpoint()
 
     def _reconcile_unspawned_pool_quotas(self) -> None:
@@ -1773,6 +1782,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         await self.explorers.rotate_over_quota_idle_agents()
         await self.experiments.rotate_over_quota_idle_agents()
         self.explorers.wake_all()
+        self.experiments.mark_proactive_infra_dirty()
         self.save_checkpoint()
 
     def notify_team_message_received(
@@ -2304,6 +2314,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.save_checkpoint()
         self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
+        self.experiments.mark_proactive_infra_dirty()
         self.experiments.notify_queue()
         return True
 

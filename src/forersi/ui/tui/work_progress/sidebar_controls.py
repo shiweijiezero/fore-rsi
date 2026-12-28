@@ -45,16 +45,16 @@ from forersi.workflow_runtimes.exploration_pool import (
     SessionProgress,
     format_seconds,
 )
-from forersi.workflow_runtimes.quota_recovery import (
+from forersi.workflow_runtimes.exploration_pool.task_state import TaskBudgets, TaskStop
+from forersi.workflow_runtimes.handoffs.quota_recovery import (
     effective_quota_auto_resume_enabled,
     spawn_detached_session_resume,
 )
-from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.subworkflows import (
     resolve_enclosing_parent_session_dir,
     resolve_root_owning_session_dir,
 )
-from forersi.workflow_runtimes.task_state import TaskBudgets, TaskStop
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .agent_team_graph import CoordinatorRefreshModal

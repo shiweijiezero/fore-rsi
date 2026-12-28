@@ -59,9 +59,9 @@ from forersi.agent_runtimes.session_profiles import ordered_session_oauth_profil
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.agent_runtimes.tool_output_folding import fold_oversized_text
 from forersi.config import AgentConfig, ReasoningEffort
+from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV
 from forersi.utils.paths import replace_path, stage_runtime_asset, write_private_text
 from forersi.utils.terminal import terminal_executable
-from forersi.workflow_runtimes.session_location import CONTEXT_SCOPE_ROOT_ENV
 
 __all__ = [
     "PI_AMBIENT_KEY_ENV_VARS",

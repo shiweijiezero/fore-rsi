@@ -28,7 +28,7 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
-from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult, MetricTarget
+from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -39,24 +39,11 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationSubmission,
     validate_and_select_parent_anchors,
 )
-from forersi.workflow_runtimes.hygiene import check_workflow_hygiene
-from forersi.workflow_runtimes.lead_checker_workflow import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     steer_lead_member_tool,
     submit_lead_checker_task,
 )
-from forersi.workflow_runtimes.loader import (
-    copy_workflow_tree,
-    discover_builtin_workflows,
-    load_workflow_class,
-    load_workflow_class_from_directory,
-)
-from forersi.workflow_runtimes.oversight_spend import write_parent_outer_session_pointer
-from forersi.workflow_runtimes.session_monitor import (
-    derive_session_checkin_horizon_seconds,
-    filter_non_report_primary_paths,
-    resolve_monitored_session_target,
-)
-from forersi.workflow_runtimes.task import (
+from forersi.workflow_runtimes.exploration_pool.task import (
     AgentAllocation,
     AgentTeam,
     Task,
@@ -65,23 +52,36 @@ from forersi.workflow_runtimes.task import (
     find_unpriced_budget_models,
     write_discovered_landmarks,
 )
-from forersi.workflow_runtimes.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
     resolve_coordinator_task_submission,
     scrub_unauthorized_quota_switches,
 )
-from forersi.workflow_runtimes.task_state import CADENCE_CONSTRAINT_FIELDS
-from forersi.workflow_runtimes.telemetry_header import (
+from forersi.workflow_runtimes.exploration_pool.task_state import CADENCE_CONSTRAINT_FIELDS
+from forersi.workflow_runtimes.loader import (
+    copy_workflow_tree,
+    discover_builtin_workflows,
+    load_workflow_class,
+    load_workflow_class_from_directory,
+)
+from forersi.workflow_runtimes.monitoring.budget_pacing import write_parent_outer_session_pointer
+from forersi.workflow_runtimes.monitoring.session_monitor import (
+    derive_session_checkin_horizon_seconds,
+    filter_non_report_primary_paths,
+    resolve_monitored_session_target,
+)
+from forersi.workflow_runtimes.monitoring.status_header import (
     collect_session_telemetry_metrics,
     summarize_full_evaluation_durations,
 )
+from forersi.workflow_runtimes.standards import PRINCIPLES_DIR, resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workflow_check import verify_workflow_contracts
+from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflows.principles import PRINCIPLES_DIR, resolve_principle_paths
 from forersi.workflows.sidecar.watchdog.wakeup_monitor import WATCHDOG_CAUSAL_RESET_FILENAME
 from forersi.workflows.task.default.workflow import find_hot_switch_incompatible_overrides
 
@@ -1321,13 +1321,13 @@ def _snapshot_inner_skills_and_knowledge_sync(
     inner_dir: Path | None,
 ) -> None:
     """Resolve and optionally snapshot inner skills and knowledge packages on a worker thread."""
-    from forersi.workflow_runtimes.knowledge import (
+    from forersi.workflow_runtimes.knowledge.resolver import (
         ResolvedKnowledge,
         is_knowledge_package_dir,
         resolve_knowledge_specs,
         snapshot_session_knowledge,
     )
-    from forersi.workflow_runtimes.skills import (
+    from forersi.workflow_runtimes.knowledge.skills import (
         resolve_skill_specs,
         snapshot_session_skills,
     )
@@ -1412,7 +1412,7 @@ def _snapshot_outer_mounts_for_inner_parse_task_sync(
 ) -> None:
     """Snapshot outer CLI-mounted skills and non-`workflows` knowledge into `inner_dir`."""
     if workflow.session_skills:
-        from forersi.workflow_runtimes.skills import (
+        from forersi.workflow_runtimes.knowledge.skills import (
             resolve_skill_specs,
             snapshot_session_skills,
         )
@@ -1428,7 +1428,7 @@ def _snapshot_outer_mounts_for_inner_parse_task_sync(
         kb for kb in workflow.session_knowledge if kb.slug != "workflows" and kb.name != "workflows"
     ]
     if extra_outer_kbs:
-        from forersi.workflow_runtimes.knowledge import (
+        from forersi.workflow_runtimes.knowledge.resolver import (
             ResolvedKnowledge,
             is_knowledge_package_dir,
             snapshot_session_knowledge,
@@ -1460,7 +1460,7 @@ async def _validate_and_snapshot_inner_submission(
     inner_dir: Path | None = None,
 ) -> tuple[TaskSubmission, dict[str, list[AgentAllocation]]]:
     """Enforce quota scrubbing, pricing, backend readiness, and skill/knowledge snapshots on `inner_submission`."""
-    from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
+    from forersi.workflow_runtimes.handoffs.quota_recovery import quota_auto_resume_preference
 
     disk_auto_resume = (
         True
@@ -1802,7 +1802,7 @@ def derive_inner_verification_horizon_seconds(
 
 
 def supervisor_principle_file_paths() -> tuple[Path, ...]:
-    """Return deduplicated on-disk `workflows/principles/` files (using repo `docs/code-style.md` when available)."""
+    """Return deduplicated on-disk `workflow_runtimes/standards/` files (using repo `docs/code-style.md` when available)."""
     repo_root = next(
         (
             cand.resolve()

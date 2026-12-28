@@ -27,9 +27,9 @@ from forersi.agent_runtimes.usage_store import (
 )
 from forersi.config import UiLanguage
 from forersi.reporting import BASELINE_ID, ComparisonKey, MeasuredBaseline
-from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
+from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, SessionProgress
-from forersi.workflow_runtimes.seat_roster import reconcile_checkpoint_seat_rosters
+from forersi.workflow_runtimes.handoffs.roster import reconcile_checkpoint_seat_rosters
 
 from .canvas_view import LINE_DOWN, LINE_LEFT, LINE_RIGHT, LINE_UP
 from .dag_layout import STATUS_GLYPHS, ProvisionalNode

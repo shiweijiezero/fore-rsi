@@ -109,7 +109,7 @@ def build_prompt_environment(search_dirs: Sequence[str | Path]):
         builtin_prompts = declaration.package_dir / "prompts"
         if builtin_prompts.is_dir():
             prefixed[declaration.workflow_name] = FileSystemLoader(builtin_prompts)
-    principles_dir = Path(__file__).resolve().parent.parent / "workflows" / "principles"
+    principles_dir = Path(__file__).resolve().parent.parent / "workflow_runtimes" / "standards"
     fallback_paths = list(paths)
     if principles_dir.is_dir():
         prefixed["principles"] = FileSystemLoader(principles_dir)

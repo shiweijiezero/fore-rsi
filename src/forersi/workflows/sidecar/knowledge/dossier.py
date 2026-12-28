@@ -19,7 +19,7 @@ from forersi.agent_runtimes.saved_transcript import (
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.experiment_report import EXPERIMENT_REPORT_FILENAME
+from forersi.workflow_runtimes.evaluation.report import EXPERIMENT_REPORT_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -30,20 +30,22 @@ from forersi.workflow_runtimes.exploration_pool import (
     is_unprobed_draft_retirement,
     summarize_research_grounding,
 )
-from forersi.workflow_runtimes.knowledge_store import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    read_no_external_benchmarks_confirmed,
+    read_reference_landmarks,
+)
+from forersi.workflow_runtimes.knowledge.shared_docs import list_cached_corpus_entries
+from forersi.workflow_runtimes.knowledge.store import (
     INDEX_FILENAME,
     discover_effective_session_knowledge_roots,
     validate_knowledge_tree,
 )
-from forersi.workflow_runtimes.oversight_spend import resolve_session_workflow_and_external_refs
-from forersi.workflow_runtimes.shared_docs import list_cached_corpus_entries
-from forersi.workflow_runtimes.task_state import (
-    read_no_external_benchmarks_confirmed,
-    read_reference_landmarks,
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    resolve_session_workflow_and_external_refs,
 )
-from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.workspace_change_ledger import (
+from forersi.workflow_runtimes.monitoring.status_header import resolve_cache_subdirs
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.workspaces.change_summary import (
     WORKSPACE_PATCH_FILENAME,
     summarize_artifacts_inventory,
 )

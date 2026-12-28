@@ -29,7 +29,7 @@ from pydantic import (
 )
 from rich.cells import cell_len
 
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.report import (
     ExecutionMode,
     ExperimentMetricResult,
     MetricTarget,
@@ -165,6 +165,70 @@ class ExplorationSubmission(BaseModel):
             "from your structured submission fields."
         )
     )
+
+    @field_validator("description")
+    @classmethod
+    def reject_bare_local_file_path_description(cls, value: str) -> str:
+        """Reject bare local file paths mistakenly passed as proposal `description` prose."""
+        text = value.strip().strip("`\"'")
+        if not text or "\n" in text or " " in text:
+            return value
+        low = text.lower()
+        if low.startswith(("http://", "https://")):
+            return value
+        is_local_path = (
+            low.startswith("file://")
+            or (len(text) >= 3 and text[0].isalpha() and text[1] == ":" and text[2] in ("/", "\\"))
+            or text.startswith(
+                (
+                    "/Users/",
+                    "/home/",
+                    "/root/",
+                    "/tmp/",
+                    "/export/",
+                    "/mnt/",
+                    "/workspace/",
+                    "/workspaces/",
+                    "/scratch/",
+                    "/var/folders/",
+                    "/private/",
+                    "~/",
+                    "./",
+                    "../",
+                )
+            )
+            or (text.startswith("#") and "/" in text and len(text.split("/", 1)[0]) <= 12)
+            or (
+                ("/" in text or "\\" in text)
+                and Path(text).suffix.lower()
+                in {
+                    ".md",
+                    ".txt",
+                    ".py",
+                    ".json",
+                    ".yaml",
+                    ".yml",
+                    ".toml",
+                    ".sh",
+                    ".cu",
+                    ".cpp",
+                    ".c",
+                    ".h",
+                    ".rs",
+                    ".ts",
+                    ".js",
+                    ".j2",
+                    ".csv",
+                    ".log",
+                }
+            )
+        )
+        if is_local_path:
+            raise ValueError(
+                f"`description` looks like a bare local file path ({value!r}); pass the actual "
+                "2-4 sentence proposal summary text directly instead of a path."
+            )
+        return value
     parent_exploration_ids: list[RequiredText] = Field(
         default_factory=list,
         description=(

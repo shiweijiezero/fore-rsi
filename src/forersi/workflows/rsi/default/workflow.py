@@ -25,47 +25,24 @@ from forersi.agent_runtimes.usage import (
 )
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
+from forersi.sessions.location import read_session_workflow_record
 from forersi.sessions.manager import stop_session
 from forersi.utils.paths import prune_covered_directories, write_private_text
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.lead_checker_workflow import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     LeadCheckerPoolWorkflow,
     load_pool_checkpoint,
 )
-from forersi.workflow_runtimes.loader import (
-    canonicalize_workflow_spec,
-    collect_workflow_files,
-    discover_builtin_workflows,
-    load_workflow_class,
-)
-from forersi.workflow_runtimes.oversight_spend import (
-    OVERSIGHT_ROLE_NAMES,
-    write_parent_outer_session_pointer,
-)
-from forersi.workflow_runtimes.quota_recovery import (
-    effective_quota_auto_resume_enabled,
-    quota_auto_resume_due_signature,
-    spawn_detached_session_resume,
-    stop_detached_recovery_helpers,
-)
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_location import read_session_workflow_record
-from forersi.workflow_runtimes.session_monitor import (
-    SessionMonitor,
-    collect_target_accessible_directories,
-    resolve_monitored_session_target,
-)
-from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
-from forersi.workflow_runtimes.task import Task, TaskRevision
-from forersi.workflow_runtimes.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.task import Task, TaskRevision
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     bump_operator_intent_revision,
     enqueue_coordinator_event,
     operator_intent_file_path,
     split_operator_intent_document,
 )
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_IMPASSE_RESTUDY_STREAK,
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
@@ -78,11 +55,34 @@ from forersi.workflow_runtimes.task_state import (
     read_task_stop,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.turn1_briefing import (
+from forersi.workflow_runtimes.handoffs.briefing import (
     KickDirective,
     Turn1Briefing,
 )
-from forersi.workflow_runtimes.turn_errors import first_recoverable_fault
+from forersi.workflow_runtimes.handoffs.quota_recovery import (
+    effective_quota_auto_resume_enabled,
+    quota_auto_resume_due_signature,
+    spawn_detached_session_resume,
+    stop_detached_recovery_helpers,
+)
+from forersi.workflow_runtimes.handoffs.turn_errors import first_recoverable_fault
+from forersi.workflow_runtimes.loader import (
+    canonicalize_workflow_spec,
+    collect_workflow_files,
+    discover_builtin_workflows,
+    load_workflow_class,
+)
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    OVERSIGHT_ROLE_NAMES,
+    write_parent_outer_session_pointer,
+)
+from forersi.workflow_runtimes.monitoring.session_monitor import (
+    SessionMonitor,
+    collect_target_accessible_directories,
+    resolve_monitored_session_target,
+)
+from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.knowledge.dossier import collect_settled_empirical_node_ids
 from forersi.workflows.sidecar.knowledge.live.attach import AttachedKnowledgeLiveSidecar
@@ -1139,7 +1139,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             f"- Combined usage: {spend['combined_tokens']} tokens (${spend['combined_cost_usd']})",
             "",
             "## Re-Read Principles & Raw Primary-Content Verification Contract",
-            "- Before graduating or editing code, re-read `workflows/principles/` and `docs/code-style.md` in full alongside complete workflow `.py` source files, upstream/downstream runtime call chains, full rendered `.j2` prompts outside `git diff`, first-hand inner `shared/target_profile.md` and `knowledge/` articles, complete candidate business source code, and raw experiment/training convergence `artifacts/` (never relying on `git diff` hunks alone, `record.md`, `watchdog` digests, or runtime counters), and state the governing principles and verified raw evidence explicitly in the review and PR record.",
+            "- Before graduating or editing code, re-read `workflow_runtimes/standards/` and `docs/code-style.md` in full alongside complete workflow `.py` source files, upstream/downstream runtime call chains, full rendered `.j2` prompts outside `git diff`, first-hand inner `shared/target_profile.md` and `knowledge/` articles, complete candidate business source code, and raw experiment/training convergence `artifacts/` (never relying on `git diff` hunks alone, `record.md`, `watchdog` digests, or runtime counters), and state the governing principles and verified raw evidence explicitly in the review and PR record.",
             "",
             "## Verified Mature Delta Files",
             *(changed_labels or ["- None promoted beyond baseline #0 yet."]),

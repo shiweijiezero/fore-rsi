@@ -20,8 +20,8 @@ from forersi.agent_runtimes.usage_store import (
     split_member_reference,
 )
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.shared_docs import MESSAGES_DIR_NAME
-from forersi.workflow_runtimes.step_tools import (
+from forersi.workflow_runtimes.knowledge.shared_docs import MESSAGES_DIR_NAME
+from forersi.workflow_runtimes.state_graph import (
     InboxMessage,
     coalesce_inbox_messages,
     is_direct_oversight_sender,

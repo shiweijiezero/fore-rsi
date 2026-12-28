@@ -25,7 +25,7 @@ from forersi.reporting import (
     format_improvement_percent,
     improvement_percent,
 )
-from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 
 from .canvas_view import BakedCometBox, bake_comet_box, node_midpoint, padded_card_line

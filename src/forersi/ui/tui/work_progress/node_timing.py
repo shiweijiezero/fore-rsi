@@ -37,26 +37,29 @@ from forersi.agent_runtimes.usage_store import (
     split_member_reference,
 )
 from forersi.config import UiLanguage, WorkflowConfig
-from forersi.workflow_runtimes.activity_log import (
-    ACTIVITY_LOG_FILENAME,
-    read_activity_records,
-)
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     format_minute_duration,
     merge_closed_active_work_interval,
 )
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
-from forersi.workflow_runtimes.task import (
+from forersi.workflow_runtimes.exploration_pool.task import (
     ActiveClockWindow,
     project_wall_epoch_to_active_clock,
     read_task_active_windows,
 )
-from forersi.workflow_runtimes.task_state import TASK_DIR_NAME, TASK_ELAPSED_FILENAME
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    TASK_DIR_NAME,
+    TASK_ELAPSED_FILENAME,
+)
+from forersi.workflow_runtimes.monitoring.activity_log import (
+    ACTIVITY_LOG_FILENAME,
+    read_activity_records,
+)
+from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
+from forersi.workflow_runtimes.types import WorkflowState
 
 from .i18n import COLOR_AMBER, COLOR_BLUE, COLOR_SKY, DisplayStatus
-from .subworkflow_sessions import file_stat_signature, read_json_file_dict
+from .subworkflow_sessions import file_stat_signature, read_json_object
 
 type ActiveNodePhase = Literal["exploring", "queued", "experimenting", "reviewing"]
 
@@ -354,12 +357,12 @@ class PhaseTimingPollCache:
         states = (
             raw_agent_states
             if raw_agent_states is not None
-            else (read_json_file_dict(self.agent_states_path) if states_sig is not None else None)
+            else (read_json_object(self.agent_states_path) if states_sig is not None else None)
         )
         ckpt = (
             raw_checkpoint
             if raw_checkpoint is not None
-            else (read_json_file_dict(self.checkpoint_path) if ckpt_sig is not None else None)
+            else (read_json_object(self.checkpoint_path) if ckpt_sig is not None else None)
         )
 
         live_turns: dict[str, list[tuple[ActiveNodePhase, float]]] = defaultdict(list)
@@ -423,7 +426,7 @@ class PhaseTimingPollCache:
                 and b.directory != self.session_directory
                 and b.name.startswith("sidecar-")
             ):
-                sub_st = read_json_file_dict(
+                sub_st = read_json_object(
                     b.directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
                 )
                 if isinstance(sub_st, Mapping):

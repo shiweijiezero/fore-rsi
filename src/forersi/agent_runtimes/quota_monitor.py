@@ -62,10 +62,10 @@ from forersi.agent_runtimes.ephemeral import run_headless_cli
 from forersi.agent_runtimes.installation import find_installed_cli
 from forersi.agent_runtimes.pi.quota import pi_balance_keys, query_pi_balances
 from forersi.config import WorkflowConfig, user_state_dir
+from forersi.sessions.location import owns_native_harness_storage
 from forersi.utils.paths import try_lock_file_nonblocking, unlock_file, write_private_text
-from forersi.workflow_runtimes.session_location import owns_native_harness_storage
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 __all__ = [
     "AccountQuota",

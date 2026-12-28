@@ -21,11 +21,17 @@ import pytest
 from forersi import BaseWorkflow, WorkflowConfig, WorkflowState
 from forersi.config import user_state_dir
 from forersi.reporting.activity_lanes import extract_session_activity_timeline
+from forersi.sessions.location import (
+    HOST_LOCATION_MARKER_NAME,
+    current_host_name,
+    is_relocated_session_directory,
+)
 from forersi.sessions.manager import (
     bind_session_storage,
     read_session_bindings,
     stop_inactive_session,
 )
+from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.sessions.remote_mirror import (
     RemoteSessionMirror,
     local_mirror_identity,
@@ -37,13 +43,7 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes import WorkflowRunner
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.session_location import (
-    HOST_LOCATION_MARKER_NAME,
-    current_host_name,
-    is_relocated_session_directory,
-)
-from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
-from forersi.workflow_runtimes.task import Task
+from forersi.workflow_runtimes.exploration_pool.task import Task
 
 from .conftest import SANDBOX_ID_ENV, ForersiSandbox, wait_until_async
 from .test_stores_and_git_lineage import build_sample_submission, init_git_repo

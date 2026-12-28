@@ -72,7 +72,10 @@ from forersi.reporting.task_report import (
 )
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.task_state import ReferenceLandmark, read_reference_landmarks
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    ReferenceLandmark,
+    read_reference_landmarks,
+)
 
 from .dag_layout import (
     abbreviate_metric_name,

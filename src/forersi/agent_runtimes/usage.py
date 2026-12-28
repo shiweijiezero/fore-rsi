@@ -61,7 +61,7 @@ from forersi.agent_runtimes.usage_store import (
 )
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem

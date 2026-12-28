@@ -25,16 +25,18 @@ from forersi.workflow_runtimes.exploration_pool import (
     compute_settled_since_primary_advance,
     count_trailing_closed_door_candidates,
 )
-from forersi.workflow_runtimes.oversight_spend import resolve_session_workflow_and_external_refs
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.shared_docs import probe_network_reachability
-from forersi.workflow_runtimes.subworkflows import read_persisted_session_references
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
+from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    resolve_session_workflow_and_external_refs,
+)
+from forersi.workflow_runtimes.monitoring.status_header import resolve_cache_subdirs
+from forersi.workflow_runtimes.subworkflows import read_persisted_session_references
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from ..agents import (

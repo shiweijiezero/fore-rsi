@@ -37,7 +37,7 @@ from forersi.agent_runtimes.usage_store import (
     infer_role_name,
     parse_member_seat_and_generation,
 )
-from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
+from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 
 from .canvas_view import (
     ARROWHEAD,

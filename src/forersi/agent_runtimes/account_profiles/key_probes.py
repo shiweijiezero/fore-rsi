@@ -32,7 +32,7 @@ import httpx2
 
 from forersi.agent_runtimes.installation import find_installed_cli
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
     default_harness_config_dir,

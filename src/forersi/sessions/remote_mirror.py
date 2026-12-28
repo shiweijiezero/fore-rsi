@@ -47,7 +47,12 @@ from forersi.agent_runtimes.saved_transcript import (
 from forersi.agent_runtimes.session_profiles import REMOTE_ACCOUNT_CONTROL_FILENAME
 from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path, user_state_dir
+from forersi.sessions.location import (
+    discover_managed_inner_session_dirs,
+    session_logical_name,
+)
 from forersi.sessions.manager import unbind_session_storage
+from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.sessions.remote_responder import INNER_MIRROR_PREFIX, REMOTE_PROTOCOL_PREFIX
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
 from forersi.utils.process import read_stream_line
@@ -59,15 +64,10 @@ from forersi.utils.terminal import (
     remove_terminal_pane,
     subscribe_terminal_events,
 )
-from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.seat_roster import resolve_external_session_member_roster
-from forersi.workflow_runtimes.session_location import (
-    discover_managed_inner_session_dirs,
-    session_logical_name,
-)
-from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
-from forersi.workflow_runtimes.task_state import TASK_DIR_NAME, TASK_STOP_FILENAME
+from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, TASK_STOP_FILENAME
+from forersi.workflow_runtimes.handoffs.quota_recovery import quota_auto_resume_preference
+from forersi.workflow_runtimes.handoffs.roster import resolve_external_session_member_roster
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [

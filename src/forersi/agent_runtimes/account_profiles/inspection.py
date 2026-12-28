@@ -21,7 +21,8 @@ from typing import Any
 
 from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_executable
 from forersi.config import user_state_dir
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.utils.paths import read_json_dict
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 __all__ = [
     "AGY_FILE_TOKEN_FILENAME",
@@ -744,15 +745,6 @@ def infer_harnesses_from_quota_text(
     if not ordered:
         ordered.append(fallback_harness)
     return tuple(ordered)
-
-
-def read_json_dict(path: Path) -> dict[str, object]:
-    """Read `path` as a JSON dictionary, returning `{}` when absent or malformed."""
-    if path.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            if isinstance(parsed := json.loads(path.read_text(encoding="utf-8")), dict):
-                return parsed
-    return {}
 
 
 def read_log_head_and_tail(

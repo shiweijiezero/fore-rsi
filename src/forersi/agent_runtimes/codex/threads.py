@@ -23,6 +23,7 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.usage_store import mirror_transcript_file
+from forersi.sessions.location import owns_native_harness_storage
 from forersi.sessions.manager import (
     immediate_sqlite_transaction,
     open_session_index,
@@ -35,7 +36,6 @@ from forersi.utils.paths import (
     read_unique_lines,
     write_private_text,
 )
-from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
 __all__ = [
     "CODEX_THREAD_TABLES",

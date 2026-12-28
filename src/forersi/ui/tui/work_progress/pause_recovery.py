@@ -31,8 +31,14 @@ from forersi.agent_runtimes.usage import (
     normalize_harness_usage_map,
 )
 from forersi.config import UiLanguage, WorkflowConfig
-from forersi.workflow_runtimes.member_state_snapshot import read_preserved_pause_member_states
-from forersi.workflow_runtimes.quota_recovery import (
+from forersi.workflow_runtimes.exploration_pool.task import HarnessBudget, Task
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    TaskBudgets,
+    TaskStop,
+    normalize_budget_harness_key,
+    read_task_stop,
+)
+from forersi.workflow_runtimes.handoffs.quota_recovery import (
     ROLLING_QUOTA_KEYWORDS,
     effective_quota_auto_resume_enabled,
     inspect_paused_session_quota_state,
@@ -40,14 +46,8 @@ from forersi.workflow_runtimes.quota_recovery import (
     read_saved_paused_at_epoch,
     set_quota_auto_resume_enabled,
 )
+from forersi.workflow_runtimes.monitoring.member_snapshot import read_preserved_pause_member_states
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
-from forersi.workflow_runtimes.task import HarnessBudget, Task
-from forersi.workflow_runtimes.task_state import (
-    TaskBudgets,
-    TaskStop,
-    normalize_budget_harness_key,
-    read_task_stop,
-)
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .detail_widgets import (
@@ -475,7 +475,7 @@ async def extend_paused_session_budget(
     Returns `None` on success or a user-facing validation error message if `publish_task` rejects
     the updated revision.
     """
-    from forersi.workflow_runtimes.oversight_spend import (
+    from forersi.workflow_runtimes.monitoring.budget_pacing import (
         DEFAULT_COMBINED_COST_BUDGET_USD,
         resolve_effective_session_budget_and_usage,
     )

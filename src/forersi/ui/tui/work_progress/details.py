@@ -23,7 +23,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import ContentSwitcher, Tab, Tabs
 
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.knowledge_store import HTML_COMMENT_RE
+from forersi.workflow_runtimes.knowledge.store import HTML_COMMENT_RE
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 from .cost_tab import render_cost_view
@@ -66,8 +66,8 @@ from .sidecar_graphs import (
 )
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.knowledge_store import CompanionAsset, KnowledgeEntry
-    from forersi.workflow_runtimes.shared_docs import SharedDocEntry
+    from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocEntry
+    from forersi.workflow_runtimes.knowledge.store import CompanionAsset, KnowledgeEntry
 
     from .app import WorkProgressApp
 

@@ -26,22 +26,22 @@ from forersi.workflow_runtimes.exploration_pool import (
     has_local_probe_disproof,
     is_unprobed_draft_retirement,
 )
-from forersi.workflow_runtimes.inflight_pulse import (
-    MemberInFlightPulse,
-    read_agent_state_rows,
-)
-from forersi.workflow_runtimes.lead_checker_workflow import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     CHECKPOINT_FILENAME,
     LeadCheckerPoolWorkflow,
 )
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_monitor import (
+from forersi.workflow_runtimes.knowledge.shared_docs import SHARED_DIR_NAME
+from forersi.workflow_runtimes.monitoring.activity_pulse import (
+    MemberInFlightPulse,
+    read_agent_state_rows,
+)
+from forersi.workflow_runtimes.monitoring.session_monitor import (
     derive_session_checkin_horizon_seconds,
     read_active_explorer_slot_count,
 )
-from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
+from forersi.workflow_runtimes.monitoring.status_header import collect_session_telemetry_metrics
 from forersi.workflow_runtimes.state_graph import discover_workflow_state_graphs
-from forersi.workflow_runtimes.telemetry_header import collect_session_telemetry_metrics
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .checkpoint import (

@@ -36,7 +36,7 @@ _SHUTDOWN_SIGNAL_RECEIVED = False
 
 async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> str:
     """Create or reuse the session's `Work progress` pane and return its `workspace_id`."""
-    from forersi.workflow_runtimes.task_state import read_task_stop
+    from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     entry = [str(archive)] if archive is not None else ["-m", __name__]

@@ -21,42 +21,42 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import format_human_list
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentReportSubmission,
     validate_local_evidence,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.knowledge_store import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
+    steer_lead_member_tool,
+    submit_lead_checker_task,
+)
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+    BaseCoordinatorAgent,
+    SubmissionFileInput,
+    TaskSubmissionInput,
+    operator_intent_file_path,
+)
+from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
+from forersi.workflow_runtimes.knowledge.store import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     LOCAL_OVERLAY_SNAPSHOT_PREFIX,
     KnowledgeTurnDiff,
     cleanup_knowledge_bytecode_artifacts,
     verify_knowledge_turn_precheck,
 )
-from forersi.workflow_runtimes.lead_checker_workflow import (
-    steer_lead_member_tool,
-    submit_lead_checker_task,
-)
-from forersi.workflow_runtimes.task_pool_workflow import (
-    BaseCoordinatorAgent,
-    SubmissionFileInput,
-    TaskSubmissionInput,
-    operator_intent_file_path,
-)
-from forersi.workflow_runtimes.telemetry_header import build_checker_telemetry_header
-from forersi.workflow_runtimes.turn_errors import AgentStepSubmissionError
+from forersi.workflow_runtimes.monitoring.status_header import build_checker_header
+from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.workspace_change_ledger import (
+from forersi.workflow_runtimes.workspaces.change_summary import (
     collect_candidate_diff_coordinates,
     summarize_artifacts_inventory,
 )
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.workspaces.provisioning import (
     provision_workspace_checkout_readonly,
     remove_provisioned_workspace,
 )
-from forersi.workflows.principles import resolve_principle_paths
 
 if TYPE_CHECKING:
     from .workflow import SidecarCheckerWorkflow
@@ -400,7 +400,7 @@ class CheckerAgent(BaseAgent):
         header = (
             telemetry_header_override
             if telemetry_header_override is not None
-            else build_checker_telemetry_header(
+            else build_checker_header(
                 target_dir,
                 candidate_ids=[s.exploration_id for s in specs],
                 verification_workspaces=verification_ws_map,
@@ -547,7 +547,7 @@ class CheckerAgent(BaseAgent):
                     if s.verification_workspace is not None
                 }
                 precomputed_header = await asyncio.to_thread(
-                    build_checker_telemetry_header,
+                    build_checker_header,
                     target_dir,
                     candidate_ids=[s.exploration_id for s in specs],
                     verification_workspaces=verification_ws_map,
@@ -617,7 +617,7 @@ class CheckerAgent(BaseAgent):
                 standards = ", ".join(
                     f"`{p}`" for p in resolve_principle_paths(("eval", "code_review", "oversight"))
                 )
-                telemetry_hdr = await asyncio.to_thread(build_checker_telemetry_header, target_dir)
+                telemetry_hdr = await asyncio.to_thread(build_checker_header, target_dir)
                 prompt = self.workflow.render_role_prompt(
                     "checker/verify_reference_adoption.j2",
                     {

@@ -19,21 +19,21 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import BaseAgent
-from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
-from forersi.workflow_runtimes.task import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.exploration_pool.task import (
     TaskRevision,
     check_team_backends_ready,
     find_unpriced_budget_models,
 )
-from forersi.workflow_runtimes.turn1_briefing import (
+from forersi.workflow_runtimes.handoffs.briefing import (
     KickDirective,
     Turn1Briefing,
     VerifiedFact,
 )
-from forersi.workflow_runtimes.turn_errors import snapshot_git_workspace_patch
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.handoffs.turn_errors import snapshot_git_workspace_patch
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
+from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     remove_provisioned_workspace,
 )

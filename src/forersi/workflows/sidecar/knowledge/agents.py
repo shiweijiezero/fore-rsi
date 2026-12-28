@@ -23,14 +23,30 @@ from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
-from forersi.workflow_runtimes.knowledge import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
+    LeadCheckerCheckpoint,
+    LeadCheckerPoolWorkflow,
+    steer_lead_member_tool,
+    submit_lead_checker_task,
+)
+from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+    BaseCoordinatorAgent,
+    SubmissionFileInput,
+    format_operator_steering_directive,
+    operator_intent_file_path,
+    record_operator_intent,
+)
+from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
+from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
+from forersi.workflow_runtimes.knowledge.resolver import (
     KnowledgeOutputScope,
     SnapshottedKnowledge,
     load_snapshotted_session_knowledge,
     parse_knowledge_slice_spec,
     resolve_knowledge_output_target,
 )
-from forersi.workflow_runtimes.knowledge_store import (
+from forersi.workflow_runtimes.knowledge.store import (
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
     KnowledgeTurnDiff,
@@ -46,34 +62,18 @@ from forersi.workflow_runtimes.knowledge_store import (
     snapshot_knowledge_files,
     verify_knowledge_turn_precheck,
 )
-from forersi.workflow_runtimes.lead_checker_workflow import (
-    LeadCheckerCheckpoint,
-    LeadCheckerPoolWorkflow,
-    steer_lead_member_tool,
-    submit_lead_checker_task,
-)
-from forersi.workflow_runtimes.session_monitor import (
+from forersi.workflow_runtimes.monitoring.session_monitor import (
     collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
+from forersi.workflow_runtimes.standards import PrincipleTopic, resolve_principle_paths
 from forersi.workflow_runtimes.subworkflows import (
     read_persisted_session_references,
     resolve_enclosing_parent_session_dir,
     resolve_sidecar_target_session_dir,
 )
-from forersi.workflow_runtimes.task import TaskSubmission
-from forersi.workflow_runtimes.task_pool_workflow import (
-    BaseCoordinatorAgent,
-    SubmissionFileInput,
-    format_operator_steering_directive,
-    operator_intent_file_path,
-    record_operator_intent,
-)
-from forersi.workflow_runtimes.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
-from forersi.workflows.principles import PrincipleTopic, resolve_principle_paths
 from forersi.workflows.sidecar.checker.attach import AttachedCheckerSidecar
 from forersi.workflows.sidecar.checker.checker import KnowledgeReviewMode, KnowledgeReviewSpec
 
@@ -891,8 +891,8 @@ class KnowledgeWorkflowBase[
     ) -> None:
         """Persist `steer_knowledge` intent, steer an active `knowledge-1` turn in place, or queue once."""
         from forersi.workflow_runtimes.base_agent import AgentState
-        from forersi.workflow_runtimes.step_tools import format_direct_speaker_note
-        from forersi.workflow_runtimes.turn_errors import TURN_RUNTIME_EXCEPTIONS
+        from forersi.workflow_runtimes.handoffs.turn_errors import TURN_RUNTIME_EXCEPTIONS
+        from forersi.workflow_runtimes.state_graph import format_direct_speaker_note
 
         cleaned = note.strip()
         merged_msg = format_operator_steering_directive(

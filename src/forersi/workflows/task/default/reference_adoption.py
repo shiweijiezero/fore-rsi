@@ -43,7 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.reporting import BASELINE_ID, compute_ancestors_map
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExperimentMetricResult,
@@ -55,19 +55,13 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     parse_exploration_record,
 )
-from forersi.workflow_runtimes.git_lineage import (
+from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     NodeSnapshotRef,
     materialize_snapshot_ref_readonly,
     resolve_node_snapshot_ref,
 )
-from forersi.workflow_runtimes.knowledge_store import (
-    IGNORED_KNOWLEDGE_ASSET_NAMES,
-    INDEX_FILENAME,
-    KNOWLEDGE_DIR_NAME,
-    rebuild_knowledge_index,
-    validate_knowledge_markdown,
-)
-from forersi.workflow_runtimes.shared_docs import (
+from forersi.workflow_runtimes.exploration_pool.task_state import REFERENCE_LANDMARKS_FILENAME
+from forersi.workflow_runtimes.knowledge.shared_docs import (
     CODE_EXTENSIONS,
     EPHEMERAL_SHARED_DIRS,
     MAX_SHARED_PREVIEW_BYTES,
@@ -76,16 +70,22 @@ from forersi.workflow_runtimes.shared_docs import (
     TEXT_EXTENSIONS,
     SharedDocs,
 )
-from forersi.workflow_runtimes.task_state import REFERENCE_LANDMARKS_FILENAME
+from forersi.workflow_runtimes.knowledge.store import (
+    IGNORED_KNOWLEDGE_ASSET_NAMES,
+    INDEX_FILENAME,
+    KNOWLEDGE_DIR_NAME,
+    rebuild_knowledge_index,
+    validate_knowledge_markdown,
+)
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
-from forersi.workflow_runtimes.workspace_patches import apply_archived_workspace_patch
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.workspaces.patches import apply_archived_workspace_patch
+from forersi.workflow_runtimes.workspaces.provisioning import (
     commit_dirty_git_checkout,
     compute_workspace_fingerprint,
     provision_workspace_checkout_readonly,
     remove_provisioned_workspace,
 )
-from forersi.workflow_runtimes.workspace_reclamation import (
+from forersi.workflow_runtimes.workspaces.reclamation import (
     resolve_live_item_checkout,
     resolve_parent_checkout_source,
 )

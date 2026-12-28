@@ -47,29 +47,8 @@ from forersi.agent_runtimes.turn_attribution import (
     record_dispatched_turn_sender,
 )
 from forersi.config import AgentConfig
-from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
-from forersi.workflow_runtimes.seat_heritage import (
-    live_heritage_path,
-    refresh_seat_live_heritage,
-)
-from forersi.workflow_runtimes.step_tools import (
-    MAX_PROGRESS_CONTINUATION_GRANTS,
-    ExpectedToolCalls,
-    InboxMessage,
-    StepModelT,
-    StepModelValidator,
-    StepToolCalls,
-    ToolSubmissionStatus,
-    build_step_retry_prompt,
-    build_step_submission_tool,
-    coalesce_inbox_messages,
-    format_bounded_inbox_notes,
-    format_direct_speaker_note,
-    send_team_message,
-    step_model_tool_name,
-)
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
-from forersi.workflow_runtimes.turn1_briefing import (
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.handoffs.briefing import (
     TURN1_DISK_VERIFICATION_CONTRACT,
     KickDirective,
     Turn1Briefing,
@@ -81,8 +60,23 @@ from forersi.workflow_runtimes.turn1_briefing import (
     observe_agent_prompt_tokens,
     write_pending_turn1_briefing,
 )
-from forersi.workflow_runtimes.turn_active_work import TurnActiveWorkTracker
-from forersi.workflow_runtimes.turn_errors import (
+from forersi.workflow_runtimes.handoffs.history import (
+    live_heritage_path,
+    refresh_seat_live_heritage,
+)
+from forersi.workflow_runtimes.handoffs.register import (
+    append_working_register_reminder,
+    clear_operator_intent_delivery,
+    format_operator_intent_context_block,
+    format_operator_intent_delta_block,
+    persist_operator_intent_delivery,
+    read_active_operator_intent_lines,
+    read_operator_intent_block_signatures,
+    read_operator_intent_snapshot,
+    restore_operator_intent_delivery,
+    working_register_path,
+)
+from forersi.workflow_runtimes.handoffs.turn_errors import (
     INVALID_API_KEY_RE,
     SESSION_AUTH_EXPIRED_RE,
     TRANSIENT_CONTINUATION_PROMPT,
@@ -98,25 +92,31 @@ from forersi.workflow_runtimes.turn_errors import (
     is_missing_native_session_error,
     snapshot_git_workspace_patch,
 )
-from forersi.workflow_runtimes.types import RoleActivityKind
-from forersi.workflow_runtimes.working_register import (
-    append_working_register_reminder,
-    clear_operator_intent_delivery,
-    format_operator_intent_context_block,
-    format_operator_intent_delta_block,
-    persist_operator_intent_delivery,
-    read_active_operator_intent_lines,
-    read_operator_intent_block_signatures,
-    read_operator_intent_snapshot,
-    restore_operator_intent_delivery,
-    working_register_path,
+from forersi.workflow_runtimes.monitoring.active_work import TurnActiveWorkTracker
+from forersi.workflow_runtimes.state_graph import (
+    MAX_PROGRESS_CONTINUATION_GRANTS,
+    ExpectedToolCalls,
+    InboxMessage,
+    StepModelT,
+    StepModelValidator,
+    StepToolCalls,
+    ToolSubmissionStatus,
+    build_step_retry_prompt,
+    build_step_submission_tool,
+    coalesce_inbox_messages,
+    format_bounded_inbox_notes,
+    format_direct_speaker_note,
+    send_team_message,
+    step_model_tool_name,
 )
+from forersi.workflow_runtimes.subworkflows import delegate_subagent
+from forersi.workflow_runtimes.types import RoleActivityKind
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-    from forersi.workflow_runtimes.knowledge import SnapshottedKnowledge
-    from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
-    from forersi.workflow_runtimes.skills import SnapshottedSkill
+    from forersi.workflow_runtimes.knowledge.resolver import SnapshottedKnowledge
+    from forersi.workflow_runtimes.knowledge.skills import SnapshottedSkill
+    from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
     from forersi.workflow_runtimes.workgroup import Workgroup
 
 __all__ = [
@@ -395,7 +395,7 @@ class BaseAgent:
         self,
     ) -> tuple[tuple["SnapshottedKnowledge", str | None, Path], ...]:
         """Return `(snapshotted_pkg, subtopic, focus_directory)` slices mounted onto this member."""
-        from forersi.workflow_runtimes.knowledge import parse_knowledge_slice_spec
+        from forersi.workflow_runtimes.knowledge.resolver import parse_knowledge_slice_spec
 
         if not self.mounts_session_knowledge:
             return ()
@@ -458,7 +458,7 @@ class BaseAgent:
 
     def seat_knowledge_store(self, base_store: "KnowledgeStore") -> "KnowledgeStore":
         """Return a `KnowledgeStore` view scoped to this member's allocated `knowledge` plus `<session>/knowledge/`."""
-        from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
+        from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
 
         if not self.mounts_session_knowledge:
             return KnowledgeStore(base_store.session_directory, package_roots=())
@@ -480,7 +480,7 @@ class BaseAgent:
 
     def seat_prompt_knowledge_context(self, base_store: "KnowledgeStore") -> dict[str, Any]:
         """Build per-seat `knowledge_store`, `mounted_knowledge`, and `mounted_knowledge_slices` variables."""
-        from forersi.workflow_runtimes.knowledge_store import list_knowledge_companion_files
+        from forersi.workflow_runtimes.knowledge.store import list_knowledge_companion_files
 
         slices = self.mounted_knowledge_slices()
         mounted_kbs = self.mounted_knowledge()
@@ -2762,7 +2762,9 @@ class BaseAgent:
         if self.state != state:
             self.state = state
             if not self.base_workflow.storage_abandoned and not self.agent_runtime.closed:
-                from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
+                from forersi.workflow_runtimes.monitoring.activity_pulse import (
+                    count_member_tool_calls,
+                )
 
                 with suppress(OSError, ValueError):
                     steps = await asyncio.to_thread(

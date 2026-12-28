@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from forersi.workflow_runtimes.metric_comparisons import (
+from forersi.workflow_runtimes.evaluation.metrics import (
     BASELINE_ID,
     AnchorDelta,
     AnchorGapSummary,

@@ -15,18 +15,21 @@ from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 __all__ = [
     "append_unique_lines",
     "exclusive_file_lock",
+    "is_foreign_os_path",
     "is_link_or_junction",
     "link_directory",
     "link_or_copy_shared_file",
     "merge_and_link_shared_subdir",
     "prune_covered_directories",
+    "read_json_dict",
     "read_json_object",
     "read_jsonl_objects",
+    "read_text_optional",
     "read_unique_lines",
     "remove_directory_tree",
     "replace_path",
@@ -156,15 +159,41 @@ def write_private_bytes(path: Path, data: bytes) -> None:
                 temporary_path.unlink(missing_ok=True)
 
 
-def read_json_object(path: Path) -> dict[str, object] | None:
-    """Read a top-level JSON dictionary from UTF-8 `path`, returning `None` if absent or malformed."""
-    if not path.is_file():
+def is_foreign_os_path(raw_path: str) -> bool:
+    """Return whether `raw_path` uses another OS family's path syntax (`C:\\...` on POSIX or `/...` on Windows)."""
+    if os.name != "nt":
+        return "\\" in raw_path or (
+            len(raw_path) >= 2 and raw_path[0].isalpha() and raw_path[1] == ":"
+        )
+    return raw_path.startswith("/") and not raw_path.startswith("//")
+
+
+def read_text_optional(path: Path) -> str | None:
+    """Read UTF-8 text from `path`, returning `None` only when the file does not exist."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return None
-    with suppress(OSError, UnicodeError, ValueError):
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(parsed, dict):
-            return parsed
-    return None
+
+
+def read_json_object(path: Path) -> dict[str, Any] | None:
+    """Read a top-level JSON dictionary from UTF-8 `path`, returning `None` if absent or malformed."""
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, IsADirectoryError):
+        return None
+    except (OSError, UnicodeError):
+        return None
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def read_json_dict(path: Path) -> dict[str, Any]:
+    """Read a top-level JSON dictionary from UTF-8 `path`, returning `{}` when absent or malformed."""
+    return read_json_object(path) or {}
 
 
 def read_jsonl_objects(path: Path) -> list[dict[str, object]]:

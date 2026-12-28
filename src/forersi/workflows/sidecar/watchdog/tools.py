@@ -16,23 +16,23 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage_store import resolve_canonical_member_target
 from forersi.config import AgentConfig, WorkflowConfig
-from forersi.workflow_runtimes import task_state
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.inflight_pulse import read_agent_state_rows
-from forersi.workflow_runtimes.lead_checker_workflow import (
+from forersi.workflow_runtimes.exploration_pool import task_state
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import (
     LeadCheckerPoolWorkflow,
     steer_lead_member_tool,
     submit_lead_checker_task,
 )
-from forersi.workflow_runtimes.loader import load_workflow_class
-from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
-from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
-from forersi.workflow_runtimes.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     BaseCoordinatorAgent,
     SubmissionFileInput,
     TaskSubmissionInput,
 )
-from forersi.workflow_runtimes.turn1_briefing import Turn1Briefing
+from forersi.workflow_runtimes.handoffs.briefing import Turn1Briefing
+from forersi.workflow_runtimes.loader import load_workflow_class
+from forersi.workflow_runtimes.monitoring.activity_pulse import read_agent_state_rows
+from forersi.workflow_runtimes.monitoring.session_monitor import filter_non_report_primary_paths
+from forersi.workflow_runtimes.state_graph import ExpectedToolCalls
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
@@ -81,7 +81,7 @@ class WatchdogDecision(BaseModel):
         min_length=1,
         description=(
             "Firsthand on-disk files read on this turn (complete workspace modules, raw `artifacts/` "
-            "and execution logs, `shared/` probes, and `workflows/principles/` guides)."
+            "and execution logs, `shared/` probes, and `workflow_runtimes/standards/` guides)."
         ),
     )
     summary: str = Field(
@@ -397,7 +397,7 @@ class AuditorAgent(BaseAgent):
         if not filter_non_report_primary_paths(decision.inspected_paths):
             raise ToolError(
                 "`inspected_paths` must include at least one first-hand primary file (workspace source, "
-                "raw `artifacts/` output/log, `shared/` requirements/probe, or `workflows/principles/` guide), "
+                "raw `artifacts/` output/log, `shared/` requirements/probe, or `workflow_runtimes/standards/` guide), "
                 "never derived `record.md` or `report.md` summaries alone."
             )
 

@@ -20,8 +20,9 @@ from stat import S_ISREG
 
 from pydantic import ValidationError
 
+from forersi.sessions.location import rebase_workspace_path_string
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentMetricResult,
     StageEvaluationRecord,
@@ -38,7 +39,6 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     progress_markdown,
     record_markdown,
 )
-from forersi.workflow_runtimes.session_location import rebase_workspace_path_string
 
 __all__ = [
     "ADDITIVE_EXPLORATION_COLUMNS",

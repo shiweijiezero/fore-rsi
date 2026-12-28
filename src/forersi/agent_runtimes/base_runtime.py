@@ -76,6 +76,7 @@ from forersi.agent_runtimes.tool_mcp import (
     create_tool_mcp,
 )
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
+from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV
 from forersi.utils.paths import prune_covered_directories
 from forersi.utils.terminal import (
     PaneLocation,
@@ -86,8 +87,7 @@ from forersi.utils.terminal import (
     run_terminal,
     terminal_executable,
 )
-from forersi.workflow_runtimes.session_location import CONTEXT_SCOPE_ROOT_ENV
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 type MessageDeliveryMode = Literal["queue", "steer"]
 

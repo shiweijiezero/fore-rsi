@@ -42,18 +42,23 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_seconds,
     summarize_execution_efficiency,
 )
-from forersi.workflow_runtimes.knowledge_store import KnowledgeEntry, KnowledgeStore
-from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
-from forersi.workflow_runtimes.quota_recovery import (
+from forersi.workflow_runtimes.exploration_pool.task import TaskBudgets
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    ReferenceLandmark,
+    read_reference_landmarks,
+)
+from forersi.workflow_runtimes.handoffs.quota_recovery import (
     AUTH_STOP_KEYWORDS,
     ROLLING_QUOTA_KEYWORDS,
     is_controlled_operator_stop_reason,
     is_parent_controlled_sidecar_stop_reason,
     parse_quota_stop_actor_and_model,
 )
-from forersi.workflow_runtimes.task import TaskBudgets
-from forersi.workflow_runtimes.task_state import ReferenceLandmark, read_reference_landmarks
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.knowledge.store import KnowledgeEntry, KnowledgeStore
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    resolve_effective_session_budget_and_usage,
+)
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 
 from . import (
     BASELINE_ID,

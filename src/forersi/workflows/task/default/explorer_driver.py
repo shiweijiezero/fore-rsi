@@ -26,7 +26,11 @@ from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import ModelSettings, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.metrics import (
+    format_node_expectation_reconciliation,
+    format_recorded_measurement_comparisons,
+)
+from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
 )
@@ -42,33 +46,18 @@ from forersi.workflow_runtimes.exploration_pool import (
     measure_self_retire_escalation,
     summarize_evaluation_turnaround_telemetry,
 )
-from forersi.workflow_runtimes.metric_comparisons import (
-    format_node_expectation_reconciliation,
-    format_recorded_measurement_comparisons,
-)
-from forersi.workflow_runtimes.session_monitor import (
-    count_settled_candidates_behind_external_reference,
-    read_active_explorer_slot_count,
-)
-from forersi.workflow_runtimes.shared_docs import (
-    CODEBASE_HOTSPOTS_FILENAME,
-    extract_target_profile_top_bottleneck,
-    probe_network_reachability,
-)
-from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     operator_intent_digest,
     operator_intent_file_path,
 )
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_IMPASSE_RESTUDY_STREAK,
     TaskStop,
     read_no_external_benchmarks_confirmed,
     read_reference_landmarks,
     record_checker_falsified_landmarks,
 )
-from forersi.workflow_runtimes.telemetry_header import extract_dead_end_triples
-from forersi.workflow_runtimes.turn1_briefing import (
+from forersi.workflow_runtimes.handoffs.briefing import (
     DeadEndAutopsy,
     KickDirective,
     Turn1Briefing,
@@ -82,7 +71,8 @@ from forersi.workflow_runtimes.turn1_briefing import (
     prepare_quota_failover_successor,
     retire_agent_onto_successor_seat,
 )
-from forersi.workflow_runtimes.turn_errors import (
+from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
+from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
@@ -93,14 +83,25 @@ from forersi.workflow_runtimes.turn_errors import (
     is_conversation_local_turn_fault,
     isolate_local_worker_fault,
 )
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
-from forersi.workflow_runtimes.workspace_change_ledger import collect_workspace_numstat_lines
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    CODEBASE_HOTSPOTS_FILENAME,
+    extract_target_profile_top_bottleneck,
+    probe_network_reachability,
+)
+from forersi.workflow_runtimes.monitoring.session_monitor import (
+    count_settled_candidates_behind_external_reference,
+    read_active_explorer_slot_count,
+)
+from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.monitoring.status_header import extract_dead_end_triples
+from forersi.workflow_runtimes.standards import resolve_principle_paths
+from forersi.workflow_runtimes.workspaces.change_summary import collect_workspace_numstat_lines
+from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     is_populated_checkout_directory,
     remove_provisioned_workspace,
 )
-from forersi.workflow_runtimes.workspace_reclamation import (
+from forersi.workflow_runtimes.workspaces.reclamation import (
     archive_pool_item_workspace,
     provision_workspace_from_parent,
     reclaim_retired_workspaces,
@@ -108,7 +109,6 @@ from forersi.workflow_runtimes.workspace_reclamation import (
     resolve_parent_checkout_source,
     unregister_active_switch_temp_path,
 )
-from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.sidecar.checker.checker import (
     PublicationCandidateSpec,
 )

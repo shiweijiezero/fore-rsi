@@ -45,12 +45,33 @@ from forersi.workflow_runtimes.exploration_pool import (
     is_zero_hardware_local_retirement,
     measure_self_retire_escalation,
 )
-from forersi.workflow_runtimes.quota_recovery import (
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
+    operator_intent_file_path,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    read_reference_landmarks,
+    read_task_stop,
+)
+from forersi.workflow_runtimes.handoffs.briefing import (
+    TURN1_DISK_VERIFICATION_CONTRACT,
+    DeadEndAutopsy,
+    KickDirective,
+    Turn1Briefing,
+    VerifiedFact,
+    read_kick_respawn_counts,
+)
+from forersi.workflow_runtimes.handoffs.quota_recovery import (
     detached_recovery_process_env,
     effective_quota_auto_resume_enabled,
 )
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_monitor import (
+from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
+from forersi.workflow_runtimes.handoffs.turn_errors import (
+    AgentKickedTurnError,
+    AgentQuotaExhaustedError,
+    AgentStepSubmissionError,
+    is_closed_runtime_turn_race,
+)
+from forersi.workflow_runtimes.monitoring.session_monitor import (
     SessionSnapshot,
     build_monitored_session_context,
     count_settled_candidates_behind_external_reference,
@@ -60,34 +81,12 @@ from forersi.workflow_runtimes.session_monitor import (
     read_active_explorer_slot_count,
     resolve_monitored_session_target,
 )
-from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
-from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
-from forersi.workflow_runtimes.task_pool_workflow import (
-    operator_intent_file_path,
-)
-from forersi.workflow_runtimes.task_state import (
-    read_reference_landmarks,
-    read_task_stop,
-)
-from forersi.workflow_runtimes.telemetry_header import build_zero_prose_telemetry_header
-from forersi.workflow_runtimes.turn1_briefing import (
-    TURN1_DISK_VERIFICATION_CONTRACT,
-    DeadEndAutopsy,
-    KickDirective,
-    Turn1Briefing,
-    VerifiedFact,
-    read_kick_respawn_counts,
-)
-from forersi.workflow_runtimes.turn_errors import (
-    AgentKickedTurnError,
-    AgentQuotaExhaustedError,
-    AgentStepSubmissionError,
-    is_closed_runtime_turn_race,
-)
+from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.monitoring.status_header import build_status_header
+from forersi.workflow_runtimes.standards import resolve_principle_paths
+from forersi.workflow_runtimes.state_graph import ExpectedToolCalls, StateGraph, StepSpec
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
-from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.rsi.change_ledger import compute_directory_overlay_ledger
 
 from .checkpoint import MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
@@ -448,7 +447,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         ]
         inner_header = (
             await asyncio.to_thread(
-                build_zero_prose_telemetry_header,
+                build_status_header,
                 inner_dir,
                 pulses=pulses,
                 wake_reasons=wake_reasons,
@@ -1041,13 +1040,13 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         kind="kick",
                         attribution_categories=("stochastic_worker_drift",),
                         clarified_stage_goal=(
-                            "Re-read `workflows/principles/` and `docs/code-style.md` plus inner "
+                            "Re-read `workflow_runtimes/standards/` and `docs/code-style.md` plus inner "
                             "`shared/target_profile.md`, `knowledge/`, candidate business source "
                             "files, and raw `artifacts/` in full from a blank sheet, and author a "
                             "minimal, task-agnostic delta-only workflow overlay."
                         ),
                         applicable_principles=(
-                            "Never inspect `git diff` hunks alone: read complete inner candidate source modules, `shared/target_profile.md`, `knowledge/`, and raw training/experiment `artifacts/` plus complete target workflow `.py` files, upstream/downstream runtime call chains, full rendered `.j2` prompt cross-sections outside `git diff`, and `workflows/principles/` + `docs/code-style.md` in full; never judge from diff snippets, `record.md`, `watchdog` digests, or runtime status counters.",
+                            "Never inspect `git diff` hunks alone: read complete inner candidate source modules, `shared/target_profile.md`, `knowledge/`, and raw training/experiment `artifacts/` plus complete target workflow `.py` files, upstream/downstream runtime call chains, full rendered `.j2` prompt cross-sections outside `git diff`, and `workflow_runtimes/standards/` + `docs/code-style.md` in full; never judge from diff snippets, `record.md`, `watchdog` digests, or runtime status counters.",
                             "Anchor workflow edits on real progress per unit time and compute cost: stand on strongest external floors, verify real behavior distributions, and drive full training convergence to target while upholding code/doc style standards.",
                             "Store only delta files in candidate overlays while subtracting superseded prose in the same edit, with zero hardcoded task answers or trivial plumbing micromanagement.",
                         ),
@@ -1120,7 +1119,7 @@ async def run_blind_rsi_checker(
 
     inner_dir = resolve_active_inner_dir(workflow)
     inner_header = (
-        await asyncio.to_thread(build_zero_prose_telemetry_header, inner_dir)
+        await asyncio.to_thread(build_status_header, inner_dir)
         if inner_dir is not None
         else "No active inner task session is present on disk yet."
     )
@@ -1868,7 +1867,7 @@ def evaluate_inner_process_imbalance_wakeups(
     if not isinstance(rec, Mapping) or rec.get("state") != WorkflowState.RUNNING.value:
         return []
 
-    from forersi.workflow_runtimes.telemetry_header import collect_session_telemetry_metrics
+    from forersi.workflow_runtimes.monitoring.status_header import collect_session_telemetry_metrics
 
     try:
         metrics = collect_session_telemetry_metrics(inner_dir)
@@ -2177,7 +2176,7 @@ def build_supervisor_observe_briefing(
         ),
         applicable_principles=(
             "Never inspect `git diff` hunks alone: read complete inner `shared/target_profile.md`, `knowledge/`, `shared/reference_landmarks.json`, complete candidate business source modules, and raw experiment/training `artifacts/` directly, plus complete target workflow `.py` files, upstream/downstream runtime call chains, and full rendered `.j2` prompts outside `git diff`.",
-            "Re-read `workflows/principles/` and `docs/code-style.md` in full at stage transitions and post-compaction recovery, citing concrete primary evidence in diagnoses and handoffs.",
+            "Re-read `workflow_runtimes/standards/` and `docs/code-style.md` in full at stage transitions and post-compaction recovery, citing concrete primary evidence in diagnoses and handoffs.",
             "Keep workflow overlays minimal, task-agnostic, and delta-only, targeting exploration guidance, behavioral probes, training convergence to target, and blind-review mechanisms.",
         ),
         verified_code_and_env_facts=tuple(facts),
@@ -2225,7 +2224,7 @@ def append_rsi_working_register(
         ),
         f"- Wake reasons: {list(wake_reasons)}",
         f"- Active/observing workflow candidate: `{cand_id or 'none'}`",
-        "- Full-source & raw-artifact discipline (never inspect `git diff` hunks alone): re-read `workflows/principles/` and `docs/code-style.md` in full at stage transitions and post-compaction recovery alongside complete inner `shared/target_profile.md` and `knowledge/`, complete candidate business source files, raw training/experiment `artifacts/`, complete target workflow `.py` modules + runtime call chains, and full rendered `.j2` prompts outside `git diff`.",
+        "- Full-source & raw-artifact discipline (never inspect `git diff` hunks alone): re-read `workflow_runtimes/standards/` and `docs/code-style.md` in full at stage transitions and post-compaction recovery alongside complete inner `shared/target_profile.md` and `knowledge/`, complete candidate business source files, raw training/experiment `artifacts/`, complete target workflow `.py` modules + runtime call chains, and full rendered `.j2` prompts outside `git diff`.",
     ]
     if first_lap_summary is not None:
         rsi_dyn_rows.append(

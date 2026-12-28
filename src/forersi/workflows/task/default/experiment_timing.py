@@ -32,18 +32,18 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from forersi.reporting import BASELINE_ID
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.report import (
     ExecutionMode,
     ExperimentMetricResult,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.task import project_wall_epoch_to_active_clock
+from forersi.workflow_runtimes.exploration_pool.task import project_wall_epoch_to_active_clock
 
 from .checkpoint import is_canonical_evaluation_mode
 from .state_machine import ActiveExperimentLease, CompletedUnreportedRun
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.experiment_report import ExperimentReportSubmission
+    from forersi.workflow_runtimes.evaluation.report import ExperimentReportSubmission
 
     from .checkpoint import EvaluationMode
     from .experimenter_driver import ExperimentLeaseTable

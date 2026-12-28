@@ -32,16 +32,16 @@ from forersi.reporting import (
     group_measurements,
     improvement_percent,
 )
+from forersi.sessions.location import (
+    resolve_remote_ssh_mirror,
+    session_logical_name,
+)
 from forersi.sessions.remote_responder import (
     REMOTE_HOST_RESOURCES_RELATIVE_PATH,
     sample_host_resources,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.session_location import (
-    resolve_remote_ssh_mirror,
-    session_logical_name,
-)
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     REFERENCE_LANDMARKS_FILENAME,
     read_reference_landmarks,
 )
@@ -55,7 +55,7 @@ from .node_timing import (
 from .subworkflow_sessions import (
     extract_managed_checkpoint_refs,
     file_stat_signature,
-    read_json_file_dict,
+    read_json_object,
     resolve_session_ref_dir,
 )
 
@@ -287,7 +287,7 @@ def read_resource_telemetry(
 
     if remote_ssh_target is not None:
         host = _parse_host_resource_snapshot(
-            read_json_file_dict(remote_mirror_root / REMOTE_HOST_RESOURCES_RELATIVE_PATH) or {},
+            read_json_object(remote_mirror_root / REMOTE_HOST_RESOURCES_RELATIVE_PATH) or {},
             remote_ssh_target=remote_ssh_target,
         )
     else:
@@ -321,7 +321,7 @@ def read_resource_telemetry(
 def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse | None:
     """Return a cached live snapshot of an outer RSI session's active inner experiment session."""
     session_root = session_directory.resolve()
-    outer_ckpt = read_json_file_dict(
+    outer_ckpt = read_json_object(
         session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
     )
     if not outer_ckpt:
@@ -602,7 +602,7 @@ def resolve_compute_owner_directory(
     ckpt = (
         outer_ckpt
         if outer_ckpt is not None
-        else read_json_file_dict(
+        else read_json_object(
             session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
         )
     )
@@ -664,7 +664,7 @@ def read_revision_resource_pools(
 
 def extract_revision_units_and_deploy(rev_path: Path) -> tuple[dict[str, str], str]:
     """Parse `experiment_resources.units` and a 1-line `deployment_resources` summary from `rev_path`."""
-    raw = read_json_file_dict(rev_path)
+    raw = read_json_object(rev_path)
     if not raw:
         return {}, ""
     sub = raw.get("task_submission")
@@ -720,8 +720,8 @@ def read_active_unit_leases(
     """Return `(leased_by_unit_id, unmapped_item_owner_leases)` for currently running experiments."""
     leased_by_unit: dict[str, tuple[str, str]] = {}
     unmapped: list[tuple[str, str]] = []
-    states = read_json_file_dict(target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json")
-    ckpt = read_json_file_dict(
+    states = read_json_object(target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json")
+    ckpt = read_json_object(
         target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
     )
     active_leases = extract_active_leases_from_snapshots(states, ckpt)

@@ -24,8 +24,8 @@ from forersi.agent_runtimes.ephemeral import (
     run_headless_cli,
 )
 from forersi.agent_runtimes.pricing import float_field, int_field
+from forersi.sessions.location import is_isolated_session_cwd
 from forersi.sessions.manager import immediate_sqlite_transaction
-from forersi.workflow_runtimes.session_location import is_isolated_session_cwd
 
 from .auth_gate import (
     AGY_AUTH_WAIT_TIMEOUT_SECONDS,

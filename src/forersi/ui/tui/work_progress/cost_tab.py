@@ -31,7 +31,7 @@ from forersi.agent_runtimes.usage import (
     session_overhead_usage,
 )
 from forersi.agent_runtimes.usage_store import localize_role_noun
-from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
+from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import format_minute_duration, format_seconds
 from forersi.workflow_runtimes.types import BASELINE_ID
 

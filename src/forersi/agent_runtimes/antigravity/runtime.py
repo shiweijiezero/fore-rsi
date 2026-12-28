@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from forersi.agent_runtimes.windows_job import WindowsProcessJob
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
+from forersi.sessions.location import is_isolated_session_cwd
 from forersi.utils.paths import (
     append_unique_lines,
     is_link_or_junction,
@@ -49,7 +50,6 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.utils.terminal import call_terminal_rpc_or_stdin, run_terminal
-from forersi.workflow_runtimes.session_location import is_isolated_session_cwd
 
 from .auth_gate import (
     can_open_agy_standby,

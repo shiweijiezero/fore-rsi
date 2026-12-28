@@ -15,11 +15,11 @@ from loguru import logger
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.subworkflows import (
     reclaim_disabled_subworkflow_if_empty,
     subworkflows_directory,
 )
-from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
 
 from .tools import AuditorAgent
 from .workflow import SidecarWatchdogWorkflow
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from forersi.agent_runtimes.tool_mcp import AgentTool
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-    from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
+    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
 
 __all__ = [
     "ATTACHED_WATCHDOG_SIDECAR_NAME",

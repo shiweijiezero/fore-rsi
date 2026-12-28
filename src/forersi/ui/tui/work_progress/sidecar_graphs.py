@@ -49,8 +49,15 @@ from forersi.reporting import (
     comparison_baseline,
     group_measurements,
 )
+from forersi.sessions.location import read_session_workflow_record
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.knowledge_store import (
+from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, read_task_stop
+from forersi.workflow_runtimes.handoffs.roster import (
+    read_saved_role_quota_caps,
+    reconcile_checkpoint_seat_rosters,
+)
+from forersi.workflow_runtimes.knowledge.shared_docs import count_cached_corpus_entries
+from forersi.workflow_runtimes.knowledge.store import (
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
     KnowledgeEntry,
@@ -58,15 +65,8 @@ from forersi.workflow_runtimes.knowledge_store import (
     parse_knowledge_markdown,
     resolve_session_knowledge_directory,
 )
-from forersi.workflow_runtimes.seat_roster import (
-    read_saved_role_quota_caps,
-    reconcile_checkpoint_seat_rosters,
-)
-from forersi.workflow_runtimes.session_location import read_session_workflow_record
-from forersi.workflow_runtimes.shared_docs import count_cached_corpus_entries
+from forersi.workflow_runtimes.monitoring.status_header import resolve_cache_subdirs
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
-from forersi.workflow_runtimes.task_state import TASK_DIR_NAME, read_task_stop
-from forersi.workflow_runtimes.telemetry_header import resolve_cache_subdirs
 
 from .i18n import (
     COLOR_AMBER,
@@ -78,7 +78,7 @@ from .i18n import (
     clean_model_label,
     translate,
 )
-from .subworkflow_sessions import file_stat_signature, read_json_file_dict, resolve_session_ref_dir
+from .subworkflow_sessions import file_stat_signature, read_json_object, resolve_session_ref_dir
 
 __all__ = [
     "CheckerVerdictNode",
@@ -408,10 +408,10 @@ def read_companion_sidecar_bundle(
             continue
         family, _ = classified
         sub_name = sub_dir.name
-        ckpt = read_json_file_dict(
+        ckpt = read_json_object(
             sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
         )
-        states = read_json_file_dict(
+        states = read_json_object(
             sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
         )
         raw_mem_entries: list[Mapping[str, Any]] = [
@@ -439,7 +439,7 @@ def read_companion_sidecar_bundle(
             if isinstance(ckpt, Mapping)
             else (set(), set())
         )
-        parent_states = read_json_file_dict(
+        parent_states = read_json_object(
             resolved_parent / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
         )
         parent_any_live = any(
@@ -989,7 +989,7 @@ class SidecarGraphPollCache:
         is_zh = language == "zh"
         is_attached = resolve_enclosing_parent_session_dir(session_directory.resolve()) is not None
         durations_by_item, _ = _read_checker_durations(session_directory)
-        states = read_json_file_dict(
+        states = read_json_object(
             session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
         )
         live_reviewing_by_item: dict[str, tuple[str, str]] = {}
@@ -1395,7 +1395,7 @@ class SidecarGraphPollCache:
         exploring_n = sum(1 for it in target_items if it.status == "exploring")
 
         target_states = (
-            read_json_file_dict(target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json")
+            read_json_object(target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json")
             if target_dir is not None
             else None
         )
@@ -1791,7 +1791,7 @@ def _resolve_companion_knowledge_agent(target_dir: Path | None) -> str:
     if target_dir is None:
         return "knowledge-1"
     kb_sub = target_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / "sidecar-knowledge-live"
-    ckpt = read_json_file_dict(
+    ckpt = read_json_object(
         kb_sub / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
     )
     if isinstance(ckpt, Mapping):
@@ -1799,7 +1799,7 @@ def _resolve_companion_knowledge_agent(target_dir: Path | None) -> str:
         if raw_kn:
             _, bare_kn = split_member_reference(raw_kn)
             return bare_kn or raw_kn
-    states = read_json_file_dict(kb_sub / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json")
+    states = read_json_object(kb_sub / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json")
     if isinstance(states, Mapping) and isinstance(m_list := states.get("members"), list):
         best_ag = ""
         best_rank = (-1, -1)
@@ -1975,7 +1975,7 @@ def _resolve_watchdog_reflection_interval(
         if isinstance(override, int):
             return max(0, override)
     for owner in (policy_session_dir, watchdog_session_dir):
-        parent_ckpt = read_json_file_dict(
+        parent_ckpt = read_json_object(
             owner / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
         )
         if isinstance(parent_ckpt, Mapping) and isinstance(
@@ -1989,7 +1989,7 @@ def _resolve_watchdog_reflection_interval(
             latest_rev = cand
             rev_num += 1
         if latest_rev is not None:
-            payload = read_json_file_dict(latest_rev)
+            payload = read_json_object(latest_rev)
             if isinstance(payload, Mapping) and isinstance(
                 constraints := payload.get("constraints"), Mapping
             ):

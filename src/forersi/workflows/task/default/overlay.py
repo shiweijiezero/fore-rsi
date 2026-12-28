@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from jinja2 import meta as jinja_meta
 from jinja2 import nodes as jinja_nodes
 
+from forersi.sessions.snapshots import snapshot_active_workflow_overlay
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import (
     build_prompt_environment,
@@ -35,17 +36,16 @@ from forersi.utils.prompt_renderer import (
 )
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-from forersi.workflow_runtimes.knowledge import (
+from forersi.workflow_runtimes.knowledge.resolver import (
     ResolvedKnowledge,
     resolve_knowledge_specs,
 )
-from forersi.workflow_runtimes.knowledge_store import (
+from forersi.workflow_runtimes.knowledge.skills import ResolvedSkill, resolve_skill_specs
+from forersi.workflow_runtimes.knowledge.store import (
     KNOWLEDGE_DIR_NAME,
     validate_knowledge_tree,
 )
 from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
-from forersi.workflow_runtimes.session_snapshots import snapshot_active_workflow_overlay
-from forersi.workflow_runtimes.skills import ResolvedSkill, resolve_skill_specs
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.checker import PROMPTS_DIR as SIDECAR_CHECKER_PROMPTS_DIR
 from forersi.workflows.sidecar.knowledge.live import (

@@ -31,8 +31,13 @@ from pathlib import Path
 from typing import BinaryIO, Literal, cast
 
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import try_lock_file_nonblocking, unlock_file, write_private_text
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.utils.paths import (
+    read_text_optional,
+    try_lock_file_nonblocking,
+    unlock_file,
+    write_private_text,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
     CLAUDE_SECRET_ENV_KEYS,
@@ -695,7 +700,7 @@ def materialize_session_key_home(
             write_private_text(config_toml, 'cli_auth_credentials_store = "file"\n')
         auth_file = slot_dir / "auth.json"
         desired_auth = json.dumps({"OPENAI_API_KEY": entry.secret}, indent=2) + "\n"
-        if not auth_file.is_file() or _read_text_safe(auth_file) != desired_auth:
+        if (read_text_optional(auth_file) or "") != desired_auth:
             write_private_text(auth_file, desired_auth)
         return slot_dir
 
@@ -720,7 +725,7 @@ def materialize_session_key_home(
             )
             + "\n"
         )
-        if not auth_file.is_file() or _read_text_safe(auth_file) != desired_auth:
+        if (read_text_optional(auth_file) or "") != desired_auth:
             write_private_text(auth_file, desired_auth)
         return slot_dir
 
@@ -1224,10 +1229,3 @@ def _ensure_private_permissions(path: Path) -> None:
         with suppress(OSError):
             if (path.stat().st_mode & 0o777) != 0o600:
                 os.chmod(path, 0o600)
-
-
-def _read_text_safe(path: Path) -> str:
-    """Read UTF-8 text from `path`, returning `''` on OS/decode errors."""
-    with suppress(OSError, UnicodeError):
-        return path.read_text(encoding="utf-8")
-    return ""

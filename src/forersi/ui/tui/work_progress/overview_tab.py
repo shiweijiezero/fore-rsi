@@ -33,7 +33,7 @@ from forersi.reporting.chart_layout import (
     resolve_effective_y_mode,
     supported_chart_y_modes,
 )
-from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
+from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import format_minute_duration
 
 from .charts_view import CHART_Y_MODE_OPTIONS

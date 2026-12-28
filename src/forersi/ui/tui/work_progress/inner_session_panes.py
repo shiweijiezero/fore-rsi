@@ -29,6 +29,7 @@ from forersi.agent_runtimes.saved_transcript import (
     workgroup_order,
 )
 from forersi.config import UiLanguage, WorkflowConfig
+from forersi.sessions.location import read_session_workflow_record
 from forersi.ui.tui.coordinator_attach import (
     build_coordinator_attach_command,
     query_outer_pane_views,
@@ -43,11 +44,10 @@ from forersi.utils.terminal import (
     remove_terminal_pane,
     subscribe_terminal_events,
 )
-from forersi.workflow_runtimes.seat_roster import (
+from forersi.workflow_runtimes.handoffs.roster import (
     read_saved_role_quota_caps,
     resolve_external_session_member_roster,
 )
-from forersi.workflow_runtimes.session_location import read_session_workflow_record
 
 from .subworkflow_sessions import (
     InnerSessionSummary,

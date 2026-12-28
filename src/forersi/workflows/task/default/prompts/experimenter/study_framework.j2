@@ -13,6 +13,22 @@ The 0-token deterministic evaluation runner paused after hitting an infrastructu
 Diagnose the root cause across execution hosts and `{{ shared_directory }}/`: repair any broken harness script or `cleanup_command` atomically (`mv` inside `{{ shared_directory }}/`), smoke-test in seconds, update `{{ runbook_path }}`, explain the root cause plainly in visible prose, and call `complete_environment_study` (`evaluation_contract={...}` to re-seal and resume 0-token affinity waves, or `clear_evaluation_contract=true` for interactive `Experimenter` orchestration).
 {% elif mode == "inbox_request" %}
 Handle any host, dependency, or shared-harness request in the inbox notes above without disturbing active runs{% if allocations is defined and allocations %} ({{ allocations | human_runs }}){% endif %}: apply additive user-space installs and atomic temp-file + `mv` updates in `{{ shared_directory }}/` (calling `register_evaluation_contract` if command flags, ladder `rungs`, or `readonly_paths` changed), smoke-verify, update `{{ runbook_path }}`, and reply 1-to-1 via `send_team_message(scope="member")` if requested (leaving queued evaluations for your next measurement turn).
+{% elif mode == "proactive_frontier_infra" %}
+Bounded `AWAIT_QUEUE` idle window (pass #{{ proactive_infra_turn_index | default(1) }} on frontier `#{{ frontier_exploration_id }}`: `{{ frontier_item.name }}`, read-only checkout `{{ frontier_workspace_path }}`, raw `artifacts/` `{{ frontier_artifacts_directory }}`{% if free_units is defined %}; free units: {{ free_units | human_list(empty="none", code=true) }}{% endif %}{% if allocations is defined and allocations %}; active leases: {{ allocations | human_runs }}{% endif %}{% if comparison_catalog %}; scores: {{ comparison_catalog | human_catalog }}{% endif %}); yield hardware locks in `<1.5s` if a newly queued candidate preempts this turn.
+{% if idle_efficiency_brief is defined and idle_efficiency_brief %}
+Turnaround & diagnostic telemetry:
+{% for line in idle_efficiency_brief %}- {{ line }}
+{% endfor %}{% endif %}{% if objective_infra_gaps is defined and objective_infra_gaps %}
+Missing or stale frontier infrastructure on disk:
+{% for gap in objective_infra_gaps %}- {{ gap }}
+{% endfor %}{% endif %}
+Step 1 (Turnaround diagnosis): inspect where wall-clock time goes (`startup_load_seconds` vs `active_eval_seconds`, `EvaluationLadder` `t_screen / t_full` funnel calibration, and whether bottleneck diagnostics match `#{{ frontier_exploration_id }}`).
+Step 2 (Close highest-leverage gap on disk):
+{% block proactive_frontier_infra_steps %}1. Record aligned `#0` `status="reference"` baselines (`record_baseline_reference_measurements`) for every active fast-screen condition, and pre-cache reusable inputs or parity fixtures for `#{{ frontier_exploration_id }}` under `{{ shared_directory }}/` or `{{ shared_cache.root.resolve() }}`.
+2. Run mounted profiling/diagnostic `SKILL.md` playbooks against `#{{ frontier_exploration_id }}` so fresh hotspot breakdowns (such as `{{ shared_directory }}/findings.json`) and `<5s` component replay fixtures land on disk.
+3. Atomically (`mv`) upgrade and smoke-verify the highest-leverage `{{ shared_directory }}/` funnel improvement (off-lease pre-checks, warm-environment or hot-reload reuse across queue lulls, or sharper progressive/scoped `EvaluationLadder` rungs) and update `{{ runbook_path }}`.{% endblock %}
+
+Explain your turnaround diagnosis and verified `{{ shared_directory }}/` updates plainly in visible prose, then call `complete_environment_study` (`infra_ready=false` if applicable frontier diagnostics/baselines remain open, `infra_ready=true` once complete for `#{{ frontier_exploration_id }}`).
 {% else %}{% if refresh_existing | default(false) %}Inherited `--reference` toolkit at `{{ runbook_path }}` and `{{ shared_directory }}/`: clear stale prior-session paths/locks (keeping `--reference` directories read-only) and smoke-verify all-host parity in seconds without re-running full baseline sweeps.
 
 {% endif %}Initial environment bring-up for `{{ runbook_path }}` (task requirements: `{{ operator_intent_path }}`{% if resource_units is defined and resource_units %}; declared `experiment_resources.units`: {{ resource_units | human_kv }}{% endif %}):

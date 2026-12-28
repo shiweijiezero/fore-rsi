@@ -18,11 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forersi.workflow_runtimes.exploration_pool.models import (
-    ACTIVE_EXPLORATION_STATUSES,
-    ExplorationItem,
-)
-from forersi.workflow_runtimes.metric_comparisons import (
+from forersi.workflow_runtimes.evaluation.metrics import (
     BASELINE_ID,
     ComparisonKey,
     Observation,
@@ -34,14 +30,18 @@ from forersi.workflow_runtimes.metric_comparisons import (
     group_measurements,
     improvement_percent,
 )
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.models import (
+    ACTIVE_EXPLORATION_STATUSES,
+    ExplorationItem,
+)
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
 )
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.pool import ExplorationPool
-    from forersi.workflow_runtimes.task_state import ReferenceLandmark
+    from forersi.workflow_runtimes.exploration_pool.task_state import ReferenceLandmark
 
 __all__ = [
     "MAX_INFLIGHT_SYNTHESIS_NODES",

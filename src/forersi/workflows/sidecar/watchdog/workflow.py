@@ -19,35 +19,11 @@ from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.evaluation.metrics import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
-from forersi.workflow_runtimes.knowledge import (
-    SnapshottedKnowledge,
-    load_snapshotted_session_knowledge,
-    session_knowledge_snapshots_root,
-)
-from forersi.workflow_runtimes.knowledge_store import (
-    KnowledgeStore,
-    list_knowledge_companion_files,
-)
-from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
-from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
-from forersi.workflow_runtimes.session_monitor import (
-    SessionMonitor,
-    collect_target_accessible_directories,
-    resolve_monitored_session_target,
-)
-from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.skills import (
-    SnapshottedSkill,
-    load_snapshotted_session_skills,
-)
-from forersi.workflow_runtimes.subworkflows import (
-    publish_attached_sidecar_submission,
-    resolve_session_sibling_root,
-    resolve_sidecar_target_session_dir,
-)
-from forersi.workflow_runtimes.task_pool_workflow import operator_intent_file_path
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
     ExplorationCadencePolicy,
     is_cadence_override_superseded,
@@ -57,7 +33,31 @@ from forersi.workflow_runtimes.task_state import (
     read_task_revision_by_number,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.working_register import build_operator_intent_pointer_lines
+from forersi.workflow_runtimes.handoffs.register import build_operator_intent_pointer_lines
+from forersi.workflow_runtimes.knowledge.resolver import (
+    SnapshottedKnowledge,
+    load_snapshotted_session_knowledge,
+    session_knowledge_snapshots_root,
+)
+from forersi.workflow_runtimes.knowledge.skills import (
+    SnapshottedSkill,
+    load_snapshotted_session_skills,
+)
+from forersi.workflow_runtimes.knowledge.store import (
+    KnowledgeStore,
+    list_knowledge_companion_files,
+)
+from forersi.workflow_runtimes.monitoring.session_monitor import (
+    SessionMonitor,
+    collect_target_accessible_directories,
+    resolve_monitored_session_target,
+)
+from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.subworkflows import (
+    publish_attached_sidecar_submission,
+    resolve_session_sibling_root,
+    resolve_sidecar_target_session_dir,
+)
 
 from . import PROMPTS_DIR
 from .checkpoint import (

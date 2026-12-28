@@ -333,7 +333,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if self.agent_config.effort is not None:
             options.extend(["--effort", self.agent_config.effort])
         if self.skill_directories:
-            from forersi.workflow_runtimes.skills import ensure_claude_skill_plugin_dir
+            from forersi.workflow_runtimes.knowledge.skills import ensure_claude_skill_plugin_dir
 
             skill_plugin_dir = ensure_claude_skill_plugin_dir(self.skill_directories)
             if skill_plugin_dir is not None:
@@ -1361,7 +1361,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             disallowed.extend(["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"])
         skill_plugin_dir: Path | None = None
         if not read_only and skill_directories:
-            from forersi.workflow_runtimes.skills import ensure_claude_skill_plugin_dir
+            from forersi.workflow_runtimes.knowledge.skills import ensure_claude_skill_plugin_dir
 
             skill_plugin_dir = ensure_claude_skill_plugin_dir(skill_directories)
         extra_candidates = (

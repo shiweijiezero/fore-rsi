@@ -21,22 +21,23 @@ from pathlib import Path
 from typing import Any
 
 from forersi.config import WorkflowConfig
-from forersi.sessions.manager import resolve_session_storage
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.knowledge_store import (
-    KnowledgeStore,
-    resolve_session_knowledge_directory,
-)
-from forersi.workflow_runtimes.session_location import (
+from forersi.sessions.location import (
     match_session_workspace_node_id,
     read_session_workflow_record,
     resolve_sibling_or_subworkflow_session_dir,
+)
+from forersi.sessions.manager import resolve_session_storage
+from forersi.utils.paths import read_json_object
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
+from forersi.workflow_runtimes.knowledge.store import (
+    KnowledgeStore,
+    resolve_session_knowledge_directory,
 )
 from forersi.workflow_runtimes.subworkflows import (
     SubworkflowBinding,
     discover_session_subworkflows,
 )
-from forersi.workflow_runtimes.task_state import read_task_stop
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
@@ -47,7 +48,7 @@ __all__ = [
     "extract_managed_checkpoint_refs",
     "file_stat_signature",
     "format_inner_session_catalog_token",
-    "read_json_file_dict",
+    "read_json_object",
     "resolve_node_inner_sessions",
     "resolve_session_ref_dir",
     "summarize_inner_sessions",
@@ -452,17 +453,6 @@ def file_stat_signature(path: Path | None) -> tuple[int, int] | None:
     except OSError:
         return None
     return (stat_result.st_mtime_ns, stat_result.st_size)
-
-
-def read_json_file_dict(path: Path) -> dict[str, Any] | None:
-    """Read a JSON object from `path`, returning `None` on missing or invalid JSON."""
-    if not path.is_file():
-        return None
-    with suppress(OSError, UnicodeError, ValueError):
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(parsed, dict):
-            return parsed
-    return None
 
 
 # ----------------------------------------------------------------------

@@ -18,6 +18,7 @@ from forersi.agent_runtimes.usage import (
 )
 from forersi.utils.paths import write_private_text
 from forersi.utils.text import contains_cjk
+from forersi.workflow_runtimes.evaluation.metrics import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_RECORD_FILENAME,
@@ -31,21 +32,22 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_synthesis_cadence_summary,
     summarize_execution_efficiency,
 )
-from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
-from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
-from forersi.workflow_runtimes.oversight_spend import resolve_effective_session_budget_and_usage
-from forersi.workflow_runtimes.shared_docs import (
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    resolve_exploration_cadence_policy,
+)
+from forersi.workflow_runtimes.knowledge.shared_docs import (
     CODEBASE_HOTSPOTS_FILENAME,
     PER_ITEM_WRAPPER_RE,
     SHARED_DIR_NAME,
     SharedDocs,
     extract_target_profile_top_bottleneck,
 )
-from forersi.workflow_runtimes.task_state import (
-    resolve_exploration_cadence_policy,
+from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    resolve_effective_session_budget_and_usage,
 )
-from forersi.workflow_runtimes.telemetry_header import extract_dead_end_triples
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.monitoring.status_header import extract_dead_end_triples
+from forersi.workflow_runtimes.workspaces.provisioning import (
     is_imported_code_snapshot,
     is_populated_checkout_directory,
     is_screen_verified_lookahead,
@@ -1037,7 +1039,7 @@ def render_synthesis_reference_lines(
     unabsorbed_mature_nodes = [*unabsorbed.stepping_stones, *unabsorbed.orthogonal_mature]
     unabsorbed_reusable_retired = list(unabsorbed.reusable_retired)
     if pool is not None and unabsorbed_reusable_retired:
-        from forersi.workflow_runtimes.workspace_reclamation import resolve_parent_checkout_source
+        from forersi.workflow_runtimes.workspaces.reclamation import resolve_parent_checkout_source
 
         unabsorbed_reusable_retired = [
             it
@@ -1067,7 +1069,9 @@ def render_synthesis_reference_lines(
         if is_populated_checkout_directory(leaf.code_workspace_path):
             parts.append("代码可用" if is_zh else "live checkout")
         elif pool is not None and leaf.exploration_id is not None:
-            from forersi.workflow_runtimes.git_lineage import resolve_node_snapshot_ref
+            from forersi.workflow_runtimes.exploration_pool.git_lineage import (
+                resolve_node_snapshot_ref,
+            )
 
             if resolve_node_snapshot_ref(pool, leaf.exploration_id) is not None:
                 parts.append("Git 快照可重建" if is_zh else "git snapshot")

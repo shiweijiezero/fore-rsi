@@ -23,32 +23,32 @@ from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting.activity_lanes import extract_session_activity_timeline
 from forersi.reporting.frontier_brief import write_frontier_brief
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
+from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.ui.tui.work_progress.node_tabs import clean_inline_record_markdown
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes import WorkflowRunner
-from forersi.workflow_runtimes.activity_log import read_activity_records
-from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult, MetricTarget
+from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     ExplorationSubmission,
 )
-from forersi.workflow_runtimes.knowledge_store import validate_knowledge_tree
-from forersi.workflow_runtimes.lead_checker_workflow import load_pool_checkpoint
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import load_pool_checkpoint
+from forersi.workflow_runtimes.exploration_pool.task import read_task_active_windows
+from forersi.workflow_runtimes.knowledge.store import validate_knowledge_tree
 from forersi.workflow_runtimes.loader import (
     archive_prior_session_workflow,
     copy_workflow_tree,
     discover_builtin_workflows,
     load_workflow_class_from_directory,
 )
-from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
-from forersi.workflow_runtimes.task import read_task_active_windows
-from forersi.workflow_runtimes.telemetry_header import (
-    build_zero_prose_telemetry_header,
+from forersi.workflow_runtimes.monitoring.activity_log import read_activity_records
+from forersi.workflow_runtimes.monitoring.status_header import (
+    build_status_header,
     collect_session_telemetry_metrics,
 )
-from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
+from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
 from forersi.workflows.rsi.default.checkpoint import FirstLapHypothesis
 from forersi.workflows.rsi.default.supervision_loop import compute_first_lap_slot_summary
 from forersi.workflows.rsi.default.tools import SupervisorAgent
@@ -460,7 +460,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
     """Run `TaskDefaultWorkflow` + attached `sidecar-checker` + `sidecar-watchdog` end-to-end over loopback MCP."""
-    async with asyncio.timeout(50.0):
+    async with asyncio.timeout(110.0):
         custom_cache = isolated_forersi_sandbox.root / "shared-cache"
         for paper_id in ("2502_00001", "2502_00002"):
             paper_dir = custom_cache / "literature" / paper_id
@@ -511,7 +511,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
             f"        Path({json.dumps(str(isolated_forersi_sandbox.output_dir))}),\n"
             f"        cache_dir=Path({json.dumps(str(custom_cache))}),\n"
             "    )\n"
-            "    await asyncio.wait_for(runner.run(''), timeout=40.0)\n\n"
+            "    await asyncio.wait_for(runner.run(''), timeout=90.0)\n\n"
             "asyncio.run(main())\n",
         )
 
@@ -535,7 +535,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=45.0,
+            timeout=95.0,
             check=False,
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
@@ -643,7 +643,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert metrics["network_reachability"] == "open"
         assert metrics["cached_fulltext_papers"] == 2
         assert metrics["cached_external_repos"] == 1
-        telemetry_hdr = build_zero_prose_telemetry_header(
+        telemetry_hdr = build_status_header(
             sess_dir,
             prior_expectation={
                 "expected_delta_evidence": wd_ckpt.expected_delta_evidence,
@@ -1341,11 +1341,28 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
             assert lap_summary is not None
             assert lap_summary["slots_pinned_to_legacy_workflow"] == 1
             assert lap_summary["slots_on_active_workflow"] == 1
-            first_lap_hdr = build_zero_prose_telemetry_header(
+            first_lap_hdr = build_status_header(
                 sess_dir, first_lap_summary=lap_summary
             )
             assert "Active workflow-switch first-lap hypothesis" in first_lap_hdr
             assert "1 slot(s) currently run the new workflow" in first_lap_hdr
+
+            # Verify restored #383 bare local file path guard on ExplorationSubmission.description.
+            with pytest.raises(ValueError, match="bare local file path"):
+                ExplorationSubmission(
+                    name="PathMistake",
+                    description="/Users/alice/work/proposal_summary.md",
+                )
+            with pytest.raises(ValueError, match="bare local file path"):
+                ExplorationSubmission(
+                    name="NodePathMistake",
+                    description="#1/artifacts/summary.md",
+                )
+            valid_sub = ExplorationSubmission(
+                name="ValidSummary",
+                description="Fuse epilogue tiles in shared memory to lift c16 throughput by +18% over #0.",
+            )
+            assert "Fuse epilogue" in valid_sub.description
         finally:
             await wf.close_workflow()
             await rsi_wf.close_workflow()

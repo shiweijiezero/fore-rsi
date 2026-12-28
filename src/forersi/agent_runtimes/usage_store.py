@@ -38,9 +38,9 @@ from forersi.agent_runtimes.pricing import (
     int_field,
 )
 from forersi.config import WorkflowConfig
+from forersi.sessions.location import owns_native_harness_storage
 from forersi.utils.paths import replace_path
-from forersi.workflow_runtimes.session_location import owns_native_harness_storage
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 type LedgerRecordApplier = Callable[["IncrementalFileLedger", dict[str, object]], None]
 

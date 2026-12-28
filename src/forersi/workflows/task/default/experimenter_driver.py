@@ -12,7 +12,7 @@ import time
 from collections import deque
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -25,12 +25,17 @@ from forersi.reporting import (
     comparison_baseline,
     group_measurements,
 )
+from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import AllocationProfileTuple, ModelSettings
 from forersi.workflow_runtimes.base_agent import AgentState
-from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
-from forersi.workflow_runtimes.experiment_report import (
+from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
+from forersi.workflow_runtimes.evaluation.metrics import (
+    compute_ancestors_map,
+    format_declared_expected_vs_parents,
+)
+from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
     ExecutionMode,
@@ -40,15 +45,13 @@ from forersi.workflow_runtimes.experiment_report import (
 )
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
+    format_seconds,
     map_superseded_parents,
     summarize_evaluation_turnaround_telemetry,
+    summarize_execution_efficiency,
 )
-from forersi.workflow_runtimes.metric_comparisons import (
-    compute_ancestors_map,
-    format_declared_expected_vs_parents,
-)
-from forersi.workflow_runtimes.task_pool_workflow import operator_intent_file_path
-from forersi.workflow_runtimes.turn1_briefing import (
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import operator_intent_file_path
+from forersi.workflow_runtimes.handoffs.briefing import (
     Turn1Briefing,
     VerifiedFact,
     archive_unspawned_member_retirement,
@@ -58,7 +61,8 @@ from forersi.workflow_runtimes.turn1_briefing import (
     prepare_quota_failover_successor,
     retire_agent_onto_successor_seat,
 )
-from forersi.workflow_runtimes.turn_errors import (
+from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
+from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
@@ -69,9 +73,8 @@ from forersi.workflow_runtimes.turn_errors import (
     is_conversation_local_turn_fault,
     isolate_local_worker_fault,
 )
-from forersi.workflow_runtimes.working_register import append_working_register_reminder
-from forersi.workflow_runtimes.workspace_provisioning import compute_workspace_fingerprint
-from forersi.workflows.principles import resolve_principle_paths
+from forersi.workflow_runtimes.standards import resolve_principle_paths
+from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
 
 from .checkpoint import (
     EXPERIMENTERS_WORKGROUP_NAME,
@@ -106,7 +109,7 @@ from .state_machine import (
 from .tools import ExperimenterAgent
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.task import TaskRevision
+    from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
 
     from .workflow import TaskDefaultWorkflow
 
@@ -115,6 +118,37 @@ __all__ = [
 ]
 
 ARTIFACTS_DIR_NAME = "artifacts"
+_STANDARD_SHARED_DOCS: frozenset[str] = frozenset(
+    {
+        "operator_intent.md",
+        "target_profile.md",
+        "experiment_runbook.md",
+        "reference_landmarks.json",
+        "codebase_hotspots.md",
+        "upstream_graduation.md",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _FrontierDiagnosticSnapshot:
+    """Single-pass filesystem snapshot of `shared/` scripts and frontier diagnostic freshness."""
+
+    shared_names: tuple[str, ...]
+    artifact_names: tuple[str, ...]
+    latest_diag_rel: str | None
+    latest_diag_mtime: float | None
+    frontier_mtime: float | None
+    settled_since_diag: int
+
+    def is_stale_for(self, frontier_id: str) -> bool:
+        """Return `True` when `latest_diag_mtime` predates non-`#0` `frontier_id` settlement."""
+        return bool(
+            frontier_id != BASELINE_ID
+            and self.latest_diag_mtime is not None
+            and self.frontier_mtime is not None
+            and self.latest_diag_mtime + 1.0 < self.frontier_mtime
+        )
 
 
 class ExperimentLeaseTable:
@@ -136,6 +170,10 @@ class ExperimentLeaseTable:
         self.runbook_ready: bool = False
         self.study_in_progress: bool = False
         self.reference_adoption_resolved: bool = False
+        self.last_infra_frontier_id: str | None = None
+        self.proactive_infra_ready: bool = False
+        self.proactive_infra_turns_on_frontier: int = 0
+        self.proactive_infra_settled_eval_count: int = 0
         self.deterministic: DeterministicEvalScheduler = DeterministicEvalScheduler(self)
         self.saved_agent_names: list[str] = []
         self._worker_tasks: dict[int, asyncio.Task[None]] = {}
@@ -144,6 +182,8 @@ class ExperimentLeaseTable:
             int, tuple[ModelSettings, AllocationProfileTuple]
         ] = {}
         self._worker_locks: dict[int, asyncio.Lock] = {}
+        self._proactive_infra_agent: ExperimenterAgent | None = None
+        self._proactive_infra_preempted: bool = False
         self._completed_unreported_runs: dict[str, CompletedUnreportedRun] = {}
         self._workers_in_run_step: set[int] = set()
 
@@ -491,6 +531,173 @@ class ExperimentLeaseTable:
                         has_inbox = False
                         continue
                 if not has_claimable and not has_inbox:
+                    proactive_frontier = (
+                        self.resolve_proactive_infra_frontier_item()
+                        if (
+                            worker_index < desired_workers
+                            and self.runbook_ready
+                            and not self.study_in_progress
+                            and not self.workflow.has_pending_closeout_request()
+                            and bool(self.free_units())
+                            and not self.has_claimable_queued_experiment()
+                        )
+                        else None
+                    )
+                    if (
+                        proactive_frontier is not None
+                        and proactive_frontier.exploration_id is not None
+                    ):
+                        target_frontier_id = proactive_frontier.exploration_id
+                        if target_frontier_id != self.last_infra_frontier_id:
+                            prior_frontier_id = self.last_infra_frontier_id
+                            needs_frontier_infra = await asyncio.to_thread(
+                                self._should_wake_proactive_infra_on_frontier,
+                                proactive_frontier,
+                                agent,
+                                prior_frontier_id=prior_frontier_id,
+                            )
+                            self.last_infra_frontier_id = target_frontier_id
+                            self.proactive_infra_ready = not needs_frontier_infra
+                            self.proactive_infra_turns_on_frontier = 0
+                            self.workflow.checkpoint.last_infra_frontier_id = target_frontier_id
+                            self.workflow.checkpoint.proactive_infra_ready = (
+                                self.proactive_infra_ready
+                            )
+                            if self.proactive_infra_ready:
+                                self.workflow.save_checkpoint()
+                    if (
+                        proactive_frontier is not None
+                        and proactive_frontier.exploration_id is not None
+                        and not self.proactive_infra_ready
+                        and not self.study_in_progress
+                        and self.deterministic.fault_reason is None
+                        and not self.has_claimable_queued_experiment()
+                    ):
+                        target_frontier_id = proactive_frontier.exploration_id
+                        EXPERIMENTER_STATE_GRAPH.validate_transition(
+                            state, ExperimenterStep.STUDY_ENVIRONMENT
+                        )
+                        self.study_in_progress = True
+                        self._proactive_infra_preempted = False
+                        try:
+                            agent = await self.ensure_worker_agent(
+                                worker_index, workspace_id, agent
+                            )
+                            if (
+                                not self._is_live_worker_agent(worker_index, agent)
+                                or self.has_claimable_queued_experiment()
+                                or bool(agent.inbox)
+                            ):
+                                if not self._is_live_worker_agent(worker_index, agent):
+                                    agent = None
+                                continue
+                            agent.completed_infra_ready = None
+                            self._proactive_infra_agent = agent
+                            infra_gaps, idle_efficiency_brief = await asyncio.to_thread(
+                                self._prepare_idle_infra_snapshot,
+                                proactive_frontier,
+                                agent,
+                            )
+                            frontier_dir = self.workflow.exploration_pool.item_directory(
+                                target_frontier_id, proactive_frontier.name
+                            )
+                            infra_prompt = self.render_worker_prompt(
+                                agent,
+                                "experimenter/study_framework.j2",
+                                {
+                                    "maintenance_mode": "proactive_frontier_infra",
+                                    "free_units": self.free_units(),
+                                    "allocations": {
+                                        eid: list(lease.units)
+                                        for eid, lease in self.active_leases.items()
+                                    },
+                                    "frontier_exploration_id": target_frontier_id,
+                                    "frontier_item": proactive_frontier,
+                                    "frontier_workspace_path": proactive_frontier.code_workspace_path,
+                                    "frontier_artifacts_directory": frontier_dir
+                                    / ARTIFACTS_DIR_NAME,
+                                    "comparison_catalog": self.workflow.comparison_catalog_summary(),
+                                    "idle_efficiency_brief": idle_efficiency_brief,
+                                    "objective_infra_gaps": infra_gaps,
+                                    "proactive_infra_turn_index": (
+                                        self.proactive_infra_turns_on_frontier + 1
+                                    ),
+                                },
+                            )
+                            spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.STUDY_ENVIRONMENT)
+                            submitted_infra, agent = await self._run_authorized_shared_turn(
+                                worker_index=worker_index,
+                                agent=agent,
+                                prompt=infra_prompt,
+                                step_label="proactive_frontier_infra",
+                                expected_tools=spec.expected_tool_calls(),
+                                retry_prompt=(
+                                    f"Your visible infrastructure analysis is already in context: "
+                                    f"save `{self.workflow.runbook_path}` and call "
+                                    "`complete_environment_study` directly without repeating prose."
+                                ),
+                                on_local_fault_settle_frontier_id=target_frontier_id,
+                            )
+                            if submitted_infra is None:
+                                continue
+                            if not submitted_infra and not self._proactive_infra_preempted:
+                                assert agent is not None
+                                raise AgentStepSubmissionError(
+                                    f"{agent.get_full_name()} did not call `complete_environment_study`.",
+                                    agent=agent,
+                                    step="proactive_frontier_infra",
+                                )
+                            assert agent is not None
+                            if self._proactive_infra_preempted:
+                                infra_settled = False
+                            else:
+                                self.proactive_infra_turns_on_frontier += 1
+                                remaining_gaps = await asyncio.to_thread(
+                                    self.audit_frontier_infra_gaps,
+                                    proactive_frontier,
+                                    agent,
+                                )
+                                max_gap_attempts = max(2, len(infra_gaps) + 1)
+                                infra_settled = (
+                                    False
+                                    if agent.completed_infra_ready is False
+                                    else (
+                                        True
+                                        if not remaining_gaps
+                                        else (
+                                            bool(agent.completed_infra_ready)
+                                            and self.proactive_infra_turns_on_frontier
+                                            >= max_gap_attempts
+                                        )
+                                    )
+                                )
+                            self.last_infra_frontier_id = target_frontier_id
+                            self.proactive_infra_ready = infra_settled
+                            self.proactive_infra_settled_eval_count = (
+                                self._count_settled_evaluations()
+                            )
+                            self.workflow.checkpoint.last_infra_frontier_id = target_frontier_id
+                            self.workflow.checkpoint.proactive_infra_ready = infra_settled
+                            self.workflow.checkpoint.proactive_infra_settled_eval_count = (
+                                self.proactive_infra_settled_eval_count
+                            )
+                            self.workflow.save_checkpoint()
+                            EXPERIMENTER_STATE_GRAPH.validate_transition(
+                                ExperimenterStep.STUDY_ENVIRONMENT,
+                                ExperimenterStep.AWAIT_QUEUE,
+                            )
+                            agent = await self._rotate_worker_agent_if_needed(
+                                worker_index,
+                                agent,
+                                at_node_boundary=True,
+                            )
+                        finally:
+                            self._proactive_infra_agent = None
+                            self._proactive_infra_preempted = False
+                            self.study_in_progress = False
+                            self.notify_queue()
+                        continue
+
                     await self.workflow.wait_for_first_signal(
                         wake_signal.wait(),
                         self.workflow.stop_requested.wait(),
@@ -1582,10 +1789,537 @@ class ExperimentLeaseTable:
         self._workers_in_run_step.clear()
         return stopped
 
+    def mark_proactive_infra_dirty(self) -> None:
+        """Re-allow idle `proactive_frontier_infra` iteration after new messages, steers, or revisions."""
+        if self.proactive_infra_ready or self.workflow.checkpoint.proactive_infra_ready:
+            self.proactive_infra_ready = False
+            self.workflow.checkpoint.proactive_infra_ready = False
+        self.proactive_infra_turns_on_frontier = 0
+        self.notify_queue()
+
+    def _count_settled_evaluations(
+        self, pool_items: Sequence[ExplorationItem] | None = None
+    ) -> int:
+        """Count non-rejected, non-imported nodes carrying settled empirical measurements."""
+        items = (
+            list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
+        )
+        return sum(
+            1
+            for it in items
+            if it.exploration_id
+            and it.reused_from is None
+            and it.status != "rejected"
+            and (bool(it.measurements) or bool(it.prior_stage_evaluations))
+        )
+
+    def _should_wake_proactive_infra_on_frontier(
+        self,
+        frontier_item: ExplorationItem,
+        agent: ExperimenterAgent | None,
+        *,
+        prior_frontier_id: str | None,
+    ) -> bool:
+        """Return `True` only when concrete gaps, a `>= 10%` frontier leap, or funnel/cold-start pathologies exist."""
+        items = self.workflow.exploration_pool.list()
+        diag = self._inspect_frontier_diagnostic_freshness(frontier_item, items)
+        if self.audit_frontier_infra_gaps(
+            frontier_item,
+            agent,
+            pool_items=items,
+            _diag=diag,
+        ):
+            return True
+        if prior_frontier_id is None and self.deterministic.contract is None:
+            return True
+
+        screen_sec, has_screen = calibrate_experiment_duration_estimate(items, "screen")
+        full_sec, has_full = calibrate_experiment_duration_estimate(items, "full")
+        if has_screen and has_full and full_sec >= 30 and (screen_sec / float(full_sec)) >= 0.55:
+            return True
+
+        total_load = 0.0
+        total_span = 0.0
+        timed_runs = 0
+        for it in items:
+            if not it.exploration_id or it.reused_from is not None or it.status == "rejected":
+                continue
+            for load_s, eval_s in (
+                *(
+                    (st.startup_load_seconds, st.active_eval_seconds)
+                    for st in it.prior_stage_evaluations
+                ),
+                (it.startup_load_seconds, it.active_eval_seconds),
+            ):
+                if load_s is not None and eval_s is not None and (load_s + eval_s) > 0.0:
+                    total_load += float(load_s)
+                    total_span += float(load_s) + float(eval_s)
+                    timed_runs += 1
+        if (
+            timed_runs >= 2
+            and (total_span / timed_runs) >= 20.0
+            and (total_load / total_span) >= 0.45
+        ):
+            return True
+
+        if prior_frontier_id and prior_frontier_id != frontier_item.exploration_id:
+            has_diag_or_heavy = diag.latest_diag_rel is not None or (has_full and full_sec >= 60)
+            if has_diag_or_heavy:
+                prior_item = next(
+                    (it for it in items if it.exploration_id == prior_frontier_id),
+                    None,
+                )
+                if (
+                    prior_item is not None
+                    and self._max_relative_valid_gain_pct(
+                        frontier_item,
+                        prior_item,
+                    )
+                    >= 10.0
+                ):
+                    return True
+        return False
+
+    @staticmethod
+    def _max_relative_valid_gain_pct(
+        current_item: ExplorationItem,
+        prior_item: ExplorationItem,
+    ) -> float:
+        """Compute maximum relative percentage improvement across shared canonical `valid` metrics."""
+        prior_by_key = {
+            (m.condition, m.metric, m.unit): float(m.value)
+            for m in prior_item.measurements
+            if m.status == "valid" and m.value is not None
+        }
+        best_pct = 0.0
+        for row in current_item.measurements:
+            if row.status != "valid" or row.value is None:
+                continue
+            ref = prior_by_key.get((row.condition, row.metric, row.unit))
+            if ref is None or abs(ref) <= 1e-12:
+                continue
+            cur = float(row.value)
+            gain = (
+                ((cur - ref) / abs(ref)) * 100.0
+                if row.direction == "higher"
+                else ((ref - cur) / abs(ref)) * 100.0
+            )
+            if gain > best_pct:
+                best_pct = gain
+        return best_pct
+
+    def resolve_proactive_infra_frontier_item(self) -> Any:
+        """Return the latest measured `#0` baseline or `mature` frontier node eligible for idle infra polish."""
+        items = self.workflow.exploration_pool.list()
+        if not items:
+            return None
+        measured_mature = [
+            it
+            for it in items
+            if it.exploration_id
+            and it.status == "mature"
+            and any(m.status == "valid" and m.value is not None for m in it.measurements)
+        ]
+        if measured_mature:
+            non_base_ranked = rank_mature_frontier_nodes(measured_mature)
+            if non_base_ranked and measured_mature[-1].exploration_id == BASELINE_ID:
+                return non_base_ranked[0]
+            return measured_mature[-1]
+        with suppress(FileNotFoundError):
+            base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+            if any(m.status == "valid" and m.value is not None for m in base_item.measurements):
+                return base_item
+        return None
+
+    def _has_idle_proactive_infra_window(self) -> bool:
+        """Return `True` when spare `free_units()` can run `proactive_frontier_infra` after queue drain."""
+        if (
+            self.study_in_progress
+            or not self.free_units()
+            or self.has_claimable_queued_experiment()
+        ):
+            return False
+        if self.deterministic.fault_reason is not None:
+            return True
+        if not self.proactive_infra_ready:
+            return self.resolve_proactive_infra_frontier_item() is not None
+        frontier = self.resolve_proactive_infra_frontier_item()
+        if (
+            frontier is None
+            or frontier.exploration_id is None
+            or frontier.exploration_id == self.last_infra_frontier_id
+        ):
+            return False
+        return self._should_wake_proactive_infra_on_frontier(
+            frontier,
+            None,
+            prior_frontier_id=self.last_infra_frontier_id,
+        )
+
+    def _prepare_idle_infra_snapshot(
+        self,
+        frontier_item: ExplorationItem,
+        agent: ExperimenterAgent | None,
+    ) -> tuple[list[str], list[str]]:
+        """Collect `(objective_infra_gaps, idle_efficiency_brief)` off the event loop in one disk scan."""
+        items = self.workflow.exploration_pool.list()
+        diag = self._inspect_frontier_diagnostic_freshness(frontier_item, items)
+        gaps = self.audit_frontier_infra_gaps(
+            frontier_item,
+            agent,
+            pool_items=items,
+            _diag=diag,
+        )
+        brief = self.build_idle_efficiency_brief(
+            frontier_item,
+            pool_items=items,
+            _diag=diag,
+        )
+        return gaps, brief
+
+    def _inspect_frontier_diagnostic_freshness(
+        self,
+        frontier_item: ExplorationItem,
+        items: Sequence[ExplorationItem],
+    ) -> _FrontierDiagnosticSnapshot:
+        """Inspect `shared/` and frontier `artifacts/` once and compare diagnostic mtime vs frontier settlement."""
+        fid = frontier_item.exploration_id or BASELINE_ID
+        shared_dir = self.workflow.shared_directory
+        frontier_dir = self.workflow.exploration_pool.item_directory(fid, frontier_item.name)
+        frontier_artifacts = frontier_dir / ARTIFACTS_DIR_NAME
+        shared_names: list[str] = []
+        artifact_names: list[str] = []
+        latest_diag_rel: str | None = None
+        latest_diag_mtime: float | None = None
+
+        def record_diag_candidate(path: Path, rel_low: str, display_rel: str) -> None:
+            nonlocal latest_diag_rel, latest_diag_mtime
+            base_name = rel_low.rsplit("/", 1)[-1]
+            if base_name in _STANDARD_SHARED_DOCS or rel_low.startswith("messages/"):
+                return
+            if base_name != "findings.json" and not (
+                any(
+                    tok in base_name
+                    for tok in ("findings", "inventory", "profile", "trace", "bottleneck")
+                )
+                and base_name.endswith((".json", ".csv", ".txt", ".md"))
+            ):
+                return
+            with suppress(OSError):
+                mtime = path.stat().st_mtime
+                if latest_diag_mtime is None or mtime > latest_diag_mtime:
+                    latest_diag_mtime = mtime
+                    latest_diag_rel = display_rel
+
+        for scan_root, bucket, prefix in (
+            (shared_dir, shared_names, "shared"),
+            (frontier_artifacts, artifact_names, f"#{fid}/artifacts"),
+        ):
+            if not scan_root.is_dir():
+                continue
+            with suppress(OSError):
+                for p in scan_root.rglob("*"):
+                    if not p.is_file() or any(
+                        part.startswith(".") or part == "__pycache__"
+                        for part in p.relative_to(scan_root).parts
+                    ):
+                        continue
+                    rel_posix = p.relative_to(scan_root).as_posix()
+                    rel_low = rel_posix.lower()
+                    bucket.append(rel_low)
+                    record_diag_candidate(p, rel_low, f"{prefix}/{rel_posix}")
+
+        frontier_mtimes = []
+        for anchor in (frontier_dir / EXPERIMENT_REPORT_FILENAME, frontier_dir / "record.md"):
+            with suppress(OSError):
+                if anchor.is_file():
+                    frontier_mtimes.append(anchor.stat().st_mtime)
+        frontier_mtime = max(frontier_mtimes) if frontier_mtimes else None
+
+        settled_since_diag = 0
+        if latest_diag_mtime is not None:
+            for it in items:
+                if not it.exploration_id or it.reused_from is not None or it.status == "rejected":
+                    continue
+                rep_file = (
+                    self.workflow.exploration_pool.item_directory(it.exploration_id, it.name)
+                    / EXPERIMENT_REPORT_FILENAME
+                )
+                with suppress(OSError):
+                    if rep_file.is_file() and rep_file.stat().st_mtime > latest_diag_mtime + 1.0:
+                        settled_since_diag += 1
+
+        return _FrontierDiagnosticSnapshot(
+            shared_names=tuple(shared_names),
+            artifact_names=tuple(artifact_names),
+            latest_diag_rel=latest_diag_rel,
+            latest_diag_mtime=latest_diag_mtime,
+            frontier_mtime=frontier_mtime,
+            settled_since_diag=settled_since_diag,
+        )
+
+    def build_idle_efficiency_brief(
+        self,
+        frontier_item: ExplorationItem,
+        *,
+        pool_items: Sequence[ExplorationItem] | None = None,
+        _diag: _FrontierDiagnosticSnapshot | None = None,
+    ) -> list[str]:
+        """Build a domain-neutral 3-line evaluation turnaround and artifact-freshness ledger for idle reflection."""
+        items = (
+            list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
+        )
+        fid = frontier_item.exploration_id or BASELINE_ID
+        exec_eff = summarize_execution_efficiency(items)
+
+        recent_tags: list[str] = []
+        for it in items:
+            if not it.exploration_id or it.reused_from is not None or it.status == "rejected":
+                continue
+            stage_tuples = [
+                (
+                    st.execution_mode,
+                    st.startup_load_seconds,
+                    st.active_eval_seconds,
+                    float(st.duration_seconds) if st.duration_seconds > 0 else 0.0,
+                )
+                for st in it.prior_stage_evaluations
+            ]
+            if (
+                it.experiment_result is not None
+                or it.measurements
+                or it.execution_mode is not None
+                or it.startup_load_seconds is not None
+                or it.active_eval_seconds is not None
+                or (it.experiment_duration_seconds or 0) > 0
+            ):
+                stage_tuples.append(
+                    (
+                        it.execution_mode,
+                        it.startup_load_seconds,
+                        it.active_eval_seconds,
+                        float(it.experiment_duration_seconds or 0),
+                    )
+                )
+            for mode, load_s, eval_s, wall_s in stage_tuples:
+                timed_span = (
+                    float(load_s or 0.0) + float(eval_s or 0.0)
+                    if (load_s is not None or eval_s is not None)
+                    else 0.0
+                )
+                effective_dur = timed_span if timed_span > 0.0 else wall_s
+                span_txt = (
+                    f"load {round(float(load_s or 0.0))}s / eval {round(float(eval_s or 0.0))}s"
+                    if (load_s is not None or eval_s is not None)
+                    else (
+                        format_seconds(round(effective_dur))
+                        if effective_dur > 0.0
+                        else "unrecorded duration"
+                    )
+                )
+                recent_tags.append(f"`#{it.exploration_id}` {mode or 'unclassified'} ({span_txt})")
+
+        recent_clause = f"; latest runs: {', '.join(recent_tags[-4:])}" if recent_tags else ""
+        lines = [
+            f"Launch & timing split across {exec_eff.total_runs} evaluation(s): "
+            f"{exec_eff.format_summary()}{recent_clause}."
+        ]
+        if turnaround_line := summarize_evaluation_turnaround_telemetry(items):
+            lines.append(f"Turnaround & screening funnel: {turnaround_line}.")
+
+        diag = _diag or self._inspect_frontier_diagnostic_freshness(frontier_item, items)
+        helper_scripts = sum(
+            1
+            for name in diag.shared_names
+            if name.endswith((".py", ".sh", ".bash")) and not name.startswith("messages/")
+        )
+        if diag.latest_diag_rel is not None and diag.latest_diag_mtime is not None:
+            if diag.is_stale_for(fid) or diag.settled_since_diag > 0:
+                lag_note = (
+                    f"{diag.settled_since_diag} evaluated node(s) settled since its last update"
+                    if diag.settled_since_diag > 0
+                    else f"older than frontier `#{fid}` settlement"
+                )
+                lines.append(
+                    f"On-disk diagnostics vs current frontier `#{fid}`: `{diag.latest_diag_rel}` "
+                    f"is behind `#{fid}` ({lag_note}); `shared/` currently holds {helper_scripts} script(s)."
+                )
+            else:
+                lines.append(
+                    f"On-disk diagnostics vs current frontier `#{fid}`: `{diag.latest_diag_rel}` "
+                    f"is current with `#{fid}` (`shared/` holds {helper_scripts} script(s))."
+                )
+        else:
+            lines.append(
+                f"On-disk diagnostics vs current frontier `#{fid}`: `shared/` holds "
+                f"{helper_scripts} reusable script(s) and no separate diagnostic/profile file yet."
+            )
+        return lines
+
+    def audit_frontier_infra_gaps(
+        self,
+        frontier_item: ExplorationItem,
+        agent: ExperimenterAgent | None,
+        *,
+        pool_items: Sequence[ExplorationItem] | None = None,
+        _diag: _FrontierDiagnosticSnapshot | None = None,
+    ) -> list[str]:
+        """Audit missing or stale on-disk frontier evaluation, diagnostic, and mounted-skill acceleration artifacts."""
+        fid = frontier_item.exploration_id or BASELINE_ID
+        items = (
+            list(pool_items) if pool_items is not None else self.workflow.exploration_pool.list()
+        )
+        gaps: list[str] = []
+
+        base_item = next((it for it in items if it.exploration_id == BASELINE_ID), None)
+        if base_item is not None:
+            base_covered = {
+                (m.condition, m.metric)
+                for m in base_item.measurements
+                if m.status in ("valid", "reference") and m.value is not None
+            }
+            missing_screen_pairs: list[str] = []
+            seen_screen: set[tuple[str, str]] = set()
+            for cand in items:
+                if cand.exploration_id == BASELINE_ID or cand.status == "rejected":
+                    continue
+                for row in (
+                    *cand.measurements,
+                    *(m for st in cand.prior_stage_evaluations for m in st.measurements),
+                ):
+                    pair = (row.condition, row.metric)
+                    if (
+                        row.status == "reference"
+                        and row.value is not None
+                        and pair not in base_covered
+                        and pair not in seen_screen
+                    ):
+                        seen_screen.add(pair)
+                        missing_screen_pairs.append(f"`{row.condition} / {row.metric}`")
+            if missing_screen_pairs:
+                shown = ", ".join(missing_screen_pairs[:5])
+                more = (
+                    f" (+{len(missing_screen_pairs) - 5} more)"
+                    if len(missing_screen_pairs) > 5
+                    else ""
+                )
+                gaps.append(
+                    f"Missing `#0` fast-screen `status='reference'` baseline(s) for active screen "
+                    f"condition(s) {shown}{more}: measure on unedited `#0` and commit via "
+                    "`record_baseline_reference_measurements`."
+                )
+
+        mounted = (
+            agent.mounted_skills() if agent is not None else tuple(self.workflow.session_skills)
+        )
+        if not mounted:
+            return gaps
+
+        shared_dir = self.workflow.shared_directory
+        diag = _diag or self._inspect_frontier_diagnostic_freshness(frontier_item, items)
+        all_names = (*diag.shared_names, *diag.artifact_names)
+        diag_stale_for_frontier = diag.is_stale_for(fid)
+
+        findings_skills: list[str] = []
+        profile_skills: list[str] = []
+        hot_skills: list[str] = []
+        replay_skills: list[str] = []
+        for sk in mounted:
+            slug_low = sk.slug.lower()
+            body_low = sk.description.lower()
+            with suppress(OSError):
+                body_low = sk.skill_file.read_text(encoding="utf-8", errors="replace").lower()
+            if "findings.json" in body_low:
+                findings_skills.append(f"`{sk.slug}`")
+            elif "profile" in slug_low or "stage_trace_inventory" in body_low:
+                profile_skills.append(f"`{sk.slug}`")
+            if (
+                "hot-reload" in slug_low
+                or "hot_hook" in body_low
+                or "hot_rebind" in body_low
+                or "hot_extension" in body_low
+            ):
+                hot_skills.append(f"`{sk.slug}`")
+            if "replay-layer" in slug_low or "layer_capture_replay" in body_low:
+                replay_skills.append(f"`{sk.slug}`")
+
+        if findings_skills and not any(name.endswith("findings.json") for name in all_names):
+            gaps.append(
+                f"Mounted diagnostic skill(s) {', '.join(findings_skills)} declare `findings.json`, "
+                f"but `{shared_dir / 'findings.json'}` has not been produced on disk yet for "
+                f"frontier `#{fid}`."
+            )
+        elif findings_skills and diag_stale_for_frontier:
+            lag_clause = (
+                f" ({diag.settled_since_diag} evaluated node(s) settled since `{diag.latest_diag_rel}` was updated)"
+                if diag.settled_since_diag > 0
+                else ""
+            )
+            gaps.append(
+                f"Mounted diagnostic skill(s) {', '.join(findings_skills)} have stale diagnostic "
+                f"output `{diag.latest_diag_rel}` predating current frontier `#{fid}`{lag_clause}; "
+                f"re-profile `#{fid}` into `{shared_dir / 'findings.json'}` so Explorers target "
+                "live bottleneck shares."
+            )
+        elif profile_skills and diag.latest_diag_rel is None:
+            gaps.append(
+                f"Mounted profiling skill(s) {', '.join(profile_skills)} have no stage/hotspot "
+                f"profile output staged in `{shared_dir}/` for frontier `#{fid}` yet."
+            )
+        elif profile_skills and diag_stale_for_frontier:
+            gaps.append(
+                f"Mounted profiling skill(s) {', '.join(profile_skills)} output `{diag.latest_diag_rel}` "
+                f"predates current frontier `#{fid}`; refresh the profile against `#{fid}`."
+            )
+
+        exec_eff = summarize_execution_efficiency(items)
+        has_hot_harness = any(
+            any(tok in name for tok in ("hot_hook", "hot_rebind", "hot_extension", "hot_reload"))
+            for name in diag.shared_names
+        )
+        if hot_skills and (
+            not has_hot_harness
+            or (exec_eff.cold_start_runs >= 1 and exec_eff.warm_or_hot_runs == 0)
+        ):
+            gaps.append(
+                f"Mounted live hot-reload skill(s) {', '.join(hot_skills)} have "
+                f"{exec_eff.warm_or_hot_runs}/{max(1, exec_eff.classified_runs)} warm/hot runs "
+                f"and hot_harness_staged={has_hot_harness}; stage and end-to-end verify a live "
+                f"hot-reload or resident warm-reuse harness in `{shared_dir}/` against "
+                f"frontier `#{fid}` (keeping healthy warm services alive across queue lulls)."
+            )
+
+        if replay_skills:
+            has_replay = any(
+                any(tok in name for tok in ("capture", "replay")) for name in diag.shared_names
+            )
+            if not has_replay and self.workflow.shared_cache.root.is_dir():
+                with suppress(OSError):
+                    has_replay = any(
+                        "capture" in p.name.lower()
+                        for p in self.workflow.shared_cache.root.rglob("*")
+                        if p.is_dir()
+                    )
+            if not has_replay:
+                gaps.append(
+                    f"Mounted sublayer replay skill(s) {', '.join(replay_skills)} have no staged "
+                    f"`<5s` capture/replay script or snapshot in `{shared_dir}/` or "
+                    f"`{self.workflow.shared_cache.root}/` yet."
+                )
+
+        return gaps
+
     def restore_from_checkpoint(self) -> None:
         """Reconstruct `fifo_queue`, `active_leases`, deterministic scheduler, and `runbook_ready` on resume."""
         self.runbook_ready = self.workflow.runbook_path.is_file()
         self.reference_adoption_resolved = self.workflow.has_baseline_item()
+        self.last_infra_frontier_id = self.workflow.checkpoint.last_infra_frontier_id
+        self.proactive_infra_ready = bool(
+            self.last_infra_frontier_id and self.workflow.checkpoint.proactive_infra_ready
+        )
+        self.proactive_infra_settled_eval_count = int(
+            self.workflow.checkpoint.proactive_infra_settled_eval_count or 0
+        )
         self.saved_agent_names = [
             self._resolve_worker_seat_name(idx, raw_name) if raw_name else ""
             for idx, raw_name in enumerate(self.workflow.checkpoint.experimenter_pool_agents)
@@ -1617,6 +2351,43 @@ class ExperimentLeaseTable:
         self.queue_wake = asyncio.Event()
         prior.set()
 
+    def _should_preempt_proactive_infra(self, infra_agent: ExperimenterAgent) -> bool:
+        """Return `True` only when idle peer workers and spare free units cannot absorb queued candidates."""
+        max_exp = self.workflow.authorized_experimenter_slots()
+        total_units = max(1, len(self.resource_units))
+        desired_workers = min(max(0, max_exp), total_units)
+        leased_peer_owners = {
+            lease.owner
+            for lease in self.active_leases.values()
+            if lease.owner and lease.owner != infra_agent.agent_name
+        }
+        idle_peer_workers = max(0, desired_workers - len(leased_peer_owners) - 1)
+        if idle_peer_workers <= 0:
+            return True
+
+        non_deferred_units = self._queued_unit_requirements().values()
+        if not non_deferred_units:
+            return False
+        spare_free_units = max(0, len(self.free_units()) - 1)
+        return (
+            len(non_deferred_units) > idle_peer_workers
+            or sum(non_deferred_units) > spare_free_units
+        )
+
+    async def _preempt_proactive_infra_for_queued_candidate(
+        self,
+        agent: ExperimenterAgent,
+        exploration_id: str,
+    ) -> None:
+        """Steer an in-flight `proactive_frontier_infra` turn to release locks and evaluate `exploration_id`."""
+        await agent.preempt_and_steer(
+            f"Formal experiment candidate `#{exploration_id}` just entered the measurement queue. "
+            f"Wrap up your current atomic `shared/` write immediately, release any temporary "
+            f"hardware lock or diagnostic probe, update `{self.workflow.runbook_path}`, and call "
+            "`complete_environment_study` right away so candidate evaluation starts without delay.",
+            sender="workflow",
+        )
+
     def enqueue_experiment(
         self,
         exploration_id: str,
@@ -1639,6 +2410,19 @@ class ExperimentLeaseTable:
         self.deterministic.ensure_wave_supervisor()
         self.workflow.publish_agent_states()
         self.notify_queue()
+        infra_agent = self._proactive_infra_agent
+        if (
+            infra_agent is not None
+            and not self._proactive_infra_preempted
+            and not self.workflow.should_stop_execution()
+            and self._should_preempt_proactive_infra(infra_agent)
+        ):
+            self._proactive_infra_preempted = True
+            with suppress(RuntimeError):
+                asyncio.get_running_loop()
+                self.workflow.subflow_tasks.create_task(
+                    self._preempt_proactive_infra_for_queued_candidate(infra_agent, eid)
+                )
 
     async def wait_until_measured(self, exploration_id: str) -> None:
         """Sleep at 0 LLM tokens until `exploration_id` leaves `queued_for_experiment`/`experimenting`."""
@@ -1878,6 +2662,8 @@ class ExperimentLeaseTable:
             claim_updates["execution_mode"] = execution_mode
         self.workflow.exploration_pool.update(eid, claim_updates)
         self.workflow.publish_agent_states()
+        if self._has_idle_proactive_infra_window():
+            self.notify_queue()
         return lease
 
     def finish_hardware_run_and_release_units(
@@ -3062,6 +3848,7 @@ class ExperimentLeaseTable:
         expected_tools: Any = None,
         retry_prompt: str | None = None,
         is_step_complete: Any = None,
+        on_local_fault_settle_frontier_id: str | None = None,
     ) -> tuple[bool | None, ExperimenterAgent | None]:
         """Run one `STUDY_ENVIRONMENT` or maintenance turn under `authorized_shared_edit_scope`."""
         try:
@@ -3092,6 +3879,14 @@ class ExperimentLeaseTable:
                 turn_err,
                 model_verified=agent.ensure_model_verified_from_history(),
             ):
+                if on_local_fault_settle_frontier_id is not None:
+                    self.last_infra_frontier_id = on_local_fault_settle_frontier_id
+                    self.proactive_infra_ready = True
+                    self.workflow.checkpoint.last_infra_frontier_id = (
+                        on_local_fault_settle_frontier_id
+                    )
+                    self.workflow.checkpoint.proactive_infra_ready = True
+                    self.workflow.save_checkpoint()
                 await isolate_local_worker_fault(agent, reason=f"{step_label}: {turn_err}")
                 return None, agent
             raise

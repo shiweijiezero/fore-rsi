@@ -31,16 +31,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
-from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
-from forersi.workflow_runtimes.session_monitor import (
-    collect_target_accessible_directories,
-    resolve_monitored_session_target,
-)
-from forersi.workflow_runtimes.subworkflows import (
-    resolve_enclosing_parent_session_dir,
-    resolve_sidecar_target_session_dir,
-)
-from forersi.workflow_runtimes.task_pool_workflow import (
+from forersi.workflow_runtimes.exploration_pool.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
     SubmissionFileInput,
     TaskSubmissionInput,
     format_operator_steering_directive,
@@ -48,9 +40,17 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     record_operator_intent,
     stop_pool_workflow,
 )
-from forersi.workflow_runtimes.task_state import read_latest_task_revision
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
+from forersi.workflow_runtimes.exploration_pool.task_state import read_latest_task_revision
+from forersi.workflow_runtimes.monitoring.session_monitor import (
+    collect_target_accessible_directories,
+    resolve_monitored_session_target,
+)
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.subworkflows import (
+    resolve_enclosing_parent_session_dir,
+    resolve_sidecar_target_session_dir,
+)
+from forersi.workflow_runtimes.workspaces.provisioning import remove_provisioned_workspace
 
 from . import PROMPTS_DIR
 from .checker import (

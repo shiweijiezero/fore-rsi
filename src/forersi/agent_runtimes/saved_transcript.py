@@ -61,6 +61,7 @@ from forersi.config import (
     read_ui_language,
     ui_language_path,
 )
+from forersi.sessions.location import rebase_session_internal_path
 from forersi.utils.math_text import render_markdown_math
 from forersi.utils.terminal import (
     DORMANT_JSON_WIRE_BYTE_CAP,
@@ -69,7 +70,6 @@ from forersi.utils.terminal import (
     ensure_terminal_pane,
     report_terminal_metadata,
 )
-from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 
 __all__ = [
     "TranscriptTurnRecord",
@@ -173,7 +173,7 @@ async def mount_saved_member_panes(
             --> sort by `(int(workgroup_order), workgroup, agent)` and skip `skip_members`
             --> `ensure_terminal_pane(key=member_pane_key(workgroup, agent), dormant=True, tokens={group, order, member, state, tool_calls})`
     """
-    from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
+    from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 
     skipped = set(skip_members)
     discovered = await asyncio.to_thread(discover_saved_members, session_directory)
@@ -775,7 +775,7 @@ def list_saved_member_transcript_files(
                 isolated_profiles_directory,
                 resolve_profile_config_dir,
             )
-            from forersi.workflow_runtimes.session_location import owns_native_harness_storage
+            from forersi.sessions.location import owns_native_harness_storage
 
             session_file = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".session"
@@ -904,7 +904,7 @@ def _collect_claude_binding_candidates(
     if not isinstance(payload, dict):
         return
     from forersi.agent_runtimes.claude_code.record_file import is_bound_claude_transcript
-    from forersi.workflow_runtimes.session_location import is_foreign_os_path
+    from forersi.sessions.location import is_foreign_os_path
 
     raw_id = payload.get("id")
     conversation_id = raw_id.strip() if isinstance(raw_id, str) else ""

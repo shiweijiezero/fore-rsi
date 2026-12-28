@@ -17,9 +17,9 @@ from forersi.ui.tui.work_progress.budget_modal import BudgetHarnessModal
 from forersi.ui.tui.work_progress.exploration_graph import ExplorationGraph
 from forersi.ui.tui.work_progress.team_snapshot import build_agent_team_snapshot
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.task import Task
+from forersi.workflow_runtimes.exploration_pool.task import Task
 
 from .conftest import ForersiSandbox
 from .test_stores_and_git_lineage import build_sample_submission

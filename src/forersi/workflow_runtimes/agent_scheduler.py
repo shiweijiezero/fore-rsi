@@ -46,15 +46,15 @@ from forersi.agent_runtimes.session_profiles import (
 from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
 from forersi.config import AgentConfig, AgentHarness, CanonicalHarness, ReasoningEffort
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
-from forersi.workflow_runtimes.knowledge import parse_knowledge_slice_spec
-from forersi.workflow_runtimes.turn_errors import (
+from forersi.workflow_runtimes.handoffs.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
     AgentTurnError,
     classify_turn_error,
 )
+from forersi.workflow_runtimes.knowledge.resolver import parse_knowledge_slice_spec
+from forersi.workflow_runtimes.monitoring.coordinator_loop import enqueue_coordinator_event
 from forersi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:

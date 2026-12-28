@@ -37,13 +37,13 @@ from forersi.reporting import (
     relative_improvement_percent,
 )
 from forersi.utils.text import contains_cjk
-from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
-from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
+from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationItemStatus,
 )
-from forersi.workflow_runtimes.quota_recovery import (
+from forersi.workflow_runtimes.handoffs.quota_recovery import (
     AUTH_STOP_KEYWORDS,
     QUOTA_AUTO_RESUME_GRACE_SECONDS,
     ROLLING_QUOTA_KEYWORDS,

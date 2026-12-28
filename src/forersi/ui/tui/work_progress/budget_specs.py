@@ -25,8 +25,8 @@ from forersi.agent_runtimes.quota_monitor import AccountQuota, QuotaReading
 from forersi.config import AgentHarness, ReasoningEffort
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool import format_seconds
-from forersi.workflow_runtimes.task import TaskRevision
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .detail_widgets import display_cell_len
 from .i18n import COLOR_AMBER, COLOR_GREEN, COLOR_ROSE, display_harness_badge

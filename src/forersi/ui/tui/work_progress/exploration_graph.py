@@ -26,7 +26,7 @@ from forersi.reporting import (
     relative_improvement_percent,
     resolve_parent_metric_anchors,
 )
-from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, format_minute_duration
 
 from .canvas_view import (

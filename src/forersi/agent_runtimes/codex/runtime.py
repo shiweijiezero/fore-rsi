@@ -78,7 +78,7 @@ from forersi.agent_runtimes.session_profiles import probe_session_oauth_pool_log
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import read_unique_lines, write_private_text
-from forersi.workflow_runtimes.skills import stage_merged_codex_home
+from forersi.workflow_runtimes.knowledge.skills import stage_merged_codex_home
 
 __all__ = [
     "CodexAgentRuntime",

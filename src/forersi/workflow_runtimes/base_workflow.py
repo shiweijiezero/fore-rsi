@@ -53,15 +53,22 @@ from forersi.agent_runtimes.usage_store import (
     stat_sig,
 )
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
+from forersi.sessions.location import (
+    read_session_workflow_record,
+    resolve_session_agent_working_directory,
+)
 from forersi.utils.paths import (
     prune_covered_directories,
     resolve_project_path,
     write_private_text,
 )
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
-from forersi.workflow_runtimes.activity_log import ActivityRecord, append_activity_record
 from forersi.workflow_runtimes.base_agent import AgentState
-from forersi.workflow_runtimes.knowledge import (
+from forersi.workflow_runtimes.handoffs.briefing import (
+    HandoffSection,
+    has_pending_turn1_briefing,
+)
+from forersi.workflow_runtimes.knowledge.resolver import (
     ResolvedKnowledge,
     SnapshottedKnowledge,
     discover_available_knowledge,
@@ -72,24 +79,12 @@ from forersi.workflow_runtimes.knowledge import (
     session_knowledge_snapshots_root,
     snapshot_session_knowledge,
 )
-from forersi.workflow_runtimes.member_state_snapshot import (
-    list_workflow_team_members,
-    publish_workflow_agent_states,
-    read_preserved_pause_member_states,
-    resolve_effective_member_state,
-)
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_location import (
-    read_session_workflow_record,
-    resolve_session_agent_working_directory,
-)
-from forersi.workflow_runtimes.shared_docs import (
+from forersi.workflow_runtimes.knowledge.shared_docs import (
     SharedDocs,
     SharedVisibilityScope,
     normalize_team_message_newlines,
 )
-from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.skills import (
+from forersi.workflow_runtimes.knowledge.skills import (
     ResolvedSkill,
     SnapshottedSkill,
     discover_available_skills,
@@ -98,12 +93,16 @@ from forersi.workflow_runtimes.skills import (
     session_skills_root,
     snapshot_session_skills,
 )
-from forersi.workflow_runtimes.turn1_briefing import (
-    HandoffSection,
-    has_pending_turn1_briefing,
+from forersi.workflow_runtimes.monitoring.activity_log import ActivityRecord, append_activity_record
+from forersi.workflow_runtimes.monitoring.member_snapshot import (
+    list_workflow_team_members,
+    publish_workflow_agent_states,
+    read_preserved_pause_member_states,
+    resolve_effective_member_state,
 )
-from forersi.workflow_runtimes.types import BASELINE_ID, RoleActivityKind
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.types import BASELINE_ID, RoleActivityKind, WorkflowState
+from forersi.workflow_runtimes.workspaces.provisioning import (
     prune_git_common_dir,
     prune_git_worktrees,
 )
@@ -114,10 +113,10 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-    from forersi.workflow_runtimes.knowledge_store import KnowledgeStore
+    from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
+    from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
+    from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
     from forersi.workflow_runtimes.subworkflows import SubworkflowResult
-    from forersi.workflow_runtimes.task import TaskSubmission
-    from forersi.workflow_runtimes.turn_errors import AgentQuotaExhaustedError
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
 
 __all__ = [
@@ -665,7 +664,7 @@ class BaseWorkflow(ABC):
 
         Called by `WorkflowRunner.run` while `self.tool_mcp_host` is serving role tools.
         """
-        from forersi.workflow_runtimes.turn_errors import extract_turn_faults
+        from forersi.workflow_runtimes.handoffs.turn_errors import extract_turn_faults
 
         outcome: WorkflowState | None = None
         failed = False
@@ -761,7 +760,7 @@ class BaseWorkflow(ABC):
                     with suppress(OSError, sqlite3.Error, asyncio.CancelledError):
                         await self.portable_snapshot_task
                 with suppress(OSError, sqlite3.Error):
-                    from forersi.workflow_runtimes.session_snapshots import (
+                    from forersi.sessions.snapshots import (
                         snapshot_portable_harness_storage,
                     )
 
@@ -1098,7 +1097,9 @@ class BaseWorkflow(ABC):
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Return deduplicated host directories all roles in this workflow may access outside `Path.cwd()`."""
         # Break import cycle with session_monitor -> base_workflow.
-        from forersi.workflow_runtimes.session_monitor import collect_target_accessible_directories
+        from forersi.workflow_runtimes.monitoring.session_monitor import (
+            collect_target_accessible_directories,
+        )
 
         pool = getattr(self, "exploration_pool", None)
         candidates: list[Path] = [
@@ -1174,8 +1175,8 @@ class BaseWorkflow(ABC):
         import sqlite3
 
         from forersi.workflow_runtimes.exploration_pool import ExplorationPool
-        from forersi.workflow_runtimes.task import Task
-        from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+        from forersi.workflow_runtimes.exploration_pool.task import Task
+        from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 
         try:
             ExplorationPool(session_directory, read_only=True).read_progress()
@@ -1430,13 +1431,13 @@ class BaseWorkflow(ABC):
             ACTIVE_EXPLORATION_STATUSES,
             ExplorationPool,
         )
-        from forersi.workflow_runtimes.knowledge_store import (
+        from forersi.workflow_runtimes.exploration_pool.task import Task
+        from forersi.workflow_runtimes.knowledge.store import (
             KnowledgeStore,
             discover_persisted_session_knowledge_roots,
         )
-        from forersi.workflow_runtimes.task import Task
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-        from forersi.workflow_runtimes.workspace_reclamation import (
+        from forersi.workflow_runtimes.workspaces.reclamation import (
             reclaim_retired_workspaces,
         )
 
@@ -2030,8 +2031,8 @@ class BaseWorkflow(ABC):
     ) -> bool:
         """Queue `message` into `agent`'s inbox by default, or steer mid-turn only when `steer=True`."""
         from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-        from forersi.workflow_runtimes.step_tools import format_direct_speaker_note
-        from forersi.workflow_runtimes.turn_errors import TURN_RUNTIME_EXCEPTIONS
+        from forersi.workflow_runtimes.handoffs.turn_errors import TURN_RUNTIME_EXCEPTIONS
+        from forersi.workflow_runtimes.state_graph import format_direct_speaker_note
 
         sender_label = BaseAgent.sender_label(sender)
         if steer and agent.state == AgentState.RUNNING:
@@ -2715,7 +2716,7 @@ class BaseWorkflow(ABC):
         async def run_snapshot() -> None:
             try:
                 # Break import cycle with session_snapshots -> agent_runtimes.
-                from forersi.workflow_runtimes.session_snapshots import (
+                from forersi.sessions.snapshots import (
                     snapshot_portable_harness_storage,
                 )
 
@@ -2748,7 +2749,7 @@ class BaseWorkflow(ABC):
         if self.last_portable_snapshot_at is None or (now - self.last_portable_snapshot_at) >= 5.0:
             with suppress(OSError):
                 # Break import cycle with session_snapshots -> agent_runtimes.
-                from forersi.workflow_runtimes.session_snapshots import (
+                from forersi.sessions.snapshots import (
                     snapshot_portable_harness_storage,
                 )
 
@@ -2821,7 +2822,7 @@ class BaseWorkflow(ABC):
     ) -> bool:
         """Refresh `self.member_tool_call_counts` and live pane step badges off the `asyncio` event loop."""
         from forersi.agent_runtimes.saved_transcript import discover_saved_members
-        from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
+        from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 
         live_targets: list[tuple[str, str, BaseAgent, tuple[Path, ...]]] = []
         for group in tuple(self.workgroups.values()):
@@ -3072,6 +3073,7 @@ class BaseWorkflow(ABC):
         enforcement, and publishes `<session>/runtime/subworkflows.json` so `Work progress`
         displays the run directly with 1-click drill-down.
         """
+        from forersi.workflow_runtimes.exploration_pool.task import Task, TaskSubmission
         from forersi.workflow_runtimes.subworkflows import (
             SubworkflowBinding,
             build_subworkflow_result,
@@ -3082,7 +3084,6 @@ class BaseWorkflow(ABC):
             summarize_subworkflow_outcome,
             upsert_subworkflow_binding,
         )
-        from forersi.workflow_runtimes.task import Task, TaskSubmission
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
         workflow_cls, workflow_spec = resolve_subworkflow_target(workflow)

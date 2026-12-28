@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from forersi.workflow_runtimes.experiment_report import ExecutionMode
+from forersi.workflow_runtimes.evaluation.report import ExecutionMode
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode

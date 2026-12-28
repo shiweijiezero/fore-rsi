@@ -32,7 +32,7 @@ from forersi.agent_runtimes.account_profiles.provisioning import write_active_pr
 from forersi.config import CanonicalHarness, ReasoningEffort, user_state_dir
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 __all__ = [
     "AUTH_PROBE_CACHE_FILENAME",

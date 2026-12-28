@@ -15,21 +15,21 @@ from loguru import logger
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
-from forersi.workflow_runtimes.seat_roster import is_opus_model
-from forersi.workflow_runtimes.shared_docs import probe_network_reachability
-from forersi.workflow_runtimes.sidebar_panes import sync_workflow_sidebar_panes
+from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    knowledge_curation_requests_path,
+    pop_knowledge_curation_request,
+    resolve_exploration_cadence_policy,
+)
+from forersi.workflow_runtimes.handoffs.roster import is_opus_model
+from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
+from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import (
     await_attached_sidecar_ready,
     publish_attached_sidecar_submission,
     read_persisted_session_references,
     stop_and_reclaim_attached_sidecar,
     subworkflows_directory,
-)
-from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
-from forersi.workflow_runtimes.task_state import (
-    knowledge_curation_requests_path,
-    pop_knowledge_curation_request,
-    resolve_exploration_cadence_policy,
 )
 from forersi.workflows.sidecar.checker.attach import (
     _is_kernel_inference_or_rsi_task,
@@ -47,8 +47,8 @@ from .workflow import (
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import TaskPoolWorkflow
     from forersi.workflow_runtimes.subworkflows import SubworkflowResult
-    from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
     from forersi.workflows.sidecar.checker.attach import AttachedCheckerSidecar
 
 __all__ = [

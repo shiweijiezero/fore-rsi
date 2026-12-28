@@ -37,12 +37,12 @@ from pkgutil import resolve_name
 from typing import TYPE_CHECKING
 
 from forersi.config import Config, WorkflowConfig
-from forersi.utils.paths import resolve_project_path, write_private_text
-from forersi.workflow_runtimes.knowledge_store import KNOWLEDGE_DIR_NAME
-from forersi.workflow_runtimes.session_location import (
+from forersi.sessions.location import (
     looks_like_workflow_path_spec,
     split_workflow_spec_class_suffix,
 )
+from forersi.utils.paths import resolve_project_path, write_private_text
+from forersi.workflow_runtimes.knowledge.store import KNOWLEDGE_DIR_NAME
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow

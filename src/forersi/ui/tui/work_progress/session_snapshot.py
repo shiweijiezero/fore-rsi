@@ -45,6 +45,7 @@ from forersi.reporting import (
     comparison_baseline,
     group_measurements,
 )
+from forersi.sessions.location import owns_native_harness_storage
 from forersi.sessions.manager import resolve_session_storage
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
@@ -52,23 +53,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     PoolChangeMonitor,
     SessionProgress,
 )
-from forersi.workflow_runtimes.knowledge_store import (
-    KnowledgeEntry,
-    KnowledgeStore,
-    discover_effective_session_knowledge_roots,
-)
-from forersi.workflow_runtimes.quota_recovery import (
-    effective_quota_auto_resume_enabled,
-    quota_auto_resume_due_signature,
-)
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_location import owns_native_harness_storage
-from forersi.workflow_runtimes.shared_docs import SharedDocEntry, SharedDocs
-from forersi.workflow_runtimes.subworkflows import (
-    discover_session_subworkflows,
-)
-from forersi.workflow_runtimes.task import Task
-from forersi.workflow_runtimes.task_state import (
+from forersi.workflow_runtimes.exploration_pool.task import Task
+from forersi.workflow_runtimes.exploration_pool.task_state import (
     TASK_DIR_NAME,
     TaskBudgets,
     TaskStop,
@@ -76,7 +62,21 @@ from forersi.workflow_runtimes.task_state import (
     parse_task_budgets,
     read_task_stop,
 )
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.handoffs.quota_recovery import (
+    effective_quota_auto_resume_enabled,
+    quota_auto_resume_due_signature,
+)
+from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocEntry, SharedDocs
+from forersi.workflow_runtimes.knowledge.store import (
+    KnowledgeEntry,
+    KnowledgeStore,
+    discover_effective_session_knowledge_roots,
+)
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.subworkflows import (
+    discover_session_subworkflows,
+)
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .i18n import PauseDiagnostic, clean_model_label
@@ -106,7 +106,7 @@ from .subworkflow_sessions import (
     InnerSessionSummary,
     NodeInnerSession,
     file_stat_signature,
-    read_json_file_dict,
+    read_json_object,
     resolve_node_inner_sessions,
     summarize_inner_sessions,
 )
@@ -364,7 +364,7 @@ class SessionPollCache:
                             item.reused_from,
                         )
 
-        raw_ckpt = read_json_file_dict(self.checkpoint_path)
+        raw_ckpt = read_json_object(self.checkpoint_path)
         raw_wf_name = (
             str(workflow.get("workflow_name") or "").strip()
             if isinstance(workflow, Mapping)
@@ -471,7 +471,7 @@ class SessionPollCache:
                 WorkflowRunner.runtime_directory(self.root_session_directory)
                 / WorkflowConfig.SESSION_RECORD_NAME
             )
-            root_ckpt = read_json_file_dict(
+            root_ckpt = read_json_object(
                 self.root_session_directory
                 / WorkflowConfig.RUNTIME_DIR_NAME
                 / "workflow"
@@ -765,7 +765,7 @@ class SessionPollCache:
         )
         if combined_sig == self.team_state_sig:
             return self.team_snapshot
-        raw_states = read_json_file_dict(self.agent_states_path) if states_sig is not None else None
+        raw_states = read_json_object(self.agent_states_path) if states_sig is not None else None
         companion_bundle = (
             build_own_sidecar_delivery_bundle(self.session_directory, sidecar_projection)
             if sidecar_projection is not None
@@ -781,7 +781,7 @@ class SessionPollCache:
             companion_bundle,
         )
         if raw_ckpt is None and ckpt_sig is not None:
-            raw_ckpt = read_json_file_dict(self.checkpoint_path)
+            raw_ckpt = read_json_object(self.checkpoint_path)
         fallback_tool_calls, discovered_saved_members, role_quota_caps = (
             self._resolve_team_transcript_fallbacks(raw_states, raw_ckpt)
         )
@@ -819,8 +819,8 @@ class SessionPollCache:
             discover_saved_members,
             infer_member_role_name,
         )
-        from forersi.workflow_runtimes.inflight_pulse import count_member_tool_calls
-        from forersi.workflow_runtimes.seat_roster import read_saved_role_quota_caps
+        from forersi.workflow_runtimes.handoffs.roster import read_saved_role_quota_caps
+        from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 
         raw_members = (
             raw_states.get("members")
@@ -884,7 +884,7 @@ class SessionPollCache:
             sig = file_stat_signature(latest_revision)
             if sig is not None and (latest_revision, *sig) == self.task_goal_sig:
                 return (self.task_goal, self.task_budgets)
-            payload = read_json_file_dict(latest_revision)
+            payload = read_json_object(latest_revision)
             if payload is None:
                 return (self.task_goal, self.task_budgets)
             self.task_goal = str(payload.get("goal") or "").strip()
@@ -1075,7 +1075,7 @@ def _enrich_team_oauth_pools_and_members(
             if isinstance(entry, Mapping) and isinstance(entry.get("harness"), str):
                 pools_map[str(entry["harness"])] = dict(entry)
     wf_rec = (
-        read_json_file_dict(
+        read_json_object(
             session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
         )
         or {}

@@ -41,19 +41,19 @@ from forersi.reporting import (
     Observation,
 )
 from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
-from forersi.workflow_runtimes.deterministic_evaluator import AUTO_EVAL_AGENT_NAME
+from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     SessionProgress,
 )
-from forersi.workflow_runtimes.knowledge_store import KnowledgeEntry
-from forersi.workflow_runtimes.quota_recovery import spawn_detached_session_resume
-from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.shared_docs import SharedDocEntry
+from forersi.workflow_runtimes.exploration_pool.task_state import TaskBudgets, TaskStop
+from forersi.workflow_runtimes.handoffs.quota_recovery import spawn_detached_session_resume
+from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocEntry
+from forersi.workflow_runtimes.knowledge.store import KnowledgeEntry
+from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
-from forersi.workflow_runtimes.task_state import TaskBudgets, TaskStop
-from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .agent_team_graph import AgentTeamGraph
