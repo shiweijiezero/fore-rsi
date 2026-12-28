@@ -241,6 +241,8 @@ class BaseAgent:
         self.dispatched_step_turns: int = 0
         self.observed_conversation_key: str = ""
         self._turns_settled_in_window: int = 0
+        self._last_principles_refresh_step: str | None = None
+        self._turns_since_principles_refresh: int = 0
         self.compaction_detected_since_last_step: bool = False
         self.last_dispatched_compaction_reanchor: bool = False
         self.last_dispatched_handoff: bool = False
@@ -576,6 +578,35 @@ class BaseAgent:
             or self.compaction_detected_since_last_step
         )
 
+    def principles_refresh_reason(
+        self,
+        step_name: str | None = None,
+        *,
+        periodic_turn_stride: int = 4,
+    ) -> Literal["compaction", "stage_transition", "periodic_cadence"] | None:
+        """Return why this non-blind seat should re-read on-disk principles before acting, or `None`.
+
+        Fires on genuine context compaction, stage transitions after at least one settled turn,
+        or every `periodic_turn_stride` settled turns in the same stage so long uncompacted runs
+        never drift without re-reading disk principles. Never triggers for blind `Checker` seats.
+        """
+        if self.role_name == "Checker":
+            return None
+        if self.compaction_reanchor_due:
+            return "compaction"
+        if self._turns_settled_in_window <= 0:
+            return None
+        clean_step = (step_name or self.active_step_name or "").strip()
+        if (
+            clean_step
+            and self._last_principles_refresh_step
+            and clean_step != self._last_principles_refresh_step
+        ):
+            return "stage_transition"
+        if self._turns_since_principles_refresh >= max(1, periodic_turn_stride):
+            return "periodic_cadence"
+        return None
+
     @property
     def reanchor_due(self) -> bool:
         """Return `True` when a full inline register re-anchor is due (real compaction or pending `Turn1Briefing`)."""
@@ -671,6 +702,35 @@ class BaseAgent:
             reanchor_note = build_agent_compaction_note(self).strip()
             if reanchor_note:
                 composed = f"{reanchor_note}\n\n{composed}"
+
+        refresh_reason = self.principles_refresh_reason(self.active_step_name)
+        if refresh_reason is not None and self.role_name != "Checker":
+            from forersi.workflow_runtimes.standards import PRINCIPLES_DIR
+
+            core_disk_path = (PRINCIPLES_DIR / "core_principles.j2").resolve()
+            self._turns_since_principles_refresh = 0
+            if self.active_step_name:
+                self._last_principles_refresh_step = self.active_step_name
+            if str(core_disk_path) not in composed:
+                lead_clause = (
+                    "Your conversation just compacted."
+                    if refresh_reason == "compaction"
+                    else (
+                        "You just transitioned into a new workflow stage."
+                        if refresh_reason == "stage_transition"
+                        else "Periodic principle check-in after multiple turns in this conversation."
+                    )
+                )
+                refresh_cue = (
+                    f"{lead_clause} Re-read our core principles directly on disk at `{core_disk_path}`, "
+                    "browse `shared/`, `<session>/knowledge/`, mounted `runtime/knowledge/`, and "
+                    "`cache/{repos,literature}/` as needed, and state the user's source intent and "
+                    "governing causal principles aloud in your own plain words in your visible reply "
+                    "before editing or settling."
+                )
+                composed = f"{refresh_cue}\n\n{composed}"
+        elif self.active_step_name and not self._last_principles_refresh_step:
+            self._last_principles_refresh_step = self.active_step_name
 
         is_reanchor_or_handoff = bool(pending_handoff is not None or reanchor_triggered)
         is_anchor_turn = bool(is_fresh_turn1 or is_reanchor_or_handoff)
@@ -874,6 +934,7 @@ class BaseAgent:
         overflow_recoveries = 0
         missing_session_recoveries = 0
         local_self_heals = 0
+        first_lap_overlay_rollbacks = 0
         dispatched_inbox_for_overflow: list[InboxMessage] = []
         status: ToolSubmissionStatus = "not_submitted"
         self.active_step_name = step_label
@@ -914,6 +975,21 @@ class BaseAgent:
                     except TURN_RUNTIME_EXCEPTIONS as error:
                         sent_this_attempt = sent_this_attempt or self._last_attempt_dispatched
                         await self.raise_if_turn_kicked(active_generation, cause=error)
+                        if (
+                            first_lap_overlay_rollbacks == 0
+                            and self._try_rollback_first_lap_overlay_on_fault(
+                                hook_name=f"first_lap_turn_fault:{step_label}",
+                                error=error,
+                            )
+                        ):
+                            first_lap_overlay_rollbacks += 1
+                            self.step_tool_calls = None
+                            status = "not_submitted"
+                            prompt_accepted = False
+                            sent_this_attempt = False
+                            active_prompt = prompt
+                            settled_prompt_after_turn = prompt
+                            continue
                         (
                             already_completed,
                             transient_failures,
@@ -1024,6 +1100,25 @@ class BaseAgent:
                         active_prompt = next_prompt
                     elif (
                         status == "exceed_limit_try"
+                        and first_lap_overlay_rollbacks == 0
+                        and self._try_rollback_first_lap_overlay_on_fault(
+                            hook_name=f"first_lap_missing_submission:{expected.step}",
+                            error=AgentStepSubmissionError(
+                                f"{self.get_full_name()} failed first-lap submission in `{expected.step}`.",
+                                agent=self,
+                                step=expected.step,
+                            ),
+                        )
+                    ):
+                        first_lap_overlay_rollbacks += 1
+                        effective_limit = limit
+                        self.step_tool_calls = None
+                        status = "not_submitted"
+                        prompt_accepted = False
+                        active_prompt = prompt
+                        settled_prompt_after_turn = prompt
+                    elif (
+                        status == "exceed_limit_try"
                         and await self._try_self_heal_local_submission_fault(
                             reason=f"missing_step_submission:{expected.step}",
                             recoveries=local_self_heals,
@@ -1089,6 +1184,9 @@ class BaseAgent:
             calls.outcome = "submitted"
             self.model_verified = True
             self._turns_settled_in_window += 1
+            self._turns_since_principles_refresh += 1
+            if self.active_step_name and not self._last_principles_refresh_step:
+                self._last_principles_refresh_step = self.active_step_name
             self._commit_delivered_operator_intent()
             if self.pending_kick is None and self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
@@ -1439,6 +1537,9 @@ class BaseAgent:
         dispatched_inbox_for_overflow.clear()
         self.model_verified = True
         self._turns_settled_in_window += 1
+        self._turns_since_principles_refresh += 1
+        if self.active_step_name and not self._last_principles_refresh_step:
+            self._last_principles_refresh_step = self.active_step_name
         await self.agent_scheduler.record_turn_quota_healthy(
             self,
             turn_started_at=turn_started_epoch,
@@ -1814,9 +1915,7 @@ class BaseAgent:
                 return
             calls = self.active_step_calls
             step_label = (
-                calls.expected.step
-                if calls is not None
-                else (self.active_step_name or "unscoped")
+                calls.expected.step if calls is not None else (self.active_step_name or "unscoped")
             )
             wrapup_msg = self.build_soft_timeout_wrapup_message(
                 step=step_label,
@@ -3416,6 +3515,8 @@ class BaseAgent:
         self.dispatched_step_turns = 0
         self.observed_conversation_key = ""
         self._turns_settled_in_window = 0
+        self._last_principles_refresh_step = None
+        self._turns_since_principles_refresh = 0
         self.compaction_detected_since_last_step = False
         self.last_dispatched_compaction_reanchor = False
         self.last_dispatched_handoff = False
@@ -3429,6 +3530,52 @@ class BaseAgent:
                 self.workgroup.workgroup_name,
                 self.agent_name,
             )
+
+    def _try_rollback_first_lap_overlay_on_fault(
+        self,
+        *,
+        hook_name: str,
+        error: BaseException,
+    ) -> bool:
+        """Roll back a freshly hot-switched `.workflow-switch` overlay in `<1ms` on a first-lap fault."""
+        if self.role_name in ("Coordinator", "Checker"):
+            return False
+        if self.base_workflow.shutting_down:
+            return False
+        if isinstance(
+            error, (AgentQuotaExhaustedError, AgentKickedTurnError, AgentContextOverflowError)
+        ):
+            return False
+        if is_closed_runtime_turn_race(
+            error,
+            self,
+            workflow_stopping=self.base_workflow.shutting_down,
+        ):
+            return False
+        if (
+            self._pending_preempt_steer is not None
+            and self._pending_preempt_steer[0] == self.turn_attempt_generation
+        ):
+            return False
+        if not isinstance(error, (AgentStepSubmissionError, AgentNonRetryableTurnError)):
+            typed_err, _ = classify_turn_error(
+                self.get_full_name(),
+                error,
+                model_verified=self.ensure_model_verified_from_history(),
+                configured_model=self.agent_runtime.agent_config.model,
+                harness=self.agent_runtime.harness_name,
+            )
+            if isinstance(
+                typed_err,
+                (AgentQuotaExhaustedError, AgentKickedTurnError, AgentContextOverflowError),
+            ) or is_preempt_interruption_error(typed_err):
+                return False
+            if not isinstance(typed_err, (AgentNonRetryableTurnError, AgentStepSubmissionError)):
+                return False
+        return self.base_workflow.try_rollback_active_overlay_on_first_lap_fault(
+            hook_name=hook_name,
+            error=error,
+        )
 
     async def refresh_tools_if_needed(self) -> bool:
         """Reconnect the live CLI in place when MCP tools, runtime config, or account profile changed."""

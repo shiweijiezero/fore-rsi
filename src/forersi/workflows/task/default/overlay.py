@@ -75,6 +75,8 @@ __all__ = [
     "compile_workflow_overlay",
     "find_hot_switch_incompatible_overrides",
     "normalize_team_role_allocations",
+    "rollback_overlay_on_first_lap_fault",
+    "validate_overlay_template_filters_and_tests",
     "write_active_workflow_state",
 ]
 
@@ -282,6 +284,11 @@ def compile_workflow_overlay(
                 continue
             rel_name = tpl_path.relative_to(candidate_prompts_root).as_posix()
             parsed_ast = compile_env.parse(tpl_path.read_text(encoding="utf-8"))
+            validate_overlay_template_filters_and_tests(
+                parsed_ast,
+                compile_env,
+                template_name=rel_name,
+            )
             compile_env.get_template(rel_name)
             checked_refs.add(rel_name)
             optional_inc = collect_optional_include_templates(parsed_ast)
@@ -384,6 +391,42 @@ def normalize_team_role_allocations(
                 f"effective_team_roles must retain nonzero quota for {req_role_name!r}."
             )
     return normalized
+
+
+def validate_overlay_template_filters_and_tests(
+    parsed_ast: jinja_nodes.Template,
+    compile_env: object,
+    *,
+    template_name: str,
+) -> None:
+    """Reject candidate `.j2` templates referencing unregistered Jinja2 filters or tests before mount."""
+    env_filters = getattr(compile_env, "filters", {})
+    env_tests = getattr(compile_env, "tests", {})
+    for filter_node in parsed_ast.find_all(jinja_nodes.Filter):
+        if filter_node.name not in env_filters:
+            raise ValueError(
+                f"Candidate template `{template_name}:{filter_node.lineno}` references unknown "
+                f"Jinja2 filter `{filter_node.name}`."
+            )
+    for test_node in parsed_ast.find_all(jinja_nodes.Test):
+        if test_node.name not in env_tests:
+            raise ValueError(
+                f"Candidate template `{template_name}:{test_node.lineno}` references unknown "
+                f"Jinja2 test `{test_node.name}`."
+            )
+
+
+def rollback_overlay_on_first_lap_fault(
+    host_workflow: BaseWorkflow,
+    *,
+    hook_name: str,
+    error: BaseException,
+) -> bool:
+    """Delegate first-lap `.workflow-switch` fault rollback to `BaseWorkflow` in `<1ms`."""
+    return host_workflow.try_rollback_active_overlay_on_first_lap_fault(
+        hook_name=hook_name,
+        error=error,
+    )
 
 
 def collect_optional_include_templates(parsed_ast: jinja_nodes.Template) -> set[str]:
