@@ -642,10 +642,68 @@ def probe_network_reachability(
     return status
 
 
-_ABSTRACT_STUB_NAME_RE = re.compile(
-    r"(?:^|[._-])(?:abs|abstract)$",
-    flags=re.IGNORECASE,
+_NON_HTML_LITERATURE_SUFFIXES = frozenset(
+    {
+        ".pdf",
+        ".tex",
+        ".ltx",
+        ".bib",
+        ".md",
+        ".markdown",
+        ".txt",
+        ".rst",
+        ".org",
+        ".json",
+        ".jsonl",
+        ".toml",
+        ".yaml",
+        ".yml",
+        ".csv",
+        ".tsv",
+        ".xml",
+        ".svg",
+        ".py",
+        ".pyi",
+        ".rs",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".cu",
+        ".cuh",
+        ".h",
+        ".hpp",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".sql",
+        ".lua",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".bmp",
+        ".tiff",
+        ".ico",
+        ".gz",
+        ".tgz",
+        ".bz2",
+        ".xz",
+        ".zip",
+        ".tar",
+        ".7z",
+        ".whl",
+        ".parquet",
+    }
 )
+_HTML_STUB_HEAD_SNIFF_BYTES = 65_536
+_HTML_STUB_BODY_SNIFF_BYTES = 524_288
 _FULLTEXT_HTML_MARKERS = (
     "ltx_document",
     "ltx_section",
@@ -664,11 +722,13 @@ _ARXIV_ABS_BODY_MARKERS = (
     "id='abs'",
     'class="dateline"',
 )
-_SCHOLARLY_PDF_META_RE = re.compile(
-    r"""name=["']citation_pdf_url["']""",
+_SCHOLARLY_META_RE = re.compile(
+    r"""name=["']citation_(?:pdf_url|title)["']""",
     flags=re.IGNORECASE,
 )
-_HTML_TAG_STRIP_RE = re.compile(r"(?is)<(?:script|style|head)\b[^>]*>.*?</(?:script|style|head)>|<[^>]+>")
+_HTML_TAG_STRIP_RE = re.compile(
+    r"(?is)<(?:script|style|head)\b[^>]*>.*?</(?:script|style|head)>|<[^>]+>"
+)
 
 
 def is_abstract_or_landing_stub_file(path: Path) -> bool:
@@ -676,28 +736,47 @@ def is_abstract_or_landing_stub_file(path: Path) -> bool:
 
     Called by `list_cached_corpus_entries`, `list_cached_literature_stubs`, and `external_refs`
     validation so arXiv `/abs/` or scholarly abstract landing HTML pages in `cache/literature/`
-    are never counted or cited as read full-text papers while preserving full-text PDFs, LaTeX/text
-    sources, `arxiv.org/html` / `ar5iv` full HTML articles, official docs, and engineering blogs.
+    (including extensionless/numeric `curl -LO` saves such as `2502.00001`) are never counted or
+    cited as read full-text papers while preserving full-text PDFs, LaTeX/text sources, large
+    scholarly full-text HTML articles (`arxiv.org/html`, `ar5iv`, PMC, Nature, ACM), official API
+    docs (even `torch_abs.html` or `python_abstract.html`), and engineering blogs.
     """
-    if not path.is_file() or path.suffix.lower() not in (".html", ".htm"):
+    if not path.is_file():
         return False
-    if _ABSTRACT_STUB_NAME_RE.search(path.stem):
-        return True
+    suffix = path.suffix.lower()
+    if suffix in _NON_HTML_LITERATURE_SUFFIXES:
+        return False
     try:
         with path.open("rb") as handle:
-            raw = handle.read(65_536)
+            head_raw = handle.read(_HTML_STUB_HEAD_SNIFF_BYTES)
     except OSError:
         return False
-    head_text = raw.decode("utf-8", errors="ignore")
+    if not head_raw or b"\x00" in head_raw[:2048] or head_raw.lstrip().startswith(b"%PDF-"):
+        return False
+    head_text = head_raw.decode("utf-8", errors="ignore")
     head_low = head_text.lower()
+    if suffix not in (".html", ".htm"):
+        prefix_low = head_low[:4096].lstrip()
+        if not (
+            prefix_low.startswith(("<!doctype html", "<html")) or "<html" in prefix_low[:1024]
+        ):
+            return False
     if any(marker in head_low for marker in _FULLTEXT_HTML_MARKERS):
         return False
     if any(marker in head_low for marker in _ARXIV_ABS_LANDING_MARKERS) and any(
         marker in head_low for marker in _ARXIV_ABS_BODY_MARKERS
     ):
         return True
-    if _SCHOLARLY_PDF_META_RE.search(head_text):
-        visible_text = " ".join(_HTML_TAG_STRIP_RE.sub(" ", head_text).split())
+    if _SCHOLARLY_META_RE.search(head_text):
+        body_text = head_text
+        if len(head_raw) == _HTML_STUB_HEAD_SNIFF_BYTES:
+            with suppress(OSError), path.open("rb") as handle:
+                body_text = handle.read(_HTML_STUB_BODY_SNIFF_BYTES).decode(
+                    "utf-8", errors="ignore"
+                )
+        if any(marker in body_text.lower() for marker in _FULLTEXT_HTML_MARKERS):
+            return False
+        visible_text = " ".join(_HTML_TAG_STRIP_RE.sub(" ", body_text).split())
         if len(visible_text) < 10_000:
             return True
     return False

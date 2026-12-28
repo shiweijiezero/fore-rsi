@@ -783,6 +783,7 @@ def _pacing_from_telemetry_metrics(
     if q_metrics is None:
         return None
     raw_tb = float(q_metrics.get("time_budget_seconds") or 0.0)
+    raw_eval_p50 = float(q_metrics.get("eval_duration_p50_sec") or 0.0)
     raw_node_p50 = float(q_metrics.get("node_duration_p50_sec") or 0.0)
     raw_full_node_p50 = float(q_metrics.get("full_eval_node_duration_p50_sec") or 0.0)
     effective_node_p50 = raw_full_node_p50 if raw_full_node_p50 > 0.0 else raw_node_p50
@@ -794,6 +795,7 @@ def _pacing_from_telemetry_metrics(
         oversight_share=float(q_metrics.get("oversight_share_pct") or 0.0) / 100.0,
         knowledge_share=float(q_metrics.get("knowledge_share_pct") or 0.0) / 100.0,
         is_coupled_rsi=bool(int(q_metrics.get("is_coupled_rsi") or 0)),
+        eval_duration_p50_seconds=(raw_eval_p50 if raw_eval_p50 > 0.0 else None),
         node_duration_p50_seconds=(effective_node_p50 if effective_node_p50 > 0.0 else None),
         configured_watchdog_default=MAX_WATCHDOG_CHECKIN_SECONDS,
     )
@@ -1106,43 +1108,69 @@ def _evaluate_queue_circuit_breakers(
             and p.state == "running"
             and (p.step or "").strip().lower() in ("implement_and_probe", "select_direction")
         ]
-        if baseline_settled and total_u > 0 and free_u >= total_u and non_def_q == 0 and active_explorers:
+        unsnoozed_explorers = [
+            p
+            for p in active_explorers
+            if not _is_member_step_snoozed(ckpt, p)
+        ]
+        if (
+            baseline_settled
+            and total_u > 0
+            and free_u >= total_u
+            and non_def_q == 0
+            and unsnoozed_explorers
+        ):
             est_cycle = pacing.estimated_node_cycle_seconds if pacing is not None else 180.0
             dilation = pacing.overhead_dilation if pacing is not None else 1.0
+            h_scale = pacing.horizon_scale if pacing is not None else 1.0
             rem_time = pacing.remaining_time_seconds if pacing is not None else None
             tb = pacing.time_budget_seconds if pacing is not None else None
             min_actionable_rem = max(45.0, min(120.0, est_cycle * 0.45))
             has_time_to_act = rem_time is None or rem_time >= min_actionable_rem
             if tb is not None and rem_time is not None:
-                grace_s = min(
-                    480,
-                    max(
-                        90,
-                        round(min(tb * 0.24, rem_time * 0.55, est_cycle * 1.5)),
-                    ),
-                )
+                horizon_grace = tb * (0.14 + 0.04 * h_scale)
+                cycle_grace = est_cycle * 1.5
+                base_grace = min(max(horizon_grace, cycle_grace), rem_time * 0.55)
+                grace_s = max(90, round(min(base_grace * dilation, rem_time * 0.70)))
             else:
-                grace_s = min(600, max(240, round(est_cycle * 1.5 * dilation)))
+                grace_s = max(600, round(est_cycle * 1.5 * dilation))
+            raw_own_elapsed = q_metrics.get("own_elapsed_seconds")
+            own_elapsed_s = (
+                int(raw_own_elapsed)
+                if isinstance(raw_own_elapsed, int | float)
+                and not isinstance(raw_own_elapsed, bool)
+                and int(raw_own_elapsed) >= 0
+                else elapsed_s
+            )
             max_step_age = max(
                 (
-                    max(0, round(elapsed_s - float(p.turn_started_at_seconds)))
-                    for p in active_explorers
+                    max(0, round(own_elapsed_s - float(p.turn_started_at_seconds)))
+                    for p in unsnoozed_explorers
                     if p.turn_started_at_seconds is not None
                 ),
                 default=0,
             )
-            last_checkin_epoch = (
-                ckpt.checkin_history[-1].wall_epoch if ckpt.checkin_history else 0.0
+            prev_checkin_elapsed = ckpt.last_checkin_metrics.get(
+                "own_elapsed_seconds",
+                ckpt.last_checkin_metrics.get("elapsed_seconds"),
             )
-            since_last_checkin = (
-                max(0.0, time.time() - last_checkin_epoch) if last_checkin_epoch > 0.0 else float(grace_s)
-            )
+            if (
+                ckpt.checkin_history
+                and isinstance(prev_checkin_elapsed, int | float)
+                and not isinstance(prev_checkin_elapsed, bool)
+            ):
+                since_last_checkin = max(0.0, float(own_elapsed_s) - float(prev_checkin_elapsed))
+            elif ckpt.checkin_history and ckpt.checkin_history[-1].wall_epoch > 0.0:
+                since_last_checkin = max(0.0, time.time() - ckpt.checkin_history[-1].wall_epoch)
+            else:
+                since_last_checkin = float(grace_s)
+            min_step_age = min(grace_s, max(90, round(grace_s * 0.45)))
             min_checkin_gap = max(60.0, round(grace_s * 0.55))
             stride_s = max(150, round(grace_s * max(1.0, dilation)))
             if (
                 has_time_to_act
                 and idle_empty_q_s >= grace_s
-                and max_step_age >= min(90, grace_s)
+                and max_step_age >= min_step_age
                 and since_last_checkin >= min_checkin_gap
                 and (
                     ckpt.seen_idle_empty_hw_watermark == 0
@@ -1150,7 +1178,6 @@ def _evaluate_queue_circuit_breakers(
                 )
             ):
                 ckpt.seen_idle_empty_hw_watermark = idle_empty_q_s
-                ckpt.unsnooze_role_members(pulses, "Explorer")
                 rem_clause = f",remaining={int(rem_time)}s" if rem_time is not None else ""
                 reasons.append(
                     f"idle_hardware_empty_queue_explorer_grind("
@@ -1160,6 +1187,26 @@ def _evaluate_queue_circuit_breakers(
         else:
             ckpt.seen_idle_empty_hw_watermark = 0
     return reasons
+
+
+def _is_member_step_snoozed(
+    ckpt: object,
+    pulse: MemberInFlightPulse,
+) -> bool:
+    """Return whether `pulse` is explicitly step-snoozed on its current `(step, item_ids)` anchor."""
+    from .checkpoint import SidecarWatchdogCheckpoint
+
+    assert isinstance(ckpt, SidecarWatchdogCheckpoint)
+    if not ckpt.snoozed_member_steps:
+        return False
+    cur_anchor = ((pulse.step or "").strip().lower(), list(pulse.item_ids))
+    short = pulse.member.rsplit("/", 1)[-1]
+    snooze_key = (
+        pulse.member
+        if pulse.member in ckpt.snoozed_member_steps
+        else (short if short in ckpt.snoozed_member_steps else None)
+    )
+    return snooze_key is not None and ckpt.snoozed_member_steps[snooze_key] == cur_anchor
 
 
 def _resolve_idle_eval_units(

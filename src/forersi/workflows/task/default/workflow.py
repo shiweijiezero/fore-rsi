@@ -1264,6 +1264,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             )
         busy_epoch = self.experiments.last_hardware_busy_epoch
         last_busy = round(busy_epoch, 3) if (busy_epoch is not None and busy_epoch > 0.0) else None
+        busy_elapsed = self.experiments.last_hardware_busy_elapsed
+        last_busy_elapsed = (
+            round(busy_elapsed, 3) if (busy_elapsed is not None and busy_elapsed >= 0.0) else None
+        )
         node_queued = {
             eid: round(sec, 3)
             for eid, sec in tuple(self.experiments.node_queued_seconds.items())
@@ -1296,6 +1300,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "experiment_resource_units": len(self.experiments.resource_units),
             "free_experiment_units": len(self.experiments.free_units()),
             "last_hardware_busy_epoch": last_busy,
+            "last_hardware_busy_elapsed": last_busy_elapsed,
             "authored_workgroups": [EXPLORERS_WORKGROUP_NAME],
             "deterministic_contract_active": self.experiments.deterministic.contract is not None,
             "deterministic_fault_reason": self.experiments.deterministic.fault_reason,

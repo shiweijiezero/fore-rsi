@@ -998,10 +998,12 @@ class ExplorerPoolDriver:
     ) -> tuple[int, tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
         """Read this seat's own independent external-fetch count and current `SharedCache` inventory."""
         own_fetches = 0
+        reported_files = agent.agent_runtime.conversation_files()
+        reported_path = str(reported_files[-1]) if reported_files else None
         tx_path = resolve_live_transcript_path(
             self.workflow.session_directory,
             agent.get_full_name(),
-            None,
+            reported_path,
         )
         if tx_path is not None:
             cur = self._seat_pulse_monitor.advance_transcript_cursor(tx_path)

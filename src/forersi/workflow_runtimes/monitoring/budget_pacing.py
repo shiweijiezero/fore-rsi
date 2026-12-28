@@ -143,6 +143,7 @@ class ProportionalPacingSnapshot:
     target_knowledge_share: float
     target_outer_share: float
     overhead_dilation: float
+    knowledge_overhead_dilation: float
     outer_overhead_dilation: float
     watchdog_fallback_seconds: int
     cold_start_stall_seconds: int
@@ -220,6 +221,22 @@ def _compute_overhead_dilation(
     return 1.0 + 4.0 * clamped_conf * (excess**1.5)
 
 
+def _compute_knowledge_overhead_dilation(
+    actual_share: float,
+    target_share: float,
+    *,
+    confidence: float,
+) -> float:
+    """Compute smooth `>= 1.0` knowledge-curation dilation from relative knowledge-share overrun."""
+    clamped_actual = min(1.0, _finite_non_negative(actual_share))
+    clamped_target = min(0.5, max(0.02, _finite_non_negative(target_share, default=0.05)))
+    clamped_conf = min(1.0, _finite_non_negative(confidence))
+    if clamped_actual <= clamped_target or clamped_conf <= 0.0:
+        return 1.0
+    overrun_ratio = (clamped_actual - clamped_target) / clamped_target
+    return 1.0 + clamped_conf * (overrun_ratio**1.2)
+
+
 def compute_proportional_pacing(
     *,
     time_budget_seconds: float | None,
@@ -272,6 +289,11 @@ def compute_proportional_pacing(
     target_outer = 0.14 * (0.55 + 0.45 * h_scale)
 
     dilation = _compute_overhead_dilation(non_exec_share, target_non_exec, confidence=confidence)
+    knowledge_dilation = _compute_knowledge_overhead_dilation(
+        clamped_knowledge,
+        target_knowledge,
+        confidence=confidence,
+    )
     outer_dilation = _compute_overhead_dilation(clamped_outer, target_outer, confidence=confidence)
 
     base_default = max(60, int(configured_watchdog_default))
@@ -339,6 +361,7 @@ def compute_proportional_pacing(
         target_knowledge_share=round(target_knowledge, 4),
         target_outer_share=round(target_outer, 4),
         overhead_dilation=round(dilation, 3),
+        knowledge_overhead_dilation=round(knowledge_dilation, 3),
         outer_overhead_dilation=round(outer_dilation, 3),
         watchdog_fallback_seconds=int(wd_fallback),
         cold_start_stall_seconds=int(cold_stall),

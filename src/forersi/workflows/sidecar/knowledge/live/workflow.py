@@ -335,6 +335,7 @@ class SidecarKnowledgeLiveWorkflow(
         batch_node_ids: Sequence[str] = (),
         scout_plan: ProactiveScoutPlan | None = None,
         network_reachability: str | None = None,
+        pacing: ProportionalPacingSnapshot | None = None,
     ) -> KnowledgeTurnOutcome:
         """Execute one unified `knowledge-1` + `sidecar-checker` turn for batch curation and/or scouting.
 
@@ -407,7 +408,11 @@ class SidecarKnowledgeLiveWorkflow(
         agent = await self.ensure_lead_member(workspace_id)
         if await self.rotate_lead_if_needed(agent):
             agent = await self.ensure_lead_member(workspace_id)
-        pacing = await asyncio.to_thread(resolve_session_proportional_pacing, target_session)
+        effective_pacing = (
+            pacing
+            if pacing is not None
+            else await asyncio.to_thread(resolve_session_proportional_pacing, target_session)
+        )
         outcome = await self.execute_knowledge_turn_with_review(
             agent,
             template_name="knowledge/curate_batch.j2",
@@ -422,7 +427,7 @@ class SidecarKnowledgeLiveWorkflow(
                 "literature_cache_dir": lit_dir.resolve(),
                 "repos_cache_dir": repos_dir.resolve(),
                 "dossier_path": dossier_path,
-                "knowledge_scope_max_cards": pacing.knowledge_scope_max_cards,
+                "knowledge_scope_max_cards": effective_pacing.knowledge_scope_max_cards,
             },
             dossier_path=dossier_path,
             evidence_paths=tuple(merged_evidence),

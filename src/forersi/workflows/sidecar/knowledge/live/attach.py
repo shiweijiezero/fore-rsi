@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -471,13 +472,14 @@ class AttachedKnowledgeLiveSidecar:
                     if (item := items_by_id.get(nid)) is not None
                     for _, is_disproved in resolve_item_knowledge_refs(item)
                 )
-                knowledge_over_budget = (
-                    pacing.spend_confidence >= 0.35
-                    and pacing.knowledge_share > pacing.target_knowledge_share
-                )
+                kb_dilation = pacing.knowledge_overhead_dilation
+                if pacing.overhead_dilation > 1.35:
+                    kb_dilation = max(kb_dilation, pacing.overhead_dilation)
                 effective_interval = (
-                    max(interval, round(interval * pacing.overhead_dilation))
-                    if interval > 0 and (knowledge_over_budget or pacing.overhead_dilation > 1.35)
+                    max(interval, math.ceil(interval * kb_dilation))
+                    if interval > 0
+                    and (pacing.spend_confidence >= 0.35 or pacing.overhead_dilation > 1.35)
+                    and kb_dilation > 1.05
                     else interval
                 )
                 batch_due = bool(unprocessed) and (
@@ -501,6 +503,7 @@ class AttachedKnowledgeLiveSidecar:
                     batch_node_ids=batch_for_turn,
                     scout_plan=scout_plan,
                     network_reachability=net_state,
+                    pacing=pacing,
                 )
                 return outcome.approved
             finally:

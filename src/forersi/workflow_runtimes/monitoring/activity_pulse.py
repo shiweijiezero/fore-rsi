@@ -1203,6 +1203,21 @@ def apply_pulse_jsonl_record(
                 current_compactions=current_compactions,
                 is_sidechain=is_sidechain,
             )
+        elif ptype == "web_search_call":
+            ws_call_id = str(payload.get("call_id") or payload.get("id") or "").strip()
+            record_tool_invocation(
+                cursor,
+                "web_search",
+                ws_call_id,
+                tool_input=payload.get("action") or payload.get("query") or payload,
+                current_compactions=current_compactions,
+                is_sidechain=is_sidechain,
+            )
+            if ws_call_id and str(payload.get("status") or "").strip().lower() in (
+                "completed",
+                "failed",
+            ):
+                cursor.open_tools.pop(ws_call_id, None)
         elif ptype in ("function_call_output", "custom_tool_call_output"):
             _settle_tool_result(
                 cursor,

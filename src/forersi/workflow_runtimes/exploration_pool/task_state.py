@@ -106,6 +106,7 @@ __all__ = [
     "parse_task_budgets",
     "parse_task_exploration_policy",
     "pop_knowledge_curation_request",
+    "read_declared_knowledge_curation_interval",
     "read_latest_task_revision",
     "read_latest_task_revision_with_number",
     "read_no_external_benchmarks_confirmed",
@@ -791,7 +792,7 @@ def _coerce_non_negative_int(raw: object, *, minimum: int, default: int) -> int:
     return default
 
 
-def _extract_raw_knowledge_curation_interval(payload: Mapping[str, object] | None) -> int | None:
+def read_declared_knowledge_curation_interval(payload: Mapping[str, object] | None) -> int | None:
     """Return an explicitly configured `constraints.knowledge_curation_interval`, or `None` when omitted."""
     if not isinstance(payload, Mapping):
         return None
@@ -981,7 +982,7 @@ def parse_task_exploration_policy(
     sub = payload.get("task_submission", payload)
     raw_constraints = sub.get("constraints") if isinstance(sub, Mapping) else None
     constraints = raw_constraints if isinstance(raw_constraints, Mapping) else {}
-    explicit_kb = _extract_raw_knowledge_curation_interval(payload)
+    explicit_kb = read_declared_knowledge_curation_interval(payload)
     resolved_kb = (
         explicit_kb
         if explicit_kb is not None
@@ -1256,8 +1257,8 @@ def resolve_exploration_cadence_policy(
             "knowledge_curation_interval",
             policy_revision=policy_rev,
             latest_revision=latest_num,
-            current_value=_extract_raw_knowledge_curation_interval(latest_payload),
-            recorded_value=_extract_raw_knowledge_curation_interval(recorded_payload),
+            current_value=read_declared_knowledge_curation_interval(latest_payload),
+            recorded_value=read_declared_knowledge_curation_interval(recorded_payload),
             explicit_cadence_revisions=explicit_revs,
             has_recorded_revision=recorded_payload is not None,
         ):
