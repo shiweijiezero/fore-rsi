@@ -522,7 +522,7 @@
 
     const groups = [
       ["global", [["coordinator", true, "gpt-5.4"]]],
-      ["explorers", [["explorer-1", true, t < 11.5 ? "#1" : "#4"], ["explorer-2", true, "#3"], ["explorer-3", t < 11.0, "#2"], ["explorer-4", t > 15.2, "#5"]]],
+      ["explorers", [["explorer-1", true, t < 11.5 ? "#184" : "#209"], ["explorer-2", true, "#69"], ["explorer-3", t < 11.0, "#181"], ["explorer-4", t > 15.2, "#73"]]],
       ["checkers", [["checker-1", true, "review"]]],
       ["experimenters", [["experimenter-1", true, "slot-0"], ["experimenter-2", true, "slot-1"]]],
       ["watchdogs", [["watchdog-1", t > 10.0, t > 15.5 ? "2 rev" : "1 rev"]]],
@@ -604,7 +604,7 @@
       const activeLowerIdx = isTeam ? 2 : 0;
       const visibleNodeLabel = t < 12.2
         ? (lang === "zh" ? "节点 #0" : "Node #0")
-        : (t < 15.8 ? (lang === "zh" ? "节点 #4" : "Node #4") : W.dTabs[1]);
+        : (t < 15.8 ? (lang === "zh" ? "节点 #209" : "Node #209") : W.dTabs[1]);
       const dTabsSynced = [
         ["overview", W.dTabs[0]],
         ["node", visibleNodeLabel],
@@ -626,10 +626,10 @@
 
       if (isCurve) {
         const cProg = clamp01(0.12 + ((t - 20.2) / 2.4) * 0.88);
-        out = renderProgressCurveSvg("sglang", cProg, "5", "wt");
+        out = renderProgressCurveSvg("sglang", cProg, SCENARIOS[0].defaultNode, "wt");
         let rowsHtml = "";
         W.rows.forEach(function (r) {
-          const isBest = r[0].indexOf("#5") === 0;
+          const isBest = r[0].indexOf("#" + SCENARIOS[0].defaultNode) === 0;
           rowsHtml +=
             '<tr class="' + (isBest ? "row-best" : "") + '">' +
               "<td>" + esc(r[0]) + "</td>" +
@@ -666,12 +666,12 @@
         }
 
         const N = [
-          { idx: 0, x: 18,  y: 132, w: 214, h: 76, kind: "base",    t0: 5.6  },
-          { idx: 1, x: 272, y: 44,  w: 226, h: 76, kind: "mature",  t0: 8.0  },
-          { idx: 2, x: 272, y: 134, w: 226, h: 76, kind: "retired", t0: 8.6  },
-          { idx: 3, x: 272, y: 224, w: 226, h: 76, kind: "active",  t0: 9.2  },
-          { idx: 4, x: 536, y: 44,  w: 226, h: 76, kind: "mature",  t0: 12.0 },
-          { idx: 5, x: 794, y: 132, w: 210, h: 78, kind: "win",     t0: 15.8 },
+          { idx: 0, nid: "0",   x: 18,  y: 132, w: 214, h: 76, kind: "base",    t0: 5.6  },
+          { idx: 1, nid: "184", x: 272, y: 44,  w: 226, h: 76, kind: "mature",  t0: 8.0  },
+          { idx: 2, nid: "181", x: 272, y: 134, w: 226, h: 76, kind: "retired", t0: 8.6  },
+          { idx: 3, nid: "69",  x: 272, y: 224, w: 226, h: 76, kind: "active",  t0: 9.2  },
+          { idx: 4, nid: "209", x: 536, y: 44,  w: 226, h: 76, kind: "mature",  t0: 12.0 },
+          { idx: 5, nid: "73",  x: 794, y: 132, w: 210, h: 78, kind: "win",     t0: 15.8 },
         ];
 
         if (t >= N[1].t0) out += drawAnimatedEdge(232, 170, 272, 82,  "#64748b", (t - N[1].t0) / 0.45, false, false);
@@ -693,7 +693,7 @@
           const dotColor = isWin ? "#0b7550" : (n.kind === "mature" ? "#10b981" : (n.kind === "active" ? "#1668dc" : "#64748b"));
           const yOff = ((1 - p) * 8).toFixed(1);
 
-          out += '<g class="g-node" data-nid="' + n.idx + '" tabindex="0" role="button" aria-label="' + esc(nodeAriaLabel(lines)) + '" style="cursor:pointer" opacity="' + p.toFixed(3) + '" transform="translate(' + n.x + "," + (n.y + Number(yOff)) + ')">';
+          out += '<g class="g-node" data-nid="' + n.nid + '" tabindex="0" role="button" aria-label="' + esc(nodeAriaLabel(lines)) + '" style="cursor:pointer" opacity="' + p.toFixed(3) + '" transform="translate(' + n.x + "," + (n.y + Number(yOff)) + ')">';
           out += '<rect y="1.6" width="' + n.w + '" height="' + n.h + '" rx="7" fill="#090d16" fill-opacity="0.032"/>';
           if (isWin) {
             out += '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="9" fill="none" stroke="#0d9468" stroke-width="1.35" opacity="0.28"/>';
@@ -716,7 +716,7 @@
         W.rows.forEach(function (r) {
           const rp = easeOut((t - r[6]) / 0.45);
           if (rp <= 0.01) return;
-          const isBest = r[0].indexOf("#5") === 0;
+          const isBest = r[0].indexOf("#" + SCENARIOS[0].defaultNode) === 0;
           rowsHtml +=
             '<tr class="' + (isBest ? "row-best" : "") + '" style="opacity:' + rp.toFixed(3) + '">' +
               "<td>" + esc(r[0]) + "</td>" +
@@ -742,25 +742,30 @@
           "</g>";
 
         const coords = [
-          [20, 42, 294], [20, 126, 294], [20, 210, 294],
-          [348, 42, 326], [348, 126, 326], [348, 210, 326],
-          [712, 62, 286], [712, 162, 286],
+          [20, 38, 294, 58], [20, 108, 294, 58], [20, 178, 294, 58], [20, 248, 294, 58],
+          [348, 42, 326, 66], [348, 126, 326, 66], [348, 210, 326, 66],
+          [712, 62, 286, 66], [712, 162, 286, 66],
         ];
         W.team.forEach(function (item, idx) {
           const cp = easeOut((t - (23.8 + idx * 0.08)) / 0.45);
           if (cp <= 0.01) return;
           const xyw = coords[idx];
+          if (!xyw) return;
+          const cardH = xyw[3];
           const cleanName = String(item[0]).replace(/^[✓●○]\s*/, "");
           const dotCol = item[3] === "#52b788" ? "#0b7550" : (item[3] === "#60a5fa" ? "#1668dc" : (item[3] === "#a78bfa" ? "#6d48c7" : "#5c5a53"));
+          const headY = cardH <= 60 ? 20 : 22;
+          const lineY = cardH <= 60 ? 28 : 31;
+          const descY = cardH <= 60 ? 44 : 48;
           out +=
             '<g opacity="' + cp.toFixed(3) + '" transform="translate(' + xyw[0] + "," + (xyw[1] + (1 - cp) * 7) + ')">' +
-              '<rect y="1.6" width="' + xyw[2] + '" height="66" rx="7" fill="#090d16" fill-opacity="0.032"/>' +
-              '<rect width="' + xyw[2] + '" height="66" rx="7" fill="#ffffff" stroke="#dce0ea" stroke-width="1.15"/>' +
-              '<circle cx="13" cy="18" r="3" fill="' + dotCol + '"/>' +
-              '<text x="22" y="22" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="650" fill="#090d16">' + esc(cleanName) + "</text>" +
-              '<text x="' + (xyw[2] - 12) + '" y="22" text-anchor="end" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.2" fill="#5c5a53">' + esc(item[1]) + "</text>" +
-              '<line x1="10" y1="31" x2="' + (xyw[2] - 10) + '" y2="31" stroke="#f1f3f8" stroke-width="1"/>' +
-              '<text x="12" y="48" font-size="11.3" fill="#475569">' + esc(item[2]) + "</text>" +
+              '<rect y="1.6" width="' + xyw[2] + '" height="' + cardH + '" rx="7" fill="#090d16" fill-opacity="0.032"/>' +
+              '<rect width="' + xyw[2] + '" height="' + cardH + '" rx="7" fill="#ffffff" stroke="#dce0ea" stroke-width="1.15"/>' +
+              '<circle cx="13" cy="' + (headY - 4) + '" r="3" fill="' + dotCol + '"/>' +
+              '<text x="22" y="' + headY + '" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.4" font-weight="650" fill="#090d16">' + esc(cleanName) + "</text>" +
+              '<text x="' + (xyw[2] - 12) + '" y="' + headY + '" text-anchor="end" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10" fill="#5c5a53">' + esc(item[1]) + "</text>" +
+              '<line x1="10" y1="' + lineY + '" x2="' + (xyw[2] - 10) + '" y2="' + lineY + '" stroke="#f1f3f8" stroke-width="1"/>' +
+              '<text x="12" y="' + descY + '" font-size="11.1" fill="#475569">' + esc(item[2]) + "</text>" +
             "</g>";
         });
         out += drawAnimatedEdge(314, 75, 348, 75, "#94a3b8", (t - 24.1) / 0.4, false);
@@ -919,6 +924,8 @@
       ["foot-cli", L.urls.cli],
       ["link-wf", L.urls.wf],
       ["foot-wf", L.urls.wf],
+      ["link-kb", L.urls.kb],
+      ["foot-kb", L.urls.kb],
       ["link-tasks", L.urls.tasks],
       ["foot-tasks", L.urls.tasks],
       ["foot-contrib", L.urls.contrib],
@@ -1142,19 +1149,26 @@
       '<text x="706" y="24" font-size="11.6" font-weight="650" fill="#5c5a53">' + esc(cols[2]) + "</text>";
 
     function colCards(list, x, w, y0, step) {
+      const compact = list.length >= 4;
+      const cardH = compact ? 58 : 64;
+      const startY = compact ? 38 : y0;
+      const pitch = compact ? 70 : step;
+      const headY = compact ? 20 : 21.5;
+      const lineY = compact ? 28 : 30.5;
+      const descY = compact ? 44 : 46.5;
       list.forEach(function (item, idx) {
-        const y = y0 + idx * step;
+        const y = startY + idx * pitch;
         const dot = mapLightTeamDot(item[3]);
         const cleanName = String(item[0]).replace(/^[✓●○]\s*/, "");
         svg +=
           '<g transform="translate(' + x + "," + y + ')">' +
-            '<rect y="1.6" width="' + w + '" height="64" rx="7" fill="#090d16" fill-opacity="0.032"/>' +
-            '<rect width="' + w + '" height="64" rx="7" fill="#ffffff" stroke="#dce0ea" stroke-width="1.15"/>' +
-            '<circle cx="13" cy="17.5" r="3" fill="' + dot + '"/>' +
-            '<text x="22" y="21.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="650" fill="#090d16">' + esc(cleanName) + "</text>" +
-            '<text x="' + (w - 12) + '" y="21.5" text-anchor="end" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.2" fill="#5c5a53">' + esc(item[1]) + "</text>" +
-            '<line x1="10" y1="30.5" x2="' + (w - 10) + '" y2="30.5" stroke="#f1f3f8" stroke-width="1"/>' +
-            '<text x="12" y="46.5" font-size="11.3" fill="#475569">' + esc(item[2][lang]) + "</text>" +
+            '<rect y="1.6" width="' + w + '" height="' + cardH + '" rx="7" fill="#090d16" fill-opacity="0.032"/>' +
+            '<rect width="' + w + '" height="' + cardH + '" rx="7" fill="#ffffff" stroke="#dce0ea" stroke-width="1.15"/>' +
+            '<circle cx="13" cy="' + (headY - 4) + '" r="3" fill="' + dot + '"/>' +
+            '<text x="22" y="' + headY + '" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.4" font-weight="650" fill="#090d16">' + esc(cleanName) + "</text>" +
+            '<text x="' + (w - 12) + '" y="' + headY + '" text-anchor="end" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10" fill="#5c5a53">' + esc(item[1]) + "</text>" +
+            '<line x1="10" y1="' + lineY + '" x2="' + (w - 10) + '" y2="' + lineY + '" stroke="#f1f3f8" stroke-width="1"/>' +
+            '<text x="12" y="' + descY + '" font-size="11.1" fill="#475569">' + esc(item[2][lang]) + "</text>" +
           "</g>";
       });
     }
@@ -1620,7 +1634,7 @@
       const tabEl = ev.target && ev.target.closest ? ev.target.closest("[data-wt-lower]") : null;
       if (!tabEl) return;
       const targetLower = tabEl.getAttribute("data-wt-lower");
-      const activeNid = wtTime < 12.2 ? "0" : (wtTime < 15.8 ? "4" : SCENARIOS[0].defaultNode);
+      const activeNid = wtTime < 12.2 ? "0" : (wtTime < 15.8 ? "209" : SCENARIOS[0].defaultNode);
       enterInteractiveFromWalkthrough(activeNid, targetLower);
       const nextTab = document.querySelector('#lower-tabbar [data-lower="' + String(targetLower).replace(/"/g, "") + '"]');
       if (ev.detail === 0 && nextTab && typeof nextTab.focus === "function") nextTab.focus();
