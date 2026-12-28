@@ -5,7 +5,7 @@
 
 Owns agent role bindings, blind `CheckerAgent` team-chat isolation (`allows_team_messaging = False`),
 and isolated Git worktree allocation (`create_maintenance_candidate`). Structured schemas and
-deterministic stage/blind-review validators live in `validators.py` and are re-exported in `__all__`.
+deterministic stage/blind-review validators live directly in `validators.py`.
 """
 
 from __future__ import annotations
@@ -46,25 +46,10 @@ from forersi.workflows.rsi.change_ledger import run_git_query
 
 from .validators import (
     BlindTechnicalReview,
-    CandidateRouteTradeoff,
-    CausalAndAssetAudit,
-    MaintenanceAction,
     MaintenanceCheckDecision,
-    MaintenanceMode,
-    MaintenanceRejectionKind,
-    MaintenanceScope,
     MaintenanceTurnDecision,
-    PlannedMaintenanceSlice,
     ScopeAndDesignPlan,
-    SliceExecutionAction,
     SliceExecutionReport,
-    build_maintain_shared_context,
-    clean_nonempty_texts,
-    commit_maintenance_turn,
-    validate_blind_technical_review,
-    validate_maintenance_check,
-    validate_scope_and_design_plan,
-    validate_slice_execution,
 )
 from .worktree import (
     provision_candidate_git_worktree,
@@ -78,30 +63,10 @@ if TYPE_CHECKING:
     from .workflow import ForersiMaintainWorkflow
 
 __all__ = [
-    "BlindTechnicalReview",
-    "CandidateRouteTradeoff",
-    "CausalAndAssetAudit",
     "CheckerAgent",
     "CoordinatorAgent",
     "MaintainerAgent",
-    "MaintenanceAction",
-    "MaintenanceCheckDecision",
-    "MaintenanceMode",
-    "MaintenanceRejectionKind",
-    "MaintenanceScope",
-    "MaintenanceTurnDecision",
-    "PlannedMaintenanceSlice",
-    "ScopeAndDesignPlan",
-    "SliceExecutionAction",
-    "SliceExecutionReport",
-    "build_maintain_shared_context",
-    "clean_nonempty_texts",
-    "commit_maintenance_turn",
     "create_maintenance_candidate",
-    "validate_blind_technical_review",
-    "validate_maintenance_check",
-    "validate_scope_and_design_plan",
-    "validate_slice_execution",
 ]
 
 

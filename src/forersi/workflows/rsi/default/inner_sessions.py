@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import subprocess
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -26,11 +27,14 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
+from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import read_session_workflow_record
 from forersi.sessions.manager import (
+    find_terminal_session,
     stop_session,
+    stop_workflow_and_terminal,
 )
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
@@ -88,10 +92,12 @@ __all__ = [
     "resolve_coupled_inner_workflow_spec",
     "resolve_existing_inner_directories",
     "resume_paused_managed_inner_sessions",
+    "stop_accidental_recursive_session",
     "stop_managed_inner_sessions",
     "sync_outer_cadence_to_managed_inner",
     "sync_outer_inner_roles_to_managed_inners",
     "sync_outer_operator_intent_to_inner",
+    "validate_non_recursive_inner_session",
 ]
 
 _INNER_TASK_FLAG_RE = re.compile(r"--task(?:\s+|=)[\"'`]?([^\s\"'`,;\\)]+)")
@@ -100,6 +106,88 @@ _INNER_TASK_FLAG_RE = re.compile(r"--task(?:\s+|=)[\"'`]?([^\s\"'`,;\\)]+)")
 # ------------------------------------------------------------------
 # Session discovery, outer <-> inner sync, and lifecycle cascades
 # ------------------------------------------------------------------
+
+
+async def stop_accidental_recursive_session(inner_dir: Path) -> None:
+    """Stop a mistakenly spawned recursive `rsi-default` inner session immediately without stdout noise."""
+    terminal_session: dict[str, object] | None = None
+    with suppress(ImportError, OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+        terminal_session = await find_terminal_session(inner_dir.name)
+    with suppress(ImportError, OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+        await stop_workflow_and_terminal(
+            inner_dir.name,
+            inner_dir.parent,
+            terminal_session,
+            best_effort=True,
+            allow_relocated_record=True,
+        )
+
+
+async def validate_non_recursive_inner_session(
+    workflow: RsiDefaultWorkflow,
+    inner_ref: str,
+    *,
+    require_existing_record: bool = False,
+) -> tuple[Path, str]:
+    """Verify `inner_ref` is neither the outer session itself nor a recursive `rsi-default` session."""
+    cleaned = inner_ref.strip()
+    if not cleaned:
+        raise ToolError("`target_inner_session` cannot be empty.")
+    output_root = workflow.session_directory.parent.resolve()
+    try:
+        _, _, inner_dir = resolve_monitored_session_target(output_root, cleaned)
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+    resolved_inner = inner_dir.resolve()
+    if resolved_inner == workflow.session_directory.resolve():
+        raise ToolError(
+            "Inner target session cannot be the outer `rsi-default` session itself; "
+            "launch a distinct inner task session with an explicit Task-layer `--workflow` "
+            "(such as the `#0` snapshot directory, `task-default`, or `task-inference`)."
+        )
+
+    record_file = (
+        WorkflowRunner.runtime_directory(resolved_inner) / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    checkpoint_file = (
+        WorkflowRunner.runtime_directory(resolved_inner)
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "checkpoint.json"
+    )
+    raw_record: dict[str, object] | None = None
+    if record_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed = json.loads(record_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                raw_record = parsed
+    elif require_existing_record and not checkpoint_file.is_file():
+        raise ToolError(
+            f"Inner target session {cleaned!r} has no `runtime/{WorkflowConfig.SESSION_RECORD_NAME}` "
+            f"at `{resolved_inner}`; launch it first with an explicit Task-layer `--workflow`."
+        )
+
+    has_saved_identity = raw_record is not None or checkpoint_file.is_file()
+    inferred_name = (
+        WorkflowRunner.infer_saved_workflow_name(resolved_inner, raw_record)
+        if has_saved_identity
+        else ""
+    )
+    raw_spec = str((raw_record or {}).get("workflow_spec") or "").strip()
+    is_recursive_rsi = inferred_name == workflow.workflow_name or raw_spec == workflow.workflow_name
+    if not is_recursive_rsi and raw_spec:
+        with suppress(Exception):
+            loaded_cls = await asyncio.to_thread(load_workflow_class, raw_spec)
+            is_recursive_rsi = loaded_cls.workflow_name == workflow.workflow_name
+
+    if is_recursive_rsi:
+        if record_file.is_file():
+            await stop_accidental_recursive_session(resolved_inner)
+        raise ToolError(
+            f"Inner target session {resolved_inner.name!r} uses `workflow_name == 'rsi-default'` "
+            "(recursive launch stopped). Launch the inner task session with an explicit Task-layer "
+            "`--workflow` (such as the `#0` snapshot directory, `task-default`, or `task-inference`)."
+        )
+    return resolved_inner, (inferred_name or WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK)
 
 
 def extract_reference_session_directories(

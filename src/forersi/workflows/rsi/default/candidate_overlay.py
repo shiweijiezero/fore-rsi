@@ -36,6 +36,8 @@ from forersi.workflow_runtimes.workflow_check import verify_workflow_contracts
 from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
 from forersi.workflows.task.default.overlay import find_hot_switch_incompatible_overrides
 
+from .inner_sessions import validate_non_recursive_inner_session
+
 if TYPE_CHECKING:
     from .tools import EvidenceAndDynamicsReview
     from .workflow import RsiDefaultWorkflow
@@ -70,8 +72,6 @@ async def seed_baseline_workflow_candidate(
     scaffolds or copies its overlay workspace directory, optionally binds `target_inner_session`,
     and raises `ToolError` if the pool is already populated or `source_workflow` is invalid.
     """
-    from .inner_bootstrap import validate_non_recursive_inner_session
-
     rev = workflow.task.current_task
     if rev is None:
         raise ToolError("No active TaskRevision.")

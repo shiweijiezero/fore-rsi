@@ -1084,18 +1084,24 @@ class BaseWorkflow(ABC):
         """
         return {}
 
-    def try_rollback_active_overlay_on_first_lap_fault(
+    async def try_rollback_active_overlay_on_first_lap_fault(
         self,
         *,
         hook_name: str,
         error: BaseException,
+        fault_node_ids: Sequence[str] = (),
     ) -> bool:
         """Atomically roll back an active `.workflow-switch` overlay in `<1ms` on a first-lap fault.
 
-        Uses duck-typed overlay attributes (`active_overlay`, `rollback_overlay`, `exploration_pool`)
-        so `workflow_runtimes/` stays workflow-neutral while protecting live `.workflow-switch`
-        sessions when a candidate triggers a first-lap turn or submission crash before any node
-        settles on the new overlay.
+        Uses duck-typed overlay attributes (`active_overlay`, `overlay_for_node`, `node_overlays`,
+        `rollback_overlay`, `exploration_pool`) so `workflow_runtimes/` stays workflow-neutral
+        while protecting live `.workflow-switch` sessions when a candidate triggers a first-lap
+        turn or submission crash before any node settles on the new overlay.
+
+        Multi-slot ownership guard: when `fault_node_ids` is non-empty, confirms at least one
+        faulting node is actually bound to `active_overlay` (not pinned to an older overlay in
+        `node_overlays`) before rolling back, and reads `exploration_pool.list()` via
+        `asyncio.to_thread` so SQLite never blocks the event loop.
         """
         active_overlay = getattr(self, "active_overlay", None)
         rollback_fn = getattr(self, "rollback_overlay", None)
@@ -1104,6 +1110,20 @@ class BaseWorkflow(ABC):
         overlay_dir = getattr(active_overlay, "package_dir", None)
         if not isinstance(overlay_dir, Path):
             return False
+
+        clean_fault_nodes = tuple(str(nid).strip() for nid in fault_node_ids if str(nid).strip())
+        if clean_fault_nodes:
+            overlay_for_node = getattr(self, "overlay_for_node", None)
+            node_overlays = getattr(self, "node_overlays", None)
+            if callable(overlay_for_node):
+                if not any(overlay_for_node(nid) is active_overlay for nid in clean_fault_nodes):
+                    return False
+            elif isinstance(node_overlays, Mapping) and not any(
+                node_overlays.get(nid, active_overlay) is active_overlay
+                for nid in clean_fault_nodes
+            ):
+                return False
+
         pool = getattr(self, "exploration_pool", None)
         if pool is not None:
             from forersi.workflow_runtimes.monitoring.session_monitor import (
@@ -1113,9 +1133,10 @@ class BaseWorkflow(ABC):
 
             targets = normalize_workflow_source_targets(str(overlay_dir))
             try:
+                items = await asyncio.to_thread(pool.list)
                 settled_on_overlay = sum(
                     1
-                    for item in pool.list()
+                    for item in items
                     if item.status in ("mature", "retired", "rejected")
                     and matches_workflow_source(item.workflow_source, targets)
                 )
@@ -1123,6 +1144,10 @@ class BaseWorkflow(ABC):
                 settled_on_overlay = 0
             if settled_on_overlay > 0:
                 return False
+
+        # Re-verify `active_overlay` did not change across the `to_thread` yield.
+        if getattr(self, "active_overlay", None) is not active_overlay:
+            return False
         logger.warning(
             "Auto-rolling back first-lap `.workflow-switch` overlay {} after {}: {}",
             overlay_dir,

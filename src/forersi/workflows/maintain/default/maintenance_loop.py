@@ -40,8 +40,6 @@ from forersi.workflow_runtimes.workflow_check.hygiene import find_stray_build_ar
 from .blind_check import (
     attach_maintain_register_tail,
     execute_maintenance_decision,
-    resolve_finish_target_candidate,
-    run_blind_check_passes,
 )
 from .state_machine import (
     MAINTAIN_STATE_GRAPH,
@@ -52,12 +50,14 @@ from .state_machine import (
 from .tools import (
     CheckerAgent,
     MaintainerAgent,
+    create_maintenance_candidate,
+)
+from .validators import (
     MaintenanceTurnDecision,
     ScopeAndDesignPlan,
     SliceExecutionReport,
     build_maintain_shared_context,
     commit_maintenance_turn,
-    create_maintenance_candidate,
     validate_scope_and_design_plan,
     validate_slice_execution,
 )
@@ -70,9 +70,6 @@ if TYPE_CHECKING:
     from .workflow import ForersiMaintainWorkflow
 
 __all__ = [
-    "execute_maintenance_decision",
-    "resolve_finish_target_candidate",
-    "run_blind_check_passes",
     "run_maintainer_graph_cycle",
     "run_maintenance_subflow",
 ]

@@ -58,7 +58,6 @@ from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflows.sidecar.watchdog.wakeup_monitor import WATCHDOG_CAUSAL_RESET_FILENAME
 
 from .candidate_overlay import (
-    scaffold_overlay_workflow_directory,
     seed_baseline_workflow_candidate,
     supervisor_principle_file_paths,
     validate_candidate_workflow_directory,
@@ -67,15 +66,10 @@ from .candidate_overlay import (
 from .checkpoint import DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
 from .inner_bootstrap import (
     stage_managed_inner_session_files,
-    stop_accidental_recursive_session,
     validate_and_snapshot_inner_submission,
-    validate_non_recursive_inner_session,
 )
-from .inner_sessions import detect_distinct_inner_task_file
-from .inner_telemetry import (
-    derive_inner_verification_horizon_seconds,
-    read_inner_full_evaluation_summary,
-)
+from .inner_sessions import validate_non_recursive_inner_session
+from .inner_telemetry import derive_inner_verification_horizon_seconds
 
 if TYPE_CHECKING:
     from .workflow import RsiDefaultWorkflow
@@ -103,16 +97,6 @@ __all__ = [
     "WorkflowCheckDecision",
     "WorkflowCodeAndCraftAudit",
     "WorkflowDeploymentMode",
-    "derive_inner_verification_horizon_seconds",
-    "detect_distinct_inner_task_file",
-    "read_inner_full_evaluation_summary",
-    "scaffold_overlay_workflow_directory",
-    "seed_baseline_workflow_candidate",
-    "stage_managed_inner_session_files",
-    "stop_accidental_recursive_session",
-    "supervisor_principle_file_paths",
-    "validate_candidate_workflow_directory",
-    "validate_non_recursive_inner_session",
 ]
 
 _RUNTIME_METADATA_ONLY_FILENAMES: frozenset[str] = frozenset(

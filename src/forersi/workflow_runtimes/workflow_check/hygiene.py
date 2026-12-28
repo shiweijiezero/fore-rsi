@@ -236,16 +236,6 @@ def _check_dunder_all_exports(rel_path: str, tree: ast.Module, *, violations: li
             )
 
 
-_LEGACY_SIBLING_PRIVATE_IMPORTS: frozenset[tuple[str, str]] = frozenset(
-    {
-        (
-            "src/forersi/workflows/task/default/deterministic_scheduler.py",
-            "_select_item_key_measurement",
-        ),
-    }
-)
-
-
 def _check_cross_module_private_imports(
     rel_path: str,
     tree: ast.Module,
@@ -261,8 +251,6 @@ def _check_cross_module_private_imports(
         for alias in node.names:
             name = alias.name
             if not name.startswith("_") or name.startswith("__"):
-                continue
-            if (rel_path, name) in _LEGACY_SIBLING_PRIVATE_IMPORTS:
                 continue
             source_mod = f"{'.' * node.level}{node.module or ''}"
             violations.append(

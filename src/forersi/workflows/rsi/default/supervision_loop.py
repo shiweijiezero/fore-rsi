@@ -66,7 +66,6 @@ from .inner_sessions import resolve_active_inner_dir
 from .inner_telemetry import (
     compute_first_lap_slot_summary,
     derive_inner_verification_horizon_seconds,
-    detect_inner_frontier_or_gap_stagnation,
     evaluate_inner_process_imbalance_wakeups,
     filter_macro_outer_wake_reasons,
     read_inner_full_evaluation_summary,
@@ -90,12 +89,7 @@ if TYPE_CHECKING:
 __all__ = [
     "RSI_STATE_GRAPH",
     "RsiStep",
-    "bootstrap_managed_inner_session_zero_token",
-    "build_inner_launch_defaults",
-    "build_inner_primary_paths",
     "can_complete_single_step_observation",
-    "compute_first_lap_slot_summary",
-    "detect_inner_frontier_or_gap_stagnation",
     "run_supervision_subflow",
 ]
 

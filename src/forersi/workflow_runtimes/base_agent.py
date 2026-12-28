@@ -92,6 +92,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentNonRetryableTurnError,
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
+    AgentTransientTurnError,
     archive_and_reset_git_workspace,
     classify_turn_error,
     is_closed_runtime_turn_race,
@@ -934,7 +935,6 @@ class BaseAgent:
         overflow_recoveries = 0
         missing_session_recoveries = 0
         local_self_heals = 0
-        first_lap_overlay_rollbacks = 0
         dispatched_inbox_for_overflow: list[InboxMessage] = []
         status: ToolSubmissionStatus = "not_submitted"
         self.active_step_name = step_label
@@ -975,21 +975,16 @@ class BaseAgent:
                     except TURN_RUNTIME_EXCEPTIONS as error:
                         sent_this_attempt = sent_this_attempt or self._last_attempt_dispatched
                         await self.raise_if_turn_kicked(active_generation, cause=error)
-                        if (
-                            first_lap_overlay_rollbacks == 0
-                            and self._try_rollback_first_lap_overlay_on_fault(
-                                hook_name=f"first_lap_turn_fault:{step_label}",
-                                error=error,
-                            )
+                        if await self._try_rollback_first_lap_overlay_on_fault(
+                            hook_name=f"first_lap_turn_fault:{step_label}",
+                            error=error,
+                            dispatched_inbox_for_overflow=dispatched_inbox_for_overflow,
                         ):
-                            first_lap_overlay_rollbacks += 1
-                            self.step_tool_calls = None
-                            status = "not_submitted"
-                            prompt_accepted = False
-                            sent_this_attempt = False
-                            active_prompt = prompt
-                            settled_prompt_after_turn = prompt
-                            continue
+                            raise AgentTransientTurnError(
+                                f"{self.get_full_name()} rolled back first-lap `.workflow-switch` "
+                                f"overlay after `{step_label}` fault; re-rendering step prompt on "
+                                "stable workflow."
+                            ) from error
                         (
                             already_completed,
                             transient_failures,
@@ -1100,23 +1095,21 @@ class BaseAgent:
                         active_prompt = next_prompt
                     elif (
                         status == "exceed_limit_try"
-                        and first_lap_overlay_rollbacks == 0
-                        and self._try_rollback_first_lap_overlay_on_fault(
+                        and await self._try_rollback_first_lap_overlay_on_fault(
                             hook_name=f"first_lap_missing_submission:{expected.step}",
                             error=AgentStepSubmissionError(
                                 f"{self.get_full_name()} failed first-lap submission in `{expected.step}`.",
                                 agent=self,
                                 step=expected.step,
                             ),
+                            dispatched_inbox_for_overflow=dispatched_inbox_for_overflow,
                         )
                     ):
-                        first_lap_overlay_rollbacks += 1
-                        effective_limit = limit
-                        self.step_tool_calls = None
-                        status = "not_submitted"
-                        prompt_accepted = False
-                        active_prompt = prompt
-                        settled_prompt_after_turn = prompt
+                        raise AgentTransientTurnError(
+                            f"{self.get_full_name()} rolled back first-lap `.workflow-switch` "
+                            f"overlay after `{expected.step}` missed submission; re-rendering step "
+                            "prompt on stable workflow."
+                        )
                     elif (
                         status == "exceed_limit_try"
                         and await self._try_self_heal_local_submission_fault(
@@ -3531,13 +3524,20 @@ class BaseAgent:
                 self.agent_name,
             )
 
-    def _try_rollback_first_lap_overlay_on_fault(
+    async def _try_rollback_first_lap_overlay_on_fault(
         self,
         *,
         hook_name: str,
         error: BaseException,
+        dispatched_inbox_for_overflow: list[InboxMessage] | None = None,
     ) -> bool:
-        """Roll back a freshly hot-switched `.workflow-switch` overlay in `<1ms` on a first-lap fault."""
+        """Roll back a freshly hot-switched `.workflow-switch` overlay in `<1ms` on a first-lap fault.
+
+        Verifies the faulting node belongs to `active_overlay`, rolls back the overlay, restores
+        any unconsumed inbox messages, refreshes the seat's system prompt, isolates a potentially
+        contaminated conversation, and ensures the runtime is healthy so the outer driver re-renders
+        the step cleanly against the rolled-back workflow templates.
+        """
         if self.role_name in ("Coordinator", "Checker"):
             return False
         if self.base_workflow.shutting_down:
@@ -3572,10 +3572,42 @@ class BaseAgent:
                 return False
             if not isinstance(typed_err, (AgentNonRetryableTurnError, AgentStepSubmissionError)):
                 return False
-        return self.base_workflow.try_rollback_active_overlay_on_first_lap_fault(
+        fault_nodes = tuple(self.resolved_active_work_node_ids())
+        rolled_back = await self.base_workflow.try_rollback_active_overlay_on_first_lap_fault(
             hook_name=hook_name,
             error=error,
+            fault_node_ids=fault_nodes,
         )
+        if not rolled_back:
+            return False
+        if dispatched_inbox_for_overflow:
+            self.restore_overflow_inbox(dispatched_inbox_for_overflow)
+            dispatched_inbox_for_overflow.clear()
+        self.step_tool_calls = None
+        with suppress(OSError, ValueError, RuntimeError):
+            self.refresh_system_prompt()
+        had_substantive_work = await asyncio.to_thread(self.has_substantive_work_history)
+        if had_substantive_work:
+            with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                await self.reset_conversation()
+            write_pending_turn1_briefing(
+                self.base_workflow.workflow_runtime_directory,
+                self.get_full_name(),
+                kind="boundary",
+                reason=hook_name,
+                role=self.role_name,
+                planned=False,
+            )
+        else:
+            with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                await self.agent_runtime.discard_unsettled_conversation(rebind_entry_pane=True)
+        self.clear_prompt_observation_state()
+        if not self.agent_runtime.closed and not await self.agent_runtime.is_healthy():
+            with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                await self.agent_runtime.reconnect(initial_state=AgentState.READY.value)
+        if self.state in (AgentState.RUNNING, AgentState.FAILED):
+            await self.set_state(AgentState.READY)
+        return True
 
     async def refresh_tools_if_needed(self) -> bool:
         """Reconnect the live CLI in place when MCP tools, runtime config, or account profile changed."""

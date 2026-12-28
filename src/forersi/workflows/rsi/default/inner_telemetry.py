@@ -29,7 +29,6 @@ from forersi.agent_runtimes.usage.summary import (
 )
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -171,6 +170,21 @@ def sanitize_inner_context_for_blind_checker(
     return cleaned if isinstance(cleaned, dict) else {}
 
 
+_NON_CRASH_STOP_REASON_TOKENS: tuple[str, ...] = (
+    "quota",
+    "rate limit",
+    "paused",
+    "operator",
+    "manual",
+    "budget",
+    "time_budget",
+    "token_budget",
+    "cost_budget",
+    "stop requested",
+    "user stop",
+)
+
+
 def recover_first_lap_switch_on_inner_fault(
     workflow: RsiDefaultWorkflow,
     inner_dir: Path | None,
@@ -179,13 +193,16 @@ def recover_first_lap_switch_on_inner_fault(
     """Detect or atomically stage `<1ms` `.workflow-switch` rollback when a first-lap overlay fails.
 
     Called by `run_supervision_subflow` right after `SLEEP_MONITOR_INNER` wakes. Handles two
-    first-lap failure cases without stalling the inner session:
+    first-lap failure cases without stalling the inner session or mistaking quota/manual pauses
+    for crashes:
       1. Inner host already rolled back or rejected `<inner>/runtime/active_workflow.json`:
          clears stale `first_lap_hypothesis` and returns a concise diagnostic note for `Supervisor`.
-      2. Inner host stopped/failed during first lap (`0` settled nodes on the switched overlay)
-         while `active_workflow.json` still points to the suspect overlay: writes the prior stable
-         workflow directory back to `<inner>/runtime/.workflow-switch` and marks
-         `active_workflow.json` `rolled_back` so inner resume recovers immediately on stable code.
+      2. Inner `runtime/workflow.json` recorded a real crash (`state == "failed"`, never a
+         recoverable `stopped` quota/budget/operator pause) during first lap (`0` settled nodes on
+         the switched overlay) while `active_workflow.json` still points to the suspect overlay:
+         marks `active_workflow.json` `rolled_back` with `fallback_dir` and unlinks any stale
+         `.workflow-switch` file so inner `resume` restores the stable baseline atomically via
+         `restore_active_workflow_overlay()` without dual-write conflicts.
     """
     if inner_dir is None or not inner_dir.is_dir():
         return None
@@ -228,10 +245,25 @@ def recover_first_lap_switch_on_inner_fault(
     if hyp is None or has_settled_node_on_active_overlay(inner_dir, hyp):
         return None
 
-    is_first_lap_crash = any(
-        r.startswith(("inner_session_failed", "inner_session_stopped")) for r in bare_reasons
-    )
-    if not is_first_lap_crash:
+    inner_record: Mapping[str, Any] | None = None
+    with suppress(OSError, ValueError, KeyError, TypeError):
+        parsed_rec = WorkflowRunner.read_workflow_session(inner_dir)
+        if isinstance(parsed_rec, Mapping):
+            inner_record = parsed_rec
+    if inner_record is None:
+        wf_json_path = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
+        if wf_json_path.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                raw_wf = json.loads(wf_json_path.read_text(encoding="utf-8"))
+                if isinstance(raw_wf, Mapping):
+                    inner_record = raw_wf
+    if not isinstance(inner_record, Mapping):
+        return None
+    inner_state = str(inner_record.get("state") or "").strip().lower()
+    stop_reason_low = str(inner_record.get("stop_reason") or "").strip().lower()
+    if inner_state != WorkflowState.FAILED.value:
+        return None
+    if any(token in stop_reason_low for token in _NON_CRASH_STOP_REASON_TOKENS):
         return None
 
     active_dir = str(active_payload.get("workflow_dir") or "").strip()
@@ -242,9 +274,11 @@ def recover_first_lap_switch_on_inner_fault(
     if fallback_target is None:
         return None
 
-    switch_file = runtime_dir / WORKFLOW_SWITCH_REQUEST_NAME
     runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(switch_file, str(fallback_target) + "\n")
+    # Inner is already stopped in `failed` state: persist `rolled_back` in `active_workflow.json`
+    # and clear any stray `.workflow-switch` so `restore_active_workflow_overlay()` restores
+    # `fallback_target` once on resume without `watch_workflow_switches()` overwriting it.
+    (runtime_dir / WORKFLOW_SWITCH_REQUEST_NAME).unlink(missing_ok=True)
     write_active_workflow_state(
         inner_dir,
         host_workflow_spec=str(active_payload.get("host_workflow_spec") or "task-default"),
@@ -253,22 +287,25 @@ def recover_first_lap_switch_on_inner_fault(
         class_name=str(active_payload.get("class_name") or ""),
         fallback_dir=fallback_target,
         previous_dir=fallback_target,
-        error=f"Outer L2 auto-rollback after first-lap inner fault: {', '.join(bare_reasons)}",
+        error=(
+            f"Outer L2 auto-rollback after first-lap inner crash "
+            f"(state={inner_state}, stop_reason={stop_reason_low or 'unrecorded'})"
+        ),
         switched_at_elapsed_seconds=float(active_payload.get("switched_at_elapsed_seconds") or 0.0),
         snapshot_portable=False,
     )
     workflow.checkpoint.first_lap_hypothesis = None
     workflow.save_checkpoint()
     logger.warning(
-        "Outer L2 auto-rolled back first-lap `.workflow-switch` {} -> {} after {}",
+        "Outer L2 auto-rolled back first-lap `.workflow-switch` {} -> {} after inner state=failed ({})",
         hyp.switched_workflow_dir,
         fallback_target,
-        bare_reasons,
+        stop_reason_low or bare_reasons,
     )
     return (
-        f"First-lap inner fault detected ({', '.join(bare_reasons)}) with 0 settled nodes on "
-        f"`{hyp.switched_workflow_dir}`; staged `<1ms` `.workflow-switch` rollback back to stable "
-        f"`{fallback_target}`."
+        f"First-lap inner crash confirmed (`state=failed`, 0 settled nodes on "
+        f"`{hyp.switched_workflow_dir}`); marked `active_workflow.json` `rolled_back` to stable "
+        f"`{fallback_target}` for clean resume."
     )
 
 

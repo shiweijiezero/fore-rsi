@@ -302,10 +302,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             )
 
             compacted_now = auditor.compaction_reanchor_due
-            watchdog_step_label = (
-                "owner_strategic_reflection" if is_owner_reflection_turn else "incremental_audit"
-            )
-            principles_refresh_reason = auditor.principles_refresh_reason(watchdog_step_label)
+            principles_refresh_reason = auditor.principles_refresh_reason(auditor.audit_tools.step)
             register_reanchor_due = auditor.reanchor_due
             incremental_watchdog_turn = bool(
                 workflow.checkpoint.initial_checkin_done
