@@ -53,6 +53,7 @@ from forersi.workflow_runtimes.evaluation.report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
+    adoptable_conditions_for_measurements,
     parse_exploration_record,
 )
 from forersi.workflow_runtimes.exploration_pool.git_lineage import (
@@ -651,11 +652,6 @@ def commit_reference_adoption(
             )
             parsed_source_record = parse_exploration_record(raw_source_record, src_item)
             has_valid_measurements = any(m.status == "valid" for m in remapped_measurements)
-            cond_validity: dict[str, bool] = {}
-            for m in remapped_measurements:
-                cond_validity[m.condition] = (
-                    cond_validity.get(m.condition, True) and m.status == "valid"
-                )
             is_settled_baseline_source = node.keep_evaluation and (
                 src_item.status == "mature"
                 or (src_item.status == "retired" and has_valid_measurements)
@@ -667,7 +663,7 @@ def commit_reference_adoption(
                     adopted_conds = (
                         list(src_item.adopted_conditions)
                         if src_item.adopted_conditions
-                        else [cond for cond, all_valid in cond_validity.items() if all_valid]
+                        else adoptable_conditions_for_measurements(remapped_measurements)
                     )
                 else:
                     adopted_status = "exploring"
