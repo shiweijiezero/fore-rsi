@@ -17,7 +17,7 @@ from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from forersi.agent_runtimes.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import merge_prompts

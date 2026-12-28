@@ -13,15 +13,7 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from forersi.config import Config, UiLanguage
-from forersi.workflow_runtimes.workflow_check import (
-    StateGraphSummary,
-    WorkflowCheckBundle,
-    WorkflowCognitiveCheckResult,
-    format_check_seconds,
-    format_check_usd_cap,
-)
-
-from ..work_progress.detail_widgets import (
+from forersi.ui.tui.work_progress.panels.detail_widgets import (
     PROSE_MAX_WIDTH,
     CleanMarkdown,
     MaxWidthBlock,
@@ -31,6 +23,14 @@ from ..work_progress.detail_widgets import (
     section_heading,
     syntax_theme_for_light,
 )
+from forersi.workflow_runtimes.workflow_check import (
+    StateGraphSummary,
+    WorkflowCheckBundle,
+    WorkflowCognitiveCheckResult,
+    format_check_seconds,
+    format_check_usd_cap,
+)
+
 from ..work_progress.i18n import (
     COLOR_AMBER,
     COLOR_BLUE,

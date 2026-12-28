@@ -28,7 +28,6 @@ from .inspection import (
     parse_agy_oauth_token_dict,
     profile_config,
     read_desktop_agy_oauth_payload,
-    read_json_dict,
     resolve_host_home,
     state_root_for_home,
 )
@@ -234,7 +233,6 @@ __all__ = [
     "profile_exhausted_models",
     "read_cached_private_json",
     "read_desktop_agy_oauth_payload",
-    "read_json_dict",
     "record_profile_quota_exhausted",
     "remove_isolated_profile_storage",
     "resolve_host_home",

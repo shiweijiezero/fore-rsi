@@ -7,7 +7,7 @@ from pkgutil import resolve_name
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from forersi.agent_runtimes.usage import (
+    from forersi.agent_runtimes.usage.summary import (
         MemberUsage,
         ModelPricing,
         PricingTier,
@@ -117,6 +117,7 @@ if TYPE_CHECKING:
         diff_knowledge_snapshots,
         initialize_empty_knowledge_tree,
         knowledge_template_path,
+        mirror_knowledge_tree,
         rebuild_knowledge_index,
         restore_knowledge_files,
         snapshot_knowledge_files,
@@ -136,9 +137,13 @@ if TYPE_CHECKING:
         summarize_session_agent_conversations,
     )
     from forersi.workflow_runtimes.monitoring.status_header import (
-        build_checker_telemetry_header,
-        build_global_situation_snapshot,
-        build_zero_prose_telemetry_header,
+        build_checker_header as build_checker_telemetry_header,
+    )
+    from forersi.workflow_runtimes.monitoring.status_header import (
+        build_session_overview as build_global_situation_snapshot,
+    )
+    from forersi.workflow_runtimes.monitoring.status_header import (
+        build_status_header as build_zero_prose_telemetry_header,
     )
     from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
     from forersi.workflow_runtimes.state_graph import (
@@ -204,11 +209,11 @@ LAZY_EXPORTS = {
     "MAX_TURN1_BRIEFING_BYTES": "forersi.workflow_runtimes.handoffs.briefing:MAX_TURN1_BRIEFING_BYTES",
     "MESSAGES_DIR_NAME": "forersi.workflow_runtimes.knowledge.shared_docs:MESSAGES_DIR_NAME",
     "MemberInFlightPulse": "forersi.workflow_runtimes.monitoring.session_monitor:MemberInFlightPulse",
-    "MemberUsage": "forersi.agent_runtimes.usage:MemberUsage",
+    "MemberUsage": "forersi.agent_runtimes.usage.summary:MemberUsage",
     "MetricTarget": "forersi.workflow_runtimes.evaluation.report:MetricTarget",
-    "ModelPricing": "forersi.agent_runtimes.usage:ModelPricing",
+    "ModelPricing": "forersi.agent_runtimes.usage.summary:ModelPricing",
     "PlannedWaveRun": "forersi.workflow_runtimes.evaluation.ladder:PlannedWaveRun",
-    "PricingTier": "forersi.agent_runtimes.usage:PricingTier",
+    "PricingTier": "forersi.agent_runtimes.usage.summary:PricingTier",
     "Quota": "forersi.workflow_runtimes.agent_scheduler:Quota",
     "ReadonlyIntegrityManifest": "forersi.workflow_runtimes.evaluation.ladder:ReadonlyIntegrityManifest",
     "ReferenceBenchmark": "forersi.workflow_runtimes.exploration_pool.task:ReferenceBenchmark",
@@ -217,7 +222,7 @@ LAZY_EXPORTS = {
     "SHARED_DIR_NAME": "forersi.workflow_runtimes.knowledge.shared_docs:SHARED_DIR_NAME",
     "SessionMonitor": "forersi.workflow_runtimes.monitoring.session_monitor:SessionMonitor",
     "SessionSnapshot": "forersi.workflow_runtimes.monitoring.session_monitor:SessionSnapshot",
-    "SessionUsageSummary": "forersi.agent_runtimes.usage:SessionUsageSummary",
+    "SessionUsageSummary": "forersi.agent_runtimes.usage.summary:SessionUsageSummary",
     "SharedCache": "forersi.workflow_runtimes.base_workflow:SharedCache",
     "SharedDocEntry": "forersi.workflow_runtimes.knowledge.shared_docs:SharedDocEntry",
     "SharedDocs": "forersi.workflow_runtimes.knowledge.shared_docs:SharedDocs",
@@ -234,7 +239,7 @@ LAZY_EXPORTS = {
     "TaskRevision": "forersi.workflow_runtimes.exploration_pool.task:TaskRevision",
     "TaskStop": "forersi.workflow_runtimes.exploration_pool.task:TaskStop",
     "TaskSubmission": "forersi.workflow_runtimes.exploration_pool.task:TaskSubmission",
-    "TokenUsage": "forersi.agent_runtimes.usage:TokenUsage",
+    "TokenUsage": "forersi.agent_runtimes.usage.summary:TokenUsage",
     "TransitionRecord": "forersi.workflow_runtimes.state_graph:TransitionRecord",
     "Turn1Briefing": "forersi.workflow_runtimes.handoffs.briefing:Turn1Briefing",
     "VerifiedFact": "forersi.workflow_runtimes.handoffs.briefing:VerifiedFact",
@@ -251,13 +256,13 @@ LAZY_EXPORTS = {
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
     "append_working_register_reminder": "forersi.workflow_runtimes.handoffs.register:append_working_register_reminder",
     "build_and_persist_working_register": "forersi.workflow_runtimes.handoffs.register:build_and_persist_working_register",
-    "build_checker_telemetry_header": "forersi.workflow_runtimes.monitoring.status_header:build_checker_telemetry_header",
-    "build_global_situation_snapshot": "forersi.workflow_runtimes.monitoring.status_header:build_global_situation_snapshot",
+    "build_checker_telemetry_header": "forersi.workflow_runtimes.monitoring.status_header:build_checker_header",
+    "build_global_situation_snapshot": "forersi.workflow_runtimes.monitoring.status_header:build_session_overview",
     "build_monitored_session_context": "forersi.workflow_runtimes.monitoring.session_monitor:build_monitored_session_context",
-    "build_zero_prose_telemetry_header": "forersi.workflow_runtimes.monitoring.status_header:build_zero_prose_telemetry_header",
+    "build_zero_prose_telemetry_header": "forersi.workflow_runtimes.monitoring.status_header:build_status_header",
     "capture_session_snapshot": "forersi.workflow_runtimes.monitoring.session_monitor:capture_session_snapshot",
     "check_workflow_hygiene": "forersi.workflow_runtimes.workflow_check.hygiene:check_workflow_hygiene",
-    "collect_session_usage": "forersi.agent_runtimes.usage:collect_session_usage",
+    "collect_session_usage": "forersi.agent_runtimes.usage.summary:collect_session_usage",
     "collect_workspace_numstat_lines": "forersi.workflow_runtimes.workspaces.change_summary:collect_workspace_numstat_lines",
     "copy_knowledge_tree": "forersi.workflow_runtimes.knowledge.store:copy_knowledge_tree",
     "delegate_subagent": "forersi.workflow_runtimes.subworkflows:delegate_subagent",
@@ -269,6 +274,7 @@ LAZY_EXPORTS = {
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge.store:knowledge_template_path",
     "load_snapshotted_session_knowledge": "forersi.workflow_runtimes.knowledge.resolver:load_snapshotted_session_knowledge",
     "match_sensitive_principle_paths": "forersi.workflow_runtimes.handoffs.register:match_sensitive_principle_paths",
+    "mirror_knowledge_tree": "forersi.workflow_runtimes.knowledge.store:mirror_knowledge_tree",
     "order_wave_candidates_by_affinity": "forersi.workflow_runtimes.evaluation.ladder:order_wave_candidates_by_affinity",
     "provision_workspace_checkout": "forersi.workflow_runtimes.workspaces.provisioning:provision_workspace_checkout",
     "prune_git_worktrees": "forersi.workflow_runtimes.workspaces.provisioning:prune_git_worktrees",
@@ -391,6 +397,7 @@ __all__ = [
     "knowledge_template_path",
     "load_snapshotted_session_knowledge",
     "match_sensitive_principle_paths",
+    "mirror_knowledge_tree",
     "order_wave_candidates_by_affinity",
     "provision_workspace_checkout",
     "prune_git_worktrees",

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Literal
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from forersi.agent_runtimes.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text

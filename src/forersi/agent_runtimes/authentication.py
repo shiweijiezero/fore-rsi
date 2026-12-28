@@ -25,12 +25,11 @@ from forersi.agent_runtimes.account_profiles import (
     finalize_staged_account_profile,
     inspect_local_harness_account,
     prepare_staged_login_directory,
-    read_json_dict,
     remove_isolated_profile_storage,
 )
 from forersi.agent_runtimes.account_profiles.provisioning import write_active_profile_marker
 from forersi.config import CanonicalHarness, ReasoningEffort, user_state_dir
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
@@ -83,7 +82,7 @@ async def cached_account_auth_probe(
     watched_mtimes = {str(path): stat_mtime_ns(path) for path in resolved_watched}
     cache_key = f"{harness}:{resolved_exec}"
     cache_file = user_state_dir() / AUTH_PROBE_CACHE_FILENAME
-    entries = read_json_dict(cache_file)
+    entries = read_json_object(cache_file) or {}
     now = time.time()
     cached = entries.get(cache_key)
     if (

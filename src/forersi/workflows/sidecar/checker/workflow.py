@@ -67,7 +67,7 @@ from .checkpoint import (
 )
 
 if TYPE_CHECKING:
-    from forersi.agent_runtimes.tool_mcp import AgentTool
+    from forersi.agent_runtimes.tools.tool_mcp import AgentTool
 
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",

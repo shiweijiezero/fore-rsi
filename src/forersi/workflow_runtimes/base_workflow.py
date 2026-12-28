@@ -30,12 +30,17 @@ from forersi.agent_runtimes.account_profiles import (
     select_member_session_api_key,
 )
 from forersi.agent_runtimes.base_runtime import AgentRuntime
-from forersi.agent_runtimes.cache_lifecycle import (
+from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
     EndpointCacheSamplePool,
     resolve_vendor_cache_profile,
 )
 from forersi.agent_runtimes.session_profiles import resolve_member_session_oauth_profile_id
-from forersi.agent_runtimes.usage import (
+from forersi.agent_runtimes.usage.store import (
+    parse_member_seat_and_generation,
+    resolve_canonical_member_target,
+    stat_sig,
+)
+from forersi.agent_runtimes.usage.summary import (
     MemberUsage,
     SessionUsageSummary,
     TokenUsage,
@@ -47,11 +52,6 @@ from forersi.agent_runtimes.usage import (
     read_saved_session_usage,
     save_session_usage,
 )
-from forersi.agent_runtimes.usage_store import (
-    parse_member_seat_and_generation,
-    resolve_canonical_member_target,
-    stat_sig,
-)
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.sessions.location import (
     read_session_workflow_record,
@@ -59,6 +59,7 @@ from forersi.sessions.location import (
 )
 from forersi.utils.paths import (
     prune_covered_directories,
+    read_json_object,
     resolve_project_path,
     write_private_text,
 )
@@ -108,8 +109,8 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
 )
 
 if TYPE_CHECKING:
-    from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
-    from forersi.agent_runtimes.usage_store import PromptTokenTrace
+    from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
+    from forersi.agent_runtimes.usage.store import PromptTokenTrace
     from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
@@ -321,7 +322,7 @@ class BaseWorkflow(ABC):
         self.session_knowledge: tuple[SnapshottedKnowledge, ...] = ()
         self.custom_knowledge_dirs: tuple[Path, ...] = ()
         self._unsnapshotted_custom_kb_dirs: tuple[Path, ...] = ()
-        from forersi.agent_runtimes.tool_mcp import ToolMcpHost
+        from forersi.agent_runtimes.tools.tool_mcp import ToolMcpHost
         from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
         from forersi.workflow_runtimes.workgroup import Workgroups
 
@@ -1289,7 +1290,7 @@ class BaseWorkflow(ABC):
             ):
                 return None
             return fallback_cfg
-        from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
+        from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 
         _, seat_num, _ = parse_member_seat_and_generation(agent_name)
         slot_number: int | None = seat_num if seat_num >= 1 else None
@@ -1477,12 +1478,14 @@ class BaseWorkflow(ABC):
                 WorkflowRunner.runtime_directory(session_directory)
                 / WorkflowConfig.SESSION_RECORD_NAME
             )
-            if record_path.is_file():
-                with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                    record = json.loads(record_path.read_text(encoding="utf-8"))
+            try:
+                record = read_json_object(record_path)
+                if record is not None:
                     record["state"] = WorkflowState.STOPPED.value
                     record["stop_reason"] = stop.reason
                     write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+            except OSError as error:
+                logger.warning("Failed to finalize workflow record at {}: {}", record_path, error)
             persisted_roots = discover_persisted_session_knowledge_roots(session_directory)
             package_roots = persisted_roots or tuple(getattr(cls, "knowledge_dirs", ()))
             assert task.current_task is not None
@@ -1873,7 +1876,7 @@ class BaseWorkflow(ABC):
         if not configured_model or not configured_model.strip():
             return True
         from forersi.agent_runtimes.account_profiles import models_match_quota_key
-        from forersi.agent_runtimes.pricing import pricing_slug_candidates
+        from forersi.agent_runtimes.usage.pricing import pricing_slug_candidates
 
         configured_slugs = set(pricing_slug_candidates(configured_model))
         for recorded in recorded_models:
@@ -2493,12 +2496,10 @@ class BaseWorkflow(ABC):
             / WorkflowConfig.RUNTIME_DIR_NAME
             / WorkflowConfig.SESSION_RECORD_NAME
         )
-        if not record_path.is_file():
-            return
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            record = json.loads(record_path.read_text(encoding="utf-8"))
+        try:
+            record = read_json_object(record_path)
             if (
-                isinstance(record, dict)
+                record is not None
                 and record.get("state") == WorkflowState.RUNNING.value
                 and record.get("stopping_mode") != mode
             ):
@@ -2506,6 +2507,8 @@ class BaseWorkflow(ABC):
                     return
                 record["stopping_mode"] = mode
                 write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+        except OSError as error:
+            logger.warning("Failed to update stopping mode at {}: {}", record_path, error)
 
     async def resolve_quota_exhaustion(
         self,
@@ -2821,7 +2824,7 @@ class BaseWorkflow(ABC):
         include_saved: bool = False,
     ) -> bool:
         """Refresh `self.member_tool_call_counts` and live pane step badges off the `asyncio` event loop."""
-        from forersi.agent_runtimes.saved_transcript import discover_saved_members
+        from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
         from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_calls
 
         live_targets: list[tuple[str, str, BaseAgent, tuple[Path, ...]]] = []
@@ -3209,8 +3212,10 @@ class BaseWorkflow(ABC):
                 and child_task_store.current_task is not None
                 and not runner.workflow.subworkflow_reparse_task
             ):
-                with suppress(OSError):
+                try:
                     write_private_text(digest_file, f"{current_task_digest}\n")
+                except OSError as error:
+                    logger.warning("Failed to persist subworkflow task digest {}: {}", digest_file, error)
             runner.workflow.parent_usage_listener = None
             runner.workflow.parent_auth_listener = None
             summary = summarize_subworkflow_outcome(
@@ -3296,7 +3301,7 @@ class BaseWorkflow(ABC):
             return
         session_name = self.terminal_session_name
         try:
-            from forersi.agent_runtimes.saved_transcript import (
+            from forersi.agent_runtimes.usage.saved_transcript import (
                 discover_saved_members,
                 mount_saved_member_panes,
             )

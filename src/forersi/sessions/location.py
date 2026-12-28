@@ -20,7 +20,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from forersi.config import WorkflowConfig, user_state_dir
-from forersi.utils.paths import is_foreign_os_path, remove_directory_tree, write_private_text
+from forersi.utils.paths import (
+    is_foreign_os_path,
+    read_json_object,
+    read_jsonl_objects,
+    remove_directory_tree,
+    write_private_text,
+)
 
 __all__ = [
     "CONTEXT_SCOPE_ROOT_ENV",
@@ -331,32 +337,23 @@ def resolve_archived_workflow_source(session_directory: Path, raw_source: str) -
     history_path = (
         session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow_archive" / "history.jsonl"
     )
-    if history_path.is_file():
-        with suppress(OSError, UnicodeError):
-            lines = history_path.read_text(encoding="utf-8").splitlines()
-            for raw_line in reversed(lines):
-                if not raw_line.strip():
-                    continue
-                with suppress(json.JSONDecodeError):
-                    entry = json.loads(raw_line)
-                    if not isinstance(entry, dict):
-                        continue
-                    previous_spec_path, _ = split_workflow_spec_class_suffix(
-                        str(entry.get("previous_workflow_spec") or "")
-                    )
-                    previous_spec = previous_spec_path.replace("\\", "/").rstrip("/")
-                    archived_raw = str(entry.get("archived_workflow_dir") or "").strip()
-                    if not archived_raw:
-                        continue
-                    rebased_archived = rebase_session_internal_path(archived_raw, session_root)
-                    resolved_archived = resolve_local_workflow_spec_dir(rebased_archived)
-                    if resolved_archived is None:
-                        continue
-                    if previous_spec == normalized_target or (
-                        previous_spec.endswith("/workflow.py")
-                        and previous_spec[: -len("/workflow.py")] == normalized_target
-                    ):
-                        return resolved_archived
+    for entry in reversed(read_jsonl_objects(history_path)):
+        previous_spec_path, _ = split_workflow_spec_class_suffix(
+            str(entry.get("previous_workflow_spec") or "")
+        )
+        previous_spec = previous_spec_path.replace("\\", "/").rstrip("/")
+        archived_raw = str(entry.get("archived_workflow_dir") or "").strip()
+        if not archived_raw:
+            continue
+        rebased_archived = rebase_session_internal_path(archived_raw, session_root)
+        resolved_archived = resolve_local_workflow_spec_dir(rebased_archived)
+        if resolved_archived is None:
+            continue
+        if previous_spec == normalized_target or (
+            previous_spec.endswith("/workflow.py")
+            and previous_spec[: -len("/workflow.py")] == normalized_target
+        ):
+            return resolved_archived
     archive_root = session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow_archive"
     if target_leaf and archive_root.is_dir():
         with suppress(OSError):
@@ -417,7 +414,7 @@ def match_session_workspace_node_id(
 ) -> str | None:
     """Return the exploration `#ID` owned by `session_directory` whose `workspaces/<id>-*` matches `raw_workflow_path`.
 
-    Called by `ui.tui.work_progress.subworkflow_sessions` and `workflows.rsi.default.inner_sessions`
+    Called by `ui.tui.work_progress.session.subworkflows` and `workflows.rsi.default.inner_sessions`
     to attribute inner task sessions and `.workflow-switch` transitions onto their owning outer
     exploration node without claiming sibling `outputs/<other-session>/workspaces/<id>-*` trees.
     """
@@ -773,13 +770,7 @@ def read_session_workflow_record(session_root: Path) -> dict[str, object] | None
     record_path = (
         session_root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
     )
-    if not record_path.is_file():
-        return None
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        parsed = json.loads(record_path.read_text(encoding="utf-8"))
-        if isinstance(parsed, dict):
-            return parsed
-    return None
+    return read_json_object(record_path)
 
 
 def resolve_remote_ssh_mirror(
@@ -813,22 +804,18 @@ def is_remote_ssh_mirror_directory(
 
 def detect_unmarked_subworkflows_relocation(runtime_dir: Path, session_root: Path) -> bool:
     """Return `True` when `runtime/subworkflows.json` points to directories outside `session_root`."""
-    subworkflows_record = runtime_dir / WorkflowConfig.SUBWORKFLOWS_RECORD_NAME
-    if not subworkflows_record.is_file():
-        return False
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        subworkflows_payload = json.loads(subworkflows_record.read_text(encoding="utf-8"))
-        if isinstance(subworkflows_payload, dict) and isinstance(
-            subworkflows_payload.get("subworkflows"), list
-        ):
-            for entry in subworkflows_payload["subworkflows"]:
-                if not isinstance(entry, dict):
-                    continue
-                raw_subworkflow_dir = str(entry.get("directory") or "").strip()
-                if raw_subworkflow_dir and not is_inside(
-                    Path(raw_subworkflow_dir).expanduser(), session_root
-                ):
-                    return True
+    subworkflows_payload = read_json_object(runtime_dir / WorkflowConfig.SUBWORKFLOWS_RECORD_NAME)
+    if subworkflows_payload is not None and isinstance(
+        subworkflows_payload.get("subworkflows"), list
+    ):
+        for entry in subworkflows_payload["subworkflows"]:
+            if not isinstance(entry, dict):
+                continue
+            raw_subworkflow_dir = str(entry.get("directory") or "").strip()
+            if raw_subworkflow_dir and not is_inside(
+                Path(raw_subworkflow_dir).expanduser(), session_root
+            ):
+                return True
     return False
 
 

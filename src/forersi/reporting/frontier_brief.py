@@ -11,13 +11,13 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 
-from forersi.agent_runtimes.usage import (
+from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     format_token_count,
     normalize_harness_usage_map,
 )
+from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import write_private_text
-from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.evaluation.metrics import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,

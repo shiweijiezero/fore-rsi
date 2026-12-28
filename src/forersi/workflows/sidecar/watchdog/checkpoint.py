@@ -11,7 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from forersi.agent_runtimes.usage import TokenUsage, format_token_count, format_usd
+from forersi.agent_runtimes.usage.summary import TokenUsage, format_token_count, format_usd
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     compute_settled_since_primary_advance,

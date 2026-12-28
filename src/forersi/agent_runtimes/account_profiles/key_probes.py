@@ -31,14 +31,13 @@ from urllib.parse import urlsplit
 import httpx2
 
 from forersi.agent_runtimes.installation import find_installed_cli
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
     default_harness_config_dir,
     find_claude_cli,
     find_pi_cli,
-    read_json_dict,
     state_root_for_home,
 )
 from .provisioning import resolve_profile_config_dir
@@ -899,7 +898,7 @@ def resolve_runtime_endpoint_hints(
     for cand_dir in pi_dirs:
         settings_path = cand_dir / "settings.json"
         if settings_path.is_file():
-            settings_dict = read_json_dict(settings_path)
+            settings_dict = read_json_object(settings_path) or {}
             raw_def_prov = str(settings_dict.get("defaultProvider") or "").strip().lower()
             raw_def_model = str(settings_dict.get("defaultModel") or "").strip().lower()
             if raw_def_prov:
@@ -1172,7 +1171,7 @@ def _probe_cache_path() -> Path:
 
 def _read_probe_cache() -> dict[str, object]:
     """Read cached 1-token key probe digests, pruning entries older than 24 hours."""
-    raw = read_json_dict(_probe_cache_path())
+    raw = read_json_object(_probe_cache_path()) or {}
     now = time.time()
     return {
         key: val

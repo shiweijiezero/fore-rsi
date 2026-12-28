@@ -16,7 +16,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from forersi.agent_runtimes.usage_store import (
+from forersi.agent_runtimes.usage.store import (
     decode_member_entry,
     parse_member_seat_and_generation,
 )

@@ -785,6 +785,36 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
         assert "Constraint 44:" not in disk_register
         assert "compactions=1" in second_prompt
 
+        from forersi.agent_runtimes import evaluate_window_lifecycle
+
+        assert not evaluate_window_lifecycle(
+            latest_prompt_tokens=300_000,
+            compaction_events=0,
+            auto_compact_tokens=512_000,
+        ).should_rotate
+        assert not evaluate_window_lifecycle(
+            latest_prompt_tokens=300_000,
+            compaction_events=1,
+            auto_compact_tokens=512_000,
+        ).should_rotate
+        assert evaluate_window_lifecycle(
+            latest_prompt_tokens=590_000,
+            compaction_events=1,
+            auto_compact_tokens=512_000,
+        ).should_rotate
+        assert not evaluate_window_lifecycle(
+            latest_prompt_tokens=200_000,
+            compaction_events=2,
+            auto_compact_tokens=512_000,
+        ).should_rotate
+        second_compact_55 = evaluate_window_lifecycle(
+            latest_prompt_tokens=282_000,
+            compaction_events=2,
+            auto_compact_tokens=512_000,
+        )
+        assert second_compact_55.should_rotate
+        assert second_compact_55.reason is not None and "compactions=2" in second_compact_55.reason
+
         started = time.perf_counter()
         completed = subprocess.run(
             [

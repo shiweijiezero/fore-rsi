@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Literal
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from forersi.agent_runtimes.usage_store import COMPACTION_DROP_RATIO, COMPACTION_PEAK_FLOOR_TOKENS
+from forersi.agent_runtimes.usage.store import COMPACTION_DROP_RATIO, COMPACTION_PEAK_FLOOR_TOKENS
 from forersi.utils.paths import replace_path, write_private_text
 from forersi.workflow_runtimes.knowledge.store import (
     list_knowledge_companion_directories,
@@ -570,7 +570,7 @@ async def retire_agent_onto_successor_seat(
     """Archive `agent` as `RETIRED` in its workgroup and arm a 4D Turn-1 handoff onto its `-2/-3/-4` successor seat."""
     import asyncio
 
-    from forersi.agent_runtimes.saved_transcript import discover_saved_members
+    from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
     from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage
 
     wg = agent.workgroup
@@ -640,7 +640,7 @@ def archive_unspawned_member_retirement(
 ) -> bool:
     """Consume `agent_name` from saved member lists and archive any saved transcripts onto `retired_records`."""
     from forersi.agent_runtimes import find_saved_member_harnesses
-    from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
+    from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
 
     wg_name = (
         workgroup_or_name.workgroup_name
@@ -690,7 +690,7 @@ async def prepare_quota_failover_successor(
     """Purge any Turn-1 `429` shell, archive unspawned history, and allocate a `-2/-3` successor on real history."""
     import asyncio
 
-    from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
+    from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
 
     await agent._discard_unverified_turn1_shell_if_needed()
     workgroup = agent.workgroup
@@ -772,7 +772,7 @@ def retire_unspawned_member_onto_successor_seat(
 ) -> str:
     """Archive an uninstantiated seat's saved history into `retired_records` and arm its `-2/-3` successor."""
     from forersi.agent_runtimes import find_saved_member_harnesses
-    from forersi.agent_runtimes.saved_transcript import (
+    from forersi.agent_runtimes.usage.saved_transcript import (
         discover_saved_members,
         list_saved_member_transcript_files,
     )
@@ -1312,7 +1312,7 @@ def build_agent_turn1_briefing(
             include_core_principles=include_core_principles,
         )
 
-    from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
+    from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
     from forersi.workflow_runtimes.handoffs.history import (
         build_seat_heritage_handoff_lines,
         persist_rotation_seat_heritage,

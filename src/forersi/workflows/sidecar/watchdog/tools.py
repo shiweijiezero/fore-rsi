@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Literal
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from forersi.agent_runtimes.tool_mcp import register_agent_tool
-from forersi.agent_runtimes.usage_store import resolve_canonical_member_target
+from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.usage.store import resolve_canonical_member_target
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import task_state

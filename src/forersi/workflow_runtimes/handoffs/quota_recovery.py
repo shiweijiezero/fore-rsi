@@ -37,6 +37,7 @@ from contextlib import suppress
 from pathlib import Path
 
 import psutil
+from loguru import logger
 
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
@@ -64,7 +65,7 @@ from forersi.sessions.location import (
     is_remote_ssh_mirror_directory,
     read_session_workflow_record,
 )
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, process_create_time
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     normalize_budget_harness_key,
@@ -562,19 +563,17 @@ def should_recover_unexpected_host_death(
         session_directory / WorkflowConfig.RUNTIME_DIR_NAME / HOST_CRASH_RECOVERY_RECORD_NAME
     )
     consecutive_stalled_crashes = 0
-    if crash_record_path.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            parsed = json.loads(crash_record_path.read_text(encoding="utf-8"))
-            if (
-                isinstance(parsed, dict)
-                and parsed.get("progress_signature") == progress_signature
-                and isinstance(parsed.get("consecutive_crashes"), int)
-                and not isinstance(parsed.get("consecutive_crashes"), bool)
-            ):
-                consecutive_stalled_crashes = max(0, int(parsed["consecutive_crashes"]))
+    parsed = read_json_object(crash_record_path)
+    if (
+        parsed is not None
+        and parsed.get("progress_signature") == progress_signature
+        and isinstance(parsed.get("consecutive_crashes"), int)
+        and not isinstance(parsed.get("consecutive_crashes"), bool)
+    ):
+        consecutive_stalled_crashes = max(0, int(parsed["consecutive_crashes"]))
     if consecutive_stalled_crashes >= MAX_ZERO_PROGRESS_HOST_RECOVERIES:
         return False
-    with suppress(OSError):
+    try:
         write_private_text(
             crash_record_path,
             json.dumps(
@@ -585,6 +584,8 @@ def should_recover_unexpected_host_death(
             )
             + "\n",
         )
+    except OSError as error:
+        logger.warning("Failed to persist crash recovery counter at {}: {}", crash_record_path, error)
     return True
 
 
@@ -767,7 +768,7 @@ def infer_paused_session_candidate_models(
     revision_payload: Mapping[str, object] | None = None,
 ) -> tuple[str | None, ...]:
     """Return active candidate models configured on `harness` for the quota-paused role (`(model_hint,)` fallback)."""
-    from forersi.agent_runtimes.usage_store import infer_role_name
+    from forersi.agent_runtimes.usage.store import infer_role_name
 
     member, raw_model = parse_quota_stop_actor_and_model(stop_reason)
     model_hint: str | None = raw_model or None
@@ -1380,7 +1381,7 @@ def detached_recovery_process_env(
     """Build sanitized background-process environment preserving active macOS runtime `PYTHONPATH`."""
     # Defer UI module import so headless CLI and quota watcher startup avoid loading Textual.
     from forersi.ui.tui.tui_runner import sanitized_terminal_env
-    from forersi.ui.tui.work_progress.work_progress_runtime import resolve_active_progress_runtime
+    from forersi.ui.tui.work_progress.runtime import resolve_active_progress_runtime
 
     merged_extra: dict[str, str] = dict(extra) if extra else {}
     merged_extra.setdefault(

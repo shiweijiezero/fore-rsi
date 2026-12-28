@@ -20,7 +20,7 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.base_runtime import LOOPBACK_MCP_TIMEOUT_SECONDS
-from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
+from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
 from forersi.config import AgentConfig
 from forersi.sessions.location import is_isolated_session_cwd
 from forersi.utils.paths import remove_directory_tree, write_private_text

@@ -45,8 +45,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from forersi.utils.paths import remove_directory_tree, write_private_text
-from forersi.utils.text import contains_cjk
+from forersi.utils.math_text import contains_cjk
+from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
 
 __all__ = [
     "DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS",
@@ -73,6 +73,7 @@ __all__ = [
     "list_knowledge_companion_directories",
     "list_knowledge_companion_files",
     "locate_public_knowledge_anchor",
+    "mirror_knowledge_tree",
     "parse_knowledge_markdown",
     "read_snapshot_package_provenance",
     "rebuild_knowledge_index",
@@ -91,7 +92,7 @@ KNOWLEDGE_DIR_NAME = "knowledge"
 INDEX_FILENAME = "index.md"
 LOCAL_OVERLAY_SNAPSHOT_PREFIX = "@local/"
 DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS = 15.0
-_TEMPLATES_DIR = (Path(__file__).resolve().parents[1] / "templates" / KNOWLEDGE_DIR_NAME).resolve()
+_TEMPLATES_DIR = (Path(__file__).resolve().parent / "templates").resolve()
 
 KNOWLEDGE_SECTIONS_EN: tuple[str, ...] = (
     "Motivation",
@@ -1399,6 +1400,41 @@ def list_knowledge_companion_files(
                 break
             idx += 1
     return tuple(interleaved)
+
+
+def mirror_knowledge_tree(source_dir: Path, target_dir: Path) -> Path:
+    """Validate `source_dir` and atomically swap it into `target_dir`."""
+    src = source_dir.expanduser().resolve()
+    dst = target_dir.expanduser().resolve()
+    validate_knowledge_tree(src, source="builtin")
+    if src == dst:
+        return dst
+
+    dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    staging = dst.parent / f".{dst.name}.staging"
+    backup = dst.parent / f".{dst.name}.backup"
+    if staging.exists():
+        remove_directory_tree(staging)
+    if backup.exists():
+        remove_directory_tree(backup)
+
+    copy_knowledge_tree(src, staging)
+    validate_knowledge_tree(staging, source="builtin")
+    had_existing = dst.exists()
+    if had_existing:
+        replace_path(dst, backup)
+    try:
+        replace_path(staging, dst)
+    except BaseException:
+        if had_existing and backup.exists() and not dst.exists():
+            replace_path(backup, dst)
+        raise
+    finally:
+        if staging.exists():
+            remove_directory_tree(staging)
+        if backup.exists():
+            remove_directory_tree(backup)
+    return dst
 
 
 def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:

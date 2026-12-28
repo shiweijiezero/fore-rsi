@@ -26,19 +26,20 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.account_profiles import classify_profile_quota_or_auth_fault
+from forersi.agent_runtimes.authentication import default_harness_effort
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
 )
-from forersi.agent_runtimes.pricing import estimate_call_cost, load_pricing_overrides
-from forersi.agent_runtimes.tool_output_folding import fold_oversized_text
-from forersi.agent_runtimes.usage import TokenUsage
+from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_text
+from forersi.agent_runtimes.usage.pricing import estimate_call_cost, load_pricing_overrides
+from forersi.agent_runtimes.usage.summary import TokenUsage
 from forersi.config import ReasoningEffort, WorkflowConfig
 from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.workflow_runtimes.types import RequiredText, WorkflowState
 
 if TYPE_CHECKING:
-    from forersi.agent_runtimes.usage import SessionUsageSummary
+    from forersi.agent_runtimes.usage.summary import SessionUsageSummary
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -292,8 +293,8 @@ def remove_subworkflow_binding(session_directory: Path, name: str) -> None:
 
 def subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:
     """Return `True` when `subworkflow_directory` owns saved transcripts, spend, or published outputs."""
-    from forersi.agent_runtimes.saved_transcript import discover_saved_members
-    from forersi.agent_runtimes.usage import read_saved_session_usage
+    from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
+    from forersi.agent_runtimes.usage.summary import read_saved_session_usage
     from forersi.workflow_runtimes.exploration_pool import ExplorationPool
     from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
     from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
@@ -776,7 +777,10 @@ async def publish_attached_sidecar_submission(
         effective[zero_preserve_role] = zeroed or [
             AgentAllocation(
                 model=parent.config.entry_model or "gpt-5.4",
-                effort=parent.config.entry_effort or "medium",
+                effort=(
+                    parent.config.entry_effort
+                    or default_harness_effort(parent.config.harness_or_default)
+                ),
                 quota=0,
             )
         ]

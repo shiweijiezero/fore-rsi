@@ -38,14 +38,14 @@ from forersi.agent_runtimes.base_runtime import (
     member_pane_key,
     parse_member_pane_key,
 )
-from forersi.agent_runtimes.saved_transcript import (
+from forersi.agent_runtimes.session_profiles import REMOTE_ACCOUNT_CONTROL_FILENAME
+from forersi.agent_runtimes.usage.saved_transcript import (
     discover_saved_members,
     member_transcript_signature,
     sync_dormant_member_pane,
     workgroup_order,
 )
-from forersi.agent_runtimes.session_profiles import REMOTE_ACCOUNT_CONTROL_FILENAME
-from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
+from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path, user_state_dir
 from forersi.sessions.location import (
     discover_managed_inner_session_dirs,

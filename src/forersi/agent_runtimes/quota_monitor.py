@@ -49,7 +49,6 @@ from forersi.agent_runtimes.account_profiles import (
     models_match_quota_key,
     pi_profile_model_tier,
     profile_exhausted_models,
-    read_json_dict,
     resolve_profile_config_dir,
     state_root_for_home,
 )
@@ -63,7 +62,12 @@ from forersi.agent_runtimes.installation import find_installed_cli
 from forersi.agent_runtimes.pi.quota import pi_balance_keys, query_pi_balances
 from forersi.config import WorkflowConfig, user_state_dir
 from forersi.sessions.location import owns_native_harness_storage
-from forersi.utils.paths import try_lock_file_nonblocking, unlock_file, write_private_text
+from forersi.utils.paths import (
+    read_json_object,
+    try_lock_file_nonblocking,
+    unlock_file,
+    write_private_text,
+)
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
 
@@ -1310,8 +1314,11 @@ def local_session(directory: Path, root_session_directory: Path | None = None) -
     """Use the enclosing run's state while keeping both views local to this host."""
     directory = directory.resolve()
     root = resolve_root_owning_session_dir(root_session_directory or directory)
-    record = read_json_dict(
-        root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    record = (
+        read_json_object(
+            root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        or {}
     )
     if record.get("state") not in ("running", "stopped", "failed", "interrupted"):
         return False
@@ -1444,7 +1451,7 @@ def currency_pool_matches_model(
     effective_key = (model or "").strip()
     if not effective_key and profile_dir is not None:
         effective_key = str(
-            read_json_dict(profile_dir / "settings.json").get("defaultProvider") or ""
+            (read_json_object(profile_dir / "settings.json") or {}).get("defaultProvider") or ""
         ).strip()
     provider = pool.split("/", 1)[0].strip().lower()
     key_lower = effective_key.lower()

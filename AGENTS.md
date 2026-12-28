@@ -46,10 +46,10 @@ Keep only entry points, shared config, logging, lazy SDK exports, and PEP 561 ty
 
 - `src/forersi/cli/`, `main.py`: CLI parsing, validation (`cli/validation.py`, exit code `2`), and dispatch.
 - `src/forersi/sessions/`: Detached startup, resume/standby, session locks, SQLite registry, location/portability/snapshots/git-repair, and `--ssh` streaming.
-- `src/forersi/workflow_runtimes/`: Core entrypoints (`base_workflow.py`, `base_agent.py`, `state_graph.py`, `workgroup.py`, `agent_scheduler.py`, `subworkflows.py`, `workflow_runner.py`, `loader.py`, `types.py`) plus 8 domain subpackages: `exploration_pool/`, `workspaces/`, `knowledge/`, `handoffs/`, `evaluation/`, `monitoring/`, `standards/`, and `workflow_check/`.
+- `src/forersi/workflow_runtimes/`: Core entrypoints (`base_workflow.py`, `base_agent.py`, `coordinator_loop.py`, `state_graph.py`, `workgroup.py`, `agent_scheduler.py`, `subworkflows.py`, `workflow_runner.py`, `loader.py`, `types.py`), shared `prompts/`, plus 8 domain subpackages: `exploration_pool/`, `workspaces/`, `knowledge/`, `handoffs/`, `evaluation/`, `monitoring/`, `standards/`, and `workflow_check/`.
 - `src/forersi/workflows/`, `knowledge/`, `skills/`: Purely the four workflow layers — `task/` (`task-default`, `task-inference`), `rsi/` (`rsi-default`), `maintain/` (`forersi-maintain`), and `sidecar/` (`sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge-{live,distill,survey}`) — paired with 9-section `(local/)knowledge/{general,inference,quantum,workflows}/` and `(local/)skills/`.
-- `src/forersi/agent_runtimes/`: Native CLI adapters (Pi, Codex, Claude Code, Antigravity), auth/install checks, usage/pricing, and loopback MCP.
-- `src/forersi/reporting/`, `src/forersi/ui/`, `src/forersi/utils/`: Live `report.md`, `frontier_brief.md`, PNG charts; `TuiRunner` and Textual viewers; Jinja2 `prompt_renderer.py`, atomic `paths.py`, cross-platform `process.py`.
+- `src/forersi/agent_runtimes/`: Native CLI adapters (Pi, Codex, Claude Code, Antigravity + `telemetry/`), `account_profiles/`, `lifecycle/`, `usage/`, `tools/`, auth/install checks, and quota monitoring.
+- `src/forersi/reporting/`, `src/forersi/ui/`, `src/forersi/utils/`: Live `report.md`, `frontier_brief.md`, PNG charts; `TuiRunner` and Textual `work_progress/{graphs,panels,budget,session}/`; Jinja2 `prompt_renderer.py`, atomic `paths.py`, cross-platform `process.py`.
 - `terminal/`: Rust terminal multiplexer and workspace server (`terminal/vendor/` holds upstream crates only).
 
 ## Local Verification and PR Authorization

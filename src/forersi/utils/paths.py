@@ -26,7 +26,6 @@ __all__ = [
     "link_or_copy_shared_file",
     "merge_and_link_shared_subdir",
     "prune_covered_directories",
-    "read_json_dict",
     "read_json_object",
     "read_jsonl_objects",
     "read_text_optional",
@@ -180,9 +179,7 @@ def read_json_object(path: Path) -> dict[str, Any] | None:
     """Read a top-level JSON dictionary from UTF-8 `path`, returning `None` if absent or malformed."""
     try:
         raw_text = path.read_text(encoding="utf-8")
-    except (FileNotFoundError, IsADirectoryError):
-        return None
-    except (OSError, UnicodeError):
+    except (FileNotFoundError, IsADirectoryError, UnicodeError):
         return None
     try:
         parsed = json.loads(raw_text)
@@ -191,38 +188,35 @@ def read_json_object(path: Path) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def read_json_dict(path: Path) -> dict[str, Any]:
-    """Read a top-level JSON dictionary from UTF-8 `path`, returning `{}` when absent or malformed."""
-    return read_json_object(path) or {}
-
-
 def read_jsonl_objects(path: Path) -> list[dict[str, object]]:
     """Read valid JSON dictionary rows from JSONL `path`, skipping blank or truncated lines."""
-    if not path.is_file():
+    try:
+        raw_bytes = path.read_bytes()
+    except (FileNotFoundError, IsADirectoryError):
         return []
     rows: list[dict[str, object]] = []
-    with suppress(OSError):
-        for raw_line in path.read_bytes().splitlines():
-            stripped = raw_line.strip()
-            if not stripped or not stripped.startswith(b"{"):
-                continue
-            with suppress(UnicodeDecodeError, ValueError):
-                parsed = json.loads(stripped.decode("utf-8"))
-                if isinstance(parsed, dict):
-                    rows.append(parsed)
+    for raw_line in raw_bytes.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or not stripped.startswith(b"{"):
+            continue
+        with suppress(UnicodeDecodeError, ValueError):
+            parsed = json.loads(stripped.decode("utf-8"))
+            if isinstance(parsed, dict):
+                rows.append(parsed)
     return rows
 
 
 def read_unique_lines(path: Path) -> list[str]:
     """Return stripped non-empty lines from UTF-8 `path` in first-seen order, or `[]` if absent."""
-    if not path.is_file():
+    try:
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, IsADirectoryError):
         return []
     seen: list[str] = []
-    with suppress(OSError):
-        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            cleaned = raw_line.strip()
-            if cleaned and cleaned not in seen:
-                seen.append(cleaned)
+    for raw_line in raw_text.splitlines():
+        cleaned = raw_line.strip()
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
     return seen
 
 

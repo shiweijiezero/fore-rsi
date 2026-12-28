@@ -33,7 +33,7 @@ from forersi.agent_runtimes.session_profiles import (
     resolve_member_session_oauth_profile_id,
     summarize_session_oauth_pool_health,
 )
-from forersi.agent_runtimes.usage_store import parse_member_seat_and_generation
+from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import AgentConfig
 from forersi.sessions.location import owns_native_harness_storage
 from forersi.utils.paths import write_private_text
@@ -281,7 +281,7 @@ def build_saved_member_state_entry(
         find_saved_member_harnesses,
         get_agent_runtime_class,
     )
-    from forersi.agent_runtimes.saved_transcript import (
+    from forersi.agent_runtimes.usage.saved_transcript import (
         list_saved_member_transcript_files,
         normalize_model_and_effort,
     )

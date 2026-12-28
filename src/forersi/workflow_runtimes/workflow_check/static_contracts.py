@@ -29,7 +29,7 @@ from typing import Any
 from jinja2 import Environment, TemplateError
 from jinja2 import nodes as jnodes
 
-from forersi.agent_runtimes.tool_mcp import create_tool_mcp
+from forersi.agent_runtimes.tools.tool_mcp import create_tool_mcp
 from forersi.utils.prompt_renderer import build_prompt_environment
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow

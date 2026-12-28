@@ -20,13 +20,13 @@ from __future__ import annotations
 import json
 from collections import deque
 from collections.abc import Collection, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 from jinja2 import meta as jinja_meta
 from jinja2 import nodes as jinja_nodes
+from loguru import logger
 
 from forersi.sessions.snapshots import snapshot_active_workflow_overlay
 from forersi.utils.paths import write_private_text
@@ -315,10 +315,12 @@ def write_active_workflow_state(
         "switched_at_elapsed_seconds": round(float(switched_at_elapsed_seconds), 3),
         "error": error,
     }
-    with suppress(OSError):
+    try:
         write_private_text(state_path, json.dumps(payload, indent=2) + "\n")
         if snapshot_portable:
             snapshot_active_workflow_overlay(session_directory)
+    except OSError as exc:
+        logger.warning("Failed to persist active workflow state at {}: {}", state_path, exc)
 
 
 def find_hot_switch_incompatible_overrides(workflow_class: type[BaseWorkflow]) -> list[str]:

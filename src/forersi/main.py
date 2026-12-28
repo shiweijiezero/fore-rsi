@@ -72,7 +72,7 @@ async def main(args: Sequence[str] | None = None) -> None:
 
     # Import session host and TUI modules only on the interactive/detached workflow launch route.
     from forersi.sessions.host import resume_existing_workflow, run_new_workflow
-    from forersi.ui.tui.work_progress.work_progress_runtime import (
+    from forersi.ui.tui.work_progress.runtime import (
         consume_staged_runtime_pythonpath,
     )
 

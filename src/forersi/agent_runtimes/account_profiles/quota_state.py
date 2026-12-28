@@ -20,7 +20,9 @@ from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from forersi.utils.paths import write_private_text
+from loguru import logger
+
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
@@ -692,14 +694,14 @@ def read_raw_quota_file(
         if (cached := QUOTA_STATE_CACHE.get(path)) and cached[:2] == signature:
             QUOTA_STATE_CACHE.move_to_end(path)
             return cached[2]
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        if isinstance(parsed := json.loads(path.read_text(encoding="utf-8")), dict):
-            with _QUOTA_STATE_CACHE_LOCK:
-                QUOTA_STATE_CACHE[path] = (*signature, parsed)
-                QUOTA_STATE_CACHE.move_to_end(path)
-                while len(QUOTA_STATE_CACHE) > _MAX_QUOTA_STATE_CACHE_ENTRIES:
-                    QUOTA_STATE_CACHE.popitem(last=False)
-            return parsed
+    parsed = read_json_object(path)
+    if parsed is not None:
+        with _QUOTA_STATE_CACHE_LOCK:
+            QUOTA_STATE_CACHE[path] = (*signature, parsed)
+            QUOTA_STATE_CACHE.move_to_end(path)
+            while len(QUOTA_STATE_CACHE) > _MAX_QUOTA_STATE_CACHE_ENTRIES:
+                QUOTA_STATE_CACHE.popitem(last=False)
+        return parsed
     return {}
 
 
@@ -771,7 +773,7 @@ def persist_quota_state(
     path = quota_state_path(normalized_harness, home=home)
     with _QUOTA_STATE_CACHE_LOCK:
         QUOTA_STATE_CACHE.pop(path, None)
-    with suppress(OSError):
+    try:
         if not profiles_map:
             path.unlink(missing_ok=True)
             return
@@ -785,6 +787,8 @@ def persist_quota_state(
             QUOTA_STATE_CACHE.move_to_end(path)
             while len(QUOTA_STATE_CACHE) > _MAX_QUOTA_STATE_CACHE_ENTRIES:
                 QUOTA_STATE_CACHE.popitem(last=False)
+    except OSError as error:
+        logger.warning("Failed to persist quota cooldown state at {}: {}", path, error)
 
 
 def valid_epoch(value: object, *, after: float = 0.0) -> float | None:

@@ -21,8 +21,8 @@ from forersi.agent_runtimes.account_profiles import (
     match_seat_assignment,
     normalize_member_base_seat,
 )
-from forersi.agent_runtimes.saved_transcript import normalize_model_and_effort
-from forersi.agent_runtimes.usage_store import (
+from forersi.agent_runtimes.usage.saved_transcript import normalize_model_and_effort
+from forersi.agent_runtimes.usage.store import (
     infer_role_name,
     localize_role_noun,
     split_member_reference,
@@ -36,7 +36,7 @@ from forersi.reporting import (
     improvement_percent,
     relative_improvement_percent,
 )
-from forersi.utils.text import contains_cjk
+from forersi.utils.math_text import contains_cjk
 from forersi.workflow_runtimes.evaluation.ladder import AUTO_EVAL_AGENT_NAME
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (

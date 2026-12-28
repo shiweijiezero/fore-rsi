@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Single-source Screen-1 telemetry ledger, blind-Checker header, and Stigmergy snapshot builders.
+"""Single-source Screen-1 status header, blind-Checker header, and Stigmergy overview builders.
 
 Projects on-disk session stores into compact, non-overlapping factual briefings at zero LLM tokens:
-  - `build_zero_prose_telemetry_header(...)` / `build_checker_telemetry_header(...)`
-  - `build_global_situation_snapshot(...)` / `build_screen1_hot_index(...)`
+  - `build_status_header(...)` / `build_checker_header(...)`
+  - `build_session_overview(...)` / `build_screen1_hot_index(...)`
   - `collect_session_telemetry_metrics(...)` / `summarize_frontier_ledger(...)`
 """
 
@@ -24,14 +24,14 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
-from forersi.agent_runtimes.saved_transcript import (
+from forersi.agent_runtimes.usage.saved_transcript import (
     discover_saved_members,
     list_saved_member_transcript_files,
 )
-from forersi.agent_runtimes.usage import SessionUsageSummary, format_token_count, format_usd
+from forersi.agent_runtimes.usage.summary import SessionUsageSummary, format_token_count, format_usd
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import read_session_workflow_record
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.utils.prompt_renderer import format_human_list, format_human_wake_reasons
 from forersi.workflow_runtimes import exploration_pool as pool_mod
 from forersi.workflow_runtimes import loader
@@ -96,12 +96,9 @@ _OWNER_READ_MONITOR = InFlightPulseMonitor()
 __all__ = [
     "WORKFLOW_TELEMETRY_SUMMARY_FILENAME",
     "build_checker_header",
-    "build_checker_telemetry_header",
-    "build_global_situation_snapshot",
     "build_screen1_hot_index",
     "build_session_overview",
     "build_status_header",
-    "build_zero_prose_telemetry_header",
     "collect_session_telemetry_metrics",
     "extract_dead_end_triples",
     "resolve_cache_subdirs",
@@ -213,9 +210,6 @@ def build_checker_header(
         include_spend=False,
         verification_workspaces=verification_workspaces,
     )
-
-
-build_checker_telemetry_header = build_checker_header
 
 
 def build_status_header(
@@ -392,9 +386,6 @@ def build_status_header(
     return "\n".join(lines)
 
 
-build_zero_prose_telemetry_header = build_status_header
-
-
 def build_session_overview(
     workflow: TaskPoolWorkflow | Path,
     *,
@@ -511,9 +502,6 @@ def build_session_overview(
     if retired:
         lines.extend(["\nRecently falsified or retired branches:", *retired[-4:]])
     return "\n".join(lines)
-
-
-build_global_situation_snapshot = build_session_overview
 
 
 def extract_dead_end_triples(
@@ -817,13 +805,12 @@ def resolve_cache_subdirs(session_dir: Path) -> tuple[Path, Path]:
     """Resolve `cache/literature` and `cache/repos` from `workflow.json` or standard project layout."""
     roots = [session_dir, *( [session_dir.parent.parent] if session_dir.parent.name == "subworkflows" else [] )]
     for root_dir in roots:
-        rec_file = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-        if rec_file.is_file():
-            with suppress(OSError, json.JSONDecodeError):
-                rec = json.loads(rec_file.read_text(encoding="utf-8"))
-                if isinstance(rec, Mapping) and isinstance(saved := rec.get("cache_dir"), str) and saved.strip():
-                    croot = Path(saved.strip()).expanduser().resolve()
-                    return croot / "literature", croot / "repos"
+        rec = read_json_object(
+            root_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        if rec is not None and isinstance(saved := rec.get("cache_dir"), str) and saved.strip():
+            croot = Path(saved.strip()).expanduser().resolve()
+            return croot / "literature", croot / "repos"
     sibling = session_dir.parent.parent / "cache"
     for cand in (sibling, session_dir.parent / "cache", session_dir / "cache"):
         if cand.is_dir():
@@ -1166,13 +1153,12 @@ def _load_session_telemetry_context(
         / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         / WORKFLOW_TELEMETRY_SUMMARY_FILENAME
     )
-    if sum_file.is_file():
-        with suppress(OSError, json.JSONDecodeError):
-            if isinstance(sobj := json.loads(sum_file.read_text(encoding="utf-8")), Mapping):
-                if isinstance(rl := sobj.get("lines"), list):
-                    wf_lines = tuple(ln.strip() for ln in rl if isinstance(ln, str) and ln.strip())
-                if isinstance(ue := sobj.get("uses_experimenter"), bool):
-                    exp_flag = ue
+    sobj = read_json_object(sum_file)
+    if sobj is not None:
+        if isinstance(rl := sobj.get("lines"), list):
+            wf_lines = tuple(ln.strip() for ln in rl if isinstance(ln, str) and ln.strip())
+        if isinstance(ue := sobj.get("uses_experimenter"), bool):
+            exp_flag = ue
 
     ckpt = spend_mod.read_checkpoint_json(resolved)
     snap_skills = load_snapshotted_session_skills(resolved)
@@ -1272,7 +1258,9 @@ def _format_live_pulse_line(
     spec_txt = f"; specialty {p_spec!r}" if p_spec else ""
     perm_tag = _format_member_permission_tag(p.role or "")
     perm_txt = f"; {perm_tag}" if perm_tag else ""
-    mount_txt = _format_member_mount_clause(ctx, p_skills, p_kbs, sep="; ", prefix_mounted=True)
+    mount_txt = _format_member_mount_clause(
+        ctx, p_skills, p_kbs, sep="; ", prefix_mounted=True, show_empty=True
+    )
     age_txt = f"{age_s}s in turn, " if age_s is not None else ""
     silent_txt = f", silent streak {p.silent_tool_step_streak}" if p.silent_tool_step_streak >= 3 else ""
     gen_txt = _format_pulse_genuine_use_clause(
@@ -1770,8 +1758,23 @@ def _build_node_genuine_grounding_line(
             clauses.append(f"opened 0/{ctx.available_knowledge_articles_count} `knowledge/` cards")
         _, owner_skills, _ = _resolve_member_mounts(ctx, owner_member, pulse=bound_pulse)
         if owner_skills:
-            clauses.append(f"opened {sum(1 for s in owner_skills if s in src.mounted_skills_read)}/{len(owner_skills)} `SKILL.md`")
-    return f"  - grounding proof: {'; '.join(clauses)}" if clauses else ""
+            used_sk = [s for s in owner_skills if s in src.mounted_skills_read]
+            sk_tail = f" ({', '.join(f'`{s}`' for s in used_sk[:3])})" if used_sk else ""
+            clauses.append(
+                f"owner opened {len(used_sk)}/{len(owner_skills)} mounted `SKILL.md`{sk_tail}"
+            )
+        if ctx.custom_shared_artifacts:
+            read_c = [a for a in ctx.custom_shared_artifacts if a in src.shared_artifacts_read]
+            sh_tail = f" ({', '.join(f'`{a}`' for a in read_c[:3])})" if read_c else ""
+            clauses.append(
+                f"owner read {len(read_c)}/{len(ctx.custom_shared_artifacts)} custom `shared/` diagnostic file(s){sh_tail}"
+            )
+        if src.diagnostic_commands_run:
+            clauses.append(
+                "owner executed diagnostic/skill script(s): "
+                + ", ".join(f"`{d}`" for d in src.diagnostic_commands_run[:3])
+            )
+    return f"  - grounding & genuine-use proof: {'; '.join(clauses)}" if clauses else ""
 
 
 def _format_action_ownership_lines(
@@ -2195,17 +2198,15 @@ def _resolve_item_eval_report_metadata(
 
     if item.exploration_id and (not cmd_cnt or not exec_mode or (load_s is None and act_s is None)):
         rep = pool.item_file(item.exploration_id, EXPERIMENT_REPORT_FILENAME, name=item.name)
-        if rep.is_file():
-            with suppress(OSError, json.JSONDecodeError):
-                if isinstance(obj := json.loads(rep.read_text(encoding="utf-8")), Mapping):
-                    if not cmd_cnt and isinstance(cmds := obj.get("experiment_commands"), list):
-                        cmd_cnt = len(cmds)
-                    if not exec_mode and isinstance(rm := obj.get("execution_mode"), str):
-                        exec_mode = rm.strip()
-                    if load_s is None and isinstance(rl := obj.get("startup_load_seconds"), int | float) and not isinstance(rl, bool):
-                        load_s = float(rl)
-                    if act_s is None and isinstance(ra := obj.get("active_eval_seconds"), int | float) and not isinstance(ra, bool):
-                        act_s = float(ra)
+        if (obj := read_json_object(rep)) is not None:
+            if not cmd_cnt and isinstance(cmds := obj.get("experiment_commands"), list):
+                cmd_cnt = len(cmds)
+            if not exec_mode and isinstance(rm := obj.get("execution_mode"), str):
+                exec_mode = rm.strip()
+            if load_s is None and isinstance(rl := obj.get("startup_load_seconds"), int | float) and not isinstance(rl, bool):
+                load_s = float(rl)
+            if act_s is None and isinstance(ra := obj.get("active_eval_seconds"), int | float) and not isinstance(ra, bool):
+                act_s = float(ra)
     if not exec_mode and item.prior_stage_evaluations:
         last_st = item.prior_stage_evaluations[-1]
         exec_mode = str(last_st.execution_mode or "").strip()
@@ -2268,14 +2269,22 @@ def _build_inspected_nodes_lines(
             else (item.explorer_name or "")
         )
         owner = bp.member if bp is not None else state_member_by_item.get(eid, default_owner)
-        owner_tag = f", owner `{owner}`" if (include_spend and owner) else ""
+        node_sk_txt = ""
+        if include_spend and (owner or ctx.session_skill_slugs or ctx.session_knowledge_slugs):
+            n_spec, n_sk, n_kb = _resolve_member_mounts(ctx, owner, pulse=bp)
+            owner_tag = f", owner `{owner}`" if owner else ""
+            spec_tag = f" ({n_spec})" if n_spec else ""
+            node_sk_txt = (
+                f"{owner_tag}{spec_tag}"
+                f"{_format_member_mount_clause(ctx, n_sk, n_kb, prefix_mounted=True)}"
+            )
         adopted_txt = (
             f", adopted: {', '.join(f'`{c}`' for c in item.adopted_conditions) if item.adopted_conditions else 'none (stepping-stone / unpromoted)'}"
             if (show_eval_pool or item.adopted_conditions)
             else ""
         )
         out.append(
-            f"- Node `#{eid}` ({item.name}, status `{item.status}`, parents: {parents_txt}{owner_tag}{adopted_txt}): "
+            f"- Node `#{eid}` ({item.name}, status `{item.status}`, parents: {parents_txt}{node_sk_txt}{adopted_txt}): "
             f"{f'{dur_s:.1f}s' if dur_s is not None else '0.0s'} active work{spend_txt}."
         )
         if eid != BASELINE_ID and (

@@ -34,6 +34,8 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Literal, cast
 
+from loguru import logger
+
 from forersi.agent_runtimes.account_profiles import (
     AGY_FILE_TOKEN_FILENAME,
     AGY_UNIFIED_TOKEN_FILENAME,
@@ -59,7 +61,6 @@ from forersi.agent_runtimes.account_profiles import (
     parse_member_seat_and_generation,
     pi_profile_model_tier,
     read_cached_private_json,
-    read_json_dict,
     resolve_host_home,
     resolve_owning_pool_session_dir,
     session_harness_dir,
@@ -80,6 +81,7 @@ from forersi.agent_runtimes.quota_monitor import (
     quota_pool_matches_model,
 )
 from forersi.config import WorkflowConfig
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     normalize_budget_harness_key,
     read_latest_task_revision,
@@ -363,8 +365,13 @@ def _resolve_default_session_node_label(
     if explicit_host and explicit_host.strip():
         return _normalize_node_host_token(explicit_host)
     if session_directory is not None:
-        wf_rec = read_json_dict(
-            session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        wf_rec = (
+            read_json_object(
+                session_directory
+                / WorkflowConfig.RUNTIME_DIR_NAME
+                / WorkflowConfig.SESSION_RECORD_NAME
+            )
+            or {}
         )
         for key in ("remote_ssh_target", "host_name", "node_name"):
             if raw := str(wf_rec.get(key) or "").strip():
@@ -2667,8 +2674,11 @@ def _mirror_enabled_profiles_to_session(
 
 
 def _iter_active_companion_state_dirs(scope_dir: Path, normalized_harness: str) -> list[Path]:
-    parent_record = read_json_dict(
-        scope_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    parent_record = (
+        read_json_object(
+            scope_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        or {}
     )
     parent_state = str(parent_record.get("state") or "").strip().lower()
     dirs: list[Path] = [scope_dir]
@@ -2690,8 +2700,13 @@ def _iter_active_companion_state_dirs(scope_dir: Path, normalized_harness: str) 
                 != scope_dir
             ):
                 continue
-            child_record = read_json_dict(
-                resolved_child / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+            child_record = (
+                read_json_object(
+                    resolved_child
+                    / WorkflowConfig.RUNTIME_DIR_NAME
+                    / WorkflowConfig.SESSION_RECORD_NAME
+                )
+                or {}
             )
             child_state = str(child_record.get("state") or "").strip().lower()
             if child_state in ("completed", "failed"):
@@ -2769,8 +2784,11 @@ def _collect_scope_raw_seat_records(
     Shared by `_discover_single_scope_seat_bindings` and `_resolve_session_active_models_for_harness`
     so active models and logical seat bindings never run parallel JSON/revision traversals.
     """
-    wf_record = read_json_dict(
-        scope_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    wf_record = (
+        read_json_object(
+            scope_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        or {}
     )
     default_harness = normalize_budget_harness_key(str(wf_record.get("harness") or normalized))
     default_model = str(wf_record.get("model") or wf_record.get("entry_model") or "").strip() or None
@@ -3426,7 +3444,7 @@ def load_account_pool_snapshot(
         if session_directory is not None:
             for cand_dir in (owning_dir, session_directory):
                 if cand_dir is not None and isinstance(
-                    (loaded := read_json_dict(cand_dir / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_POOLS_FILENAME)).get("harnesses"),
+                    (loaded := read_json_object(cand_dir / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_POOLS_FILENAME) or {}).get("harnesses"),
                     Mapping,
                 ):
                     raw_doc = loaded
@@ -3530,7 +3548,6 @@ def snapshot_remote_account_pools(
     """Serialize `load_account_pool_snapshot` to `runtime/remote_account_pools.json` (`0o600`)."""
     from forersi.agent_runtimes.account_profiles import inspect_local_harness_account
     from forersi.agent_runtimes.quota_monitor import refresh_account
-    from forersi.utils.paths import write_private_text
 
     resolved_session = session_directory.resolve()
     owning_dir = _resolve_owning_account_session_dir(resolved_session, target_harness=target_harness)
@@ -3613,11 +3630,13 @@ def snapshot_remote_account_pools(
     out_path = owning_dir / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_POOLS_FILENAME
     write_private_text(out_path, serialized)
     if resolved_session != owning_dir and (resolved_session / WorkflowConfig.RUNTIME_DIR_NAME).is_dir():
-        with suppress(OSError):
-            write_private_text(
-                resolved_session / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_POOLS_FILENAME,
-                serialized,
-            )
+        mirror_out_path = (
+            resolved_session / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_POOLS_FILENAME
+        )
+        try:
+            write_private_text(mirror_out_path, serialized)
+        except OSError as error:
+            logger.warning("Failed to mirror remote account pools to {}: {}", mirror_out_path, error)
     return out_path
 
 

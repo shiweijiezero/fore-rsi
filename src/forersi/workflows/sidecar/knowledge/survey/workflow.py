@@ -10,17 +10,19 @@ from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar
 
+from pydantic import Field
+
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 
 from ..agents import (
+    KnowledgeCheckpointBase,
     KnowledgeCoordinatorAgent,
     KnowledgeWorkflowBase,
     SurveyKnowledgeAgent,
 )
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
-from .checkpoint import SidecarKnowledgeSurveyCheckpoint
 
 __all__ = [
     "SURVEY_KNOWLEDGE_GRAPH",
@@ -28,6 +30,16 @@ __all__ = [
     "SidecarKnowledgeSurveyWorkflow",
     "SurveyStep",
 ]
+
+
+class SidecarKnowledgeSurveyCheckpoint(KnowledgeCheckpointBase):
+    """Durable checkpoint persisted at `<session>/runtime/workflow/checkpoint.json`."""
+
+    screening_completed: bool = False
+    screened_topics: list[str] = Field(default_factory=list)
+    cached_repos: list[str] = Field(default_factory=list)
+    cached_literature: list[str] = Field(default_factory=list)
+    credibility_and_probe_plan: str = ""
 
 
 class SurveyStep(StrEnum):

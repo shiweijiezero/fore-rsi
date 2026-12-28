@@ -391,7 +391,7 @@ async def ensure_terminal_pane(
     """Create, reuse, activate, or suspend the terminal pane identified by `key`.
 
     Called by `AgentRuntime`, `saved_transcript.mount_saved_member_panes`, and
-    `work_progress_runner.ensure_work_progress_pane`. Uses persistent Unix-socket JSON-RPC on POSIX
+    `work_progress.runner.ensure_work_progress_pane`. Uses persistent Unix-socket JSON-RPC on POSIX
     when `herdr.sock` is live (including large `dormant_text` payloads without OS `ARG_MAX` limits)
     and falls back to CLI invocation otherwise.
     """

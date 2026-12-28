@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from loguru import logger
+from pydantic import Field
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
@@ -41,12 +42,12 @@ from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from ..agents import (
     KnowledgeAgent,
+    KnowledgeCheckpointBase,
     KnowledgeTurnOutcome,
     KnowledgeWorkflowBase,
 )
 from ..dossier import collect_settled_empirical_node_ids, write_empirical_dossier
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
-from .checkpoint import SidecarKnowledgeLiveCheckpoint
 
 __all__ = [
     "OPENING_PROFILE_SCOUT_SIGNATURE",
@@ -57,6 +58,15 @@ __all__ = [
     "normalize_scout_focus",
     "scout_focus_signature",
 ]
+
+
+class SidecarKnowledgeLiveCheckpoint(KnowledgeCheckpointBase):
+    """Durable checkpoint persisted at `<sidecar>/runtime/workflow/checkpoint.json`."""
+
+    processed_node_ids: list[str] = Field(default_factory=list)
+    scouted_trigger_signatures: list[str] = Field(default_factory=list)
+    pending_scout_focuses: list[str] = Field(default_factory=list)
+    failed_node_attempts: dict[str, int] = Field(default_factory=dict)
 
 OPENING_PROFILE_SCOUT_SIGNATURE = "opening_profile"
 

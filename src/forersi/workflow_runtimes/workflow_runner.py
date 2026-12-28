@@ -46,6 +46,7 @@ from forersi.sessions.snapshots import (
     snapshot_portable_session_assets,
 )
 from forersi.utils.paths import (
+    read_json_object,
     remove_directory_tree,
     resolve_project_path,
     write_private_text,
@@ -63,7 +64,7 @@ from forersi.workflow_runtimes.subworkflows import (
 from forersi.workflow_runtimes.types import WorkflowState
 
 if TYPE_CHECKING:
-    from forersi.agent_runtimes.tool_mcp import ToolMcpHost
+    from forersi.agent_runtimes.tools.tool_mcp import ToolMcpHost
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 __all__ = [
@@ -261,8 +262,14 @@ class WorkflowRunner:
         """Transition a standby host to active `RUNNING` in `runtime/workflow.json` once resumed."""
         self.workflow.standby = False
         self.workflow.stop_reason = None
-        with suppress(OSError):
+        try:
             self.workflow.cache_directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            logger.warning(
+                "Could not ensure shared cache directory {}: {}",
+                self.workflow.cache_directory,
+                error,
+            )
         if self.host_process is not None:
             self.write_session_record(WorkflowState.RUNNING, self.host_process)
 
@@ -456,21 +463,20 @@ class WorkflowRunner:
             try:
                 session = WorkflowRunner.read_workflow_session(session_directory)
             except (OSError, ValueError, TypeError, KeyError) as error:
-                with suppress(OSError, ValueError):
-                    raw = json.loads(record_path.read_text(encoding="utf-8"))
-                    if (
-                        isinstance(raw, dict)
-                        and isinstance(raw.get("session_name"), str)
-                        and isinstance(raw.get("workflow_name"), str)
-                    ):
-                        sessions.append(
-                            {
-                                "session_name": session_directory.name,
-                                "workflow_name": raw["workflow_name"],
-                                "state": "incompatible",
-                            }
-                        )
-                        continue
+                raw = read_json_object(record_path)
+                if (
+                    raw is not None
+                    and isinstance(raw.get("session_name"), str)
+                    and isinstance(raw.get("workflow_name"), str)
+                ):
+                    sessions.append(
+                        {
+                            "session_name": session_directory.name,
+                            "workflow_name": raw["workflow_name"],
+                            "state": "incompatible",
+                        }
+                    )
+                    continue
                 logger.warning("Skipping unreadable workflow record {}: {}", record_path, error)
                 continue
             if session is not None:
@@ -530,11 +536,7 @@ class WorkflowRunner:
             record_file = (
                 cls.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
             )
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                if record_file.is_file():
-                    parsed = json.loads(record_file.read_text(encoding="utf-8"))
-                    if isinstance(parsed, dict):
-                        effective_record = parsed
+            effective_record = read_json_object(record_file)
         if isinstance(effective_record, Mapping):
             saved_name = effective_record.get("workflow_name")
             if isinstance(saved_name, str) and saved_name.strip():
@@ -545,27 +547,25 @@ class WorkflowRunner:
                 / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
                 / "checkpoint.json"
             )
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                if checkpoint_file.is_file():
-                    checkpoint = json.loads(checkpoint_file.read_text(encoding="utf-8"))
-                    if isinstance(checkpoint, dict):
-                        if (
-                            "active_inner_session" in checkpoint
-                            or "managed_inner_sessions" in checkpoint
-                        ):
-                            return "rsi-default"
-                        if "processed_node_ids" in checkpoint and "knowledge_name" in checkpoint:
-                            return "sidecar-knowledge-live"
-                        if "survey_screening_completed" in checkpoint:
-                            return "sidecar-knowledge-survey"
-                        if "target_knowledge_dir" in checkpoint and "knowledge_name" in checkpoint:
-                            return "sidecar-knowledge-distill"
-                        if "active_candidate_id" in checkpoint:
-                            return "forersi-maintain"
-                        if "verification_number" in checkpoint:
-                            return "sidecar-checker"
-                        if "target_session" in checkpoint:
-                            return "sidecar-watchdog"
+            checkpoint = read_json_object(checkpoint_file)
+            if checkpoint is not None:
+                if (
+                    "active_inner_session" in checkpoint
+                    or "managed_inner_sessions" in checkpoint
+                ):
+                    return "rsi-default"
+                if "processed_node_ids" in checkpoint and "knowledge_name" in checkpoint:
+                    return "sidecar-knowledge-live"
+                if "survey_screening_completed" in checkpoint:
+                    return "sidecar-knowledge-survey"
+                if "target_knowledge_dir" in checkpoint and "knowledge_name" in checkpoint:
+                    return "sidecar-knowledge-distill"
+                if "active_candidate_id" in checkpoint:
+                    return "forersi-maintain"
+                if "verification_number" in checkpoint:
+                    return "sidecar-checker"
+                if "target_session" in checkpoint:
+                    return "sidecar-watchdog"
         return WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
 
     @classmethod
@@ -637,13 +637,11 @@ class WorkflowRunner:
         record_file = (
             WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
         )
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            if record_file.is_file():
-                record = json.loads(record_file.read_text(encoding="utf-8"))
-                if isinstance(record, dict):
-                    remote_name = record.get("remote_session_name")
-                    if isinstance(remote_name, str) and remote_name.strip():
-                        return remote_name.strip()
+        record = read_json_object(record_file)
+        if record is not None:
+            remote_name = record.get("remote_session_name")
+            if isinstance(remote_name, str) and remote_name.strip():
+                return remote_name.strip()
         return session_directory.name
 
     @staticmethod
@@ -1332,9 +1330,13 @@ class WorkflowRunner:
         stop_markers: list[Path] = []
         for pid, _ in targets:
             stop_marker = record_path.with_name(f".stop-{pid}")
-            with suppress(OSError):
+            try:
                 write_private_text(stop_marker, "stop\n")
                 stop_markers.append(stop_marker)
+            except OSError as error:
+                if not best_effort:
+                    raise
+                logger.warning("Failed to write stop marker {}: {}", stop_marker, error)
 
         for pid, created_at in targets:
             try:
@@ -1394,24 +1396,25 @@ class WorkflowRunner:
         stop_detached_recovery_helpers(session_dir)
 
         if best_effort:
-            with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError):
-                if record_path.is_file():
-                    settled_record = json.loads(record_path.read_text(encoding="utf-8"))
-                    if isinstance(settled_record, dict) and (
-                        settled_record.get("state") == WorkflowState.RUNNING.value
-                        or "pid" in settled_record
-                        or "standby_pid" in settled_record
+            try:
+                settled_record = read_json_object(record_path)
+                if settled_record is not None and (
+                    settled_record.get("state") == WorkflowState.RUNNING.value
+                    or "pid" in settled_record
+                    or "standby_pid" in settled_record
+                ):
+                    if settled_record.get("state") == WorkflowState.RUNNING.value:
+                        settled_record["state"] = WorkflowState.STOPPED.value
+                    for field_name in (
+                        "pid",
+                        "process_created_at",
+                        "standby_pid",
+                        "standby_created_at",
                     ):
-                        if settled_record.get("state") == WorkflowState.RUNNING.value:
-                            settled_record["state"] = WorkflowState.STOPPED.value
-                        for field_name in (
-                            "pid",
-                            "process_created_at",
-                            "standby_pid",
-                            "standby_created_at",
-                        ):
-                            settled_record.pop(field_name, None)
-                        write_private_text(record_path, json.dumps(settled_record, indent=2) + "\n")
+                        settled_record.pop(field_name, None)
+                    write_private_text(record_path, json.dumps(settled_record, indent=2) + "\n")
+            except OSError as error:
+                logger.warning("Failed to persist stopped state to {}: {}", record_path, error)
             return WorkflowState.STOPPED
 
         final_record = json.loads(record_path.read_text(encoding="utf-8"))

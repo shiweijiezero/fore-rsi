@@ -38,9 +38,9 @@ from forersi.agent_runtimes.authentication import (
     has_fast_local_harness_credentials,
 )
 from forersi.agent_runtimes.base_runtime import member_pane_key
-from forersi.agent_runtimes.pricing import resolve_model_pricing
-from forersi.agent_runtimes.tool_mcp import register_agent_tool
-from forersi.agent_runtimes.usage import (
+from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.usage.pricing import resolve_model_pricing
+from forersi.agent_runtimes.usage.summary import (
     MemberUsage,
     SessionUsageSummary,
     build_session_usage_summary,
@@ -61,12 +61,20 @@ from forersi.sessions.snapshots import (
     snapshot_external_baseline_workspace,
     snapshot_portable_harness_storage,
 )
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_session_snapshot
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, monotonic_max_token_usage
+from forersi.workflow_runtimes.coordinator_loop import (
+    CoordinatorEventKind,
+    CoordinatorStep,
+    coordinator_events_path,
+    enqueue_coordinator_event,
+    pop_coordinator_events,
+    write_coordinator_register,
+)
 from forersi.workflow_runtimes.evaluation.metrics import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
@@ -114,14 +122,6 @@ from forersi.workflow_runtimes.knowledge.store import (
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     read_parent_outer_session_dir,
     resolve_effective_session_budget_and_usage,
-)
-from forersi.workflow_runtimes.monitoring.coordinator_loop import (
-    CoordinatorEventKind,
-    CoordinatorStep,
-    coordinator_events_path,
-    enqueue_coordinator_event,
-    pop_coordinator_events,
-    write_coordinator_register,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.state_graph import ExpectedToolCalls
@@ -318,12 +318,13 @@ class TaskPoolWorkflow(BaseWorkflow):
             WorkflowRunner.runtime_directory(self.session_directory)
             / WorkflowConfig.SESSION_RECORD_NAME
         )
-        if record_path.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                record = json.loads(record_path.read_text(encoding="utf-8"))
-                if isinstance(record, dict):
-                    record["knowledge"] = [kb.slug for kb in self.session_knowledge]
-                    write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+        try:
+            record = read_json_object(record_path)
+            if record is not None:
+                record["knowledge"] = [kb.slug for kb in self.session_knowledge]
+                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+        except OSError as error:
+            logger.warning("Failed to update session knowledge metadata at {}: {}", record_path, error)
         if hasattr(self, "report_requested"):
             self.request_report_refresh()
 
@@ -336,7 +337,7 @@ class TaskPoolWorkflow(BaseWorkflow):
     ) -> CoordinatorT:
         """Start `coordinator_class` live, or mount dormant standby panes when `self.standby` is set."""
         from forersi.agent_runtimes import get_agent_runtime_class
-        from forersi.agent_runtimes.saved_transcript import mount_saved_member_panes
+        from forersi.agent_runtimes.usage.saved_transcript import mount_saved_member_panes
         from forersi.workflow_runtimes.monitoring.member_snapshot import (
             read_preserved_pause_member_states,
         )
@@ -2026,8 +2027,14 @@ class TaskPoolWorkflow(BaseWorkflow):
                 if should_snapshot_harnesses:
                     self.last_portable_snapshot_at = time.monotonic()
                 if not self.storage_abandoned and not merged_summary.is_empty:
-                    with suppress(OSError):
+                    try:
                         save_session_usage(self.session_directory, merged_summary)
+                    except OSError as error:
+                        logger.warning(
+                            "Could not persist session usage summary for {}: {}",
+                            self.session_directory,
+                            error,
+                        )
                 await self.refresh_frontier_brief(outcome=effective_outcome)
                 self.report_flushed_seq = max(self.report_flushed_seq, captured_seq)
                 self.last_published_kb_sig = self.knowledge_store.combined_signature()
@@ -2101,12 +2108,14 @@ class TaskPoolWorkflow(BaseWorkflow):
         record_path = (
             WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
         )
-        if record_path.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                record = json.loads(record_path.read_text(encoding="utf-8"))
+        try:
+            record = read_json_object(record_path)
+            if record is not None:
                 record["state"] = WorkflowState.STOPPED.value
                 record["stop_reason"] = stop_reason
                 write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+        except OSError as error:
+            logger.warning("Failed to finalize workflow record at {}: {}", record_path, error)
         with suppress(OSError):
             coordinator_events_path(session_directory).unlink(missing_ok=True)
             knowledge_curation_requests_path(session_directory).unlink(missing_ok=True)
@@ -2241,7 +2250,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         rebase_paths: bool = False,
     ) -> str:
         """Sync `checkpoint.retired_records` onto `workgroup_name` and resolve the active logical seat name."""
-        from forersi.agent_runtimes.saved_transcript import discover_saved_members
+        from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
         from forersi.sessions.location import rebase_session_internal_path
 
         group = self.workgroups.ensure(workgroup_name)
@@ -3003,6 +3012,30 @@ async def commit_coordinator_task_submission(
         disk_auto_resume=disk_auto_resume,
     )
 
+    def _fill_default_effort(alloc: AgentAllocation) -> AgentAllocation:
+        if alloc.effort is not None:
+            return alloc
+        norm_h = canonical_harness_name(alloc.harness or workflow.config.harness_or_default)
+        resolved_eff = workflow.config.entry_effort or default_harness_effort(norm_h)
+        return alloc.model_copy(update={"effort": resolved_eff})
+
+    task_submission = task_submission.model_copy(
+        update={
+            "agent_team": task_submission.agent_team.model_copy(
+                update={
+                    "roles": {
+                        rname: [_fill_default_effort(a) for a in rallocs]
+                        for rname, rallocs in task_submission.agent_team.roles.items()
+                    }
+                }
+            )
+        }
+    )
+    effective_roles = {
+        rname: [_fill_default_effort(a) for a in rallocs]
+        for rname, rallocs in effective_roles.items()
+    }
+
     if workflow.task.current_task is None:
         if disk_auto_resume is not None:
             workflow.config.auto_resume_on_quota_reset = disk_auto_resume
@@ -3230,17 +3263,29 @@ async def commit_coordinator_task_submission(
         task_file=workflow.config.task,
     )
     if task_submission.reference_benchmarks:
-        with suppress(OSError):
+        try:
             write_discovered_landmarks(
                 workflow.session_directory,
                 task_submission.reference_benchmarks,
             )
-    with suppress(OSError, sqlite3.Error, ValueError):
+        except OSError as error:
+            logger.warning(
+                "Could not persist discovered reference landmarks for {}: {}",
+                workflow.session_directory,
+                error,
+            )
+    try:
         write_coordinator_register(
             workflow,
             active_state=CoordinatorStep.RESIDENT_WATCH,
             recent_decisions=tuple(workflow.coordinator_decision_log),
             open_watchpoints=tuple(workflow.coordinator_open_watchpoints),
+        )
+    except (OSError, sqlite3.Error, ValueError) as error:
+        logger.warning(
+            "Could not refresh coordinator register for {}: {}",
+            workflow.session_directory,
+            error,
         )
     return previous, revision
 
@@ -3282,7 +3327,7 @@ def operator_intent_digest(*intent_paths: Path) -> str:
 
 def coordinator_transcript_paths(session_directory: Path) -> list[str]:
     """Return saved `global/coordinator*` transcript paths on disk for verbatim operator context."""
-    from forersi.agent_runtimes.saved_transcript import (
+    from forersi.agent_runtimes.usage.saved_transcript import (
         discover_saved_members,
         list_saved_member_transcript_files,
     )
@@ -3401,11 +3446,9 @@ def record_operator_intent(
         kept_blocks.append(new_block)
 
     rendered = "\n\n".join([preamble, *kept_blocks]).rstrip() + "\n"
-    with suppress(OSError):
-        write_private_text(target, rendered)
-        bump_operator_intent_revision(session_directory)
-        return target
-    return None
+    write_private_text(target, rendered)
+    bump_operator_intent_revision(session_directory)
+    return target
 
 
 async def resume_pool_workflow(workflow: TaskPoolWorkflow) -> TaskRevision:

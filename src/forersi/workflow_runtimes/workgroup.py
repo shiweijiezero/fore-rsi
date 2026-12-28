@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict
 
 from forersi.agent_runtimes import canonical_harness_name
-from forersi.agent_runtimes.usage_store import (
+from forersi.agent_runtimes.usage.store import (
     next_seat_member_name,
     parse_member_seat_and_generation,
     split_member_reference,

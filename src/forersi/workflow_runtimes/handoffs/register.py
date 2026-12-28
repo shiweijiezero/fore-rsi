@@ -21,11 +21,11 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
-from forersi.agent_runtimes.transcript_heritage import (
+from forersi.agent_runtimes.usage.store import encode_member_stem
+from forersi.agent_runtimes.usage.transcript_heritage import (
     resolve_heritage_transcript_paths,
     resolve_logical_seat_identity,
 )
-from forersi.agent_runtimes.usage_store import encode_member_stem
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import exclusive_file_lock, write_private_text
 from forersi.utils.prompt_renderer import format_human_kv, format_human_list

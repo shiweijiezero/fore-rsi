@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import ConfigDict, Field, ValidationError
 
-from forersi.agent_runtimes.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
@@ -39,6 +39,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     record_markdown,
     summarize_synthesis_cadence,
     validate_and_select_parent_anchors,
+)
+from forersi.workflow_runtimes.exploration_pool.models import (
+    NODE_PREFIX_PATH_RE,
+    looks_like_local_file_path_description,
 )
 from forersi.workflow_runtimes.exploration_pool.task import ReferenceBenchmark
 from forersi.workflow_runtimes.exploration_pool.task_pool_workflow import (
@@ -688,20 +692,49 @@ class ExplorerAgent(BaseAgent):
         assert slot is not None
         is_baseline = not self.workflow.has_baseline_item()
         chosen_parent = BASELINE_ID
-        desc_token = description.strip().strip("`'\"")
-        try:
-            if (
-                "\n" not in desc_token
-                and len(desc_token.split()) == 1
-                and ("/" in desc_token or "\\" in desc_token or desc_token.endswith(".md"))
-                and (
-                    Path(desc_token).expanduser().exists()
-                    or (self.workflow.session_directory / desc_token).exists()
-                    or (self.workflow.shared_directory / desc_token).exists()
+        search_roots: list[Path] = [
+            self.workflow.session_directory,
+            self.workflow.shared_directory,
+            self.workflow.workspaces_directory,
+            self.agent_runtime.effective_working_directory(),
+        ]
+        if code_workspace_path and code_workspace_path.strip():
+            with suppress(OSError, ValueError):
+                search_roots.append(Path(code_workspace_path.strip()).expanduser())
+        node_roots: dict[str, list[Path]] = {}
+        candidate_node_ids: list[str] = []
+        if not is_baseline:
+            for raw_pid in parent_exploration_ids or (BASELINE_ID,):
+                clean_pid = str(raw_pid or "").strip().lstrip("#")
+                if clean_pid and clean_pid not in candidate_node_ids:
+                    candidate_node_ids.append(clean_pid)
+        desc_stripped = description.strip().strip("`'\"")
+        if node_match := NODE_PREFIX_PATH_RE.match(desc_stripped):
+            ref_nid = node_match.group(1)
+            if ref_nid not in candidate_node_ids:
+                candidate_node_ids.append(ref_nid)
+        for clean_pid in candidate_node_ids:
+            with suppress(FileNotFoundError, OSError, ValueError):
+                parent_item = self.workflow.exploration_pool.get(clean_pid)
+                roots_for_node = node_roots.setdefault(clean_pid, [])
+                if parent_item.code_workspace_path:
+                    ws_p = Path(parent_item.code_workspace_path).expanduser()
+                    roots_for_node.append(ws_p)
+                    if not is_baseline:
+                        search_roots.append(ws_p)
+                item_dir = self.workflow.exploration_pool.item_directory(
+                    clean_pid,
+                    parent_item.name,
                 )
+                roots_for_node.append(item_dir)
+        try:
+            if looks_like_local_file_path_description(
+                description,
+                search_roots=search_roots,
+                node_roots=node_roots,
             ):
                 raise ValueError(
-                    "`description` looks like a local file path rather than a plain-language "
+                    "`description` looks like a bare local file path rather than a plain-language "
                     "proposal summary. Pass a concise 2-4 sentence plain-text summary of the "
                     "bottleneck, mechanism change, quantitative expected net gain, and ceiling "
                     "directly in `description` (and record probe findings in `probe_summary`)."

@@ -38,7 +38,7 @@ from forersi.sessions.remote_mirror import (
     read_next_protocol_frame,
 )
 from forersi.sessions.remote_responder import REMOTE_HOST_RESOURCES_RELATIVE_PATH
-from forersi.ui.tui.work_progress.resource_status import read_resource_telemetry
+from forersi.ui.tui.work_progress.session.resource_status import read_resource_telemetry
 from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes import WorkflowRunner

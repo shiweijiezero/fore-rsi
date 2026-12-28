@@ -76,7 +76,7 @@ from .watchdog_loop import run_watchdog_loop
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from forersi.agent_runtimes.tool_mcp import AgentTool
+    from forersi.agent_runtimes.tools.tool_mcp import AgentTool
 
 __all__ = [
     "AUDITORS_WORKGROUP_NAME",

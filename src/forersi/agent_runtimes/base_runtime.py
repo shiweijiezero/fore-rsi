@@ -46,14 +46,6 @@ from forersi.agent_runtimes.account_profiles import (
     session_key_launch_overrides,
     session_member_credential_tag,
 )
-from forersi.agent_runtimes.cache_lifecycle import (
-    CacheGapSample,
-    EndpointCacheSamplePool,
-    VendorCacheProfile,
-    calibrate_effective_cache_horizon,
-    resolve_vendor_cache_profile,
-)
-from forersi.agent_runtimes.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
@@ -61,8 +53,15 @@ from forersi.agent_runtimes.ephemeral import (
     merge_ephemeral_results,
     unpriced_budget_model_error,
 )
-from forersi.agent_runtimes.pane_activation import get_pane_activation_manager
-from forersi.agent_runtimes.pricing import resolve_model_pricing
+from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
+    CacheGapSample,
+    EndpointCacheSamplePool,
+    VendorCacheProfile,
+    calibrate_effective_cache_horizon,
+    resolve_vendor_cache_profile,
+)
+from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
+from forersi.agent_runtimes.lifecycle.pane_activation import get_pane_activation_manager
 from forersi.agent_runtimes.quota_monitor import schedule_session_pool_quota_probe
 from forersi.agent_runtimes.session_profiles import (
     bind_member_session_oauth_lease,
@@ -70,11 +69,12 @@ from forersi.agent_runtimes.session_profiles import (
     resolve_member_session_oauth_profile_id,
     select_ephemeral_session_oauth_profile,
 )
-from forersi.agent_runtimes.tool_mcp import (
+from forersi.agent_runtimes.tools.tool_mcp import (
     AgentTool,
     ToolMcpHost,
     create_tool_mcp,
 )
+from forersi.agent_runtimes.usage.pricing import resolve_model_pricing
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV
 from forersi.utils.paths import prune_covered_directories
@@ -2115,7 +2115,7 @@ class AgentRuntime(ABC):
         force_full_text: bool = False,
     ) -> PaneLocation:
         """Create or update this member's zero-PTY dormant sidebar pane with its saved transcript."""
-        from forersi.agent_runtimes.saved_transcript import (
+        from forersi.agent_runtimes.usage.saved_transcript import (
             member_transcript_signature,
             normalize_transcript_model_label,
             sync_dormant_member_pane,
@@ -2234,7 +2234,7 @@ class AgentRuntime(ABC):
         Records `self.failed_pane_id` whenever a brand-new pane is created so
         `rollback_failed_start` can remove an orphaned pane if startup fails before completion.
         """
-        from forersi.agent_runtimes.saved_transcript import workgroup_order
+        from forersi.agent_runtimes.usage.saved_transcript import workgroup_order
 
         target_steps = max(0, int(self.desired_pane_tool_calls))
         target_seat_steps = max(target_steps, int(self.desired_pane_seat_tool_calls))

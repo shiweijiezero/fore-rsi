@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forersi.agent_runtimes.usage import (
+from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     TokenUsage,
     collect_session_usage,

@@ -29,7 +29,7 @@ from forersi.agent_runtimes.base_runtime import member_pane_key
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path
 from forersi.sessions.manager import resolve_session_storage
 from forersi.ui.tui.tui_runner import sanitized_terminal_env
-from forersi.utils.paths import read_json_dict
+from forersi.utils.paths import read_json_object
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.utils.terminal import (
     list_terminal_panes,
@@ -106,8 +106,11 @@ def build_coordinator_attach_command(
             +-- `remote_ssh_target` present --> `coordinator_attach --ssh-target <host> ...`
             +---------------------------------> `coordinator_attach --session <name> --session-dir <dir>`
     """
-    raw_record = read_json_dict(
-        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    raw_record = (
+        read_json_object(
+            session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        or {}
     )
     ssh_target = str(raw_record.get("remote_ssh_target") or "").strip()
     base_command = [
@@ -127,10 +130,13 @@ def build_coordinator_attach_command(
         remote_python = str(raw_record.get("remote_python_executable") or "").strip()
         fallback_remote_session = ""
         if session_directory.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
-            parent_record = read_json_dict(
-                session_directory.parent.parent
-                / WorkflowConfig.RUNTIME_DIR_NAME
-                / WorkflowConfig.SESSION_RECORD_NAME
+            parent_record = (
+                read_json_object(
+                    session_directory.parent.parent
+                    / WorkflowConfig.RUNTIME_DIR_NAME
+                    / WorkflowConfig.SESSION_RECORD_NAME
+                )
+                or {}
             )
             fallback_remote_session = str(
                 parent_record.get("remote_session_name") or parent_record.get("session_name") or ""
@@ -457,8 +463,11 @@ def is_session_running_locally(session_directory: Path) -> bool:
 
 def is_mirrored_session_running(mirror_directory: Path) -> bool:
     """Return `True` when the local SSH mirror record reports `state == 'running'`."""
-    raw_record = read_json_dict(
-        mirror_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    raw_record = (
+        read_json_object(
+            mirror_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        or {}
     )
     return str(raw_record.get("state") or "") == WorkflowState.RUNNING.value
 

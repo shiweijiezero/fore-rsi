@@ -32,6 +32,7 @@ from typing import BinaryIO, Literal, cast
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import (
+    read_json_object,
     read_text_optional,
     try_lock_file_nonblocking,
     unlock_file,
@@ -43,7 +44,6 @@ from .inspection import (
     CLAUDE_SECRET_ENV_KEYS,
     PI_AMBIENT_KEY_ENV_VARS,
     default_harness_config_dir,
-    read_json_dict,
     state_root_for_home,
 )
 from .provisioning import (
@@ -712,7 +712,7 @@ def materialize_session_key_home(
         provider_key = "moonshotai" if entry.provider == "moonshot" else entry.provider
         if provider_key == "moonshotai":
             default_prov = str(
-                read_json_dict(slot_dir / "settings.json").get("defaultProvider") or ""
+                (read_json_object(slot_dir / "settings.json") or {}).get("defaultProvider") or ""
             ).strip()
             if default_prov == "moonshotai-cn":
                 provider_key = "moonshotai-cn"
@@ -937,7 +937,7 @@ def mutate_locked_private_json(
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"Timed out acquiring file lock for {target_file}")
                 time.sleep(random.uniform(0.005, 0.015))
-            before = dict(read_json_dict(target_file))
+            before = dict(read_json_object(target_file) or {})
             payload = json.loads(json.dumps(before))
             yield payload
             if payload != before or not target_file.is_file():
@@ -1128,8 +1128,11 @@ def _infer_pi_default_provider(
     if default_model and default_model.strip():
         candidates.append(default_model.strip())
     if session_directory is not None:
-        wf_record = read_json_dict(
-            session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        wf_record = (
+            read_json_object(
+                session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+            )
+            or {}
         )
         if entry_m := str(wf_record.get("entry_model") or "").strip():
             candidates.append(entry_m)
@@ -1153,7 +1156,7 @@ def _infer_pi_default_provider(
         if lowered.startswith(("gpt-", "o3", "o4", "codex")):
             return "openai"
 
-    pi_settings = read_json_dict(resolve_profile_config_dir("pi") / "settings.json")
+    pi_settings = read_json_object(resolve_profile_config_dir("pi") / "settings.json") or {}
     raw_default = str(pi_settings.get("defaultProvider") or "").strip().lower()
     mapped_default = _PI_PROVIDER_ALIASES.get(raw_default, raw_default)
     if mapped_default in _PI_SUPPORTED_PROVIDERS:

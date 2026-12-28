@@ -9,17 +9,25 @@ import asyncio
 from pathlib import Path
 from typing import ClassVar
 
+from pydantic import Field
+
 from forersi.config import WorkflowConfig
 
 from ..agents import (
     KnowledgeAgent,
+    KnowledgeCheckpointBase,
     KnowledgeWorkflowBase,
 )
 from ..dossier import write_empirical_dossier
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
-from .checkpoint import SidecarKnowledgeDistillCheckpoint
 
 __all__ = ["SidecarKnowledgeDistillCheckpoint", "SidecarKnowledgeDistillWorkflow"]
+
+
+class SidecarKnowledgeDistillCheckpoint(KnowledgeCheckpointBase):
+    """Durable checkpoint persisted at `<session>/runtime/workflow/checkpoint.json`."""
+
+    distilled_session_dirs: list[str] = Field(default_factory=list)
 
 
 class SidecarKnowledgeDistillWorkflow(

@@ -2486,7 +2486,7 @@ def _read_json(json_path: Path) -> dict[str, object]:
     """Read `json_path` as a JSON object dictionary, returning `{}` on missing or malformed data."""
     try:
         parsed = json.loads(json_path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, IsADirectoryError, UnicodeError, json.JSONDecodeError, OSError):
+    except (FileNotFoundError, IsADirectoryError, UnicodeError, json.JSONDecodeError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
 

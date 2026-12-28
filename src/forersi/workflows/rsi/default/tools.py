@@ -19,14 +19,15 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name
+from forersi.agent_runtimes.authentication import default_harness_effort
 from forersi.agent_runtimes.session_profiles import seed_child_session_oauth_profiles
-from forersi.agent_runtimes.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig, user_pricing_path
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.manager import find_terminal_session, stop_workflow_and_terminal
+from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
-from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
 from forersi.workflow_runtimes.exploration_pool import (
@@ -1634,7 +1635,11 @@ async def stage_managed_inner_session_files(
                 AgentAllocation(
                     harness=resolved_harness,
                     model=fallback_model or workflow.config.entry_model or "gpt-5.4",
-                    effort=fallback_effort or workflow.config.entry_effort or "medium",
+                    effort=(
+                        fallback_effort
+                        or workflow.config.entry_effort
+                        or default_harness_effort(resolved_harness)
+                    ),
                     quota=1,
                 )
             ]

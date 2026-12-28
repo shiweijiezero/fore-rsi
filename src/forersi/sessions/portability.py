@@ -51,7 +51,7 @@ from forersi.sessions.location import (
     resolve_session_workspace_subpath,
     split_workflow_spec_class_suffix,
 )
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool import sync_rebased_exploration_files
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
@@ -235,34 +235,27 @@ def rebase_relocated_session_directory(
     marker_file = runtime_directory / HOST_LOCATION_MARKER_NAME
     host_identifier = f"{current_host_name()}:{session_root}"
     prior_marker_location: str | None = None
-    if marker_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            parsed_marker = json.loads(marker_file.read_text(encoding="utf-8"))
-            if isinstance(parsed_marker, dict) and isinstance(
-                parsed_marker.get("host_location"), str
-            ):
-                prior_marker_location = parsed_marker["host_location"]
-                if not force and prior_marker_location == host_identifier:
-                    return False
+    parsed_marker = read_json_object(marker_file)
+    if parsed_marker is not None and isinstance(parsed_marker.get("host_location"), str):
+        prior_marker_location = parsed_marker["host_location"]
+        if not force and prior_marker_location == host_identifier:
+            return False
 
     enclosing_parent = resolve_enclosing_parent_session_dir(session_root)
     enclosing_parent_copied = False
     if enclosing_parent is not None:
-        parent_record_file = (
+        parent_record = read_json_object(
             enclosing_parent / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
         )
-        if parent_record_file.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                parent_record = json.loads(parent_record_file.read_text(encoding="utf-8"))
-                if isinstance(parent_record, dict):
-                    prior_parent_name = str(parent_record.get("session_name") or "").strip()
-                    if prior_parent_name and prior_parent_name != enclosing_parent.name:
-                        retarget_copied_parent_subworkflow_reference(
-                            session_root,
-                            prior_parent_name=prior_parent_name,
-                            new_parent_root=enclosing_parent,
-                        )
-                        enclosing_parent_copied = True
+        if parent_record is not None:
+            prior_parent_name = str(parent_record.get("session_name") or "").strip()
+            if prior_parent_name and prior_parent_name != enclosing_parent.name:
+                retarget_copied_parent_subworkflow_reference(
+                    session_root,
+                    prior_parent_name=prior_parent_name,
+                    new_parent_root=enclosing_parent,
+                )
+                enclosing_parent_copied = True
     if enclosing_parent is not None and (
         output_dir is None or output_dir.resolve() == session_root.parent
     ):
@@ -1561,45 +1554,47 @@ def retarget_copied_parent_subworkflow_reference(
     record_file = (
         child_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
     )
-    if record_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            record = json.loads(record_file.read_text(encoding="utf-8"))
-            raw_refs = record.get("references") if isinstance(record, dict) else None
-            if isinstance(raw_refs, list):
-                ref_changed = False
-                for entry in raw_refs:
-                    if not isinstance(entry, dict):
-                        continue
-                    ref_name = str(entry.get("name") or "").strip()
-                    raw_dir = str(entry.get("directory") or "").strip()
-                    leaf = raw_dir.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
-                    if ref_name == prior_parent_name or leaf == prior_parent_name:
-                        entry["name"] = new_parent_root.name
-                        entry["directory"] = str(new_parent_root.resolve())
-                        ref_changed = True
-                if ref_changed:
-                    write_private_text(
-                        record_file,
-                        json.dumps(record, indent=2, ensure_ascii=False) + "\n",
-                    )
+    record = read_json_object(record_file)
+    raw_refs = record.get("references") if record is not None else None
+    if record is not None and isinstance(raw_refs, list):
+        ref_changed = False
+        for entry in raw_refs:
+            if not isinstance(entry, dict):
+                continue
+            ref_name = str(entry.get("name") or "").strip()
+            raw_dir = str(entry.get("directory") or "").strip()
+            leaf = raw_dir.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+            if ref_name == prior_parent_name or leaf == prior_parent_name:
+                entry["name"] = new_parent_root.name
+                entry["directory"] = str(new_parent_root.resolve())
+                ref_changed = True
+        if ref_changed:
+            try:
+                write_private_text(
+                    record_file,
+                    json.dumps(record, indent=2, ensure_ascii=False) + "\n",
+                )
+            except OSError as error:
+                logger.warning("Failed to retarget parent reference in {}: {}", record_file, error)
     checkpoint_file = (
         child_directory
         / WorkflowConfig.RUNTIME_DIR_NAME
         / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         / "checkpoint.json"
     )
-    if checkpoint_file.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            checkpoint = json.loads(checkpoint_file.read_text(encoding="utf-8"))
-            if isinstance(checkpoint, dict):
-                raw_target = str(checkpoint.get("target_session") or "").strip()
-                target_leaf = raw_target.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
-                if target_leaf == prior_parent_name:
-                    checkpoint["target_session"] = str(new_parent_root.resolve())
-                    write_private_text(
-                        checkpoint_file,
-                        json.dumps(checkpoint, indent=2, ensure_ascii=False) + "\n",
-                    )
+    checkpoint = read_json_object(checkpoint_file)
+    if checkpoint is not None:
+        raw_target = str(checkpoint.get("target_session") or "").strip()
+        target_leaf = raw_target.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        if target_leaf == prior_parent_name:
+            checkpoint["target_session"] = str(new_parent_root.resolve())
+            try:
+                write_private_text(
+                    checkpoint_file,
+                    json.dumps(checkpoint, indent=2, ensure_ascii=False) + "\n",
+                )
+            except OSError as error:
+                logger.warning("Failed to retarget checkpoint target_session in {}: {}", checkpoint_file, error)
 
 
 def rebase_lineage_workspaces(

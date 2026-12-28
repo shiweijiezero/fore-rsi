@@ -16,7 +16,7 @@ from forersi.agent_runtimes.account_profiles import (
     is_known_local_claude_profile,
     resolve_profile_config_dir,
 )
-from forersi.agent_runtimes.usage_store import (
+from forersi.agent_runtimes.usage.store import (
     decode_member_entry,
     encode_member_stem,
     mirror_transcript_file,

@@ -16,7 +16,9 @@ from pathlib import Path
 from time import monotonic
 from typing import ClassVar, Literal, cast
 
-from forersi.agent_runtimes.usage import (
+from loguru import logger
+
+from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     TokenUsage,
     collect_session_usage,
@@ -717,10 +719,16 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 self.notify_knowledge_curation_progress()
             if updates:
                 for target_inner in self.list_existing_managed_inner_directories():
-                    with suppress(OSError, ValueError, RuntimeError):
+                    try:
                         inner_task = Task(target_inner, auto_start_clock=False)
                         if inner_task.current_task is not None:
                             inner_task.update_runtime_preferences(**updates)
+                    except (OSError, ValueError, RuntimeError) as error:
+                        logger.warning(
+                            "Could not propagate outer cadence preferences to {}: {}",
+                            target_inner,
+                            error,
+                        )
 
     def _flush_pending_inner_knowledge_requests(self, inner_dir: Path) -> None:
         """Deliver any queued `pending_inner_*` knowledge curation/scouting requests to `inner_dir`."""
@@ -736,7 +744,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             or resolved_inner in self.reference_session_directories()
         ):
             return
-        with suppress(OSError, ValueError, RuntimeError):
+        try:
             enqueue_knowledge_curation_request(
                 resolved_inner,
                 flush_unsettled_batch=self.checkpoint.pending_inner_knowledge_flush,
@@ -746,6 +754,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             self.checkpoint.pending_inner_knowledge_flush = False
             self.checkpoint.pending_inner_scout_focuses.clear()
             self.save_checkpoint()
+        except (OSError, ValueError, RuntimeError) as error:
+            logger.warning(
+                "Could not flush deferred inner knowledge requests to {}: {}",
+                resolved_inner,
+                error,
+            )
 
     def sync_outer_cadence_to_managed_inner(self, inner_dir: Path) -> None:
         """Propagate authoritative outer cadence settings onto a newly attached managed inner session."""
@@ -757,7 +771,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         ):
             return
         self._flush_pending_inner_knowledge_requests(resolved_inner)
-        with suppress(OSError, ValueError, RuntimeError):
+        try:
             inner_task = Task(resolved_inner, auto_start_clock=False)
             inner_rev = inner_task.current_task
             if inner_rev is None:
@@ -827,6 +841,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     knowledge_curation_interval=upd_kb,
                     watchdog_reflection_interval=upd_wd,
                 )
+        except (OSError, ValueError, RuntimeError) as error:
+            logger.warning(
+                "Could not sync outer cadence policy to managed inner session {}: {}",
+                resolved_inner,
+                error,
+            )
 
     def extra_prompt_context(self) -> dict[str, object]:
         """Expose outer intent paths and active exploration cadence policy across `rsi-default` prompts."""
@@ -898,7 +918,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             inner_record_exists = (
                 WorkflowRunner.runtime_directory(target_inner) / WorkflowConfig.SESSION_RECORD_NAME
             ).is_file()
-            with suppress(OSError):
+            try:
                 if not inner_intent_path.is_file():
                     inner_intent_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     write_private_text(inner_intent_path, outer_text + "\n")
@@ -964,6 +984,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         coalesce_key="outer_operator_intent_sync",
                         relay_to_team=False,
                     )
+            except OSError as error:
+                logger.warning(
+                    "Could not mirror outer operator intent into {}: {}",
+                    inner_intent_path,
+                    error,
+                )
 
     async def deliver_lead_steering(
         self,
@@ -1453,7 +1479,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             return {}
         updated_any_inner = False
         for resolved_inner in self.list_existing_managed_inner_directories():
-            with suppress(OSError, ValueError, RuntimeError):
+            try:
                 inner_task = Task(resolved_inner, auto_start_clock=False)
                 if inner_task.current_task is not None:
                     inner_task.update_runtime_preferences(
@@ -1466,6 +1492,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         watchdog_reflection_interval=applied.get("watchdog_reflection_interval"),
                     )
                     updated_any_inner = True
+            except (OSError, ValueError, RuntimeError) as error:
+                logger.warning(
+                    "Could not apply watchdog cadence overrides to {}: {}",
+                    resolved_inner,
+                    error,
+                )
         return (
             applied
             if updated_any_inner

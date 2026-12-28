@@ -29,11 +29,12 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
-from forersi.agent_runtimes.saved_transcript import (
+from forersi.agent_runtimes.authentication import default_harness_effort
+from forersi.agent_runtimes.usage.saved_transcript import (
     discover_saved_members,
     list_saved_member_transcript_files,
 )
-from forersi.agent_runtimes.usage_store import (
+from forersi.agent_runtimes.usage.store import (
     parse_member_seat_and_generation,
     resolve_canonical_member_target,
 )
@@ -49,6 +50,7 @@ from forersi.workflow_runtimes.agent_scheduler import (
 )
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import redact_worker_budget_figures
+from forersi.workflow_runtimes.coordinator_loop import run_resident_coordinator_loop
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -87,7 +89,6 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     is_conversation_local_turn_fault,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocs
-from forersi.workflow_runtimes.monitoring.coordinator_loop import run_resident_coordinator_loop
 from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.monitoring.status_header import write_workflow_telemetry_summary
@@ -548,7 +549,10 @@ class LeadCheckerPoolWorkflow[
             else:
                 allocation_kwargs: dict[str, object] = {
                     "model": self.config.entry_model or "gpt-5.4",
-                    "effort": self.config.entry_effort or "medium",
+                    "effort": (
+                        self.config.entry_effort
+                        or default_harness_effort(self.config.harness_or_default)
+                    ),
                     "quota": 1,
                 }
                 if self.config.harness in ("pi", "codex", "claude", "agy", "antigravity"):

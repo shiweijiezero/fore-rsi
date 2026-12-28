@@ -26,7 +26,7 @@ from forersi.reporting import (
     group_measurements,
 )
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import read_json_object, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import AllocationProfileTuple, ModelSettings
 from forersi.workflow_runtimes.base_agent import AgentState
@@ -874,8 +874,10 @@ class ExperimentLeaseTable:
                             continue
                     finally:
                         self._workers_in_run_step.discard(worker_index)
-                        if self.count_claimable_queued_experiments(llm_only=True) > len(
-                            self._workers_in_run_step
+                        if (
+                            self.count_claimable_queued_experiments(llm_only=True)
+                            > len(self._workers_in_run_step)
+                            or self._has_idle_proactive_infra_window()
                         ):
                             self.notify_queue()
                 else:
@@ -3270,14 +3272,15 @@ class ExperimentLeaseTable:
         )
 
         report_json = item_dir / EXPERIMENT_REPORT_FILENAME
-        if report_json.is_file():
-            with suppress(OSError, ValueError):
-                payload = json.loads(report_json.read_text(encoding="utf-8"))
-                if isinstance(payload, dict):
-                    payload["measurements"] = [m.model_dump(mode="json") for m in merged]
-                    if merged_commands:
-                        payload["experiment_commands"] = merged_commands
-                    write_private_text(report_json, json.dumps(payload, indent=2) + "\n")
+        try:
+            payload = read_json_object(report_json)
+            if payload is not None:
+                payload["measurements"] = [m.model_dump(mode="json") for m in merged]
+                if merged_commands:
+                    payload["experiment_commands"] = merged_commands
+                write_private_text(report_json, json.dumps(payload, indent=2) + "\n")
+        except OSError as error:
+            logger.warning("Failed to update baseline report JSON {}: {}", report_json, error)
 
         self.workflow.request_report_refresh()
         self.workflow.save_checkpoint()

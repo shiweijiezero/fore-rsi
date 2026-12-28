@@ -30,19 +30,19 @@ from forersi.agent_runtimes.base_runtime import (
     MessageDeliveryMode,
     PromptStartTimeout,
 )
-from forersi.agent_runtimes.cache_lifecycle import (
+from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
     WindowLifecycleDecision,
     evaluate_window_lifecycle,
 )
-from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
 from forersi.agent_runtimes.session_profiles import (
     bind_member_session_oauth_lease,
     failover_member_oauth_profile,
     has_pending_seat_assignment_switch,
 )
-from forersi.agent_runtimes.tool_mcp import register_agent_tool
-from forersi.agent_runtimes.tool_output_folding import fold_oversized_mcp_result
-from forersi.agent_runtimes.turn_attribution import (
+from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_mcp_result
+from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
+from forersi.agent_runtimes.usage.turn_attribution import (
     init_turn_senders_ledger,
     record_dispatched_turn_sender,
 )
@@ -1724,13 +1724,13 @@ class BaseAgent:
                 if lifecycle.should_rotate:
                     watermark_wrapup_steered = True
                     wrapup_msg = (
-                        "Context window watermark reached ("
-                        f"{lifecycle.reason or 'post-compaction 55% watermark'}). "
+                        "Context window watermark reached after 2 compactions ("
+                        f"{lifecycle.reason or 'post-2-compaction 55% watermark'}). "
                         "Finish your current verification check and submit the active review "
                         "tool now."
                         if self.role_name == "Checker"
                         else (
-                            "Context window reached the post-compaction 55% watermark ("
+                            "Context window reached the post-2-compaction 55% watermark ("
                             f"{lifecycle.reason or '55% watermark'}). Finish stabilizing your "
                             "current probe or edit, flush your live working register on disk, "
                             "and submit/checkpoint the active step tool now so we can continue "
@@ -3368,7 +3368,7 @@ class BaseAgent:
                         **folded_result,
                         "context_rotation_notice": (
                             f"Heads-up ({rotation_reason}): your Coordinator conversation has "
-                            "reached the post-compaction 55% context watermark. After answering "
+                            "reached the post-2-compaction 55% context watermark. After answering "
                             "the user's current request, ask naturally in one plain sentence "
                             "whether they would like to refresh the Coordinator conversation now "
                             "(preserving all verbatim user prompts, recent visible dialogue, and "

@@ -18,7 +18,7 @@ from forersi.agent_runtimes.base_runtime import (
     AGENT_WAIT_TARGET_METADATA_KEY,
     member_pane_key,
 )
-from forersi.agent_runtimes.saved_transcript import (
+from forersi.agent_runtimes.usage.saved_transcript import (
     discover_saved_members,
     normalize_transcript_model_label,
     sync_dormant_member_pane,
