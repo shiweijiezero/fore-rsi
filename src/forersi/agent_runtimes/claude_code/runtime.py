@@ -400,6 +400,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             system_prompt=self.effective_system_prompt()
         )
         options = ["-p", "--output-format", "stream-json", "--verbose", *common_options]
+        if not self.skill_directories:
+            options.append("--disable-slash-commands")
         if instructions.is_file() and instructions.stat().st_size > 0:
             options.extend(["--append-system-prompt-file", str(instructions)])
         return [str(executable), *self.tool_mcp_args(), *options], profile

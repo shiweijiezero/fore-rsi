@@ -409,13 +409,17 @@ class PiAgentRuntime(AgentRuntime):
                 hook = terminal_executable().with_name(hook.name)
             launch_arguments.extend(["--extension", str(hook)])
 
-        # Pi's native session picker scans `--session-dir`; isolate each member's directory.
+        # Pi's native session picker scans `--session-dir`; isolate each member's directory
+        # and block user-global extensions, prompt templates, and skills (explicit `--extension`
+        # and `--skill` flags still load ForeRSI's IPC/MCP bridges and mounted session skills).
         launch_arguments.extend(
             [
                 "--session-dir",
                 str(self.session_directory),
                 "--session",
                 str(self.record_file),
+                "--no-extensions",
+                "--no-prompt-templates",
                 "--no-skills",
             ]
         )

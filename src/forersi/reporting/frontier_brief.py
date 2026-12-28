@@ -143,9 +143,9 @@ def write_frontier_brief(
     exec_eff = summarize_execution_efficiency(resolved_items)
     exec_eff_line = (
         (
-            f"实验启动与热复用：{exec_eff.format_summary(is_zh=True)}"
+            f"评测复用与耗时：{exec_eff.format_summary(is_zh=True)}"
             if is_zh
-            else f"Evaluation launch & reuse: {exec_eff.format_summary(is_zh=False)}"
+            else f"Evaluation reuse & timing: {exec_eff.format_summary(is_zh=False)}"
         )
         if exec_eff.total_runs > 0
         else None
@@ -507,7 +507,7 @@ def render_brief_hot_index_lines(
         hot_rows.extend(f"  {t}" for t in triples)
     if not hot_rows:
         return []
-    return ["## 首屏热索引" if is_zh else "## Screen-1 Hot Index", "", *hot_rows, ""]
+    return ["## 当前要点" if is_zh else "## Current Snapshot", "", *hot_rows, ""]
 
 
 def render_brief_catalog_lines(
@@ -539,7 +539,13 @@ def render_brief_catalog_lines(
             else ""
         )
         if entry.baseline_value is not None:
-            base_note = f"{base_val_unit}{open_p}{entry.baseline_source}{close_p}"
+            raw_bsrc = (entry.baseline_source or "").strip()
+            clean_bsrc = (
+                raw_bsrc.replace(" (reference)", "，参考" if is_zh else ", reference")
+                if raw_bsrc
+                else ""
+            )
+            base_note = f"{base_val_unit}{open_p}{clean_bsrc}{close_p}"
         elif entry.baseline_settled:
             base_note = "#0 未测此项" if is_zh else "not measured on #0"
         else:
@@ -612,7 +618,7 @@ def render_brief_catalog_lines(
         if canonical_entries:
             lines.append("")
             lines.append(
-                "### 分作用域与递进阶梯进展" if is_zh else "### Scoped & Ladder Rung Progress"
+                "### 辅助与快筛指标" if is_zh else "### Supporting & Fast-Screen Metrics"
             )
             lines.append("")
         lines.extend(_format_entry_bullet(entry) for entry in scoped_entries)
@@ -1101,20 +1107,32 @@ def render_synthesis_reference_lines(
         shown_unabs = unabsorbed_mature_nodes[:MAX_FRONTIER_UNMERGED_LEAVES]
         unabs_tags = ", ".join(
             f"`#{it.exploration_id}` ({it.name}{leaf_source_tag(it)}"
-            + (f"; {'; '.join(it.reusable_contributions[:2])}" if it.reusable_contributions else "")
+            + (
+                f"; {compact_report_cell('; '.join(it.reusable_contributions[:2]), max_chars=96)}"
+                if it.reusable_contributions
+                else ""
+            )
             + ")"
             for it in shown_unabs
         )
         if len(unabsorbed_mature_nodes) > len(shown_unabs):
             extra_unabs = len(unabsorbed_mature_nodes) - len(shown_unabs)
             unabs_tags += f" 等另 {extra_unabs} 个" if is_zh else f" (+{extra_unabs} more)"
+        leader_ref_zh = (
+            "基线 `#0`" if primary_leader_id == BASELINE_ID else f"当前领跑主干 `#{primary_leader_id}`"
+        )
+        leader_ref_en = (
+            "baseline `#0`"
+            if primary_leader_id == BASELINE_ID
+            else f"current leader `#{primary_leader_id}`"
+        )
         if is_zh:
             out.append(
-                f"- 尚未并入当前领跑主干 `#{primary_leader_id}` 祖先链的可吸纳成熟垫脚石或正交分支：{unabs_tags}。可直接传入 `parent_exploration_ids` 合流吸纳（将选定的开发起点排在首位），或单独基于它们分叉继续深挖。"
+                f"- 尚未并入{leader_ref_zh}的成熟垫脚石或正交分支：{unabs_tags}。可直接传入 `parent_exploration_ids` 合流吸纳（将选定的开发起点排在首位），或单独基于它们分叉继续深挖。"
             )
         else:
             out.append(
-                f"- Unabsorbed mature stepping stones and orthogonal branches (not yet in current leader `#{primary_leader_id}` ancestry): {unabs_tags}. "
+                f"- Unabsorbed mature stepping stones and orthogonal branches (not yet merged into {leader_ref_en}): {unabs_tags}. "
                 "Pass directly in `parent_exploration_ids` to absorb (placing your chosen starting checkout base first) or branch from them directly."
             )
     elif len(unmerged_leaves) >= 2:
@@ -1352,7 +1370,10 @@ def render_shared_infrastructure_lines(
         "",
     ]
     for entry in shown:
-        desc = compact_report_cell(entry.summary or entry.title, max_chars=140)
+        raw_desc = (entry.summary or "").strip()
+        if not raw_desc and entry.title.strip() != entry.path.name:
+            raw_desc = entry.title.strip()
+        desc = compact_report_cell(raw_desc, max_chars=140) if raw_desc else ""
         out.append(f"- `{entry.key}`: {desc}" if desc else f"- `{entry.key}`")
     if len(reusable_global) > len(shown):
         omitted = len(reusable_global) - len(shown)

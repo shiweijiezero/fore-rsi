@@ -264,7 +264,13 @@ def write_task_report(
             budgets=eff_budget.budgets,
             combined_usage=eff_budget.combined_usage if eff_budget.is_coupled else None,
         )
-        knowledge_entries = format_knowledge_report_entries(directory, list(resolved_kb.list_all()))
+        session_kb_entries = format_knowledge_report_entries(
+            directory, list(resolved_kb.list_session())
+        )
+        mounted_kb_summary = format_mounted_knowledge_summary(
+            list(resolved_kb.list_packages()),
+            is_zh=is_zh,
+        )
         watchdog_paths = WatchdogReports(directory).list()
         latest_watchdog = (
             {
@@ -296,7 +302,8 @@ def write_task_report(
                 "efficiency_cost": efficiency_cost,
                 "explorations": displayed_explorations,
                 "total_explorations_count": len(explorations),
-                "knowledge_entries": knowledge_entries,
+                "knowledge_entries": session_kb_entries,
+                "mounted_knowledge_summary": mounted_kb_summary,
                 "comparisons": comparisons,
                 "condition_tables": condition_tables,
                 "markdown_cell": escape_markdown_cell,
@@ -307,7 +314,8 @@ def write_task_report(
             for asset in staging.iterdir():
                 active_files.add(asset.name)
                 replace_path(asset, assets_directory / asset.name)
-        write_private_text(report_path, contents.rstrip() + "\n")
+        normalized_contents = re.sub(r"\n{3,}", "\n\n", contents).rstrip() + "\n"
+        write_private_text(report_path, normalized_contents)
         if assets_directory.is_dir():
             for existing in assets_directory.iterdir():
                 if (
@@ -360,11 +368,21 @@ def format_report_metric_value(value: object) -> str:
 
 
 def format_report_outcome(outcome: str | None, *, is_zh: bool) -> str | None:
-    """Localize raw English runtime pause/stop messages cleanly inside Chinese `report.md` snapshots."""
+    """Clean and localize runtime pause/stop messages for `report.md` snapshots."""
     if outcome is None:
         return None
     cleaned = " ".join(outcome.split())
-    if not cleaned or not is_zh or contains_cjk(cleaned):
+    if not cleaned:
+        return None
+    if not is_zh:
+        deduped = re.sub(
+            r"^Paused by user request:\s*(Paused\b.*)$",
+            r"\1",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        return deduped if deduped != cleaned else outcome.strip()
+    if contains_cjk(cleaned):
         return outcome.strip()
     lower = cleaned.lower()
     if is_parent_controlled_sidecar_stop_reason(cleaned):
@@ -500,7 +518,7 @@ def render_comparisons(
             if is_zh
             else ("Higher is better" if direction == "higher" else "Lower is better")
         )
-        title = f"{condition} · {metric} ({unit})"
+        title = f"{condition} / {metric} ({unit})" if unit else f"{condition} / {metric}"
         stem = stems_by_key[key]
         baseline = comparison_baseline(observations, baseline_index)
         baseline_source = baseline.source.exploration_id if baseline is not None else None
@@ -515,7 +533,7 @@ def render_comparisons(
             unit=unit,
             reference_lines=matched_refs,
         )
-        chart_title = f"{title} · {objective}"
+        chart_title = f"{title} ({objective})"
         milestones, search = render_progress_charts(
             staging,
             stem,
@@ -621,14 +639,15 @@ def build_metric_progress_rows(
         scope_prefix = (
             f"[{entry.scope}] " if entry.scope and entry.scope.lower() != "global" else ""
         )
-        label = f"{scope_prefix}{entry.condition} · {entry.metric}{unit_lbl} {arrow}"
+        label = f"{scope_prefix}{entry.condition} / {entry.metric}{unit_lbl} {arrow}"
 
         if entry.baseline_value is not None:
-            src_note = (
-                f" ({entry.baseline_source})"
-                if entry.baseline_source and entry.baseline_source != "#0"
-                else ""
-            )
+            raw_src = (entry.baseline_source or "").strip()
+            if raw_src and raw_src != "#0":
+                clean_src = re.sub(r"\s*\(([^()]+)\)", r", \1", raw_src)
+                src_note = f" ({clean_src})"
+            else:
+                src_note = ""
             baseline_cell = f"{format_report_metric_value(entry.baseline_value)}{src_note}"
         elif entry.baseline_settled:
             baseline_cell = "#0 未测此项" if is_zh else "not measured on #0"
@@ -833,7 +852,7 @@ def build_efficiency_cost_context(
     if exec_eff is not None and exec_eff.total_runs > 0:
         eff_txt = exec_eff.format_summary(is_zh=is_zh)
         bullets.append(
-            f"实验启动与热复用：{eff_txt}" if is_zh else f"Evaluation launch & reuse: {eff_txt}"
+            f"评测复用与耗时：{eff_txt}" if is_zh else f"Evaluation reuse and timing: {eff_txt}"
         )
 
     tot = usage.total
@@ -849,7 +868,7 @@ def build_efficiency_cost_context(
                 else ""
             )
             bullets.append(
-                f"LLM Token 用量：{tok_str}（{tot.turns} 次调用 · "
+                f"LLM Token 用量：{tok_str}（{tot.turns} 次调用，"
                 f"未缓存输入 {format_token_count(tot.input_tokens)}、"
                 f"缓存命中 {format_token_count(tot.cache_read_tokens)}{write_clause}、"
                 f"输出 {format_token_count(tot.output_tokens)}，缓存命中率 {hit}）"
@@ -861,10 +880,10 @@ def build_efficiency_cost_context(
                 else ""
             )
             bullets.append(
-                f"LLM token usage: {tok_str} ({tot.turns} calls · "
+                f"LLM token usage: {tok_str} ({tot.turns} calls, "
                 f"{format_token_count(tot.input_tokens)} uncached input, "
                 f"{format_token_count(tot.cache_read_tokens)} cache read{write_clause}, "
-                f"{format_token_count(tot.output_tokens)} output; {hit} cache hit)"
+                f"{format_token_count(tot.output_tokens)} output, {hit} cache hit)"
             )
         if tot.has_cost or usage.unpriced_models:
             cost_str = (
@@ -962,7 +981,10 @@ def build_efficiency_cost_context(
         overhead = session_overhead_usage(usage)
         if overhead.total_tokens > 0 or overhead.cost_usd > 0.0:
             node_rows.append(
-                format_usage_row("会话公共开销" if is_zh else "Session overhead", overhead)
+                format_usage_row(
+                    "公共协调与审核开销" if is_zh else "Shared coordination overhead",
+                    overhead,
+                )
             )
     return {
         "bullets": bullets,
@@ -1081,6 +1103,28 @@ def experiment_outcome(item: ExplorationItem, *, is_zh: bool = False, paused: bo
     if item.status in {"rejected", "retired", "mature"}:
         return "未测量" if is_zh else "Not measured"
     return ("待测量" if is_zh else "Not measured") + expected_preview
+
+
+def format_mounted_knowledge_summary(
+    entries: Sequence[KnowledgeEntry],
+    *,
+    is_zh: bool,
+) -> str | None:
+    """Format a compact one-line summary of mounted reference knowledge packages for `report.md`."""
+    if not entries:
+        return None
+    pkg_counts = Counter(entry.package_name or entry.category_title for entry in entries)
+    shown_pkgs = [
+        f"`{name}` ({count})" for name, count in pkg_counts.most_common(4) if name
+    ]
+    more = len(pkg_counts) - len(shown_pkgs)
+    pkg_text = ("、".join(shown_pkgs) if is_zh else ", ".join(shown_pkgs)) + (
+        (f" 等另 {more} 个知识包" if is_zh else f" (+{more} more)") if more > 0 else ""
+    )
+    total = len(entries)
+    if is_zh:
+        return f"已挂载参考知识：共 {total} 张卡片（{pkg_text}），详见 `runtime/knowledge/`。"
+    return f"Mounted reference knowledge: {total} cards across {pkg_text} (see `runtime/knowledge/`)."
 
 
 def format_knowledge_report_entries(

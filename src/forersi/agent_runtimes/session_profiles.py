@@ -1283,6 +1283,14 @@ def _healthy_family_canonical_slugs(
             slugs.append("openai-codex/gpt-5.3-codex-spark")
         elif "codex" in clean_family:
             slugs.append("openai-codex/gpt-5.4")
+        elif "haiku" in clean_family:
+            slugs.append("anthropic/claude-haiku-4-5")
+        elif "anthropic" in clean_family or "claude" in clean_family:
+            slugs.append("anthropic/claude-sonnet-4-6")
+        elif "openai" in clean_family:
+            slugs.append("openai/gpt-5.4")
+        elif "deepseek" in clean_family:
+            slugs.append("deepseek/deepseek-reasoner")
         return tuple(dict.fromkeys(slugs))
 
     return ()

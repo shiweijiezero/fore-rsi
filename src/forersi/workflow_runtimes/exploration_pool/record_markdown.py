@@ -319,6 +319,55 @@ def progress_markdown(item: ExplorationItem) -> str:
     return "".join(sections)
 
 
+def _format_item_expectation_reconciliation_line(item: ExplorationItem) -> str:
+    """Format a factual side-by-side expected-vs-actual line for `record.md` when both exist."""
+    if item.exploration_id == BASELINE_ID:
+        return ""
+    bits: list[str] = []
+    if item.target_metrics and item.measurements:
+        meas_by_key = {
+            (m.condition.strip().lower(), m.metric.strip().lower()): m
+            for m in item.measurements
+            if m.value is not None and m.status != "failed"
+        }
+        for target in item.target_metrics:
+            if target.expected_value is None:
+                continue
+            matched = meas_by_key.get(
+                (target.condition.strip().lower(), target.metric.strip().lower())
+            )
+            if matched is None or matched.value is None:
+                continue
+            expected_v = float(target.expected_value)
+            actual_v = float(matched.value)
+            unit_txt = f" {matched.unit}" if matched.unit else (f" {target.unit}" if target.unit else "")
+            if abs(expected_v) > 1e-12:
+                pct = ((actual_v - expected_v) / abs(expected_v)) * 100.0
+                if target.direction == "lower":
+                    pct = -pct
+                delta_tag = f" ({pct:+.1f}% vs expected)"
+            else:
+                delta_tag = f" ({actual_v - expected_v:+g}{unit_txt} vs expected)"
+            bits.append(
+                f"`{target.condition}/{target.metric}` expected {expected_v:g}{unit_txt} -> "
+                f"actual {actual_v:g}{unit_txt}{delta_tag}"
+            )
+            if len(bits) >= 3:
+                break
+    if item.expected_duration_seconds and item.experiment_duration_seconds is not None:
+        exp_d = int(item.expected_duration_seconds)
+        act_d = int(item.experiment_duration_seconds)
+        if exp_d > 0:
+            dur_pct = ((act_d - exp_d) / exp_d) * 100.0
+            bits.append(
+                f"duration expected {format_seconds(exp_d)} -> actual {format_seconds(act_d)} "
+                f"({dur_pct:+.0f}%)"
+            )
+    if not bits:
+        return ""
+    return f"Expectation vs actual: {'; '.join(bits)}."
+
+
 def _clip_prose_bytes(text: str, *, max_bytes: int) -> str:
     """Bound `text` cleanly within `max_bytes` UTF-8 bytes without bold markup or mid-char cuts."""
     cleaned = text.replace("**", "").strip()
@@ -521,6 +570,8 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                     f"- (+{len(item.measurements) - meas_cap} more measurements in `experiment_report.json`)"
                 )
             out_parts.append("\n".join(m_lines))
+        if recon_line := _format_item_expectation_reconciliation_line(item):
+            out_parts.append(recon_line)
         headline = (item.analysis_summary or item.experiment_summary or "").strip()
         if headline:
             out_parts.append(_clip_prose_bytes(headline, max_bytes=max(240, round(720 * scale))))

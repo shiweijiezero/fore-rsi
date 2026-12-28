@@ -224,39 +224,87 @@ def format_catalog_metric_value(value: object) -> str:
     return str(value)
 
 
+def _format_compact_anchor_delta(
+    delta_payload: Mapping[str, object],
+    *,
+    role_prefix: str,
+    is_zh: bool,
+) -> str:
+    """Format one concise floor or target comparison without repeating units or role words."""
+    label = str(delta_payload.get("label") or "").strip()
+    anchor_val = delta_payload.get("anchor_value")
+    signed_delta = delta_payload.get("signed_delta")
+    rel_pct = delta_payload.get("relative_vs_anchor_pct")
+    verdict = str(delta_payload.get("verdict") or "").strip().upper()
+
+    if not label or anchor_val is None or not isinstance(signed_delta, int | float):
+        summary_key = "summary_zh" if is_zh else "summary"
+        fallback = str(delta_payload.get(summary_key) or "").strip()
+        return f"{role_prefix} {fallback}".strip() if fallback else ""
+
+    anchor_txt = format_catalog_metric_value(anchor_val)
+    delta_txt = format_landmark_number(float(signed_delta), signed=True)
+    pct_txt = ""
+    if isinstance(rel_pct, int | float):
+        pct_txt = "0%" if abs(float(rel_pct)) < 0.005 else f"{float(rel_pct):+.2f}%"
+
+    if is_zh:
+        if verdict == "BEAT":
+            status = f"领先 {delta_txt}（{pct_txt}）" if pct_txt else f"领先 {delta_txt}"
+        elif verdict == "MATCHED":
+            status = "持平"
+        elif verdict == "BEHIND":
+            status = f"落后 {delta_txt}（{pct_txt}）" if pct_txt else f"落后 {delta_txt}"
+        else:
+            status = f"尚差 {delta_txt}（{pct_txt}）" if pct_txt else f"尚差 {delta_txt}"
+        return f"{role_prefix} {label}（{anchor_txt}）：{status}"
+
+    if verdict == "BEAT":
+        status = f"ahead by {delta_txt} ({pct_txt})" if pct_txt else f"ahead by {delta_txt}"
+    elif verdict == "MATCHED":
+        status = "matched"
+    elif verdict == "BEHIND":
+        status = f"{delta_txt} behind ({pct_txt})" if pct_txt else f"{delta_txt} behind"
+    else:
+        status = f"{delta_txt} away ({pct_txt})" if pct_txt else f"{delta_txt} away"
+    return f"{role_prefix} {label} ({anchor_txt}): {status}"
+
+
 def format_catalog_external_anchor_clauses(
     entry: CatalogMetricEntry,
     *,
     is_zh: bool,
 ) -> list[str]:
-    """Format floor and target gap clauses for `entry` (`[]` when no external anchors exist)."""
+    """Format concise floor and target gap clauses for `entry` (`[]` when no external anchors exist)."""
     clauses: list[str] = []
-    unit_suffix = f" {entry.unit}" if entry.unit else ""
-    summary_key = "summary_zh" if is_zh else "summary"
 
     if entry.best_vs_floor is not None:
-        floor_summary = str(entry.best_vs_floor.get(summary_key) or "").strip()
-        if floor_summary:
-            clauses.append(("外部地板 " if is_zh else "vs Floor ") + floor_summary)
+        clause = _format_compact_anchor_delta(
+            entry.best_vs_floor,
+            role_prefix="外部基线" if is_zh else "Floor",
+            is_zh=is_zh,
+        )
+        if clause:
+            clauses.append(clause)
     elif entry.strongest_floor is not None:
         floor_lbl = str(entry.strongest_floor.get("label") or "").strip()
         val_txt = format_catalog_metric_value(entry.strongest_floor.get("value"))
         clauses.append(
-            f"外部地板 {floor_lbl}（{val_txt}{unit_suffix}）"
-            if is_zh
-            else f"Floor {floor_lbl} ({val_txt}{unit_suffix})"
+            f"外部基线 {floor_lbl}（{val_txt}）" if is_zh else f"Floor {floor_lbl} ({val_txt})"
         )
 
     if entry.best_vs_target is not None:
-        target_summary = str(entry.best_vs_target.get(summary_key) or "").strip()
-        if target_summary:
-            clauses.append(("目标参考 " if is_zh else "vs Target ") + target_summary)
+        clause = _format_compact_anchor_delta(
+            entry.best_vs_target,
+            role_prefix="目标参考" if is_zh else "Target",
+            is_zh=is_zh,
+        )
+        if clause:
+            clauses.append(clause)
     elif entry.strongest_target is not None:
         target_lbl = str(entry.strongest_target.get("label") or "").strip()
         val_txt = format_catalog_metric_value(entry.strongest_target.get("value"))
         clauses.append(
-            f"目标参考 {target_lbl}（{val_txt}{unit_suffix}）"
-            if is_zh
-            else f"Target {target_lbl} ({val_txt}{unit_suffix})"
+            f"目标参考 {target_lbl}（{val_txt}）" if is_zh else f"Target {target_lbl} ({val_txt})"
         )
     return clauses

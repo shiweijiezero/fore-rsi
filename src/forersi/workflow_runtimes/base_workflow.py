@@ -31,7 +31,7 @@ from forersi.agent_runtimes.account_profiles import (
     select_member_session_api_key,
 )
 from forersi.agent_runtimes.authentication import (
-    default_harness_effort,
+    default_effort_for_harness_model,
     default_harness_model,
 )
 from forersi.agent_runtimes.base_runtime import AgentRuntime
@@ -292,8 +292,10 @@ class BaseWorkflow(ABC):
             config.harness_or_default,
             session_directory=self.session_directory,
         )
-        default_effort = (
-            default_harness_effort(config.harness_or_default) if default_model is not None else None
+        default_effort = default_effort_for_harness_model(
+            config.harness_or_default,
+            default_model,
+            session_directory=self.session_directory,
         )
         self.default_agent_config = AgentConfig(
             harness=config.harness_or_default,
