@@ -1058,21 +1058,17 @@ def remap_measurements(
                 )
             )
         remapped.append(
-            ExperimentMetricResult(
-                condition=m.condition,
-                metric=m.metric,
-                unit=m.unit,
-                direction=m.direction,
-                status=m.status,
-                value=m.value,
-                evidence=rewrite_reference_local_paths(
-                    m.evidence,
-                    source_item_dir=source_item_dir,
-                    source_workspace=source_workspace,
-                    dest_item_dir=dest_item_dir,
-                    dest_workspace=dest_workspace,
-                ),
-                parents=new_parents,
+            m.model_copy(
+                update={
+                    "evidence": rewrite_reference_local_paths(
+                        m.evidence,
+                        source_item_dir=source_item_dir,
+                        source_workspace=source_workspace,
+                        dest_item_dir=dest_item_dir,
+                        dest_workspace=dest_workspace,
+                    ),
+                    "parents": new_parents,
+                }
             )
         )
     return remapped

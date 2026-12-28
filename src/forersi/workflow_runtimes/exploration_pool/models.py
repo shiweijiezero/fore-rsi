@@ -1373,6 +1373,15 @@ class SessionProgress:
     blocked_experiments: frozenset[str] = frozenset()
 
 
+def _is_valid_finite_number(value: object) -> bool:
+    """Return `True` when `value` is a non-boolean finite `int` or `float`."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
 def adoptable_conditions_for_measurements(
     measurements: Sequence[ExperimentMetricResult],
 ) -> list[str]:
@@ -1380,10 +1389,11 @@ def adoptable_conditions_for_measurements(
 
     A condition is adoptable when it has at least one global-scoped (`scope` empty or `'global'`)
     `status='valid'` measurement with a finite numeric value and zero disqualifying rows
-    (`status='failed'`, value-less/non-finite `'valid'`, or any status outside `('valid',
-    'reference')`) under the same condition. Co-located `status='reference'` diagnostic rows
-    (such as `runtime_seconds`) and scoped breakdown rows neither grant global adoptability on
-    their own nor disqualify a condition already backed by global `valid` primary metrics.
+    (`status='failed'`, value-less/non-finite/boolean `'valid'`, non-finite/boolean `'reference'`,
+    or any status outside `('valid', 'reference')`) under the same condition. Co-located finite or
+    value-less `status='reference'` diagnostic rows (such as `runtime_seconds`) and scoped
+    breakdown rows neither grant global adoptability on their own nor disqualify a condition
+    already backed by global `valid` primary metrics.
     """
     has_canonical_valid: dict[str, bool] = {}
     disqualified: set[str] = set()
@@ -1392,13 +1402,14 @@ def adoptable_conditions_for_measurements(
         has_canonical_valid.setdefault(condition, False)
         status = measurement.status
         if status == "valid":
-            if measurement.value is None or not math.isfinite(float(measurement.value)):
+            if not _is_valid_finite_number(measurement.value):
                 disqualified.add(condition)
                 continue
             if not measurement.scope or measurement.scope.strip().lower() == "global":
                 has_canonical_valid[condition] = True
         elif status == "reference":
-            continue
+            if measurement.value is not None and not _is_valid_finite_number(measurement.value):
+                disqualified.add(condition)
         else:
             disqualified.add(condition)
     return [

@@ -14,7 +14,7 @@ persistence (`<session>/runtime/hooks/on_mature_promoted-<id>.log`), and Screen-
             +-> invoke_overlay_or_workflow_hook(item)
                 --> TaskDefaultWorkflow.on_mature_promoted(item)
                     --> execute_default_mature_promotion_hook(workflow, item)
-                        --> python shared/on_mature_promoted.py (--session-dir, --exploration-id, --workspace)
+                        --> python shared/on_mature_promoted.py (--session-dir, --exploration-id, --workspace + FRSI_* env)
                         --> write runtime/hooks/on_mature_promoted-<id>.log + non-rollback Screen-1 alerts
 """
 
@@ -580,15 +580,18 @@ async def execute_default_mature_promotion_hook(
     argv = [str(python_executable), str(script_path)]
     for flag in MATURE_PROMOTION_HOOK_CLI_FLAGS:
         argv.extend((flag, cli_values[flag]))
-    hook_env = {
-        **os.environ,
-        "PYTHONUTF8": "1",
+    env_values = {
         "FRSI_SESSION_DIR": session_dir_str,
         "FRSI_EXPLORATION_ID": eid,
         "FRSI_WORKSPACE": workspace_str,
         "FRSI_ITEM_DIR": item_dir_str,
         "FRSI_ARTIFACTS_DIR": artifacts_dir_str,
         "FRSI_ADOPTED_CONDITIONS": ",".join(item.adopted_conditions),
+    }
+    hook_env = {
+        **os.environ,
+        "PYTHONUTF8": "1",
+        **{key: env_values[key] for key in MATURE_PROMOTION_HOOK_ENV_VARS},
     }
     _apply_venv_environment(hook_env, python_executable)
 
