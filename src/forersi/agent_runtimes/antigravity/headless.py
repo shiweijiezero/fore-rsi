@@ -104,7 +104,10 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             stderr_task = asyncio.create_task(process.stderr.read())
             result_error: str | None = None
             try:
-                await _write_headless_stream_line(process, stdin_payload)
+                try:
+                    await _write_headless_stream_line(process, stdin_payload)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    _close_headless_stdin(process)
                 result_error = await consume_agy_headless_stdout(runtime, process)
             except BaseException:
                 await terminate_ephemeral_tree(process, job)
@@ -302,6 +305,7 @@ async def _handle_headless_turn_result_stdin(
     """
     if (
         result_error
+        or runtime.headless_stop_error
         or runtime.closed
         or runtime.completed_step_cancelled
         or runtime.headless_steer_preempted

@@ -46,7 +46,10 @@ from forersi.workflow_runtimes.knowledge.store import (
     KNOWLEDGE_DIR_NAME,
     validate_knowledge_tree,
 )
-from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
+from forersi.workflow_runtimes.loader import (
+    BUILTIN_WORKFLOWS_ROOT,
+    load_workflow_class_from_directory,
+)
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.checker import PROMPTS_DIR as SIDECAR_CHECKER_PROMPTS_DIR
 from forersi.workflows.sidecar.knowledge.live import (
@@ -123,7 +126,8 @@ def compile_workflow_overlay(
     `TemplateError` before mount if any class contract or Jinja2 template link is invalid.
     """
     resolved_candidate = candidate_dir.expanduser().resolve()
-    invalidate_prompt_template_snapshots((resolved_candidate,))
+    if not resolved_candidate.is_relative_to(BUILTIN_WORKFLOWS_ROOT):
+        invalidate_prompt_template_snapshots((resolved_candidate,))
     loaded_cls = load_workflow_class_from_directory(resolved_candidate)
     base_cls = next(
         (
@@ -178,8 +182,11 @@ def compile_workflow_overlay(
         for p in getattr(workflow_type, "prompts_dirs", ())
         if Path(p).resolve() not in host_workflow.base_prompts_dirs
     )
-    if extra_prompts:
-        invalidate_prompt_template_snapshots(extra_prompts)
+    dynamic_extra_prompts = tuple(
+        p for p in extra_prompts if not p.is_relative_to(BUILTIN_WORKFLOWS_ROOT)
+    )
+    if dynamic_extra_prompts:
+        invalidate_prompt_template_snapshots(dynamic_extra_prompts)
     merged_prompts = tuple(dict.fromkeys((*extra_prompts, *host_workflow.base_prompts_dirs)))
     snap_sources = {
         Path(kb.source_directory).resolve()

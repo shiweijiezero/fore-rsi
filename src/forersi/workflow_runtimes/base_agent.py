@@ -1655,9 +1655,26 @@ class BaseAgent:
         elapsed_seconds: float,
         timeout_seconds: float,
         soft_wrapup_sent: bool,
-    ) -> None:
-        """Persist optional diagnostic context when a turn exceeds its wall-clock timeout."""
+    ) -> Path | None:
+        """Persist optional diagnostic context in a worker thread when a turn hits wall-clock timeout.
+
+        Must remain thread-safe and avoid touching event-loop primitives directly; return the
+        persisted diagnostic path (if any) so `on_turn_timeout_diagnostic_recorded` can run
+        event-loop notifications safely back on the main loop thread.
+        """
         _ = step, elapsed_seconds, timeout_seconds, soft_wrapup_sent
+        return None
+
+    def on_turn_timeout_diagnostic_recorded(
+        self,
+        *,
+        step: str,
+        elapsed_seconds: float,
+        timeout_seconds: float,
+        diagnostic_path: Path | None,
+    ) -> None:
+        """Event-loop callback invoked immediately after `record_turn_timeout_diagnostic` succeeds."""
+        _ = step, elapsed_seconds, timeout_seconds, diagnostic_path
 
     async def wait_for_settle(self, *, timeout_seconds: float | None = None) -> None:
         """Wait for the active native turn to complete, enforcing any unattended wall-clock timeout."""
@@ -1666,6 +1683,7 @@ class BaseAgent:
             self.turn_timeout_seconds if timeout_seconds is None else timeout_seconds
         )
         soft_wrapup_sent = False
+        sent_wrapup_text: str | None = None
 
         async def log_pending_turn() -> None:
             while True:
@@ -1687,7 +1705,7 @@ class BaseAgent:
                 )
 
         async def send_soft_timeout_wrapup(delay_seconds: float, limit_seconds: float) -> None:
-            nonlocal soft_wrapup_sent
+            nonlocal soft_wrapup_sent, sent_wrapup_text
             await asyncio.sleep(delay_seconds)
             if (
                 self.base_workflow.shutting_down
@@ -1707,11 +1725,13 @@ class BaseAgent:
                 elapsed_seconds=time.monotonic() - started,
                 timeout_seconds=limit_seconds,
             )
-            if not wrapup_msg or not wrapup_msg.strip():
+            cleaned_wrapup = wrapup_msg.strip() if wrapup_msg else ""
+            if not cleaned_wrapup:
                 return
+            sent_wrapup_text = cleaned_wrapup
             try:
                 await self.agent_runtime.send_message(
-                    wrapup_msg.strip(),
+                    cleaned_wrapup,
                     mode="steer",
                     sender="workflow",
                 )
@@ -1764,11 +1784,12 @@ class BaseAgent:
                             if calls is not None
                             else (self.active_step_name or "unscoped")
                         )
+                        elapsed_on_timeout = time.monotonic() - started
                         try:
-                            await asyncio.to_thread(
+                            diagnostic_path = await asyncio.to_thread(
                                 self.record_turn_timeout_diagnostic,
                                 step=step_label,
-                                elapsed_seconds=time.monotonic() - started,
+                                elapsed_seconds=elapsed_on_timeout,
                                 timeout_seconds=effective_timeout,
                                 soft_wrapup_sent=soft_wrapup_sent,
                             )
@@ -1779,6 +1800,21 @@ class BaseAgent:
                                 step_label,
                                 diag_error,
                             )
+                        else:
+                            try:
+                                self.on_turn_timeout_diagnostic_recorded(
+                                    step=step_label,
+                                    elapsed_seconds=elapsed_on_timeout,
+                                    timeout_seconds=effective_timeout,
+                                    diagnostic_path=diagnostic_path,
+                                )
+                            except Exception as notify_error:
+                                logger.warning(
+                                    "Failed to notify timeout diagnostic for {} during `{}`: {}",
+                                    self.get_full_name(),
+                                    step_label,
+                                    notify_error,
+                                )
                         raise _TurnWallClockTimeoutError(
                             f"{self.get_full_name()} exceeded unattended turn wall-clock timeout "
                             f"({effective_timeout:.0f}s) during `{step_label}`; terminated hung "
@@ -1798,6 +1834,18 @@ class BaseAgent:
                     await helper
             if timed_out:
                 await self._abort_timed_out_turn(timeout_seconds=effective_timeout or 0.0)
+            if sent_wrapup_text is not None and self.agent_runtime.steers:
+                remaining_steers = [
+                    entry
+                    for entry in self.agent_runtime.steers
+                    if not (
+                        str(entry.get("sender") or "") == "workflow"
+                        and str(entry.get("message") or "") == sent_wrapup_text
+                    )
+                ]
+                if len(remaining_steers) != len(self.agent_runtime.steers):
+                    self.agent_runtime.steers.clear()
+                    self.agent_runtime.steers.extend(remaining_steers)
             self.collect_undelivered_messages(turn_settled=settled_cleanly)
         if self.state == AgentState.RUNNING:
             await self.set_state(self.idle_state)

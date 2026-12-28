@@ -14,6 +14,16 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from jinja2 import (
+    BaseLoader,
+    ChoiceLoader,
+    Environment,
+    PrefixLoader,
+    StrictUndefined,
+    TemplateNotFound,
+    Undefined,
+)
+from jinja2.loaders import split_template_path
 from loguru import logger
 from pydantic import BaseModel
 
@@ -34,7 +44,6 @@ __all__ = [
     "format_human_pace_summary",
     "format_human_runs_summary",
     "format_human_wake_reasons",
-    "has_prompt_template_snapshot",
     "invalidate_prompt_template_snapshots",
     "merge_prompts",
     "prompt_json_default",
@@ -161,11 +170,6 @@ class _TemplateSnapshotStore:
 _TEMPLATE_SNAPSHOT_STORE = _TemplateSnapshotStore()
 
 
-def has_prompt_template_snapshot(directory: str | Path) -> bool:
-    """Return `True` when `directory` is already snapshotted in the in-memory prompt store."""
-    return _TEMPLATE_SNAPSHOT_STORE.has_snapshot(Path(directory))
-
-
 def invalidate_prompt_template_snapshots(paths: Sequence[str | Path] | None = None) -> int:
     """Invalidate in-memory `.j2` template snapshots for reloaded workflow paths (or all when `None`)."""
     return _TEMPLATE_SNAPSHOT_STORE.invalidate(paths)
@@ -216,61 +220,47 @@ def render_prompt_from_dirs(
     return environment.get_template(template_name).render(context or {})
 
 
-def _make_snapshot_loader(search_paths: Sequence[Path]):
-    """Construct a Jinja2 `BaseLoader` serving all templates from `_TEMPLATE_SNAPSHOT_STORE`."""
-    from jinja2 import BaseLoader, TemplateNotFound
-    from jinja2.loaders import split_template_path
+class _SnapshotFileSystemLoader(BaseLoader):
+    """Jinja2 loader serving all templates exclusively from `_TEMPLATE_SNAPSHOT_STORE`."""
 
-    resolved_paths = tuple(path.expanduser().resolve() for path in search_paths)
+    def __init__(self, search_paths: Sequence[Path]) -> None:
+        self.searchpath = tuple(path.expanduser().resolve() for path in search_paths)
 
-    class _SnapshotFileSystemLoader(BaseLoader):
-        def __init__(self, roots: tuple[Path, ...]) -> None:
-            self.searchpath = roots
+    def get_source(self, environment: Environment, template: str):
+        _ = environment
+        pieces = split_template_path(template)
+        rel_posix = "/".join(pieces)
+        for root in self.searchpath:
+            snapshot = _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(root)
+            source = snapshot.templates.get(rel_posix)
+            if source is not None:
+                filename = str(root.joinpath(*pieces))
+                gen = snapshot.generation
+                return (
+                    source,
+                    filename,
+                    lambda r=root, g=gen: _TEMPLATE_SNAPSHOT_STORE.is_current(r, g),
+                )
+        raise TemplateNotFound(template)
 
-        def get_source(self, environment: Any, template: str):
-            _ = environment
-            pieces = split_template_path(template)
-            rel_posix = "/".join(pieces)
-            for root in self.searchpath:
-                snapshot = _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(root)
-                source = snapshot.templates.get(rel_posix)
-                if source is not None:
-                    filename = str(root.joinpath(*pieces))
-                    gen = snapshot.generation
-                    return (
-                        source,
-                        filename,
-                        lambda r=root, g=gen: _TEMPLATE_SNAPSHOT_STORE.is_current(r, g),
-                    )
-            raise TemplateNotFound(template)
-
-        def list_templates(self) -> list[str]:
-            found: set[str] = set()
-            for root in self.searchpath:
-                found.update(_TEMPLATE_SNAPSHOT_STORE.snapshot_directory(root).templates)
-            return sorted(found)
-
-    return _SnapshotFileSystemLoader(resolved_paths)
+    def list_templates(self) -> list[str]:
+        found: set[str] = set()
+        for root in self.searchpath:
+            found.update(_TEMPLATE_SNAPSHOT_STORE.snapshot_directory(root).templates)
+        return sorted(found)
 
 
-def build_prompt_environment(search_dirs: Sequence[str | Path]):
+def build_prompt_environment(search_dirs: Sequence[str | Path]) -> Environment:
     """Build a `StrictUndefined` Jinja2 `Environment` backed solely by in-memory template snapshots."""
-    from jinja2 import (
-        ChoiceLoader,
-        Environment,
-        PrefixLoader,
-        StrictUndefined,
-    )
-
     paths = [
         Path(directory).expanduser().resolve()
         for directory in search_dirs
         if Path(directory).is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(Path(directory))
     ]
-    prefixed: dict[str, Any] = {}
+    prefixed: dict[str, BaseLoader] = {}
     for path in paths:
         snapshot = _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(path)
-        loader = _make_snapshot_loader((path,))
+        loader = _SnapshotFileSystemLoader((path,))
         if path.parent.name:
             prefixed[path.parent.name] = loader
             prefixed[path.parent.name.replace("_", "-")] = loader
@@ -281,13 +271,13 @@ def build_prompt_environment(search_dirs: Sequence[str | Path]):
         builtin_prompts = declaration.package_dir / "prompts"
         if builtin_prompts.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(builtin_prompts):
             _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(builtin_prompts)
-            prefixed[declaration.workflow_name] = _make_snapshot_loader((builtin_prompts,))
+            prefixed[declaration.workflow_name] = _SnapshotFileSystemLoader((builtin_prompts,))
     runtimes_dir = Path(__file__).resolve().parent.parent / "workflow_runtimes"
     principles_dir = runtimes_dir / "standards"
     fallback_paths = list(paths)
     if principles_dir.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(principles_dir):
         _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(principles_dir)
-        prefixed["principles"] = _make_snapshot_loader((principles_dir,))
+        prefixed["principles"] = _SnapshotFileSystemLoader((principles_dir,))
     shared_prompts_dir = (runtimes_dir / "prompts").resolve()
     if (
         shared_prompts_dir.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(shared_prompts_dir)
@@ -295,7 +285,7 @@ def build_prompt_environment(search_dirs: Sequence[str | Path]):
         _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(shared_prompts_dir)
         fallback_paths.append(shared_prompts_dir)
     environment = Environment(
-        loader=ChoiceLoader([_make_snapshot_loader(fallback_paths), PrefixLoader(prefixed)]),
+        loader=ChoiceLoader([_SnapshotFileSystemLoader(fallback_paths), PrefixLoader(prefixed)]),
         undefined=StrictUndefined,
         autoescape=False,
         keep_trailing_newline=True,
@@ -329,8 +319,6 @@ def merge_prompts(prompts: Iterable[str]) -> str:
 
 def normalize_prompt_value(value: object) -> Any:
     """Unwrap Pydantic models, dataclasses, `Path`s, `Enum`s, and sets into plain Python containers."""
-    from jinja2 import Undefined
-
     if isinstance(value, Undefined):
         value._fail_with_undefined_error()
     if isinstance(value, BaseModel):
@@ -976,8 +964,6 @@ def format_human_kv(value: object, empty: str = "none") -> str:
 
 def prompt_json_default(value: object) -> object:
     """Serialize Pydantic models, dataclasses, `Path`s, `Enum`s, and sets safely in Jinja `tojson`."""
-    from jinja2 import Undefined
-
     if isinstance(value, Undefined):
         value._fail_with_undefined_error()
     if isinstance(value, BaseModel):

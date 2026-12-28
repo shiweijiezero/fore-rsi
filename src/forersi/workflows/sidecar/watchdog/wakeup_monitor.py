@@ -51,6 +51,7 @@ from forersi.workflow_runtimes.state_graph import discover_workflow_state_graphs
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workspaces.reclamation import (
+    DEFAULT_CRITICAL_DISK_FREE_GIB,
     inspect_workspace_disk_waterline,
     reclaim_retired_workspaces,
 )
@@ -314,6 +315,10 @@ async def wait_for_watchdog_anomaly(
             elif free_gib >= 0.0 and (
                 ckpt.seen_low_disk_free_gib_watermark is None
                 or free_gib <= ckpt.seen_low_disk_free_gib_watermark - 1.0
+                or (
+                    disk_severity == "critical"
+                    and ckpt.seen_low_disk_free_gib_watermark >= DEFAULT_CRITICAL_DISK_FREE_GIB
+                )
             ):
                 reclaimed_ids: list[str] = []
                 if parent is not None and hasattr(parent, "exploration_pool"):

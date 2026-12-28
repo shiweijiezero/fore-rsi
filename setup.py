@@ -68,6 +68,7 @@ def compute_terminal_build_fingerprint(
     """Compute a deterministic SHA-256 fingerprint across all Rust/Zig/asset/packaging build inputs."""
     hasher = hashlib.sha256()
     resolved_root = project_root.expanduser().resolve()
+    libc_env = os.environ.get("LIBGHOSTTY_VT_WINDOWS_LIBC", "").strip()
     metadata_fields = (
         TERMINAL_CACHE_SCHEMA_VERSION,
         sys.platform,
@@ -75,9 +76,16 @@ def compute_terminal_build_fingerprint(
         os.environ.get("CARGO_BUILD_TARGET", "").strip(),
         toolchain.strip(),
         version.strip(),
+        os.environ.get("HERDR_BUILD_CHANNEL", "").strip(),
+        os.environ.get("HERDR_BUILD_ID", "").strip(),
+        os.environ.get("HERDR_BUILD_COMMIT", "").strip(),
+        os.environ.get("RUSTFLAGS", "").strip(),
+        os.environ.get("CARGO_ENCODED_RUSTFLAGS", "").strip(),
+        os.environ.get("MACOSX_DEPLOYMENT_TARGET", "").strip(),
         os.environ.get("LIBGHOSTTY_VT_OPTIMIZE", "ReleaseFast").strip(),
         os.environ.get("LIBGHOSTTY_VT_SIMD", "").strip(),
-        os.environ.get("LIBGHOSTTY_VT_WINDOWS_LIBC", "").strip(),
+        os.environ.get("LIBGHOSTTY_VT_ZIG_SYSTEM_DIR", "").strip(),
+        libc_env,
     )
     for field_val in metadata_fields:
         hasher.update(field_val.encode("utf-8"))
@@ -93,6 +101,11 @@ def compute_terminal_build_fingerprint(
             while chunk := handle.read(65536):
                 hasher.update(chunk)
         hasher.update(b"\0")
+
+    if libc_env:
+        libc_path = Path(libc_env).expanduser()
+        if libc_path.is_file():
+            _hash_file(libc_path, "env:LIBGHOSTTY_VT_WINDOWS_LIBC")
 
     for explicit_rel in _TERMINAL_FINGERPRINT_EXPLICIT_FILES:
         candidate = resolved_root / explicit_rel

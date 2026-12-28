@@ -412,7 +412,7 @@ class CheckerAgent(BaseAgent):
         elapsed_seconds: float,
         timeout_seconds: float,
         soft_wrapup_sent: bool,
-    ) -> None:
+    ) -> Path | None:
         """Persist a structured JSON diagnostic summary when a blind Checker review hits hard timeout."""
         now_utc = datetime.now(UTC)
         calls = self.active_step_calls
@@ -521,7 +521,7 @@ class CheckerAgent(BaseAgent):
                 diag_path,
                 error,
             )
-            return
+            return None
 
         logger.warning(
             "Persisted Checker timeout diagnostic for {} ({:.0f}s/{:.0f}s, {} tool calls, {} inspected file clues) to {}",
@@ -532,6 +532,20 @@ class CheckerAgent(BaseAgent):
             len(inspected_clues),
             diag_path,
         )
+        return diag_path
+
+    def on_turn_timeout_diagnostic_recorded(
+        self,
+        *,
+        step: str,
+        elapsed_seconds: float,
+        timeout_seconds: float,
+        diagnostic_path: Path | None,
+    ) -> None:
+        """Wake attached Watchdog on the event-loop thread once the timeout diagnostic is persisted."""
+        _ = timeout_seconds
+        if diagnostic_path is None:
+            return
         attached_parent = self.workflow.attached_parent
         notify_fn = (
             getattr(attached_parent, "request_watchdog_review", None)
@@ -541,12 +555,13 @@ class CheckerAgent(BaseAgent):
         if callable(notify_fn):
             notify_fn(
                 f"checker_turn_timeout(checker={self.get_full_name()},step={step},"
-                f"elapsed={round(elapsed_seconds)}s,diagnostic={diag_path})",
+                f"elapsed={round(elapsed_seconds)}s,diagnostic={diagnostic_path})",
                 urgent=True,
             )
 
     async def _prepare_fresh_blind_conversation(self) -> None:
         """Archive any prior transcript and guarantee a brand-new zero-history conversation UUID."""
+        self.clear_pending_inbox()
         prior_conversation_id = str(getattr(self.agent_runtime, "conversation_id", "") or "")
         await self.reset_conversation()
         current_conversation_id = str(getattr(self.agent_runtime, "conversation_id", "") or "")
@@ -554,6 +569,7 @@ class CheckerAgent(BaseAgent):
             prior_conversation_id and current_conversation_id == prior_conversation_id
         ) or self.observed_call_count != 0:
             await self.reset_conversation()
+        self.clear_pending_inbox()
 
     def build_publication_verification_prompt(
         self,

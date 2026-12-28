@@ -887,6 +887,7 @@ def resolve_effective_watchdog_interval_seconds(
             if (
                 isinstance(raw_val, int | float)
                 and not isinstance(raw_val, bool)
+                and math.isfinite(float(raw_val))
                 and float(raw_val) > 0.0
             ):
                 configured = max(1, round(float(raw_val)))
@@ -894,7 +895,7 @@ def resolve_effective_watchdog_interval_seconds(
     time_budget = _extract_raw_time_budget(payload)
     if time_budget is None:
         return configured
-    if configured >= default and time_budget < float(default * 4):
+    if configured == default and time_budget < float(default * 4):
         return max(60, min(default, round(time_budget / 4.0)))
     half_budget_cap = max(60, round(time_budget / 2.0))
     return min(configured, half_budget_cap)
