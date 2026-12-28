@@ -56,6 +56,7 @@ _ROLLBACK_WATERMARK_FIELDS: set[str] = {
     "seen_experiment_runbook_ready",
     "seen_baseline_settled",
     "seen_settled_candidate_count",
+    "seen_settled_node_ids",
     "seen_retired_streak_watermark",
     "seen_reference_lag_watermark",
     "seen_self_retire_streak_watermark",
@@ -268,6 +269,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_experiment_runbook_ready: bool = False
     seen_baseline_settled: bool = False
     seen_settled_candidate_count: int = 0
+    seen_settled_node_ids: list[str] = Field(default_factory=list)
     seen_retired_streak_watermark: int = 0
     seen_reference_lag_watermark: int = 0
     seen_self_retire_streak_watermark: int = 0
@@ -344,6 +346,33 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         """Restore pre-wait watermarks when an audit turn aborts before `decision_applied`."""
         for field_name, prior_val in snapshot.items():
             setattr(self, field_name, prior_val)
+
+    def unseen_settled_candidates(
+        self,
+        settled_items: Sequence[ExplorationItem],
+    ) -> list[ExplorationItem]:
+        """Return settled candidates not yet reported to Watchdog, upgrading legacy count-only checkpoints."""
+        if not self.seen_settled_node_ids and self.seen_settled_candidate_count > 0:
+            self.seen_settled_node_ids = [
+                item.exploration_id
+                for item in settled_items[: self.seen_settled_candidate_count]
+                if item.exploration_id
+            ]
+        seen_ids = set(self.seen_settled_node_ids)
+        return [
+            item
+            for item in settled_items
+            if item.exploration_id and item.exploration_id not in seen_ids
+        ]
+
+    def record_seen_settled_candidates(self, items: Sequence[ExplorationItem]) -> None:
+        """Mark newly reported settled candidates as seen while keeping `seen_settled_candidate_count` aligned."""
+        seen_ids = set(self.seen_settled_node_ids)
+        for item in items:
+            if item.exploration_id and item.exploration_id not in seen_ids:
+                self.seen_settled_node_ids.append(item.exploration_id)
+                seen_ids.add(item.exploration_id)
+        self.seen_settled_candidate_count = len(self.seen_settled_node_ids)
 
     def reset_for_causal_replacement(self) -> None:
         """Clear prior observation, policy, snooze, and intervention state on causal Watchdog replacement."""
