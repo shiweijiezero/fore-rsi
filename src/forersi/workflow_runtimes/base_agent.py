@@ -197,6 +197,7 @@ class BaseAgent:
     allows_team_messaging: ClassVar[bool] = True
     turn_timeout_seconds: ClassVar[float | None] = None
     turn_timeout_retry_limit: ClassVar[int] = 1
+    turn_soft_wrapup_ratio: ClassVar[float | None] = None
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     INFLIGHT_USAGE_REFRESH_SECONDS: ClassVar[float] = 2.0
@@ -1636,12 +1637,35 @@ class BaseAgent:
             await self.set_state(AgentState.RUNNING)
         return True
 
+    def build_soft_timeout_wrapup_message(
+        self,
+        *,
+        step: str,
+        elapsed_seconds: float,
+        timeout_seconds: float,
+    ) -> str | None:
+        """Return an optional non-destructive wrap-up steer sent before wall-clock turn timeout."""
+        _ = step, elapsed_seconds, timeout_seconds
+        return None
+
+    def record_turn_timeout_diagnostic(
+        self,
+        *,
+        step: str,
+        elapsed_seconds: float,
+        timeout_seconds: float,
+        soft_wrapup_sent: bool,
+    ) -> None:
+        """Persist optional diagnostic context when a turn exceeds its wall-clock timeout."""
+        _ = step, elapsed_seconds, timeout_seconds, soft_wrapup_sent
+
     async def wait_for_settle(self, *, timeout_seconds: float | None = None) -> None:
         """Wait for the active native turn to complete, enforcing any unattended wall-clock timeout."""
         started = time.monotonic()
         effective_timeout = (
             self.turn_timeout_seconds if timeout_seconds is None else timeout_seconds
         )
+        soft_wrapup_sent = False
 
         async def log_pending_turn() -> None:
             while True:
@@ -1662,9 +1686,68 @@ class BaseAgent:
                     submitted=submitted,
                 )
 
+        async def send_soft_timeout_wrapup(delay_seconds: float, limit_seconds: float) -> None:
+            nonlocal soft_wrapup_sent
+            await asyncio.sleep(delay_seconds)
+            if (
+                self.base_workflow.shutting_down
+                or self.agent_runtime.closed
+                or self.agent_runtime.step_completed
+                or self.state != AgentState.RUNNING
+            ):
+                return
+            calls = self.active_step_calls
+            step_label = (
+                calls.expected.step
+                if calls is not None
+                else (self.active_step_name or "unscoped")
+            )
+            wrapup_msg = self.build_soft_timeout_wrapup_message(
+                step=step_label,
+                elapsed_seconds=time.monotonic() - started,
+                timeout_seconds=limit_seconds,
+            )
+            if not wrapup_msg or not wrapup_msg.strip():
+                return
+            try:
+                await self.agent_runtime.send_message(
+                    wrapup_msg.strip(),
+                    mode="steer",
+                    sender="workflow",
+                )
+            except TURN_RUNTIME_EXCEPTIONS as error:
+                logger.warning(
+                    "Could not deliver soft timeout wrap-up steer to {} during `{}`: {}",
+                    self.get_full_name(),
+                    step_label,
+                    error,
+                )
+                return
+            soft_wrapup_sent = True
+            logger.info(
+                "Delivered soft timeout wrap-up nudge to {} at {:.0f}s/{:.0f}s during `{}`",
+                self.get_full_name(),
+                time.monotonic() - started,
+                limit_seconds,
+                step_label,
+            )
+
         watcher = asyncio.create_task(log_pending_turn())
         linger_settler = asyncio.create_task(self.agent_runtime.settle_lingering_completed_turn())
         usage_refresher = asyncio.create_task(self.stream_inflight_turn_usage())
+        soft_wrapup_task: asyncio.Task[None] | None = None
+        if (
+            effective_timeout is not None
+            and effective_timeout > 0
+            and self.turn_soft_wrapup_ratio is not None
+            and 0.0 < self.turn_soft_wrapup_ratio < 1.0
+        ):
+            soft_wrapup_task = asyncio.create_task(
+                send_soft_timeout_wrapup(
+                    effective_timeout * self.turn_soft_wrapup_ratio,
+                    effective_timeout,
+                )
+            )
         settled_cleanly = False
         timed_out = False
         try:
@@ -1681,6 +1764,21 @@ class BaseAgent:
                             if calls is not None
                             else (self.active_step_name or "unscoped")
                         )
+                        try:
+                            await asyncio.to_thread(
+                                self.record_turn_timeout_diagnostic,
+                                step=step_label,
+                                elapsed_seconds=time.monotonic() - started,
+                                timeout_seconds=effective_timeout,
+                                soft_wrapup_sent=soft_wrapup_sent,
+                            )
+                        except Exception as diag_error:
+                            logger.warning(
+                                "Failed to persist timeout diagnostic for {} during `{}`: {}",
+                                self.get_full_name(),
+                                step_label,
+                                diag_error,
+                            )
                         raise _TurnWallClockTimeoutError(
                             f"{self.get_full_name()} exceeded unattended turn wall-clock timeout "
                             f"({effective_timeout:.0f}s) during `{step_label}`; terminated hung "
@@ -1691,7 +1789,10 @@ class BaseAgent:
                 await self.agent_runtime.wait_for_settle()
             settled_cleanly = self.pending_kick is None
         finally:
-            for helper in (watcher, linger_settler, usage_refresher):
+            helpers: list[asyncio.Task[Any]] = [watcher, linger_settler, usage_refresher]
+            if soft_wrapup_task is not None:
+                helpers.append(soft_wrapup_task)
+            for helper in helpers:
                 helper.cancel()
                 with suppress(asyncio.CancelledError):
                     await helper

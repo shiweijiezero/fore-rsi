@@ -514,6 +514,10 @@ def load_workflow_class_from_file(
 
     if resolved_file.name == "workflow.py":
         bind_directory_workflow_assets(target, package_dir)
+    if not package_dir.is_relative_to(BUILTIN_WORKFLOWS_ROOT):
+        from forersi.utils.prompt_renderer import invalidate_prompt_template_snapshots
+
+        invalidate_prompt_template_snapshots((package_dir,))
     LOADED_DYNAMIC_WORKFLOW_PACKAGES[pkg_name] = weakref.ref(target)
     return target
 

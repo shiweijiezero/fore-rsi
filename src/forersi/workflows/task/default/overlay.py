@@ -32,6 +32,7 @@ from forersi.sessions.snapshots import snapshot_active_workflow_overlay
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import (
     build_prompt_environment,
+    invalidate_prompt_template_snapshots,
     render_prompt_from_dirs,
 )
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
@@ -121,7 +122,9 @@ def compile_workflow_overlay(
     session state; raises `TypeError`, `ValueError`, `ImportError`, `SyntaxError`, `OSError`, or
     `TemplateError` before mount if any class contract or Jinja2 template link is invalid.
     """
-    loaded_cls = load_workflow_class_from_directory(candidate_dir)
+    resolved_candidate = candidate_dir.expanduser().resolve()
+    invalidate_prompt_template_snapshots((resolved_candidate,))
+    loaded_cls = load_workflow_class_from_directory(resolved_candidate)
     base_cls = next(
         (
             cls
@@ -175,6 +178,8 @@ def compile_workflow_overlay(
         for p in getattr(workflow_type, "prompts_dirs", ())
         if Path(p).resolve() not in host_workflow.base_prompts_dirs
     )
+    if extra_prompts:
+        invalidate_prompt_template_snapshots(extra_prompts)
     merged_prompts = tuple(dict.fromkeys((*extra_prompts, *host_workflow.base_prompts_dirs)))
     snap_sources = {
         Path(kb.source_directory).resolve()

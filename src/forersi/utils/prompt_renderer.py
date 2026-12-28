@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import threading
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
 from pydantic import BaseModel
 
 from forersi.workflow_runtimes.loader import (
@@ -31,12 +34,141 @@ __all__ = [
     "format_human_pace_summary",
     "format_human_runs_summary",
     "format_human_wake_reasons",
+    "has_prompt_template_snapshot",
+    "invalidate_prompt_template_snapshots",
     "merge_prompts",
     "prompt_json_default",
     "register_human_prompt_filters",
     "render_prompt",
     "render_prompt_from_dirs",
 ]
+
+_MAX_SNAPSHOT_TEMPLATE_BYTES = 2 * 1024 * 1024
+_SNAPSHOT_SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
+    {"__pycache__", ".git", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectoryTemplateSnapshot:
+    """Immutable in-memory snapshot of all template files under one resolved directory root."""
+
+    root: Path
+    generation: int
+    templates: Mapping[str, str]
+    declared_workflow_name: str | None = None
+
+
+class _TemplateSnapshotStore:
+    """Thread-safe in-memory snapshot cache protecting editable-install sessions from disk drift.
+
+    First-access snapshotting captures the entire template tree under each mounted directory root
+    so late-rendered templates (including transitive `{% include %}` and `{% extends %}` targets)
+    stay consistent with the in-memory Python classes even if `git pull` or branch switches mutate
+    the source checkout mid-run. Only explicit `.workflow-switch` or dynamic reload calls invoke
+    `invalidate(...)` for the reloaded package paths.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._generation = 0
+        self._snapshots: dict[Path, _DirectoryTemplateSnapshot] = {}
+
+    def snapshot_directory(self, directory: Path) -> _DirectoryTemplateSnapshot:
+        """Return the cached snapshot for `directory`, capturing it from disk on first access."""
+        resolved = directory.expanduser().resolve()
+        with self._lock:
+            cached = self._snapshots.get(resolved)
+            if cached is not None:
+                return cached
+
+        templates: dict[str, str] = {}
+        if resolved.is_dir():
+            for file_path in sorted(resolved.rglob("*")):
+                if file_path.is_symlink() or not file_path.is_file():
+                    continue
+                rel_parts = file_path.relative_to(resolved).parts
+                if any(
+                    part.startswith(".") or part in _SNAPSHOT_SKIPPED_DIR_NAMES
+                    for part in rel_parts
+                ):
+                    continue
+                try:
+                    if file_path.stat().st_size > _MAX_SNAPSHOT_TEMPLATE_BYTES:
+                        continue
+                    source = file_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as error:
+                    logger.debug("Skipping unreadable prompt asset {}: {}", file_path, error)
+                    continue
+                templates["/".join(rel_parts)] = source
+        declared_name = scan_workflow_file_name(resolved.parent / "workflow.py")
+
+        with self._lock:
+            existing = self._snapshots.get(resolved)
+            if existing is not None:
+                return existing
+            self._generation += 1
+            snapshot = _DirectoryTemplateSnapshot(
+                root=resolved,
+                generation=self._generation,
+                templates=templates,
+                declared_workflow_name=declared_name,
+            )
+            self._snapshots[resolved] = snapshot
+            return snapshot
+
+    def has_snapshot(self, directory: Path) -> bool:
+        """Return `True` when `directory` already has an active in-memory template snapshot."""
+        resolved = directory.expanduser().resolve()
+        with self._lock:
+            return resolved in self._snapshots
+
+    def is_current(self, directory: Path, generation: int) -> bool:
+        """Return `True` when `directory`'s active snapshot still matches `generation`."""
+        with self._lock:
+            snap = self._snapshots.get(directory)
+            return snap is not None and snap.generation == generation
+
+    def invalidate(self, paths: Sequence[str | Path] | None = None) -> int:
+        """Evict cached directory snapshots globally (`paths=None`) or overlapping `paths`."""
+        with self._lock:
+            if paths is None:
+                evicted = len(self._snapshots)
+                self._snapshots.clear()
+                if evicted > 0:
+                    self._generation += 1
+                return evicted
+            targets = [Path(p).expanduser().resolve() for p in paths]
+            if not targets:
+                return 0
+            to_drop = [
+                root
+                for root in self._snapshots
+                if any(
+                    root == target
+                    or root.is_relative_to(target)
+                    or target.is_relative_to(root)
+                    for target in targets
+                )
+            ]
+            for root in to_drop:
+                self._snapshots.pop(root, None)
+            if to_drop:
+                self._generation += 1
+            return len(to_drop)
+
+
+_TEMPLATE_SNAPSHOT_STORE = _TemplateSnapshotStore()
+
+
+def has_prompt_template_snapshot(directory: str | Path) -> bool:
+    """Return `True` when `directory` is already snapshotted in the in-memory prompt store."""
+    return _TEMPLATE_SNAPSHOT_STORE.has_snapshot(Path(directory))
+
+
+def invalidate_prompt_template_snapshots(paths: Sequence[str | Path] | None = None) -> int:
+    """Invalidate in-memory `.j2` template snapshots for reloaded workflow paths (or all when `None`)."""
+    return _TEMPLATE_SNAPSHOT_STORE.invalidate(paths)
 
 WAKE_REASON_LABELS: Mapping[str, str] = {
     "cold_start_bootstrap": "initial session startup",
@@ -84,41 +216,86 @@ def render_prompt_from_dirs(
     return environment.get_template(template_name).render(context or {})
 
 
+def _make_snapshot_loader(search_paths: Sequence[Path]):
+    """Construct a Jinja2 `BaseLoader` serving all templates from `_TEMPLATE_SNAPSHOT_STORE`."""
+    from jinja2 import BaseLoader, TemplateNotFound
+    from jinja2.loaders import split_template_path
+
+    resolved_paths = tuple(path.expanduser().resolve() for path in search_paths)
+
+    class _SnapshotFileSystemLoader(BaseLoader):
+        def __init__(self, roots: tuple[Path, ...]) -> None:
+            self.searchpath = roots
+
+        def get_source(self, environment: Any, template: str):
+            _ = environment
+            pieces = split_template_path(template)
+            rel_posix = "/".join(pieces)
+            for root in self.searchpath:
+                snapshot = _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(root)
+                source = snapshot.templates.get(rel_posix)
+                if source is not None:
+                    filename = str(root.joinpath(*pieces))
+                    gen = snapshot.generation
+                    return (
+                        source,
+                        filename,
+                        lambda r=root, g=gen: _TEMPLATE_SNAPSHOT_STORE.is_current(r, g),
+                    )
+            raise TemplateNotFound(template)
+
+        def list_templates(self) -> list[str]:
+            found: set[str] = set()
+            for root in self.searchpath:
+                found.update(_TEMPLATE_SNAPSHOT_STORE.snapshot_directory(root).templates)
+            return sorted(found)
+
+    return _SnapshotFileSystemLoader(resolved_paths)
+
+
 def build_prompt_environment(search_dirs: Sequence[str | Path]):
-    """Build a `StrictUndefined` Jinja2 `Environment` mounting self-declared workflow prefixes."""
+    """Build a `StrictUndefined` Jinja2 `Environment` backed solely by in-memory template snapshots."""
     from jinja2 import (
         ChoiceLoader,
         Environment,
-        FileSystemLoader,
         PrefixLoader,
         StrictUndefined,
     )
 
-    paths = [Path(directory).resolve() for directory in search_dirs if Path(directory).is_dir()]
-    prefixed: dict[str, FileSystemLoader] = {}
+    paths = [
+        Path(directory).expanduser().resolve()
+        for directory in search_dirs
+        if Path(directory).is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(Path(directory))
+    ]
+    prefixed: dict[str, Any] = {}
     for path in paths:
-        loader = FileSystemLoader(path)
+        snapshot = _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(path)
+        loader = _make_snapshot_loader((path,))
         if path.parent.name:
             prefixed[path.parent.name] = loader
             prefixed[path.parent.name.replace("_", "-")] = loader
-        declared = scan_workflow_file_name(path.parent / "workflow.py")
-        if declared:
-            prefixed[declared] = loader
+        if snapshot.declared_workflow_name:
+            prefixed[snapshot.declared_workflow_name] = loader
 
     for declaration in discover_builtin_workflows().values():
         builtin_prompts = declaration.package_dir / "prompts"
-        if builtin_prompts.is_dir():
-            prefixed[declaration.workflow_name] = FileSystemLoader(builtin_prompts)
+        if builtin_prompts.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(builtin_prompts):
+            _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(builtin_prompts)
+            prefixed[declaration.workflow_name] = _make_snapshot_loader((builtin_prompts,))
     runtimes_dir = Path(__file__).resolve().parent.parent / "workflow_runtimes"
     principles_dir = runtimes_dir / "standards"
     fallback_paths = list(paths)
-    if principles_dir.is_dir():
-        prefixed["principles"] = FileSystemLoader(principles_dir)
+    if principles_dir.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(principles_dir):
+        _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(principles_dir)
+        prefixed["principles"] = _make_snapshot_loader((principles_dir,))
     shared_prompts_dir = (runtimes_dir / "prompts").resolve()
-    if shared_prompts_dir.is_dir() and shared_prompts_dir not in fallback_paths:
+    if (
+        shared_prompts_dir.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(shared_prompts_dir)
+    ) and shared_prompts_dir not in fallback_paths:
+        _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(shared_prompts_dir)
         fallback_paths.append(shared_prompts_dir)
     environment = Environment(
-        loader=ChoiceLoader([FileSystemLoader(fallback_paths), PrefixLoader(prefixed)]),
+        loader=ChoiceLoader([_make_snapshot_loader(fallback_paths), PrefixLoader(prefixed)]),
         undefined=StrictUndefined,
         autoescape=False,
         keep_trailing_newline=True,
@@ -339,6 +516,12 @@ def format_single_wake_reason(raw_reason: str) -> str:
             return (
                 "input-output structural imbalance detected (high off-node overhead or >90% "
                 f"evaluation hardware idle rate: {detail})"
+            )
+        if head == "low_host_disk_space":
+            return f"host free disk space dropped below the safe waterline ({detail})"
+        if head == "checker_turn_timeout":
+            return (
+                f"a blind Checker review hit its wall-clock timeout and wrote a diagnostic summary ({detail})"
             )
         readable_head = head.replace("_", " ")
         return f"{readable_head} ({detail})" if detail else readable_head
