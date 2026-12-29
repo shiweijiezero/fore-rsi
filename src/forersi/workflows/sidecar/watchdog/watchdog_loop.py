@@ -63,6 +63,7 @@ from .checkpoint import (
     compute_pool_anomaly_streaks,
     format_active_wake_policy_summary,
     format_watchdog_self_utilization_telemetry,
+    merge_pending_interventions,
     read_pending_agent_inboxes,
     reconcile_pending_interventions,
 )
@@ -568,10 +569,10 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 agent_state_rows=post_state_rows,
                 review_number=rev_num,
             )
-            workflow.checkpoint.pending_interventions = [
-                *still_open_interventions,
-                *new_interventions,
-            ][-6:]
+            workflow.checkpoint.pending_interventions = merge_pending_interventions(
+                still_open_interventions,
+                new_interventions,
+            )
             decision_applied = True
             if dispatched_feedback and workflow.checkpoint.pending_feedback:
                 current_fb = workflow.checkpoint.pending_feedback.strip()
@@ -593,6 +594,28 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 target_dir,
                 pulses=post_pulses,
                 items=post_items,
+            )
+            idle_empty_q_s = int(metrics_now.get("idle_hardware_empty_queue_seconds") or 0)
+            total_u = int(metrics_now.get("experiment_resource_units") or 0)
+            free_u = int(metrics_now.get("free_experiment_units") or 0)
+            non_def_q = int(metrics_now.get("non_deferred_queued_nodes") or 0)
+            baseline_settled_post = bool(
+                workflow.checkpoint.seen_baseline_settled
+                or any(
+                    it.exploration_id == BASELINE_ID and it.status in ("mature", "retired")
+                    for it in post_items
+                )
+            )
+            workflow.checkpoint.seen_idle_empty_hw_watermark = (
+                idle_empty_q_s
+                if (
+                    baseline_settled_post
+                    and total_u > 0
+                    and free_u >= total_u
+                    and non_def_q == 0
+                    and idle_empty_q_s > 0
+                )
+                else 0
             )
             post_pacing = await asyncio.to_thread(
                 resolve_session_proportional_pacing,
@@ -1086,7 +1109,7 @@ async def apply_watchdog_decision(
         return reports.publish(
             draft_path,
             draft_path,
-            is_intervention=(decision.action != "observe" or bool(queued_payload)),
+            is_intervention=is_intervention,
         )
 
     published_path = await asyncio.to_thread(publish_report_sync)
