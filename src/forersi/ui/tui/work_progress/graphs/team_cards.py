@@ -41,6 +41,8 @@ from forersi.ui.tui.work_progress.graphs.team_layout import (
     TeamContextSlot,
     TeamHeaderSlot,
     TeamMemberSlot,
+    TeamWireGrid,
+    WireCellKind,
 )
 from forersi.ui.tui.work_progress.i18n import (
     COLOR_AMBER,
@@ -76,7 +78,15 @@ __all__ = [
     "describe_member_activity",
     "format_team_header",
     "render_pending_slots_box",
+    "resolve_team_wire_cell",
 ]
+
+_WIRE_CELL_STYLES: Mapping[WireCellKind, str] = {
+    "label": f"bold {COLOR_SKY}",
+    "arrow": f"bold {COLOR_SKY}",
+    "wire": COLOR_SKY,
+    "oversight_tick": "dim",
+}
 
 _BUILTIN_POOL_TITLES: Mapping[str, str] = {
     "explorers": "Exploration pool",
@@ -329,6 +339,12 @@ def bake_team_card(slot: TeamCardSlot, context: TeamCardRenderContext) -> TeamPl
     if slot.kind == "experimenter":
         return _build_experimenter_card(slot, context)
     return _build_pool_worker_card(slot, context)
+
+
+def resolve_team_wire_cell(wires: TeamWireGrid, x: int, y: int) -> tuple[str, str | None]:
+    """Map pure semantic `wires.resolve_cell(x, y)` cells onto Rich styles for `AgentTeamGraph`."""
+    glyph, kind = wires.resolve_cell(x, y)
+    return glyph, (_WIRE_CELL_STYLES[kind] if kind is not None else None)
 
 
 def render_pending_slots_box(
@@ -872,7 +888,7 @@ def _build_experimenter_card(
         member, context=context, name_style=name_style, width=slot.width, muted=muted
     )
     item_badge = " ".join(f"#{eid}" for eid in member.item_ids)
-    units_str = truncate_cells(", ".join(member.leased_units), 12, strip_trailing="_-")
+    units_str = truncate_cells(", ".join(member.leased_units), 12, strip_trailing="_-, ")
     accent_color = COLOR_AMBER if cleanup_alert else COLOR_SKY
     chip_color = "dim" if muted else (COLOR_SLATE if is_paused else accent_color)
     badge_color = "dim" if muted else (COLOR_SLATE if is_paused else f"bold {accent_color}")
@@ -965,7 +981,7 @@ def _finalize_member_card(
     model_tag = format_model_effort_badge(
         member.model,
         member.effort,
-        max_cells=max(8, slot.width - 5),
+        max_cells=max(4, slot.width - 7),
     )
     base_glyph = (
         "!"

@@ -3,9 +3,9 @@
 
 """Pure team topology layout, responsive column sizing, `#ID` affinity ordering, and wire routing.
 
-Computes deterministic, widget-free 2D geometry (`TeamCanvasLayout`) and orthogonal bus wires
-(`TeamWireGrid`) directly from `AgentTeamSnapshot` without depending on Textual widgets, Rich
-`Text` rendering, or UI translation state.
+Computes deterministic, widget-free 2D geometry (`TeamCanvasLayout`) and semantic orthogonal bus
+wires (`TeamWireGrid`) directly from `AgentTeamSnapshot` with zero Textual, Rich, or i18n
+dependencies.
 """
 
 from __future__ import annotations
@@ -14,9 +14,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
-from rich.cells import cell_len
-
-from forersi.ui.tui.work_progress.graphs.canvas_view import (
+from forersi.agent_runtimes.pane_state import resolve_inactive_member_state
+from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
+from forersi.ui.tui.work_progress.graphs.canvas_geometry import (
     ARROWHEAD,
     BOX_LINE_GLYPHS,
     BRIDGE_CROSS_GLYPH,
@@ -25,19 +25,17 @@ from forersi.ui.tui.work_progress.graphs.canvas_view import (
     LINE_RIGHT,
     LINE_UP,
     NARROW_VIEWPORT_THRESHOLD,
+    char_cell_width,
+    display_cell_width,
     node_midpoint,
-)
-from forersi.ui.tui.work_progress.i18n import COLOR_SKY
-from forersi.ui.tui.work_progress.session.team_snapshot import (
-    AgentMemberSnapshot,
-    AgentTeamSnapshot,
-    count_working_members,
-    effective_member_state,
-    member_number_key,
 )
 
 if TYPE_CHECKING:
     from forersi.ui.tui.work_progress.graphs.sidecar_graphs import TeamContextCard
+    from forersi.ui.tui.work_progress.session.team_snapshot import (
+        AgentMemberSnapshot,
+        AgentTeamSnapshot,
+    )
 
 __all__ = [
     "TEAM_CARD_HEIGHT",
@@ -50,6 +48,7 @@ __all__ = [
     "TeamMemberActivityFlags",
     "TeamMemberSlot",
     "TeamWireGrid",
+    "WireCellKind",
     "classify_team_width_bucket",
     "compute_team_layout",
     "layout_pool_columns",
@@ -67,6 +66,7 @@ _TEAM_ROW_GAP = 1
 
 type HeaderKind = Literal["title", "pool"]
 type MemberSlotKind = Literal["control", "experimenter", "worker"]
+type WireCellKind = Literal["label", "arrow", "wire", "oversight_tick"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,28 +142,28 @@ class TeamWireGrid:
     h_cells: Mapping[tuple[int, int], int] = field(default_factory=dict)
     v_cells: Mapping[tuple[int, int], int] = field(default_factory=dict)
     arrows_right: frozenset[tuple[int, int]] = frozenset()
-    wire_labels: Mapping[tuple[int, int], tuple[str, str]] = field(default_factory=dict)
-    oversight_ticks: Mapping[tuple[int, int], tuple[str, str]] = field(default_factory=dict)
+    wire_labels: Mapping[tuple[int, int], str] = field(default_factory=dict)
+    oversight_ticks: Mapping[tuple[int, int], str] = field(default_factory=dict)
 
     @property
     def max_y(self) -> int:
         """Return one past the lowest row touched by any routed horizontal or vertical wire."""
         return max((*(y + 1 for _, y in self.h_cells), *(y + 1 for _, y in self.v_cells)), default=0)
 
-    def resolve_cell(self, x: int, y: int) -> tuple[str, str | None]:
-        """Return `(glyph, style)` for wire cell `(x, y)` with label > arrow > wire > tick priority."""
-        if (label_entry := self.wire_labels.get((x, y))) is not None:
-            return label_entry
+    def resolve_cell(self, x: int, y: int) -> tuple[str, WireCellKind | None]:
+        """Return `(glyph, kind)` for wire cell `(x, y)` with label > arrow > wire > tick priority."""
+        if (label_char := self.wire_labels.get((x, y))) is not None:
+            return label_char, "label"
         if (x, y) in self.arrows_right:
-            return ARROWHEAD, f"bold {COLOR_SKY}"
+            return ARROWHEAD, "arrow"
         h_mask = self.h_cells.get((x, y), 0)
         v_mask = self.v_cells.get((x, y), 0)
         if h_mask == (LINE_LEFT | LINE_RIGHT) and v_mask == (LINE_UP | LINE_DOWN):
-            return BRIDGE_CROSS_GLYPH, COLOR_SKY
+            return BRIDGE_CROSS_GLYPH, "wire"
         if mask := (h_mask | v_mask):
-            return BOX_LINE_GLYPHS.get(mask, " "), COLOR_SKY
-        if (tick_entry := self.oversight_ticks.get((x, y))) is not None:
-            return tick_entry
+            return BOX_LINE_GLYPHS.get(mask, " "), "wire"
+        if (tick_glyph := self.oversight_ticks.get((x, y))) is not None:
+            return tick_glyph, "oversight_tick"
         return " ", None
 
 
@@ -343,7 +343,7 @@ def compute_team_layout(
                         kind="pool",
                         workgroup=aux_wg,
                         members=tuple(aux_members),
-                        busy_count=count_working_members(aux_members, live=live, completed=completed),
+                        busy_count=_count_working_members(aux_members, live=live, completed=completed),
                         queued_tokens=pool_queues_map.get(aux_wg, ()) if live else (),
                     )
                 )
@@ -407,7 +407,7 @@ def compute_team_layout(
                 kind="pool",
                 workgroup=spec.key,
                 members=spec.members,
-                busy_count=count_working_members(spec.members, live=live, completed=completed),
+                busy_count=_count_working_members(spec.members, live=live, completed=completed),
                 explorer_slots=snapshot.explorer_slots if spec.key == "explorers" else None,
                 ready_conclusion_ids=(
                     snapshot.pending_conclusion_ids if (live and spec.key == "explorers") else ()
@@ -531,7 +531,7 @@ def partition_team_workgroups(
     """Group `members` into `global` entry members and ordered non-global workgroup pools."""
     global_members = sorted(
         (m for m in members if m.workgroup == "global"),
-        key=lambda m: member_number_key(m.agent),
+        key=lambda m: _member_number_key(m.agent),
     )
     grouped: dict[str, list[AgentMemberSnapshot]] = {}
     for member in members:
@@ -553,7 +553,7 @@ def partition_team_workgroups(
         grouped["explorers"] = []
 
     non_global_groups = [
-        (wg, sorted(wg_members, key=lambda m: member_number_key(m.agent)))
+        (wg, sorted(wg_members, key=lambda m: _member_number_key(m.agent)))
         for wg, wg_members in grouped.items()
     ]
     return global_members, non_global_groups
@@ -644,7 +644,7 @@ def order_stage_columns_by_affinity(
                 if (m.item_ids or m.leased_units or m.state in ("running", "queued", "waiting"))
                 else 1,
                 -m.delivered_count,
-                member_number_key(m.agent),
+                _member_number_key(m.agent),
             )
         )
         return [(only_wg, only_ms)]
@@ -682,7 +682,7 @@ def order_stage_columns_by_affinity(
                 )
                 else (1 if (m.leased_units or m.state in ("running", "queued")) else 2),
                 -m.delivered_count,
-                member_number_key(m.agent),
+                _member_number_key(m.agent),
             )
         )
         for row_idx, member in enumerate(col_ms):
@@ -712,7 +712,7 @@ def order_stage_columns_by_affinity(
                         dist_idx,
                         act_map[eid],
                         -_numeric_id(eid),
-                        member_number_key(member.agent),
+                        _member_number_key(member.agent),
                     )
         for eid in m_ids:
             if eid in queue_rank_by_col[1]:
@@ -721,7 +721,7 @@ def order_stage_columns_by_affinity(
                     1,
                     queue_rank_by_col[1][eid],
                     -_numeric_id(eid),
-                    member_number_key(member.agent),
+                    _member_number_key(member.agent),
                 )
         for dist_idx in range(2, len(cols)):
             q_map = queue_rank_by_col[dist_idx]
@@ -732,20 +732,20 @@ def order_stage_columns_by_affinity(
                         dist_idx,
                         100 + q_map[eid],
                         -_numeric_id(eid),
-                        member_number_key(member.agent),
+                        _member_number_key(member.agent),
                     )
         if member.slot_stage == "blind_check" and lead_id:
-            return (2, len(cols), 199, -_numeric_id(lead_id), member_number_key(member.agent))
+            return (2, len(cols), 199, -_numeric_id(lead_id), _member_number_key(member.agent))
         if (lead_id and lead_id in conclude_set) or member.step == "conclude_exploration":
-            return (3, 0, 0, -_numeric_id(lead_id), member_number_key(member.agent))
+            return (3, 0, 0, -_numeric_id(lead_id), _member_number_key(member.agent))
         if member.slot_stage == "await_experiment" and lead_id:
-            return (1, 1, 199, -_numeric_id(lead_id), member_number_key(member.agent))
+            return (1, 1, 199, -_numeric_id(lead_id), _member_number_key(member.agent))
         if lead_id is not None:
             lead_parent = max((_numeric_id(pid) for pid in member.parent_anchor_ids), default=-1)
-            return (4, 0, -lead_parent, -_numeric_id(lead_id), member_number_key(member.agent))
+            return (4, 0, -lead_parent, -_numeric_id(lead_id), _member_number_key(member.agent))
         if member.state in ("running", "queued"):
-            return (5, 0, 0, 0, member_number_key(member.agent))
-        return (6, 0, 0, 0, member_number_key(member.agent))
+            return (5, 0, 0, 0, _member_number_key(member.agent))
+        return (6, 0, 0, 0, _member_number_key(member.agent))
 
     cols[0][1].sort(key=_upstream_affinity_key)
 
@@ -784,10 +784,10 @@ def order_stage_columns_by_affinity(
                     if eid in upstream_row_by_item
                 ]
                 anchor_row = min(matched_rows) if matched_rows else 999
-                return (0, anchor_row, -member.delivered_count, member_number_key(member.agent))
+                return (0, anchor_row, -member.delivered_count, _member_number_key(member.agent))
             if is_busy:
-                return (1, 999, -member.delivered_count, member_number_key(member.agent))
-            return (2, 999, -member.delivered_count, member_number_key(member.agent))
+                return (1, 999, -member.delivered_count, _member_number_key(member.agent))
+            return (2, 999, -member.delivered_count, _member_number_key(member.agent))
 
         col_ms.sort(key=_downstream_align_key)
         _record_column_positions(col_ms)
@@ -828,6 +828,35 @@ def route_bus_wire(
     h_cells[x1, y1] = h_cells.get((x1, y1), 0) | LINE_RIGHT
 
 
+def _effective_member_state(raw_state: str, *, live: bool, completed: bool) -> str:
+    """Resolve member state across live, paused, and completed runs without UI imports."""
+    return raw_state if live else resolve_inactive_member_state(raw_state, completed=completed)
+
+
+def _count_working_members(
+    members: Sequence[AgentMemberSnapshot],
+    *,
+    live: bool,
+    completed: bool,
+) -> int:
+    """Count actively running, queued, or resource-waiting members in `members`."""
+    if not live:
+        return 0
+    return sum(
+        1
+        for m in members
+        if _effective_member_state(m.state, live=live, completed=completed)
+        in ("running", "queued", "waiting")
+        or (m.monitoring_gpu and bool(m.item_ids))
+    )
+
+
+def _member_number_key(name: str) -> tuple[int, int, str]:
+    """Sort `explorer-9`, `explorer-9-2`, `explorer-10` by `(seat, generation, prefix)`."""
+    prefix, seat, generation = parse_member_seat_and_generation(name)
+    return (seat, generation, prefix)
+
+
 def _is_resource_stage_member(member: AgentMemberSnapshot) -> bool:
     """Return `True` when `member` should render as a compute-leasing experimenter card."""
     return bool(member.leased_units or member.monitoring_gpu or member.workgroup == "experimenters")
@@ -850,7 +879,7 @@ def _classify_member_activity_flags(
         entry_live = live or (
             standby_live and is_entry and member.state in ("ready", "running", "queued")
         )
-        eff_state = effective_member_state(member.state, live=entry_live, completed=completed)
+        eff_state = _effective_member_state(member.state, live=entry_live, completed=completed)
         return TeamMemberActivityFlags(
             eff_state=eff_state,
             working=entry_live and eff_state in ("running", "queued"),
@@ -859,7 +888,7 @@ def _classify_member_activity_flags(
             entry_live=entry_live,
         )
 
-    eff_state = effective_member_state(member.state, live=live, completed=completed)
+    eff_state = _effective_member_state(member.state, live=live, completed=completed)
     working = live and eff_state in ("running", "queued")
 
     if kind == "experimenter":
@@ -1042,8 +1071,8 @@ def _route_team_wires(
     edge_h_cells: dict[tuple[int, int], int] = {}
     edge_v_cells: dict[tuple[int, int], int] = {}
     arrows_right: set[tuple[int, int]] = set()
-    wire_labels: dict[tuple[int, int], tuple[str, str]] = {}
-    oversight_ticks: dict[tuple[int, int], tuple[str, str]] = {}
+    wire_labels: dict[tuple[int, int], str] = {}
+    oversight_ticks: dict[tuple[int, int], str] = {}
     author_by_item = dict(snapshot.experiment_authors)
 
     # Subtle oversight ticks coupling Column 0 (`watchdog-*`, `knowledge-*`) to Column 1.
@@ -1059,8 +1088,8 @@ def _route_team_wires(
         for o_mid in aux_oversight_mids:
             if o_mid <= max_target_y and tick_x1 > tick_x0:
                 for tx in range(tick_x0, tick_x1):
-                    oversight_ticks[tx, o_mid] = ("┄", "dim")
-                oversight_ticks[tick_x1, o_mid] = ("▹", "dim")
+                    oversight_ticks[tx, o_mid] = "┄"
+                oversight_ticks[tick_x1, o_mid] = "▹"
 
     for dst_idx in range(1, len(columns)):
         dst_spec = columns[dst_idx]
@@ -1200,7 +1229,7 @@ def _route_team_wires(
                 (arrow_x - 1, dst_y),
                 pivot_x,
             )
-            if wire_tag and src_y == dst_y and bus_w >= cell_len(wire_tag) + 3:
+            if wire_tag and src_y == dst_y and bus_w >= display_cell_width(wire_tag) + 3:
                 _stamp_wire_label(
                     wire_labels,
                     bus_x0 + (bus_w - 1) // 2,
@@ -1220,7 +1249,7 @@ def _route_team_wires(
 
 
 def _stamp_wire_label(
-    wire_labels: dict[tuple[int, int], tuple[str, str]],
+    wire_labels: dict[tuple[int, int], str],
     center_x: int,
     y: int,
     label: str,
@@ -1230,13 +1259,18 @@ def _stamp_wire_label(
 ) -> None:
     """Overlay a compact `#ID` token onto a straight horizontal bus wire segment."""
     clean = label.strip()
-    label_w = cell_len(clean)
+    label_w = display_cell_width(clean)
     if not clean or label_w > (max_x - min_x + 1):
         return
     cursor_x = max(min_x, min(max_x - label_w + 1, center_x - label_w // 2))
     for ch in clean:
-        wire_labels[cursor_x, y] = (ch, f"bold {COLOR_SKY}")
-        cursor_x += max(1, cell_len(ch))
+        ch_w = char_cell_width(ch)
+        if ch_w <= 0:
+            continue
+        wire_labels[cursor_x, y] = ch
+        for extra in range(1, ch_w):
+            wire_labels[cursor_x + extra, y] = ""
+        cursor_x += ch_w
 
 
 def _measure_layout_bounds(

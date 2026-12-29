@@ -10,6 +10,7 @@ header formatting, and localized member status labels live in `team_cards.py`.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING
 
 from rich.text import Text
@@ -27,6 +28,7 @@ from forersi.ui.tui.work_progress.graphs.team_cards import (
     build_top_header_row,
     format_team_header,
     render_pending_slots_box,
+    resolve_team_wire_cell,
 )
 from forersi.ui.tui.work_progress.graphs.team_layout import (
     TEAM_PAD_Y,
@@ -221,7 +223,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
             self.canvas_width,
             y,
             self.box_lines,
-            self._wires.resolve_cell,
+            partial(resolve_team_wire_cell, self._wires),
         )
 
     def _viewport_width(self) -> int:
