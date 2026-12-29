@@ -205,12 +205,12 @@ super().__init__(
 
 当工作单元在小步干净边界结清时，调用 `await author.rotate_conversation_if_needed()`（池化席位调用 `retire_agent_onto_successor_seat`）。ForeRSI 统一满 512K Token 触发自动压缩，在未压缩与第 1 次压缩后保留热对话窗口（第 1 次压缩通过同窗 `_live_heritage.md` 轻量重锚）以维持服务端 KV 缓存命中。满 2 次自动压缩且上下文回涨达到 55% 水位，或已触发 3 次及以上压缩（即便刚压完水位回落至 55% 以下），均在干净边界切换到 `-2`、`-3` 继任席位，同时把席位换班与候选方案未采纳完全解耦。
 
-首轮、满 2 次压缩后 55% 水位换班、跨模型配额切换、同席位压缩与任务更新这些锚点回合会投递小于 12 KB 且前缀稳定的单一信息源简报，配合最新世代倒序置顶的跨棒次目录与完整工作记录（磁盘工作记录会随步骤推进、压缩事件与动态分区变更自动刷新，同时保留底部手记区块）。同模型原地换号与 `preempt_steer` 保持在途会话不重置且不重复注入 `Turn1Briefing`，中途纠偏 `kick_and_respawn` 隔离偏航推理，独立盲审 `Checker` 始终保持零历史白纸状态：
+首轮、满 2 次压缩后 55% 水位或满 3 次及以上压缩换班、跨模型配额切换、同席位压缩与任务更新这些锚点回合会投递小于 12 KB 且前缀稳定的单一信息源简报，配合最新世代倒序置顶的跨棒次目录与完整工作记录（磁盘工作记录会随步骤推进、压缩事件与动态分区变更自动刷新，同时保留底部手记区块）。同模型原地换号与 `preempt_steer` 保持在途会话不重置且不重复注入 `Turn1Briefing`，中途纠偏 `kick_and_respawn` 隔离偏航推理，独立盲审 `Checker` 始终保持零历史白纸状态：
 
 | 切换时机 | `<session>/runtime/` 下的持久化档案 | 自动继承内容 |
 | --- | --- | --- |
 | 第 1 次同席位自动压缩 | `workflow/heritage/<workgroup>--<seat_base>_live_heritage.md` | 原窗口轻量重锚，附压缩前最后一次定案问答或步骤结论、跨棒次行号跨度、激活态 `shared/operator_intent.md` 与完整工作记录 |
-| 满 2 次压缩后 55% 水位换班与跨模型配额切换 | `workflow/heritage/<workgroup>--<seat_base>/shift_<NN>_<gen>.md`、`workflow/heritage/<workgroup>--<seat_base>_lineage_heritage.md`、`registers/<seat>.md` | 上一棒完整可见问答、最新世代倒序置顶的全棒次（`-k..-1`）目录（上限 8 KB）及决策与已证伪死路、完整席位工作记录（含受保护手记区块）与小于 12 KB 的现场指针 |
+| 满 2 次压缩 55% 水位或满 3 次及以上压缩换班，以及跨模型配额切换 | `workflow/heritage/<workgroup>--<seat_base>/shift_<NN>_<gen>.md`、`workflow/heritage/<workgroup>--<seat_base>_lineage_heritage.md`、`registers/<seat>.md` | 上一棒完整可见问答、最新世代倒序置顶的全棒次（`-k..-1`）目录（上限 8 KB）及决策与已证伪死路、完整席位工作记录（含受保护手记区块）与小于 12 KB 的现场指针 |
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 

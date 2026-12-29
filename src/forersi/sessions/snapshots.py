@@ -152,9 +152,7 @@ def snapshot_portable_session_assets(
             session_root,
         )
         return
-    if not (include_baseline_workspace and include_git_lineage and include_harness_storage) and (
-        runtime_directory / HOST_LOCATION_MARKER_NAME
-    ).is_file():
+    if not include_baseline_workspace or not include_git_lineage:
         return
     try:
         runtime_directory.mkdir(mode=0o700, parents=True, exist_ok=True)

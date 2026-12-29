@@ -40,6 +40,7 @@ from loguru import logger
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import safe_expanduser, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
+from forersi.workflow_runtimes.exploration_pool import item_settlement_order_key
 from forersi.workflow_runtimes.runtime.run_settlement import drain_tasks_uncancelled
 
 from .overlay import OVERLAY_HOOK_RUNTIME_ERRORS
@@ -351,7 +352,9 @@ class MaturePromotionHookRunner:
             if not self.workflow.standby and not self.workflow.storage_abandoned:
                 self.workflow.save_checkpoint()
 
-    def _should_clear_pending_after_run(self, exploration_id: str) -> bool:
+    def _should_clear_pending_after_run(self, exploration_id: str, *, succeeded: bool) -> bool:
+        if not succeeded:
+            return False
         if self.script_path().is_file() and not self._has_custom_override(exploration_id):
             return _is_completed_promotion_hook_log(self.log_path(exploration_id))
         return True
@@ -365,8 +368,8 @@ class MaturePromotionHookRunner:
         async def execute_serialized() -> Path | None:
             try:
                 async with self.execution_lock:
-                    result = await self.invoke_overlay_or_workflow_hook(item)
-                if self._should_clear_pending_after_run(eid):
+                    result, succeeded = await self.invoke_overlay_or_workflow_hook(item)
+                if self._should_clear_pending_after_run(eid, succeeded=succeeded):
                     self._clear_pending(eid)
                 return result
             finally:
@@ -438,36 +441,38 @@ class MaturePromotionHookRunner:
             else ""
         )
         pool_items = wf.exploration_pool.list()
+        ordered_pool_items = [
+            item
+            for _, item in sorted(
+                enumerate(pool_items),
+                key=lambda entry: item_settlement_order_key(entry[0], entry[1]),
+            )
+        ]
         has_condition_adopting_leader = any(
-            it.status == "mature" and bool(it.adopted_conditions) for it in pool_items
+            it.status == "mature" and bool(it.adopted_conditions) for it in ordered_pool_items
         )
-        eligible_items: list[ExplorationItem] = []
-        for item in pool_items:
+        # Include `deferred_closeout_id` in the supersession set so older nodes covered by a
+        # pending closeout candidate do not replay prematurely, while skipping scheduling it itself.
+        mature_leaders: list[ExplorationItem] = []
+        for item in ordered_pool_items:
             eid = (item.exploration_id or "").strip()
-            if (
-                not eid
-                or item.status != "mature"
-                or item.reused_from is not None
-                or eid == deferred_closeout_id
-            ):
+            if not eid or item.status != "mature" or item.reused_from is not None:
                 continue
             if has_condition_adopting_leader and not item.adopted_conditions:
                 continue
-            if not self._has_configured_hook(eid):
-                continue
-            eligible_items.append(item)
+            mature_leaders.append(item)
 
-        if not eligible_items:
+        if not mature_leaders:
             if self._pending_ids:
                 self._pending_ids.clear()
                 wf.save_checkpoint()
             return ()
 
-        # Stage: filter out older nodes fully superseded by a later eligible `mature` node so a
+        # Stage: filter out older nodes fully superseded by a later settled `mature` node so a
         # stale failure or pre-script ancestor never overwrites a newer leader's deliverable.
         non_superseded: list[ExplorationItem] = []
-        for idx, item in enumerate(eligible_items):
-            later_items = eligible_items[idx + 1 :]
+        for idx, item in enumerate(mature_leaders):
+            later_items = mature_leaders[idx + 1 :]
             if item.adopted_conditions:
                 later_conditions = {
                     cond for later in later_items for cond in later.adopted_conditions
@@ -483,22 +488,21 @@ class MaturePromotionHookRunner:
         to_schedule: list[ExplorationItem] = []
         for item in non_superseded:
             eid = (item.exploration_id or "").strip()
-            if eid in self.in_flight_tasks:
+            if eid == deferred_closeout_id or eid in self.in_flight_tasks:
                 continue
-            has_custom = self._has_custom_override(eid)
-            if has_default_script and not has_custom:
-                if _is_completed_promotion_hook_log(self.log_path(eid)):
-                    continue
-                to_schedule.append(item)
-            elif eid in pending_set:
-                if has_default_script and _is_completed_promotion_hook_log(self.log_path(eid)):
-                    continue
+            if not self._has_configured_hook(eid):
+                continue
+            if self._has_custom_override(eid):
+                if eid in pending_set:
+                    to_schedule.append(item)
+            elif has_default_script and not _is_completed_promotion_hook_log(self.log_path(eid)):
                 to_schedule.append(item)
 
         retained_ids = [
             (item.exploration_id or "").strip()
             for item in non_superseded
-            if (item.exploration_id or "").strip() in self.in_flight_tasks
+            if (item.exploration_id or "").strip() != deferred_closeout_id
+            and (item.exploration_id or "").strip() in self.in_flight_tasks
         ]
         for item in to_schedule:
             eid = (item.exploration_id or "").strip()
@@ -545,12 +549,7 @@ class MaturePromotionHookRunner:
             return None
 
         await self.drain()
-        self._mark_pending(eid)
-        async with self.execution_lock:
-            result = await self.invoke_overlay_or_workflow_hook(item)
-        if self._should_clear_pending_after_run(eid):
-            self._clear_pending(eid)
-        return result
+        return await self._enqueue_hook_task(item)
 
     async def drain(self, *, force_cancel: bool = False) -> None:
         """Wait for background `on_mature_promoted` hooks on session exit, or reap subprocess trees on abort."""
@@ -561,7 +560,7 @@ class MaturePromotionHookRunner:
             force_cancel
             or self.workflow.stop_requested.is_set()
             or self.workflow.is_operator_host_stopping()
-            or (self.workflow.shutting_down and not self.workflow._run_settlement.is_completed)
+            or (self.workflow.shutting_down and not self.workflow.is_concluding_as_completed())
         )
         if abort_hooks:
             if await drain_tasks_uncancelled(pending, cancel=True):
@@ -681,8 +680,11 @@ class MaturePromotionHookRunner:
     # Overlay-aware hook dispatch with `<1ms` fault rollback
     # ------------------------------------------------------------------
 
-    async def invoke_overlay_or_workflow_hook(self, item: ExplorationItem) -> Path | None:
-        """Dispatch `on_mature_promoted` across node overlays or `workflow` without rolling back `mature`."""
+    async def invoke_overlay_or_workflow_hook(
+        self,
+        item: ExplorationItem,
+    ) -> tuple[Path | None, bool]:
+        """Dispatch `on_mature_promoted` across node overlays or `workflow`, returning `(result, succeeded)`."""
         from .workflow import TaskDefaultWorkflow
 
         eid = (item.exploration_id or "").strip()
@@ -699,17 +701,17 @@ class MaturePromotionHookRunner:
                 try:
                     raw = candidate_fn(target.delegate, item)
                     resolved = await raw if inspect.isawaitable(raw) else raw
-                    return resolved if isinstance(resolved, Path) else None
+                    return (resolved if isinstance(resolved, Path) else None), True
                 except (*OVERLAY_HOOK_RUNTIME_ERRORS, ValueError) as error:
                     self.workflow.rollback_overlay(target, "on_mature_promoted", error)
 
         try:
-            return await self.workflow.on_mature_promoted(item)
+            return await self.workflow.on_mature_promoted(item), True
         except (*OVERLAY_HOOK_RUNTIME_ERRORS, ValueError) as error:
             alert = f"on_mature_promoted hook raised {type(error).__name__} on #{eid}: {error}"
             logger.warning("{}", alert)
             publish_runtime_hook_alert(self.workflow, alert)
-            return None
+            return None, False
 
 
 def _is_completed_promotion_hook_log(log_path: Path) -> bool:

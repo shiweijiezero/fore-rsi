@@ -333,6 +333,7 @@ class TaskReportPublisher:
                     usage_snapshot,
                     active_seconds=int(wf.task.elapsed_seconds),
                     snapshotted_harnesses=report_inputs.should_snapshot_harnesses,
+                    post_close_shutdown=report_inputs.post_close_shutdown,
                 )
                 await self.refresh_frontier_brief(outcome=effective_outcome)
                 self._flushed_seq = max(self._flushed_seq, captured_seq)
