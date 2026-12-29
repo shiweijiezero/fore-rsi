@@ -299,6 +299,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_stopping_mode: Literal["pause", "finish"] | None = None
         self.ssh_disconnect_error: str | None = None
         self.root_ssh_disconnect_error: str | None = None
+        self._last_ssh_sync_warnings: tuple[str, ...] = ()
         self.root_auto_resume = False
         self.root_pause_diag: PauseDiagnostic | None = None
 
@@ -1102,6 +1103,18 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_stopping_mode = snapshot.root_stopping_mode
         self.ssh_disconnect_error = snapshot.ssh_disconnect_error
         self.root_ssh_disconnect_error = snapshot.root_ssh_disconnect_error
+        if snapshot.ssh_sync_warnings != self._last_ssh_sync_warnings:
+            self._last_ssh_sync_warnings = snapshot.ssh_sync_warnings
+            if snapshot.ssh_sync_warnings:
+                shown = ", ".join(snapshot.ssh_sync_warnings[:3])
+                if len(snapshot.ssh_sync_warnings) > 3:
+                    shown += f" (+{len(snapshot.ssh_sync_warnings) - 3})"
+                notice = (
+                    f"远端文件超出同步上限已跳过：{shown}"
+                    if self.language == "zh"
+                    else f"Remote SSH mirror skipped oversized file(s): {shown}"
+                )
+                self.notify(notice, severity="warning", timeout=10.0)
         self.reference_models = snapshot.reference_models
         self.viewed_auto_resume = snapshot.viewed_auto_resume
         self.root_auto_resume = snapshot.root_auto_resume

@@ -118,9 +118,11 @@ REMOTE_PROTOCOL_PREFIX = "FORERSI_SYNC:"
 INNER_MIRROR_PREFIX = "@inner/"
 REMOTE_HOST_RESOURCES_RELATIVE_PATH = "runtime/remote_host_resources.json"
 HOST_RESOURCES_POLL_INTERVAL_SECONDS = 5.0
+ACCOUNT_SNAPSHOT_POLL_INTERVAL_SECONDS = 30.0
+ACCOUNT_SNAPSHOT_TIMEOUT_SECONDS = 60.0
 WORKFLOW_LOG_TAIL_BYTE_CAP = 131_072
 APPEND_STREAM_CHUNK_BYTES = 524_288
-MAX_SYNCED_FILE_BYTES = 2_097_152
+MAX_SYNCED_FILE_BYTES = 67_108_864
 MAX_DELTA_FRAME_ENCODED_BYTES = 1_048_576
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 CODEX_MISSING_ROLLOUT_RECHECK_SECONDS = 5.0
@@ -168,6 +170,8 @@ EXCLUDED_FILE_NAMES: frozenset[str] = frozenset(
         ".client-kitty",
         ".client-light",
         ".client-ssh",
+        ".client-ssh-error",
+        ".client-ssh-sync-warnings.json",
         ".charts-overlay.json",
         ".host-location.json",
         ".resume-request",
@@ -321,67 +325,101 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     known_signatures: dict[str, tuple[int, ...]] = {}
     streamed_offsets: dict[str, tuple[int, int, int, int, int]] = {}
     codex_rollout_cache: dict[str, tuple[Path | None, float]] = {}
-    refresh_remote_account_pools_snapshot(session_directory)
-    last_account_snapshot_at = time.monotonic()
-    host_resources_bytes = _serialize_host_resources(session_directory)
-    last_host_sample_at = time.monotonic()
-    initial_updates, initial_appends, initial_removed = collect_session_delta(
-        session_directory,
-        known_signatures,
-        streamed_offsets,
-        codex_rollout_cache,
-        host_resources_bytes,
-    )
-    emit_delta_frames(initial_updates, initial_appends, initial_removed, initial=True)
-    last_heartbeat_at = time.monotonic()
-
-    while True:
-        batch = drain_pending_commands(command_queue, timeout=0.5)
-        for raw_command in batch:
-            if raw_command is None:
-                return
-            decoded_line = raw_command.decode("utf-8", errors="replace").strip()
-            if not decoded_line:
-                continue
-            try:
-                command_message = json.loads(decoded_line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(command_message, dict):
-                continue
-            command_name = str(command_message.get("cmd") or "")
-            if command_name == "quit":
-                return
-            command_error: str | None = None
-            try:
-                handle_remote_control_command(command_message, session_directory, session_name)
-            except Exception as error:
-                command_error = str(error)
-            ack_frame: dict[str, object] = {"type": "ack", "cmd": command_name}
-            if command_error is not None:
-                ack_frame["error"] = command_error
-            emit_protocol_frame(ack_frame)
-
-        now_monotonic = time.monotonic()
-        if now_monotonic - last_host_sample_at >= HOST_RESOURCES_POLL_INTERVAL_SECONDS:
-            host_resources_bytes = _serialize_host_resources(session_directory)
-            last_host_sample_at = now_monotonic
-        if now_monotonic - last_account_snapshot_at >= 30.0:
-            refresh_remote_account_pools_snapshot(session_directory, background=True)
-            last_account_snapshot_at = now_monotonic
-        updates, appends, removed = collect_session_delta(
-            session_directory,
-            known_signatures,
-            streamed_offsets,
-            codex_rollout_cache,
-            host_resources_bytes,
+    child_tracker = _RemoteChildProcessTracker()
+    try:
+        refresh_remote_account_pools_snapshot(session_directory, child_tracker=child_tracker)
+        last_account_snapshot_at = time.monotonic()
+        host_resources_bytes = _serialize_host_resources(session_directory)
+        last_host_sample_at = time.monotonic()
+        initial_updates, initial_appends, initial_removed, initial_sync_warnings = (
+            collect_session_delta(
+                session_directory,
+                known_signatures,
+                streamed_offsets,
+                codex_rollout_cache,
+                host_resources_bytes,
+            )
         )
-        if updates or appends or removed:
-            emit_delta_frames(updates, appends, removed, initial=False)
-            last_heartbeat_at = time.monotonic()
-        elif time.monotonic() - last_heartbeat_at >= HEARTBEAT_INTERVAL_SECONDS:
-            emit_protocol_frame({"type": "keepalive"})
-            last_heartbeat_at = time.monotonic()
+        emit_delta_frames(
+            initial_updates,
+            initial_appends,
+            initial_removed,
+            initial=True,
+            sync_warnings=initial_sync_warnings,
+        )
+        last_sync_warning_keys = _sync_warning_dedup_key(initial_sync_warnings)
+        last_heartbeat_at = time.monotonic()
+
+        while True:
+            child_tracker.reap_finished()
+            batch = drain_pending_commands(command_queue, timeout=0.5)
+            for raw_command in batch:
+                if raw_command is None:
+                    return
+                decoded_line = raw_command.decode("utf-8", errors="replace").strip()
+                if not decoded_line:
+                    continue
+                try:
+                    command_message = json.loads(decoded_line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(command_message, dict):
+                    continue
+                command_name = str(command_message.get("cmd") or "")
+                if command_name == "quit":
+                    return
+                command_error: str | None = None
+                try:
+                    handle_remote_control_command(
+                        command_message,
+                        session_directory,
+                        session_name,
+                        child_tracker=child_tracker,
+                    )
+                except Exception as error:
+                    command_error = str(error)
+                ack_frame: dict[str, object] = {"type": "ack", "cmd": command_name}
+                if command_error is not None:
+                    ack_frame["error"] = command_error
+                emit_protocol_frame(ack_frame)
+
+            child_tracker.reap_finished()
+            now_monotonic = time.monotonic()
+            if now_monotonic - last_host_sample_at >= HOST_RESOURCES_POLL_INTERVAL_SECONDS:
+                host_resources_bytes = _serialize_host_resources(session_directory)
+                last_host_sample_at = now_monotonic
+            if now_monotonic - last_account_snapshot_at >= ACCOUNT_SNAPSHOT_POLL_INTERVAL_SECONDS:
+                refresh_remote_account_pools_snapshot(
+                    session_directory,
+                    background=True,
+                    child_tracker=child_tracker,
+                )
+                last_account_snapshot_at = now_monotonic
+            updates, appends, removed, sync_warnings = collect_session_delta(
+                session_directory,
+                known_signatures,
+                streamed_offsets,
+                codex_rollout_cache,
+                host_resources_bytes,
+            )
+            warning_keys = _sync_warning_dedup_key(sync_warnings)
+            warnings_changed = warning_keys != last_sync_warning_keys
+            if updates or appends or removed or warnings_changed:
+                emit_delta_frames(
+                    updates,
+                    appends,
+                    removed,
+                    initial=False,
+                    sync_warnings=sync_warnings if warnings_changed else None,
+                )
+                if warnings_changed:
+                    last_sync_warning_keys = warning_keys
+                last_heartbeat_at = time.monotonic()
+            elif time.monotonic() - last_heartbeat_at >= HEARTBEAT_INTERVAL_SECONDS:
+                emit_protocol_frame({"type": "keepalive"})
+                last_heartbeat_at = time.monotonic()
+    finally:
+        child_tracker.close()
 
 
 def resolve_workflow_record_python(
@@ -433,63 +471,205 @@ def resolve_workflow_record_python(
     return discover_remote_forersi_python()
 
 
+class _RemoteChildProcessTracker:
+    """Own and reap all background `subprocess.Popen` children spawned by `remote_responder.py`.
+
+    Guarantees single-flight execution for periodic account-pool refreshes, enforces a timeout cap
+    on wedged background refreshes, and polls all detached control launchers (`forersi stop` /
+    `resume --detach`) on every responder loop tick so long-running `--ssh` streams never leak
+    `<defunct>` zombie processes.
+    """
+
+    def __init__(self) -> None:
+        self._account_snapshot: tuple[subprocess.Popen[bytes], float] | None = None
+        self._detached_controls: list[subprocess.Popen[bytes]] = []
+
+    def reap_finished(self) -> None:
+        """Poll every tracked child process and terminate/reap any timed-out account snapshot."""
+        if self._account_snapshot is not None:
+            snapshot_proc, started_at = self._account_snapshot
+            if snapshot_proc.poll() is not None:
+                self._account_snapshot = None
+            elif time.monotonic() - started_at >= ACCOUNT_SNAPSHOT_TIMEOUT_SECONDS:
+                self._terminate_and_reap(snapshot_proc, grace_seconds=1.0)
+                self._account_snapshot = None
+
+        if self._detached_controls:
+            still_running: list[subprocess.Popen[bytes]] = []
+            for control_proc in self._detached_controls:
+                if control_proc.poll() is None:
+                    still_running.append(control_proc)
+            self._detached_controls = still_running
+
+    def spawn_account_snapshot(self, argv: Sequence[str]) -> bool:
+        """Spawn a single-flight background account snapshot child unless one is already active."""
+        self.reap_finished()
+        if self._account_snapshot is not None:
+            return False
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+        )
+        self._account_snapshot = (proc, time.monotonic())
+        return True
+
+    def spawn_detached_control(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        """Spawn a detached control command in its own session while retaining its handle to reap."""
+        self.reap_finished()
+        proc = subprocess.Popen(
+            argv,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=(os.name != "nt"),
+            creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+        )
+        self._detached_controls.append(proc)
+
+    def close(self) -> None:
+        """Terminate and reap any in-flight periodic snapshot; reap already-exited detached controls."""
+        if self._account_snapshot is not None:
+            snapshot_proc, _ = self._account_snapshot
+            self._terminate_and_reap(snapshot_proc, grace_seconds=1.0)
+            self._account_snapshot = None
+        self.reap_finished()
+
+    @staticmethod
+    def _terminate_and_reap(proc: subprocess.Popen[bytes], *, grace_seconds: float) -> None:
+        """Terminate `proc` if still running and always wait so no zombie survives."""
+        if proc.poll() is not None:
+            return
+        with suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=grace_seconds)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        with suppress(OSError):
+            proc.kill()
+        with suppress(OSError, subprocess.SubprocessError):
+            proc.wait(timeout=2.0)
+
+
+_DEFAULT_CHILD_TRACKER = _RemoteChildProcessTracker()
+
+
+def _sync_warning_dedup_key(
+    sync_warnings: Sequence[Mapping[str, object]],
+) -> tuple[tuple[str, str, int], ...]:
+    """Build a 1 MiB-bucketed dedup key so growing oversized files report promptly without 0.5s spam."""
+    keys: list[tuple[str, str, int]] = []
+    for entry in sync_warnings:
+        path = str(entry.get("path") or "")
+        reason = str(entry.get("reason") or "")
+        raw_size = entry.get("size_bytes")
+        size_mib = (
+            int(raw_size) // 1_048_576
+            if isinstance(raw_size, int) and not isinstance(raw_size, bool)
+            else 0
+        )
+        keys.append((path, reason, size_mib))
+    keys.sort()
+    return tuple(keys)
+
+
 def emit_delta_frames(
     updates: Mapping[str, str],
     appends: Sequence[tuple[str, str]],
     removed: Sequence[str],
     *,
     initial: bool,
+    sync_warnings: Sequence[Mapping[str, object]] | None = None,
 ) -> None:
-    """Split `updates`, `appends`, and `removed` into bounded `delta` frames tagged with `batch_complete`."""
+    """Split `updates`, chunked oversized blobs, `appends`, and `removed` into bounded `delta` frames.
+
+    Any single compressed Base64 update exceeding `MAX_DELTA_FRAME_ENCODED_BYTES` is sliced into
+    ordered `update_chunks` frames and reassembled atomically on the mirror when `batch_complete`
+    is `True`, preventing large session JSON/Markdown/SQLite payloads from exceeding frame bounds.
+    """
     removed_list = list(removed)
+    warnings_list = [dict(entry) for entry in sync_warnings] if sync_warnings is not None else None
     if not updates and not appends:
-        emit_protocol_frame(
-            {
-                "type": "delta",
-                "initial": initial,
-                "batch_complete": True,
-                "updates": {},
-                "removed": removed_list,
-            }
-        )
+        empty_frame: dict[str, object] = {
+            "type": "delta",
+            "initial": initial,
+            "batch_complete": True,
+            "updates": {},
+            "removed": removed_list,
+        }
+        if warnings_list is not None:
+            empty_frame["sync_warnings"] = warnings_list
+        emit_protocol_frame(empty_frame)
         return
 
-    packed_batches: list[tuple[dict[str, str], list[list[str]]]] = []
+    packed_batches: list[tuple[dict[str, str], list[list[str]], list[list[str]]]] = []
     current_updates: dict[str, str] = {}
+    current_update_chunks: list[list[str]] = []
     current_appends: list[list[str]] = []
     current_encoded_bytes = 0
-    all_entries: list[tuple[bool, str, str]] = [
-        *((False, k, v) for k, v in updates.items()),
-        *((True, k, v) for k, v in appends),
-    ]
-    for is_append, relative_posix, encoded_blob in all_entries:
+    all_entries: list[tuple[str, str, str]] = []
+    for relative_posix, encoded_blob in updates.items():
+        if len(encoded_blob) <= MAX_DELTA_FRAME_ENCODED_BYTES:
+            all_entries.append(("update", relative_posix, encoded_blob))
+        else:
+            for offset in range(0, len(encoded_blob), MAX_DELTA_FRAME_ENCODED_BYTES):
+                all_entries.append(
+                    (
+                        "update_chunk",
+                        relative_posix,
+                        encoded_blob[offset : offset + MAX_DELTA_FRAME_ENCODED_BYTES],
+                    )
+                )
+    all_entries.extend(("append", relative_posix, encoded_blob) for relative_posix, encoded_blob in appends)
+
+    for entry_kind, relative_posix, encoded_blob in all_entries:
         entry_bytes = len(relative_posix) + len(encoded_blob) + 12
         if (
-            current_updates or current_appends
+            current_updates or current_update_chunks or current_appends
         ) and current_encoded_bytes + entry_bytes > MAX_DELTA_FRAME_ENCODED_BYTES:
-            packed_batches.append((current_updates, current_appends))
+            packed_batches.append((current_updates, current_update_chunks, current_appends))
             current_updates = {}
+            current_update_chunks = []
             current_appends = []
             current_encoded_bytes = 0
-        if is_append:
-            current_appends.append([relative_posix, encoded_blob])
-        else:
+        if entry_kind == "update":
             current_updates[relative_posix] = encoded_blob
+        elif entry_kind == "update_chunk":
+            current_update_chunks.append([relative_posix, encoded_blob])
+        else:
+            current_appends.append([relative_posix, encoded_blob])
         current_encoded_bytes += entry_bytes
-    if current_updates or current_appends:
-        packed_batches.append((current_updates, current_appends))
+    if current_updates or current_update_chunks or current_appends:
+        packed_batches.append((current_updates, current_update_chunks, current_appends))
 
     total_batches = len(packed_batches)
-    for batch_index, (batch_updates, batch_appends) in enumerate(packed_batches):
+    for batch_index, (batch_updates, batch_update_chunks, batch_appends) in enumerate(
+        packed_batches
+    ):
+        is_final_batch = batch_index == total_batches - 1
         frame: dict[str, object] = {
             "type": "delta",
             "initial": initial,
-            "batch_complete": batch_index == total_batches - 1,
+            "batch_complete": is_final_batch,
             "updates": batch_updates,
             "removed": removed_list if batch_index == 0 else [],
         }
+        if batch_update_chunks:
+            frame["update_chunks"] = batch_update_chunks
         if batch_appends:
             frame["appends"] = batch_appends
+        if is_final_batch and warnings_list is not None:
+            frame["sync_warnings"] = warnings_list
         emit_protocol_frame(frame)
 
 
@@ -518,10 +698,11 @@ def collect_session_delta(
     streamed_offsets: dict[str, tuple[int, int, int, int, int]],
     codex_rollout_cache: dict[str, tuple[Path | None, float]],
     host_resources_bytes: bytes | None = None,
-) -> tuple[dict[str, str], list[tuple[str, str]], list[str]]:
+) -> tuple[dict[str, str], list[tuple[str, str]], list[str], list[dict[str, object]]]:
     """Scan `session_directory`, managed inner sessions, and Codex rollouts into compressed deltas."""
     updates: dict[str, str] = {}
     appends: list[tuple[str, str]] = []
+    sync_warnings: list[dict[str, object]] = []
     current_paths: set[str] = set()
     managed_inners = discover_remote_managed_inner_directories(session_directory)
     scan_targets: list[tuple[Path, str]] = [
@@ -565,11 +746,35 @@ def collect_session_delta(
                     file_stat = full_path.stat()
                 except OSError:
                     continue
-                signature = build_file_signature(full_path, relative_path.parts, file_stat)
                 current_paths.add(relative_posix)
+                is_append_stream = is_append_stream_path(relative_path.parts)
+                is_workflow_log = len(relative_path.parts) >= 2 and tuple(
+                    relative_path.parts[-2:]
+                ) == ("runtime", "workflow.log")
+                if (
+                    not is_append_stream
+                    and file_name != "lineage.sqlite3"
+                    and not is_workflow_log
+                    and file_stat.st_size > MAX_SYNCED_FILE_BYTES
+                ):
+                    known_signatures[relative_posix] = (
+                        -1,
+                        file_stat.st_mtime_ns,
+                        file_stat.st_size,
+                    )
+                    sync_warnings.append(
+                        {
+                            "path": relative_posix,
+                            "reason": "size_limit",
+                            "size_bytes": file_stat.st_size,
+                            "limit_bytes": MAX_SYNCED_FILE_BYTES,
+                        }
+                    )
+                    continue
+                signature = build_file_signature(full_path, relative_path.parts, file_stat)
                 if known_signatures.get(relative_posix) == signature:
                     continue
-                if is_append_stream_path(relative_path.parts):
+                if is_append_stream:
                     streamed = read_append_stream_chunks(
                         full_path, relative_posix, file_stat.st_size, streamed_offsets
                     )
@@ -644,7 +849,7 @@ def collect_session_delta(
     for removed_key in removed_paths:
         known_signatures.pop(removed_key, None)
         streamed_offsets.pop(removed_key, None)
-    return updates, appends, removed_paths
+    return updates, appends, removed_paths, sync_warnings
 
 
 def encode_compressed_blob(raw_bytes: bytes) -> str:
@@ -1650,8 +1855,11 @@ def handle_remote_control_command(
     command_message: Mapping[str, object],
     session_directory: Path,
     session_name: str,
+    *,
+    child_tracker: _RemoteChildProcessTracker | None = None,
 ) -> None:
     """Apply stop/resume requests, task revisions, `stop.json` clears, or workflow preferences atomically."""
+    tracker = child_tracker if child_tracker is not None else _DEFAULT_CHILD_TRACKER
     command_kind = str(command_message.get("cmd") or "")
     target_workflow_dir = resolve_target_workflow_directory(
         session_directory, command_message.get("subworkflow")
@@ -1698,18 +1906,13 @@ def handle_remote_control_command(
                     target_workflow_dir / "runtime" / ".stop-request", b"finish\n"
                 )
                 with suppress(OSError, subprocess.SubprocessError):
-                    subprocess.Popen(
+                    tracker.spawn_detached_control(
                         build_remote_forersi_cli_command(
                             "stop",
                             session_name=target_session_name,
                             session_directory=target_workflow_dir,
                             record=raw_record,
-                        ),
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=(os.name != "nt"),
-                        creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+                        )
                     )
         else:
             write_atomic_remote_bytes(
@@ -1730,7 +1933,7 @@ def handle_remote_control_command(
                 {**os.environ, "FORERSI_PRESERVE_PAUSE_AT_COST": "1"} if preserve_pause else None
             )
             with suppress(OSError, subprocess.SubprocessError):
-                subprocess.Popen(
+                tracker.spawn_detached_control(
                     build_remote_forersi_cli_command(
                         "resume",
                         "--detach",
@@ -1739,11 +1942,6 @@ def handle_remote_control_command(
                         record=raw_record,
                     ),
                     env=child_env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=(os.name != "nt"),
-                    creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
                 )
     elif command_kind == "push_task_revision":
         file_name = str(command_message.get("filename") or "")
@@ -1812,8 +2010,10 @@ def refresh_remote_account_pools_snapshot(
     session_directory: Path,
     *,
     background: bool = False,
+    child_tracker: _RemoteChildProcessTracker | None = None,
 ) -> None:
     """Invoke `forersi.agent_runtimes.session_profiles --snapshot-remote-accounts` on the remote host."""
+    tracker = child_tracker if child_tracker is not None else _DEFAULT_CHILD_TRACKER
     record_file = session_directory / "runtime" / "workflow.json"
     raw_record = _read_json(record_file)
     remote_python = resolve_workflow_record_python(
@@ -1829,13 +2029,7 @@ def refresh_remote_account_pools_snapshot(
     ]
     with suppress(OSError, subprocess.SubprocessError):
         if background:
-            subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
-            )
+            tracker.spawn_account_snapshot(argv)
         else:
             subprocess.run(
                 argv,

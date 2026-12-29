@@ -92,6 +92,7 @@ LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
         ".client-light",
         ".client-ssh",
         ".client-ssh-error",
+        ".client-ssh-sync-warnings.json",
         ".charts-overlay.json",
         ".host-location.json",
     }
@@ -138,8 +139,11 @@ class RemoteSessionMirror:
         self.member_pane_signatures: dict[tuple[str, str], tuple[object, ...]] = {}
         self.pending_initial_paths: set[str] | None = None
         self.pending_batch_updates: dict[str, str] = {}
+        self.pending_batch_update_chunks: dict[str, list[str]] = {}
         self.pending_batch_appends: list[tuple[str, str]] = []
         self.pending_batch_removed: set[str] = set()
+        self.pending_batch_sync_warnings: list[dict[str, object]] | None = None
+        self._active_sync_warnings: list[dict[str, object]] = []
         self.batch_in_progress = False
         self.pane_sync_task: asyncio.Task[None] | None = None
         self.pane_focus_task: asyncio.Task[None] | None = None
@@ -148,6 +152,11 @@ class RemoteSessionMirror:
         self._prefer_posix_discovery = False
         self._ssh_error_marker = (
             self.mirror_directory / WorkflowConfig.RUNTIME_DIR_NAME / ".client-ssh-error"
+        )
+        self._ssh_sync_warning_marker = (
+            self.mirror_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / ".client-ssh-sync-warnings.json"
         )
 
     async def start(self, *, resume_remote: bool = False) -> bool:
@@ -235,20 +244,25 @@ class RemoteSessionMirror:
     def apply_delta_frame(self, frame: Mapping[str, object], *, initial: bool = False) -> set[str]:
         """Stage `delta` frames in memory and materialize + rebase atomically on `batch_complete=True`."""
         raw_updates = frame.get("updates")
+        raw_update_chunks = frame.get("update_chunks")
         raw_appends = frame.get("appends")
         raw_removed = frame.get("removed")
+        raw_sync_warnings = frame.get("sync_warnings")
         batch_complete = bool(frame.get("batch_complete", True))
         if initial and self.pending_initial_paths is None:
             self.pending_initial_paths = set()
             self.pending_batch_updates.clear()
+            self.pending_batch_update_chunks.clear()
             self.pending_batch_appends.clear()
             self.pending_batch_removed.clear()
+            self.pending_batch_sync_warnings = None
 
         if isinstance(raw_removed, list):
             for entry in raw_removed:
                 relative_string = str(entry)
                 self.pending_batch_removed.add(relative_string)
                 self.pending_batch_updates.pop(relative_string, None)
+                self.pending_batch_update_chunks.pop(relative_string, None)
                 if self.pending_batch_appends:
                     self.pending_batch_appends = [
                         pair for pair in self.pending_batch_appends if pair[0] != relative_string
@@ -261,6 +275,7 @@ class RemoteSessionMirror:
                     self.pending_initial_paths.add(relative_string)
                 if isinstance(encoded_blob, str):
                     self.pending_batch_updates[relative_string] = encoded_blob
+                    self.pending_batch_update_chunks.pop(relative_string, None)
                     self.pending_batch_removed.discard(relative_string)
                     if self.pending_batch_appends:
                         self.pending_batch_appends = [
@@ -268,6 +283,27 @@ class RemoteSessionMirror:
                             for pair in self.pending_batch_appends
                             if pair[0] != relative_string
                         ]
+
+        if isinstance(raw_update_chunks, list):
+            for pair in raw_update_chunks:
+                if (
+                    isinstance(pair, list | tuple)
+                    and len(pair) == 2
+                    and isinstance(pair[0], str)
+                    and isinstance(pair[1], str)
+                ):
+                    relative_string, chunk_blob = pair
+                    if self.pending_initial_paths is not None:
+                        self.pending_initial_paths.add(relative_string)
+                    self.pending_batch_removed.discard(relative_string)
+                    self.pending_batch_updates.pop(relative_string, None)
+                    if self.pending_batch_appends:
+                        self.pending_batch_appends = [
+                            item for item in self.pending_batch_appends if item[0] != relative_string
+                        ]
+                    self.pending_batch_update_chunks.setdefault(relative_string, []).append(
+                        chunk_blob
+                    )
 
         if isinstance(raw_appends, list):
             for pair in raw_appends:
@@ -282,6 +318,17 @@ class RemoteSessionMirror:
                     self.pending_batch_removed.discard(pair[0])
                     self.pending_batch_appends.append((pair[0], pair[1]))
 
+        if isinstance(raw_sync_warnings, list):
+            parsed_warnings: list[dict[str, object]] = []
+            for item in raw_sync_warnings:
+                if isinstance(item, Mapping):
+                    warn_path = str(item.get("path") or "").strip()
+                    if warn_path:
+                        parsed_warnings.append(dict(item))
+                        if self.pending_initial_paths is not None:
+                            self.pending_initial_paths.add(warn_path)
+            self.pending_batch_sync_warnings = parsed_warnings
+
         if not batch_complete:
             self.batch_in_progress = True
             return set()
@@ -289,10 +336,18 @@ class RemoteSessionMirror:
         self.batch_in_progress = False
         staged_removed = set(self.pending_batch_removed)
         staged_updates = dict(self.pending_batch_updates)
+        staged_update_chunks = {
+            key: list(parts) for key, parts in self.pending_batch_update_chunks.items()
+        }
         staged_appends = list(self.pending_batch_appends)
+        staged_sync_warnings = self.pending_batch_sync_warnings
         self.pending_batch_removed.clear()
         self.pending_batch_updates.clear()
+        self.pending_batch_update_chunks.clear()
         self.pending_batch_appends.clear()
+        self.pending_batch_sync_warnings = None
+        for relative_string, chunk_parts in staged_update_chunks.items():
+            staged_updates[relative_string] = "".join(chunk_parts)
         completed_initial = self.pending_initial_paths is not None
         initial_paths = self.pending_initial_paths
         self.pending_initial_paths = None
@@ -409,6 +464,8 @@ class RemoteSessionMirror:
                 self.synced_preferences[subworkflow_name] = read_local_workflow_preferences(
                     target_root
                 )
+        if staged_sync_warnings is not None:
+            self._record_ssh_sync_warnings(staged_sync_warnings)
         return changed_paths
 
     async def send_command(self, payload: Mapping[str, object]) -> None:
@@ -837,7 +894,7 @@ class RemoteSessionMirror:
                     f"SSH stream to {self.ssh_target} closed unexpectedly"
                     + (f" (exit status {exit_code})" if exit_code is not None else "")
                 )
-            except (EOFError, RuntimeError, OSError, ValueError) as error:
+            except (EOFError, RuntimeError, OSError, ValueError, sqlite3.Error, zlib.error) as error:
                 if self._closing:
                     break
                 logger.debug("Remote SSH sync stream closed ({}): {}", self.ssh_target, error)
@@ -865,11 +922,64 @@ class RemoteSessionMirror:
                 await self.start(resume_remote=False)
                 self.schedule_member_pane_sync()
                 backoff_seconds = 1.5
-            except (EOFError, RuntimeError, OSError, ValueError) as reconnect_err:
+            except (
+                EOFError,
+                RuntimeError,
+                OSError,
+                ValueError,
+                sqlite3.Error,
+                zlib.error,
+            ) as reconnect_err:
                 if self._closing:
                     break
                 self._record_ssh_disconnect_notice(str(reconnect_err))
                 backoff_seconds = min(15.0, backoff_seconds * 1.8)
+
+    def _record_ssh_sync_warnings(self, warnings: list[dict[str, object]]) -> None:
+        """Persist or clear `.client-ssh-sync-warnings.json` and log when remote files exceed sync bounds."""
+        if not warnings:
+            self._active_sync_warnings = []
+            self._ssh_sync_warning_marker.unlink(missing_ok=True)
+            return
+        if warnings == self._active_sync_warnings:
+            return
+        self._active_sync_warnings = [dict(entry) for entry in warnings]
+        summary_parts: list[str] = []
+        for entry in warnings[:4]:
+            path = str(entry.get("path") or "?")
+            raw_size = entry.get("size_bytes")
+            raw_limit = entry.get("limit_bytes")
+            if (
+                isinstance(raw_size, int)
+                and not isinstance(raw_size, bool)
+                and isinstance(raw_limit, int)
+                and not isinstance(raw_limit, bool)
+                and raw_limit > 0
+            ):
+                summary_parts.append(
+                    f"{path} ({raw_size / 1_048_576:.1f} MiB > {raw_limit / 1_048_576:.0f} MiB)"
+                )
+            else:
+                summary_parts.append(path)
+        if len(warnings) > 4:
+            summary_parts.append(f"+{len(warnings) - 4} more")
+        logger.warning(
+            "Remote SSH mirror skipped oversized file(s) on {} ({}): {}",
+            self.ssh_target,
+            self.remote_session_name,
+            ", ".join(summary_parts),
+        )
+        payload = json.dumps(
+            {
+                "ssh_target": self.ssh_target,
+                "remote_session": self.remote_session_name,
+                "warnings": warnings,
+            },
+            ensure_ascii=False,
+        )
+        with suppress(OSError):
+            self._ssh_sync_warning_marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_private_bytes(self._ssh_sync_warning_marker, (payload + "\n").encode("utf-8"))
 
     def _record_ssh_disconnect_notice(self, error_text: str) -> None:
         """Persist a local transient `.client-ssh-error` marker without mutating mirrored `workflow.json`."""
@@ -889,8 +999,10 @@ class RemoteSessionMirror:
         """Clear pending batch buffers and terminate an active SSH process without marking `_closing`."""
         self.pending_initial_paths = None
         self.pending_batch_updates.clear()
+        self.pending_batch_update_chunks.clear()
         self.pending_batch_appends.clear()
         self.pending_batch_removed.clear()
+        self.pending_batch_sync_warnings = None
         self.batch_in_progress = False
         await self.cancel_member_pane_sync()
         if self.process is None:
@@ -922,7 +1034,9 @@ class RemoteSessionMirror:
     async def close(self) -> None:
         """Close the persistent SSH stdio connection without stopping the remote workflow."""
         self._closing = True
+        self._active_sync_warnings = []
         self._ssh_error_marker.unlink(missing_ok=True)
+        self._ssh_sync_warning_marker.unlink(missing_ok=True)
         await self._reset_failed_handshake()
 
 

@@ -185,6 +185,7 @@ class SessionViewSnapshot:
     sidecar_projection: SidecarViewProjection | None = None
     report_timestamps: Mapping[Path, str] = field(default_factory=dict)
     item_record_paths: Mapping[str, tuple[Path, Path]] = field(default_factory=dict)
+    ssh_sync_warnings: tuple[str, ...] = ()
 
     def data_signature(self) -> tuple[object, ...]:
         """Return the structural tuple controlling full `WorkProgressApp.redraw()` passes."""
@@ -609,6 +610,7 @@ class SessionPollCache:
             if is_root_view
             else _read_ssh_disconnect_marker(self.root_session_directory)
         )
+        ssh_sync_warnings = _read_ssh_sync_warnings_marker(self.root_session_directory)
         root_auto_resume = effective_quota_auto_resume_enabled(self.root_session_directory)
         viewed_auto_resume = (
             root_auto_resume
@@ -755,6 +757,7 @@ class SessionPollCache:
             sidecar_projection=sidecar_projection,
             report_timestamps=report_timestamps,
             item_record_paths=effective_record_paths,
+            ssh_sync_warnings=ssh_sync_warnings,
         )
 
     def poll_usage_summary(
@@ -1123,6 +1126,44 @@ def _read_ssh_disconnect_marker(session_directory: Path) -> str | None:
     except OSError:
         return None
     return content or None
+
+
+def _read_ssh_sync_warnings_marker(session_directory: Path) -> tuple[str, ...]:
+    """Read `<session>/runtime/.client-ssh-sync-warnings.json` when remote files exceed sync bounds."""
+    marker = WorkflowRunner.runtime_directory(session_directory) / ".client-ssh-sync-warnings.json"
+    if not marker.is_file():
+        return ()
+    try:
+        parsed = json.loads(marker.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return ()
+    if not isinstance(parsed, Mapping):
+        return ()
+    raw_warnings = parsed.get("warnings")
+    if not isinstance(raw_warnings, list):
+        return ()
+    entries: list[str] = []
+    for item in raw_warnings:
+        if not isinstance(item, Mapping):
+            continue
+        path = str(item.get("path") or "").strip()
+        if not path:
+            continue
+        raw_size = item.get("size_bytes")
+        raw_limit = item.get("limit_bytes")
+        if (
+            isinstance(raw_size, int)
+            and not isinstance(raw_size, bool)
+            and isinstance(raw_limit, int)
+            and not isinstance(raw_limit, bool)
+            and raw_limit > 0
+        ):
+            entries.append(
+                f"{path} ({raw_size / 1_048_576:.1f} MiB > {raw_limit / 1_048_576:.0f} MiB)"
+            )
+        else:
+            entries.append(path)
+    return tuple(entries)
 
 
 def _enrich_team_oauth_pools_and_members(
