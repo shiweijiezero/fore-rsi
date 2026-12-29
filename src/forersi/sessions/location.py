@@ -75,6 +75,7 @@ __all__ = [
     "resolve_session_workspace_subpath",
     "resolve_sibling_or_subworkflow_session_dir",
     "session_logical_name",
+    "session_orphan_gc_output_dirs",
     "split_workflow_spec_class_suffix",
 ]
 
@@ -1056,11 +1057,14 @@ def ensure_isolated_session_cwd(session_uuid: str) -> Path:
 
 def materialize_isolated_session_cwd_if_needed(directory: Path) -> Path:
     """Materialize `directory` when it targets `<user_state_dir>/session-cwds/<uuid>`, else return as-is."""
-    resolved = directory.expanduser().resolve()
+    expanded = safe_expanduser(directory)
+    if expanded is None:
+        return directory
     try:
+        resolved = expanded.resolve()
         cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
     except OSError:
-        return resolved
+        return expanded
     if resolved.parent == cwds_root and SAFE_SESSION_UUID_RE.fullmatch(resolved.name):
         return ensure_isolated_session_cwd(resolved.name)
     return resolved
@@ -1068,9 +1072,12 @@ def materialize_isolated_session_cwd_if_needed(directory: Path) -> Path:
 
 def is_isolated_session_cwd(directory: Path) -> bool:
     """Return whether `directory` is a ForeRSI-managed `<user_state_dir>/session-cwds/<uuid>` folder."""
+    expanded = safe_expanduser(directory)
+    if expanded is None:
+        return False
     try:
         cwds_root = (user_state_dir() / SESSION_CWDS_DIR_NAME).resolve()
-        resolved = directory.expanduser().resolve()
+        resolved = expanded.resolve()
     except OSError:
         return False
     return resolved != cwds_root and resolved.is_relative_to(cwds_root)
@@ -1196,14 +1203,51 @@ def _extract_record_session_cwd_uuids(record: Mapping[str, object]) -> set[str]:
     return found
 
 
+def session_orphan_gc_output_dirs(session_directory: Path) -> tuple[Path, ...]:
+    """Return output directories covering `session_directory` and any enclosing root session for GC."""
+    expanded = safe_expanduser(session_directory)
+    if expanded is None:
+        return ()
+    current = expanded
+    with suppress(OSError):
+        current = expanded.resolve()
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    while True:
+        parent = current.parent
+        if parent == current:
+            break
+        if parent not in seen:
+            seen.add(parent)
+            dirs.append(parent)
+        if parent.name != WorkflowConfig.SUBWORKFLOWS_DIR_NAME or parent.parent == parent:
+            break
+        current = parent.parent
+    return tuple(dirs)
+
+
+def _is_safe_session_leaf_name(name: str) -> bool:
+    """Return whether `name` is a single non-traversal directory name safe to join onto `output_dir`."""
+    return bool(
+        name
+        and name not in {".", ".."}
+        and "/" not in name
+        and "\\" not in name
+        and "\x00" not in name
+        and not Path(name).is_absolute()
+    )
+
+
 def _collect_referenced_session_cwd_uuids(
     *,
     extra_output_dirs: Collection[Path] = (),
     keep_uuids: Collection[str] = (),
 ) -> set[str] | None:
-    """Collect `session-cwds/<uuid>` names referenced by bound and local sessions, or `None` on index error."""
+    """Collect normalized `session-cwds/<uuid>` names referenced by live/saved sessions, fail-closed (`None`) on I/O or parse errors."""
     referenced: set[str] = {
-        cleaned for raw in keep_uuids if (cleaned := str(raw).strip()) and SAFE_SESSION_UUID_RE.fullmatch(cleaned)
+        os.path.normcase(cleaned)
+        for raw in keep_uuids
+        if (cleaned := str(raw).strip()) and SAFE_SESSION_UUID_RE.fullmatch(cleaned)
     }
     session_roots: list[Path] = []
 
@@ -1215,39 +1259,92 @@ def _collect_referenced_session_cwd_uuids(
                 closing(connection.execute("SELECT session_name, output_dir FROM sessions")) as cursor,
             ):
                 for session_name, output_dir in cursor.fetchall():
-                    if isinstance(session_name, str) and isinstance(output_dir, str):
-                        session_roots.append(Path(output_dir).expanduser() / session_name)
+                    if not isinstance(session_name, str) or not isinstance(output_dir, str):
+                        continue
+                    clean_name = session_name.strip()
+                    clean_out = output_dir.strip()
+                    if (
+                        not clean_out
+                        or is_foreign_os_path(clean_out)
+                        or not _is_safe_session_leaf_name(clean_name)
+                    ):
+                        continue
+                    if (expanded_out := safe_expanduser(clean_out)) is None:
+                        continue
+                    session_roots.append(expanded_out / clean_name)
         except (sqlite3.Error, OSError):
             return None
 
     for output_dir in extra_output_dirs:
-        with suppress(OSError):
-            resolved_out = output_dir.expanduser().resolve()
-            if not resolved_out.is_dir():
-                continue
+        if (expanded_out := safe_expanduser(output_dir)) is None:
+            continue
+        try:
+            resolved_out = expanded_out.resolve()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return None
+        try:
             with os.scandir(resolved_out) as entries:
                 for entry in entries:
                     if entry.is_dir(follow_symlinks=False):
                         session_roots.append(Path(entry.path))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return None
 
     seen_dirs: set[Path] = set()
     pending = list(session_roots)
     while pending:
         current = pending.pop()
-        with suppress(OSError):
-            resolved_dir = current.resolve()
-            if resolved_dir in seen_dirs or not resolved_dir.is_dir():
+        if (expanded_cur := safe_expanduser(current)) is None:
+            continue
+        try:
+            resolved_dir = expanded_cur.resolve()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return None
+        if resolved_dir in seen_dirs:
+            continue
+        try:
+            if not resolved_dir.is_dir():
                 continue
-            seen_dirs.add(resolved_dir)
-            if (record := read_session_workflow_record(resolved_dir)) is not None:
-                referenced.update(_extract_record_session_cwd_uuids(record))
-            pending.extend(discover_managed_inner_session_dirs(resolved_dir))
-            sub_root = resolved_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-            if sub_root.is_dir():
-                with os.scandir(sub_root) as sub_entries:
-                    for sub_entry in sub_entries:
-                        if sub_entry.is_dir(follow_symlinks=False):
-                            pending.append(Path(sub_entry.path))
+        except OSError:
+            return None
+        seen_dirs.add(resolved_dir)
+
+        record_path = (
+            resolved_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        try:
+            raw_record_text = record_path.read_text(encoding="utf-8")
+        except (FileNotFoundError, NotADirectoryError):
+            raw_record_text = None
+        except (OSError, UnicodeError):
+            return None
+        if raw_record_text is not None:
+            try:
+                parsed_record = json.loads(raw_record_text)
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(parsed_record, Mapping):
+                return None
+            for uid in _extract_record_session_cwd_uuids(parsed_record):
+                referenced.add(os.path.normcase(uid))
+
+        pending.extend(discover_managed_inner_session_dirs(resolved_dir))
+        sub_root = resolved_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+        try:
+            with os.scandir(sub_root) as sub_entries:
+                for sub_entry in sub_entries:
+                    if sub_entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(sub_entry.path))
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            return None
     return referenced
 
 
@@ -1319,7 +1416,7 @@ def prune_orphan_session_cwds(
                     break
                 if not entry.is_dir(follow_symlinks=False):
                     continue
-                if entry.name in referenced:
+                if os.path.normcase(entry.name) in referenced:
                     continue
                 try:
                     entry_mtime = entry.stat(follow_symlinks=False).st_mtime
@@ -1390,7 +1487,9 @@ def cleanup_session_agent_working_directories(session_directory: Path) -> None:
                     if entry.is_dir() and not entry.is_symlink()
                 )
     with suppress(OSError):
-        prune_orphan_session_cwds(extra_output_dirs=(session_directory.expanduser().parent,))
+        prune_orphan_session_cwds(
+            extra_output_dirs=session_orphan_gc_output_dirs(session_directory),
+        )
 
 
 def discover_managed_inner_session_dirs(session_directory: Path) -> list[Path]:

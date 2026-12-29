@@ -70,7 +70,6 @@ __all__ = [
     "AGY_AUTH_STAMP_TTL_SECONDS",
     "AGY_AUTH_WAIT_TIMEOUT_SECONDS",
     "AGY_HEADLESS_AUTH_LOCKS_DIR_NAME",
-    "AGY_HEADLESS_AUTH_LOCK_FILENAME",
     "AGY_HEADLESS_AUTH_STATE_FILENAME",
     "AgyAuthGateTimeoutError",
     "agy_probe_environment",
@@ -93,7 +92,6 @@ __all__ = [
 ]
 
 AGY_HEADLESS_AUTH_STATE_FILENAME = "agy_headless_auth.json"
-AGY_HEADLESS_AUTH_LOCK_FILENAME = "agy_headless_auth.lock"
 AGY_HEADLESS_AUTH_LOCKS_DIR_NAME = "agy_auth_locks"
 AGY_AUTH_STAMP_TTL_SECONDS = 240.0
 AGY_AUTH_STAMP_JITTER_RANGE: tuple[float, float] = (0.80, 1.25)

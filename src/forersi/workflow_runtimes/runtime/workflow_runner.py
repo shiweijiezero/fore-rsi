@@ -38,6 +38,7 @@ from forersi.sessions.location import (
     rebase_task_file_path,
     rebase_workflow_spec,
     resolve_session_agent_working_directory,
+    session_orphan_gc_output_dirs,
 )
 from forersi.sessions.portability import (
     rebase_relocated_session_directory,
@@ -477,7 +478,7 @@ class WorkflowRunner:
             with suppress(OSError):
                 await asyncio.to_thread(
                     prune_orphan_session_cwds,
-                    extra_output_dirs=(self.session_dir.parent,),
+                    extra_output_dirs=session_orphan_gc_output_dirs(self.session_dir),
                     keep_uuids=(self.workflow.session_uuid,),
                 )
         try:
