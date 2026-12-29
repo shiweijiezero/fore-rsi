@@ -753,12 +753,15 @@ def _clean_portable_relpath(rel: str) -> str | None:
 
 def _normalize_lexical_path(raw_path: str) -> tuple[str, bool]:
     """Return `(normalized_slash_path, is_windows_path)` preserving relative suffix casing."""
-    slashed = raw_path.strip().replace("\\", "/")
+    stripped = raw_path.strip()
+    slashed = stripped.replace("\\", "/")
     collapsed = re.sub(r"(?<!:)/{2,}", "/", slashed)
     if _WIN_DRIVE_RE.match(slashed):
         rest = posixpath.normpath("/" + collapsed[2:].lstrip("/"))
         return f"{collapsed[:2].lower()}{rest}", True
-    if slashed.startswith("//"):
+    if stripped.startswith("\\\\") or (
+        os.name == "nt" and slashed.startswith("//") and not slashed.startswith("///")
+    ):
         return "//" + posixpath.normpath(collapsed.lstrip("/")), True
     return posixpath.normpath(collapsed), False
 
@@ -798,6 +801,12 @@ def _relative_subpath_under(candidate: Path | str, base: Path | str) -> str | No
     return None
 
 
+def _nonempty_roots(roots: _PathRoots) -> tuple[Path | str, ...]:
+    """Normalize a single root or sequence of roots to non-empty entries."""
+    seq = (roots,) if isinstance(roots, (Path, str)) else (roots or ())
+    return tuple(r for r in seq if r and str(r).strip())
+
+
 def extract_portable_cache_ref(
     normalized_slashes: str,
     *,
@@ -807,16 +816,19 @@ def extract_portable_cache_ref(
     """Return `('literature' | 'repos', '<relpath>')` for a valid `SharedCache` path."""
     if "://" in normalized_slashes:
         return None
-    trimmed = normalized_slashes.replace("\\", "/").strip()
+    raw_stripped = normalized_slashes.strip()
+    trimmed = raw_stripped.replace("\\", "/")
     while trimmed.startswith("./"):
         trimmed = trimmed[2:]
     if not trimmed or ".." in trimmed.split("/"):
         return None
     is_abs = trimmed.startswith(("/", "~/")) or bool(_WIN_DRIVE_RE.match(trimmed))
+    lit_roots, repo_roots = _nonempty_roots(literature_dir), _nonempty_roots(repos_dir)
+    has_explicit_roots = bool(lit_roots or repo_roots)
     if is_abs or trimmed.startswith("~"):
-        for kind, roots in (("literature", literature_dir), ("repos", repos_dir)):
-            for base_dir in (roots,) if isinstance(roots, (Path, str)) else (roots or ()):
-                if base_dir and (rel := _relative_subpath_under(trimmed, base_dir)) is not None:
+        for kind, roots in (("literature", lit_roots), ("repos", repo_roots)):
+            for base_dir in roots:
+                if (rel := _relative_subpath_under(raw_stripped, base_dir)) is not None:
                     return (kind, rel)
     lower = trimmed.lower()
     for kind in ("repos", "literature"):
@@ -824,7 +836,7 @@ def extract_portable_cache_ref(
         tail: str | None = None
         if lower.startswith(prefix):
             tail = trimmed[len(prefix) :]
-        elif is_abs and (idx := lower.find(f"/{prefix}")) >= 0:
+        elif not has_explicit_roots and is_abs and (idx := lower.find(f"/{prefix}")) >= 0:
             prefix_parts = [seg.lower() for seg in trimmed[:idx].split("/") if seg]
             if (prefix_parts and prefix_parts[-1] in _SESSION_INTERNAL_CACHE_PARENT_DIRS) or (
                 len(prefix_parts) >= 2
@@ -837,6 +849,17 @@ def extract_portable_cache_ref(
     return None
 
 
+def _unwrap_external_ref_core(ref: str) -> str:
+    """Strip surrounding quotes/backticks, Markdown link wrappers, and trailing notes."""
+    cleaned = " ".join(str(ref).split()).strip().strip("`'\"").strip()
+    if not cleaned:
+        return ""
+    stripped_outer = _strip_trailing_parenthetical_notes(cleaned).strip().strip("`'\"").strip()
+    if md_match := _MARKDOWN_LINK_RE.match(stripped_outer):
+        stripped_outer = (md_match.group(1) or md_match.group(2) or "").strip()
+    return _strip_trailing_parenthetical_notes(stripped_outer).strip().strip("`'\"").strip()
+
+
 def normalize_external_reference(
     ref: str,
     *,
@@ -844,22 +867,16 @@ def normalize_external_reference(
     repos_dir: _PathRoots = None,
 ) -> str | None:
     """Extract and validate a canonical external URL, paper/repo ID, or portable `cache/{repos,literature}/<asset>`."""
-    cleaned = " ".join(str(ref).split()).strip().strip("`'\"").strip()
-    if not cleaned:
-        return None
-    stripped_outer = _strip_trailing_parenthetical_notes(cleaned).strip().strip("`'\"").strip()
-    if md_match := _MARKDOWN_LINK_RE.match(stripped_outer):
-        stripped_outer = (md_match.group(1) or md_match.group(2) or "").strip()
-    core = _strip_trailing_parenthetical_notes(stripped_outer).strip().strip("`'\"").strip()
+    core = _unwrap_external_ref_core(ref)
     if not core:
         return None
-    normalized_slashes = core.replace("\\", "/")
     if cache_pair := extract_portable_cache_ref(
-        normalized_slashes, literature_dir=literature_dir, repos_dir=repos_dir
+        core, literature_dir=literature_dir, repos_dir=repos_dir
     ):
         return f"cache/{cache_pair[0]}/{cache_pair[1]}"
     if _EXPLICIT_EXTERNAL_ID_RE.match(core):
         return core
+    normalized_slashes = core.replace("\\", "/")
     if normalized_slashes.startswith(("/", "./", "../", "~/")) or _WIN_DRIVE_RE.match(
         normalized_slashes
     ):
@@ -884,20 +901,30 @@ def relativize_session_external_refs(
 ) -> list[str]:
     """Rewrite `SharedCache` or session-local absolute paths into portable relative paths without rejecting free text."""
     result: list[str] = []
+    has_explicit_roots = bool(_nonempty_roots(literature_dir) or _nonempty_roots(repos_dir))
     for raw_ref in refs:
         cleaned = " ".join(str(raw_ref).split()).strip()
         if not cleaned:
             continue
-        if canonical := normalize_external_reference(
-            cleaned, literature_dir=literature_dir, repos_dir=repos_dir
+        core = _unwrap_external_ref_core(cleaned)
+        slashed = core.replace("\\", "/")
+        is_abs = slashed.startswith(("/", "~/")) or bool(_WIN_DRIVE_RE.match(slashed))
+        item: str | None = None
+        if has_explicit_roots and core and (
+            cache_pair := extract_portable_cache_ref(
+                core, literature_dir=literature_dir, repos_dir=repos_dir
+            )
         ):
-            item = canonical
-        else:
-            core = cleaned.strip("`'\"").strip()
-            slashed = core.replace("\\", "/")
-            is_abs = slashed.startswith(("/", "~/")) or bool(_WIN_DRIVE_RE.match(slashed))
-            rel = _relative_subpath_under(core, session_dir) if (is_abs and session_dir) else None
-            item = rel or cleaned
+            item = f"cache/{cache_pair[0]}/{cache_pair[1]}"
+        if item is None and is_abs and session_dir:
+            item = _relative_subpath_under(core, session_dir)
+        if item is None:
+            item = (
+                normalize_external_reference(
+                    cleaned, literature_dir=literature_dir, repos_dir=repos_dir
+                )
+                or cleaned
+            )
         if item not in result:
             result.append(item)
     return result

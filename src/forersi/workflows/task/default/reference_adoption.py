@@ -958,10 +958,11 @@ def _resolve_reference_cache_dirs(reference_dir: Path) -> tuple[Path | str, Path
             payload is not None
             and isinstance(raw_cache := payload.get("cache_dir"), str)
             and (clean_cache := raw_cache.strip())
-            and is_foreign_os_path(clean_cache)
         ):
-            trimmed = clean_cache.rstrip("/\\")
-            return f"{trimmed}/literature", f"{trimmed}/repos"
+            if is_foreign_os_path(clean_cache):
+                trimmed = clean_cache.rstrip("/\\")
+                return f"{trimmed}/literature", f"{trimmed}/repos"
+            return resolve_cache_subdirs(reference_dir)
     return resolve_cache_subdirs(reference_dir)
 
 
