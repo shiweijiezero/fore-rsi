@@ -88,11 +88,17 @@ class ExplorerBlindCheckRunner:
         Updates `ExplorationPool`, `checkpoint`, `promotion_hooks`, and `slot.state`, waking peer
         slots on terminal settlement or isolated bounce.
         """
+        wf = self._driver.workflow
         pending = slot.pending_conclusion
-        if pending is None or slot.active_item_id is None:
+        if slot.active_item_id is None:
+            slot.pending_conclusion = None
             slot.state = ExplorerStep.SELECT_DIRECTION
             return
-        wf = self._driver.workflow
+        if pending is None:
+            with suppress(FileNotFoundError):
+                wf.exploration_pool.update(slot.active_item_id, status="exploring")
+            slot.state = ExplorerStep.CONCLUDE_EXPLORATION
+            return
         eid = pending.exploration_id
         item = wf.exploration_pool.get(eid)
         is_base = eid == BASELINE_ID
