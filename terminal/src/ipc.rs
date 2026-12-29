@@ -37,6 +37,18 @@ pub(crate) struct SocketFileIdentity {
     marker: Vec<u8>,
 }
 
+pub(crate) fn probe_local_server(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::platform::probe_local_server(path)
+    }
+
+    #[cfg(not(windows))]
+    {
+        connect_local_stream(path).map(|_| ())
+    }
+}
+
 pub(crate) fn connect_local_stream(path: &Path) -> io::Result<LocalStream> {
     #[cfg(unix)]
     {
@@ -183,8 +195,8 @@ pub(crate) fn prepare_socket_path(
         return Ok(());
     }
 
-    match connect_local_stream(path) {
-        Ok(_) => {
+    match probe_local_server(path) {
+        Ok(()) => {
             return Err(io::Error::new(io::ErrorKind::AddrInUse, busy_message(path)));
         }
         Err(err) if is_busy_socket_connect_error(err.kind()) => {

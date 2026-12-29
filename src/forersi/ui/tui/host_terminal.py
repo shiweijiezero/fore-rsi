@@ -47,13 +47,17 @@ _NEW_TERMINAL_OWNED_ENV_KEYS: frozenset[str] = frozenset(
         "TERM_PROGRAM",
         "TERM_PROGRAM_VERSION",
         "TERM_SESSION_ID",
+        "TERMINFO",
+        "TERMINFO_DIRS",
         "COLORTERM",
         "COLORFGBG",
         "GHOSTTY_RESOURCES_DIR",
         "GHOSTTY_BIN_DIR",
+        "GHOSTTY_SHELL_FEATURES",
         "KITTY_WINDOW_ID",
         "KITTY_PID",
         "KITTY_PUBLIC_KEY",
+        "KITTY_INSTALLATION_DIR",
         "WEZTERM_PANE",
         "WEZTERM_EXECUTABLE",
         "WEZTERM_UNIX_SOCKET",
@@ -233,13 +237,25 @@ def consume_handoff_environment() -> None:
     if not raw_path:
         return
     env_file = Path(raw_path)
+    handoff_root = (user_state_dir() / "handoff-env").resolve()
     try:
-        loaded = json.loads(env_file.read_text(encoding="utf-8"))
+        if env_file.is_symlink() or not env_file.is_file():
+            return
+        resolved_parent = env_file.parent.resolve()
+        if resolved_parent != handoff_root:
+            return
+        resolved_file = resolved_parent / env_file.name
+        if resolved_file.is_symlink():
+            return
+    except OSError:
+        return
+    try:
+        loaded = json.loads(resolved_file.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
         return
     finally:
         with suppress(OSError):
-            env_file.unlink(missing_ok=True)
+            resolved_file.unlink(missing_ok=True)
     if not isinstance(loaded, dict):
         return
     for key, value in loaded.items():

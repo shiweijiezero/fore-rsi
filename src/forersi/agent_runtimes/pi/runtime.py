@@ -68,14 +68,13 @@ __all__ = [
 
 
 class IpcEndpoint(TypedDict):
-    """Bearer capability token, private token file, and `0700` Unix socket or loopback port."""
+    """Bearer capability token, private token file, and `0700` Unix socket or loopback port file."""
 
     token: str
     token_file: str
     socket_dir: NotRequired[str]
     socket_path: NotRequired[str]
     port_file: NotRequired[str]
-    port: NotRequired[int]
 
 
 class PiAgentRuntime(AgentRuntime):
@@ -1118,7 +1117,7 @@ class PiAgentRuntime(AgentRuntime):
                 endpoint["socket_path"] = socket_path
                 return endpoint
             shutil.rmtree(socket_dir, ignore_errors=True)
-        port_file = self.get_agent_file_path(".ipc-port")
+        port_file = self.get_agent_file_path(f".ipc-port-{secrets.token_hex(6)}")
         port_file.unlink(missing_ok=True)
         endpoint["port_file"] = str(port_file)
         return endpoint
@@ -1130,7 +1129,6 @@ class PiAgentRuntime(AgentRuntime):
         self.remote_idle = True
         endpoint, self.ipc_endpoint = self.ipc_endpoint, None
         self.get_agent_file_path(".ipc-token").unlink(missing_ok=True)
-        self.get_agent_file_path(".ipc-port").unlink(missing_ok=True)
         if endpoint is None:
             return
         if port_file := endpoint.get("port_file"):
@@ -1141,10 +1139,7 @@ class PiAgentRuntime(AgentRuntime):
             shutil.rmtree(socket_dir, ignore_errors=True)
 
     def _resolve_ipc_port(self, endpoint: "IpcEndpoint") -> int:
-        """Read and cache the ephemeral loopback port published by `ipc.ts` into `.ipc-port`."""
-        port = endpoint.get("port")
-        if port is not None:
-            return port
+        """Read the current ephemeral loopback port published by `ipc.ts` on each connection."""
         port_file_raw = endpoint.get("port_file")
         if not port_file_raw:
             raise ConnectionRefusedError("Pi IPC port file is not configured.")
@@ -1155,7 +1150,6 @@ class PiAgentRuntime(AgentRuntime):
             raise ConnectionRefusedError("Pi IPC port file is not ready yet.") from error
         if not (1 <= parsed_port <= 65535):
             raise ConnectionRefusedError(f"Pi IPC published invalid port {parsed_port!r}.")
-        endpoint["port"] = parsed_port
         return parsed_port
 
     def ipc_client(self, *, connect_retries: int = 0) -> httpx2.AsyncClient:

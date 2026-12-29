@@ -728,6 +728,7 @@ async def spawn_headless_tree(
         job = windows_job.WindowsProcessJob()
         creationflags |= windows_job.CREATE_SUSPENDED
     child_env = dict(os.environ if env is None else env)
+    process: asyncio.subprocess.Process | None = None
     try:
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -744,6 +745,11 @@ async def spawn_headless_tree(
             job.assign_and_resume(process.pid)
         return process, job
     except BaseException:
+        if process is not None and process.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                process.kill()
+            with suppress(BaseException):
+                await asyncio.wait_for(process.wait(), timeout=2.0)
         if job is not None:
             job.close()
         raise

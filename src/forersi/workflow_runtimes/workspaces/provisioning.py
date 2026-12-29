@@ -25,6 +25,7 @@ from loguru import logger
 
 from forersi.utils.paths import (
     exclusive_file_lock,
+    is_link_or_junction,
     link_directory,
     link_or_copy_shared_file,
     remove_directory_tree,
@@ -924,6 +925,7 @@ def copy_git_dirty_overlay(src: Path, dest: Path) -> None:
         binary=True,
     )
     tokens = status_proc.stdout.split(b"\x00")
+    pending_symlinks: list[tuple[Path, Path]] = []
     idx = 0
     while idx < len(tokens):
         entry = tokens[idx]
@@ -937,8 +939,10 @@ def copy_git_dirty_overlay(src: Path, dest: Path) -> None:
             orig_str = tokens[idx].decode("utf-8", errors="surrogateescape")
             idx += 1
             orig_target = safe_checkout_entry(dest, orig_str)
-            if orig_target is not None and (orig_target.is_symlink() or orig_target.is_file()):
-                orig_target.unlink(missing_ok=True)
+            if orig_target is not None and (
+                is_link_or_junction(orig_target) or orig_target.is_file()
+            ):
+                unlink_link_or_junction(orig_target)
         if any(part in IGNORED_OVERLAY_PARTS for part in Path(rel_str).parts):
             continue
         src_entry = safe_checkout_entry(src, rel_str)
@@ -946,36 +950,44 @@ def copy_git_dirty_overlay(src: Path, dest: Path) -> None:
         if src_entry is None or dest_entry is None:
             continue
         if src_entry.is_symlink():
-            if dest_entry.is_symlink() or dest_entry.is_file():
-                unlink_link_or_junction(dest_entry)
-            with suppress(OSError, ValueError):
-                raw_target = os.readlink(src_entry)
-                resolved_src = (src_entry.parent / raw_target).resolve(strict=False)
-                if resolved_src.is_relative_to(src):
-                    dest_target = dest / resolved_src.relative_to(src)
-                    link_target = str(dest_target) if Path(raw_target).is_absolute() else raw_target
-                    is_dir_target = resolved_src.is_dir()
-                    dest_entry.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        os.symlink(link_target, dest_entry, target_is_directory=is_dir_target)
-                    except OSError as error:
-                        if os.name != "nt" or getattr(error, "winerror", None) != 1314:
-                            raise
-                        if is_dir_target:
-                            link_directory(
-                                dest_entry,
-                                dest_target if dest_target.is_dir() else resolved_src,
-                                replace_stale=True,
-                            )
-                        elif resolved_src.is_file():
-                            link_or_copy_shared_file(dest_entry, resolved_src)
+            pending_symlinks.append((src_entry, dest_entry))
         elif src_entry.is_file():
-            if dest_entry.is_symlink():
-                dest_entry.unlink(missing_ok=True)
+            if is_link_or_junction(dest_entry):
+                unlink_link_or_junction(dest_entry)
             dest_entry.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_entry, dest_entry)
-        elif not src_entry.exists() and (dest_entry.is_symlink() or dest_entry.is_file()):
-            dest_entry.unlink(missing_ok=True)
+        elif not src_entry.exists() and (is_link_or_junction(dest_entry) or dest_entry.is_file()):
+            unlink_link_or_junction(dest_entry)
+
+    # Pass 2 replays symlinks after all regular files/directories in `dest` have materialized so
+    # Windows WinError 1314 junctions always point strictly inside `dest` and never into `src`.
+    for src_entry, dest_entry in pending_symlinks:
+        if is_link_or_junction(dest_entry) or dest_entry.is_file():
+            unlink_link_or_junction(dest_entry)
+        with suppress(OSError, ValueError):
+            raw_target = os.readlink(src_entry)
+            resolved_src = (src_entry.parent / raw_target).resolve(strict=False)
+            if not resolved_src.is_relative_to(src):
+                continue
+            dest_target = dest / resolved_src.relative_to(src)
+            link_target = str(dest_target) if Path(raw_target).is_absolute() else raw_target
+            is_dir_target = resolved_src.is_dir()
+            dest_entry.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.symlink(link_target, dest_entry, target_is_directory=is_dir_target)
+            except OSError as error:
+                if os.name != "nt" or getattr(error, "winerror", None) != 1314:
+                    raise
+                if is_dir_target:
+                    if not dest_target.is_dir() and not dest_target.exists():
+                        with suppress(OSError):
+                            if not any(resolved_src.iterdir()):
+                                dest_target.mkdir(parents=True, exist_ok=True)
+                    if dest_target.is_dir():
+                        link_directory(dest_entry, dest_target, replace_stale=True)
+                elif resolved_src.is_file():
+                    source_file = dest_target if dest_target.is_file() else resolved_src
+                    link_or_copy_shared_file(dest_entry, source_file)
 
 
 def clone_cow_git_worktree(

@@ -570,14 +570,14 @@ class RemoteSessionMirror:
                 with suppress(OSError):
                     temp_path.unlink(missing_ok=True)
 
-    async def send_command(self, payload: Mapping[str, object]) -> None:
+    async def send_command(self, payload: Mapping[str, object]) -> bool:
         """Send one JSON control command over the active SSH stdin pipe within a bounded drain."""
         if (
             self.process is None
             or self.process.stdin is None
             or self.process.returncode is not None
         ):
-            return
+            return False
         encoded = (json.dumps(dict(payload), separators=(",", ":")) + "\n").encode("utf-8")
         try:
             self.process.stdin.write(encoded)
@@ -587,8 +587,7 @@ class RemoteSessionMirror:
             raise TimeoutError(
                 f"Timed out sending SSH control command to {self.ssh_target}."
             ) from None
-        except OSError:
-            return
+        return True
 
     async def forward_local_controls(self) -> None:
         """Forward local task revisions, `stop.json` clears, and preferences ahead of stop/resume requests.
@@ -609,17 +608,20 @@ class RemoteSessionMirror:
                     relative_key = f"{prefix}{candidate.relative_to(target_root).as_posix()}"
                     if relative_key in self.synced_task_files:
                         continue
-                    with suppress(OSError):
+                    try:
                         content_b64 = base64.b64encode(candidate.read_bytes()).decode("ascii")
-                        self.synced_task_files[relative_key] = None
-                        await self.send_command(
-                            {
-                                "cmd": "push_task_revision",
-                                "subworkflow": subworkflow_name,
-                                "filename": candidate.name,
-                                "content_b64": content_b64,
-                            }
-                        )
+                    except OSError:
+                        continue
+                    if not await self.send_command(
+                        {
+                            "cmd": "push_task_revision",
+                            "subworkflow": subworkflow_name,
+                            "filename": candidate.name,
+                            "content_b64": content_b64,
+                        }
+                    ):
+                        return
+                    self.synced_task_files[relative_key] = None
             stop_key = (
                 f"{prefix}{WorkflowConfig.RUNTIME_DIR_NAME}/{TASK_DIR_NAME}/{TASK_STOP_FILENAME}"
             )
@@ -627,7 +629,7 @@ class RemoteSessionMirror:
                 stop_key in self.synced_task_files
                 and not (task_directory / TASK_STOP_FILENAME).is_file()
             ):
-                stop_summary = self.synced_task_files.pop(stop_key)
+                stop_summary = self.synced_task_files[stop_key]
                 clear_command: dict[str, object] = {
                     "cmd": "clear_task_stop",
                     "subworkflow": subworkflow_name,
@@ -635,12 +637,13 @@ class RemoteSessionMirror:
                 if stop_summary is not None:
                     clear_command["cause"] = stop_summary[0]
                     clear_command["revision_number"] = stop_summary[1]
-                await self.send_command(clear_command)
+                if not await self.send_command(clear_command):
+                    return
+                self.synced_task_files.pop(stop_key, None)
 
             current_preferences = read_local_workflow_preferences(target_root)
             previous_preferences = self.synced_preferences.get(subworkflow_name)
             if previous_preferences is not None and current_preferences != previous_preferences:
-                self.synced_preferences[subworkflow_name] = current_preferences
                 (
                     auto_resume,
                     harness_name,
@@ -663,65 +666,115 @@ class RemoteSessionMirror:
                     preference_command["has_pause_at_cost"] = True
                     preference_command["pause_at_cost_usd"] = pause_at_cost
                     preference_command["armed_for_next_resume"] = armed_for_next_resume
-                await self.send_command(preference_command)
+                if not await self.send_command(preference_command):
+                    return
+                self.synced_preferences[subworkflow_name] = current_preferences
 
         for subworkflow_name, target_root in workflow_roots:
             stop_file = WorkflowRunner.stop_request_path(target_root)
             if stop_file.is_file():
+                mode: str | None
                 try:
                     mode = stop_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+                except FileNotFoundError:
+                    mode = None
                 except OSError:
                     mode = "pause"
-                stop_file.unlink(missing_ok=True)
-                await self.send_command(
-                    {
-                        "cmd": "stop_request",
-                        "subworkflow": subworkflow_name,
-                        "mode": "finish" if mode == "finish" else "pause",
-                    }
-                )
+                if mode is not None:
+                    if not await self.send_command(
+                        {
+                            "cmd": "stop_request",
+                            "subworkflow": subworkflow_name,
+                            "mode": "finish" if mode == "finish" else "pause",
+                        }
+                    ):
+                        return
+                    with suppress(OSError):
+                        stop_file.unlink(missing_ok=True)
 
             resume_file = WorkflowRunner.resume_request_path(target_root)
             if resume_file.is_file():
+                resume_mode: str | None
                 try:
                     resume_mode = (
                         resume_file.read_text(encoding="utf-8", errors="replace").strip().lower()
                     )
+                except FileNotFoundError:
+                    resume_mode = None
                 except OSError:
                     resume_mode = "resume"
-                resume_file.unlink(missing_ok=True)
-                await self.send_command(
-                    {
-                        "cmd": "resume_request",
-                        "subworkflow": subworkflow_name,
-                        "preserve_pause_at_cost": resume_mode
-                        in ("resume_preserve_pause", "auto_resume"),
-                    }
-                )
+                if resume_mode is not None:
+                    if not await self.send_command(
+                        {
+                            "cmd": "resume_request",
+                            "subworkflow": subworkflow_name,
+                            "preserve_pause_at_cost": resume_mode
+                            in ("resume_preserve_pause", "auto_resume"),
+                        }
+                    ):
+                        return
+                    with suppress(OSError):
+                        resume_file.unlink(missing_ok=True)
 
             account_outbox = (
                 target_root / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_CONTROL_FILENAME
             )
             if account_outbox.is_file():
                 try:
-                    raw_lines = account_outbox.read_text(
-                        encoding="utf-8", errors="replace"
-                    ).splitlines()
+                    raw_text = account_outbox.read_text(encoding="utf-8", errors="replace")
                 except OSError:
-                    raw_lines = []
-                account_outbox.unlink(missing_ok=True)
-                for raw_line in raw_lines:
-                    cleaned = raw_line.strip()
-                    if not cleaned:
-                        continue
-                    payload_b64 = base64.b64encode(cleaned.encode("utf-8")).decode("ascii")
-                    await self.send_command(
-                        {
-                            "cmd": "account_control",
-                            "subworkflow": subworkflow_name,
-                            "payload_b64": payload_b64,
-                        }
-                    )
+                    continue
+                raw_lines = raw_text.splitlines()
+                sent_prefix = 0
+                send_failed = False
+                try:
+                    for index, raw_line in enumerate(raw_lines):
+                        cleaned = raw_line.strip()
+                        if not cleaned:
+                            sent_prefix = index + 1
+                            continue
+                        payload_b64 = base64.b64encode(cleaned.encode("utf-8")).decode("ascii")
+                        if not await self.send_command(
+                            {
+                                "cmd": "account_control",
+                                "subworkflow": subworkflow_name,
+                                "payload_b64": payload_b64,
+                            }
+                        ):
+                            send_failed = True
+                            break
+                        sent_prefix = index + 1
+                finally:
+                    if sent_prefix == len(raw_lines):
+                        with suppress(OSError):
+                            current_text = account_outbox.read_text(
+                                encoding="utf-8", errors="replace"
+                            )
+                            if current_text == raw_text:
+                                account_outbox.unlink(missing_ok=True)
+                            elif current_text.startswith(raw_text):
+                                trailing = current_text[len(raw_text) :]
+                                if trailing.strip():
+                                    write_private_bytes(
+                                        account_outbox, trailing.encode("utf-8")
+                                    )
+                                else:
+                                    account_outbox.unlink(missing_ok=True)
+                    elif sent_prefix > 0:
+                        remaining_lines = raw_lines[sent_prefix:]
+                        with suppress(OSError):
+                            current_text = account_outbox.read_text(
+                                encoding="utf-8", errors="replace"
+                            )
+                            trailing = (
+                                current_text[len(raw_text) :]
+                                if current_text.startswith(raw_text)
+                                else ""
+                            )
+                            unsent_text = "\n".join(remaining_lines) + "\n" + trailing
+                            write_private_bytes(account_outbox, unsent_text.encode("utf-8"))
+                if send_failed:
+                    return
 
     async def refresh_member_panes(self, changed_paths: set[str]) -> None:
         """Schedule non-blocking sidebar pane hydration when transcripts or states change."""
@@ -976,7 +1029,6 @@ class RemoteSessionMirror:
                             )
                         )
                     done, _ = await asyncio.wait({reader_task}, timeout=0.25)
-                    await self.forward_local_controls()
                     if reader_task in done:
                         frame = reader_task.result()
                         reader_task = None
@@ -989,6 +1041,8 @@ class RemoteSessionMirror:
                             )
                             if changed:
                                 await self.refresh_member_panes(changed)
+                    if self.process is not None and self.process.returncode is None:
+                        await self.forward_local_controls()
                 if self._closing:
                     break
                 exit_code = self.process.returncode if self.process is not None else None
@@ -1474,17 +1528,19 @@ async def _spawn_and_handshake_remote_command(
     try:
         deadline = time.monotonic() + REMOTE_HANDSHAKE_TIMEOUT_SECONDS
         assert process.stdin is not None
-        with suppress(OSError):
+        try:
             process.stdin.write(responder_line)
-            try:
-                async with asyncio.timeout(max(0.1, deadline - time.monotonic())):
-                    await process.stdin.drain()
-            except TimeoutError:
-                raise TimeoutError(
-                    f"SSH handshake write to {ssh_target} timed out after "
-                    f"{REMOTE_HANDSHAKE_TIMEOUT_SECONDS:.0f}s."
-                ) from None
-            if close_stdin:
+            async with asyncio.timeout(max(0.1, deadline - time.monotonic())):
+                await process.stdin.drain()
+        except TimeoutError:
+            raise TimeoutError(
+                f"SSH handshake write to {ssh_target} timed out after "
+                f"{REMOTE_HANDSHAKE_TIMEOUT_SECONDS:.0f}s."
+            ) from None
+        except OSError:
+            pass
+        if close_stdin:
+            with suppress(OSError):
                 process.stdin.close()
         remaining = max(0.1, deadline - time.monotonic())
         frame = await read_next_protocol_frame(

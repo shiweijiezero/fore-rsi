@@ -305,9 +305,14 @@ export default function serveIpc(pi: ExtensionAPI): void {
       const bound = listener.address() as AddressInfo | null;
       if (bound && typeof bound.port === "number" && bound.port > 0) {
         const tempPortFile = `${configuredPortFile}.${process.pid}.tmp`;
-        writeFileSync(tempPortFile, `${bound.port}\n`, { encoding: "utf8", mode: 0o600 });
-        renameSync(tempPortFile, configuredPortFile);
-        portFilePath = configuredPortFile;
+        try {
+          writeFileSync(tempPortFile, `${bound.port}\n`, { encoding: "utf8", mode: 0o600 });
+          renameSync(tempPortFile, configuredPortFile);
+          portFilePath = configuredPortFile;
+        } catch (error) {
+          rmSync(tempPortFile, { force: true });
+          throw error;
+        }
       }
     }
   });

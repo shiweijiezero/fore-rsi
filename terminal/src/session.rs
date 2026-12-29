@@ -352,7 +352,7 @@ pub fn session_info(name: Option<&str>) -> SessionInfo {
     let display_name = name.unwrap_or(DEFAULT_SESSION_NAME).to_string();
     let socket_path = api_socket_path_for(name);
     let session_dir = data_dir_for(name);
-    let connection = crate::ipc::connect_local_stream(&socket_path);
+    let connection = crate::ipc::probe_local_server(&socket_path);
     let busy = connection
         .as_ref()
         .is_err_and(|error| crate::ipc::is_busy_socket_connect_error(error.kind()));
@@ -419,12 +419,14 @@ fn stop_socket_with_timeout(
         "method": "server.stop",
         "params": {}
     });
-    let stream = crate::ipc::connect_local_stream(&socket_path).map_err(|err| {
-        format!(
-            "{label} is not running or cannot be reached at {}: {err}",
-            socket_path.display()
-        )
-    })?;
+    let stopped = AtomicBool::new(false);
+    let stream = crate::ipc::connect_local_stream_cancellable(&socket_path, &stopped, deadline)
+        .map_err(|err| {
+            format!(
+                "{label} is not running or cannot be reached at {}: {err}",
+                socket_path.display()
+            )
+        })?;
     let stop_response = send_stop_request(stream, &request, deadline)?;
     if let Some(response) = stop_response {
         if let Some(error) = response.get("error") {
@@ -579,8 +581,8 @@ fn is_running_at(socket_path: &Path) -> bool {
     if !socket_path.exists() {
         return false;
     }
-    match crate::ipc::connect_local_stream(socket_path) {
-        Ok(_) => true,
+    match crate::ipc::probe_local_server(socket_path) {
+        Ok(()) => true,
         Err(error) => crate::ipc::is_busy_socket_connect_error(error.kind()),
     }
 }
