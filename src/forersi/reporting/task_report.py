@@ -602,7 +602,7 @@ def _run_chart_worker_subprocess(
         except subprocess.TimeoutExpired:
             with suppress(OSError):
                 proc.kill()
-            with suppress(OSError):
+            with suppress(OSError, subprocess.TimeoutExpired):
                 proc.wait(timeout=2.0)
         raise TimeoutError(
             f"Off-process chart worker timed out after {_CHART_WORKER_TIMEOUT_SECONDS:.0f}s."
@@ -616,7 +616,7 @@ def _run_chart_worker_subprocess(
             except subprocess.TimeoutExpired:
                 with suppress(OSError):
                     proc.kill()
-                with suppress(OSError):
+                with suppress(OSError, subprocess.TimeoutExpired):
                     proc.wait(timeout=1.5)
         raise
     finally:
