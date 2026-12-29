@@ -185,10 +185,8 @@ BudgetHarnessModal {
     Input > .input--placeholder { color: $text-muted !important; }
     Input > .input--cursor { background: #2563eb !important; color: #ffffff !important; }
 
+    Button { width: auto; min-width: 0; padding: 0; }
     Button, Button:hover, Button:focus, Button.-active, Button.-default {
-        width: auto;
-        min-width: 0;
-        padding: 0;
         height: 1;
         min-height: 1;
         border: none !important;

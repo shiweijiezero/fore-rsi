@@ -543,7 +543,9 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
 
     @on(HarnessAccountsPanel.LoginPaneOpened)
     def _on_login_pane_opened(self, event: HarnessAccountsPanel.LoginPaneOpened) -> None:
-        self.dismiss(
+        if self._committing or not self.is_attached:
+            return
+        self._safe_dismiss(
             BudgetModalOutcome(
                 saved=False,
                 resume_requested=False,
@@ -570,6 +572,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 event.value,
                 default_harness=self._snapshot.default_harness,
                 prior_allocations=prior,
+                session_directory=self._snapshot.session_directory,
+                allow_all_zero=True,
             )
             self.query_one(f"#role-count-{event.input.role_index}", Static).update(
                 count_active_role_slots(parsed)
@@ -581,8 +585,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
 
     @on(Button.Pressed, "#btn-switch-target-session")
     def _on_switch_session_pressed(self) -> None:
+        if self._committing or not self.is_attached:
+            return
         if (alternate := self._snapshot.alternate_session_directory) is not None:
-            self.dismiss(
+            self._safe_dismiss(
                 BudgetModalOutcome(
                     saved=False,
                     resume_requested=False,
@@ -628,11 +634,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         """Validate all modal inputs at the boundary, persist a new `TaskRevision`, and dismiss.
 
         Commit flow:
-            guard concurrent submit --> verify any typed unapplied API keys in Section 1
-            --> collect BudgetFormInput --> parse_budget_form_submission (pure validation)
-            --> asyncio.to_thread(persist_budget_modal_revision) --> dismiss(BudgetModalOutcome)
+            guard concurrent submit & attached --> verify any typed unapplied API keys in Section 1
+            --> recheck attached --> collect BudgetFormInput --> parse_budget_form_submission
+            --> asyncio.to_thread(persist_budget_modal_revision) --> recheck attached --> dismiss
         """
-        if self._committing:
+        if self._committing or not self.is_attached:
             return
         if self._snapshot.latest_revision is None:
             self._dismiss_without_revision()
@@ -642,6 +648,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         self._committing = True
         try:
             if not await self._accounts_panel.apply_pending_api_keys():
+                return
+            if not self.is_attached:
                 return
             parsed = parse_budget_form_submission(
                 self._collect_form_input(),
@@ -657,18 +665,22 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 pause_diag=self.pause_diag,
             )
         except (ValueError, OSError, RuntimeError) as exc:
-            error_widget.update(str(exc))
+            if self.is_attached:
+                with suppress(NoMatches, WrongType):
+                    error_widget.update(str(exc))
             return
         finally:
             self._committing = False
 
+        if not self.is_attached:
+            return
         session_label = WorkflowRunner.display_session_name(self._snapshot.session_directory)
         notice_text = (
             f"已保存 {session_label} 第 {revision.revision_number} 版配置"
             if self.is_zh
             else f"Saved {session_label} revision {revision.revision_number}"
         )
-        self.dismiss(
+        self._safe_dismiss(
             BudgetModalOutcome(
                 saved=True,
                 resume_requested=resume_after,
@@ -700,9 +712,15 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             auto_resume_on_quota=self.auto_resume_on_quota,
         )
 
+    def _safe_dismiss(self, outcome: BudgetModalOutcome | None) -> None:
+        if self.is_attached:
+            self.dismiss(outcome)
+
     def _dismiss_without_revision(self) -> None:
+        if self._committing or not self.is_attached:
+            return
         if self._accounts_panel.account_pool_mutated:
-            self.dismiss(
+            self._safe_dismiss(
                 BudgetModalOutcome(
                     saved=False,
                     resume_requested=False,
@@ -710,7 +728,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 )
             )
         else:
-            self.dismiss(None)
+            self._safe_dismiss(None)
 
     def _caps_toggle_label(self, expanded: bool) -> Text:
         if self.is_zh:
@@ -736,6 +754,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 input_widget.value,
                 default_harness=snap.default_harness,
                 prior_allocations=prior,
+                session_directory=snap.session_directory,
+                allow_all_zero=True,
             )
         except ValueError:
             return
@@ -804,6 +824,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                     input_widget.value,
                     default_harness=snap.default_harness,
                     prior_allocations=prior,
+                    session_directory=snap.session_directory,
+                    allow_all_zero=True,
                 )
             except ValueError:
                 if skip_invalid:

@@ -17,6 +17,7 @@ from textual.app import ComposeResult
 from textual.containers import Container, Horizontal, Vertical
 from textual.css.query import NoMatches, WrongType
 from textual.message import Message
+from textual.timer import Timer
 from textual.widgets import Button, Input, Static
 
 from forersi.agent_runtimes.account_profiles import (
@@ -141,6 +142,8 @@ class HarnessAccountsPanel(Vertical):
             self._desktop_agy_status.fingerprint if self._desktop_agy_status is not None else ""
         )
         self._active_quotas: dict[str, AccountQuota] = {}
+        self._external_poll_timer: Timer | None = None
+        self._remote_poll_timer: Timer | None = None
         self._remote_pools_mtime_ns = (
             read_remote_pools_mtime_ns(snapshot.root_session_directory, snapshot.session_directory)
             if snapshot.is_remote_ssh
@@ -158,7 +161,16 @@ class HarnessAccountsPanel(Vertical):
             self._schedule_next_external_poll()
         elif self._snapshot.is_remote_ssh:
             self._sync_snapshot_active_quotas()
-            self.set_interval(0.5, self._poll_remote_account_pools_delta)
+            self._remote_poll_timer = self.set_interval(0.5, self._poll_remote_account_pools_delta)
+
+    def on_unmount(self) -> None:
+        """Stop active external/remote polling timers when the panel unmounts."""
+        if self._external_poll_timer is not None:
+            self._external_poll_timer.stop()
+            self._external_poll_timer = None
+        if self._remote_poll_timer is not None:
+            self._remote_poll_timer.stop()
+            self._remote_poll_timer = None
 
     def compose(self) -> ComposeResult:
         """Render optional remote/offline banner plus all backend account rows and pool cards."""
@@ -604,7 +616,10 @@ class HarnessAccountsPanel(Vertical):
             self._render_single_account_quota(harness_key, quota_obj)
 
     async def _poll_remote_account_pools_delta(self) -> None:
-        if not self.is_mounted or not self._snapshot.is_remote_ssh:
+        if not self.is_attached or not self._snapshot.is_remote_ssh:
+            if self._remote_poll_timer is not None:
+                self._remote_poll_timer.stop()
+                self._remote_poll_timer = None
             return
         next_mtime = read_remote_pools_mtime_ns(
             self._snapshot.root_session_directory,
@@ -615,24 +630,32 @@ class HarnessAccountsPanel(Vertical):
             await self.refresh_account_statuses()
 
     def _schedule_next_external_poll(self) -> None:
-        if self._snapshot.owns_local_storage:
-            self.set_timer(random.uniform(6.0, 10.0), self._on_external_poll_tick)
+        if self.is_attached and self._snapshot.owns_local_storage:
+            self._external_poll_timer = self.set_timer(
+                random.uniform(6.0, 10.0),
+                self._on_external_poll_tick,
+            )
 
     async def _on_external_poll_tick(self) -> None:
+        self._external_poll_timer = None
+        if not self.is_attached or not self._snapshot.owns_local_storage:
+            return
         try:
             await self._poll_external_account_changes()
         finally:
-            if self.is_mounted and self._snapshot.owns_local_storage:
+            if self.is_attached and self._snapshot.owns_local_storage:
                 self._schedule_next_external_poll()
 
     async def _poll_external_account_changes(self) -> None:
-        if not self._snapshot.owns_local_storage:
+        if not self.is_attached or not self._snapshot.owns_local_storage:
             return
         cli_changed = any(
             active_account_profile_stamp(hk) != self._account_quota_stamps.get(hk, (None, ""))[0]
             for hk in ALL_HARNESS_KEYS
         )
         desktop_status = await asyncio.to_thread(inspect_desktop_agy_account)
+        if not self.is_attached:
+            return
         desktop_changed = desktop_status.fingerprint != self._desktop_agy_fingerprint
         if cli_changed or desktop_changed:
             self._desktop_agy_status = desktop_status

@@ -25,6 +25,7 @@ from forersi.agent_runtimes.account_profiles import (
 from forersi.agent_runtimes.authentication import (
     default_effort_for_harness_model,
     default_harness_allocation_model,
+    normalize_and_validate_harness_model_effort,
 )
 from forersi.agent_runtimes.quota_monitor import AccountQuota, QuotaReading
 from forersi.config import AgentHarness, ReasoningEffort
@@ -236,6 +237,8 @@ def parse_role_allocations_spec(
     *,
     default_harness: str,
     prior_allocations: list[AgentAllocation],
+    session_directory: Path | None = None,
+    allow_all_zero: bool = False,
 ) -> list[AgentAllocation]:
     """Parse `harness/model@effort x quota, ...` back into validated `AgentAllocation` entries."""
     chunks = [chunk.strip() for chunk in re.split(r"[,;]+", raw) if chunk.strip()]
@@ -265,7 +268,11 @@ def parse_role_allocations_spec(
             "agy" if canonical_harness == "antigravity" else canonical_harness
         )
         model_name = raw_model.strip()
-        model_default_effort = default_effort_for_harness_model(canonical_harness, model_name)
+        model_default_effort = default_effort_for_harness_model(
+            canonical_harness,
+            model_name,
+            session_directory=session_directory,
+        )
         matching_prior_effort = next(
             (
                 prior.effort
@@ -275,28 +282,32 @@ def parse_role_allocations_spec(
             ),
             None,
         )
-        effort_text: str
-        effort_value: ReasoningEffort | None
+        explicit_effort: ReasoningEffort | None = None
         if raw_effort is not None:
-            effort_text = raw_effort.strip().lower()
-            if effort_text not in VALID_EFFORTS:
+            effort_lower = raw_effort.strip().lower()
+            if effort_lower not in VALID_EFFORTS:
                 raise ValueError(
-                    f"Unknown effort {effort_text!r} in {chunk!r} (valid: {', '.join(sorted(VALID_EFFORTS))})"
+                    f"Unknown effort {effort_lower!r} in {chunk!r} (valid: {', '.join(sorted(VALID_EFFORTS))})"
                 )
-            effort_value = cast("ReasoningEffort", effort_text)
-        elif model_default_effort is None:
-            effort_text = ""
-            effort_value = None
-        else:
-            effort_text = (matching_prior_effort or model_default_effort).strip().lower()
-            effort_value = cast("ReasoningEffort", effort_text)
+            explicit_effort = cast("ReasoningEffort", effort_lower)
+        inherited_default_effort = (
+            matching_prior_effort if matching_prior_effort is not None else model_default_effort
+        )
+        norm_model, effort_value = normalize_and_validate_harness_model_effort(
+            canonical_harness,
+            model_name,
+            explicit_effort,
+            default_effort=inherited_default_effort,
+            session_directory=session_directory,
+        )
+        effort_text = (effort_value or "").strip().lower()
         quota_value: int | Literal["unlimited"] = (
             1
             if raw_quota is None
             else ("unlimited" if raw_quota.lower() in ("unlimited", "∞") else int(raw_quota))
         )
         parsed_chunks.append(
-            (harness_value, model_name, effort_value, quota_value, (badge, model_name, effort_text))
+            (harness_value, norm_model, effort_value, quota_value, (badge, norm_model, effort_text))
         )
 
     available_priors = list(prior_allocations)
@@ -349,6 +360,8 @@ def parse_role_allocations_spec(
     for chunk_allocs in resolved_by_chunk:
         if chunk_allocs:
             parsed_allocations.extend(chunk_allocs)
+    if not allow_all_zero and all(allocation.quota == 0 for allocation in parsed_allocations):
+        raise ValueError("Each role requires at least one active slot (quota > 0 or unlimited).")
     return parsed_allocations
 
 
@@ -625,8 +638,8 @@ def parse_duration_input(raw: str) -> float | None:
         return None
     if re.fullmatch(r"\d+(?:\.\d+)?", cleaned):
         numeric_value = float(cleaned)
-        if numeric_value <= 0:
-            raise ValueError("Time budget must be positive or blank.")
+        if not math.isfinite(numeric_value) or numeric_value <= 0:
+            raise ValueError("Time budget must be a finite positive duration or blank.")
         return numeric_value
     total_seconds = 0.0
     position = 0
@@ -638,7 +651,7 @@ def parse_duration_input(raw: str) -> float | None:
         total_seconds += (
             float(match.group(1)) * {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}[unit]
         )
-    if cleaned[position:].strip() or total_seconds <= 0:
+    if cleaned[position:].strip() or not math.isfinite(total_seconds) or total_seconds <= 0:
         raise ValueError(f"Invalid duration format: {raw!r} (examples: 6h, 90m, 1h30m)")
     return round(total_seconds, 1)
 
@@ -666,7 +679,10 @@ def parse_token_input(raw: str) -> int | None:
     if match is None:
         raise ValueError(f"Invalid token budget: {raw!r} (examples: 500M, 2B)")
     multiplier = {"": 1, "k": 1_000, "m": 1_000_000, "b": 1_000_000_000}[match.group(2)]
-    total_tokens = round(float(match.group(1)) * multiplier)
+    scaled_tokens = float(match.group(1)) * multiplier
+    if not math.isfinite(scaled_tokens) or scaled_tokens <= 0:
+        raise ValueError("Token budget must be greater than 0 or blank.")
+    total_tokens = round(scaled_tokens)
     if total_tokens <= 0:
         raise ValueError("Token budget must be greater than 0 or blank.")
     return total_tokens

@@ -31,6 +31,7 @@ from forersi.ui.tui.work_progress.budget.accounts import (
 )
 from forersi.ui.tui.work_progress.budget.specs import (
     ALL_HARNESS_KEYS,
+    format_allocation_spec,
     parse_duration_input,
     parse_role_allocations_spec,
     parse_token_input,
@@ -440,14 +441,25 @@ def parse_budget_form_submission(
             )
 
     submission = snapshot.latest_revision.task_submission
-    new_roles: dict[str, list[AgentAllocation]] = {
-        role_name: parse_role_allocations_spec(
-            form.role_specs_raw.get(role_name, ""),
-            default_harness=snapshot.default_harness,
-            prior_allocations=submission.agent_team.roles[role_name],
+    new_roles: dict[str, list[AgentAllocation]] = {}
+    for role_name in snapshot.role_keys:
+        prior = submission.agent_team.roles[role_name]
+        raw_spec = form.role_specs_raw.get(role_name, "")
+        unchanged_zero_role = bool(
+            prior
+            and all(allocation.quota == 0 for allocation in prior)
+            and raw_spec.strip()
+            == format_allocation_spec(prior, default_harness=snapshot.default_harness)
         )
-        for role_name in snapshot.role_keys
-    }
+        if unchanged_zero_role:
+            new_roles[role_name] = list(prior)
+        else:
+            new_roles[role_name] = parse_role_allocations_spec(
+                raw_spec,
+                default_harness=snapshot.default_harness,
+                prior_allocations=prior,
+                session_directory=snapshot.session_directory,
+            )
     updated_constraints = submission.constraints.model_copy(
         update={
             "time_budget": new_time,
@@ -488,11 +500,13 @@ def persist_budget_modal_revision(
     resume_after: bool,
     pause_diag: PauseDiagnostic | None,
 ) -> TaskRevision:
-    """Sync usage, publish `parsed.updated_submission`, update `workflow.json`, and manage recovery helpers.
+    """Sync usage, atomically merge/publish `parsed.updated_submission`, and update sidecars.
 
     Commit flow:
         load fresh Task & richer usage --> sync_task_store_usage
-        --> publish_task(allow_clear_stop=True) --> update workflow.json fields
+        --> publish_task(allow_clear_stop=True, expected_revision_number=..., merge_on_concurrent=...)
+            [under .task-revision.lock: preserve external goal/stop/cadence updates or raise on field conflict]
+        --> update workflow.json fields against merged roles/auto-resume
         --> [pause_after_changed] update operator_pause.json against fresh combined spend
         --> [local storage] spawn/stop detached host guardian or quota-resume watcher
     """
@@ -500,10 +514,32 @@ def persist_budget_modal_revision(
     fresh_task = Task(session_dir, auto_start_clock=False)
     fresh_usage = collect_richer_session_usage(session_dir)
     sync_task_store_usage(fresh_task, fresh_usage)
-    revision = fresh_task.publish_task(parsed.updated_submission, allow_clear_stop=True)
+    expected_rev = (
+        snapshot.latest_revision.revision_number if snapshot.latest_revision is not None else None
+    )
+    revision = fresh_task.publish_task(
+        parsed.updated_submission,
+        allow_clear_stop=True,
+        expected_revision_number=expected_rev,
+        merge_on_concurrent=(
+            (lambda current: _merge_concurrent_budget_revision(current, parsed, snapshot))
+            if expected_rev is not None
+            else None
+        ),
+    )
+    merged_auto_resume = bool(revision.task_submission.constraints.auto_resume_on_quota_reset)
+    record_updates: dict[str, object] = {
+        **parsed.record_updates,
+        "auto_resume_on_quota_reset": merged_auto_resume,
+        **resolve_migrated_entry_harness_updates(
+            revision.task_submission.agent_team.roles,
+            default_harness=snapshot.default_harness,
+            is_running=(workflow_state == WorkflowState.RUNNING),
+        ),
+    }
     WorkflowRunner.update_session_record_fields(
         session_dir,
-        parsed.record_updates,
+        record_updates,
         output_dir=snapshot.output_dir,
     )
     if parsed.pause_after_changed:
@@ -529,7 +565,7 @@ def persist_budget_modal_revision(
                 preserve_triggered=(not resume_after),
             )
     if snapshot.owns_local_storage:
-        if bool(parsed.updated_submission.constraints.auto_resume_on_quota_reset):
+        if merged_auto_resume:
             if workflow_state == WorkflowState.RUNNING:
                 spawn_detached_host_guardian(session_dir.name, session_dir)
             elif not resume_after and pause_diag is not None and pause_diag.kind == "quota":
@@ -537,6 +573,85 @@ def persist_budget_modal_revision(
         else:
             stop_detached_recovery_helpers(session_dir)
     return revision
+
+
+def _merge_concurrent_budget_revision(
+    current: TaskRevision,
+    parsed: ParsedBudgetRevision,
+    snapshot: BudgetSessionSnapshot,
+) -> TaskSubmission:
+    """Three-way merge modal-only edits onto a concurrently published `TaskRevision` or raise on conflict."""
+    if snapshot.latest_revision is None:
+        return parsed.updated_submission
+    base_sub = snapshot.latest_revision.task_submission
+    local_sub = parsed.updated_submission
+    cur_sub = current.task_submission
+
+    conflicts: list[str] = []
+    constraint_updates: dict[str, object] = {}
+
+    for field_name in ("time_budget", "cost_budget", "token_budget"):
+        base_val = getattr(base_sub.constraints, field_name)
+        local_val = getattr(local_sub.constraints, field_name)
+        cur_val = getattr(cur_sub.constraints, field_name)
+        if local_val != base_val:
+            if cur_val in (base_val, local_val):
+                constraint_updates[field_name] = local_val
+            else:
+                conflicts.append(field_name)
+
+    base_auto = bool(snapshot.initial_auto_resume_on_quota)
+    local_auto = bool(local_sub.constraints.auto_resume_on_quota_reset)
+    cur_auto = cur_sub.constraints.auto_resume_on_quota_reset
+    if local_auto != base_auto:
+        if cur_auto is None or bool(cur_auto) == base_auto or bool(cur_auto) == local_auto:
+            constraint_updates["auto_resume_on_quota_reset"] = local_auto
+        else:
+            conflicts.append("auto_resume_on_quota_reset")
+
+    base_hb = base_sub.constraints.normalized_harness_budgets()
+    local_hb = local_sub.constraints.normalized_harness_budgets()
+    cur_hb = cur_sub.constraints.normalized_harness_budgets()
+    if local_hb != base_hb:
+        if cur_hb in (base_hb, local_hb):
+            constraint_updates["harness_budgets"] = local_sub.constraints.harness_budgets
+        else:
+            conflicts.append("harness_budgets")
+
+    merged_roles: dict[str, list[AgentAllocation]] = {
+        role_name: list(allocs) for role_name, allocs in cur_sub.agent_team.roles.items()
+    }
+    roles_changed = False
+    for role_name in snapshot.role_keys:
+        base_allocs = base_sub.agent_team.roles[role_name]
+        local_allocs = local_sub.agent_team.roles[role_name]
+        cur_allocs = cur_sub.agent_team.roles.get(role_name)
+        if local_allocs != base_allocs:
+            if cur_allocs in (base_allocs, local_allocs):
+                merged_roles[role_name] = list(local_allocs)
+                roles_changed = True
+            else:
+                conflicts.append(f"role:{role_name}")
+
+    if conflicts:
+        joined = ", ".join(conflicts)
+        base_rev = snapshot.latest_revision.revision_number
+        if snapshot.is_zh:
+            raise ValueError(
+                f"并发修订冲突：打开弹窗期间外部已发布第 {current.revision_number} 版"
+                f"（原第 {base_rev} 版）并修改了 {joined}，请关闭并重开弹窗刷新后再保存。"
+            )
+        raise ValueError(
+            f"Concurrent revision conflict: revision advanced from r{base_rev} to "
+            f"r{current.revision_number} and modified {joined}. Close and reopen the modal to retry."
+        )
+
+    updates: dict[str, object] = {}
+    if constraint_updates:
+        updates["constraints"] = cur_sub.constraints.model_copy(update=constraint_updates)
+    if roles_changed:
+        updates["agent_team"] = cur_sub.agent_team.model_copy(update={"roles": merged_roles})
+    return cur_sub.model_copy(update=updates) if updates else cur_sub
 
 
 def _read_workflow_record(session_directory: Path) -> dict[str, object]:
