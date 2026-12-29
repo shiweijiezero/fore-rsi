@@ -300,13 +300,23 @@ def write_latest_rsi_review_ledger(
     """Persist `shared/latest_rsi_review.md` recording explicitly stated principles and raw evidence."""
     review_file = (workflow.shared_directory / "latest_rsi_review.md").resolve()
     review_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    next_check_label = (
+        str(review.next_check_after_seconds)
+        if review.next_check_after_seconds is not None
+        else f"auto ({workflow.checkpoint.next_check_after_seconds})"
+    )
+    wake_events_label = (
+        str(review.wake_after_inner_events)
+        if review.wake_after_inner_events is not None
+        else "auto"
+    )
     lines = [
         "# Latest Outer Supervisor Primary-Evidence & Principle Review",
         "",
         f"- Active inner session: `{workflow.checkpoint.active_inner_session or 'none'}`",
         f"- Requires workflow change: `{review.requires_workflow_change}`",
         f"- Ready to settle candidate or finish: `{review.ready_to_settle_candidate_or_finish}`",
-        f"- Next wave schedule: `next_check_after_seconds={review.next_check_after_seconds}`, `wake_after_inner_events={review.wake_after_inner_events}`",
+        f"- Next wave schedule: `next_check_after_seconds={next_check_label}`, `wake_after_inner_events={wake_events_label}`",
         "",
         "## Re-Read Governing Principles & Verified Raw Evidence",
         review.reanchored_principles_and_raw_evidence

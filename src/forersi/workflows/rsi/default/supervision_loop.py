@@ -76,6 +76,7 @@ from .inner_telemetry import (
     read_inner_full_evaluation_summary,
     read_inner_graduation_bytes,
     read_inner_kick_counts,
+    read_inner_stagnation_watermarks,
     read_settled_non_baseline_count,
     recover_first_lap_switch_on_inner_fault,
     revert_inner_workflow_if_active,
@@ -399,8 +400,8 @@ async def run_supervision_subflow(
             )
             if has_pending_overlay_observation:
                 desired_verif = (
-                    explicit_verif_horizon
-                    or configured_check_sec
+                    configured_check_sec
+                    or explicit_verif_horizon
                     or outer_pacing.outer_verification_horizon_seconds
                 )
                 normal_horizon_sec: float | None = float(
@@ -935,6 +936,10 @@ async def run_supervision_subflow(
                 workflow.checkpoint.last_reviewed_graduation_bytes = read_inner_graduation_bytes(
                     inner_dir
                 )
+                (
+                    workflow.checkpoint.last_stagnation_settled_count,
+                    workflow.checkpoint.last_self_retire_escalation_watermark,
+                ) = await asyncio.to_thread(read_inner_stagnation_watermarks, inner_dir)
                 last_reviewed_kicks = read_inner_kick_counts(inner_dir)
                 last_reviewed_overlay_settled = (
                     await asyncio.to_thread(
@@ -954,7 +959,12 @@ async def run_supervision_subflow(
                 ):
                     _clear_settled_or_baseline_active_candidate(workflow, supervisor)
                     workflow.checkpoint.supervisor_review_number = next_review_num
-                    workflow.checkpoint.next_check_after_seconds = review.next_check_after_seconds
+                    if review.next_check_after_seconds is not None:
+                        workflow.checkpoint.next_check_after_seconds = (
+                            review.next_check_after_seconds
+                        )
+                    elif workflow.checkpoint.first_lap_hypothesis is None:
+                        workflow.checkpoint.next_check_after_seconds = 1800
                     workflow.checkpoint.wake_after_inner_events = review.wake_after_inner_events
                     _mark_review_sleep_boundary(workflow)
                     feedback = None
@@ -1092,7 +1102,6 @@ async def run_supervision_subflow(
 
         if is_diagnose_cycle:
             workflow.checkpoint.supervisor_review_number = next_review_num
-        workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
         workflow.checkpoint.wake_after_inner_events = decision.wake_after_inner_events
         if decision.first_lap_hypothesis is not None:
             workflow.checkpoint.first_lap_hypothesis = decision.first_lap_hypothesis
@@ -1105,18 +1114,19 @@ async def run_supervision_subflow(
         if decision.observing_candidate_id is not None:
             workflow.checkpoint.observing_candidate_id = decision.observing_candidate_id
         active_hyp = workflow.checkpoint.first_lap_hypothesis
-        if active_hyp is not None and decision.action == "observe":
+        if decision.next_check_after_seconds is not None:
+            workflow.checkpoint.next_check_after_seconds = decision.next_check_after_seconds
+        elif active_hyp is not None and decision.action == "observe":
             effective_horizon = (
                 active_hyp.verification_horizon_sec
                 if active_hyp.verification_horizon_sec is not None
                 else derive_inner_verification_horizon_seconds(workflow, inner_dir)
             )
             if effective_horizon is not None:
-                workflow.checkpoint.next_check_after_seconds = min(
-                    workflow.checkpoint.next_check_after_seconds,
-                    effective_horizon,
-                )
-        elif decision.action == "retire_candidate":
+                workflow.checkpoint.next_check_after_seconds = effective_horizon
+        elif workflow.checkpoint.next_check_after_seconds <= 0:
+            workflow.checkpoint.next_check_after_seconds = 1800
+        if decision.action == "retire_candidate":
             workflow.checkpoint.first_lap_hypothesis = None
             last_reviewed_overlay_settled = 0
             if decision.observing_candidate_id is None:
@@ -1126,6 +1136,10 @@ async def run_supervision_subflow(
             workflow.checkpoint.last_reviewed_graduation_bytes,
             read_inner_graduation_bytes(inner_dir),
         )
+        (
+            workflow.checkpoint.last_stagnation_settled_count,
+            workflow.checkpoint.last_self_retire_escalation_watermark,
+        ) = await asyncio.to_thread(read_inner_stagnation_watermarks, inner_dir)
         if decision.action == "observe":
             _clear_settled_or_baseline_active_candidate(workflow, supervisor)
             if active_hyp is not None:

@@ -73,7 +73,7 @@ from .candidate_overlay import (
     validate_candidate_workflow_directory,
     write_latest_rsi_review_ledger,
 )
-from .checkpoint import DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
+from .checkpoint import MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
 from .inner_bootstrap import (
     stage_managed_inner_session_files,
     validate_and_snapshot_inner_submission,
@@ -181,9 +181,9 @@ class EvidenceAndDynamicsReview(BaseModel):
     is_structural_change: bool = False
     target_bottleneck_summary: str | None = None
     superseded_rules_or_shims_to_delete: list[str] = Field(default_factory=list)
-    next_check_after_seconds: int = Field(default=1800, ge=10)
-    wake_after_inner_events: int = Field(
-        default=DEFAULT_OUTER_WAKE_EVENTS,
+    next_check_after_seconds: int | None = Field(default=None, ge=10)
+    wake_after_inner_events: int | None = Field(
+        default=None,
         ge=MIN_OUTER_WAKE_EVENTS,
     )
 
@@ -200,9 +200,9 @@ class SupervisionTurnDecision(BaseModel):
     changed_files: list[str] = Field(default_factory=list)
     verification_commands: list[str] = Field(default_factory=list)
     inspected_candidate_modules: list[str] = Field(default_factory=list)
-    next_check_after_seconds: int = Field(default=1800, ge=10)
-    wake_after_inner_events: int = Field(
-        default=DEFAULT_OUTER_WAKE_EVENTS,
+    next_check_after_seconds: int | None = Field(default=None, ge=10)
+    wake_after_inner_events: int | None = Field(
+        default=None,
         ge=MIN_OUTER_WAKE_EVENTS,
     )
     first_lap_hypothesis: FirstLapHypothesis | None = None
@@ -546,14 +546,6 @@ class SupervisorAgent(BaseAgent):
     ) -> dict[str, object]:
         """Submit Step-1 primary inner-evidence diagnosis (settles pure wave observation in 1 step when `requires_workflow_change=False`)."""
         self.require_tool_submission("submit_evidence_and_dynamics_review")
-        effective_next_check = (
-            1800 if next_check_after_seconds is None else next_check_after_seconds
-        )
-        effective_wake_events = (
-            self.workflow.default_outer_wave_events()
-            if wake_after_inner_events is None
-            else wake_after_inner_events
-        )
         try:
             review = EvidenceAndDynamicsReview(
                 inspected_files=inspected_files or [],
@@ -571,8 +563,8 @@ class SupervisorAgent(BaseAgent):
                 is_structural_change=is_structural_change,
                 target_bottleneck_summary=target_bottleneck_summary,
                 superseded_rules_or_shims_to_delete=superseded_rules_or_shims_to_delete or [],
-                next_check_after_seconds=effective_next_check,
-                wake_after_inner_events=effective_wake_events,
+                next_check_after_seconds=next_check_after_seconds,
+                wake_after_inner_events=wake_after_inner_events,
             )
         except ValidationError as error:
             raise ToolError(str(error)) from error
@@ -862,7 +854,7 @@ class SupervisorAgent(BaseAgent):
         confirmed_stop_condition: str | None = None,
         finalize_session: bool = False,
         continue_immediately: bool = False,
-        next_check_after_seconds: int = 1800,
+        next_check_after_seconds: int | None = None,
         wake_after_inner_events: int | None = None,
         first_lap_hypothesis: FirstLapHypothesis | None = None,
     ) -> dict[str, object]:
@@ -870,11 +862,6 @@ class SupervisorAgent(BaseAgent):
         self.require_tool_submission("submit_supervision_turn")
         if self.workflow.exploration_pool.is_empty():
             raise ToolError("Register `#0` via `create_workflow_candidate` before submitting.")
-        effective_wake_events = (
-            self.workflow.default_outer_wave_events()
-            if wake_after_inner_events is None
-            else wake_after_inner_events
-        )
         try:
             decision = SupervisionTurnDecision(
                 action=action,
@@ -893,7 +880,7 @@ class SupervisorAgent(BaseAgent):
                 finalize_session=finalize_session,
                 continue_immediately=continue_immediately,
                 next_check_after_seconds=next_check_after_seconds,
-                wake_after_inner_events=effective_wake_events,
+                wake_after_inner_events=wake_after_inner_events,
                 first_lap_hypothesis=first_lap_hypothesis,
             )
         except ValidationError as error:

@@ -91,6 +91,7 @@ __all__ = [
     "read_inner_full_evaluation_summary",
     "read_inner_graduation_bytes",
     "read_inner_kick_counts",
+    "read_inner_stagnation_watermarks",
     "read_settled_non_baseline_count",
     "recover_first_lap_switch_on_inner_fault",
     "revert_inner_workflow_if_active",
@@ -113,6 +114,8 @@ _STRUCTURAL_COOLDOWN_BYPASS_PREFIXES: tuple[str, ...] = (
     "inner_landmark_gap_stagnation",
     "inner_frontier_stagnation",
     "inner_local_self_retire_stagnation",
+)
+_SESSION_MONITOR_STAGNATION_PREFIXES: tuple[str, ...] = (
     "frontier_stall_streak",
     "external_reference_lag_streak",
     "local_self_retire_without_promotion_streak",
@@ -799,6 +802,49 @@ def read_inner_kick_counts(inner_dir: Path | None) -> dict[str, int]:
     return dict(read_kick_respawn_counts(wf_runtime))
 
 
+def _compute_effective_local_retire_streak(
+    items: Sequence[Any],
+    *,
+    active_explorer_slots: int,
+) -> int:
+    """Return the active local/zero-hardware self-retire escalation streak, or `0` below threshold."""
+    slots = max(1, int(active_explorer_slots))
+    self_retire_streak = measure_self_retire_escalation(items, active_explorer_slots=slots)
+    zero_hw_streak = count_trailing_zero_hardware_retirements(items)
+    zero_hw_threshold = max(MIN_OUTER_WAKE_EVENTS, slots)
+    return max(
+        self_retire_streak,
+        zero_hw_streak if zero_hw_streak >= zero_hw_threshold else 0,
+    )
+
+
+def read_inner_stagnation_watermarks(inner_dir: Path | None) -> tuple[int, int]:
+    """Read `(hardware_settled_non_baseline_count, effective_local_retire_streak)` for `inner_dir`."""
+    if (
+        inner_dir is None
+        or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
+    ):
+        return 0, 0
+    with suppress(OSError, sqlite3.Error, ValueError):
+        items = ExplorationPool(inner_dir, read_only=True).list()
+        settled_count = sum(
+            1
+            for item in items
+            if item.exploration_id != BASELINE_ID
+            and item.reused_from is None
+            and item.status in ("mature", "retired", "rejected")
+            and not is_unprobed_draft_retirement(item)
+            and not is_zero_hardware_local_retirement(item)
+        )
+        inner_slots = max(1, read_active_explorer_slot_count(inner_dir))
+        local_streak = _compute_effective_local_retire_streak(
+            items,
+            active_explorer_slots=inner_slots,
+        )
+        return settled_count, local_streak
+    return 0, 0
+
+
 def read_settled_non_baseline_count(inner_dir: Path | None) -> int:
     """Return the count of substantive settled (`mature`, `retired`, `rejected`) non-`#0` nodes in `inner_dir`."""
     if (
@@ -922,7 +968,12 @@ def evaluate_inner_process_imbalance_wakeups(
     off_node_pct = float(metrics.get("off_node_spend_share_pct") or 0.0)
     hw_idle_pct = float(metrics.get("eval_hardware_idle_pct") or 0.0)
     recent_window_s = float(metrics.get("recent_window_seconds") or 0.0)
-    recent_hw_idle_pct = float(metrics.get("recent_eval_hardware_idle_pct") or hw_idle_pct)
+    raw_recent_hw_idle = metrics.get("recent_eval_hardware_idle_pct")
+    recent_hw_idle_pct = (
+        float(raw_recent_hw_idle)
+        if raw_recent_hw_idle is not None and not isinstance(raw_recent_hw_idle, bool)
+        else hw_idle_pct
+    )
     recent_settled = int(metrics.get("recent_settled_nodes") or 0)
     recent_hw_settled = int(metrics.get("recent_hardware_settled_nodes") or 0)
     recent_zd_nodes = int(metrics.get("recent_zero_diff_retired_nodes") or 0)
@@ -1052,21 +1103,31 @@ def filter_macro_outer_wake_reasons(
         for member, count in current_kicks.items()
     )
 
-    current_settled = read_settled_non_baseline_count(inner_dir)
+    current_settled, effective_local_streak = read_inner_stagnation_watermarks(inner_dir)
     wave_target = workflow.default_outer_wave_events(inner_dir)
     active_hyp = workflow.checkpoint.first_lap_hypothesis
     observing_overlay = bool(active_hyp is not None or workflow.checkpoint.observing_candidate_id)
+    first_lap_unsettled = bool(
+        active_hyp is not None and not has_settled_node_on_active_overlay(inner_dir, active_hyp)
+    )
 
     for reason in raw_reasons:
         bare = reason.split("] ", 1)[-1] if reason.startswith("[") and "] " in reason else reason
         if bare == "baseline_settled":
+            continue
+        if bare.startswith(_SESSION_MONITOR_STAGNATION_PREFIXES):
+            # Route all SessionMonitor stagnation signals through the unified wave/watermark gate below.
             continue
         if bare == "inner_upstream_graduation_updated":
             if not in_outer_cooldown and not observing_overlay:
                 macro.append(reason)
             continue
         if bare.startswith("inner_kick_respawn_published"):
-            if (kick_delta_since_review >= 2 or repeated_member_kick) and not in_outer_cooldown:
+            if (
+                not first_lap_unsettled
+                and not in_outer_cooldown
+                and (kick_delta_since_review >= 2 or repeated_member_kick)
+            ):
                 macro.append(f"repeated_inner_kick_respawns(delta=+{kick_delta_since_review})")
             continue
         if bare.startswith("overlay_progress_advanced"):
@@ -1074,20 +1135,27 @@ def filter_macro_outer_wake_reasons(
                 macro.append(reason)
             continue
         if bare.startswith("inner_progress_advanced"):
-            if (
-                not in_outer_cooldown
-                and active_hyp is not None
-                and has_settled_node_on_active_overlay(inner_dir, active_hyp)
-            ):
+            if not in_outer_cooldown and active_hyp is not None and not first_lap_unsettled:
                 macro.append(reason)
                 continue
-            if current_settled - pre_sleep_settled >= wave_target and not in_outer_cooldown:
+            if (
+                not first_lap_unsettled
+                and not in_outer_cooldown
+                and current_settled - pre_sleep_settled >= wave_target
+            ):
                 macro.append(reason)
             continue
         if bare == "inner_watchdog_intervention_published":
             continue
         if (
+            first_lap_unsettled
+            and bare != "scheduled_check_window"
+            and not _is_immediate_outer_wake_reason(reason)
+        ):
+            continue
+        if (
             in_outer_cooldown
+            and bare != "scheduled_check_window"
             and not _is_immediate_outer_wake_reason(reason)
             and (observing_overlay or not _is_structural_cooldown_bypass_reason(reason))
         ):
@@ -1108,36 +1176,25 @@ def filter_macro_outer_wake_reasons(
     next_self_retire_watermark = last_self_retire_escalation_watermark
     # Structural stagnation and self-retire streaks carry their own wave/watermark deduplication:
     # bypass routine cooldown on baseline `#0` so ongoing waste never sleeps unreviewed, while
-    # still giving a newly deployed `.workflow-switch` candidate its first cooldown lap to settle.
-    allow_structural_stagnation = (not in_outer_cooldown) or (not observing_overlay)
+    # protecting a newly deployed `.workflow-switch` candidate until its first post-switch node
+    # settles (or the verification horizon expires).
+    allow_structural_stagnation = not first_lap_unsettled and (
+        (not in_outer_cooldown) or (not observing_overlay)
+    )
     stagnation_due = (
         allow_structural_stagnation
         and current_settled >= last_stagnation_settled_count + stagnation_wave_step
     )
     if allow_structural_stagnation and inner_dir is not None:
-        db_file = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-        if db_file.is_file():
-            with suppress(OSError, sqlite3.Error, ValueError):
-                inner_items = ExplorationPool(inner_dir, read_only=True).list()
-                inner_slots = max(1, read_active_explorer_slot_count(inner_dir))
-                self_retire_streak = measure_self_retire_escalation(
-                    inner_items,
-                    active_explorer_slots=inner_slots,
-                )
-                zero_hw_streak = count_trailing_zero_hardware_retirements(inner_items)
-                zero_hw_threshold = max(MIN_OUTER_WAKE_EVENTS, inner_slots)
-                effective_local_streak = max(
-                    self_retire_streak,
-                    zero_hw_streak if zero_hw_streak >= zero_hw_threshold else 0,
-                )
-                if effective_local_streak == 0:
-                    next_self_retire_watermark = 0
-                elif (
-                    next_self_retire_watermark == 0
-                    or effective_local_streak >= next_self_retire_watermark + max(2, inner_slots)
-                ):
-                    next_self_retire_watermark = effective_local_streak
-                    stagnation_due = True
+        inner_slots = max(1, read_active_explorer_slot_count(inner_dir))
+        if effective_local_streak == 0:
+            next_self_retire_watermark = 0
+        elif (
+            next_self_retire_watermark == 0
+            or effective_local_streak >= next_self_retire_watermark + max(2, inner_slots)
+        ):
+            next_self_retire_watermark = effective_local_streak
+            stagnation_due = True
     if stagnation_due and (stagnation := detect_inner_frontier_or_gap_stagnation(inner_dir)):
         next_stagnation_count = current_settled
         if stagnation not in macro:
