@@ -83,6 +83,9 @@ from .staging import (
 __all__ = ["KnowledgeWorkflowBase"]
 
 _CONTEXT_RESET_PROMPT_RATIO = 0.30
+_UNREAD_MAIL_WAKE_REASONS: frozenset[str] = frozenset(
+    {"team_message_received", "watchdog_queued_steer"}
+)
 
 
 class KnowledgeWorkflowBase[
@@ -719,6 +722,46 @@ class KnowledgeWorkflowBase[
             )
             self.consume_pending_feedback_blocks(consumed_feedback)
 
+    def has_unread_lead_mail(self, agent: BaseAgent | None = None) -> bool:
+        """Return whether unread teammate mail or queued Watchdog steers await the lead seat."""
+        if agent is not None and agent.pending_inbox():
+            return True
+        lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        if lead_group is None:
+            return False
+        if any(bool(msgs) for msgs in lead_group.saved_inboxes.values()):
+            return True
+        return any(
+            bool(member.pending_inbox())
+            for member in lead_group.members_of_role(self.lead_role_cls)
+        )
+
+    def has_pending_steering_or_mail(self, agent: BaseAgent | None = None) -> bool:
+        """Return whether unconsumed steering feedback, unread lead mail, or mail/steer wakes remain."""
+        return (
+            bool((self.checkpoint.pending_feedback or "").strip())
+            or any(
+                reason in _UNREAD_MAIL_WAKE_REASONS
+                for reason in self.checkpoint.pending_wake_reasons
+            )
+            or self.has_unread_lead_mail(agent)
+        )
+
+    def reconcile_settled_wake_reasons(self) -> None:
+        """Clear served wake reasons while preserving unconsumed steering and unread mail wakes."""
+        retained: list[str] = []
+        if (self.checkpoint.pending_feedback or "").strip() and (
+            "operator_steering" in self.checkpoint.pending_wake_reasons
+        ):
+            retained.append("operator_steering")
+        if self.has_unread_lead_mail():
+            for reason in self.checkpoint.pending_wake_reasons:
+                if reason in _UNREAD_MAIL_WAKE_REASONS and reason not in retained:
+                    retained.append(reason)
+            if not any(reason in _UNREAD_MAIL_WAKE_REASONS for reason in retained):
+                retained.append("team_message_received")
+        self.checkpoint.pending_wake_reasons = retained
+
     def _context_reset_reason(
         self,
         agent: BaseAgent,
@@ -762,9 +805,10 @@ class KnowledgeWorkflowBase[
             `True` when a reset occurred (otherwise `False`).
         Failure invariants:
             Never resets while `staging_state.json` is active (`drafting` / `pending_review` /
-            rework), while `pending_feedback` or `team_message_received` is queued, or while the
-            workflow is stopping; transient runtime errors defer reset to the next clean boundary
-            without failing an already-settled publication turn.
+            rework), while `pending_feedback`, unread lead mail (`pending_inbox()` /
+            `saved_inboxes`), or `team_message_received` / `watchdog_queued_steer` is pending, or
+            while the workflow is stopping; transient runtime errors defer reset to the next clean
+            boundary without failing an already-settled publication turn.
         """
         if (
             agent is None
@@ -786,11 +830,7 @@ class KnowledgeWorkflowBase[
                     self.checkpoint.last_context_reset_turn = self.checkpoint.curation_turn_number
             return False
 
-        if (
-            bool((self.checkpoint.pending_feedback or "").strip())
-            or "team_message_received" in self.checkpoint.pending_wake_reasons
-            or bool(self.checkpoint.pending_cycle_state)
-        ):
+        if self.has_pending_steering_or_mail(agent) or bool(self.checkpoint.pending_cycle_state):
             return False
         if await asyncio.to_thread(self.staging.read_state) is not None:
             return False

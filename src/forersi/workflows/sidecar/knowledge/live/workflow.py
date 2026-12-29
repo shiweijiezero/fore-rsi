@@ -167,7 +167,7 @@ class SidecarKnowledgeLiveWorkflow(
     ) -> None:
         """Persist `processed_node_ids`, `scouted_trigger_signatures`, and consumed focuses."""
         async with self.mutate_checkpoint():
-            self.checkpoint.pending_wake_reasons.clear()
+            self.reconcile_settled_wake_reasons()
             seen_nodes = set(self.checkpoint.processed_node_ids)
             if approved:
                 for nid in batch_node_ids:
@@ -266,8 +266,6 @@ class SidecarKnowledgeLiveWorkflow(
 
             # Stage: resume any precheck-validated `staging_state.json` (`status="pending_review"`)
             # under capped exponential backoff before scheduling new authoring turns.
-            steering_feedback = (self.checkpoint.pending_feedback or "").strip()
-            wake_reasons_key = tuple(self.checkpoint.pending_wake_reasons)
             staged_state = await asyncio.to_thread(self.staging.read_state)
             if staged_state is not None and staged_state.status == "pending_review":
                 saw_target_stopped = False
@@ -334,9 +332,7 @@ class SidecarKnowledgeLiveWorkflow(
                 target_dir if target_dir.is_dir() else self.session_directory
             )
             interval = cadence.knowledge_curation_interval
-            has_steering = bool(
-                steering_feedback or "team_message_received" in wake_reasons_key
-            )
+            has_steering = self.has_pending_steering_or_mail()
             has_pending_draft = bool(
                 staged_state is not None and staged_state.status == "drafting"
             )
@@ -424,7 +420,12 @@ class SidecarKnowledgeLiveWorkflow(
                     continue
                 consecutive_faults = 0
                 last_unapproved_batch = () if outcome.approved else unprocessed_key
-                if outcome.approved or scout_plan.should_scout or not target_live:
+                if (
+                    outcome.approved
+                    or scout_plan.should_scout
+                    or not target_live
+                    or self.has_pending_steering_or_mail()
+                ):
                     continue
             if not target_live:
                 if saw_target_stopped:
