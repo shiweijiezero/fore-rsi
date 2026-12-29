@@ -426,7 +426,6 @@ class ExplorerBlindCheckRunner:
                 "note(s) to clean up in child nodes branching from it: "
                 + "; ".join(followup_notes)
             )
-            slot.feedback = followup_notice
             live_agent = slot.agent
             if (
                 live_agent is not None
@@ -442,6 +441,25 @@ class ExplorerBlindCheckRunner:
                         coalesce_key="checker_followup",
                         recipient=live_agent.get_full_name(),
                     )
+            elif not wf.shutting_down and not wf.storage_abandoned:
+                saved_short = driver.resolve_slot_seat_name(
+                    slot.slot_index,
+                    slot.saved_agent_name,
+                )
+                slot.saved_agent_name = saved_short
+                exp_group = wf.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
+                exp_group.stash_saved_inbox(
+                    saved_short,
+                    [
+                        {
+                            "sender": checker_name,
+                            "message": followup_notice,
+                            "coalesce_key": "checker_followup",
+                            "recipient": f"{EXPLORERS_WORKGROUP_NAME}/{saved_short}",
+                        }
+                    ],
+                )
+                wf.save_checkpoint()
         EXPLORER_STATE_GRAPH.validate_transition(ExplorerStep.BLIND_CHECK, next_step)
         slot.state = next_step
         driver.wake_all()

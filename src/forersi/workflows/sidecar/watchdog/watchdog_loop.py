@@ -75,6 +75,7 @@ from .tools import (
 from .wakeup_monitor import (
     WATCHDOG_CAUSAL_RESET_FILENAME,
     cap_watchdog_checkin_horizon,
+    compute_idle_empty_hardware_grace_seconds,
     derive_watchdog_checkin_horizon_seconds,
     wait_for_watchdog_anomaly,
 )
@@ -595,6 +596,12 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 pulses=post_pulses,
                 items=post_items,
             )
+            post_pacing = await asyncio.to_thread(
+                resolve_session_proportional_pacing,
+                target_dir,
+                active_seconds=float(metrics_now.get("elapsed_seconds") or 0.0) or None,
+                companion_session_directory=inner_target_dir,
+            )
             idle_empty_q_s = int(metrics_now.get("idle_hardware_empty_queue_seconds") or 0)
             total_u = int(metrics_now.get("experiment_resource_units") or 0)
             free_u = int(metrics_now.get("free_experiment_units") or 0)
@@ -606,23 +613,23 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     for it in post_items
                 )
             )
-            workflow.checkpoint.seen_idle_empty_hw_watermark = (
-                idle_empty_q_s
-                if (
-                    baseline_settled_post
-                    and total_u > 0
-                    and free_u >= total_u
-                    and non_def_q == 0
-                    and idle_empty_q_s > 0
+            hardware_all_idle_empty_queue = (
+                baseline_settled_post and total_u > 0 and free_u >= total_u and non_def_q == 0
+            )
+            if not hardware_all_idle_empty_queue:
+                workflow.checkpoint.seen_idle_empty_hw_watermark = 0
+            else:
+                idle_grace_s, _ = compute_idle_empty_hardware_grace_seconds(
+                    metrics_now,
+                    post_pacing,
                 )
-                else 0
-            )
-            post_pacing = await asyncio.to_thread(
-                resolve_session_proportional_pacing,
-                target_dir,
-                active_seconds=float(metrics_now.get("elapsed_seconds") or 0.0) or None,
-                companion_session_directory=inner_target_dir,
-            )
+                prior_wm = workflow.checkpoint.seen_idle_empty_hw_watermark
+                if idle_empty_q_s >= idle_grace_s or (
+                    prior_wm > 0 and idle_empty_q_s >= prior_wm
+                ):
+                    workflow.checkpoint.seen_idle_empty_hw_watermark = idle_empty_q_s
+                else:
+                    workflow.checkpoint.seen_idle_empty_hw_watermark = 0
             if decision.next_check_after_seconds is not None:
                 raw_horizon: int | None = (
                     max(

@@ -1116,11 +1116,12 @@ class BaseAgent:
         timeout_seconds: float,
         soft_wrapup_sent: bool,
     ) -> Path | None:
-        """Persist optional diagnostic context in a worker thread when a turn hits wall-clock timeout.
+        """Persist a per-event diagnostic file in a worker thread when a turn hits wall-clock timeout.
 
-        Must remain thread-safe and avoid touching event-loop primitives directly; return the
-        persisted diagnostic path (if any) so `on_turn_timeout_diagnostic_recorded` can run
-        event-loop notifications safely back on the main loop thread.
+        Must remain thread-safe and avoid updating shared latest pointers or touching event-loop
+        primitives directly; return the persisted diagnostic path (if any) so
+        `on_turn_timeout_diagnostic_recorded` publishes shared pointers and runs event-loop
+        notifications only after confirming the step did not commit at the boundary.
         """
         _ = step, elapsed_seconds, timeout_seconds, soft_wrapup_sent
         return None
@@ -1133,7 +1134,7 @@ class BaseAgent:
         timeout_seconds: float,
         diagnostic_path: Path | None,
     ) -> None:
-        """Event-loop callback invoked immediately after `record_turn_timeout_diagnostic` succeeds."""
+        """Event-loop callback invoked after `record_turn_timeout_diagnostic` confirms a real timeout."""
         _ = step, elapsed_seconds, timeout_seconds, diagnostic_path
 
     async def wait_for_settle(self, *, timeout_seconds: float | None = None) -> None:

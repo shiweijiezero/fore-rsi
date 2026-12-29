@@ -506,6 +506,8 @@ def format_bounded_inbox_notes(
         trial_text = render_entries(trial_items, omitted_count=trial_omitted)
         if len(trial_text.encode("utf-8")) <= max_bytes:
             kept_indices = trial_indices
+        elif not kept_indices:
+            break
 
     if not oversight_indices or kept_indices:
         for idx in reversed(peer_indices):
