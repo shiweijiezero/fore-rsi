@@ -296,7 +296,7 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
     # ------------------------------------------------------------------
 
     def start_walkthrough_task(self) -> None:
-        """Launch or restart the background Layer-2 single-turn cognitive walkthrough."""
+        """Launch or restart the background Layer-2 cognitive walkthrough."""
         if self.cognitive_task is not None and not self.cognitive_task.done():
             return
         self.phase = "running"

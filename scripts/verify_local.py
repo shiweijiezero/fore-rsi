@@ -797,21 +797,25 @@ uv sync --frozen --no-install-project --quiet
 
 
 def escape_rsync_literal_pattern(rel_path: str) -> str:
-    """Escape rsync wildcard metacharacters and anchor `rel_path` to the transfer root."""
+    """Anchor `rel_path` to the transfer root and escape wildcards only when rsync enables `\\` escapes."""
     anchored = rel_path.lstrip("/")
-    escaped = (
-        anchored.replace("\\", "\\\\")
-        .replace("*", "\\*")
-        .replace("?", "\\?")
-        .replace("[", "\\[")
-    )
-    return f"/{escaped}"
+    if any(ch in anchored for ch in ("*", "?", "[")):
+        escaped = (
+            anchored.replace("\\", "\\\\")
+            .replace("*", "\\*")
+            .replace("?", "\\?")
+            .replace("[", "\\[")
+        )
+        return f"/{escaped}"
+    return f"/{anchored}"
 
 
 def collect_git_ignored_rsync_excludes(repository_root: Path) -> list[str] | None:
     """Return root-anchored rsync exclude patterns honoring root/nested `.gitignore`, `.git/info/exclude`, and `core.excludesFile`."""
-    if not (repository_root / ".git").exists() or shutil.which("git") is None:
+    if not (repository_root / ".git").exists():
         return []
+    if shutil.which("git") is None:
+        return None
     ignored_paths = run_git_nul_paths(
         repository_root,
         "ls-files",

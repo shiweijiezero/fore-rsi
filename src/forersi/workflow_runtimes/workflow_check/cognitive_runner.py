@@ -303,13 +303,13 @@ def build_source_walkthrough_prompt(
             (
                 "## Required Output Structure\n\n"
                 "1. Start immediately with the three-row Markdown gate table:\n\n"
-                "| Pillar | Verdict | Primary Source Evidence & Consequence (`path.py:line`) |\n"
+                "| Pillar | Verdict | Primary Source Evidence & Consequence (`path:line`) |\n"
                 "| --- | --- | --- |\n"
                 "| Pillar 1 (Goal & Deliverable Integrity) | READY / RISK / BLOCKED | ... |\n"
                 "| Pillar 2 (Concurrency, Pacing & Runtime Liveness) | READY / RISK / BLOCKED | ... |\n"
                 "| Pillar 3 (Context, Handoff & Tool Contract Hygiene) | READY / RISK / BLOCKED | ... |\n\n"
                 "2. `## Lifecycle Trace Ledger`: concise causal findings for Stages 1-5 citing exact "
-                "`path.py:line` read from the mount.\n"
+                "`path:line` read from the mount.\n"
                 "3. `## Actionable Code Fixes` (whenever any pillar is `RISK` or `BLOCKED`)."
             ),
             "---\n\n" + bundle.navigation_index_markdown.strip(),
