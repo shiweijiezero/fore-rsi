@@ -304,12 +304,15 @@ def _card_key_for_rel_path(rel_posix: str) -> str | None:
 
 
 _PARTIAL_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
-_PARTIAL_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_PARTIAL_INLINE_CODE_SPLIT_RE = re.compile(r"(`[^`\n]+`)")
-_PARTIAL_MARKDOWN_LINK_RE = re.compile(r"(!?)\[([^\[\]\n]*)\]\(([^()\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
+_PARTIAL_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _PARTIAL_INLINE_REL_LINK_RE = re.compile(
-    r"^`((?:\.\./[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*)"
-    r"|(?:\./[a-z0-9][a-z0-9-]*/[A-Za-z0-9_./-]+))`$"
+    r"`((?:\.\./[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*)"
+    r"|(?:\./[a-z0-9][a-z0-9-]*/[A-Za-z0-9_./-]+))`"
+)
+_PARTIAL_LINK_OR_CODE_RE = re.compile(
+    r"(?P<md>(?P<bang>!?)\[(?P<label>(?:`[^`\n]+`|[^\[\]`\n])*)\]"
+    r"\((?P<target>[^()\s]+)(?:\s+[\"'][^\"']*[\"'])?\))"
+    r"|(?P<code>`[^`\n]+`)"
 )
 _PARTIAL_INLINE_CITATION_RE = re.compile(r"(?<![!A-Za-z0-9_`])\[(\d+(?:\s*,\s*\d+)*)\](?!\s*[\(:])")
 _PARTIAL_RELATED_HEADINGS: frozenset[str] = frozenset({"Related Work", "相关工作与知识关联"})
@@ -341,26 +344,106 @@ def _resolve_deferred_rel_target(
         return None
     is_dir = path_part.endswith("/")
     card_dir = posixpath.dirname(card_rel)
-    normalized = posixpath.normpath(posixpath.join(card_dir, path_part)).lstrip("./")
-    if not normalized or normalized == "." or normalized.startswith(("..", "/")):
+    norm = posixpath.normpath(posixpath.join(card_dir, path_part))
+    if norm in ("", ".") or norm.startswith(("..", "/")):
         return None
     if is_dir:
-        return f"{normalized}/" if normalized in deferred_dirs else None
-    return normalized if normalized in deferred_relpaths else None
+        return f"{norm}/" if norm in deferred_dirs else None
+    return norm if norm in deferred_relpaths else None
 
 
-def _replace_deferred_md_links_in_segment(
-    segment: str,
+def _split_line_html_comments(body: str, in_comment: bool) -> tuple[list[tuple[str, bool]], bool]:
+    """Split `body` into `(chunk, is_comment)` spans tracking `<!-- ... -->` across lines."""
+    chunks: list[tuple[str, bool]] = []
+    pos = 0
+    total_len = len(body)
+    while pos < total_len:
+        if in_comment:
+            close_idx = body.find("-->", pos)
+            if close_idx < 0:
+                chunks.append((body[pos:], True))
+                return chunks, True
+            end = close_idx + 3
+            chunks.append((body[pos:end], True))
+            pos = end
+            in_comment = False
+        else:
+            open_idx = body.find("<!--", pos)
+            if open_idx < 0:
+                chunks.append((body[pos:], False))
+                return chunks, False
+            if open_idx > pos:
+                chunks.append((body[pos:open_idx], False))
+            close_idx = body.find("-->", open_idx + 4)
+            if close_idx < 0:
+                chunks.append((body[open_idx:], True))
+                return chunks, True
+            end = close_idx + 3
+            chunks.append((body[open_idx:end], True))
+            pos = end
+    return chunks, in_comment
+
+
+def _rewrite_deferred_inline_rel_codes(
+    text: str,
     *,
     card_rel: str,
     deferred_relpaths: set[str],
     deferred_dirs: set[str],
     line_deferred: list[str],
-) -> str:
-    """Delink Markdown links inside `segment` whose target lies in `deferred_relpaths`/`deferred_dirs`."""
+) -> tuple[str, bool]:
+    """Rewrite backticked `../`/`./` deferred paths inside `text`, returning `(rewritten, had_surviving_rel)`."""
+    had_surviving_rel = False
+
+    def _replace_code(match: re.Match[str]) -> str:
+        nonlocal had_surviving_rel
+        matched_def = _resolve_deferred_rel_target(
+            card_rel,
+            match.group(1),
+            deferred_relpaths=deferred_relpaths,
+            deferred_dirs=deferred_dirs,
+        )
+        if matched_def is None:
+            had_surviving_rel = True
+            return match.group(0)
+        line_deferred.append(matched_def)
+        return f"`{matched_def}`"
+
+    return _PARTIAL_INLINE_REL_LINK_RE.sub(_replace_code, text), had_surviving_rel
+
+
+def _sanitize_deferred_links_in_chunk(
+    chunk: str,
+    *,
+    card_rel: str,
+    deferred_relpaths: set[str],
+    deferred_dirs: set[str],
+    line_deferred: list[str],
+) -> tuple[str, bool]:
+    """Single-pass scan protecting inline code while delinking deferred Markdown and backticked rel links."""
+    has_surviving_link = False
 
     def _replace(match: re.Match[str]) -> str:
-        bang, label, target = match.group(1), match.group(2), match.group(3)
+        nonlocal has_surviving_link
+        if match.group("code") is not None:
+            code_token = match.group("code")
+            m_rel = _PARTIAL_INLINE_REL_LINK_RE.fullmatch(code_token)
+            if m_rel is not None:
+                matched_def = _resolve_deferred_rel_target(
+                    card_rel,
+                    m_rel.group(1),
+                    deferred_relpaths=deferred_relpaths,
+                    deferred_dirs=deferred_dirs,
+                )
+                if matched_def is not None:
+                    line_deferred.append(matched_def)
+                    return f"`{matched_def}`"
+                has_surviving_link = True
+            return code_token
+
+        bang = match.group("bang") or ""
+        label = match.group("label") or ""
+        target = match.group("target") or ""
         matched_def = _resolve_deferred_rel_target(
             card_rel,
             target,
@@ -368,14 +451,34 @@ def _replace_deferred_md_links_in_segment(
             deferred_dirs=deferred_dirs,
         )
         if matched_def is None:
-            return match.group(0)
+            has_surviving_link = True
+            rewritten_label, _ = _rewrite_deferred_inline_rel_codes(
+                label,
+                card_rel=card_rel,
+                deferred_relpaths=deferred_relpaths,
+                deferred_dirs=deferred_dirs,
+                line_deferred=line_deferred,
+            )
+            if rewritten_label == label:
+                return match.group(0)
+            return match.group(0).replace(f"[{label}](", f"[{rewritten_label}](", 1)
+
         line_deferred.append(matched_def)
-        clean_label = label.strip()
+        rewritten_label, label_has_surviving_rel = _rewrite_deferred_inline_rel_codes(
+            label,
+            card_rel=card_rel,
+            deferred_relpaths=deferred_relpaths,
+            deferred_dirs=deferred_dirs,
+            line_deferred=line_deferred,
+        )
+        if label_has_surviving_rel:
+            has_surviving_link = True
+        clean_label = rewritten_label.strip()
         if bang:
             return clean_label
         return clean_label or matched_def
 
-    return _PARTIAL_MARKDOWN_LINK_RE.sub(_replace, segment)
+    return _PARTIAL_LINK_OR_CODE_RE.sub(_replace, chunk), has_surviving_link
 
 
 def _strip_deferred_cross_links_from_card(
@@ -392,6 +495,7 @@ def _strip_deferred_cross_links_from_card(
     """
     lines = markdown_text.splitlines(keepends=True)
     out_lines: list[str] = []
+    visible_lines: list[str] = []
     stripped_targets: list[str] = []
     section8_line_indices: list[int] = []
     section8_removable_bullets: set[int] = set()
@@ -401,110 +505,91 @@ def _strip_deferred_cross_links_from_card(
     current_h2 = ""
 
     for idx, raw_line in enumerate(lines):
-        line_ending = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
+        line_ending = (
+            "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
+        )
         body = raw_line[: len(raw_line) - len(line_ending)] if line_ending else raw_line
-        stripped = body.strip()
-
-        if in_html_comment:
-            if "-->" in body:
-                in_html_comment = False
-            out_lines.append(raw_line)
-            continue
-
-        fence_match = _PARTIAL_FENCE_RE.match(stripped)
-        if fence_match is not None:
-            marker = fence_match.group(1)
-            if active_fence is None:
-                active_fence = marker[0] * len(marker)
-            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
-                active_fence = None
-            out_lines.append(raw_line)
-            if current_h2 in _PARTIAL_RELATED_HEADINGS:
-                section8_line_indices.append(idx)
-            continue
 
         if active_fence is not None:
+            stripped = body.strip()
+            fence_match = _PARTIAL_FENCE_RE.match(stripped)
+            if (
+                fence_match is not None
+                and stripped.startswith(active_fence[0])
+                and len(fence_match.group(1)) >= len(active_fence)
+            ):
+                active_fence = None
             out_lines.append(raw_line)
+            visible_lines.append(body)
             if current_h2 in _PARTIAL_RELATED_HEADINGS:
                 section8_line_indices.append(idx)
             continue
 
-        if body.startswith("## ") and not body.startswith("### "):
-            current_h2 = body[3:].strip()
+        chunks, in_html_comment = _split_line_html_comments(body, in_html_comment)
+        visible_body = "".join(chunk for chunk, is_c in chunks if not is_c)
+        visible_stripped = visible_body.strip()
+
+        fence_match = _PARTIAL_FENCE_RE.match(visible_stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            active_fence = marker[0] * len(marker)
             out_lines.append(raw_line)
+            visible_lines.append(visible_body)
+            if current_h2 in _PARTIAL_RELATED_HEADINGS:
+                section8_line_indices.append(idx)
+            continue
+
+        if visible_body.startswith("## ") and not visible_body.startswith("### "):
+            current_h2 = visible_body[3:].strip()
+            out_lines.append(raw_line)
+            visible_lines.append(visible_body)
             continue
 
         if current_h2 in _PARTIAL_RELATED_HEADINGS:
             section8_line_indices.append(idx)
 
-        if "<!--" in body:
-            after_open = body.split("<!--", 1)[1]
-            if "-->" not in after_open:
-                in_html_comment = True
-                out_lines.append(raw_line)
-                continue
-
         line_deferred: list[str] = []
-        html_parts = re.split(r"(<!--.*?-->)", body)
-        rebuilt_html_parts: list[str] = []
-        non_code_parts: list[str] = []
-        has_inline_rel_after = False
-        for html_idx, html_part in enumerate(html_parts):
-            if html_idx % 2 == 1:
-                rebuilt_html_parts.append(html_part)
+        rebuilt_chunks: list[str] = []
+        sanitized_visible_parts: list[str] = []
+        has_surviving_link = False
+        for chunk, is_comment in chunks:
+            if is_comment:
+                rebuilt_chunks.append(chunk)
                 continue
-            segments = _PARTIAL_INLINE_CODE_SPLIT_RE.split(html_part)
-            rebuilt_segments: list[str] = []
-            for seg_idx, segment in enumerate(segments):
-                if seg_idx % 2 == 1:
-                    m_rel = _PARTIAL_INLINE_REL_LINK_RE.fullmatch(segment)
-                    if m_rel is not None:
-                        matched_def = _resolve_deferred_rel_target(
-                            card_rel,
-                            m_rel.group(1),
-                            deferred_relpaths=deferred_relpaths,
-                            deferred_dirs=deferred_dirs,
-                        )
-                        if matched_def is not None:
-                            line_deferred.append(matched_def)
-                            rebuilt_segments.append(f"`{matched_def}`")
-                            continue
-                        has_inline_rel_after = True
-                    rebuilt_segments.append(segment)
-                else:
-                    replaced = _replace_deferred_md_links_in_segment(
-                        segment,
-                        card_rel=card_rel,
-                        deferred_relpaths=deferred_relpaths,
-                        deferred_dirs=deferred_dirs,
-                        line_deferred=line_deferred,
-                    )
-                    rebuilt_segments.append(replaced)
-                    non_code_parts.append(replaced)
-            rebuilt_html_parts.append("".join(rebuilt_segments))
+            sanitized_chunk, chunk_has_link = _sanitize_deferred_links_in_chunk(
+                chunk,
+                card_rel=card_rel,
+                deferred_relpaths=deferred_relpaths,
+                deferred_dirs=deferred_dirs,
+                line_deferred=line_deferred,
+            )
+            if chunk_has_link:
+                has_surviving_link = True
+            rebuilt_chunks.append(sanitized_chunk)
+            sanitized_visible_parts.append(sanitized_chunk)
 
         if not line_deferred:
             out_lines.append(raw_line)
+            visible_lines.append(visible_body)
             continue
 
         for target_rel in line_deferred:
             if target_rel not in stripped_targets:
                 stripped_targets.append(target_rel)
 
-        sanitized_body = "".join(rebuilt_html_parts)
+        sanitized_body = "".join(rebuilt_chunks)
+        sanitized_visible = "".join(sanitized_visible_parts)
         out_lines.append(sanitized_body + line_ending)
+        visible_lines.append(sanitized_visible)
 
         # In Section 8 (`Related Work` / `相关工作与知识关联`), mark standalone top-level bullets
         # whose sole reference was the deferred card (no remaining links, no inline `[k]` citations,
         # and no indented continuation lines) for clean removal if other Section 8 content survives.
-        if current_h2 in _PARTIAL_RELATED_HEADINGS and re.match(r"^[-*]\s+", body):
+        if current_h2 in _PARTIAL_RELATED_HEADINGS and re.match(r"^[-*]\s+", visible_body):
             has_indented_child = (idx + 1) < len(lines) and lines[idx + 1].startswith(("  ", "\t"))
-            non_code_after = "".join(non_code_parts)
-            has_remaining_link = bool(
-                _PARTIAL_MARKDOWN_LINK_RE.search(non_code_after) or has_inline_rel_after
-            )
-            has_citation = bool(_PARTIAL_INLINE_CITATION_RE.search(non_code_after))
-            if not has_indented_child and not has_remaining_link and not has_citation:
+            unmasked_visible = _PARTIAL_INLINE_CODE_RE.sub(" ", sanitized_visible)
+            has_citation = bool(_PARTIAL_INLINE_CITATION_RE.search(unmasked_visible))
+            if not has_indented_child and not has_surviving_link and not has_citation:
                 section8_removable_bullets.add(idx)
 
     if section8_removable_bullets:
@@ -512,7 +597,7 @@ def _strip_deferred_cross_links_from_card(
             idx
             for idx in section8_line_indices
             if idx not in section8_removable_bullets
-            and (cleaned := _PARTIAL_HTML_COMMENT_RE.sub("", out_lines[idx]).strip())
+            and (cleaned := visible_lines[idx].strip())
             and not cleaned.startswith(">")
         ]
         if remaining_substantive:
