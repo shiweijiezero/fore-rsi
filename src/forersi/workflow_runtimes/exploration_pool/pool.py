@@ -92,12 +92,13 @@ type _DatabaseFileIdentity = tuple[
 ]
 
 _MAX_SHARED_RO_POOL_SNAPSHOTS = 64
+_MAX_SHARED_RO_GENERATIONS = 512
 _SHARED_RO_SNAPSHOT_LOCK = threading.Lock()
 _SHARED_RO_SNAPSHOT_CACHE: OrderedDict[
     Path,
     tuple[DatabaseCommitToken, tuple[ExplorationItem, ...], SessionProgress],
 ] = OrderedDict()
-_SHARED_RO_SNAPSHOT_GENERATIONS: dict[Path, int] = {}
+_SHARED_RO_SNAPSHOT_GENERATIONS: OrderedDict[Path, int] = OrderedDict()
 
 
 def _shared_ro_snapshot_generation(database_path: Path) -> int:
@@ -139,13 +140,31 @@ def _store_shared_ro_snapshot(
         return True
 
 
-def _evict_shared_ro_snapshot(database_path: Path) -> None:
-    """Invalidate any cached read-only snapshot for `database_path` and advance its generation."""
+def _evict_shared_ro_snapshot(
+    database_path: Path,
+    *,
+    only_if_cached: bool = False,
+) -> None:
+    """Invalidate any cached read-only snapshot for `database_path` and advance its generation.
+
+    When `only_if_cached` is True (used for absent or 0-byte DB probes), leaves
+    `_SHARED_RO_SNAPSHOT_GENERATIONS` untouched if `database_path` was not cached so repeated
+    cold-start polls on nonexistent databases never grow or bump the generation table.
+    """
     with _SHARED_RO_SNAPSHOT_LOCK:
-        _SHARED_RO_SNAPSHOT_CACHE.pop(database_path, None)
+        was_cached = _SHARED_RO_SNAPSHOT_CACHE.pop(database_path, None) is not None
+        if only_if_cached and not was_cached:
+            return
         _SHARED_RO_SNAPSHOT_GENERATIONS[database_path] = (
             _SHARED_RO_SNAPSHOT_GENERATIONS.get(database_path, 0) + 1
         )
+        _SHARED_RO_SNAPSHOT_GENERATIONS.move_to_end(database_path)
+        if len(_SHARED_RO_SNAPSHOT_GENERATIONS) > _MAX_SHARED_RO_GENERATIONS:
+            for candidate in list(_SHARED_RO_SNAPSHOT_GENERATIONS):
+                if len(_SHARED_RO_SNAPSHOT_GENERATIONS) <= _MAX_SHARED_RO_GENERATIONS:
+                    break
+                if candidate not in _SHARED_RO_SNAPSHOT_CACHE:
+                    _SHARED_RO_SNAPSHOT_GENERATIONS.pop(candidate, None)
 
 
 class PoolChangeMonitor:
@@ -207,7 +226,9 @@ class PoolChangeMonitor:
                     self._close_connection_locked()
                     changed = self._had_database or self._dirty_retry
                     if changed:
-                        self._pool._invalidate_snapshot_cache()
+                        self._pool._invalidate_snapshot_cache(
+                            only_if_cached=not self._had_database
+                        )
                     self._had_database = False
                     self._last_commit_token = None
                     self._dirty_retry = False
@@ -426,7 +447,19 @@ class ExplorationPool:
             pre_gen = _shared_ro_snapshot_generation(self.database_path)
             token = database_commit_token(self.database_path)
             if token is None and not self.database_path.exists():
-                self._invalidate_snapshot_cache()
+                self._invalidate_snapshot_cache(only_if_cached=True)
+                self.cached_all_items = ()
+                self.cached_items_by_id = {}
+                self._cached_session_progress = SessionProgress()
+                return [], SessionProgress()
+            if (
+                self.read_only
+                and token is not None
+                and token.db_size == 0
+                and token.wal_size == 0
+            ):
+                # Concurrent writer created a 0-byte `lineage.sqlite3` before committing `initialize_schema`.
+                self._invalidate_snapshot_cache(only_if_cached=True)
                 self.cached_all_items = ()
                 self.cached_items_by_id = {}
                 self._cached_session_progress = SessionProgress()
@@ -460,16 +493,9 @@ class ExplorationPool:
                 with self.connection() as database, database:
                     database.execute("BEGIN")
                     validate_exploration_schema(database)
-                    if (
-                        token is not None
-                        and token == self.cached_token
-                        and self._cached_snapshot_generation == pre_gen
-                    ):
-                        items_tuple = self.cached_all_items
-                    else:
-                        items_tuple = tuple(
-                            read_items(database, session_directory=self.directory.parent)
-                        )
+                    items_tuple = tuple(
+                        read_items(database, session_directory=self.directory.parent)
+                    )
                     row = database.execute("SELECT * FROM session_progress").fetchone()
                     slots = (
                         None
@@ -483,7 +509,7 @@ class ExplorationPool:
                     )
                     post_token = database_commit_token(self.database_path)
             except FileNotFoundError:
-                self._invalidate_snapshot_cache()
+                self._invalidate_snapshot_cache(only_if_cached=True)
                 self.cached_all_items = ()
                 self.cached_items_by_id = {}
                 self._cached_session_progress = SessionProgress()
@@ -1724,7 +1750,7 @@ class ExplorationPool:
             with logger.catch(message="Exploration committed but update notification failed"):
                 self.on_update()
 
-    def _invalidate_snapshot_cache(self) -> None:
+    def _invalidate_snapshot_cache(self, *, only_if_cached: bool = False) -> None:
         """Drop in-memory snapshot caches so the next read queries SQLite directly."""
         with self.cache_lock:
             self.cached_token = None
@@ -1733,14 +1759,14 @@ class ExplorationPool:
             self.cached_catalog = None
             self.cached_catalog_landmarks = None
             self.progress_field_cache.clear()
-            _evict_shared_ro_snapshot(self.database_path)
+            _evict_shared_ro_snapshot(self.database_path, only_if_cached=only_if_cached)
 
     def refresh_snapshot_cache(self, *, require_db: bool) -> tuple[ExplorationItem, ...]:
         """Refresh `cached_all_items` and `cached_items_by_id` when the SQLite/WAL commit token changes."""
         pre_gen = _shared_ro_snapshot_generation(self.database_path)
         token = database_commit_token(self.database_path)
         if token is None and not self.database_path.exists():
-            self._invalidate_snapshot_cache()
+            self._invalidate_snapshot_cache(only_if_cached=True)
             self.cached_all_items = ()
             self.cached_items_by_id = {}
             self._cached_session_progress = SessionProgress()
@@ -1756,6 +1782,7 @@ class ExplorationPool:
                 }
                 self.cached_catalog = None
                 self.cached_catalog_landmarks = None
+                self._cached_progress_token = None
                 if _shared_ro_snapshot_generation(self.database_path) == re_gen:
                     self.cached_token = database_commit_token(self.database_path)
                     self._cached_snapshot_generation = re_gen
@@ -1772,7 +1799,7 @@ class ExplorationPool:
             and token.wal_size == 0
         ):
             # Concurrent writer created a 0-byte `lineage.sqlite3` before committing `initialize_schema`.
-            self._invalidate_snapshot_cache()
+            self._invalidate_snapshot_cache(only_if_cached=True)
             self.cached_all_items = ()
             self.cached_items_by_id = {}
             self._cached_session_progress = SessionProgress()
@@ -1810,6 +1837,7 @@ class ExplorationPool:
         }
         self.cached_catalog = None
         self.cached_catalog_landmarks = None
+        self._cached_progress_token = None
         if post_token == token and _shared_ro_snapshot_generation(self.database_path) == pre_gen:
             self.cached_token = post_token
             self._cached_snapshot_generation = pre_gen

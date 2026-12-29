@@ -103,11 +103,25 @@ __all__ = [
 
 
 @dataclass(slots=True)
+class _InnerPollState:
+    """Last confirmed pool/usage state cached for one managed inner session."""
+
+    usage_mono: float = 0.0
+    pool_token: DatabaseCommitToken | None = None
+    states_sig: tuple[int, int] | None = None
+    usage: SessionUsageSummary = field(default_factory=SessionUsageSummary)
+    items: tuple[ExplorationItem, ...] = ()
+    blocker: str = ""
+
+
+@dataclass(slots=True)
 class _WatchdogPollCache:
-    """Per-sleep-window cache avoiding redundant usage, telemetry, disk, and streak rescans."""
+    """Per-sleep-window cache retaining the last confirmed snapshots and throttled telemetry."""
 
     last_pool_token: DatabaseCommitToken | None = None
     last_states_sig: tuple[int, int] | None = None
+    items: tuple[ExplorationItem, ...] = ()
+    blocker: str = ""
     usage: SessionUsageSummary = field(default_factory=SessionUsageSummary)
     last_usage_mono: float = 0.0
     q_metrics: dict[str, int | float | str] | None = None
@@ -117,10 +131,7 @@ class _WatchdogPollCache:
     last_disk_mono: float = 0.0
     last_streak_key: tuple[object, ...] | None = None
     last_inner_streak_key: tuple[object, ...] | None = None
-    inner_usage: dict[
-        Path,
-        tuple[float, DatabaseCommitToken | None, tuple[int, int] | None, SessionUsageSummary],
-    ] = field(default_factory=dict)
+    inner_states: dict[Path, _InnerPollState] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,9 +139,77 @@ class _PoolSnapshotRead:
     """Result of one commit-token-checked read-only pool snapshot attempt."""
 
     token: DatabaseCommitToken | None = None
-    items: list[ExplorationItem] = field(default_factory=list)
+    items: tuple[ExplorationItem, ...] = ()
     progress: SessionProgress = field(default_factory=SessionProgress)
     read_ok: bool = True
+    write_race: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _InitialPollSeed:
+    """Initial baseline snapshot gathered on a worker thread before entering the poll loop."""
+
+    pool_read: _PoolSnapshotRead
+    states_sig: tuple[int, int] | None
+    usage: SessionUsageSummary
+    pulses: tuple[MemberInFlightPulse, ...]
+    inner_dir: Path | None
+    inner_pool_read: _PoolSnapshotRead | None
+    inner_states_sig: tuple[int, int] | None
+    inner_usage: SessionUsageSummary | None
+    inner_pulses: tuple[MemberInFlightPulse, ...]
+    reset_origins: frozenset[str]
+    seeded_mono: float
+
+
+@dataclass(frozen=True, slots=True)
+class _TargetPollSnapshot:
+    """Single-tick off-thread snapshot for the monitored target session."""
+
+    pool_read_ok: bool
+    pool_write_race: bool
+    pool_token: DatabaseCommitToken | None
+    states_sig: tuple[int, int] | None
+    state_rows: list[dict[str, object]]
+    items: tuple[ExplorationItem, ...]
+    blocker: str
+    usage: SessionUsageSummary
+    usage_refreshed: bool
+    pulses: tuple[MemberInFlightPulse, ...]
+    inner_dir: Path | None
+    has_causal_reset: bool
+    target_profile_ready: bool
+    experiment_runbook_ready: bool
+    landmarks_sig: tuple[int, int] | None
+    ckpt_sig: tuple[int, int] | None
+    task_dir_sig: tuple[int, int] | None
+    q_metrics: dict[str, int | float | str] | None
+    cost_budget_usd: float | None
+    metrics_refreshed: bool
+    disk_checked: bool
+    poll_mono: float
+
+
+@dataclass(frozen=True, slots=True)
+class _InnerPollSnapshot:
+    """Single-tick off-thread snapshot for a Layer-2 managed inner session."""
+
+    wd_state: str
+    live: bool
+    pool_read_ok: bool
+    pool_write_race: bool
+    pool_token: DatabaseCommitToken | None
+    states_sig: tuple[int, int] | None
+    landmarks_sig: tuple[int, int] | None
+    ckpt_sig: tuple[int, int] | None
+    task_dir_sig: tuple[int, int] | None
+    items: tuple[ExplorationItem, ...]
+    blocker: str
+    pulses: tuple[MemberInFlightPulse, ...]
+    idle_units: tuple[int, int]
+    usage: SessionUsageSummary | None
+    usage_refreshed: bool
+    poll_mono: float
 
 
 def _read_session_pool_snapshot(
@@ -138,7 +217,7 @@ def _read_session_pool_snapshot(
     *,
     attached_pool: ExplorationPool | None = None,
 ) -> _PoolSnapshotRead:
-    """Read `(commit_token, items, progress, read_ok)` via the commit-token-cached read-only pool path."""
+    """Read `(token, items, progress, read_ok, write_race)` via the commit-token-cached read-only pool path."""
     db_path = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
     token = database_commit_token(db_path)
     if token is None:
@@ -153,13 +232,21 @@ def _read_session_pool_snapshot(
     except (OSError, ValueError, sqlite3.Error):
         return _PoolSnapshotRead(token=None, read_ok=False)
     post_token = database_commit_token(db_path)
-    if post_token is None:
-        return _PoolSnapshotRead(token=None, items=items, progress=progress, read_ok=True)
+    items_tuple = tuple(items)
+    if post_token is None or post_token != token:
+        return _PoolSnapshotRead(
+            token=None,
+            items=items_tuple,
+            progress=progress,
+            read_ok=True,
+            write_race=True,
+        )
     return _PoolSnapshotRead(
-        token=post_token if post_token == token else None,
-        items=items,
+        token=post_token,
+        items=items_tuple,
         progress=progress,
         read_ok=True,
+        write_race=False,
     )
 
 
@@ -193,15 +280,8 @@ async def wait_for_watchdog_anomaly(
         else None
     )
 
-    def _seed_initial_state() -> tuple[
-        DatabaseCommitToken | None,
-        tuple[int, int] | None,
-        SessionUsageSummary,
-        tuple[MemberInFlightPulse, ...],
-        Path | None,
-        tuple[MemberInFlightPulse, ...],
-        frozenset[str],
-    ]:
+    def _seed_initial_state() -> _InitialPollSeed:
+        seeded_mono = time.monotonic()
         init_pool = _read_session_pool_snapshot(target_dir, attached_pool=parent_pool)
         init_states_sig = stat_sig(
             target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
@@ -217,9 +297,15 @@ async def wait_for_watchdog_anomaly(
             usage_summary=init_usage,
         )
         init_inner_dir = workflow.resolve_managed_inner_session_dir(target_dir)
+        init_inner_pool: _PoolSnapshotRead | None = None
+        init_inner_states_sig: tuple[int, int] | None = None
+        init_inner_usage: SessionUsageSummary | None = None
         init_inner_pulses: tuple[MemberInFlightPulse, ...] = ()
         if init_inner_dir is not None:
             init_inner_pool = _read_session_pool_snapshot(init_inner_dir)
+            init_inner_states_sig = stat_sig(
+                init_inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+            )
             init_inner_payload = load_agent_states_payload(init_inner_dir)
             init_inner_rows = read_agent_state_rows(init_inner_dir)
             init_inner_usage = collect_session_usage(init_inner_dir, items=init_inner_pool.items)
@@ -235,75 +321,74 @@ async def wait_for_watchdog_anomaly(
             if parent is None
             else frozenset()
         )
-        return (
-            init_pool.token if init_pool.read_ok else None,
-            init_states_sig if init_pool.read_ok else None,
-            init_usage,
-            init_pulses,
-            init_inner_dir,
-            init_inner_pulses,
-            reset_origins,
+        return _InitialPollSeed(
+            pool_read=init_pool,
+            states_sig=init_states_sig,
+            usage=init_usage,
+            pulses=init_pulses,
+            inner_dir=init_inner_dir,
+            inner_pool_read=init_inner_pool,
+            inner_states_sig=init_inner_states_sig,
+            inner_usage=init_inner_usage,
+            inner_pulses=init_inner_pulses,
+            reset_origins=reset_origins,
+            seeded_mono=seeded_mono,
         )
 
-    (
-        init_pool_token,
-        init_states_sig,
-        init_usage,
-        initial_pulses,
-        initial_inner_dir,
-        inner_init_pulses,
-        target_reset_origins,
-    ) = await asyncio.to_thread(_seed_initial_state)
-    pulse_monitor.seed_baseline(session_key, initial_pulses)
+    seed = await asyncio.to_thread(_seed_initial_state)
+    target_reset_origins = seed.reset_origins
+    pulse_monitor.seed_baseline(session_key, seed.pulses)
     seeded_inner_keys: set[str] = set()
     flushed_probe_disproof_ids: set[str] = set()
-    if initial_inner_dir is not None:
-        inner_key = str(initial_inner_dir.resolve())
-        pulse_monitor.seed_baseline(inner_key, inner_init_pulses)
+    init_inner_states: dict[Path, _InnerPollState] = {}
+    if seed.inner_dir is not None:
+        resolved_init_inner = seed.inner_dir.resolve()
+        inner_key = str(resolved_init_inner)
+        pulse_monitor.seed_baseline(inner_key, seed.inner_pulses)
         seeded_inner_keys.add(inner_key)
+        if seed.inner_pool_read is not None and seed.inner_pool_read.read_ok:
+            init_inner_states[resolved_init_inner] = _InnerPollState(
+                usage_mono=seed.seeded_mono,
+                pool_token=(
+                    seed.inner_pool_read.token if not seed.inner_pool_read.write_race else None
+                ),
+                states_sig=seed.inner_states_sig if not seed.inner_pool_read.write_race else None,
+                usage=seed.inner_usage or SessionUsageSummary(),
+                items=seed.inner_pool_read.items,
+                blocker=(seed.inner_pool_read.progress.experiment_blocker or "").strip(),
+            )
 
+    init_pool_stable = seed.pool_read.read_ok and not seed.pool_read.write_race
     poll_cache = _WatchdogPollCache(
-        last_pool_token=init_pool_token,
-        last_states_sig=init_states_sig,
-        usage=init_usage,
-        last_usage_mono=time.monotonic(),
+        last_pool_token=seed.pool_read.token if init_pool_stable else None,
+        last_states_sig=seed.states_sig if init_pool_stable else None,
+        items=seed.pool_read.items if seed.pool_read.read_ok else (),
+        blocker=(
+            (seed.pool_read.progress.experiment_blocker or "").strip()
+            if seed.pool_read.read_ok
+            else ""
+        ),
+        usage=seed.usage,
+        last_usage_mono=seed.seeded_mono,
+        inner_states=init_inner_states,
     )
     woke_by_signal = False
 
-    def _poll_target_snapshot(
-        *,
-        explicit_wake: bool,
-    ) -> tuple[
-        bool,
-        DatabaseCommitToken | None,
-        tuple[int, int] | None,
-        list[dict[str, object]],
-        list[ExplorationItem],
-        str,
-        SessionUsageSummary,
-        bool,
-        tuple[MemberInFlightPulse, ...],
-        Path | None,
-        bool,
-        bool,
-        bool,
-        tuple[int, int] | None,
-        tuple[int, int] | None,
-        tuple[int, int] | None,
-        dict[str, int | float | str] | None,
-        float | None,
-        bool,
-        bool,
-        float,
-    ]:
+    def _poll_target_snapshot(*, explicit_wake: bool) -> _TargetPollSnapshot:
         now_mono = time.monotonic()
         inner_candidate = workflow.resolve_managed_inner_session_dir(target_dir)
         pool_read = _read_session_pool_snapshot(target_dir, attached_pool=parent_pool)
         cur_read_ok = pool_read.read_ok
+        cur_write_race = pool_read.write_race
         cur_token = pool_read.token
-        cur_items = pool_read.items
-        cur_progress = pool_read.progress
-        cur_blocker = (cur_progress.experiment_blocker or "").strip()
+        # Retain the last confirmed snapshot on transient read failures so fake `items=()` never
+        # leaks downstream into `sample_session`, single-slot park buffering, or horizon capping.
+        cur_items = pool_read.items if cur_read_ok else poll_cache.items
+        cur_blocker = (
+            (pool_read.progress.experiment_blocker or "").strip()
+            if cur_read_ok
+            else poll_cache.blocker
+        )
         runtime_dir = target_dir / WorkflowConfig.RUNTIME_DIR_NAME
         cur_states_sig = stat_sig(runtime_dir / "agent_states.json")
         cur_ckpt_sig = stat_sig(
@@ -313,7 +398,9 @@ async def wait_for_watchdog_anomaly(
         cur_states_payload = load_agent_states_payload(target_dir)
         cur_state_rows = read_agent_state_rows(target_dir)
         changed = cur_read_ok and (
-            cur_token != poll_cache.last_pool_token or cur_states_sig != poll_cache.last_states_sig
+            cur_write_race
+            or cur_token != poll_cache.last_pool_token
+            or cur_states_sig != poll_cache.last_states_sig
         )
         need_usage = cur_read_ok and (
             changed
@@ -357,7 +444,6 @@ async def wait_for_watchdog_anomaly(
                 cur_metrics, cur_cost_budget = collect_watchdog_poll_metrics(
                     target_dir,
                     items=cur_items,
-                    progress=cur_progress,
                     states_payload=cur_states_payload,
                     usage=cur_usage,
                     companion_session_directory=inner_candidate,
@@ -372,28 +458,29 @@ async def wait_for_watchdog_anomaly(
             cur_metrics = None
             cur_cost_budget = None
 
-        return (
-            cur_read_ok,
-            cur_token,
-            cur_states_sig,
-            cur_state_rows,
-            cur_items,
-            cur_blocker,
-            cur_usage,
-            need_usage,
-            cur_pulses,
-            inner_candidate,
-            causal_reset_present,
-            profile_ready,
-            runbook_ready,
-            landmarks_sig,
-            cur_ckpt_sig,
-            cur_task_dir_sig,
-            cur_metrics,
-            cur_cost_budget,
-            metrics_refreshed,
-            disk_checked,
-            now_mono,
+        return _TargetPollSnapshot(
+            pool_read_ok=cur_read_ok,
+            pool_write_race=cur_write_race,
+            pool_token=cur_token,
+            states_sig=cur_states_sig,
+            state_rows=cur_state_rows,
+            items=cur_items,
+            blocker=cur_blocker,
+            usage=cur_usage,
+            usage_refreshed=need_usage,
+            pulses=cur_pulses,
+            inner_dir=inner_candidate,
+            has_causal_reset=causal_reset_present,
+            target_profile_ready=profile_ready,
+            experiment_runbook_ready=runbook_ready,
+            landmarks_sig=landmarks_sig,
+            ckpt_sig=cur_ckpt_sig,
+            task_dir_sig=cur_task_dir_sig,
+            q_metrics=cur_metrics,
+            cost_budget_usd=cur_cost_budget,
+            metrics_refreshed=metrics_refreshed,
+            disk_checked=disk_checked,
+            poll_mono=now_mono,
         )
 
     def _poll_inner_snapshot(
@@ -401,22 +488,8 @@ async def wait_for_watchdog_anomaly(
         inner_resolved: Path,
         *,
         explicit_wake: bool,
-    ) -> tuple[
-        str,
-        bool,
-        bool,
-        DatabaseCommitToken | None,
-        tuple[int, int] | None,
-        tuple[int, int] | None,
-        tuple[int, int] | None,
-        tuple[int, int] | None,
-        list[ExplorationItem],
-        str,
-        tuple[MemberInFlightPulse, ...],
-        tuple[int, int],
-        tuple[float, DatabaseCommitToken | None, tuple[int, int] | None, SessionUsageSummary]
-        | None,
-    ]:
+    ) -> _InnerPollSnapshot:
+        now_inner_mono = time.monotonic()
         wd_snap = workflow.target_monitor.snapshot(
             str(inner_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / "sidecar-watchdog")
         )
@@ -425,11 +498,19 @@ async def wait_for_watchdog_anomaly(
         live_snap = workflow.target_monitor.snapshot(str(inner_root))
         live_flag = bool(live_snap and live_snap.state == WorkflowState.RUNNING.value)
 
+        prev_inner = poll_cache.inner_states.get(inner_resolved)
         i_pool = _read_session_pool_snapshot(inner_root)
         i_read_ok = i_pool.read_ok
+        i_write_race = i_pool.write_race
         i_token = i_pool.token
-        i_items = i_pool.items
-        i_blocker = (i_pool.progress.experiment_blocker or "").strip()
+        i_items = (
+            i_pool.items if i_read_ok else (prev_inner.items if prev_inner is not None else ())
+        )
+        i_blocker = (
+            (i_pool.progress.experiment_blocker or "").strip()
+            if i_read_ok
+            else (prev_inner.blocker if prev_inner is not None else "")
+        )
         i_runtime = inner_root / WorkflowConfig.RUNTIME_DIR_NAME
         i_states_sig = stat_sig(i_runtime / "agent_states.json")
         i_ckpt_sig = stat_sig(
@@ -439,25 +520,21 @@ async def wait_for_watchdog_anomaly(
         i_landmarks_sig = stat_sig(inner_root / SHARED_DIR_NAME / "reference_landmarks.json")
         i_pulses: tuple[MemberInFlightPulse, ...] = ()
         i_idle_units: tuple[int, int] = (0, 0)
-        new_inner_usage_entry: (
-            tuple[float, DatabaseCommitToken | None, tuple[int, int] | None, SessionUsageSummary]
-            | None
-        ) = None
+        i_usage: SessionUsageSummary | None = None
+        need_i_usage = False
         if not has_own_wd:
-            now_inner_mono = time.monotonic()
-            prev_inner = poll_cache.inner_usage.get(inner_resolved)
             need_i_usage = i_read_ok and (
                 prev_inner is None
-                or prev_inner[1] != i_token
-                or prev_inner[2] != i_states_sig
+                or i_write_race
+                or prev_inner.pool_token != i_token
+                or prev_inner.states_sig != i_states_sig
                 or explicit_wake
-                or (now_inner_mono - prev_inner[0]) >= _TELEMETRY_REFRESH_SECONDS
+                or (now_inner_mono - prev_inner.usage_mono) >= _TELEMETRY_REFRESH_SECONDS
             )
             if need_i_usage:
                 i_usage = collect_session_usage(inner_root, items=i_items)
-                new_inner_usage_entry = (now_inner_mono, i_token, i_states_sig, i_usage)
             elif prev_inner is not None:
-                i_usage = prev_inner[3]
+                i_usage = prev_inner.usage
             else:
                 i_usage = SessionUsageSummary()
             i_states_payload = load_agent_states_payload(inner_root)
@@ -469,7 +546,7 @@ async def wait_for_watchdog_anomaly(
                 states_payload=i_states_payload,
                 usage_summary=i_usage,
             )
-            if i_read_ok and i_items:
+            if i_items:
                 i_foundation_ready = bool(
                     (inner_root / SHARED_DIR_NAME / "target_profile.md").is_file()
                     or any(
@@ -483,20 +560,23 @@ async def wait_for_watchdog_anomaly(
                     states_payload=i_states_payload,
                     foundation_ready=i_foundation_ready,
                 )
-        return (
-            wd_state,
-            live_flag,
-            i_read_ok,
-            i_token,
-            i_states_sig,
-            i_landmarks_sig,
-            i_ckpt_sig,
-            i_task_dir_sig,
-            i_items,
-            i_blocker,
-            i_pulses,
-            i_idle_units,
-            new_inner_usage_entry,
+        return _InnerPollSnapshot(
+            wd_state=wd_state,
+            live=live_flag,
+            pool_read_ok=i_read_ok,
+            pool_write_race=i_write_race,
+            pool_token=i_token,
+            states_sig=i_states_sig,
+            landmarks_sig=i_landmarks_sig,
+            ckpt_sig=i_ckpt_sig,
+            task_dir_sig=i_task_dir_sig,
+            items=i_items,
+            blocker=i_blocker,
+            pulses=i_pulses,
+            idle_units=i_idle_units,
+            usage=i_usage,
+            usage_refreshed=need_i_usage,
+            poll_mono=now_inner_mono,
         )
 
     while (
@@ -542,40 +622,27 @@ async def wait_for_watchdog_anomaly(
         )
         woke_by_signal = False
 
-        (
-            target_pool_read_ok,
-            target_pool_token,
-            states_sig,
-            state_rows,
-            items,
-            target_blocker,
-            polled_usage,
-            usage_refreshed,
-            pulses,
-            inner_dir,
-            has_causal_reset,
-            target_profile_ready_on_disk,
-            experiment_runbook_ready_on_disk,
-            target_landmarks_sig,
-            target_ckpt_sig,
-            target_task_dir_sig,
-            q_metrics,
-            cost_budget_usd,
-            metrics_refreshed,
-            disk_checked,
-            poll_mono,
-        ) = await asyncio.to_thread(_poll_target_snapshot, explicit_wake=has_explicit_wake)
-        if target_pool_read_ok:
-            poll_cache.last_pool_token = target_pool_token
-            poll_cache.last_states_sig = states_sig
-            poll_cache.usage = polled_usage
-            if usage_refreshed:
-                poll_cache.last_usage_mono = poll_mono
-            if metrics_refreshed and q_metrics is not None:
+        snap = await asyncio.to_thread(_poll_target_snapshot, explicit_wake=has_explicit_wake)
+        state_rows = snap.state_rows
+        items = snap.items
+        pulses = snap.pulses
+        inner_dir = snap.inner_dir
+        q_metrics = snap.q_metrics
+        cost_budget_usd = snap.cost_budget_usd
+        if snap.pool_read_ok:
+            poll_cache.items = snap.items
+            poll_cache.blocker = snap.blocker
+            if not snap.pool_write_race:
+                poll_cache.last_pool_token = snap.pool_token
+                poll_cache.last_states_sig = snap.states_sig
+            poll_cache.usage = snap.usage
+            if snap.usage_refreshed:
+                poll_cache.last_usage_mono = snap.poll_mono
+            if snap.metrics_refreshed and q_metrics is not None:
                 poll_cache.q_metrics = q_metrics
                 poll_cache.cost_budget_usd = cost_budget_usd
-                poll_cache.last_metrics_mono = poll_mono
-                if disk_checked:
+                poll_cache.last_metrics_mono = snap.poll_mono
+                if snap.disk_checked:
                     raw_fg = q_metrics.get("disk_free_gib")
                     poll_cache.disk_status = (
                         float(raw_fg)
@@ -583,7 +650,7 @@ async def wait_for_watchdog_anomaly(
                         else -1.0,
                         str(q_metrics.get("disk_waterline") or "ok"),
                     )
-                    poll_cache.last_disk_mono = poll_mono
+                    poll_cache.last_disk_mono = snap.poll_mono
             elif q_metrics is None:
                 poll_cache.q_metrics = None
                 poll_cache.cost_budget_usd = None
@@ -649,7 +716,7 @@ async def wait_for_watchdog_anomaly(
             r in ("operator_steering", "coordinator_followup_direction") for r in reasons
         ):
             reasons.append("operator_steering")
-        if has_causal_reset:
+        if snap.has_causal_reset:
             reasons.append("outer_rsi_causal_watchdog_reset")
 
         exempt_roles = resolve_edit_exempt_target_roles(
@@ -689,7 +756,7 @@ async def wait_for_watchdog_anomaly(
                 }
             )
         target_foundation_ready = bool(
-            baseline_settled_now or ckpt.seen_target_profile_ready or target_profile_ready_on_disk
+            baseline_settled_now or ckpt.seen_target_profile_ready or snap.target_profile_ready
         )
         reasons.extend(
             pulse_monitor.evaluate_wakeup_signals(
@@ -802,11 +869,11 @@ async def wait_for_watchdog_anomaly(
                     ckpt.seen_low_disk_free_gib_watermark = None
 
         # Stage: Cold-start foundation milestones coalesced into `#0` settlement.
-        if not ckpt.seen_target_profile_ready and target_profile_ready_on_disk:
+        if not ckpt.seen_target_profile_ready and snap.target_profile_ready:
             ckpt.seen_target_profile_ready = True
             if "cold_start_target_profile_ready" not in ckpt.deferred_wake_reasons:
                 ckpt.deferred_wake_reasons.append("cold_start_target_profile_ready")
-        if not ckpt.seen_experiment_runbook_ready and experiment_runbook_ready_on_disk:
+        if not ckpt.seen_experiment_runbook_ready and snap.experiment_runbook_ready:
             ckpt.seen_experiment_runbook_ready = True
             if "cold_start_experiment_runbook_ready" not in ckpt.deferred_wake_reasons:
                 ckpt.deferred_wake_reasons.append("cold_start_experiment_runbook_ready")
@@ -888,30 +955,31 @@ async def wait_for_watchdog_anomaly(
                 newly_settled_candidates = []
 
         allow_routine_streaks = not in_quiet_window or ckpt.horizon_mode == "tight"
-        if target_pool_read_ok:
+        if snap.pool_read_ok:
             streak_key = (
-                target_pool_token,
-                target_blocker,
+                snap.pool_token,
+                snap.blocker,
                 allow_routine_streaks,
                 stall_threshold,
                 inner_dir is None,
-                target_landmarks_sig,
-                target_ckpt_sig,
-                target_task_dir_sig,
-                states_sig,
+                snap.landmarks_sig,
+                snap.ckpt_sig,
+                snap.task_dir_sig,
+                snap.states_sig,
             )
-            if streak_key != poll_cache.last_streak_key:
+            if snap.pool_write_race or streak_key != poll_cache.last_streak_key:
                 target_streaks = (
                     await asyncio.to_thread(compute_pool_anomaly_streaks, target_dir, items)
                     if items and allow_routine_streaks
                     else None
                 )
-                poll_cache.last_streak_key = streak_key
+                if not snap.pool_write_race:
+                    poll_cache.last_streak_key = streak_key
                 reasons.extend(
                     ckpt.evaluate_pool_anomaly_streaks(
                         target_dir,
                         items,
-                        blocker=target_blocker,
+                        blocker=snap.blocker,
                         stall_step=stall_threshold,
                         base_stall_floor=stall_threshold,
                         check_closed_door=(inner_dir is None),
@@ -925,92 +993,94 @@ async def wait_for_watchdog_anomaly(
         inner_has_own_watchdog = False
         if inner_dir is not None:
             resolved_inner = inner_dir.resolve()
-            (
-                inner_wd_state,
-                inner_live,
-                inner_pool_read_ok,
-                inner_pool_token,
-                inner_states_sig,
-                inner_landmarks_sig,
-                inner_ckpt_sig,
-                inner_task_dir_sig,
-                inner_items,
-                inner_blocker,
-                inner_pulses,
-                inner_idle_units,
-                inner_usage_entry,
-            ) = await asyncio.to_thread(
+            inner_snap = await asyncio.to_thread(
                 _poll_inner_snapshot,
                 inner_dir,
                 resolved_inner,
                 explicit_wake=has_explicit_wake,
             )
-            if inner_usage_entry is not None:
-                poll_cache.inner_usage[resolved_inner] = inner_usage_entry
-            inner_has_own_watchdog = inner_wd_state == WorkflowState.RUNNING.value
+            if inner_snap.pool_read_ok:
+                inner_state = poll_cache.inner_states.get(resolved_inner)
+                if inner_state is None:
+                    inner_state = _InnerPollState()
+                    poll_cache.inner_states[resolved_inner] = inner_state
+                inner_state.items = inner_snap.items
+                inner_state.blocker = inner_snap.blocker
+                if not inner_snap.pool_write_race:
+                    inner_state.pool_token = inner_snap.pool_token
+                    inner_state.states_sig = inner_snap.states_sig
+                if inner_snap.usage_refreshed and inner_snap.usage is not None:
+                    inner_state.usage = inner_snap.usage
+                    inner_state.usage_mono = inner_snap.poll_mono
+            inner_has_own_watchdog = inner_snap.wd_state == WorkflowState.RUNNING.value
             if (
-                inner_live
-                and inner_wd_state
+                inner_snap.live
+                and inner_snap.wd_state
                 not in ("", WorkflowState.RUNNING.value, WorkflowState.COMPLETED.value)
-                and ckpt.seen_inner_watchdog_stopped_state != inner_wd_state
+                and ckpt.seen_inner_watchdog_stopped_state != inner_snap.wd_state
             ):
-                ckpt.seen_inner_watchdog_stopped_state = inner_wd_state
-                reasons.append(f"inner_session({inner_dir.name}): inner_watchdog_{inner_wd_state}")
+                ckpt.seen_inner_watchdog_stopped_state = inner_snap.wd_state
+                reasons.append(
+                    f"inner_session({inner_dir.name}): inner_watchdog_{inner_snap.wd_state}"
+                )
             elif inner_has_own_watchdog:
                 ckpt.seen_inner_watchdog_stopped_state = ""
 
             if not inner_has_own_watchdog:
                 inner_key = str(resolved_inner)
                 if inner_key not in seeded_inner_keys:
-                    pulse_monitor.seed_baseline(inner_key, inner_pulses)
+                    pulse_monitor.seed_baseline(inner_key, inner_snap.pulses)
                     seeded_inner_keys.add(inner_key)
                 else:
                     inner_suppressed = ckpt.resolve_suppressed_routine_members(
-                        inner_pulses,
+                        inner_snap.pulses,
                         in_quiet_window=in_quiet_window,
                     )
                     reasons.extend(
                         f"inner_session({inner_dir.name}): {sig}"
                         for sig in pulse_monitor.evaluate_wakeup_signals(
                             inner_key,
-                            inner_pulses,
+                            inner_snap.pulses,
                             criteria=effective_criteria,
                             suppress_routine_members=inner_suppressed,
-                            idle_eval_units=inner_idle_units,
+                            idle_eval_units=inner_snap.idle_units,
                         )
                     )
 
-            if inner_pool_read_ok and inner_pool_token is not None:
+            if inner_snap.pool_read_ok and (
+                inner_snap.pool_token is not None or inner_snap.pool_write_race
+            ):
                 inner_streak_key = (
                     resolved_inner,
-                    inner_pool_token,
-                    inner_blocker,
+                    inner_snap.pool_token,
+                    inner_snap.blocker,
                     allow_routine_streaks,
                     stall_threshold,
                     inner_has_own_watchdog,
-                    inner_landmarks_sig,
-                    inner_ckpt_sig,
-                    inner_task_dir_sig,
-                    inner_states_sig,
+                    inner_snap.landmarks_sig,
+                    inner_snap.ckpt_sig,
+                    inner_snap.task_dir_sig,
+                    inner_snap.states_sig,
                 )
-                if inner_streak_key != poll_cache.last_inner_streak_key:
+                if inner_snap.pool_write_race or inner_streak_key != poll_cache.last_inner_streak_key:
                     inner_zero_hw_mult = 2 if inner_has_own_watchdog else 1
                     inner_streaks = (
                         await asyncio.to_thread(
                             compute_pool_anomaly_streaks,
                             inner_dir,
-                            inner_items,
+                            inner_snap.items,
                             zero_hw_multiplier=inner_zero_hw_mult,
                         )
-                        if inner_items and allow_routine_streaks
+                        if inner_snap.items and allow_routine_streaks
                         else None
                     )
-                    poll_cache.last_inner_streak_key = inner_streak_key
+                    if not inner_snap.pool_write_race:
+                        poll_cache.last_inner_streak_key = inner_streak_key
                     reasons.extend(
                         ckpt.evaluate_pool_anomaly_streaks(
                             inner_dir,
-                            inner_items,
-                            blocker=inner_blocker,
+                            inner_snap.items,
+                            blocker=inner_snap.blocker,
                             stall_step=stall_threshold * 2
                             if inner_has_own_watchdog
                             else stall_threshold,
@@ -1059,7 +1129,7 @@ async def wait_for_watchdog_anomaly(
         outer_bootstrap_in_flight = bool(
             getattr(parent, "inner_bootstrap_in_progress", False)
             or (
-                target_pool_read_ok
+                snap.pool_read_ok
                 and not cold_start_baseline
                 and inner_dir is None
                 and not has_active_pool_items
@@ -1069,7 +1139,7 @@ async def wait_for_watchdog_anomaly(
         outer_dormant_with_guarded_inner = bool(
             outer_bootstrap_in_flight
             or (
-                target_pool_read_ok
+                snap.pool_read_ok
                 and inner_dir is not None
                 and inner_has_own_watchdog
                 and not has_active_pool_items
