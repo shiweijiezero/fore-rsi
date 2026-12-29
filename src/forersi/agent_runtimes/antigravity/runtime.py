@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -60,6 +60,12 @@ from forersi.agent_runtimes.antigravity.telemetry.webhook_events import (
     mount_agy_webhook_routes,
     sync_agy_status_from_disk,
 )
+from forersi.agent_runtimes.isolation import (
+    AGY_SOURCE_CLI_DIR_ENV,
+    agy_isolated_workflow_homes_root,
+    stage_isolated_agy_home,
+    sync_isolated_agy_credentials,
+)
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import is_isolated_session_cwd
@@ -74,12 +80,6 @@ from forersi.utils.terminal import (
     send_terminal_agent_keys,
     submit_terminal_agent_prompt,
     wait_terminal_agent,
-)
-from forersi.workflow_runtimes.knowledge.skills import (
-    AGY_SOURCE_CLI_DIR_ENV,
-    agy_isolated_workflow_homes_root,
-    stage_isolated_agy_home,
-    sync_isolated_agy_credentials,
 )
 
 from .auth_gate import (
@@ -1367,9 +1367,17 @@ class AntigravityAgentRuntime(AgentRuntime):
         remove_agy_workflow_storage(workflow_directory, cls.harness_dir(workflow_directory))
 
     @classmethod
-    def snapshot_portable_storage(cls, workflow_directory: Path) -> bool:
+    def snapshot_portable_storage(
+        cls,
+        workflow_directory: Path,
+        *,
+        member_stems: Collection[str] | None = None,
+    ) -> bool:
         """Mirror unlinked `~/.gemini/*/brain/<uuid>` root and subagent logs into `<session>/runtime/harnesses/agy/`."""
-        return snapshot_agy_portable_storage(cls.harness_dir(workflow_directory))
+        return snapshot_agy_portable_storage(
+            cls.harness_dir(workflow_directory),
+            member_stems=member_stems,
+        )
 
     @classmethod
     def reconcile_relocated_storage(cls, workflow_directory: Path) -> bool:

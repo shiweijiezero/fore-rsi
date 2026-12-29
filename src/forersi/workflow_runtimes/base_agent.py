@@ -931,7 +931,7 @@ class BaseAgent:
                 await self.raise_if_turn_kicked(active_generation)
                 return status == "submitted"
         finally:
-            self.finalize_foreground_turn(step_label, active_generation, expected=expected)
+            await self.finalize_foreground_turn(step_label, active_generation, expected=expected)
 
     async def run_single_turn_attempt(
         self,
@@ -1323,6 +1323,13 @@ class BaseAgent:
         last_inflight_compaction_count = self.last_reanchored_compaction_events
         watermark_wrapup_steered = False
         last_lease_heartbeat = time.monotonic()
+
+        def _latest_conversation_mtime() -> float:
+            latest = 0.0
+            with suppress(OSError):
+                for path in self.agent_runtime.conversation_files():
+                    latest = max(latest, path.stat().st_mtime)
+            return latest
         while not self.base_workflow.shutting_down:
             await asyncio.sleep(self.INFLIGHT_USAGE_REFRESH_SECONDS)
             now_mono = time.monotonic()
@@ -1330,16 +1337,13 @@ class BaseAgent:
                 last_lease_heartbeat = now_mono
                 await self._touch_inflight_oauth_seat_lease()
             current_activity = self.agent_runtime.last_stream_activity_at
-            current_mtime = 0.0
-            with suppress(OSError):
-                for path in self.agent_runtime.conversation_files():
-                    current_mtime = max(current_mtime, path.stat().st_mtime)
+            current_mtime = await asyncio.to_thread(_latest_conversation_mtime)
             if current_activity <= last_activity and current_mtime <= last_mtime:
                 continue
             last_activity = current_activity
             last_mtime = current_mtime
             with suppress(OSError, ValueError, sqlite3.Error):
-                self.base_workflow.record_member_turn_usage(
+                await self.base_workflow.record_member_turn_usage_async(
                     self,
                     node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                 )
@@ -1408,7 +1412,7 @@ class BaseAgent:
             except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
                 steer_error = error
             with suppress(OSError, ValueError, sqlite3.Error):
-                self.base_workflow.record_member_turn_usage(
+                await self.base_workflow.record_member_turn_usage_async(
                     self,
                     node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                 )
@@ -1465,9 +1469,10 @@ class BaseAgent:
                 async with self.sync_runtime_system_prompt_across_reset():
                     await self.agent_runtime.kick_and_archive_conversation()
             finally:
-                self.base_workflow.record_member_turn_usage(
+                await self.base_workflow.record_member_turn_usage_async(
                     self,
                     node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                    uncancelled=True,
                 )
 
             base_checkout = (
@@ -1538,14 +1543,14 @@ class BaseAgent:
                 raise AgentKickedTurnError(kicked, agent=self) from cause
             raise AgentKickedTurnError(kicked, agent=self)
 
-    def finalize_foreground_turn(
+    async def finalize_foreground_turn(
         self,
         step: str,
         active_generation: int,
         *,
         expected: ExpectedToolCalls | None = None,
     ) -> None:
-        """Disarm active step tools, flush member turn usage, and clear `active_step_name`."""
+        """Disarm active step tools, flush member turn usage off-loop, and clear `active_step_name`."""
         self.consume_pending_kick(active_generation)
         if (
             expected is not None
@@ -1553,12 +1558,16 @@ class BaseAgent:
             and calls.expected is expected
         ):
             self.step_tool_calls = None
-        self.base_workflow.record_member_turn_usage(
-            self, node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids
-        )
-        if self.active_step_name == step:
-            self.active_step_name = None
-            self.base_workflow.publish_agent_states()
+        try:
+            await self.base_workflow.record_member_turn_usage_async(
+                self,
+                node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                uncancelled=True,
+            )
+        finally:
+            if self.active_step_name == step:
+                self.active_step_name = None
+                self.base_workflow.publish_agent_states()
 
     # ------------------------------------------------------------------
     # Active-work spans, subagent slots, runtime tool sync, and lifecycle
@@ -2955,9 +2964,10 @@ class BaseAgent:
                         await self.agent_runtime.kick_and_archive_conversation()
                 finally:
                     with suppress(OSError, ValueError, sqlite3.Error):
-                        self.base_workflow.record_member_turn_usage(
+                        await self.base_workflow.record_member_turn_usage_async(
                             self,
                             node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                            uncancelled=True,
                         )
                 self.agent_runtime.failure = None
                 self.clear_prompt_observation_state()
@@ -2968,7 +2978,7 @@ class BaseAgent:
     async def refresh_turn_usage_and_tool_counts(self) -> int | None:
         """Record settled turn usage and refresh live sidebar tool-call counters off-loop."""
         with suppress(OSError, ValueError, sqlite3.Error):
-            self.base_workflow.record_member_turn_usage(
+            await self.base_workflow.record_member_turn_usage_async(
                 self,
                 node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
             )
