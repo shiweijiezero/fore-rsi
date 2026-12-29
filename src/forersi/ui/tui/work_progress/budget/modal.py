@@ -2216,7 +2216,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         """Append an `x 0` standby failover slot for `harness_alias` across all role rows."""
         for role_index in range(len(self.role_keys)):
             input_widget = self.query_one(f"#in-role-{role_index}", Input)
-            input_widget.value = append_standby_harness_spec(input_widget.value, harness_alias)
+            input_widget.value = append_standby_harness_spec(
+                input_widget.value,
+                harness_alias,
+                session_directory=self.session_directory,
+            )
 
     def apply_backend_preset(
         self,
@@ -2237,6 +2241,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 pool_model=pool_model,
                 lead_effort=lead_effort,
                 pool_effort=pool_effort,
+                session_directory=self.session_directory,
             )
         )
 

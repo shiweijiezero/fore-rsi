@@ -10,6 +10,7 @@ import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
+from pathlib import Path
 from typing import Literal, cast
 
 from rich.text import Text
@@ -464,6 +465,7 @@ def build_backend_preset_role_spec(
     pool_model: str,
     lead_effort: str | None = None,
     pool_effort: str | None = None,
+    session_directory: Path | None = None,
 ) -> tuple[str, str]:
     """Build `(spec_text, slot_count_label)` rebinding `role_name` onto `harness_alias`."""
     canonical_harness = normalize_budget_harness_key(harness_alias)
@@ -485,7 +487,11 @@ def build_backend_preset_role_spec(
     quota_label = "∞" if total_quota == "unlimited" else str(max(1, int(total_quota)))
     is_lead = role_name.strip().lower() in LEAD_REVIEW_ROLES
     chosen_model = lead_model if is_lead else pool_model
-    model_default_effort = default_effort_for_harness_model(canonical_harness, chosen_model)
+    model_default_effort = default_effort_for_harness_model(
+        canonical_harness,
+        chosen_model,
+        session_directory=session_directory,
+    )
     explicit_effort = lead_effort if is_lead else pool_effort
     chosen_effort = (
         explicit_effort
@@ -496,18 +502,27 @@ def build_backend_preset_role_spec(
     return f"{badge}/{chosen_model}{effort_suffix} x {quota_label}", quota_label
 
 
-def append_standby_harness_spec(raw_spec: str, harness_alias: str) -> str:
+def append_standby_harness_spec(
+    raw_spec: str,
+    harness_alias: str,
+    *,
+    session_directory: Path | None = None,
+) -> str:
     """Append an `x 0` standby failover slot for `harness_alias` if not already present."""
     canonical_harness = normalize_budget_harness_key(harness_alias)
     model_name = (
-        default_harness_allocation_model(canonical_harness)
+        default_harness_allocation_model(canonical_harness, session_directory=session_directory)
         if canonical_harness in ("antigravity", "pi")
         else DEFAULT_HARNESS_MODELS.get(canonical_harness, "gpt-5.4")
     )
     badge = display_harness_badge(canonical_harness)
     if f"{badge}/" in raw_spec:
         return raw_spec
-    effort = default_effort_for_harness_model(canonical_harness, model_name)
+    effort = default_effort_for_harness_model(
+        canonical_harness,
+        model_name,
+        session_directory=session_directory,
+    )
     effort_suffix = f"@{effort}" if effort else ""
     standby_spec = f"{badge}/{model_name}{effort_suffix} x 0"
     existing = raw_spec.strip()

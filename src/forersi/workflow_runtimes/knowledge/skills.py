@@ -653,6 +653,7 @@ _CODEX_PROFILE_ALLOW_KEYS = frozenset(
         "model_verbosity",
         "model_context_window",
         "model_auto_compact_token_limit",
+        "prompt_cache_retention",
         "chatgpt_base_url",
         "web_search",
     }

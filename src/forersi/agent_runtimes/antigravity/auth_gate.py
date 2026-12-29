@@ -78,6 +78,7 @@ __all__ = [
     "has_unauthenticated_agy_auth_stamp",
     "invalidate_agy_headless_auth",
     "is_agy_models_table_output",
+    "is_agy_non_oauth_environment",
     "is_agy_session_auth_error",
     "parse_agy_models_table",
     "read_cached_agy_models",
@@ -114,6 +115,15 @@ _AGY_AUTH_STATE_CACHE: dict[Path, tuple[int, int, dict[str, object]]] = {}
 LOOP_AUTH_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 
 
+def is_agy_non_oauth_environment(environment: Mapping[str, str] | None) -> bool:
+    """Return whether `environment` authenticates `agy` via `GEMINI_API_KEY` or `AGY_ADC_AUTH`."""
+    if environment is None:
+        return False
+    return environment.get("AGY_ADC_AUTH", "").strip().lower() == "true" or bool(
+        environment.get("GEMINI_API_KEY", "").strip()
+    )
+
+
 async def ensure_agy_headless_auth(
     executable: Path,
     environment: Mapping[str, str],
@@ -138,7 +148,7 @@ async def ensure_agy_headless_auth(
             notified_state = authenticated
             on_auth_state_change(authenticated)
 
-    if environment.get("AGY_ADC_AUTH", "").lower() == "true" or environment.get("GEMINI_API_KEY"):
+    if is_agy_non_oauth_environment(environment):
         notify(True)
         return
     if has_fresh_agy_auth_stamp(executable, environment=environment):
@@ -237,6 +247,8 @@ def invalidate_agy_headless_auth(
     environment: Mapping[str, str] | None = None,
 ) -> None:
     """Mark `executable`'s active profile stamp unauthenticated after a mid-turn auth failure."""
+    if is_agy_non_oauth_environment(environment):
+        return
     write_agy_auth_stamp(executable, status="unauthenticated", environment=environment)
     clear_stale_agy_auth_probe_cache()
 
@@ -390,6 +402,8 @@ def write_agy_auth_stamp(
     models: Sequence[tuple[str, str]] | None = None,
 ) -> None:
     """Persist jittered `status` (`'ok'` or `'unauthenticated'`), credential mtime, and model table."""
+    if is_agy_non_oauth_environment(environment):
+        return
     state_file = user_state_dir() / AGY_HEADLESS_AUTH_STATE_FILENAME
     lock_file = state_file.with_suffix(".state.lock")
     key = agy_auth_key(executable, environment)

@@ -391,10 +391,18 @@ def harness_launch_environment_overrides(
     effective_id = resolve_effective_profile_id(normalized, profile_id, home)
     if effective_id == "default":
         default_dir = default_harness_config_dir(normalized, home=resolved_home)
+        default_unsets: dict[str, str | None] = (
+            dict.fromkeys(HARNESS_AMBIENT_API_KEYS.get(normalized, ()))
+            if inspect_profile_directory(normalized, default_dir, is_default=True).has_oauth
+            else {}
+        )
         ambient = os.environ.get(env_var, "").strip()
         if ambient and default_dir == Path(ambient).expanduser():
-            return {env_var: ambient}
-        return {env_var: None} if normalized == "claude" else {env_var: str(default_dir)}
+            return {**default_unsets, env_var: ambient}
+        return {
+            **default_unsets,
+            env_var: None if normalized == "claude" else str(default_dir),
+        }
     target_dir = (
         _ensure_signed_out_directory(normalized, home=resolved_home)
         if effective_id == SIGNED_OUT_PROFILE_ID
@@ -873,6 +881,8 @@ def _agy_launch_environment_overrides(
         overrides: dict[str, str | None] = {}
         if (default_dir / AGY_FILE_TOKEN_FILENAME).is_file():
             overrides[AGY_FORCE_FILE_TOKEN_ENV] = "true"
+        if inspect_profile_directory("antigravity", default_dir, is_default=True).has_oauth:
+            overrides.update(dict.fromkeys(HARNESS_AMBIENT_API_KEYS["antigravity"]))
         with suppress(OSError):
             if Path.home().expanduser().resolve() != host_home:
                 overrides["HOME"] = str(host_home)

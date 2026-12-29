@@ -37,6 +37,12 @@ def _download_installer_script(installer_url: str, destination: Path) -> None:
         headers={"User-Agent": _INSTALLER_USER_AGENT},
     )
     with urllib.request.urlopen(request, timeout=_INSTALLER_DOWNLOAD_TIMEOUT_SECONDS) as response:
+        final_url = response.geturl()
+        final_parsed = urllib.parse.urlparse(final_url)
+        if final_parsed.scheme.lower() != "https" or not final_parsed.netloc:
+            raise ValueError(
+                f"Refusing installer redirect to non-HTTPS URL: {final_url!r}"
+            )
         payload = response.read()
     if not payload.strip():
         raise RuntimeError(f"Installer download from {installer_url} returned empty content.")

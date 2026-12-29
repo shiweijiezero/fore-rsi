@@ -31,7 +31,6 @@ from forersi.agent_runtimes.authentication import (
     STANDBY_HARNESS_MODELS,
     default_effort_for_harness_model,
     default_harness_allocation_model,
-    default_harness_effort,
     has_fast_local_harness_credentials,
 )
 from forersi.agent_runtimes.pane_state import member_pane_key
@@ -541,7 +540,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             return ()
 
         fast_candidates: list[tuple[CanonicalHarness, str, str]] = []
-        for hk, lead_m, pool_m in STANDBY_HARNESS_MODELS:
+        for hk, lead_m, _pool_m in STANDBY_HARNESS_MODELS:
             installed, has_creds = has_fast_local_harness_credentials(hk)
             if hk == "antigravity" and installed and not has_creds:
                 from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
@@ -550,7 +549,12 @@ class TaskPoolWorkflow(BaseWorkflow):
                     AntigravityAgentRuntime.session_gemini_api_keys(self.session_directory)
                 )
             if installed and has_creds:
-                fast_candidates.append((hk, lead_m, pool_m))
+                resolved_pool = default_harness_allocation_model(
+                    hk,
+                    session_directory=self.session_directory,
+                )
+                resolved_lead = lead_m if hk == "claude" else resolved_pool
+                fast_candidates.append((hk, resolved_lead, resolved_pool))
 
         async def verify_candidate(
             candidate: tuple[CanonicalHarness, str, str],
@@ -630,7 +634,11 @@ class TaskPoolWorkflow(BaseWorkflow):
                     AgentAllocation(
                         harness=hk,
                         model=chosen_model,
-                        effort=default_harness_effort(hk),
+                        effort=default_effort_for_harness_model(
+                            hk,
+                            chosen_model,
+                            session_directory=self.session_directory,
+                        ),
                         quota=0,
                     )
                 )

@@ -158,8 +158,13 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                 file=sys.stderr,
             )
             raise SystemExit(2)
-        if run_options:
-            options_list = ", ".join(sorted(run_options))
+        ssh_rejected = set(run_options)
+        if "--budget" in supplied_options or config.budget is not None:
+            ssh_rejected.add("--budget")
+        if "--timeout" in supplied_options or config.timeout is not None:
+            ssh_rejected.add("--timeout")
+        if ssh_rejected:
+            options_list = ", ".join(sorted(ssh_rejected))
             print(f"forersi: --ssh does not accept {options_list}.", file=sys.stderr)
             raise SystemExit(2)
         if config.detach and config.session_action != "resume":

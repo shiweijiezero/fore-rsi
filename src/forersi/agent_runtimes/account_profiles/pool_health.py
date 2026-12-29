@@ -662,6 +662,7 @@ def healthy_family_canonical_slugs(
     family: str,
     *,
     is_api_key: bool,
+    session_directory: Path | None = None,
     default_harness: str | None = None,
     entry_model: str | None = None,
     home: Path | None = None,
@@ -740,7 +741,7 @@ def healthy_family_canonical_slugs(
         ):
             slugs.append(configured)
         if is_api_key or clean_family == "api":
-            auth_snap = describe_session_auth("pi")
+            auth_snap = describe_session_auth("pi", session_directory)
             for entry in auth_snap.healthy_keys:
                 if mapped := pi_default_model_for_provider(entry.provider, config_dir=pi_dir):
                     slugs.append(mapped)
@@ -801,6 +802,7 @@ def format_session_model_family_readiness_line(
                 short_harness,
                 family,
                 is_api_key=is_api_key,
+                session_directory=session_directory,
                 default_harness=default_harness,
                 entry_model=entry_model,
                 home=home,

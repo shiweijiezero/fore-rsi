@@ -203,8 +203,8 @@ class CodexAgentRuntime(AgentRuntime):
         model: str | None,
         session_dir: Path | None,
     ) -> bool:
-        explicit_oauth = (
-            describe_session_auth("codex", session_dir, default_model=model).mode == "oauth"
+        ignore_ambient_api_key = (
+            describe_session_auth("codex", session_dir, default_model=model).mode != "api_key"
         )
 
         async def _probe_one(profile_id: str | None) -> bool:
@@ -214,7 +214,7 @@ class CodexAgentRuntime(AgentRuntime):
             return await cls.is_authenticated(
                 executable,
                 codex_home=candidate_home,
-                ignore_ambient_api_key=explicit_oauth,
+                ignore_ambient_api_key=ignore_ambient_api_key,
             )
 
         return await probe_session_oauth_pool_login(

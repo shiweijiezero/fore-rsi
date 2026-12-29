@@ -225,6 +225,7 @@ def default_harness_allocation_model(
                 "pi",
                 family,
                 is_api_key=is_api_key,
+                session_directory=session_directory,
                 default_harness="pi",
             )
             if slugs:

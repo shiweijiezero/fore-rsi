@@ -745,10 +745,13 @@ def session_key_launch_overrides(
 ) -> dict[str, str | None]:
     """Return subprocess environment overrides (`None` to unset) enforcing `entry` or `auth_mode`."""
     normalized = normalize_budget_harness_key(harness_key)
+    strip_ambient_keys = entry is None and (
+        auth_mode == "oauth" or _has_signed_in_oauth_profile(normalized)
+    )
     if normalized == "antigravity":
         if entry is not None:
             return {"GEMINI_API_KEY": entry.secret, "GEMINI_API_KEYS": None}
-        if auth_mode == "oauth":
+        if strip_ambient_keys:
             return {"GEMINI_API_KEY": None, "GEMINI_API_KEYS": None}
         return {"GEMINI_API_KEYS": None}
 
@@ -758,7 +761,7 @@ def session_key_launch_overrides(
         )
         if entry is not None:
             return {**unsets, "ANTHROPIC_API_KEY": entry.secret}
-        if auth_mode == "oauth":
+        if strip_ambient_keys:
             return unsets
         return {"ANTHROPIC_API_KEYS": None}
 
@@ -770,7 +773,7 @@ def session_key_launch_overrides(
                 "OPENAI_API_KEY": entry.secret,
                 "OPENAI_API_KEYS": None,
             }
-        if auth_mode == "oauth":
+        if strip_ambient_keys:
             return {"OPENAI_API_KEY": None, "OPENAI_API_KEYS": None}
         return {"OPENAI_API_KEYS": None}
 
@@ -778,7 +781,7 @@ def session_key_launch_overrides(
     if entry is not None:
         slot_home = materialize_session_key_home("pi", session_directory, entry)
         return {**unsets_pi, "PI_CODING_AGENT_DIR": str(slot_home)}
-    if auth_mode == "oauth":
+    if strip_ambient_keys:
         return unsets_pi
     return {"PI_API_KEYS": None}
 
