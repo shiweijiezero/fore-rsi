@@ -50,6 +50,7 @@ from forersi.workflow_runtimes.exploration_pool.task_submission import (
 )
 from forersi.workflow_runtimes.monitoring.session_monitor import (
     filter_non_report_primary_paths,
+    resolve_inspected_primary_path,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.monitoring.telemetry_snapshot import (
@@ -569,12 +570,31 @@ class SupervisorAgent(BaseAgent):
         except ValidationError as error:
             raise ToolError(str(error)) from error
 
+        inspected_session_dirs: list[Path] = [self.workflow.session_directory]
+        output_root = self.workflow.session_directory.parent.resolve()
+        inner_refs = [
+            ref.strip()
+            for ref in (
+                self.workflow.checkpoint.active_inner_session,
+                *self.workflow.checkpoint.managed_inner_sessions,
+            )
+            if ref and ref.strip()
+        ]
+        for ref in dict.fromkeys(inner_refs):
+            with suppress(ValueError):
+                _, _, inner_dir = resolve_monitored_session_target(output_root, ref)
+                if inner_dir not in inspected_session_dirs:
+                    inspected_session_dirs.append(inner_dir)
+
         verified: list[str] = []
         for raw in review.inspected_files:
-            p = safe_expanduser(raw.strip())
-            if p is None or not p.exists():
+            resolved_path = resolve_inspected_primary_path(
+                raw,
+                session_dirs=inspected_session_dirs,
+            )
+            if resolved_path is None:
                 raise ToolError(f"`inspected_files` path `{raw}` does not exist on disk.")
-            verified.append(str(p.resolve()))
+            verified.append(str(resolved_path))
         primary_evidence = [
             path
             for path in filter_non_report_primary_paths(verified)

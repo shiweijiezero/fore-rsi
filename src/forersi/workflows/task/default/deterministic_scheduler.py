@@ -19,7 +19,7 @@ by Layer-2 `.workflow-switch` dynamic cloning):
   - `inline_fast_screen.py`: non-exclusive `<= 300s` in-process `Explorer` fast-screen channel.
 
 Wave orchestration lifecycle:
-    register_contract --> seal ReadonlyIntegrityManifest under SharedHarnessRWLock write lock
+    commit_shared_update --> seal ReadonlyIntegrityManifest under SharedHarnessRWLock write lock
         --> WaveAffinityPlanner.dispatch_waves (under wave_dispatch_lock; never acquires write lock)
             --> Priority 0 `#0` reference calibration + off-lease parallel pre-checks
             --> Phase 1 synchronous zero-await claim_units --> Phase 2 topology pre-checks & runners
@@ -34,7 +34,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -69,8 +70,10 @@ from .deterministic_wave_runner import WaveRunnerPool
 from .experiment_timing import pop_active_lease_and_advance_standby
 from .harness_rw_lock import (
     SharedHarnessRWLock,
+    StagedSharedFileUpdate,
+    apply_staged_shared_file_updates,
     authorized_shared_edit_scope,
-    replace_shared_files,
+    prepare_shared_file_updates,
     restore_shared_files,
     seal_contract_for_active_writer,
     validate_contract_registration,
@@ -86,8 +89,24 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DeterministicEvalScheduler",
+    "SharedCommitResult",
     "is_deterministic_lease",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class SharedCommitResult:
+    """Outcome of a non-blocking MCP `shared/` contract or file update."""
+
+    deferred: bool
+    sealed_files: int | None
+    promoted_files: tuple[str, ...]
+    active_readers: int
+    contract_active: bool
+
+
+class _SupersededDeferredCommit(Exception):
+    """Internal signal that a queued deferred `shared/` commit was superseded before applying."""
 
 
 def is_deterministic_lease(lease: ActiveExperimentLease) -> bool:
@@ -115,6 +134,9 @@ class DeterministicEvalScheduler:
         self._consecutive_unknown_crashes: int = 0
         self.outer_write_sealed: bool = False
         self.shared_write_epoch: int = 0
+        self._deferred_commit_task: asyncio.Task[None] | None = None
+        self._deferred_commit_owner: str | None = None
+        self._deferred_commit_applying: bool = False
 
     def _check_concurrent_commit_guard(
         self,
@@ -173,7 +195,7 @@ class DeterministicEvalScheduler:
 
     @property
     def is_draining_for_shared_write(self) -> bool:
-        """Return `True` while an urgent/oversight `shared/` write is active, queued, or pending wakeup."""
+        """Return `True` while an urgent/oversight or queued `shared/` write awaits cutover."""
         return self.shared_rw_lock.has_writer_or_waiting or self.table.has_pending_oversight_inbox()
 
     def covers_item(
@@ -405,93 +427,16 @@ class DeterministicEvalScheduler:
         async with authorized_shared_edit_scope(self, owner_id=owner_id):
             yield
 
-    async def register_contract(
+    async def _apply_staged_commit_under_write_lock(
         self,
-        contract: DeterministicEvalContract | None = None,
         *,
-        owner_id: str | None = None,
-        shared_file_updates: Mapping[str, str] | None = None,
-        allow_clear_fault: bool = True,
-        expected_shared_epoch: int | None = None,
+        contract: DeterministicEvalContract | None,
+        staged_files: Sequence[StagedSharedFileUpdate],
+        owner_id: str | None,
+        clear: bool,
     ) -> tuple[ReadonlyIntegrityManifest | None, list[str]]:
-        """Validate contract and/or atomically replace `shared/` files, re-seal, and arm waves."""
-        self._check_concurrent_commit_guard(
-            allow_clear_fault=allow_clear_fault,
-            expected_shared_epoch=expected_shared_epoch,
-        )
-        if contract is not None:
-            validate_contract_registration(contract, self.table.resource_units)
-        clean_owner = (owner_id or "").strip() or None
-        shared_root = (self.workflow.session_directory.resolve() / "shared").resolve()
-        promoted: list[str] = []
-        async with self.authorized_shared_edit_scope(owner_id=clean_owner):
-            self._check_concurrent_commit_guard(
-                allow_clear_fault=allow_clear_fault,
-                expected_shared_epoch=expected_shared_epoch,
-            )
-            target_contract = contract if contract is not None else self.contract
-            promoted, snapshots = (
-                await asyncio.to_thread(
-                    replace_shared_files,
-                    shared_file_updates,
-                    session_directory=self.workflow.session_directory,
-                    shared_cache_root=self.workflow.shared_cache.root,
-                )
-                if shared_file_updates
-                else ([], {})
-            )
-            try:
-                manifest = (
-                    await seal_contract_for_active_writer(self, target_contract)
-                    if target_contract is not None
-                    else None
-                )
-            except BaseException:
-                if snapshots:
-                    await asyncio.to_thread(
-                        restore_shared_files, snapshots, shared_root=shared_root
-                    )
-                raise
-            if contract is not None:
-                self.contract = contract
-                if clean_owner is not None:
-                    self.contract_owner = clean_owner
-                self.fault_reason = None
-                self._consecutive_unknown_crashes = 0
-                self.attempted_baseline_cal_rungs.clear()
-                self.planner.reset_for_queue(tuple(self.table.fifo_queue))
-            if manifest is not None:
-                self.readonly_manifest = manifest
-                self.workflow.save_checkpoint()
-                self.workflow.publish_agent_states()
-                if self.shared_rw_lock.active_writers == 1:
-                    self.outer_write_sealed = True
-            self.shared_write_epoch += 1
-        if self.contract is not None:
-            self.ensure_wave_supervisor()
-            self.workflow.ensure_worker_pool_capacity()
-            self.table.notify_queue()
-            self.workflow.explorers.wake_all()
-            self.workflow.coordinator_wake_event.set()
-        return self.readonly_manifest, promoted
-
-    async def clear_contract(
-        self,
-        *,
-        owner_id: str | None = None,
-        allow_clear_fault: bool = True,
-        expected_shared_epoch: int | None = None,
-    ) -> None:
-        """Disarm 0-token deterministic execution and restore `Experimenter` LLM measurement turns."""
-        self._check_concurrent_commit_guard(
-            allow_clear_fault=allow_clear_fault,
-            expected_shared_epoch=expected_shared_epoch,
-        )
-        async with self.authorized_shared_edit_scope(owner_id=owner_id):
-            self._check_concurrent_commit_guard(
-                allow_clear_fault=allow_clear_fault,
-                expected_shared_epoch=expected_shared_epoch,
-            )
+        """Apply validated contract clear/update and staged files while holding `shared_rw_lock` write."""
+        if clear:
             prior_manifest = self.readonly_manifest
             self.contract = None
             self.contract_owner = None
@@ -515,17 +460,280 @@ class DeterministicEvalScheduler:
             self.workflow.save_checkpoint()
             self.workflow.publish_agent_states()
             self.shared_write_epoch += 1
-        self.workflow.ensure_worker_pool_capacity()
+            return None, []
+
+        shared_root = (self.workflow.session_directory.resolve() / "shared").resolve()
+        target_contract = contract if contract is not None else self.contract
+        promoted, snapshots = (
+            await asyncio.to_thread(
+                apply_staged_shared_file_updates,
+                staged_files,
+                shared_root=shared_root,
+            )
+            if staged_files
+            else ([], {})
+        )
+        try:
+            manifest = (
+                await seal_contract_for_active_writer(self, target_contract)
+                if target_contract is not None
+                else None
+            )
+        except BaseException:
+            if snapshots:
+                await asyncio.to_thread(restore_shared_files, snapshots, shared_root=shared_root)
+            raise
+        if contract is not None:
+            self.contract = contract
+            if owner_id is not None:
+                self.contract_owner = owner_id
+            self.fault_reason = None
+            self._consecutive_unknown_crashes = 0
+            self.attempted_baseline_cal_rungs.clear()
+            self.planner.reset_for_queue(tuple(self.table.fifo_queue))
+        if manifest is not None:
+            self.readonly_manifest = manifest
+            self.workflow.save_checkpoint()
+            self.workflow.publish_agent_states()
+            if self.shared_rw_lock.active_writers == 1:
+                self.outer_write_sealed = True
+        self.shared_write_epoch += 1
+        return self.readonly_manifest, promoted
+
+    def _wake_after_shared_commit(self, *, cleared: bool) -> None:
+        if cleared:
+            self.workflow.ensure_worker_pool_capacity()
+            self.table.notify_queue()
+            self.workflow.explorers.wake_all()
+            return
+        if self.contract is not None:
+            self.ensure_wave_supervisor()
+            self.workflow.ensure_worker_pool_capacity()
+            self.table.notify_queue()
+            self.workflow.explorers.wake_all()
+            self.workflow.coordinator_wake_event.set()
+
+    async def _cancel_deferred_commit(self, *, wait_if_applying: bool = True) -> None:
+        """Gracefully cancel any queued deferred write task (or await if already mid-apply)."""
+        task = self._deferred_commit_task
+        if task is None or task is asyncio.current_task():
+            return
+        if task.done():
+            self._deferred_commit_task = None
+            self._deferred_commit_owner = None
+            return
+        if self._deferred_commit_applying and wait_if_applying:
+            with suppress(asyncio.CancelledError):
+                await task
+            return
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        if self._deferred_commit_task is task:
+            self._deferred_commit_task = None
+            self._deferred_commit_owner = None
+
+    async def _run_deferred_shared_commit(
+        self,
+        *,
+        contract: DeterministicEvalContract | None,
+        staged_files: tuple[StagedSharedFileUpdate, ...],
+        owner_id: str | None,
+        clear: bool,
+        allow_clear_fault: bool,
+        expected_shared_epoch: int | None,
+    ) -> None:
+        """Queue directly on `shared_rw_lock` write access and apply snapshotted updates once drained."""
+        current = asyncio.current_task()
+        try:
+            async with self.authorized_shared_edit_scope(owner_id=owner_id):
+                self._deferred_commit_applying = True
+                try:
+                    try:
+                        self._check_concurrent_commit_guard(
+                            allow_clear_fault=allow_clear_fault,
+                            expected_shared_epoch=expected_shared_epoch,
+                        )
+                    except ValueError as stale_err:
+                        raise _SupersededDeferredCommit(str(stale_err)) from stale_err
+                    _, promoted = await self._apply_staged_commit_under_write_lock(
+                        contract=contract,
+                        staged_files=staged_files,
+                        owner_id=owner_id,
+                        clear=clear,
+                    )
+                finally:
+                    self._deferred_commit_applying = False
+            logger.info(
+                "Applied deferred `shared/` cutover after active evaluations drained "
+                "(clear={}, contract_updated={}, promoted_files={})",
+                clear,
+                contract is not None,
+                promoted,
+            )
+            self._wake_after_shared_commit(cleared=clear)
+        except _SupersededDeferredCommit as stale_err:
+            logger.warning("Dropping superseded deferred `shared/` update: {}", stale_err)
+            self.table.notify_queue()
+        except (ValueError, OSError) as apply_err:
+            self.trip_eval_fault(
+                f"Deferred `shared/` contract/file cutover failed after reader drain: {apply_err}"
+            )
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._deferred_commit_task is current:
+                self._deferred_commit_task = None
+                self._deferred_commit_owner = None
+                self._deferred_commit_applying = False
+
+    def _reject_conflicting_exclusive_writer(self, clean_owner: str | None) -> None:
+        if self.shared_rw_lock.has_writer_or_waiting and not self.shared_rw_lock.is_write_owner(
+            clean_owner
+        ):
+            raise ValueError(
+                "Another exclusive `shared/` maintenance or repair turn currently holds or awaits "
+                "the write lock; let it complete rather than retrying this update."
+            )
+
+    async def commit_shared_update(
+        self,
+        contract: DeterministicEvalContract | None = None,
+        *,
+        owner_id: str | None = None,
+        shared_file_updates: Mapping[str, str] | None = None,
+        clear: bool = False,
+        allow_clear_fault: bool = True,
+        expected_shared_epoch: int | None = None,
+        allow_defer: bool = True,
+    ) -> SharedCommitResult:
+        """Validate upfront and apply immediately, or queue one managed background writer on `shared_rw_lock`.
+
+        Purpose:
+            Keep MCP calls (`complete_environment_study`, `register_evaluation_contract`) non-blocking
+            while 0-token evaluations hold `shared_rw_lock` read locks, reusing the single
+            writer-preference lock queue without zombie writers.
+        Callers:
+            `ExperimenterAgent._commit_shared_contract_update` (`allow_defer=True`) and
+            `ExperimenterMaintenanceController.run_deterministic_fault_repair` (`allow_defer=False`).
+        """
+        self._check_concurrent_commit_guard(
+            allow_clear_fault=allow_clear_fault,
+            expected_shared_epoch=expected_shared_epoch,
+        )
+        if not clear and contract is not None:
+            validate_contract_registration(contract, self.table.resource_units)
+        staged_files: tuple[StagedSharedFileUpdate, ...] = (
+            await asyncio.to_thread(
+                prepare_shared_file_updates,
+                shared_file_updates,
+                session_directory=self.workflow.session_directory,
+                shared_cache_root=self.workflow.shared_cache.root,
+            )
+            if (not clear and shared_file_updates)
+            else ()
+        )
+        clean_owner = (owner_id or "").strip() or None
+        if allow_defer:
+            has_live_deferred = (
+                self._deferred_commit_task is not None and not self._deferred_commit_task.done()
+            )
+            if (
+                has_live_deferred
+                and self._deferred_commit_owner is not None
+                and clean_owner is not None
+                and self._deferred_commit_owner != clean_owner
+                and not allow_clear_fault
+            ):
+                raise ValueError(
+                    f"Another validated `shared/` update from `{self._deferred_commit_owner}` is "
+                    "already queued for reader drain; wait for it to settle before submitting another update."
+                )
+            if not has_live_deferred:
+                self._reject_conflicting_exclusive_writer(clean_owner)
+
+        await self._cancel_deferred_commit()
+        self._check_concurrent_commit_guard(
+            allow_clear_fault=allow_clear_fault,
+            expected_shared_epoch=expected_shared_epoch,
+        )
+        if allow_defer:
+            self._reject_conflicting_exclusive_writer(clean_owner)
+
+        if (
+            not allow_defer
+            or self.shared_rw_lock.is_write_owner(clean_owner)
+            or (
+                self.shared_rw_lock.active_readers == 0
+                and not self.shared_rw_lock.has_writer_or_waiting
+            )
+        ):
+            async with self.authorized_shared_edit_scope(owner_id=clean_owner):
+                self._check_concurrent_commit_guard(
+                    allow_clear_fault=allow_clear_fault,
+                    expected_shared_epoch=expected_shared_epoch,
+                )
+                manifest, promoted = await self._apply_staged_commit_under_write_lock(
+                    contract=contract,
+                    staged_files=staged_files,
+                    owner_id=clean_owner,
+                    clear=clear,
+                )
+            sealed = (
+                len(manifest.entries) + len(manifest.workspace_entries)
+                if manifest is not None
+                else None
+            )
+            self._wake_after_shared_commit(cleared=clear)
+            return SharedCommitResult(
+                deferred=False,
+                sealed_files=sealed,
+                promoted_files=tuple(promoted),
+                active_readers=0,
+                contract_active=self.contract is not None,
+            )
+
+        coro = self._run_deferred_shared_commit(
+            contract=contract,
+            staged_files=staged_files,
+            owner_id=clean_owner,
+            clear=clear,
+            allow_clear_fault=allow_clear_fault,
+            expected_shared_epoch=expected_shared_epoch,
+        )
+        task = (
+            self.workflow.spawn_pool_worker_task(coro)
+            if self.workflow.active_pool_workspace_id is not None
+            else asyncio.create_task(coro)
+        )
+        self._deferred_commit_task = task
+        self._deferred_commit_owner = clean_owner
+        # Yield one tick so the task enters `shared_rw_lock.acquire_write()` immediately and
+        # activates writer-preference draining before this MCP call returns.
+        await asyncio.sleep(0)
         self.table.notify_queue()
-        self.workflow.explorers.wake_all()
+        return SharedCommitResult(
+            deferred=True,
+            sealed_files=None,
+            promoted_files=tuple(entry.rel_path for entry in staged_files),
+            active_readers=self.shared_rw_lock.active_readers,
+            contract_active=not clear and (contract is not None or self.contract is not None),
+        )
 
     def ensure_wave_supervisor(self) -> None:
         """Start the 0-token wave supervisor and any across-pause preserved PID runners."""
         self.runners.ensure_supervisor_and_runners()
 
     def stop_wave_tasks(self) -> tuple[asyncio.Task[None], ...]:
-        """Cancel background wave supervisor and unit-group runner tasks on pool teardown."""
-        return self.runners.stop_all_tasks()
+        """Cancel background wave supervisor, deferred commit, and unit-group runner tasks on teardown."""
+        handles = list(self.runners.stop_all_tasks())
+        if self._deferred_commit_task is not None and not self._deferred_commit_task.done():
+            self._deferred_commit_task.cancel()
+            handles.append(self._deferred_commit_task)
+        self._deferred_commit_task = None
+        self._deferred_commit_owner = None
+        self._deferred_commit_applying = False
+        return tuple(handles)
 
     async def drain_settlements(self) -> None:
         """Await any in-flight asynchronous single-node report commits before workflow exit."""
@@ -606,6 +814,13 @@ class DeterministicEvalScheduler:
         cleaned = " ".join(reason.split())
         logger.warning("Deterministic evaluator escalated to Experimenter LLM: {}", cleaned)
         self.fault_reason = cleaned
+        if (
+            self._deferred_commit_task is not None
+            and not self._deferred_commit_task.done()
+            and self._deferred_commit_task is not asyncio.current_task()
+            and not self._deferred_commit_applying
+        ):
+            self._deferred_commit_task.cancel()
         self.shared_write_epoch += 1
         self.table.maintenance.preempt_concurrent_maintenance(
             reason=f"Deterministic evaluation fault triggered (`{cleaned}`); dedicated fault repair takes precedence."
