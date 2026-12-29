@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""100% unfolded call-site prompt cross-sections, Turn 1..4 byte growth, and `--reference` snapshots."""
+"""100% unfolded prompt cross-sections, rendered byte profiles, and `--reference` snapshots."""
 
 from __future__ import annotations
 
@@ -407,7 +407,7 @@ def _render_bound_template(
     preferred_tools: tuple[str, ...],
     overrides: Mapping[str, Any],
 ) -> str:
-    """Render `template_rel` combining live `workflow_obj` runtime context, AST shapes, & call-site overrides."""
+    """Render `template_rel` combining live `workflow_obj` runtime context, AST shapes, & branch overrides."""
     shape = _get_ast_shape_profile(env, template_rel)
     sorted_tools = sorted(role_schemas)
     primary_pref = next(

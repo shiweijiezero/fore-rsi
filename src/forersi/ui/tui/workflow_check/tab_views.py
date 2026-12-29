@@ -135,7 +135,7 @@ def build_walkthrough_renderable(
     action_row = Text(no_wrap=True)
     action_row.append_text(
         format_action_button(
-            "查看静态探测与工具" if zh else "Open Probes & Tools",
+            "查看状态图与工具" if zh else "Open State & Tools",
             action="app.switch_tab('contracts')",
             color=COLOR_BLUE,
         )
@@ -213,7 +213,7 @@ def build_walkthrough_renderable(
             running_msg.append(
                 f"已挂载目标工作流包、继承父包、{len(bundle.runtime_dep_files)} 个运行时依赖模块、"
                 f"{total_sections} 个未折叠提示词截面与 prompt_growth.md，仅开放只读浏览工具 (read/grep/find/ls)。"
-                "等待期间可按 2 或 3 查看静态探测表、INDEX.md 与完整提示词。"
+                "等待期间可按 2 或 3 查看状态图与工具、INDEX.md 与完整提示词。"
             )
         else:
             running_msg.append(
@@ -225,8 +225,8 @@ def build_walkthrough_renderable(
                 f"Mounted 0o400 workflow Python/Jinja2 package, MRO parents, "
                 f"{len(bundle.runtime_dep_files)} runtime dependency modules, "
                 f"{total_sections} unfolded cross-sections, and prompt_growth.md with read-only "
-                "file tools (read/grep/find/ls). Press 2 or 3 anytime to browse static probes, "
-                "INDEX.md, and prompts."
+                "file tools (read/grep/find/ls). Press 2 or 3 anytime to browse state graphs, "
+                "tools, INDEX.md, and prompts."
             )
         blocks.append(OverviewNoteBlock(running_msg, rail_text="  │ "))
     elif phase == "error":
@@ -337,7 +337,7 @@ def build_contracts_renderable(
     bundle: WorkflowCheckBundle,
     language: UiLanguage,
 ) -> Group:
-    """Build Tab 2: StateGraphs, latch closure, capacity valuation, async audit, wakeups, & tools."""
+    """Build Tab 2: StateGraph & supervisory turn-gate topologies and live FastMCP tool schemas."""
     zh = language == "zh"
     blocks: list[RenderableType] = []
     inner = bundle.coupled_inner_bundle

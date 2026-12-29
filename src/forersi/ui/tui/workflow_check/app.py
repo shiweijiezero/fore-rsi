@@ -69,9 +69,9 @@ class WorkflowCheckApp(App[int], inherit_bindings=False):
     """Interactive zero-side-effect TUI for `forersi check`.
 
     Mounts immediately (`< 0.4s`) after Layer-1 static contract verification so operators can
-    browse `StateGraph` topologies, live FastMCP tool signatures, 100% untruncated `M0..M3`
-    rendered prompts, and `--reference/shared/` evaluation scripts while Layer-2 single-turn
-    cognitive walkthrough executes asynchronously in the background.
+    browse `StateGraph` topologies, live FastMCP tool signatures, 100% unfolded rendered prompts,
+    and `--reference/shared/` evaluation scripts while Layer-2 read-only walkthrough executes
+    asynchronously in the background.
 
     Lifecycle flow:
         mount Layer-1 bundle (< 0.4s) --> render tabs (1 Walkthrough, 2 State & Tools, 3 Prompts & Files)

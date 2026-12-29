@@ -303,6 +303,8 @@ def run_full_local_verification(
         finally:
             cleanup_temporary_build_dirs(resolved_root)
 
+    from forersi.workflow_runtimes.workflow_check.hygiene import find_stray_build_artifacts
+
     stray = find_stray_build_artifacts(resolved_root)
     if stray:
         sys.stderr.write(f"FAILED [clean-tree] leftover build artifacts: {stray}\n")
@@ -794,6 +796,36 @@ uv sync --frozen --no-install-project --quiet
 """
 
 
+def escape_rsync_literal_pattern(rel_path: str) -> str:
+    """Escape rsync wildcard metacharacters and anchor `rel_path` to the transfer root."""
+    anchored = rel_path.lstrip("/")
+    escaped = (
+        anchored.replace("\\", "\\\\")
+        .replace("*", "\\*")
+        .replace("?", "\\?")
+        .replace("[", "\\[")
+    )
+    return f"/{escaped}"
+
+
+def collect_git_ignored_rsync_excludes(repository_root: Path) -> list[str] | None:
+    """Return root-anchored rsync exclude patterns honoring root/nested `.gitignore`, `.git/info/exclude`, and `core.excludesFile`."""
+    if not (repository_root / ".git").exists() or shutil.which("git") is None:
+        return []
+    ignored_paths = run_git_nul_paths(
+        repository_root,
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+    )
+    if ignored_paths is None:
+        return None
+    return [escape_rsync_literal_pattern(path) for path in ignored_paths]
+
+
 def run_remote_verification(
     resolved_root: Path,
     target: RemoteVerifyTarget,
@@ -805,8 +837,8 @@ def run_remote_verification(
 
     Remote execution lifecycle:
         resolve_and_prepare_remote_root (reject `/` & `/home` via `df -P`, enforce >=10 GiB free)
-          --> rsync --delete worktree to `<remote_root>/dev-workspaces/forersi-verify/<slug>`
-          --> launch `setsid bash` over open-stdin SSH pipe (acquires per-slug `flock` + runs `verify_local.py --local`)
+          --> rsync --delete under per-slug remote `flock` with full Git ignore parity (`--exclude-from`)
+          --> launch `setsid bash` over open-stdin SSH pipe (acquires same per-slug `flock` + runs `verify_local.py --local`)
           --> `finally:` clean local transient build dirs & check clean-tree invariant
     """
     slug = compute_worktree_slug(resolved_root)
@@ -814,27 +846,66 @@ def run_remote_verification(
     if normalized_root is None:
         return 1
 
+    git_ignored_excludes = collect_git_ignored_rsync_excludes(resolved_root)
+    if git_ignored_excludes is None:
+        sys.stderr.write(
+            f"FAILED [verify-remote] Unable to enumerate Git-ignored paths in `{resolved_root}`.\n"
+        )
+        return 1
+
     remote_workspace = f"{normalized_root}/dev-workspaces/forersi-verify/{slug}"
+    remote_lock_file = f"{remote_workspace}.lock"
     sys.stdout.write(
         f"\n==> [verify-remote] Syncing `{resolved_root}` -> `{target.host}:{remote_workspace}`\n"
     )
     sys.stdout.flush()
 
     try:
-        rsync_command = [
+        rsync_base_command = [
             "rsync",
             "-az",
             "--delete",
+            f"--rsync-path=flock -x {shlex.quote(remote_lock_file)} rsync",
             *(f"--exclude={pattern}" for pattern in RSYNC_EXCLUDES),
-            f"{resolved_root}/",
-            f"{target.host}:{remote_workspace}/",
         ]
-        synced = subprocess.run(
-            rsync_command,
-            stdin=subprocess.DEVNULL,
-            check=False,
-            creationflags=subprocess_background_flags(),
-        )
+        if git_ignored_excludes:
+            sync_tmp_parent = resolve_local_verify_tmp_root(resolved_root)
+            sync_tmp_parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with tempfile.TemporaryDirectory(prefix="rsync-", dir=sync_tmp_parent) as sync_tmp:
+                    exclude_list_path = Path(sync_tmp) / "git-ignored.nul"
+                    exclude_list_path.write_bytes(
+                        b"\0".join(
+                            pattern.encode("utf-8", errors="surrogateescape")
+                            for pattern in git_ignored_excludes
+                        )
+                        + b"\0"
+                    )
+                    synced = subprocess.run(
+                        [
+                            *rsync_base_command,
+                            "--from0",
+                            f"--exclude-from={exclude_list_path}",
+                            f"{resolved_root}/",
+                            f"{target.host}:{remote_workspace}/",
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        check=False,
+                        creationflags=subprocess_background_flags(),
+                    )
+            finally:
+                prune_empty_local_tmp_root(sync_tmp_parent, resolved_root)
+        else:
+            synced = subprocess.run(
+                [
+                    *rsync_base_command,
+                    f"{resolved_root}/",
+                    f"{target.host}:{remote_workspace}/",
+                ],
+                stdin=subprocess.DEVNULL,
+                check=False,
+                creationflags=subprocess_background_flags(),
+            )
         if synced.returncode != 0:
             sys.stderr.write(
                 f"FAILED [verify-remote] rsync failed (exit code {synced.returncode})\n"
@@ -895,6 +966,8 @@ def run_remote_verification(
 
     if return_code != 0:
         return return_code
+    from forersi.workflow_runtimes.workflow_check.hygiene import find_stray_build_artifacts
+
     stray = find_stray_build_artifacts(resolved_root)
     if stray:
         sys.stderr.write(f"FAILED [clean-tree] leftover local build artifacts: {stray}\n")
@@ -1281,15 +1354,6 @@ def cleanup_temporary_build_dirs(repository_root: Path) -> None:
     ):
         if egg_dir.exists():
             shutil.rmtree(egg_dir, ignore_errors=True)
-
-
-def find_stray_build_artifacts(worktree_root: Path) -> list[str]:
-    """Return relative names of leftover temporary build/packaging directories."""
-    from forersi.workflow_runtimes.workflow_check.hygiene import (
-        find_stray_build_artifacts as _find_stray_build_artifacts,
-    )
-
-    return _find_stray_build_artifacts(worktree_root)
 
 
 def is_ci_environment() -> bool:
