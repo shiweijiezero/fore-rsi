@@ -365,7 +365,7 @@ class BaseWorkflow(ABC):
         self.standby_saw_terminal_server: bool = False
         self.standby_saw_attached_client: bool = False
         self.standby_unattached_since: float | None = None
-        self.parent_usage_listener: Callable[[], None] | None = None
+        self.parent_usage_listener: Callable[[SessionUsageSummary], None] | None = None
         self.parent_auth_listener: Callable[[str, bool], None] | None = None
         self.parent_active_work_target: tuple[BaseWorkflow, str] | None = None
         self.enclosing_parent_workflow: BaseWorkflow | None = None
@@ -1475,6 +1475,20 @@ class BaseWorkflow(ABC):
         """Attribute a member's newly consumed tokens/cost since its last turn watermark to `node_ids`."""
         self.usage_ledger.record_member_turn_usage(agent, node_ids=node_ids)
 
+    async def record_member_turn_usage_async(
+        self,
+        agent: BaseAgent,
+        *,
+        node_ids: Sequence[str] = (),
+        uncancelled: bool = False,
+    ) -> None:
+        """Attribute a member's newly consumed tokens/cost off the event loop."""
+        await self.usage_ledger.record_member_turn_usage_async(
+            agent,
+            node_ids=node_ids,
+            uncancelled=uncancelled,
+        )
+
     def hydrate_member_prompt_trace(self, agent: BaseAgent) -> None:
         """Seed `agent`'s active conversation prompt metrics and model verification from disk on resume."""
         self.usage_ledger.hydrate_member_prompt_trace(agent)
@@ -2145,8 +2159,22 @@ class BaseWorkflow(ABC):
         items: Sequence[ExplorationItem] | None = None,
         force: bool = False,
     ) -> SessionUsageSummary:
-        """Collect session usage and persist `<session>/runtime/usage.json` when non-empty."""
+        """Persist session usage and schedule throttled off-loop portable snapshots."""
         return self.usage_ledger.flush_usage(
+            active_seconds=active_seconds,
+            items=items,
+            force=force,
+        )
+
+    async def flush_usage_async(
+        self,
+        *,
+        active_seconds: float | None = None,
+        items: Sequence[ExplorationItem] | None = None,
+        force: bool = False,
+    ) -> SessionUsageSummary:
+        """Off-loop equivalent of `flush_usage` for async runtime and teardown paths."""
+        return await self.usage_ledger.flush_usage_async(
             active_seconds=active_seconds,
             items=items,
             force=force,
@@ -2156,7 +2184,7 @@ class BaseWorkflow(ABC):
         """Invoke `on_usage_updated` and propagate nested subworkflow spend to any parent workflow."""
         self.on_usage_updated(summary)
         if self.parent_usage_listener is not None:
-            self.parent_usage_listener()
+            self.parent_usage_listener(summary)
 
     @staticmethod
     def coordinator_rotate_request_path(session_directory: Path) -> Path:
@@ -2393,7 +2421,7 @@ class BaseWorkflow(ABC):
                     prior_tokens = agent.last_observed_prompt_tokens
                     prior_calls = agent.observed_call_count
                     with suppress(OSError, ValueError, sqlite3.Error):
-                        self.record_member_turn_usage(agent)
+                        await self.record_member_turn_usage_async(agent)
                     if (
                         agent.observed_compaction_events != prior_compactions
                         or agent.last_observed_prompt_tokens != prior_tokens

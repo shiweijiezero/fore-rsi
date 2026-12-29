@@ -175,6 +175,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self.lead_subflow_concluded = False
         self.last_combined_budget_refresh_at = 0.0
         self._budget_refresh_in_progress = False
+        self._cached_inner_usage: tuple[TokenUsage, dict[str, TokenUsage]] | None = None
         self.auto_resumed_inner_quota_signatures: set[tuple[str, tuple[int, int]]] = set()
         self._cadence_synced_inners: set[Path] = set()
         self._pending_inner_roles_sync: dict[str, list[Any]] | None = None
@@ -1143,15 +1144,36 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Enforce outer `token_budget` / `cost_budget` against outer plus managed inner spend."""
         if self.shutting_down:
             return
-        inner_total, inner_by_harness = (
-            precomputed_inner
-            if precomputed_inner is not None
-            else collect_managed_inner_usages(self)[:2]
-        )
+        if precomputed_inner is not None:
+            self._cached_inner_usage = precomputed_inner
+            inner_total, inner_by_harness = precomputed_inner
+        elif not self.checkpoint.managed_inner_sessions:
+            inner_total, inner_by_harness = TokenUsage(), {}
+        elif self._coupled_budget_watcher_active and self.active_event.is_set():
+            self._coupled_budget_dirty = True
+            inner_total, inner_by_harness = (
+                self._cached_inner_usage
+                if self._cached_inner_usage is not None
+                else (TokenUsage(), {})
+            )
+        else:
+            inner_total, inner_by_harness = collect_managed_inner_usages(self)[:2]
+            self._cached_inner_usage = (inner_total, inner_by_harness)
         merged_by_harness = normalize_harness_usage_map(summary.by_harness)
         for hk, hu in inner_by_harness.items():
             merged_by_harness[hk] = merged_by_harness.get(hk, TokenUsage()).add(hu)
         combined_cost = summary.total.cost_usd + inner_total.cost_usd
+        coupled_eff: EffectiveSessionBudgetSnapshot | None = None
+        if (
+            self.checkpoint.managed_inner_sessions
+            and self._latest_coupled_budget_snapshot is not None
+            and self._latest_coupled_budget_snapshot.is_coupled
+        ):
+            coupled_eff = self._merge_coupled_budget_snapshot_monotonically(
+                self._latest_coupled_budget_snapshot,
+                own_override=summary,
+            )
+            combined_cost = max(combined_cost, coupled_eff.combined_usage.total.cost_usd)
         self.task.record_usage(
             total_tokens=summary.total.total_tokens + inner_total.total_tokens,
             cost_usd=combined_cost,
@@ -1160,7 +1182,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             unpriced_tokens=summary.total.unpriced_tokens + inner_total.unpriced_tokens,
         )
         if self.task.should_stop or self._check_pause_at_cost_limit(
-            max(self.task.used_cost_usd, combined_cost)
+            max(self.task.used_cost_usd, combined_cost),
+            coupled_snapshot=coupled_eff,
         ):
             return
         for hk, reason in self.task.exhausted_harness_budgets().items():
@@ -1183,6 +1206,16 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 self.operator_interrupt.set()
             return
         if self.checkpoint.managed_inner_sessions:
+            if self._coupled_budget_watcher_active and self.active_event.is_set():
+                cached_eff = self._latest_coupled_budget_snapshot
+                if cached_eff is not None and cached_eff.is_coupled:
+                    effective_cost = max(
+                        self.task.used_cost_usd,
+                        cached_eff.combined_usage.total.cost_usd,
+                    )
+                    if self._check_pause_at_cost_limit(effective_cost, coupled_snapshot=cached_eff):
+                        self.operator_interrupt.set()
+                return
             self.refresh_combined_budget_usage()
         else:
             super()._poll_pause_at_cost_limit(coupled_snapshot=coupled_snapshot)

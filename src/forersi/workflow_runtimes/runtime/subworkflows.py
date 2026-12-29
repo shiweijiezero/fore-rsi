@@ -302,7 +302,15 @@ async def execute_subworkflow(
     if configure_workflow is not None:
         configure_workflow(runner.workflow)
     await _abort_if_parent_stopping()
-    runner.workflow.parent_usage_listener = parent.usage_ledger.refresh_from_subworkflow_usage
+    runner.workflow.parent_usage_listener = (
+        lambda sub_summary, _sub_name=sub_name, _node_id=clean_node_id: (
+            parent.usage_ledger.fold_subworkflow_usage(
+                _sub_name,
+                sub_summary,
+                node_id=_node_id,
+            )
+        )
+    )
     runner.workflow.parent_auth_listener = parent.set_harness_auth_required
     if not parent.storage_abandoned:
         upsert_subworkflow_binding(
@@ -369,9 +377,13 @@ async def execute_subworkflow(
             sub_dir,
             fallback_reason=runner.workflow.stop_reason or "",
         )
+        final_sub_usage = runner.workflow.cached_usage_summary
         if not runner.workflow.standby and not runner.workflow.storage_abandoned:
             with suppress(OSError, ValueError):
-                runner.workflow.flush_usage(force=True)
+                final_sub_usage = await runner.workflow.flush_usage_async(force=True)
+        if final_sub_usage is None and not runner.workflow.storage_abandoned:
+            with suppress(OSError, ValueError):
+                final_sub_usage = await asyncio.to_thread(runner.workflow.collect_usage)
         if not parent.storage_abandoned:
             upsert_subworkflow_binding(
                 parent.session_directory,
@@ -384,7 +396,12 @@ async def execute_subworkflow(
                     summary=summary,
                 ),
             )
-            parent.usage_ledger.refresh_from_subworkflow_usage()
+            if final_sub_usage is not None:
+                parent.usage_ledger.fold_subworkflow_usage(
+                    sub_name,
+                    final_sub_usage,
+                    node_id=clean_node_id,
+                )
 
     return build_subworkflow_result(
         name=sub_name,
@@ -393,7 +410,11 @@ async def execute_subworkflow(
         subworkflow_directory=sub_dir,
         node_id=clean_node_id,
         summary=summary,
-        usage=runner.workflow.collect_usage(),
+        usage=(
+            final_sub_usage
+            if final_sub_usage is not None
+            else await asyncio.to_thread(runner.workflow.collect_usage)
+        ),
     )
 
 
