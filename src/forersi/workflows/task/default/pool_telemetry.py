@@ -27,6 +27,7 @@ from forersi.reporting import (
 )
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.evaluation.metrics import evaluate_landmark_gaps
+from forersi.workflow_runtimes.exploration_pool import canonical_valid_conditions
 from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.handoffs.roster import MAX_ON_DEMAND_PARALLEL_CHECKERS
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
@@ -452,27 +453,73 @@ def build_comparison_catalog_summary(
         it.exploration_id == BASELINE_ID and it.status in ("mature", "retired") for it in items
     )
     primary_pairs: set[tuple[str, str]] = set()
-    adopted_conds: set[str] = set()
+    mature_valid_conds: set[str] = set()
+    canonical_conds_by_id: dict[str, set[str]] = {}
+    checker_rejected_ids: set[str] = set()
     for it in items:
+        if it.exploration_id is not None:
+            canonical_conds_by_id[it.exploration_id] = set(
+                canonical_valid_conditions(it.measurements)
+            )
+            if it.status == "rejected" or (it.status == "retired" and it.checker_name is not None):
+                checker_rejected_ids.add(it.exploration_id)
         if it.status in ("exploring", "queued_for_experiment", "experimenting", "mature"):
             for tm in it.target_metrics:
                 primary_pairs.add((tm.condition, tm.metric))
         if it.status == "mature":
-            adopted_conds.update(it.adopted_conditions)
+            mature_valid_conds.update(canonical_valid_conditions(it.measurements))
 
     baseline_idx, groups = group_measurements(items, include_stage_history=False)
     groups = comparable_groups(items, groups)
     ranked: list[tuple[tuple[int, int, int], dict[str, object]]] = []
-    adopted_seen: dict[str, int] = {}
+    mature_cond_seen: dict[str, int] = {}
     for idx, (key, obs_list) in enumerate(groups.items()):
-        valid_obs = [o for o in obs_list if o.measurement.value is not None]
-        if not valid_obs:
+        is_scoped_only_series = bool(obs_list) and all(
+            bool(o.measurement.scope) and o.measurement.scope.strip().lower() != "global"
+            for o in obs_list
+            if o.measurement.value is not None
+        )
+        valid_only = [
+            o
+            for o in obs_list
+            if o.is_mature
+            and o.measurement.status == "valid"
+            and o.measurement.value is not None
+            and (
+                is_scoped_only_series
+                or (
+                    o.measurement.condition in canonical_conds_by_id.get(o.exploration_id, ())
+                    and (
+                        not o.measurement.scope
+                        or o.measurement.scope.strip().lower() == "global"
+                    )
+                )
+            )
+        ]
+        cand_obs = (
+            valid_only
+            or [
+                o
+                for o in obs_list
+                if o.is_mature
+                and o.measurement.status == "reference"
+                and o.measurement.value is not None
+            ]
+            or [
+                o
+                for o in obs_list
+                if o.exploration_id not in checker_rejected_ids
+                and o.measurement.status == "reference"
+                and o.measurement.value is not None
+            ]
+        )
+        if not cand_obs:
             continue
         condition, metric, unit, direction = key
         base = comparison_baseline(obs_list, baseline_idx)
         higher = direction == "higher"
         best = max(
-            valid_obs,
+            cand_obs,
             key=lambda o: (
                 float(o.measurement.value or 0.0) if higher else -float(o.measurement.value or 0.0)
             ),
@@ -505,11 +552,11 @@ def build_comparison_catalog_summary(
                 if gaps.vs_target is not None and gaps.vs_target.relative_vs_anchor_pct is not None
                 else None
             )
-        is_adopted_lead = False
-        if condition in adopted_conds and adopted_seen.get(condition, 0) < 2:
-            adopted_seen[condition] = adopted_seen.get(condition, 0) + 1
-            is_adopted_lead = True
-        if gaps.matched_landmarks or (condition, metric) in primary_pairs or is_adopted_lead:
+        is_mature_valid_lead = False
+        if condition in mature_valid_conds and mature_cond_seen.get(condition, 0) < 2:
+            mature_cond_seen[condition] = mature_cond_seen.get(condition, 0) + 1
+            is_mature_valid_lead = True
+        if gaps.matched_landmarks or (condition, metric) in primary_pairs or is_mature_valid_lead:
             tier = 0
         elif base is not None:
             tier = 1
