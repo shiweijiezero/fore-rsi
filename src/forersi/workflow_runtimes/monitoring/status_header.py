@@ -1227,7 +1227,7 @@ def _build_runtime_health_pulse_line(
                         used_harnesses.add(ah)
     if used_harnesses:
         with suppress(Exception):
-            from forersi.agent_runtimes.session_profiles import (
+            from forersi.agent_runtimes.account_profiles import (
                 summarize_session_oauth_pool_health,
             )
 

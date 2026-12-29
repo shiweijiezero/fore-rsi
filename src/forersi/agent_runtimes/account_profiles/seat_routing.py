@@ -5,9 +5,12 @@
 
 Sits directly above `oauth_pool` and `quota_monitor`:
   - `<0.05ms` stat-signature-cached seat-to-profile lookup (`resolve_member_session_oauth_profile_id`)
-  - Unified effective-deadline waterfall concentration (ranking by `min(long_resets_at,
-    subscription_expires_at)` runway slack with permanent-expiry precedence in the same urgency
-    band, focusing concurrency onto the top 1–2 urgent accounts before cascading to #3+)
+  - Physical effective-deadline waterfall concentration: ranks enabled accounts strictly by
+    `min(long_resets_at, subscription_expires_at)` runway slack (permanent expiry breaks ties only
+    within the same urgency hour), concentrating seats onto the #1 urgent healthy account up to a
+    model-aware anti-risk soft concurrency cap (`25.0` default / `15.0` heavy reasoning; control
+    seats weighted `0.15`) before cascading smoothly to #2, #3+ on soft-cap fill, `<20%` 5h low
+    watermark, or `429` cooldown
   - Off-loop lease binding (`bind_member_session_oauth_lease`), post-turn reconciliation & clean
     boundary yielding (`reconcile_seat_oauth_lease_after_turn`), single-family failover
     (`failover_member_oauth_profile`), and explicit per-seat pinning (`set_session_seat_assignment`).
@@ -15,15 +18,13 @@ Sits directly above `oauth_pool` and `quota_monitor`:
 
 from __future__ import annotations
 
+import re
 import time
-import zlib
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 
 from forersi.agent_runtimes.quota_monitor import (
-    SUBSCRIPTION_EXPIRY_FINAL_GRACE_SECONDS,
-    SUBSCRIPTION_EXPIRY_HIGH_QUOTA_FRACTION,
     ProfileRunwayAssessment,
     evaluate_profile_runway_slack,
     is_profile_quota_healthy,
@@ -79,18 +80,16 @@ __all__ = [
     "set_session_seat_assignment",
 ]
 
-_POST_RESET_YIELD_SLACK_GAP_SECONDS = 21_600.0
+_SAME_URGENCY_HOUR_SECONDS = 3_600.0
 _TIGHTENING_MULTI_BUCKET_SLACK_SECONDS = 86_400.0
-_CONCURRENT_SLACK_BAND_SECONDS = 18_000.0
-_CO_URGENT_WATERFALL_GAP_SECONDS = 43_200.0
-_EXPIRY_URGENCY_BONUS_SECONDS = 18_000.0
-_URGENT_DRAIN_HORIZON_SECONDS = 172_800.0
-_URGENT_SHORT_WINDOW_LOW_WATERMARK = 0.20
-_URGENT_LOW_WATERMARK_TAIL_LOAD = 1.0
-_MAX_WATERFALL_FOCUS_ACCOUNTS = 2
-_STEADY_PREFERRED_SEATS_PER_PROFILE = 3.0
+_SHORT_WINDOW_LOW_WATERMARK = 0.20
+_DEFAULT_SOFT_CONCURRENCY_CAP = 25.0
+_HEAVY_REASONING_SOFT_CONCURRENCY_CAP = 15.0
+_SEAT_CAP_EPSILON = 1e-6
 _LIGHT_CONTROL_SEAT_WEIGHT = 0.15
 _HEAVY_EXECUTION_SEAT_WEIGHT = 1.0
+_HEAVY_REASONING_MODEL_TOKENS: frozenset[str] = frozenset({"carbon", "opus", "reasoner"})
+_HEAVY_REASONING_O_SERIES_TOKENS: frozenset[str] = frozenset({"o1", "o3"})
 _LIGHT_CONTROL_SEAT_ROLES: frozenset[str] = frozenset(
     {
         "coordinator",
@@ -365,11 +364,15 @@ def select_ephemeral_session_oauth_profile(
             else active_account_profile_id(normalized, home=home)
         )
         return (fallback, session_dir)
-    frontier = _select_concurrent_frontier(assessments, allow_idle_ignition=True, now=base_now)
-    return (
-        frontier[zlib.crc32(shard_seed.encode()) % len(frontier)].profile.profile_id,
-        session_dir,
+    _ = shard_seed
+    chosen = _select_waterfall_profile(
+        normalized,
+        assessments,
+        model=default_model,
+        incoming_weight=_HEAVY_EXECUTION_SEAT_WEIGHT,
+        allow_idle_ignition=True,
     )
+    return (chosen.profile.profile_id, session_dir)
 
 
 # -------------------------------------------------------------------------
@@ -919,29 +922,41 @@ def _effective_deadline_seconds(item: ProfileRunwayAssessment) -> float:
     return min(candidates) if candidates else float("inf")
 
 
-def _waterfall_effective_slack(item: ProfileRunwayAssessment) -> float | None:
-    """Return effective-deadline slack with a 1-short-window bonus for permanent-expiry accounts.
+def _soft_concurrency_cap_for_model(
+    normalized_harness: str,
+    model: str | None,
+) -> float:
+    """Return per-account anti-risk soft concurrency cap (`15.0` heavy reasoning, `25.0` default)."""
+    raw = (model or "").strip().lower()
+    if not raw:
+        return _DEFAULT_SOFT_CONCURRENCY_CAP
+    tokens = set(re.findall(r"[a-z0-9]+", raw))
+    if tokens & _HEAVY_REASONING_MODEL_TOKENS:
+        return _HEAVY_REASONING_SOFT_CONCURRENCY_CAP
+    if (tokens & _HEAVY_REASONING_O_SERIES_TOKENS) and "mini" not in tokens:
+        return _HEAVY_REASONING_SOFT_CONCURRENCY_CAP
+    if normalized_harness == "antigravity" and "orchestrator" in tokens and "neon" not in tokens:
+        return _HEAVY_REASONING_SOFT_CONCURRENCY_CAP
+    return _DEFAULT_SOFT_CONCURRENCY_CAP
 
-    Preserves natural `min(long_resets_at, subscription_expires_at)` urgency so an account whose
-    weekly quota vanishes tonight is never starved by a subscription expiring days later, while
-    giving permanent-expiry accounts strict precedence over renewing peers in the same urgency band.
-    """
-    if item.slack_seconds is None:
-        return None
-    if item.subscription_expiry_priority:
-        return item.slack_seconds - _EXPIRY_URGENCY_BONUS_SECONDS
-    return item.slack_seconds
+
+def _is_below_short_window_low_watermark(item: ProfileRunwayAssessment) -> bool:
+    """Return `True` when `item`'s 5h short window is measured below the 20% low watermark."""
+    return (
+        item.short_remaining_fraction is not None
+        and item.short_remaining_fraction < _SHORT_WINDOW_LOW_WATERMARK
+    )
 
 
-def _waterfall_sort_key(
+def _physical_waterfall_sort_key(
     item: ProfileRunwayAssessment,
 ) -> tuple[int, int, float, int, int, float, float, bool, str]:
-    """Load-independent waterfall urgency rank shared across routing, overflow, and clean yielding."""
-    wf_slack = _waterfall_effective_slack(item)
+    """Pure physical effective-deadline urgency rank (`min(long_resets_at, subscription_expires_at)`)."""
+    slack = item.slack_seconds
     return (
         item.pi_tier,
-        0 if wf_slack is not None else 1,
-        wf_slack if wf_slack is not None else float("inf"),
+        0 if slack is not None else 1,
+        slack if slack is not None else float("inf"),
         0 if item.subscription_expiry_priority else 1,
         -item.required_short_resets,
         -(item.long_remaining_fraction if item.long_remaining_fraction is not None else 1.0),
@@ -951,65 +966,68 @@ def _waterfall_sort_key(
     )
 
 
-def _is_urgent_drain_account(item: ProfileRunwayAssessment, *, now: float) -> bool:
-    """Return `True` when `item` is permanently expiring or within 48h of cutoff with remaining weekly quota."""
-    if item.subscription_expiry_priority:
-        return True
-    eff_deadline = _effective_deadline_seconds(item)
-    if eff_deadline == float("inf"):
-        return False
-    remaining_s = max(0.0, eff_deadline - now)
-    if remaining_s > _URGENT_DRAIN_HORIZON_SECONDS:
-        return False
-    long_rem = item.long_remaining_fraction
-    if long_rem is None:
-        return True
-    if remaining_s <= SUBSCRIPTION_EXPIRY_FINAL_GRACE_SECONDS:
-        return long_rem > 0.05
-    return long_rem >= SUBSCRIPTION_EXPIRY_HIGH_QUOTA_FRACTION
+def _wins_same_hour_expiry_tiebreak(
+    candidate: ProfileRunwayAssessment,
+    other: ProfileRunwayAssessment,
+) -> bool:
+    """Return `True` when permanent subscription expiry breaks a same-urgency-hour tie over `other`.
 
-
-def _profile_effective_seat_cap(item: ProfileRunwayAssessment, *, now: float) -> float:
-    """Return weighted seat capacity before waterfall overflow (`inf` for urgent healthy 5h buckets).
-
-    Urgent high-remaining accounts (permanent cutoff or effective deadline within 48h) absorb
-    unbounded focal concurrency until their 5h bucket physically drops below 20% (spilling new
-    seats after leaving 1.0 tail load) or hits 429 cooldown. Non-urgent steady-state accounts
-    retain the healthy 3.0 weighted-seat concurrency balance cap.
+    Weekly quota expiring tonight carries the same value as a subscription lapsing tomorrow, so
+    permanent expiry never jumps across days ahead of a tighter weekly reset and only decides ties
+    when both accounts sit within `_SAME_URGENCY_HOUR_SECONDS` (1 hour) of runway slack.
     """
-    if _is_urgent_drain_account(item, now=now):
-        if (
-            item.short_remaining_fraction is not None
-            and item.short_remaining_fraction < _URGENT_SHORT_WINDOW_LOW_WATERMARK
-        ):
-            return _URGENT_LOW_WATERMARK_TAIL_LOAD
-        return float("inf")
-    return _STEADY_PREFERRED_SEATS_PER_PROFILE
+    if (
+        candidate.pi_tier != other.pi_tier
+        or not candidate.subscription_expiry_priority
+        or other.subscription_expiry_priority
+    ):
+        return False
+    if candidate.slack_seconds is None or other.slack_seconds is None:
+        return False
+    return (candidate.slack_seconds - other.slack_seconds) <= _SAME_URGENCY_HOUR_SECONDS
+
+
+def _rank_waterfall_profiles(
+    assessments: Sequence[ProfileRunwayAssessment],
+) -> list[ProfileRunwayAssessment]:
+    """Rank healthy profiles by physical runway slack, using permanent expiry only within 1 hour."""
+    ordered = sorted(assessments, key=_physical_waterfall_sort_key)
+    for idx in range(1, len(ordered)):
+        pos = idx
+        while pos > 0 and _wins_same_hour_expiry_tiebreak(ordered[pos], ordered[pos - 1]):
+            ordered[pos - 1], ordered[pos] = ordered[pos], ordered[pos - 1]
+            pos -= 1
+    return ordered
 
 
 def _strictly_outranks_for_yield(
     candidate: ProfileRunwayAssessment,
     current: ProfileRunwayAssessment,
     *,
-    now: float,
+    soft_cap: float,
+    incoming_weight: float,
 ) -> bool:
-    """Return `True` when `candidate` is strictly higher in the waterfall without ping-pong risk."""
+    """Return `True` when `candidate` strictly outranks `current` at a clean handoff without ping-pong."""
     if candidate.pi_tier > current.pi_tier:
         return False
-    if candidate.active_seat_load >= _profile_effective_seat_cap(candidate, now=now):
+    if _is_below_short_window_low_watermark(candidate):
         return False
-    cand_wf = _waterfall_effective_slack(candidate)
-    curr_wf = _waterfall_effective_slack(current)
-    if cand_wf is None:
+    if candidate.active_seat_load + incoming_weight > soft_cap + _SEAT_CAP_EPSILON:
         return False
-    if curr_wf is None:
+    if _is_below_short_window_low_watermark(current):
         return True
-    if cand_wf + _POST_RESET_YIELD_SLACK_GAP_SECONDS <= curr_wf:
+    cand_slack = candidate.slack_seconds
+    curr_slack = current.slack_seconds
+    if cand_slack is None:
+        return False
+    if curr_slack is None:
+        return True
+    if cand_slack + _SAME_URGENCY_HOUR_SECONDS < curr_slack:
         return True
     return (
         candidate.subscription_expiry_priority
         and not current.subscription_expiry_priority
-        and cand_wf < curr_wf
+        and cand_slack <= curr_slack + _SAME_URGENCY_HOUR_SECONDS
     )
 
 
@@ -1024,6 +1042,8 @@ def _find_tighter_yield_candidate(
     now: float,
 ) -> ProfileRunwayAssessment | None:
     current_profile_id = current_assessed.profile.profile_id
+    soft_cap = _soft_concurrency_cap_for_model(normalized, model)
+    incoming_weight = _seat_load_weight(base_full_seat)
     seat_counts, seat_loads = _measure_leased_seats_by_profile(
         pool.seat_leases,
         pool.enabled_profiles,
@@ -1046,12 +1066,16 @@ def _find_tighter_yield_candidate(
             )
         )
         is not None
-        and _strictly_outranks_for_yield(assessed, current_assessed, now=now)
+        and _strictly_outranks_for_yield(
+            assessed,
+            current_assessed,
+            soft_cap=soft_cap,
+            incoming_weight=incoming_weight,
+        )
     ]
     if not tighter:
         return None
-    tighter.sort(key=_waterfall_sort_key)
-    return tighter[0]
+    return _rank_waterfall_profiles(tighter)[0]
 
 
 def _evaluate_desired_seat_profile(
@@ -1150,9 +1174,10 @@ def _evaluate_desired_seat_profile(
             ) is not None:
                 return (waterfall_yield, waterfall_yield.profile.profile_id)
 
-            current_wf = _waterfall_effective_slack(assessed_existing)
+            current_slack = assessed_existing.slack_seconds
             current_is_urgent = (
-                current_wf is not None and current_wf <= _TIGHTENING_MULTI_BUCKET_SLACK_SECONDS
+                current_slack is not None
+                and current_slack <= _TIGHTENING_MULTI_BUCKET_SLACK_SECONDS
             )
             idle_ignitions = [
                 assessed
@@ -1173,17 +1198,16 @@ def _evaluate_desired_seat_profile(
                 and (assessed.needs_long_ignition or assessed.needs_urgent_short_ignition)
                 and (
                     not current_is_urgent
-                    or _waterfall_sort_key(assessed) < _waterfall_sort_key(assessed_existing)
+                    or _rank_waterfall_profiles((assessed, assessed_existing))[0].profile.profile_id
+                    == assessed.profile.profile_id
                 )
             ]
             if idle_ignitions:
-                idle_ignitions.sort(
-                    key=lambda item: (
-                        0 if item.needs_long_ignition else 1,
-                        _waterfall_sort_key(item),
-                    )
+                ranked_ignitions = sorted(
+                    _rank_waterfall_profiles(idle_ignitions),
+                    key=lambda item: 0 if item.needs_long_ignition else 1,
                 )
-                return (idle_ignitions[0], idle_ignitions[0].profile.profile_id)
+                return (ranked_ignitions[0], ranked_ignitions[0].profile.profile_id)
         return (assessed_existing, leased_profile.profile_id)
 
     chosen = _select_best_profile_for_seat(
@@ -1207,92 +1231,83 @@ def _evaluate_desired_seat_profile(
     )
 
 
-def _partition_waterfall_tiers(
-    ordered: Sequence[ProfileRunwayAssessment],
-) -> list[list[ProfileRunwayAssessment]]:
-    """Group load-independent waterfall-ordered profiles into fixed focal tiers of size 1–2."""
-    tiers: list[list[ProfileRunwayAssessment]] = []
-    idx = 0
-    while idx < len(ordered):
-        lead = ordered[idx]
-        tier_group: list[ProfileRunwayAssessment] = [lead]
-        if idx + 1 < len(ordered) and _MAX_WATERFALL_FOCUS_ACCOUNTS >= 2:
-            runner_up = ordered[idx + 1]
-            lead_wf = _waterfall_effective_slack(lead)
-            runner_wf = _waterfall_effective_slack(runner_up)
-            if lead_wf is not None and runner_wf is not None:
-                slack_gap = runner_wf - lead_wf
-                co_urgent_head = (
-                    idx == 0
-                    and lead_wf <= _TIGHTENING_MULTI_BUCKET_SLACK_SECONDS
-                    and runner_wf <= _TIGHTENING_MULTI_BUCKET_SLACK_SECONDS
-                    and slack_gap <= _CO_URGENT_WATERFALL_GAP_SECONDS
-                )
-                if slack_gap <= _CONCURRENT_SLACK_BAND_SECONDS or co_urgent_head:
-                    tier_group.append(runner_up)
-        tiers.append(tier_group)
-        idx += len(tier_group)
-    return tiers
-
-
-def _select_concurrent_frontier(
+def _select_waterfall_profile(
+    normalized_harness: str,
     assessments: Sequence[ProfileRunwayAssessment],
     *,
+    model: str | None,
+    incoming_weight: float,
     allow_idle_ignition: bool,
-    now: float,
-) -> list[ProfileRunwayAssessment]:
-    """Select a waterfall-concentrated frontier of at most 1–2 urgent accounts before cascading.
+) -> ProfileRunwayAssessment:
+    """Select the single highest-priority waterfall account within its anti-risk soft cap.
 
-    Urgent high-remaining accounts (permanent cutoff or effective deadline within 48h) absorb
-    concentrated concurrency with no artificial 3-seat cap until their 5h bucket physically drops
-    below 20% (spilling after leaving 1.0 tail load) or hits 429 cooldown. Non-urgent steady-state
-    accounts balance cleanly in 3.0 weighted-seat waves.
+    Concentrates new seats onto the #1 most urgent healthy account (5h >= 20% and weighted load
+    within its model's soft cap: `25.0` default / `15.0` heavy reasoning) before cascading smoothly
+    to #2, #3, etc. Never dilutes seats onto low-urgency long-cycle accounts while urgent accounts
+    still have headroom.
     """
-    if len(assessments) <= 1:
-        return list(assessments)
+    if len(assessments) == 1:
+        return assessments[0]
     best_pi_tier = min(item.pi_tier for item in assessments)
     tier_matched = [item for item in assessments if item.pi_tier == best_pi_tier]
-    if len(tier_matched) <= 1:
-        return tier_matched
+    if len(tier_matched) == 1:
+        return tier_matched[0]
 
-    if allow_idle_ignition:
+    ordered = _rank_waterfall_profiles(tier_matched)
+    soft_cap = _soft_concurrency_cap_for_model(normalized_harness, model)
+
+    primary_healthy = [
+        item
+        for item in ordered
+        if not _is_below_short_window_low_watermark(item)
+        and item.active_seat_load + incoming_weight <= soft_cap + _SEAT_CAP_EPSILON
+    ]
+    lead_primary = primary_healthy[0] if primary_healthy else None
+    lead_is_urgent = (
+        lead_primary is not None
+        and lead_primary.slack_seconds is not None
+        and lead_primary.slack_seconds <= _TIGHTENING_MULTI_BUCKET_SLACK_SECONDS
+    )
+
+    if allow_idle_ignition and not lead_is_urgent:
         unmanned_long = [
             item
-            for item in tier_matched
+            for item in ordered
             if item.needs_long_ignition and item.active_seat_count == 0
         ]
         if unmanned_long:
-            unmanned_long.sort(key=_waterfall_sort_key)
-            return [unmanned_long[0]]
+            return unmanned_long[0]
         unmanned_short = [
             item
-            for item in tier_matched
+            for item in ordered
             if item.needs_urgent_short_ignition and item.active_seat_count == 0
         ]
         if unmanned_short:
-            unmanned_short.sort(key=_waterfall_sort_key)
-            return [unmanned_short[0]]
+            return unmanned_short[0]
 
-    ordered = sorted(tier_matched, key=_waterfall_sort_key)
-    tiers = _partition_waterfall_tiers(ordered)
+    if lead_primary is not None:
+        return lead_primary
 
-    for tier_group in tiers:
-        under_cap = [
-            item
-            for item in tier_group
-            if item.active_seat_load < _profile_effective_seat_cap(item, now=now)
-        ]
-        if under_cap:
-            return under_cap
+    under_cap_low = [
+        item
+        for item in ordered
+        if item.active_seat_load + incoming_weight <= soft_cap + _SEAT_CAP_EPSILON
+    ]
+    if under_cap_low:
+        return under_cap_low[0]
 
-    # Fallback wave only when every healthy account in the pool is already saturated at its base cap.
-    min_wave = min(int(item.active_seat_load // _STEADY_PREFERRED_SEATS_PER_PROFILE) for item in ordered)
-    wave_cap = (min_wave + 1) * _STEADY_PREFERRED_SEATS_PER_PROFILE
-    for tier_group in tiers:
-        under_wave = [item for item in tier_group if item.active_seat_load < wave_cap]
-        if under_wave:
-            return under_wave
-    return [ordered[0]]
+    healthy_wave_pool = [
+        item for item in ordered if not _is_below_short_window_low_watermark(item)
+    ] or ordered
+    min_wave = min(
+        int((item.active_seat_load + _SEAT_CAP_EPSILON) // soft_cap)
+        for item in healthy_wave_pool
+    )
+    wave_cap = (min_wave + 1) * soft_cap
+    for item in healthy_wave_pool:
+        if item.active_seat_load + incoming_weight <= wave_cap + _SEAT_CAP_EPSILON:
+            return item
+    return min(healthy_wave_pool, key=lambda item: item.active_seat_load)
 
 
 def _select_best_profile_for_seat(
@@ -1352,15 +1367,13 @@ def _select_best_profile_for_seat(
     ]
     if not assessments:
         return None
-    frontier = _select_concurrent_frontier(
+    return _select_waterfall_profile(
+        normalized_harness,
         assessments,
+        model=model,
+        incoming_weight=_seat_load_weight(base_full_seat),
         allow_idle_ignition=allow_idle_ignition,
-        now=base_now,
     )
-    if len(frontier) == 1:
-        return frontier[0]
-    min_load = min(item.active_seat_load for item in frontier)
-    return next(item for item in frontier if item.active_seat_load == min_load)
 
 
 def _build_new_seat_lease(
