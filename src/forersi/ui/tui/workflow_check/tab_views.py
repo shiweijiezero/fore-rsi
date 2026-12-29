@@ -117,8 +117,8 @@ def build_walkthrough_renderable(
                 else ""
             )
             verdict_prose.append(
-                "Python 调用点到 Jinja2 契约绑定、双向 MCP 工具对齐、状态门闩闭合、"
-                f"异步事件循环阻塞图与只读引用快照均已核验{coupled_note}。"
+                "Python/Jinja2 语法与继承、状态图可达性与出口工具对齐、FastMCP 工具签名、"
+                f"提示词渲染截面与只读引用快照均已核验{coupled_note}。"
             )
         else:
             coupled_note = (
@@ -127,8 +127,9 @@ def build_walkthrough_renderable(
                 else ""
             )
             verdict_prose.append(
-                "Python->Jinja2 call-site bindings, bidirectional MCP tool parity, state-latch "
-                f"closure, async blocking call-graph, and reference snapshots verified{coupled_note}."
+                "Python/Jinja2 syntax and template inheritance, StateGraph reachability and "
+                "exit-tool parity, FastMCP tool schemas, rendered cross-sections, and reference "
+                f"snapshots verified{coupled_note}."
             )
 
     action_row = Text(no_wrap=True)

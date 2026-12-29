@@ -87,6 +87,7 @@ RSYNC_EXCLUDES: tuple[str, ...] = (
     "node_modules",
     ".astro",
     "*.tgz",
+    "*.py[cod]",
 )
 FORBIDDEN_REMOTE_ROOT_PREFIXES: tuple[str, ...] = (
     "/home",
@@ -302,7 +303,7 @@ def run_full_local_verification(
         finally:
             cleanup_temporary_build_dirs(resolved_root)
 
-    stray = list_stray_build_artifacts(resolved_root)
+    stray = find_stray_build_artifacts(resolved_root)
     if stray:
         sys.stderr.write(f"FAILED [clean-tree] leftover build artifacts: {stray}\n")
         return 1
@@ -406,7 +407,7 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
     if (resolved_root / "src" / "forersi" / "workflows").is_dir():
         from forersi.workflow_runtimes.workflow_check import verify_all_builtin_workflows
 
-        for bundle in verify_all_builtin_workflows().values():
+        for bundle in verify_all_builtin_workflows(skip_package_hygiene=True).values():
             violations.extend(bundle.violations)
     return violations
 
@@ -719,7 +720,6 @@ def resolve_and_prepare_remote_root(
         f"{shlex.quote(normalized_root + '/.cache_home/matplotlib')} "
         f"{shlex.quote(normalized_root + '/.cache_home/xdg-data')} "
         f"{shlex.quote(normalized_root + '/.cache_home/xdg-state')}; "
-        f"touch {shlex.quote(remote_workspace + '.staging')}; "
         f"mount_target=$(df -Pk {quoted_root} | awk 'NR==2 {{print $NF}}'); "
         f"avail_kb=$(df -Pk {quoted_root} | awk 'NR==2 {{print $4}}'); "
         'if [ "$mount_target" = "/home" ] || [ "${mount_target#/home/}" != "$mount_target" ] || '
@@ -747,13 +747,11 @@ def build_remote_verification_script(
     normalized_root: str,
     remote_workspace: str,
     slug: str,
-    locally_added: Sequence[str],
     skip_wheel_e2e: bool,
     include_terminal_hooks: bool,
     remote_cargo_jobs: str,
 ) -> str:
     """Build a compact remote bash runner executing `verify_local.py --local` under per-slug `flock`."""
-    del locally_added
     cache_home = f"{normalized_root}/.cache_home"
     build_cache = f"{cache_home}/forersi/worktree-build/{slug}"
     flags = ["--local"]
@@ -780,7 +778,7 @@ export XDG_DATA_HOME={shlex.quote(cache_home + '/xdg-data')}
 export XDG_STATE_HOME={shlex.quote(cache_home + '/xdg-state')}
 export TMPDIR="/dev/shm/forersi-verify-{slug}-$$"
 mkdir -p "$TMPDIR" "$CARGO_TARGET_DIR" "$ZIG_LOCAL_CACHE_DIR"
-trap 'rm -rf "$TMPDIR" {shlex.quote(remote_workspace + ".staging")}' EXIT
+trap 'rm -rf "$TMPDIR"' EXIT
 exec 9>{shlex.quote(remote_workspace + '.lock')}
 flock -x 9
 cd {shlex.quote(remote_workspace)}
@@ -806,11 +804,9 @@ def run_remote_verification(
     """Sync `resolved_root` to `target` and execute parallel verification in a monitored process group.
 
     Remote execution lifecycle:
-        resolve_and_prepare_remote_root (reject `/` & `/home` via `df -P`, touch `<slug>.staging`)
-          --> rsync worktree to `<remote_root>/dev-workspaces/forersi-verify/<slug>`
-          --> launch `setsid bash` over open-stdin SSH pipe (stdin-EOF tears down remote PGID)
-          --> acquire per-slug `flock` + dual-cap cache GC (`<= 24h` & `<= 4` unlocked sets)
-          --> stage locally-added files as `A` + run `verify_local.py` + exit-hook cache GC
+        resolve_and_prepare_remote_root (reject `/` & `/home` via `df -P`, enforce >=10 GiB free)
+          --> rsync --delete worktree to `<remote_root>/dev-workspaces/forersi-verify/<slug>`
+          --> launch `setsid bash` over open-stdin SSH pipe (acquires per-slug `flock` + runs `verify_local.py --local`)
           --> `finally:` clean local transient build dirs & check clean-tree invariant
     """
     slug = compute_worktree_slug(resolved_root)
@@ -818,7 +814,6 @@ def run_remote_verification(
     if normalized_root is None:
         return 1
 
-    locally_added = collect_locally_added_paths(resolved_root)
     remote_workspace = f"{normalized_root}/dev-workspaces/forersi-verify/{slug}"
     sys.stdout.write(
         f"\n==> [verify-remote] Syncing `{resolved_root}` -> `{target.host}:{remote_workspace}`\n"
@@ -826,70 +821,20 @@ def run_remote_verification(
     sys.stdout.flush()
 
     try:
-        git_files = (
-            run_git_nul_paths(
-                resolved_root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"
-            )
-            if (resolved_root / ".git").exists() and shutil.which("git") is not None
-            else None
+        rsync_command = [
+            "rsync",
+            "-az",
+            "--delete",
+            *(f"--exclude={pattern}" for pattern in RSYNC_EXCLUDES),
+            f"{resolved_root}/",
+            f"{target.host}:{remote_workspace}/",
+        ]
+        synced = subprocess.run(
+            rsync_command,
+            stdin=subprocess.DEVNULL,
+            check=False,
+            creationflags=subprocess_background_flags(),
         )
-        if git_files is not None:
-            live_files = [
-                rel
-                for rel in git_files
-                if (resolved_root / rel).exists() or (resolved_root / rel).is_symlink()
-            ]
-            sync_tmp_parent = resolve_local_verify_tmp_root(resolved_root)
-            sync_tmp_parent.mkdir(parents=True, exist_ok=True)
-            try:
-                with tempfile.TemporaryDirectory(prefix="rsync-", dir=sync_tmp_parent) as sync_tmp:
-                    list_path = Path(sync_tmp) / ".forersi-sync-list.nul"
-                    list_path.write_bytes(
-                        b"\0".join(p.encode("utf-8", errors="surrogateescape") for p in live_files)
-                        + b"\0"
-                    )
-                    synced = subprocess.run(
-                        [
-                            "rsync",
-                            "-az",
-                            "--from0",
-                            f"--files-from={list_path}",
-                            f"{resolved_root}/",
-                            f"{target.host}:{remote_workspace}/",
-                        ],
-                        stdin=subprocess.DEVNULL,
-                        check=False,
-                        creationflags=subprocess_background_flags(),
-                    )
-                    if synced.returncode == 0:
-                        synced = subprocess.run(
-                            [
-                                "rsync",
-                                "-az",
-                                str(list_path),
-                                f"{target.host}:{remote_workspace}/.forersi-sync-list.nul",
-                            ],
-                            stdin=subprocess.DEVNULL,
-                            check=False,
-                            creationflags=subprocess_background_flags(),
-                        )
-            finally:
-                prune_empty_local_tmp_root(sync_tmp_parent, resolved_root)
-        else:
-            rsync_command = [
-                "rsync",
-                "-az",
-                "--delete",
-                *(f"--exclude={pattern}" for pattern in RSYNC_EXCLUDES),
-                f"{resolved_root}/",
-                f"{target.host}:{remote_workspace}/",
-            ]
-            synced = subprocess.run(
-                rsync_command,
-                stdin=subprocess.DEVNULL,
-                check=False,
-                creationflags=subprocess_background_flags(),
-            )
         if synced.returncode != 0:
             sys.stderr.write(
                 f"FAILED [verify-remote] rsync failed (exit code {synced.returncode})\n"
@@ -901,7 +846,6 @@ def run_remote_verification(
             normalized_root=normalized_root,
             remote_workspace=remote_workspace,
             slug=slug,
-            locally_added=locally_added,
             skip_wheel_e2e=skip_wheel_e2e,
             include_terminal_hooks=include_terminal_hooks,
             remote_cargo_jobs=remote_cargo_jobs,
@@ -951,7 +895,7 @@ def run_remote_verification(
 
     if return_code != 0:
         return return_code
-    stray = list_stray_build_artifacts(resolved_root)
+    stray = find_stray_build_artifacts(resolved_root)
     if stray:
         sys.stderr.write(f"FAILED [clean-tree] leftover local build artifacts: {stray}\n")
         return 1
@@ -1003,28 +947,6 @@ def resolve_git_merge_base(repository_root: Path) -> str | None:
         if completed.returncode == 0 and completed.stdout.strip():
             return completed.stdout.strip().splitlines()[0]
     return None
-
-
-def collect_locally_added_paths(repository_root: Path) -> list[str]:
-    """Return workspace-relative paths newly added relative to `origin/main`."""
-    if shutil.which("git") is None:
-        return []
-    base_ref = resolve_git_merge_base(repository_root)
-    untracked = run_git_nul_paths(
-        repository_root, "ls-files", "-z", "--others", "--exclude-standard"
-    )
-    added: set[str] = set(untracked or ())
-    if base_ref:
-        diff_added = run_git_nul_paths(
-            repository_root, "diff", "-z", "--name-only", "--diff-filter=A", base_ref
-        )
-        added.update(diff_added or ())
-    else:
-        cached_added = run_git_nul_paths(
-            repository_root, "diff", "-z", "--name-only", "--cached", "--diff-filter=A"
-        )
-        added.update(cached_added or ())
-    return sorted(added)
 
 
 def has_terminal_or_packaging_changes(
@@ -1361,11 +1283,13 @@ def cleanup_temporary_build_dirs(repository_root: Path) -> None:
             shutil.rmtree(egg_dir, ignore_errors=True)
 
 
-def list_stray_build_artifacts(worktree_root: Path) -> list[str]:
+def find_stray_build_artifacts(worktree_root: Path) -> list[str]:
     """Return relative names of leftover temporary build/packaging directories."""
-    from forersi.workflow_runtimes.workflow_check.hygiene import find_stray_build_artifacts
+    from forersi.workflow_runtimes.workflow_check.hygiene import (
+        find_stray_build_artifacts as _find_stray_build_artifacts,
+    )
 
-    return find_stray_build_artifacts(worktree_root)
+    return _find_stray_build_artifacts(worktree_root)
 
 
 def is_ci_environment() -> bool:
