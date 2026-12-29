@@ -2795,27 +2795,23 @@ class BaseAgent:
                     error=error,
                 )
                 if step_tool_calls is not None and step_tool_calls.outcome is None:
-                    err_non_mcp, err_ws_sig = await asyncio.to_thread(
-                        self._capture_tool_error_progress_snapshot
-                    )
+                    err_non_mcp = self._in_memory_tool_error_baseline(step_tool_calls)
                     err_pair = (tool.__name__, str(error))
                     step_tool_calls.tool_errors.append(err_pair)
                     step_tool_calls.unrecovered_tool_error = err_pair
                     step_tool_calls.error_snapshot_non_mcp_tools = err_non_mcp
-                    step_tool_calls.error_snapshot_workspace_sig = err_ws_sig
+                    step_tool_calls.error_snapshot_workspace_sig = ""
                 raise
             except Exception as error:
                 detail = f"{tool.__name__}: {type(error).__name__}: {error}"
                 self.last_unexpected_tool_error = detail
                 if step_tool_calls is not None and step_tool_calls.outcome is None:
-                    err_non_mcp, err_ws_sig = await asyncio.to_thread(
-                        self._capture_tool_error_progress_snapshot
-                    )
+                    err_non_mcp = self._in_memory_tool_error_baseline(step_tool_calls)
                     err_pair = (tool.__name__, detail)
                     step_tool_calls.tool_errors.append(err_pair)
                     step_tool_calls.unrecovered_tool_error = err_pair
                     step_tool_calls.error_snapshot_non_mcp_tools = err_non_mcp
-                    step_tool_calls.error_snapshot_workspace_sig = err_ws_sig
+                    step_tool_calls.error_snapshot_workspace_sig = ""
                 raise
             finally:
                 self.sync_turn_active_work_bindings()
@@ -3099,6 +3095,13 @@ class BaseAgent:
                     f"({last_error}). {resolved_retry}"
                 )
         return resolved_retry
+
+    def _in_memory_tool_error_baseline(self, step_tool_calls: StepToolCalls) -> int:
+        """Return O(1) in-memory tool baseline on MCP rejections without disk scans or `git` subprocesses."""
+        return max(
+            step_tool_calls.attempt_baseline_non_mcp_tools,
+            self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0),
+        )
 
     def _capture_tool_error_progress_snapshot(self) -> tuple[int, str]:
         """Capture `(non_mcp_native_tool_count, workspace_signature)` at a step boundary or `ToolError`."""

@@ -10,6 +10,7 @@ import json
 import sqlite3
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -46,14 +47,70 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PRESERVED_PAUSE_MEMBER_STATES",
+    "AgentStatesSnapshot",
     "build_live_member_state_entry",
     "build_member_state_entry",
     "build_saved_member_state_entry",
+    "capture_workflow_agent_states_snapshot",
     "list_workflow_team_members",
     "publish_workflow_agent_states",
     "read_preserved_pause_member_states",
     "resolve_effective_member_state",
+    "write_workflow_agent_states_snapshot",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveMemberCapture:
+    """Pure in-memory snapshot of one live `BaseAgent` taken on the event loop."""
+
+    agent: BaseAgent
+    workgroup: str
+    agent_name: str
+    role_name: str
+    activity_kind: str
+    harness_name: str
+    state: str
+    step: str | None
+    turn_started_at_seconds: float | None
+    item_ids: tuple[str, ...]
+    model: str | None
+    effort: str | None
+    specialty: str | None
+    skills: tuple[str, ...]
+    knowledge: tuple[str, ...]
+    active_subagents: int
+    max_subagents: int
+    native_session_id: str | None
+    tool_calls: int
+    compaction_events: int
+    turn_active: bool
+    launched_profile_id: str | None
+    operator_chat_owned: bool
+    paused_all: bool
+    completed_all: bool
+
+
+@dataclass(frozen=True, slots=True)
+class AgentStatesSnapshot:
+    """Immutable event-loop capture materialized and written off-loop to `runtime/agent_states.json`."""
+
+    shutdown_inactive: bool
+    effective_paused: bool
+    effective_completed: bool
+    inactive_all: bool
+    standby: bool
+    force_sync: bool
+    live_members: tuple[_LiveMemberCapture, ...]
+    uninstantiated_specs: tuple[tuple[str, str, str, str, str | None, tuple[str, ...]], ...] | None
+    uninstantiated_entries: tuple[dict[str, object], ...]
+    retired_records: tuple[tuple[str, tuple[tuple[str, tuple[Path, ...]], ...]], ...]
+    active_paused_pairs: frozenset[tuple[str, str]]
+    member_tool_call_counts: dict[str, int]
+    role_activity_kinds: dict[str, str]
+    auth_required_harnesses: tuple[str, ...]
+    quota_notices: tuple[dict[str, object], ...]
+    team_graph_metadata: dict[str, object]
 
 
 def read_preserved_pause_member_states(
@@ -548,13 +605,14 @@ def list_workflow_team_members(
     return listed_members
 
 
-def publish_workflow_agent_states(
+def capture_workflow_agent_states_snapshot(
     workflow: BaseWorkflow,
     *,
     paused_all: bool = False,
     completed_all: bool = False,
-) -> None:
-    """Persist `<session>/runtime/agent_states.json` and reconcile drifted resting worker badges."""
+    force_sync: bool = False,
+) -> AgentStatesSnapshot | None:
+    """Capture pure in-memory member and metadata state on the event loop for off-loop publishing."""
     shutdown_inactive = paused_all or completed_all
     is_completed_standby = (
         workflow.standby
@@ -565,28 +623,26 @@ def publish_workflow_agent_states(
     effective_paused = (paused_all or workflow.standby) and not effective_completed
     inactive_all = effective_paused or effective_completed
     if workflow.storage_abandoned or (workflow.shutting_down and not inactive_all):
-        return
+        return None
     from forersi.workflow_runtimes.base_agent import AgentState
 
-    states_file = workflow.runtime_directory / "agent_states.json"
     active_paused_pairs = (
-        workflow.paused_checkpoint_members()
+        frozenset(workflow.paused_checkpoint_members())
         if ((inactive_all or workflow.standby) and not effective_completed)
-        else set()
+        else frozenset()
     )
-    preserved_on_disk = (
-        read_preserved_pause_member_states(
-            workflow.runtime_directory,
-            active_paused_members=active_paused_pairs,
-        )
-        if (inactive_all or workflow.standby)
-        else {}
-    )
-    if effective_completed:
-        preserved_on_disk = {k: v for k, v in preserved_on_disk.items() if v == "failed"}
-    members: list[dict[str, object]] = []
+    tool_counts_copy = dict(workflow.member_tool_call_counts)
+    live_captures: list[_LiveMemberCapture] = []
     pane_badge_updates: list[tuple[BaseAgent, str]] = []
+    retired_groups: list[tuple[str, tuple[tuple[str, tuple[Path, ...]], ...]]] = []
+
     for group in tuple(workflow.workgroups.values()):
+        retired_groups.append(
+            (
+                group.workgroup_name,
+                tuple((k, tuple(v)) for k, v in tuple(group.retired_records.items())),
+            )
+        )
         for agent in tuple(group.agents.values()):
             runtime = agent.agent_runtime
             is_entry_or_coord = runtime.is_entry_pane or agent.role_name == "Coordinator"
@@ -620,22 +676,228 @@ def publish_workflow_agent_states(
                     or agent.state in (AgentState.READY, AgentState.RUNNING, AgentState.QUEUED)
                 )
             )
-            members.append(
-                build_live_member_state_entry(
-                    workflow,
-                    agent,
-                    paused_all=False if is_woken_standby_entry else effective_paused,
-                    completed_all=False if is_woken_standby_entry else effective_completed,
+            entry_paused = False if is_woken_standby_entry else effective_paused
+            entry_completed = False if is_woken_standby_entry else effective_completed
+            entry_inactive = entry_paused or entry_completed
+            model, effort = runtime.model_selection()
+            workgroup = agent.workgroup.workgroup_name
+            member_key = f"{workgroup}/{agent.agent_name}"
+            tool_calls = max(
+                0,
+                tool_counts_copy.get(member_key, runtime.desired_pane_tool_calls),
+            )
+            state_val = resolve_effective_member_state(workflow, agent)
+            tracker = agent.active_turn_work
+            turn_started = (
+                round(float(tracker.activity_slice_start), 3)
+                if (not entry_inactive and tracker is not None and tracker.attempt_active)
+                else None
+            )
+            active_items = tuple(agent.active_usage_node_ids())
+            launched_pid = (
+                runtime.launched_profile_stamp[0]
+                if runtime.launched_profile_stamp is not None
+                else None
+            )
+            live_captures.append(
+                _LiveMemberCapture(
+                    agent=agent,
+                    workgroup=workgroup,
+                    agent_name=agent.agent_name,
+                    role_name=agent.role_name,
+                    activity_kind=agent.activity_kind,
+                    harness_name=runtime.harness_name,
+                    state=state_val,
+                    step=agent.active_step_name,
+                    turn_started_at_seconds=turn_started,
+                    item_ids=active_items,
+                    model=model,
+                    effort=effort,
+                    specialty=agent.specialty or None,
+                    skills=tuple(s.slug for s in agent.mounted_skills()),
+                    knowledge=tuple(agent.mounted_knowledge_specs()),
+                    active_subagents=agent.active_subagent_count(),
+                    max_subagents=agent.effective_max_subagents(),
+                    native_session_id=runtime.native_session_id(),
+                    tool_calls=tool_calls,
+                    compaction_events=agent.observed_compaction_events,
+                    turn_active=runtime.turn_active,
+                    launched_profile_id=launched_pid,
+                    operator_chat_owned=runtime.operator_chat_owned,
+                    paused_all=entry_paused,
+                    completed_all=entry_completed,
                 )
             )
 
     if pane_badge_updates and not workflow.shutting_down:
         _schedule_pane_badge_updates(workflow, pane_badge_updates)
 
+    uninstantiated_paused = (effective_paused or workflow.standby) and not effective_completed
+    raw_specs = workflow.uninstantiated_member_state_specs(paused_all=uninstantiated_paused)
+    if raw_specs is not None:
+        uninstantiated_specs: tuple[
+            tuple[str, str, str, str, str | None, tuple[str, ...]], ...
+        ] | None = tuple(raw_specs)
+        uninstantiated_entries: tuple[dict[str, object], ...] = ()
+    else:
+        uninstantiated_specs = None
+        uninstantiated_entries = tuple(
+            dict(entry)
+            for entry in workflow.uninstantiated_member_state_entries(
+                paused_all=uninstantiated_paused
+            )
+        )
+
+    quota_notices: tuple[dict[str, object], ...] = ()
+    team_meta: dict[str, object] = {}
+    if not inactive_all:
+        raw_notices = workflow.agent_scheduler.quota_notices_snapshot()
+        quota_notices = tuple(dict(entry) for entry in raw_notices)
+        with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
+            team_meta = dict(workflow.team_graph_metadata())
+
+    return AgentStatesSnapshot(
+        shutdown_inactive=shutdown_inactive,
+        effective_paused=effective_paused,
+        effective_completed=effective_completed,
+        inactive_all=inactive_all,
+        standby=workflow.standby,
+        force_sync=force_sync or inactive_all,
+        live_members=tuple(live_captures),
+        uninstantiated_specs=uninstantiated_specs,
+        uninstantiated_entries=uninstantiated_entries,
+        retired_records=tuple(retired_groups),
+        active_paused_pairs=active_paused_pairs,
+        member_tool_call_counts=tool_counts_copy,
+        role_activity_kinds=dict(workflow.declared_role_activity_kinds()),
+        auth_required_harnesses=(
+            tuple(sorted(workflow.auth_required_harnesses)) if not shutdown_inactive else ()
+        ),
+        quota_notices=quota_notices,
+        team_graph_metadata=team_meta,
+    )
+
+
+def _materialize_captured_live_member(
+    workflow: BaseWorkflow,
+    cap: _LiveMemberCapture,
+) -> dict[str, object]:
+    """Resolve disk-backed transcript/account fields for a captured live member off the event loop."""
+    inactive_all = cap.paused_all or cap.completed_all
+    runtime = cap.agent.agent_runtime
+    files = runtime.conversation_files()
+    rotation_due = (not inactive_all) and (
+        cap.agent.evaluate_window_lifecycle_decision().should_recycle
+        if cap.operator_chat_owned
+        else (check_boundary_rotation_due(cap.agent) is not None)
+    )
+    mid_conv = is_member_mid_conversation(
+        member_state=cap.state,
+        active_item_ids=cap.item_ids,
+        has_saved_conversation=runtime.has_saved_conversation(),
+        turn_active=cap.turn_active,
+        inactive_all=inactive_all,
+    )
+    actively_executing = not inactive_all and (
+        cap.turn_active or cap.state in ("running", "queued")
+    )
+    launched_pid = cap.launched_profile_id if mid_conv else None
+    acct_profile, acct_label = _describe_member_bound_account(
+        cap.harness_name,
+        workflow.session_directory,
+        cap.workgroup,
+        cap.agent_name,
+        default_model=cap.model,
+        launched_profile_id=launched_pid,
+        actively_executing=actively_executing,
+    )
+    return build_member_state_entry(
+        workgroup=cap.workgroup,
+        agent_name=cap.agent_name,
+        role_name=cap.role_name,
+        activity_kind=cap.activity_kind,
+        harness_name=cap.harness_name,
+        state=cap.state,
+        step=cap.step,
+        turn_started_at_seconds=cap.turn_started_at_seconds,
+        item_ids=cap.item_ids,
+        model=cap.model,
+        effort=cap.effort,
+        specialty=cap.specialty,
+        skills=cap.skills,
+        knowledge=cap.knowledge,
+        active_subagents=cap.active_subagents,
+        max_subagents=cap.max_subagents,
+        native_session_id=cap.native_session_id,
+        transcript_path=str(files[-1]) if files else None,
+        tool_calls=cap.tool_calls,
+        account_profile=acct_profile,
+        account_label=acct_label,
+        compaction_events=cap.compaction_events,
+        rotation_recommended=rotation_due,
+        paused_all=cap.paused_all,
+        completed_all=cap.completed_all,
+    )
+
+
+def write_workflow_agent_states_snapshot(
+    workflow: BaseWorkflow,
+    snapshot: AgentStatesSnapshot,
+    *,
+    seq: int | None = None,
+) -> None:
+    """Materialize OAuth/account details and atomically persist `runtime/agent_states.json` off-loop."""
+    if workflow.storage_abandoned or (workflow.shutting_down and not snapshot.inactive_all):
+        return
+    if seq is not None:
+        if seq < workflow.agent_states_written_seq:
+            return
+        if not snapshot.force_sync and seq < workflow.agent_states_latest_seq:
+            return
+
+    states_file = workflow.runtime_directory / "agent_states.json"
+    effective_paused = snapshot.effective_paused
+    effective_completed = snapshot.effective_completed
+    inactive_all = snapshot.inactive_all
+
+    preserved_on_disk = (
+        read_preserved_pause_member_states(
+            workflow.runtime_directory,
+            active_paused_members=snapshot.active_paused_pairs,
+        )
+        if (inactive_all or snapshot.standby)
+        else {}
+    )
+    if effective_completed:
+        preserved_on_disk = {k: v for k, v in preserved_on_disk.items() if v == "failed"}
+
+    members: list[dict[str, object]] = [
+        _materialize_captured_live_member(workflow, cap) for cap in snapshot.live_members
+    ]
     live_keys = {(str(m["workgroup"]), str(m["agent"])) for m in members}
-    for extra_entry in workflow.uninstantiated_member_state_entries(
-        paused_all=(effective_paused or workflow.standby) and not effective_completed
-    ):
+
+    uninstantiated_paused = (effective_paused or snapshot.standby) and not effective_completed
+    uninstantiated_list: list[dict[str, object]] = []
+    if snapshot.uninstantiated_specs is not None:
+        for wg_name, ag_name, role_name, live_state, step, item_ids in snapshot.uninstantiated_specs:
+            if (wg_name, ag_name) in live_keys:
+                continue
+            uninstantiated_list.append(
+                build_saved_member_state_entry(
+                    workflow,
+                    workgroup=wg_name,
+                    agent_name=ag_name,
+                    role_name=role_name,
+                    state=live_state,
+                    step=step,
+                    item_ids=item_ids,
+                    paused_all=uninstantiated_paused,
+                )
+            )
+    else:
+        uninstantiated_list.extend(dict(e) for e in snapshot.uninstantiated_entries)
+
+    for extra_entry in uninstantiated_list:
         extra_key = (
             str(extra_entry.get("workgroup") or ""),
             str(extra_entry.get("agent") or ""),
@@ -659,10 +921,10 @@ def publish_workflow_agent_states(
     role_by_prefix = {role_name.lower(): role_name for role_name in workflow.agent_roles}
     for comp_name in getattr(workflow, "companion_role_names", ()):
         role_by_prefix.setdefault(str(comp_name).lower(), str(comp_name))
-    for group in tuple(workflow.workgroups.values()):
-        for full_key, paths in tuple(group.retired_records.items()):
+    for group_name, retired_items in snapshot.retired_records:
+        for full_key, paths in retired_items:
             wg_part, sep, ag_part = full_key.partition("/")
-            wg_name = wg_part.strip() if sep and wg_part.strip() else group.workgroup_name
+            wg_name = wg_part.strip() if sep and wg_part.strip() else group_name
             ag_name = ag_part.strip() if sep else full_key.strip()
             if not wg_name or not ag_name or (wg_name, ag_name) in live_keys:
                 continue
@@ -691,7 +953,7 @@ def publish_workflow_agent_states(
                 )
             )
 
-    if (workflow.standby or effective_completed) and states_file.is_file():
+    if (snapshot.standby or effective_completed) and states_file.is_file():
         with suppress(OSError, UnicodeError, json.JSONDecodeError):
             existing = json.loads(states_file.read_text(encoding="utf-8"))
             raw_members = existing.get("members") if isinstance(existing, dict) else None
@@ -704,7 +966,7 @@ def publish_workflow_agent_states(
                         if effective_completed:
                             if entry.get("state") != "failed":
                                 entry["state"] = "retired"
-                        elif (effective_paused or workflow.standby) and entry.get(
+                        elif (effective_paused or snapshot.standby) and entry.get(
                             "state"
                         ) not in PRESERVED_PAUSE_MEMBER_STATES:
                             entry["state"] = "paused"
@@ -717,7 +979,7 @@ def publish_workflow_agent_states(
                             entry["rotation_recommended"] = False
                         entry_wg = str(entry.get("workgroup") or "")
                         entry_ag = str(entry.get("agent") or "")
-                        cached_tc = workflow.member_tool_call_counts.get(f"{entry_wg}/{entry_ag}")
+                        cached_tc = snapshot.member_tool_call_counts.get(f"{entry_wg}/{entry_ag}")
                         raw_tc = entry.get("tool_calls")
                         if cached_tc is not None:
                             entry["tool_calls"] = max(0, int(cached_tc))
@@ -749,7 +1011,7 @@ def publish_workflow_agent_states(
                     entry["rotation_recommended"] = False
                     entry_wg = str(entry.get("workgroup") or "")
                     entry_ag = str(entry.get("agent") or "")
-                    cached_tc = workflow.member_tool_call_counts.get(f"{entry_wg}/{entry_ag}")
+                    cached_tc = snapshot.member_tool_call_counts.get(f"{entry_wg}/{entry_ag}")
                     raw_tc = entry.get("tool_calls")
                     if cached_tc is not None:
                         entry["tool_calls"] = max(0, int(cached_tc))
@@ -757,7 +1019,7 @@ def publish_workflow_agent_states(
                         entry["tool_calls"] = 0
             paused_obj: dict[str, object] = {
                 "members": raw_members,
-                "role_activity_kinds": workflow.declared_role_activity_kinds(),
+                "role_activity_kinds": snapshot.role_activity_kinds,
             }
             preserved_pools = (
                 _collect_session_oauth_pools_summary(
@@ -772,27 +1034,34 @@ def publish_workflow_agent_states(
             elif isinstance(existing.get("oauth_pools"), dict) and existing["oauth_pools"]:
                 paused_obj["oauth_pools"] = existing["oauth_pools"]
             paused_payload = json.dumps(paused_obj, ensure_ascii=False) + "\n"
-            try:
-                write_private_text(states_file, paused_payload)
-                st = states_file.stat()
-                workflow.last_published_states_entry = (
-                    (st.st_mtime_ns, st.st_size),
-                    paused_payload,
-                )
-            except OSError as error:
-                logger.warning(
-                    "Failed to persist paused agent_states snapshot {}: {}",
-                    states_file,
-                    error,
-                )
+            with workflow.agent_states_write_lock:
+                if seq is not None and seq < workflow.agent_states_written_seq:
+                    return
+                try:
+                    write_private_text(states_file, paused_payload)
+                    st = states_file.stat()
+                    workflow.last_published_states_entry = (
+                        (st.st_mtime_ns, st.st_size),
+                        paused_payload,
+                    )
+                    if seq is not None:
+                        workflow.agent_states_written_seq = max(
+                            workflow.agent_states_written_seq, seq
+                        )
+                except OSError as error:
+                    logger.warning(
+                        "Failed to persist paused agent_states snapshot {}: {}",
+                        states_file,
+                        error,
+                    )
         return
 
     payload_obj: dict[str, object] = {
         "members": members,
-        "role_activity_kinds": workflow.declared_role_activity_kinds(),
+        "role_activity_kinds": snapshot.role_activity_kinds,
     }
-    if not shutdown_inactive and workflow.auth_required_harnesses:
-        payload_obj["auth_required_harnesses"] = sorted(workflow.auth_required_harnesses)
+    if snapshot.auth_required_harnesses:
+        payload_obj["auth_required_harnesses"] = list(snapshot.auth_required_harnesses)
     oauth_pools_summary = (
         _collect_session_oauth_pools_summary(
             workflow.session_directory,
@@ -809,35 +1078,61 @@ def publish_workflow_agent_states(
     if oauth_pools_summary:
         payload_obj["oauth_pools"] = oauth_pools_summary
     if not inactive_all:
-        if quota_notices := workflow.agent_scheduler.quota_notices_snapshot():
-            payload_obj["quota_notices"] = quota_notices
-        with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
-            for key, val in workflow.team_graph_metadata().items():
-                if key != "members" and val:
-                    payload_obj[key] = val
+        if snapshot.quota_notices:
+            payload_obj["quota_notices"] = list(snapshot.quota_notices)
+        for key, val in snapshot.team_graph_metadata.items():
+            if key != "members" and val is not None:
+                payload_obj[key] = val
 
     payload = json.dumps(payload_obj, ensure_ascii=False) + "\n"
-    try:
-        current_stat = states_file.stat()
-        current_signature: tuple[int, int] | None = (
-            current_stat.st_mtime_ns,
-            current_stat.st_size,
-        )
-    except OSError:
-        current_signature = None
-    if (
-        not inactive_all
-        and workflow.last_published_states_entry is not None
-        and current_signature is not None
-        and workflow.last_published_states_entry == (current_signature, payload)
-    ):
-        return
-    try:
-        write_private_text(states_file, payload)
-        new_st = states_file.stat()
-        workflow.last_published_states_entry = ((new_st.st_mtime_ns, new_st.st_size), payload)
-    except OSError as error:
-        logger.warning("Failed to persist agent_states snapshot {}: {}", states_file, error)
+    with workflow.agent_states_write_lock:
+        if seq is not None:
+            if seq < workflow.agent_states_written_seq:
+                return
+            if not snapshot.force_sync and seq < workflow.agent_states_latest_seq:
+                return
+        try:
+            current_stat = states_file.stat()
+            current_signature: tuple[int, int] | None = (
+                current_stat.st_mtime_ns,
+                current_stat.st_size,
+            )
+        except OSError:
+            current_signature = None
+        if (
+            not inactive_all
+            and workflow.last_published_states_entry is not None
+            and current_signature is not None
+            and workflow.last_published_states_entry == (current_signature, payload)
+        ):
+            if seq is not None:
+                workflow.agent_states_written_seq = max(workflow.agent_states_written_seq, seq)
+            return
+        try:
+            write_private_text(states_file, payload)
+            new_st = states_file.stat()
+            workflow.last_published_states_entry = ((new_st.st_mtime_ns, new_st.st_size), payload)
+            if seq is not None:
+                workflow.agent_states_written_seq = max(workflow.agent_states_written_seq, seq)
+        except OSError as error:
+            logger.warning("Failed to persist agent_states snapshot {}: {}", states_file, error)
+
+
+def publish_workflow_agent_states(
+    workflow: BaseWorkflow,
+    *,
+    paused_all: bool = False,
+    completed_all: bool = False,
+) -> None:
+    """Persist `<session>/runtime/agent_states.json` synchronously and reconcile resting badges."""
+    snapshot = capture_workflow_agent_states_snapshot(
+        workflow,
+        paused_all=paused_all,
+        completed_all=completed_all,
+        force_sync=True,
+    )
+    if snapshot is not None:
+        write_workflow_agent_states_snapshot(workflow, snapshot)
 
 
 def _project_team_member_listing(

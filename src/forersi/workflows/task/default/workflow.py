@@ -1004,15 +1004,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             states[wg_name, ag_name] = live_state
         return states
 
-    def uninstantiated_member_state_entries(
+    def uninstantiated_member_state_specs(
         self,
         *,
         paused_all: bool = False,
-    ) -> Sequence[dict[str, object]]:
-        """Return `agent_states.json` member entries for active slots whose agents have not spawned yet."""
+    ) -> Sequence[tuple[str, str, str, str, str | None, tuple[str, ...]]] | None:
+        """Return pure in-memory specs for active slots whose agents have not spawned yet."""
+        _ = paused_all
         if self.prior_state == WorkflowState.COMPLETED and not self.active_event.is_set():
             return ()
-        entries: list[dict[str, object]] = []
+        specs: list[tuple[str, str, str, str, str | None, tuple[str, ...]]] = []
         for (
             wg_name,
             ag_name,
@@ -1024,19 +1025,29 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             group = self.workgroups.workgroups_by_name.get(wg_name)
             if group is not None and ag_name in group.agents:
                 continue
-            entries.append(
-                build_saved_member_state_entry(
-                    self,
-                    workgroup=wg_name,
-                    agent_name=ag_name,
-                    role_name=role_name,
-                    state=live_state,
-                    step=step,
-                    item_ids=item_ids,
-                    paused_all=paused_all,
-                )
+            specs.append((wg_name, ag_name, role_name, live_state, step, item_ids))
+        return specs
+
+    def uninstantiated_member_state_entries(
+        self,
+        *,
+        paused_all: bool = False,
+    ) -> Sequence[dict[str, object]]:
+        """Return `agent_states.json` member entries for active slots whose agents have not spawned yet."""
+        specs = self.uninstantiated_member_state_specs(paused_all=paused_all) or ()
+        return [
+            build_saved_member_state_entry(
+                self,
+                workgroup=wg_name,
+                agent_name=ag_name,
+                role_name=role_name,
+                state=live_state,
+                step=step,
+                item_ids=item_ids,
+                paused_all=paused_all,
             )
-        return entries
+            for wg_name, ag_name, role_name, live_state, step, item_ids in specs
+        ]
 
     def owns_workgroup_member_names_externally(self, workgroup_name: str) -> bool:
         """Manage `explorers` and `experimenters` seat identities exclusively in per-slot state."""
@@ -1182,9 +1193,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Atomically persist `<session>/runtime/workflow/checkpoint.json`."""
         if self.standby or self.storage_abandoned:
             return
-        self.task.flush_elapsed()
         retired_records = self._collect_checkpoint_retired_records(self.checkpoint.retired_records)
-        self.checkpoint = self.checkpoint.model_copy(
+        snapshot = self.checkpoint.model_copy(
             update={
                 "agent_name_counters": dict(self.agent_scheduler.agent_name_counters),
                 "coordinator_name": self.workgroups.global_workgroup.saved_agent_names.get(
@@ -1216,7 +1226,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "coordinator_open_watchpoints": list(self.coordinator_open_watchpoints),
             }
         )
-        save_checkpoint(self.session_directory, self.checkpoint)
+        self.checkpoint = snapshot
+
+        def _flush() -> None:
+            if self.standby or self.storage_abandoned:
+                return
+            self.task.flush_elapsed()
+            save_checkpoint(self.session_directory, snapshot)
+
+        self.schedule_checkpoint_flush(_flush)
 
     def has_pending_closeout_request(self) -> bool:
         """Return `True` when a promoted candidate is awaiting `VERIFY_CLOSEOUT` sign-off."""

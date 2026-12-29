@@ -69,6 +69,10 @@ _LINEAGE_GEN_BLOCK_RE = re.compile(
     flags=re.DOTALL,
 )
 _NODE_ID_REF_RE = re.compile(r"#(\d+)\b")
+_MD_SUBSECTION_HEADING_RE = re.compile(r"^(#{2,4})\s+(.+?)\s*$")
+_MD_HEADING_NORM_RE = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
+_FINAL_CONCLUSION_PREFIX = "- Final conclusion:"
+_ASSISTANT_TURN_HEADER_RE = re.compile(r"(?m)^Turn \d+ \(Assistant\):\s*$")
 _FINAL_SHIFT_ENTRY_RE = re.compile(
     r"(?m)^(?:Settled step \d+:|Turn \d+ \(User\):|Turn \d+ \(Autonomous Coordinator\):|"
     r"Latest user message still awaiting a prose reply before handoff:)"
@@ -762,18 +766,19 @@ def _render_active_live_heritage_markdown(
         u_spine, full_qa = extract_human_dialogue_heritage(active_files)
         if not (u_spine or full_qa):
             return ""
+        deduped_qa = _deduplicate_live_heritage_entries(full_qa, is_human_chat_role=True)
         if u_spine:
             blocks.append(
                 "\n\n".join(
                     ["## 3. Active Shift Chronological User Input Spine (Verbatim)", *u_spine]
                 )
             )
-        if full_qa:
+        if deduped_qa:
             blocks.append(
                 "\n\n".join(
                     [
                         "## 4. Active Shift Pre-Compaction Visible Dialogue & Actions (100% Uncapped)",
-                        *full_qa,
+                        *deduped_qa,
                     ]
                 )
             )
@@ -782,15 +787,175 @@ def _render_active_live_heritage_markdown(
     full_steps = extract_settled_step_heritage(active_files)
     if not full_steps:
         return ""
+    deduped_steps = _deduplicate_live_heritage_entries(full_steps, is_human_chat_role=False)
     blocks.append(
         "\n\n".join(
             [
                 "## 3. Active Shift Pre-Compaction Settled Steps, Submissions & Notices (100% Uncapped)",
-                *full_steps,
+                *deduped_steps,
             ]
         )
     )
     return "\n\n".join(blocks).rstrip() + "\n"
+
+
+def _is_recurring_source_intent_heading(heading: str) -> bool:
+    """Return `True` when a `##/###/####` heading restates source intent or governing causal principles."""
+    norm = _MD_HEADING_NORM_RE.sub(" ", heading.lower()).strip()
+    if not norm:
+        return False
+    if any(
+        phrase in norm
+        for phrase in (
+            "source intent",
+            "user intent",
+            "original intent",
+            "governing causal",
+            "governing principle",
+            "源头意图",
+            "原始意图",
+            "原则回顾",
+            "原则复述",
+            "原则自省",
+            "因果原则",
+        )
+    ):
+        return True
+    has_zh_intent = "用户意图" in norm and any(
+        tok in norm for tok in ("原则", "因果", "复述", "回顾", "重锚", "总结")
+    )
+    has_en_principle_recap = "principle" in norm and any(
+        tok in norm for tok in ("recap", "review", "reanchor", "re anchor", "summary", "alignment")
+    )
+    return has_zh_intent or has_en_principle_recap
+
+
+def _split_markdown_subsections(
+    prose: str,
+) -> tuple[str, list[tuple[int, str, str]]]:
+    """Split `prose` into `(preamble, [(level, heading, raw_section), ...])` outside code fences."""
+    lines = prose.splitlines()
+    preamble_lines: list[str] = []
+    sections: list[tuple[int, str, list[str]]] = []
+    in_fence = False
+    fence_marker = ""
+    for line in lines:
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            marker = stripped[:3]
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker
+            elif marker == fence_marker:
+                in_fence = False
+                fence_marker = ""
+        elif not in_fence and (match := _MD_SUBSECTION_HEADING_RE.match(line)) is not None:
+            level = len(match.group(1))
+            heading = match.group(2).strip()
+            sections.append((level, heading, [line]))
+            continue
+        if sections:
+            sections[-1][2].append(line)
+        else:
+            preamble_lines.append(line)
+    preamble = "\n".join(preamble_lines).strip()
+    return preamble, [(lvl, hd, "\n".join(buf).strip()) for lvl, hd, buf in sections]
+
+
+def _split_entry_prose(entry: str, *, is_human_chat_role: bool) -> tuple[str, str, str]:
+    """Split a heritage entry into `(preserved_prefix, prose_marker, prose_body)`."""
+    if not is_human_chat_role:
+        lines = entry.splitlines()
+        for idx, line in enumerate(lines):
+            if line.startswith(_FINAL_CONCLUSION_PREFIX):
+                prefix = "\n".join(lines[:idx]).rstrip()
+                first_body = line[len(_FINAL_CONCLUSION_PREFIX) :].lstrip()
+                rest_lines = lines[idx + 1 :]
+                body = (
+                    f"{first_body}\n" + "\n".join(rest_lines)
+                    if first_body and rest_lines
+                    else (first_body or "\n".join(rest_lines))
+                ).strip()
+                return prefix, _FINAL_CONCLUSION_PREFIX, body
+        return entry, "", ""
+
+    match = _ASSISTANT_TURN_HEADER_RE.search(entry)
+    if match is None:
+        return entry, "", ""
+    prefix = entry[: match.start()].rstrip()
+    marker = match.group(0).strip()
+    body = entry[match.end() :].strip()
+    return prefix, marker, body
+
+
+def _deduplicate_live_heritage_entries(
+    entries: Sequence[str],
+    *,
+    is_human_chat_role: bool,
+) -> tuple[str, ...]:
+    """Keep only the latest recurring source-intent recap and latest identical `##/###/####` sections."""
+    if len(entries) <= 1:
+        return tuple(entries)
+    parsed_entries: list[tuple[str, str, str, list[tuple[int, str, str]]]] = []
+    for entry in entries:
+        prefix, marker, body = _split_entry_prose(entry, is_human_chat_role=is_human_chat_role)
+        if not marker or not body:
+            parsed_entries.append((entry, "", "", []))
+            continue
+        preamble, sections = _split_markdown_subsections(body)
+        parsed_entries.append((prefix, marker, preamble, sections))
+
+    seen_source_intent = False
+    seen_exact_sections: set[tuple[str, str]] = set()
+    kept_reversed: list[str] = []
+
+    for prefix, marker, preamble, sections in reversed(parsed_entries):
+        if not marker:
+            kept_reversed.append(prefix)
+            continue
+        kept_sections_rev: list[tuple[int, str, str]] = []
+        for level, heading, raw_section in reversed(sections):
+            body_only = raw_section.partition("\n")[2].strip()
+            if _is_recurring_source_intent_heading(heading):
+                if seen_source_intent:
+                    continue
+                seen_source_intent = True
+                kept_sections_rev.append((level, heading, raw_section))
+                continue
+            if body_only:
+                norm_head = " ".join(heading.split()).lower()
+                norm_body = " ".join(body_only.split())
+                exact_key = (norm_head, norm_body)
+                if exact_key in seen_exact_sections:
+                    continue
+                seen_exact_sections.add(exact_key)
+            kept_sections_rev.append((level, heading, raw_section))
+
+        kept_sections = list(reversed(kept_sections_rev))
+        # Drop any empty parent heading whose children were all deduplicated away.
+        pruned_sections: list[str] = []
+        for idx, (level, _heading, raw_section) in enumerate(kept_sections):
+            body_only = raw_section.partition("\n")[2].strip()
+            has_kept_child = idx + 1 < len(kept_sections) and kept_sections[idx + 1][0] > level
+            if not body_only and not has_kept_child:
+                continue
+            pruned_sections.append(raw_section)
+
+        prose_parts = [part for part in (preamble, *pruned_sections) if part]
+        rebuilt_body = "\n\n".join(prose_parts).strip()
+        if not rebuilt_body:
+            if prefix:
+                kept_reversed.append(prefix)
+            continue
+        if is_human_chat_role:
+            rebuilt = f"{prefix}\n{marker}\n{rebuilt_body}" if prefix else f"{marker}\n{rebuilt_body}"
+        else:
+            rebuilt = (
+                f"{prefix}\n{marker} {rebuilt_body}" if prefix else f"{marker} {rebuilt_body}"
+            )
+        kept_reversed.append(rebuilt)
+
+    return tuple(reversed(kept_reversed))
 
 
 def _summarize_shift_all_turns(shift_path: Path, *, char_budget: int) -> tuple[int, int, str]:

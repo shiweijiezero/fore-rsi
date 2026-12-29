@@ -16,6 +16,7 @@ import json
 import math
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
@@ -90,6 +91,11 @@ type _DatabaseFileIdentity = tuple[
     tuple[int, int] | None,
 ]
 
+_WAL_CHECKPOINT_WRITE_STRIDE = 16
+_WAL_CHECKPOINT_SIZE_THRESHOLD_BYTES = 512 * 1024
+_MONITOR_WAL_RECONNECT_BYTES = 2 * 1024 * 1024
+_MONITOR_WAL_RECONNECT_COOLDOWN_SECONDS = 30.0
+
 
 class PoolChangeMonitor:
     """Self-healing read-only SQLite change monitor combining commit tokens with `PRAGMA data_version`.
@@ -120,6 +126,7 @@ class PoolChangeMonitor:
         self._last_commit_token: DatabaseCommitToken | None = None
         self._had_database = False
         self._dirty_retry = True
+        self._last_wal_reconnect_monotonic: float = 0.0
 
     @property
     def closed(self) -> bool:
@@ -161,7 +168,25 @@ class PoolChangeMonitor:
                     self._close_connection_locked()
                     self._dirty_retry = True
                     return False
-                reopened = self._connection is None or self._db_identity != identity
+                wal_reconnect_due = False
+                if self._connection is not None and token.wal_size >= _MONITOR_WAL_RECONNECT_BYTES:
+                    now_mono = time.monotonic()
+                    if (
+                        now_mono - self._last_wal_reconnect_monotonic
+                        >= _MONITOR_WAL_RECONNECT_COOLDOWN_SECONDS
+                    ):
+                        wal_reconnect_due = True
+                        self._last_wal_reconnect_monotonic = now_mono
+                reopened_for_wal_only = (
+                    wal_reconnect_due
+                    and self._connection is not None
+                    and self._db_identity == identity
+                )
+                reopened = (
+                    self._connection is None
+                    or self._db_identity != identity
+                    or wal_reconnect_due
+                )
                 if reopened:
                     self._close_connection_locked()
                     uri = read_only_sqlite_uri(db_path)
@@ -189,7 +214,9 @@ class PoolChangeMonitor:
                     if post_identity[0] == identity[0]:
                         self._db_identity = post_identity
                 data_version = int(row[0])
-                data_version_changed = data_version != self._last_data_version
+                data_version_changed = (
+                    False if reopened_for_wal_only else (data_version != self._last_data_version)
+                )
                 token_changed = token != self._last_commit_token
                 changed = (
                     not self._had_database
@@ -272,6 +299,7 @@ class ExplorationPool:
         self.progress_field_cache: dict[str, tuple[object, DatabaseCommitToken | None]] = {}
         self._cached_progress_token: DatabaseCommitToken | None = None
         self._cached_session_progress: SessionProgress = SessionProgress()
+        self._writes_since_wal_checkpoint: int = 0
         if not read_only:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.initialize_schema()
@@ -1582,20 +1610,25 @@ class ExplorationPool:
             if progress_field is not None:
                 # Non-blocking WAL truncate (`busy_timeout = 0`) keeps `post_token` aligned with
                 # post-close disk state when idle without ever blocking on concurrent readers.
-                try:
-                    database.execute("PRAGMA busy_timeout = 0")
-                    with suppress(sqlite3.OperationalError):
-                        database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                finally:
-                    with suppress(sqlite3.OperationalError):
-                        database.execute(
-                            f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)}"
-                        )
+                _try_nonblocking_wal_checkpoint(database, truncate_directly=True)
+                with self.cache_lock:
+                    self._writes_since_wal_checkpoint = 0
                 post_token = database_commit_token(self.database_path)
                 post_data_version = int(database.execute("PRAGMA data_version").fetchone()[0])
                 external_write_seen = (
                     pre_data_version is None or post_data_version != pre_data_version
                 )
+            else:
+                with self.cache_lock:
+                    self._writes_since_wal_checkpoint += 1
+                    writes_since = self._writes_since_wal_checkpoint
+                if (
+                    writes_since >= _WAL_CHECKPOINT_WRITE_STRIDE
+                    or _wal_file_size(self.database_path) >= _WAL_CHECKPOINT_SIZE_THRESHOLD_BYTES
+                ):
+                    with self.cache_lock:
+                        self._writes_since_wal_checkpoint = 0
+                    _try_nonblocking_wal_checkpoint(database, truncate_directly=False)
         with self.cache_lock:
             # Always drop cached item snapshots on commit: a fresh SQLite connection's
             # `PRAGMA data_version` starts at 1 and cannot rule out an earlier external in-place
@@ -1787,6 +1820,39 @@ class ExplorationPool:
                             only_if_exists=True,
                         )
                         init_undo.pop_all()
+
+
+def _wal_file_size(database_path: Path) -> int:
+    """Return current `<db>-wal` byte size via `stat()`, or `0` when absent."""
+    try:
+        return database_path.with_name(f"{database_path.name}-wal").stat().st_size
+    except OSError:
+        return 0
+
+
+def _try_nonblocking_wal_checkpoint(
+    database: sqlite3.Connection,
+    *,
+    truncate_directly: bool,
+) -> None:
+    """Run a non-blocking (`busy_timeout = 0`) WAL checkpoint and opportunistic truncation."""
+    try:
+        database.execute("PRAGMA busy_timeout = 0")
+        if truncate_directly:
+            with suppress(sqlite3.OperationalError):
+                database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return
+        row = database.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        if row is not None:
+            busy, log_frames, checkpointed_frames = int(row[0]), int(row[1]), int(row[2])
+            if busy == 0 and log_frames > 0 and checkpointed_frames >= log_frames:
+                with suppress(sqlite3.OperationalError):
+                    database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.OperationalError:
+        pass
+    finally:
+        with suppress(sqlite3.OperationalError):
+            database.execute(f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)}")
 
 
 def _stat_file_inode(path: Path) -> tuple[int, int] | None:

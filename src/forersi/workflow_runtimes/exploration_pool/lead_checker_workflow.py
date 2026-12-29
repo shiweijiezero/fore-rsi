@@ -1211,7 +1211,9 @@ class LeadCheckerPoolWorkflow[
         """Persist `self.checkpoint` and active elapsed runtime atomically to `checkpoint.json`."""
         snapshot = self.snapshot_checkpoint_for_save()
         if snapshot is not None:
-            self.flush_checkpoint_snapshot(snapshot)
+            self.schedule_checkpoint_flush(
+                lambda snap=snapshot: self.flush_checkpoint_snapshot(snap)
+            )
 
     # ------------------------------------------------------------------
     # Watchdog intervention execution and attached-sidecar prompt rendering
