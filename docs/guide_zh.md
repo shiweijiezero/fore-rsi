@@ -381,7 +381,7 @@ forersi --session nightly-run
 
 点击 `[|| 暂停]` 或因触达预算、API 额度上限进入暂停时，系统只停止发起新的模型回合，不会触发 `cleanup_command` 强杀正在健康运行的后台压测；恢复运行后，`Experimenter` 会直接检查原进程与已落盘的 `artifacts/` 结果，避免多卡长实验因暂停或换号作废。显式执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点击 `[■ 终止]` 时，则会立即终止本地与远端实验进程以释放加速卡。
 
-当会话因触达活跃时长、美元（默认 `$80`）或 Token 预算上限而暂停时，运行 `forersi --session nightly-run` 打开面板点击顶部提示栏的一键追加恢复按钮（或按 `b` 在账号与预算面板输入新上限并恢复）；也可以运行 `forersi resume --session nightly-run` 后在聊天窗让 Coordinator 上调预算（命令行的 `--budget` 参数仅用于 `forersi check` 预检）。
+当会话因触达活跃时长、美元（默认 `$80`）或 Token 预算上限而暂停时，运行 `forersi --session nightly-run` 打开面板点击顶部提示栏的一键追加恢复按钮（或按 `b` 在账号与预算面板输入新上限并恢复）；也可以运行 `forersi resume --session nightly-run` 搭配 `--pause-after-cost` 或在聊天窗让 Coordinator 上调预算。
 
 如果希望在保持大预算探索的同时分段复盘，可在本地启动或 `forersi resume` 时传入 `--pause-after-cost USD`，或在按 `b` 打开的账号与预算面板里填写再花自动暂停金额（本地与 `--ssh` 远端会话均支持）。宿主按当前累计花费加上该金额记下一次性暂停水位（`rsi-default` 上按内外层合并花费计算），且该水位对场内所有角色完全不可见。花满后会触发无损暂停并保留全部在途对话、工作树、排队评测与检查点，同时自动清零本次水位；之后执行不带参数的 `forersi resume` 不会自动再装一段，而中途因配额耗尽触发 `--auto-resume-on-quota-reset` 自动续跑时会继续沿用未走完的原水位。
 

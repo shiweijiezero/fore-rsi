@@ -60,7 +60,7 @@ AUTH_PROBE_CACHE_TTL_SECONDS = 1800.0
 STANDBY_HARNESS_MODELS: tuple[tuple[CanonicalHarness, str, str], ...] = (
     ("codex", "gpt-5.4", "gpt-5.4"),
     ("claude", "claude-opus-4-6", "claude-sonnet-4-6"),
-    ("antigravity", "gemini-4-neon", "gemini-4-neon"),
+    ("antigravity", "gemini-2.5-pro", "gemini-2.5-pro"),
     ("pi", "gpt-5.4", "gpt-5.4"),
 )
 HARNESS_SUPPORTED_EFFORTS: dict[CanonicalHarness, frozenset[ReasoningEffort]] = {
@@ -119,11 +119,8 @@ def default_harness_model(
     *,
     session_directory: Path | None = None,
 ) -> str | None:
-    """Return ForeRSI's default entry model when `--model` is omitted (`gemini-4-neon` on `agy` OAuth/ADC)."""
-    if normalize_budget_harness_key(harness) == "antigravity" and not _is_agy_api_key_mode(
-        session_directory
-    ):
-        return "gemini-4-neon"
+    """Return ForeRSI's default entry model when `--model` is omitted (`None` = use CLI's own default)."""
+    _ = harness, session_directory
     return None
 
 
@@ -132,10 +129,15 @@ def default_harness_allocation_model(
     *,
     session_directory: Path | None = None,
 ) -> str:
-    """Return a concrete non-Opus fallback model slug for `harness` when no donor or `--model` exists."""
+    """Return a concrete non-Opus fallback model slug derived from probed models or public defaults."""
     norm = normalize_budget_harness_key(harness)
     if norm == "antigravity":
-        return "gemini-2.5-pro" if _is_agy_api_key_mode(session_directory) else "gemini-4-neon"
+        if _is_agy_api_key_mode(session_directory):
+            return "gemini-2.5-pro"
+        from forersi.agent_runtimes.antigravity.customizations import agy_healthy_family_model_slugs
+
+        probed_slugs = agy_healthy_family_model_slugs("Gemini", is_api_key=False)
+        return probed_slugs[0] if probed_slugs else "gemini-2.5-pro"
     if norm == "pi":
         from forersi.agent_runtimes.account_profiles import (
             healthy_family_canonical_slugs,

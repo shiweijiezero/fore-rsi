@@ -93,8 +93,8 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--detach` | `False` | 新建会话或 `resume` 已有会话时转入后台运行；在 `forersi check` 中跳过交互界面直接向标准输出打印报告 |
 | `--static-only` | `False` | 仅在 `forersi check` 中有效：执行零 Token 跨语言静态契约核验后立即退出 |
 | `--allow-risk` | `False` | 仅在 `forersi check` 中有效：当第 2 层无 `BLOCKED` 阻断但存在 `RISK` 条件性风险时，按退出码 `0` 放行而非默认退出码 `3` |
-| `--timeout SECONDS` | `900` | 仅在 `forersi check` 中有效：第 2 层只读源码挂载走查的总挂钟秒数上限 |
-| `--budget USD` | 无 | 仅在 `forersi check` 搭配 `pi` 后端时有效：预估花费超出 `USD` 美元上限即停止第 2 层预检（任务会话的时长、美元与 Token 预算在 `--task` 任务书或面板 `b` / `a` 账号与预算中设置） |
+| `--timeout SECONDS` | 无（`check` 默认 `900`） | 挂钟时长上限（秒）：在 `forersi run` 上强制生效为会话 `time_budget`，在 `forersi check` 上限制第 2 层只读源码走查超时 |
+| `--budget USD` | 无 | 最大预估模型花费（美元）：在 `forersi run` 上强制生效为会话 `cost_budget`，在 `forersi check` 搭配 `pi` 时超限即停止（`resume` 续跑请改用 `--pause-after-cost` 或在面板按 `b` 调整） |
 
 ## 工作流与 Agent 参数
 

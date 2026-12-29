@@ -617,11 +617,16 @@ def clear_stale_agy_auth_probe_cache() -> None:
         (user_state_dir() / AUTH_PROBE_CACHE_FILENAME).unlink(missing_ok=True)
 
 
-def default_agy_installed_path() -> Path:
+def default_agy_installed_path(*, home: Path | None = None) -> Path:
     """Return the default user installation path for the `agy` launcher."""
-    host_home = resolve_host_home()
+    host_home = resolve_host_home(home)
     if os.name == "nt":
-        return Path(os.environ.get("LOCALAPPDATA", host_home / "AppData/Local")) / "agy/bin/agy.exe"
+        local_appdata = (
+            host_home / "AppData/Local"
+            if home is not None
+            else Path(os.environ.get("LOCALAPPDATA", host_home / "AppData/Local"))
+        )
+        return local_appdata / "agy/bin/agy.exe"
     return host_home / ".local/bin/agy"
 
 

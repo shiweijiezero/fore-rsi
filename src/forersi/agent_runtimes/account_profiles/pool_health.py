@@ -557,6 +557,10 @@ def summarize_session_model_family_readiness(
             continue
         short_harness = "agy" if harness_key == "antigravity" else harness_key
         if harness_key == "antigravity":
+            from forersi.agent_runtimes.antigravity.customizations import (
+                agy_healthy_family_model_slugs,
+            )
+
             entry_agy_model = (
                 entry_model if (norm_default == "antigravity" and entry_model) else None
             )
@@ -565,20 +569,27 @@ def summarize_session_model_family_readiness(
                 if entry_agy_model
                 else "Gemini"
             )
+            probed_gemini = agy_healthy_family_model_slugs("Gemini", is_api_key=False, home=home)
+            probed_flash = agy_healthy_family_model_slugs(
+                "Gemini Flash", is_api_key=False, home=home
+            )
+            probed_claude = agy_healthy_family_model_slugs(
+                "Claude 3P", is_api_key=False, home=home
+            )
             gemini_probe = (
                 entry_agy_model
                 if entry_agy_model and entry_agy_family == "Gemini"
-                else "gemini-4-neon-high"
+                else (probed_gemini[0] if probed_gemini else "gemini-pro")
             )
             gemini_flash_probe = (
                 entry_agy_model
                 if entry_agy_model and entry_agy_family == "Gemini Flash"
-                else "gemini-4-hydrogen-high"
+                else (probed_flash[0] if probed_flash else "gemini-2.5-flash")
             )
             claude_probe = (
                 entry_agy_model
                 if entry_agy_model and entry_agy_family == "Claude"
-                else "claude-sonnet-5-5-high"
+                else (probed_claude[0] if probed_claude else "claude-3p")
             )
             probe_models: tuple[str | None, ...] = (
                 gemini_probe,
@@ -725,7 +736,7 @@ def healthy_family_canonical_slugs(
         ):
             slugs.append(configured)
         if "google ultra" in clean_family:
-            slugs.extend(("google-ai-ultra/gemini-4-neon", "google-ai-ultra/gemini-4-hydrogen"))
+            pass
         elif "google flash" in clean_family:
             slugs.append("google/gemini-2.5-flash")
         elif "google pro" in clean_family:

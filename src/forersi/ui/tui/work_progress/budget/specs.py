@@ -61,7 +61,7 @@ __all__ = [
 
 ALL_HARNESS_KEYS: tuple[str, ...] = ("antigravity", "codex", "claude", "pi")
 DEFAULT_HARNESS_MODELS: dict[str, str] = {
-    "antigravity": "gemini-4-neon",
+    "antigravity": "gemini-2.5-pro",
     "codex": "gpt-5.4",
     "claude": "claude-sonnet-4-6",
     "pi": "gpt-5.4",
@@ -238,7 +238,7 @@ def parse_role_allocations_spec(
         match = ALLOC_TOKEN_RE.match(chunk)
         if match is None:
             raise ValueError(
-                f"Cannot parse allocation {chunk!r} (expected e.g. agy/gemini-4-neon@high x 3)"
+                f"Cannot parse allocation {chunk!r} (expected e.g. agy/gemini-2.5-pro x 3)"
             )
         raw_harness, raw_model, raw_effort, raw_quota = match.groups()
         badge = display_harness_badge(raw_harness or default_harness)
@@ -397,7 +397,12 @@ def build_agy_hybrid_role_spec(
     role_name: str,
     current_allocations: Sequence[AgentAllocation],
 ) -> tuple[str, str]:
-    """Build `(spec_text, slot_count_label)` for `1 Carbon@medium + (N-1) Neon@high` hybrid `agy`."""
+    """Build `(spec_text, slot_count_label)` for an Antigravity hybrid preset from probed models."""
+    from forersi.agent_runtimes.antigravity.customizations import (
+        agy_healthy_family_model_slugs,
+        agy_model_supported_efforts,
+    )
+
     total_slots = max(
         1,
         sum(
@@ -405,13 +410,28 @@ def build_agy_hybrid_role_spec(
             for allocation in current_allocations
         ),
     )
+    probed = agy_healthy_family_model_slugs("Gemini", is_api_key=False)
+    primary = probed[0] if probed else "gemini-2.5-pro"
+    secondary = probed[1] if len(probed) >= 2 else primary
+
+    def _fmt(slug: str, preferred_effort: str) -> str:
+        efforts = agy_model_supported_efforts(slug)
+        if efforts:
+            tier = (
+                preferred_effort
+                if preferred_effort in efforts
+                else ("high" if "high" in efforts else "medium")
+            )
+            return f"agy/{slug}@{tier}"
+        return f"agy/{slug}"
+
     lowered_role = role_name.strip().lower()
-    if lowered_role == "explorer" and total_slots >= 2:
-        spec = f"agy/gemini-4-carbon@medium x 1, agy/gemini-4-neon@high x {total_slots - 1}"
+    if lowered_role == "explorer" and total_slots >= 2 and secondary != primary:
+        spec = f"{_fmt(secondary, 'medium')} x 1, {_fmt(primary, 'high')} x {total_slots - 1}"
     elif lowered_role in ("supervisor", "maintainer"):
-        spec = f"agy/gemini-4-carbon@medium x {total_slots}"
+        spec = f"{_fmt(secondary, 'medium')} x {total_slots}"
     else:
-        spec = f"agy/gemini-4-neon@high x {total_slots}"
+        spec = f"{_fmt(primary, 'high')} x {total_slots}"
     return spec, str(total_slots)
 
 
@@ -711,8 +731,7 @@ def format_backup_profile_quota(
             configured_pi_providers(
                 profile.config_directory,
                 include_ambient=(profile.profile_id == "default"),
-            ),
-            key=lambda item: (0 if item == "google-ai-ultra" else 1, item),
+            )
         )
         if providers and not (
             set(providers) & {"deepseek", "openrouter", "moonshot", "moonshotai", "moonshotai-cn"}

@@ -1825,12 +1825,26 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self.prune_zero_quota_slots()
             return
         if button_id == "preset-switch-agy":
+            from forersi.agent_runtimes.authentication import (
+                default_effort_for_harness_model,
+                default_harness_allocation_model,
+            )
+
+            agy_model = default_harness_allocation_model(
+                "antigravity",
+                session_directory=self.session_directory,
+            )
+            agy_effort = default_effort_for_harness_model(
+                "antigravity",
+                agy_model,
+                session_directory=self.session_directory,
+            )
             self.apply_backend_preset(
                 "antigravity",
-                lead_model="gemini-4-neon",
-                pool_model="gemini-4-neon",
-                lead_effort="high",
-                pool_effort="high",
+                lead_model=agy_model,
+                pool_model=agy_model,
+                lead_effort=agy_effort,
+                pool_effort=agy_effort,
             )
             return
         if button_id == "preset-agy-hybrid":

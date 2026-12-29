@@ -93,8 +93,8 @@ Inside an attached workspace, click the detach button in the sidebar footer or p
 | `--detach` | `False` | Start a new session or `resume` a saved one in the background; on `forersi check`, print reports directly to standard output without opening the TUI |
 | `--static-only` | `False` | Valid with `forersi check` only: run zero-token static contract and compiler checks and exit immediately |
 | `--allow-risk` | `False` | Valid with `forersi check` only: exit `0` instead of `3` when Layer 2 reports `RISK` findings with zero `BLOCKED` pillars |
-| `--timeout SECONDS` | `900` | Valid with `forersi check` only: wall-clock timeout in seconds for the Layer 2 read-only source walkthrough |
-| `--budget USD` | None | Valid with `forersi check` on `pi` only: stop Layer 2 once estimated spend exceeds `USD` (task session runtime, USD, and token budgets live in `--task` or the `b` / `a` Accounts & Budgets panel) |
+| `--timeout SECONDS` | None (`900` on `check`) | Wall-clock time limit in seconds: enforces session `time_budget` on `forersi run`, or caps the Layer 2 read-only source walkthrough on `forersi check` |
+| `--budget USD` | None | Maximum estimated model spend in USD: enforces session `cost_budget` on `forersi run`, or stops `forersi check` on `pi` once estimated spend exceeds `USD` (on `resume`, use `--pause-after-cost` or press `b` in the TUI) |
 
 ## Workflow and agent options
 

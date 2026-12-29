@@ -43,6 +43,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budg
 from .inspection import (
     CLAUDE_SECRET_ENV_KEYS,
     PI_AMBIENT_KEY_ENV_VARS,
+    PI_ENV_KEY_TO_PROVIDER,
     default_harness_config_dir,
     state_root_for_home,
 )
@@ -977,23 +978,48 @@ def _load_env_key_pool(
     *,
     inferred_pi_provider: str,
 ) -> tuple[SessionApiKeyEntry, ...]:
-    """Load explicit plural `*_API_KEYS` (and `GEMINI_API_KEY` on `antigravity`) from `os.environ`."""
-    raw_blob = ""
+    """Load explicit plural `*_API_KEYS` or standard singular `*_API_KEY` env vars symmetrically."""
+    tokens: list[str] = []
     if normalized_harness == "antigravity":
         raw_blob = (
             os.environ.get("GEMINI_API_KEYS", "").strip()
             or os.environ.get("GEMINI_API_KEY", "").strip()
         )
+        if raw_blob:
+            tokens.extend(part.strip() for part in re.split(r"[\s,;]+", raw_blob) if part.strip())
     elif normalized_harness == "codex":
-        raw_blob = os.environ.get("OPENAI_API_KEYS", "").strip()
+        raw_blob = (
+            os.environ.get("OPENAI_API_KEYS", "").strip()
+            or os.environ.get("OPENAI_API_KEY", "").strip()
+        )
+        if raw_blob:
+            tokens.extend(part.strip() for part in re.split(r"[\s,;]+", raw_blob) if part.strip())
     elif normalized_harness == "claude":
-        raw_blob = os.environ.get("ANTHROPIC_API_KEYS", "").strip()
+        raw_blob = (
+            os.environ.get("ANTHROPIC_API_KEYS", "").strip()
+            or os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        )
+        if raw_blob:
+            tokens.extend(part.strip() for part in re.split(r"[\s,;]+", raw_blob) if part.strip())
     elif normalized_harness == "pi":
-        raw_blob = os.environ.get("PI_API_KEYS", "").strip()
+        if raw_blob := os.environ.get("PI_API_KEYS", "").strip():
+            tokens.extend(part.strip() for part in re.split(r"[\s,;]+", raw_blob) if part.strip())
+        else:
+            ordered_vars = sorted(
+                PI_ENV_KEY_TO_PROVIDER.items(),
+                key=lambda item: (0 if item[1] == inferred_pi_provider else 1, item[0]),
+            )
+            for env_var, provider_name in ordered_vars:
+                if raw_secret := os.environ.get(env_var, "").strip():
+                    for part in re.split(r"[\s,;]+", raw_secret):
+                        cleaned = part.strip()
+                        if cleaned:
+                            tokens.append(
+                                cleaned if ":" in cleaned else f"{provider_name}:{cleaned}"
+                            )
 
-    if not raw_blob:
+    if not tokens:
         return ()
-    tokens = [part.strip() for part in re.split(r"[\s,;]+", raw_blob) if part.strip()]
     entries: list[SessionApiKeyEntry] = []
     seen: set[str] = set()
     for token in tokens:
