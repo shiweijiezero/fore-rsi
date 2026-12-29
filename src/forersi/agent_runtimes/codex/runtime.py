@@ -23,6 +23,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from websockets.exceptions import WebSocketException
 
 from forersi.agent_runtimes.account_profiles import (
+    HARNESS_AMBIENT_API_KEYS,
+    HARNESS_AMBIENT_OAUTH_GATEWAY_VARS,
     apply_harness_profile_environment,
     default_harness_config_dir,
     describe_session_auth,
@@ -1146,7 +1148,16 @@ class CodexAgentRuntime(AgentRuntime):
                     [],
                     codex_home=str(profile_home),
                     cwd=isolated_path,
-                    env_overrides={"OPENAI_API_KEY": None} if ignore_ambient_api_key else None,
+                    env_overrides=(
+                        dict.fromkeys(
+                            (
+                                *HARNESS_AMBIENT_API_KEYS["codex"],
+                                *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS["codex"],
+                            )
+                        )
+                        if ignore_ambient_api_key
+                        else None
+                    ),
                 )
                 config = (await server.request("config/read", {"cwd": str(isolated_path)}))[
                     "config"

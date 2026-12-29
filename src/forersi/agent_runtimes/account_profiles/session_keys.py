@@ -42,8 +42,6 @@ from forersi.utils.paths import (
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .inspection import (
-    CLAUDE_SECRET_ENV_KEYS,
-    PI_AMBIENT_KEY_ENV_VARS,
     PI_ENV_KEY_TO_PROVIDER,
     default_harness_config_dir,
     inspect_profile_directory,
@@ -51,6 +49,7 @@ from .inspection import (
 )
 from .provisioning import (
     HARNESS_AMBIENT_API_KEYS,
+    HARNESS_AMBIENT_OAUTH_GATEWAY_VARS,
     is_promoted_profile_dir,
     isolated_profiles_directory,
     resolve_profile_config_dir,
@@ -752,41 +751,43 @@ def session_key_launch_overrides(
     strip_ambient_keys = entry is None and (
         auth_mode == "oauth" or _has_signed_in_oauth_profile(normalized)
     )
+    ambient_key_unsets: dict[str, str | None] = dict.fromkeys(
+        HARNESS_AMBIENT_API_KEYS.get(normalized, ())
+    )
+    oauth_gateway_unsets: dict[str, str | None] = dict.fromkeys(
+        HARNESS_AMBIENT_OAUTH_GATEWAY_VARS.get(normalized, ())
+    )
     if normalized == "antigravity":
         if entry is not None:
-            return {"GEMINI_API_KEY": entry.secret, "GEMINI_API_KEYS": None}
+            return {**ambient_key_unsets, "GEMINI_API_KEY": entry.secret}
         if strip_ambient_keys:
-            return {"GEMINI_API_KEY": None, "GEMINI_API_KEYS": None}
+            return {**ambient_key_unsets, **oauth_gateway_unsets}
         return {"GEMINI_API_KEYS": None}
 
     if normalized == "claude":
-        unsets: dict[str, str | None] = dict.fromkeys(
-            (*CLAUDE_SECRET_ENV_KEYS, "ANTHROPIC_API_KEYS")
-        )
         if entry is not None:
-            return {**unsets, "ANTHROPIC_API_KEY": entry.secret}
+            return {**ambient_key_unsets, "ANTHROPIC_API_KEY": entry.secret}
         if strip_ambient_keys:
-            return unsets
+            return {**ambient_key_unsets, **oauth_gateway_unsets}
         return {"ANTHROPIC_API_KEYS": None}
 
     if normalized == "codex":
         if entry is not None:
             slot_home = materialize_session_key_home("codex", session_directory, entry)
             return {
+                **ambient_key_unsets,
                 "CODEX_HOME": str(slot_home),
                 "OPENAI_API_KEY": entry.secret,
-                "OPENAI_API_KEYS": None,
             }
         if strip_ambient_keys:
-            return {"OPENAI_API_KEY": None, "OPENAI_API_KEYS": None}
+            return {**ambient_key_unsets, **oauth_gateway_unsets}
         return {"OPENAI_API_KEYS": None}
 
-    unsets_pi: dict[str, str | None] = dict.fromkeys((*PI_AMBIENT_KEY_ENV_VARS, "PI_API_KEYS"))
     if entry is not None:
         slot_home = materialize_session_key_home("pi", session_directory, entry)
-        return {**unsets_pi, "PI_CODING_AGENT_DIR": str(slot_home)}
+        return {**ambient_key_unsets, "PI_CODING_AGENT_DIR": str(slot_home)}
     if strip_ambient_keys:
-        return unsets_pi
+        return {**ambient_key_unsets, **oauth_gateway_unsets}
     return {"PI_API_KEYS": None}
 
 
@@ -1019,7 +1020,10 @@ def _load_env_key_pool(
         if raw_blob := os.environ.get("GEMINI_API_KEYS", "").strip():
             tokens.extend(part.strip() for part in re.split(r"[\s,;]+", raw_blob) if part.strip())
         elif (
-            (raw_single := os.environ.get("GEMINI_API_KEY", "").strip())
+            (
+                raw_single := os.environ.get("GEMINI_API_KEY", "").strip()
+                or os.environ.get("GOOGLE_API_KEY", "").strip()
+            )
             and not _has_signed_in_oauth_profile("antigravity")
         ):
             tokens.extend(

@@ -962,6 +962,7 @@ def _inspect_agy_profile_directory(
             str(ambient.get("AGY_ADC_AUTH") or "").strip().lower() == "true"
             or str(ambient.get("GEMINI_API_KEY") or "").strip()
             or str(ambient.get("GEMINI_API_KEYS") or "").strip()
+            or str(ambient.get("GOOGLE_API_KEY") or "").strip()
         )
     )
     digest, quota_seed = (

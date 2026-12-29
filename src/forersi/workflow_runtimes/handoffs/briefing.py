@@ -642,9 +642,15 @@ def archive_unspawned_member_retirement(
     *,
     explicit_files: Sequence[Path] | None = None,
 ) -> bool:
-    """Consume `agent_name` from saved member lists and archive any saved transcripts onto `retired_records`."""
+    """Consume `agent_name` from saved member lists, archive transcripts, and release stale seat leases."""
     from forersi.agent_runtimes import find_saved_member_harnesses
+    from forersi.agent_runtimes.account_profiles import (
+        ISOLATED_PROFILE_HARNESSES,
+        normalize_member_base_seat,
+        release_session_seat_lease,
+    )
     from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
+    from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
     wg_name = (
         workgroup_or_name.strip()
@@ -679,10 +685,26 @@ def archive_unspawned_member_retirement(
         retired_map = getattr(getattr(workflow, "checkpoint", None), "retired_records", None)
         if isinstance(retired_map, dict):
             retired_map[full_key] = [str(p) for p in merged_files]
-        return True
-    if group is not None:
+    elif group is not None:
         group.consume_saved_member_name(clean_agent)
-    return False
+
+    if not workflow.storage_abandoned:
+        _, _, _, target_base_seat = normalize_member_base_seat(wg_name, clean_agent)
+        live_same_seat_harnesses: set[str] = set()
+        if group is not None:
+            for peer in tuple(group.agents.values()):
+                if peer.agent_runtime.closed or peer.state.is_terminal:
+                    continue
+                if normalize_member_base_seat(wg_name, peer.agent_name)[3] == target_base_seat:
+                    live_same_seat_harnesses.add(
+                        normalize_budget_harness_key(peer.agent_runtime.harness_name)
+                    )
+        for harness in ISOLATED_PROFILE_HARNESSES:
+            if harness in live_same_seat_harnesses:
+                continue
+            with suppress(OSError, TimeoutError, ValueError):
+                release_session_seat_lease(harness, session_dir, wg_name, clean_agent)
+    return has_history
 
 
 async def prepare_quota_failover_successor(
