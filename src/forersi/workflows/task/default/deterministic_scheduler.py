@@ -205,6 +205,47 @@ class DeterministicEvalScheduler:
         """Return `True` while `exploration_id` awaits 0-token `reconcile_pending_resume_cleanups`."""
         return exploration_id.strip() in self._pending_resume_cleanup_ids
 
+    def has_active_runs(self) -> bool:
+        """Return `True` while any 0-token read-locked run or non-interrupted deterministic lease is active."""
+        if self.shared_rw_lock.active_readers > 0:
+            return True
+        return any(
+            is_deterministic_lease(lease) and not lease.interrupted
+            for lease in self.table.active_leases.values()
+        )
+
+    def has_pending_work(self) -> bool:
+        """Return `True` when 0-token waves have pending resume cleanups, `#0` calibrations, or queued candidates."""
+        if self._pending_resume_cleanup_ids:
+            return True
+        if self.contract is None or self.fault_reason is not None:
+            return False
+        if not (self.table.runbook_ready or self.workflow.runbook_path.is_file()):
+            return False
+        if pending_baseline_calibration_rungs(self):
+            return True
+        return any(
+            self.can_evaluate(eid)
+            for eid in self.table.ordered_queued_ids(exclude_deferred=True)
+        )
+
+    def can_enter_idle_shared_maintenance(self) -> bool:
+        """Return `True` when opportunistic `shared/` maintenance can acquire the lock without blocking evaluations.
+
+        Purpose: keep `proactive_frontier_infra` and idle `host_maintenance` out of the `shared/`
+            write lock whenever 0-token reads are active, deterministic leases are in flight, or
+            deterministic candidates/calibrations are waiting to dispatch.
+        Caller: `ExperimentLeaseTable.run_experimenter_worker`, `_run_authorized_shared_turn`,
+            `has_idle_proactive_infra_window`.
+        Output and side effects: pure read-only `bool`; zero state mutation.
+        Failure invariants: short-circuits on O(1) lock and active-lease checks while evaluations run.
+        """
+        return (
+            not self.shared_rw_lock.has_writer_or_waiting
+            and not self.has_active_runs()
+            and not self.has_pending_work()
+        )
+
     def covers_item(
         self,
         exploration_id: str,
@@ -454,10 +495,11 @@ class DeterministicEvalScheduler:
         self,
         *,
         owner_id: str | None = None,
-    ) -> AsyncGenerator[None]:
-        """Acquire owner-bound exclusive `shared/` write access, unlock read-only bits, and re-seal on exit."""
-        async with authorized_shared_edit_scope(self, owner_id=owner_id):
-            yield
+        wait: bool = True,
+    ) -> AsyncGenerator[bool]:
+        """Acquire exclusive `shared/` write access, unlock read-only bits, and re-seal on exit."""
+        async with authorized_shared_edit_scope(self, owner_id=owner_id, wait=wait) as acquired:
+            yield acquired
 
     async def register_contract(
         self,
@@ -834,6 +876,10 @@ class DeterministicEvalScheduler:
         async def _run_cleanup(rendered_cleanup_cmd: str, cleanup_reason: str) -> tuple[bool, str]:
             if eid in self._aborted_eval_items and eid not in self.table.active_leases:
                 return True, "already_cleaned_by_lease_teardown"
+            cleanup_rung = active_contract.resolve_rung(evaluation_mode)
+            cleanup_rung_id = (
+                cleanup_rung.rung_id if cleanup_rung is not None else evaluation_mode
+            )
             ok, summary, _ = await run_lease_cleanup_command(
                 self.workflow.session_directory,
                 self.workflow.runtime_directory,
@@ -847,11 +893,11 @@ class DeterministicEvalScheduler:
                 parent_workspace_path=parent_ws,
                 resident_topology=resident_topology,
                 evaluation_mode=evaluation_mode,
-                rung_id=effective_rung_id,
-                evaluation_scope=effective_scope,
+                rung_id=cleanup_rung_id,
+                evaluation_scope=active_contract.scope_for(evaluation_mode),
                 execution_mode=planned_exec,
                 topology_key=topology_key,
-                milestone_file=contract.milestone_file,
+                milestone_file=active_contract.milestone_file,
             )
             return ok, summary
 
@@ -894,16 +940,25 @@ class DeterministicEvalScheduler:
         try:
             while True:
                 async with self.shared_rw_lock.read_lock():
-                    if attempt > 0:
-                        latest_contract = self.contract
-                        if (
-                            latest_contract is None
-                            or self.fault_reason is not None
-                            or self.workflow.should_stop_execution()
-                            or eid in self._aborted_eval_items
-                        ):
-                            break
-                        active_contract = latest_contract
+                    latest_contract = self.contract
+                    if (
+                        latest_contract is None
+                        or self.fault_reason is not None
+                        or self.workflow.should_stop_execution()
+                        or eid in self._aborted_eval_items
+                        or not latest_contract.command_for(evaluation_mode)
+                    ):
+                        if result is None:
+                            result = DeterministicEvalResult(
+                                kind="cancelled",
+                                executed_command="",
+                                reason=(
+                                    "Evaluation skipped before launch because contract or stop "
+                                    "state changed while waiting for `shared/` read lock."
+                                ),
+                            )
+                        break
+                    active_contract = latest_contract
                     result = await execute_deterministic_evaluation(
                         contract=active_contract,
                         manifest=self.readonly_manifest,
@@ -1826,8 +1881,17 @@ class DeterministicEvalScheduler:
                     return
 
                 if eid in self._aborted_eval_items or result.kind == "cancelled":
+                    was_aborted = eid in self._aborted_eval_items
                     self._aborted_eval_items.discard(eid)
                     if self.workflow.should_stop_execution():
+                        return
+                    if not was_aborted and (
+                        self.contract is None
+                        or self.fault_reason is not None
+                        or not self.contract.command_for(eval_mode)
+                    ):
+                        self.table.release_item_lease(eid, requeue=True)
+                        self._release_wave_standby_leases(unit_group)
                         return
                     continue
 

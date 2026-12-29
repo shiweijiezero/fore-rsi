@@ -486,6 +486,7 @@ class ExperimentLeaseTable:
                     and worker_index < desired_workers
                     and self.runbook_ready
                     and not self.workflow.has_pending_closeout_request()
+                    and self.deterministic.can_enter_idle_shared_maintenance()
                     and self.seats.worker_has_saved_inbox(worker_index)
                 ):
                     try:
@@ -512,9 +513,11 @@ class ExperimentLeaseTable:
                             and worker_index < desired_workers
                             and self.runbook_ready
                             and not self.study_in_progress
+                            and self.deterministic.fault_reason is None
                             and not self.workflow.has_pending_closeout_request()
                             and bool(self.free_units())
                             and not self.has_claimable_queued_experiment()
+                            and self.deterministic.can_enter_idle_shared_maintenance()
                         )
                         else None
                     )
@@ -561,6 +564,7 @@ class ExperimentLeaseTable:
                         and not self.study_in_progress
                         and self.deterministic.fault_reason is None
                         and not self.has_claimable_queued_experiment()
+                        and self.deterministic.can_enter_idle_shared_maintenance()
                     ):
                         target_frontier_id = proactive_frontier.exploration_id
                         EXPERIMENTER_STATE_GRAPH.validate_transition(
@@ -574,6 +578,7 @@ class ExperimentLeaseTable:
                             if (
                                 not self.seats.is_live_worker_agent(worker_index, agent)
                                 or self.has_claimable_queued_experiment()
+                                or not self.deterministic.can_enter_idle_shared_maintenance()
                                 or bool(agent.inbox)
                             ):
                                 if not self.seats.is_live_worker_agent(worker_index, agent):
@@ -697,6 +702,7 @@ class ExperimentLeaseTable:
                     has_inbox
                     and not has_claimable
                     and not self.has_claimable_queued_experiment()
+                    and self.deterministic.can_enter_idle_shared_maintenance()
                     and agent is not None
                 ):
                     if not self.seats.is_live_worker_agent(worker_index, agent):
@@ -2549,11 +2555,36 @@ class ExperimentLeaseTable:
         idle_maintenance_mode: Literal["proactive_frontier_infra", "host_maintenance"] | None = None,
         idle_preempted_out: list[bool] | None = None,
     ) -> tuple[bool | None, ExperimenterAgent | None]:
-        """Run one `STUDY_ENVIRONMENT` or maintenance turn under `authorized_shared_edit_scope`."""
+        """Run one `STUDY_ENVIRONMENT` or maintenance turn under `authorized_shared_edit_scope`.
+
+        Mandatory turns (`STUDY_ENVIRONMENT`, `deterministic_fault_repair`, `idle_maintenance_mode=None`)
+        wait on the writer-preferring `shared/` lock so repairs and contract updates cannot starve.
+        Opportunistic idle maintenance (`proactive_frontier_infra`, `host_maintenance`) uses a
+        non-blocking try-lock (`wait=False`) and re-checks pending queue work before invoking the
+        LLM so long-running read-locked evaluations and free slots are never head-of-line blocked.
+        """
+        is_idle_maintenance = idle_maintenance_mode is not None
         try:
-            async with self.deterministic.authorized_shared_edit_scope(owner_id=agent.agent_name):
-                if idle_maintenance_mode is not None:
-                    if self.has_claimable_queued_experiment():
+            if is_idle_maintenance and (
+                self.has_claimable_queued_experiment()
+                or not self.deterministic.can_enter_idle_shared_maintenance()
+            ):
+                if idle_preempted_out is not None:
+                    idle_preempted_out[0] = True
+                return None, agent
+            async with self.deterministic.authorized_shared_edit_scope(
+                owner_id=agent.agent_name,
+                wait=not is_idle_maintenance,
+            ) as lock_acquired:
+                if not lock_acquired:
+                    if idle_preempted_out is not None:
+                        idle_preempted_out[0] = True
+                    return None, agent
+                if is_idle_maintenance:
+                    if (
+                        self.has_claimable_queued_experiment()
+                        or self.deterministic.has_pending_work()
+                    ):
                         if idle_preempted_out is not None:
                             idle_preempted_out[0] = True
                         return None, agent
@@ -2572,7 +2603,7 @@ class ExperimentLeaseTable:
                     )
                     return submitted, agent
                 finally:
-                    if idle_maintenance_mode is not None and self._idle_maintenance_agent is agent:
+                    if is_idle_maintenance and self._idle_maintenance_agent is agent:
                         if idle_preempted_out is not None and self._idle_maintenance_preempted:
                             idle_preempted_out[0] = True
                         self._idle_maintenance_agent = None
