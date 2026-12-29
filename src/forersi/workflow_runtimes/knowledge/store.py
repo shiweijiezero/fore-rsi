@@ -40,6 +40,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -47,6 +48,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from forersi.agent_runtimes.account_profiles.inspection import (
+    CLAUDE_CLOUD_FLAGS,
+    CLAUDE_GATEWAY_VARS,
+    CLAUDE_SECRET_ENV_KEYS,
+    HARNESS_DIR_ENV_VAR,
+    PI_AMBIENT_KEY_ENV_VARS,
+)
+from forersi.agent_runtimes.account_profiles.provisioning import HARNESS_AMBIENT_API_KEYS
 from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
 
@@ -88,7 +97,6 @@ __all__ = [
     "resolve_session_knowledge_directory",
     "resolve_sibling_local_overlay_dir",
     "resolve_sibling_local_overlay_path",
-    "restore_knowledge_files",
     "snapshot_knowledge_files",
     "validate_companion_overlay_tree",
     "validate_knowledge_markdown",
@@ -228,7 +236,7 @@ class KnowledgeEntry:
 
 @dataclass(frozen=True, slots=True)
 class KnowledgeTurnDiff:
-    """In-memory snapshot comparison produced after an in-place `Knowledge` turn settles."""
+    """In-memory snapshot comparison produced after a staged `Knowledge` turn settles."""
 
     added: tuple[str, ...]
     modified: tuple[str, ...]
@@ -288,11 +296,15 @@ class KnowledgeStore:
         return self.directory / INDEX_FILENAME
 
     def active_package_index_paths(self) -> list[Path]:
-        """Return mounted `<package_root>/index.md` paths containing at least one indexed article."""
+        """Return mounted `<package_root>/index.md` paths with at least one unshadowed indexed article."""
+        shadowed_relpaths = {entry.relative_path for entry in self.list_session()}
         return [
             root / INDEX_FILENAME
             for root in self.package_roots
-            if _read_indexed_entries(root, source="builtin")
+            if any(
+                entry.relative_path not in shadowed_relpaths
+                for entry in _read_indexed_entries(root, source="builtin")
+            )
         ]
 
     def session_signature(self) -> tuple[tuple[str, int, int], ...]:
@@ -326,21 +338,26 @@ class KnowledgeStore:
 
         When `include_shadowed` is `False` (default), mounted entries whose logical
         `<category>/<slug>.md` key has been superseded by a published card in
-        `<session>/knowledge/` are automatically shadowed so readers resolve session truth first.
+        `<session>/knowledge/` (or an earlier mounted package) are automatically shadowed so
+        readers resolve session truth first. When `include_shadowed` is `True`, all cross-package
+        entries are preserved and deduplicated per `(package_name, relative_path)`.
         """
         shadowed_relpaths = (
             set()
             if include_shadowed
             else {entry.relative_path for entry in self.list_session()}
         )
-        seen_relpaths: set[str] = set()
+        seen_keys: set[str | tuple[str, str]] = set()
         entries: list[KnowledgeEntry] = []
         for root in self.package_roots:
             for entry in _read_indexed_entries(root, source="builtin"):
                 rel = entry.relative_path
-                if rel in shadowed_relpaths or rel in seen_relpaths:
+                dedup_key: str | tuple[str, str] = (
+                    (entry.package_name or root.name, rel) if include_shadowed else rel
+                )
+                if rel in shadowed_relpaths or dedup_key in seen_keys:
                     continue
-                seen_relpaths.add(rel)
+                seen_keys.add(dedup_key)
                 entries.append(entry)
         return entries
 
@@ -1357,36 +1374,53 @@ _PROTECTED_HARNESS_ENV_KEYS: frozenset[str] = frozenset(
     {
         "HOME",
         "USERPROFILE",
-        "CODEX_HOME",
         "CODEX_SQLITE_HOME",
-        "PI_CODING_AGENT_DIR",
-        "FORERSI_PYTHON",
-        "FORERSI_HOST_HOME",
         "MCP_TOOL_TIMEOUT",
-        "GEMINI_API_KEY",
-        "GEMINI_API_KEYS",
-        "OPENAI_API_KEY",
-        "OPENAI_API_KEYS",
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_API_KEYS",
+        "AGY_ADC_AUTH",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_MODEL",
+        "OPENAI_BASE_URL",
+        "GEMINI_API_BASE_URL",
+        "GOOGLE_GEMINI_BASE_URL",
+        *HARNESS_DIR_ENV_VAR.values(),
+        *CLAUDE_SECRET_ENV_KEYS,
+        *CLAUDE_GATEWAY_VARS,
+        *CLAUDE_CLOUD_FLAGS,
+        *PI_AMBIENT_KEY_ENV_VARS,
+        *(key for keys in HARNESS_AMBIENT_API_KEYS.values() for key in keys),
     }
 )
 _PROTECTED_HARNESS_ENV_PREFIXES: tuple[str, ...] = (
-    "FORERSI_AGY_",
-    "FORERSI_MCP_",
-    "FORERSI_PI_",
-    "FORERSI_CLAUDE_",
+    "FORERSI_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GEMINI_",
+    "GOOGLE_",
+    "CODEX_",
+    "CLAUDE_",
+    "PI_",
     "AGY_",
     "ANTIGRAVITY_",
-    "CLAUDE_",
     "HERDR_",
+    "XDG_",
+)
+_PROTECTED_HARNESS_ENV_SUFFIXES: tuple[str, ...] = (
+    "_API_KEY",
+    "_API_KEYS",
+    "_AUTH_TOKEN",
+    "_OAUTH_TOKEN",
+    "_BASE_URL",
 )
 
 
 def _is_protected_harness_env_key(key: str) -> bool:
     upper = key.strip().upper()
-    return upper in _PROTECTED_HARNESS_ENV_KEYS or upper.startswith(
-        _PROTECTED_HARNESS_ENV_PREFIXES
+    if upper == KNOWLEDGE_PROBE_PYTHON_ENV_VAR:
+        return False
+    return (
+        upper in _PROTECTED_HARNESS_ENV_KEYS
+        or upper.startswith(_PROTECTED_HARNESS_ENV_PREFIXES)
+        or upper.endswith(_PROTECTED_HARNESS_ENV_SUFFIXES)
     )
 
 
@@ -1480,7 +1514,12 @@ def build_probe_shell_environment(
                     expanded = re.sub(r"%PATH%", host_path, expanded, flags=re.IGNORECASE)
                 task_path_raw = expanded
                 continue
-            if key_upper in ("VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME"):
+            if key_upper in (
+                "VIRTUAL_ENV",
+                "CONDA_PREFIX",
+                "PYTHONHOME",
+                KNOWLEDGE_PROBE_PYTHON_ENV_VAR,
+            ):
                 continue
             target_key = env_lookup_ci.get(key_upper, clean_key) if os.name == "nt" else clean_key
             overrides[target_key] = raw_val
@@ -1641,88 +1680,6 @@ def snapshot_knowledge_files(
                 rel_key = candidate.relative_to(resolved_ov).as_posix()
                 snapshot[f"{LOCAL_OVERLAY_SNAPSHOT_PREFIX}{rel_key}"] = candidate.read_bytes()
     return snapshot
-
-
-def _restore_single_tree_files(
-    target_root: Path,
-    snapshot: Mapping[str, bytes],
-    *,
-    prune_empty_ancestors_to: Path | None = None,
-) -> None:
-    if target_root.is_symlink():
-        target_root.unlink(missing_ok=True)
-    if not snapshot:
-        if target_root.is_file():
-            target_root.unlink(missing_ok=True)
-        elif target_root.is_dir():
-            remove_directory_tree(target_root)
-        if prune_empty_ancestors_to is not None:
-            cur = target_root.parent
-            stop = Path(os.path.abspath(prune_empty_ancestors_to.expanduser()))
-            while cur != stop and cur.is_relative_to(stop):
-                with suppress(OSError):
-                    if not cur.is_symlink() and cur.is_dir() and not any(cur.iterdir()):
-                        cur.rmdir()
-                        cur = cur.parent
-                        continue
-                break
-        return
-
-    target_root.mkdir(mode=0o755, parents=True, exist_ok=True)
-    resolved = target_root.resolve()
-    for existing in reversed(_iter_tree_paths(resolved)):
-        if existing == resolved:
-            continue
-        rel = existing.relative_to(resolved).as_posix()
-        if existing.is_symlink() or (existing.is_file() and rel not in snapshot):
-            existing.unlink(missing_ok=True)
-
-    for rel_posix, payload in sorted(snapshot.items()):
-        target = resolved / rel_posix
-        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-        if not target.is_file() or target.read_bytes() != payload:
-            target.write_bytes(payload)
-            with suppress(OSError):
-                target.chmod(0o644)
-
-    for directory in sorted(
-        (p for p in _iter_tree_paths(resolved) if p.is_dir() and not p.is_symlink()),
-        key=lambda p: len(p.parts),
-        reverse=True,
-    ):
-        with suppress(OSError):
-            if not any(directory.iterdir()):
-                directory.rmdir()
-
-
-def restore_knowledge_files(
-    root: Path,
-    snapshot: Mapping[str, bytes],
-    *,
-    overlay_root: Path | None = None,
-) -> None:
-    """Losslessly roll `root` (and optional `overlay_root`) back to `snapshot` in `<1ms`."""
-    base_snap = {
-        k: v for k, v in snapshot.items() if not k.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
-    }
-    _restore_single_tree_files(Path(os.path.abspath(root.expanduser())), base_snap)
-    if overlay_root is not None:
-        overlay_snap = {
-            k.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX): v
-            for k, v in snapshot.items()
-            if k.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
-        }
-        ov_path = Path(os.path.abspath(overlay_root.expanduser()))
-        stop_root: Path | None = None
-        for parent in ov_path.parents:
-            if parent.name == KNOWLEDGE_DIR_NAME and parent.parent.name == "local":
-                stop_root = parent.parent
-                break
-        _restore_single_tree_files(
-            ov_path,
-            overlay_snap,
-            prune_empty_ancestors_to=stop_root,
-        )
 
 
 def diff_knowledge_snapshots(
@@ -1943,9 +1900,9 @@ def mirror_knowledge_tree(
         return dst
 
     dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    pid = os.getpid()
-    staging = dst.parent / f".{dst.name}.staging-{pid}"
-    backup = dst.parent / f".{dst.name}.backup-{pid}"
+    nonce = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    staging = dst.parent / f".{dst.name}.staging-{nonce}"
+    backup = dst.parent / f".{dst.name}.backup-{nonce}"
     if staging.exists():
         remove_directory_tree(staging)
     if backup.exists():
@@ -2018,9 +1975,9 @@ def mirror_companion_overlay_tree(
         return dst
 
     dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    pid = os.getpid()
-    staging = dst.parent / f".{dst.name}.staging-{pid}"
-    backup = dst.parent / f".{dst.name}.backup-{pid}"
+    nonce = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    staging = dst.parent / f".{dst.name}.staging-{nonce}"
+    backup = dst.parent / f".{dst.name}.backup-{nonce}"
     if staging.exists():
         remove_directory_tree(staging)
     if backup.exists():

@@ -67,8 +67,9 @@ SURVEY_KNOWLEDGE_GRAPH: StateGraph[SurveyStep] = StateGraph(
             SurveyStep.AUTHOR_KNOWLEDGE,
             template="knowledge/author_knowledge.j2",
             purpose=(
-                "Run `<15s` verification probes, author/merge/revise 9-section Markdown cards in place "
-                "on `target_knowledge_dir`, and pass single-owner `sidecar-checker` blind review."
+                "Run `<15s` verification probes, author/merge/revise 9-section Markdown cards "
+                "inside private staging, and pass single-owner `sidecar-checker` blind review "
+                "before atomic publication to `target_knowledge_dir`."
             ),
             exit_tools=frozenset({"submit_knowledge_turn"}),
             allowed_next=frozenset({SurveyStep.SURVEY_AND_SCREEN}),
@@ -96,10 +97,8 @@ class SidecarKnowledgeSurveyWorkflow(
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Execute `SURVEY_AND_SCREEN` -> `AUTHOR_KNOWLEDGE` + `sidecar-checker` review, then exit."""
-        if (resumed := await self.resume_pending_blind_review(workspace_id=workspace_id)) is not None:
-            _, resumed_outcome = resumed
-            if resumed_outcome.approved:
-                return
+        if await self.resume_pending_blind_review(workspace_id=workspace_id) is not None:
+            return
         agent = await self.ensure_lead_member(workspace_id)
         target_kb_dir = self.resolve_target_knowledge_dir()
 

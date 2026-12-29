@@ -13,6 +13,7 @@ import shlex
 import shutil
 import sqlite3
 import sys
+import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -224,6 +225,7 @@ class StagedKnowledgeState(BaseModel):
     base_tree_digest: str
     submission: KnowledgeTurnSubmission | None = None
     changed_files: list[str] = Field(default_factory=list)
+    published_cards: list[str] = Field(default_factory=list)
     batch_node_ids: list[str] = Field(default_factory=list)
     scout_trigger_signatures: list[str] = Field(default_factory=list)
     scout_explicit_focuses: list[str] = Field(default_factory=list)
@@ -335,13 +337,20 @@ def _publish_approved_card_subset_sync(
     if not subset_diff.has_changes:
         return False, "Approved card subset produced zero file changes."
 
-    tmp_root = staging_parent_dir / f".partial-publish-{os.getpid()}"
+    nonce = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    tmp_root = staging_parent_dir / f".partial-publish-{nonce}"
     if tmp_root.exists():
         remove_directory_tree(tmp_root, ignore_errors=True)
     tmp_base = tmp_root / "knowledge"
     tmp_overlay = tmp_root / "overlay"
     try:
         tmp_base.mkdir(mode=0o755, parents=True, exist_ok=True)
+        preserved_index = before_files.get(INDEX_FILENAME) or after_files.get(INDEX_FILENAME)
+        if preserved_index is not None:
+            index_dest = tmp_base / INDEX_FILENAME
+            index_dest.write_bytes(preserved_index)
+            with suppress(OSError):
+                index_dest.chmod(0o644)
         has_overlay = False
         for rel_key, payload in sorted(merged.items()):
             if rel_key.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX):
@@ -709,19 +718,24 @@ class KnowledgeAgent(BaseAgent):
             ) from error
 
         # Immediately latch `pending_review` on disk inside the tool so any crash or pause
-        # between tool return and turn settlement preserves precheck-validated staged cards at 0ms window.
+        # between tool return and turn settlement preserves precheck-validated staged cards (and
+        # clears `drafting` even when rework removed all rejected drafts leaving zero net delta).
         existing_state = await asyncio.to_thread(self.workflow.read_staged_state)
-        if existing_state is not None and post_diff is not None and post_diff.has_changes:
-            changed_list = list(
-                dict.fromkeys((*post_diff.added, *post_diff.modified, *post_diff.removed))
+        if existing_state is not None and post_diff is not None:
+            changed_list = (
+                list(dict.fromkeys((*post_diff.added, *post_diff.modified, *post_diff.removed)))
+                if post_diff.has_changes
+                else []
             )
             latched_state = existing_state.model_copy(
                 update={
                     "status": "pending_review",
                     "submission": submission,
                     "changed_files": changed_list,
-                    "verified_tree_digest": verified_digest,
-                    "verified_executed_probes": list(executed_probes),
+                    "verified_tree_digest": verified_digest if post_diff.has_changes else "",
+                    "verified_executed_probes": (
+                        list(executed_probes) if post_diff.has_changes else []
+                    ),
                     "last_precheck_error": "",
                 }
             )
@@ -1320,6 +1334,8 @@ class KnowledgeWorkflowBase[
             runtime.agent_config.environment_variables = shell_env
             if not runtime.dormant and not runtime.closed:
                 runtime.config_restart_pending = True
+                if not runtime.has_saved_conversation() and not runtime.turn_active:
+                    runtime.profile_reload_pending = True
         return task_env, working_dir, resolved_probe_py
 
     def resolve_probe_environment(self) -> tuple[dict[str, str], Path | None]:
@@ -1794,6 +1810,7 @@ class KnowledgeWorkflowBase[
         """Unified blind review, partial-batch/atomic publish, and 1-round rework loop for normal and resumed runs."""
         assert state.submission is not None
         current_state = state
+        initial_before = dict(before_files)
         current_before = dict(before_files)
         target_visibility = resolve_knowledge_tree_visibility(target_dir)
         task_env, working_dir = self.resolve_probe_environment()
@@ -1801,7 +1818,9 @@ class KnowledgeWorkflowBase[
             task_env=task_env,
             working_directory=working_dir,
         )
-        published_cards: list[str] = []
+        published_cards: list[str] = list(
+            dict.fromkeys(c.strip() for c in current_state.published_cards if c.strip())
+        )
         checker_sidecar = self.active_checker_sidecar()
         active_agent = agent
 
@@ -1817,9 +1836,14 @@ class KnowledgeWorkflowBase[
             if not turn_diff.has_changes:
                 await asyncio.to_thread(self.clear_staging_workspace)
                 await self._consume_feedback_and_bump_turn(feedback, turn_num)
+                settled_diff = (
+                    diff_knowledge_snapshots(initial_before, current_before)
+                    if published_cards
+                    else turn_diff
+                )
                 return KnowledgeTurnOutcome(
                     submission=submission,
-                    turn_diff=turn_diff,
+                    turn_diff=settled_diff,
                     approved=True,
                     checker_reason=(
                         f"Published approved cards ({', '.join(published_cards)}) and reverted remaining unverified drafts cleanly."
@@ -1883,7 +1907,7 @@ class KnowledgeWorkflowBase[
                 await self._consume_feedback_and_bump_turn(feedback, turn_num)
                 return KnowledgeTurnOutcome(
                     submission=submission,
-                    turn_diff=turn_diff,
+                    turn_diff=diff_knowledge_snapshots(initial_before, after_files),
                     approved=True,
                     checker_reason=verdict.reason,
                 )
@@ -1906,7 +1930,9 @@ class KnowledgeWorkflowBase[
                     working_directory=working_dir,
                 )
                 if ok_partial:
-                    published_cards.extend(verdict.approved_cards)
+                    for card in verdict.approved_cards:
+                        if card not in published_cards:
+                            published_cards.append(card)
                     self._refresh_mounted_knowledge_stores()
                     current_before = await asyncio.to_thread(
                         snapshot_knowledge_files,
@@ -1916,6 +1942,7 @@ class KnowledgeWorkflowBase[
                     current_state = current_state.model_copy(
                         update={
                             "base_tree_digest": compute_knowledge_tree_digest(current_before),
+                            "published_cards": list(published_cards),
                         }
                     )
                     await asyncio.to_thread(self.write_staged_state, current_state)
@@ -1934,6 +1961,7 @@ class KnowledgeWorkflowBase[
                 await asyncio.to_thread(self.clear_staging_workspace)
                 await self._consume_feedback_and_bump_turn(feedback, turn_num)
                 if published_cards:
+                    published_diff = diff_knowledge_snapshots(initial_before, current_before)
                     logger.info(
                         "Published {} approved card(s) ({}) to {} and discarded unapproved remainder: {}",
                         len(published_cards),
@@ -1943,7 +1971,7 @@ class KnowledgeWorkflowBase[
                     )
                     return KnowledgeTurnOutcome(
                         submission=submission,
-                        turn_diff=turn_diff,
+                        turn_diff=published_diff,
                         approved=True,
                         checker_reason=(
                             f"Published approved card(s) {', '.join(published_cards)}; "
@@ -1966,6 +1994,7 @@ class KnowledgeWorkflowBase[
             current_state = current_state.model_copy(
                 update={
                     "status": "drafting",
+                    "published_cards": list(published_cards),
                     "rework_rounds_used": current_state.rework_rounds_used + 1,
                     "last_checker_feedback": verdict.reason[:1200],
                 }
@@ -2034,10 +2063,20 @@ class KnowledgeWorkflowBase[
             if not rework_ok or rework_submission is None:
                 await asyncio.to_thread(self.clear_staging_workspace)
                 await self._consume_feedback_and_bump_turn(feedback, turn_num)
+                if published_cards:
+                    return KnowledgeTurnOutcome(
+                        submission=submission,
+                        turn_diff=diff_knowledge_snapshots(initial_before, current_before),
+                        approved=True,
+                        checker_reason=(
+                            f"Published approved card(s) {', '.join(published_cards)}; "
+                            f"rework for remaining draft(s) did not complete ({verdict.reason})."
+                        ),
+                    )
                 return KnowledgeTurnOutcome(
                     submission=submission,
                     turn_diff=turn_diff,
-                    approved=bool(published_cards),
+                    approved=False,
                     checker_reason=verdict.reason,
                 )
             refreshed_state = await asyncio.to_thread(self.read_staged_state)
@@ -2326,8 +2365,9 @@ def _inspect_target_session_pool_env_clues(
                 rows = conn.execute(
                     "SELECT exploration_id, status, code_workspace_path, experiment_commands "
                     "FROM explorations "
-                    "ORDER BY CASE WHEN exploration_id = '0' THEN 0 "
-                    "WHEN status = 'mature' THEN 1 ELSE 2 END, "
+                    "ORDER BY CASE WHEN status = 'mature' AND exploration_id != '0' THEN 0 "
+                    "WHEN exploration_id = '0' THEN 1 "
+                    "WHEN status = 'mature' THEN 2 ELSE 3 END, "
                     "CAST(exploration_id AS INTEGER) DESC LIMIT 16"
                 ).fetchall()
             finally:

@@ -1536,7 +1536,14 @@ def render_knowledge_index_lines(
     if pending_review is not None:
         staging_dir, changed_files, _ = pending_review
         rel_pending = relative_posix_path(staging_dir, session_directory)
-        cards = [f for f in changed_files if f.endswith(".md") and not f.endswith("/code_refs.md")]
+        cards = [
+            f
+            for f in changed_files
+            if not f.startswith("@local/")
+            and len(parts := f.split("/")) == 2
+            and parts[1].endswith(".md")
+            and parts[1] != "index.md"
+        ]
         preview_list = ", ".join(f"`{f}`" for f in (cards or changed_files)[:4])
         extra_n = max(0, len(cards or changed_files) - 4)
         if is_zh:

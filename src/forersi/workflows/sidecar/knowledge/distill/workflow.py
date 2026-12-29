@@ -63,7 +63,7 @@ class SidecarKnowledgeDistillWorkflow(
                 async with self._steering_lock:
                     self.checkpoint.distilled_session_dirs = [str(d) for d in ref_dirs]
                     self.save_checkpoint()
-                return
+            return
         target_kb_dir = self.resolve_target_knowledge_dir()
         dossier_file = self.workflow_runtime_directory / "dossiers" / "distill-reference-dossier.md"
         dossier_path, evidence_paths = await asyncio.to_thread(

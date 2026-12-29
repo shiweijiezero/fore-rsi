@@ -417,7 +417,9 @@ class CodexAgentRuntime(AgentRuntime):
             skill_roots=self.skill_directories,
             env_overrides={
                 **self.agent_config.environment_variables,
+                **harness_launch_environment_overrides("codex", profile_id=member_profile_id),
                 **self.member_session_key_overrides(),
+                "CODEX_HOME": str(isolated_home),
             },
         )
         return server

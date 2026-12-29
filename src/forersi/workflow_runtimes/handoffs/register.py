@@ -52,6 +52,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     KnowledgeStore,
     list_knowledge_companion_files,
     read_snapshot_package_provenance,
+    resolve_sibling_local_overlay_dir,
 )
 from forersi.workflow_runtimes.monitoring.telemetry_snapshot import resolve_cache_subdirs
 from forersi.workflow_runtimes.standards import PrincipleTopic, resolve_principle_paths
@@ -1483,9 +1484,12 @@ def build_and_persist_working_register(
     reg_file = working_register_path(resolved, active_member)
     reg_lock_path = reg_file.with_suffix(f"{reg_file.suffix}.lock")
     with exclusive_file_lock(reg_lock_path):
-        preserved_scratchpad = extract_seat_scratchpad_notes(reg_file)
-        if not preserved_scratchpad:
-            preserved_scratchpad = _extract_inline_scratch_notes(reg_file)
+        bottom_notes = extract_seat_scratchpad_notes(reg_file)
+        inline_notes = _extract_inline_scratch_notes(reg_file)
+        if bottom_notes and inline_notes and inline_notes not in bottom_notes:
+            preserved_scratchpad = f"{bottom_notes}\n\n{inline_notes}"
+        else:
+            preserved_scratchpad = bottom_notes or inline_notes
         worktree_notes = ""
         if (
             resolved_ws is not None
@@ -1555,15 +1559,17 @@ def build_and_persist_working_register(
             if resolved != target_session
             else (("", target_session),)
         )
+        session_shadowed_keys: set[str] = set()
         for prefix, sess_root in scan_sessions:
             session_kb_index = sess_root / "knowledge" / "index.md"
-            if session_kb_index.is_file() and (
-                not prefix or KnowledgeStore(sess_root, package_roots=()).list_session()
-            ):
-                _register_kb_root(
-                    f"{prefix}session" if prefix else "session",
-                    session_kb_index.parent,
-                )
+            if session_kb_index.is_file():
+                sess_entries = KnowledgeStore(sess_root, package_roots=()).list_session()
+                session_shadowed_keys.update(entry.relative_path for entry in sess_entries)
+                if not prefix or sess_entries:
+                    _register_kb_root(
+                        f"{prefix}session" if prefix else "session",
+                        session_kb_index.parent,
+                    )
             runtime_kb_root = sess_root / WorkflowConfig.RUNTIME_DIR_NAME / "knowledge"
             if runtime_kb_root.is_dir():
                 with suppress(OSError):
@@ -1578,7 +1584,35 @@ def build_and_persist_working_register(
                                 package_key=logical_pkg,
                             )
         for kb_label, kb_root in kb_roots:
+            is_session_kb = kb_label == "session" or kb_label.endswith(":session")
+            if not is_session_kb and session_shadowed_keys:
+                pkg_entries = KnowledgeStore(
+                    target_session,
+                    directory=kb_root,
+                    package_roots=(),
+                ).list_session()
+                if pkg_entries and all(
+                    entry.relative_path in session_shadowed_keys for entry in pkg_entries
+                ):
+                    continue
             comp_files = list_knowledge_companion_files(kb_root)
+            if not is_session_kb and session_shadowed_keys and comp_files:
+                overlay_root = resolve_sibling_local_overlay_dir(kb_root)
+                filtered_comp: list[Path] = []
+                for comp_file in comp_files:
+                    resolved_comp = comp_file.resolve()
+                    rel_parts: tuple[str, ...] = ()
+                    if resolved_comp.is_relative_to(kb_root):
+                        rel_parts = resolved_comp.relative_to(kb_root).parts
+                    elif overlay_root is not None and resolved_comp.is_relative_to(overlay_root):
+                        rel_parts = resolved_comp.relative_to(overlay_root).parts
+                    if (
+                        len(rel_parts) >= 2
+                        and f"{rel_parts[0]}/{rel_parts[1]}.md" in session_shadowed_keys
+                    ):
+                        continue
+                    filtered_comp.append(comp_file)
+                comp_files = tuple(filtered_comp)
             if comp_files:
                 rel_companions = [
                     f"`{(comp_file.resolve().relative_to(kb_root).as_posix() if comp_file.resolve().is_relative_to(kb_root) else comp_file.resolve().as_posix())}`"
@@ -1821,6 +1855,7 @@ def _extract_inline_scratch_notes(register_file: Path) -> str:
         text = register_file.read_text(encoding="utf-8", errors="replace")
     if not text.strip():
         return ""
+    text = text.split(SEAT_SCRATCHPAD_DIVIDER, 1)[0].split(f"\n{SEAT_SCRATCHPAD_HEADING}", 1)[0]
     notes: list[str] = []
     for chunk in re.split(r"(?m)^##\s+", text)[1:]:
         head, _, body = chunk.partition("\n")

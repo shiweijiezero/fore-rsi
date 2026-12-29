@@ -653,7 +653,7 @@ def _read_checker_review_durations(session_dir: Path) -> list[float]:
 
 
 def _count_pending_knowledge_reviews(session_dir: Path) -> int:
-    """Count staged knowledge review cards awaiting blind `Checker` verification."""
+    """Return `1` when staged knowledge awaits a blind `Checker` review turn, else `0`."""
     state_path = (
         session_dir
         / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
@@ -668,13 +668,8 @@ def _count_pending_knowledge_reviews(session_dir: Path) -> int:
     if obj is None or obj.get("status") != "pending_review":
         return 0
     raw_changed = obj.get("changed_files")
-    if isinstance(raw_changed, list) and raw_changed:
-        cards = [
-            f
-            for f in raw_changed
-            if isinstance(f, str) and f.endswith(".md") and not f.endswith("/code_refs.md")
-        ]
-        return len(cards) if cards else len(raw_changed)
+    if isinstance(raw_changed, list) and not raw_changed:
+        return 0
     return 1
 
 
