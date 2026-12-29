@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 
-from forersi.ui.tui.work_progress.graphs.canvas_view import (
+from forersi.ui.tui.work_progress.graphs.canvas_geometry import (
     ARROWHEAD,
     BOX_LINE_GLYPHS,
     BRIDGE_CROSS_GLYPH,
@@ -27,22 +27,18 @@ from forersi.ui.tui.work_progress.graphs.canvas_view import (
     LINE_UP,
     node_midpoint,
 )
-from forersi.ui.tui.work_progress.graphs.dag_layout import merge_branch_rows
 from forersi.ui.tui.work_progress.i18n import COLOR_BLUE, COLOR_SKY
 
 __all__ = [
     "ARROWHEAD_DOWN",
     "ARROWHEAD_LEFT",
-    "EDGE_STYLE",
-    "SKIP_RAIL_GLYPH",
     "DagWireGrid",
-    "lineage_style_for",
 ]
 
 ARROWHEAD_LEFT = "◄"
 ARROWHEAD_DOWN = "▼"
-SKIP_RAIL_GLYPH = "┄"
-EDGE_STYLE = "dim"
+_SKIP_RAIL_GLYPH = "┄"
+_EDGE_STYLE = "dim"
 
 _ARROW_PRIORITY: dict[str, int] = {
     ARROWHEAD: 3,
@@ -51,7 +47,7 @@ _ARROW_PRIORITY: dict[str, int] = {
 }
 
 
-def lineage_style_for(
+def _lineage_style_for(
     pairs: set[tuple[str, str]] | None,
     selected_id: str | None,
 ) -> str:
@@ -61,7 +57,21 @@ def lineage_style_for(
             return f"bold {COLOR_BLUE}"
         if any(parent == selected_id for parent, _ in pairs):
             return COLOR_SKY
-    return EDGE_STYLE
+    return _EDGE_STYLE
+
+
+def _merge_branch_rows(target_y: int, target_height: int, count: int) -> list[int]:
+    """Return `count` symmetric attachment rows on the merge bus centered around `target_y`'s midpoint."""
+    center = node_midpoint(target_y, target_height)
+    if count <= 1:
+        return [center]
+    if count == 2:
+        return [center - 1, center + 1]
+    if count == 3:
+        return [center - 1, center, center + 1]
+    interior = max(1, target_height - 2)
+    start_offset = 1 + max(0, (interior - count) // 2)
+    return [target_y + min(interior, start_offset + idx) for idx in range(count)]
 
 
 class DagWireGrid:
@@ -125,12 +135,12 @@ class DagWireGrid:
         if (arrow_glyph := self._arrows.get((x, y))) is not None:
             return (
                 arrow_glyph,
-                lineage_style_for(self._cell_lineages.get((x, y)), selected_id),
+                _lineage_style_for(self._cell_lineages.get((x, y)), selected_id),
             )
         if (bridge_ch := self._bridge_cells.get((x, y))) is not None:
             return (
                 bridge_ch,
-                lineage_style_for(self._cell_lineages.get((x, y)), selected_id),
+                _lineage_style_for(self._cell_lineages.get((x, y)), selected_id),
             )
         total_mask = self._edge_bits.get((x, y), 0)
         if not total_mask:
@@ -153,8 +163,8 @@ class DagWireGrid:
         has_h = bool(total_mask & (LINE_LEFT | LINE_RIGHT))
         has_v = bool(total_mask & (LINE_UP | LINE_DOWN))
         if has_h and has_v and (x, y) not in self._junction_cells:
-            return (BRIDGE_CROSS_GLYPH, EDGE_STYLE)
-        return (BOX_LINE_GLYPHS.get(total_mask, " "), EDGE_STYLE)
+            return (BRIDGE_CROSS_GLYPH, _EDGE_STYLE)
+        return (BOX_LINE_GLYPHS.get(total_mask, " "), _EDGE_STYLE)
 
     # ------------------------------------------------------------------
     # State mutations & wire routing primitives
@@ -233,7 +243,7 @@ class DagWireGrid:
         tag = f" {raw_tag} "
         left_pad = (box_width - len(tag)) // 2
         right_pad = box_width - len(tag) - left_pad
-        bridge = (SKIP_RAIL_GLYPH * left_pad) + tag + (SKIP_RAIL_GLYPH * right_pad)
+        bridge = (_SKIP_RAIL_GLYPH * left_pad) + tag + (_SKIP_RAIL_GLYPH * right_pad)
         for offset, ch in enumerate(bridge):
             cx = x0 + offset
             self._bridge_cells[cx, y] = ch
@@ -391,7 +401,7 @@ class DagWireGrid:
 
             merge_x = tx - 3
             merged_pairs: set[tuple[str, str]] = set()
-            for attach_y, src in zip(merge_branch_rows(ty, th, len(srcs)), srcs, strict=True):
+            for attach_y, src in zip(_merge_branch_rows(ty, th, len(srcs)), srcs, strict=True):
                 sx, sy = positions[src]
                 start_x = sx + column_widths[depths[src]]
                 pairs = edge_lineages.get((src, target), set())

@@ -4,9 +4,9 @@
 """Textual virtualized lineage DAG and Watchdog canvas widget.
 
 Owns the interactive `ExplorationGraph` viewport, zoom/focus state, bounded card/body render
-caches, and live minute-tick invalidation while delegating pure 2D wire routing to
-`dag_wire_grid.py`, pure card data projection & frontier/Watchdog card building to
-`exploration_card_projection.py`, and pure DAG layout & frame baking to `dag_layout.py`.
+caches, card frame baking, and live minute-tick invalidation while delegating pure 2D wire routing
+to `dag_wire_grid.py`, pure card data projection & frontier/Watchdog card building to
+`exploration_card_projection.py`, and pure DAG layout & metric formatters to `dag_layout.py`.
 """
 
 from __future__ import annotations
@@ -24,12 +24,14 @@ from textual.geometry import Offset, Region
 from textual.message import Message
 
 from forersi.reporting import BASELINE_ID
+from forersi.ui.tui.work_progress.graphs.canvas_geometry import node_midpoint
 from forersi.ui.tui.work_progress.graphs.canvas_view import (
     BakedCometBox,
     CanvasPanScrollView,
     VirtualizedCardCanvas,
+    bake_comet_box,
     compose_box_and_wire_row,
-    node_midpoint,
+    padded_card_line,
 )
 from forersi.ui.tui.work_progress.graphs.dag_layout import (
     CANVAS_PAD_X,
@@ -37,11 +39,11 @@ from forersi.ui.tui.work_progress.graphs.dag_layout import (
     CardMetricRow,
     GraphNode,
     RenderedCard,
-    bake_node_card,
     cell_width,
     layout,
     measure_card_natural_width,
     nodes_equal,
+    normalize_card_title,
     wire_selection_id,
     wrap_card_title,
 )
@@ -67,7 +69,13 @@ from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
     CheckerVerdictNode,
     SidecarViewProjection,
 )
-from forersi.ui.tui.work_progress.i18n import DisplayStatus, compact_node_owner_badge
+from forersi.ui.tui.work_progress.i18n import (
+    COLOR_GREEN,
+    COLOR_LAVENDER,
+    COLOR_LIME,
+    DisplayStatus,
+    compact_node_owner_badge,
+)
 from forersi.ui.tui.work_progress.session.node_projection import NodeVisualState, ProvisionalNode
 from forersi.ui.tui.work_progress.session.node_timing import (
     NodePhaseTimings,
@@ -676,7 +684,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             )
             cached_baked = self._baked_card_cache.get(bake_key)
             if cached_baked is None:
-                cached_baked = bake_node_card(card)
+                cached_baked = _bake_node_card(card)
                 self._baked_card_cache[bake_key] = cached_baked
             baked = cached_baked
             card.baked = baked
@@ -1011,3 +1019,162 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         )
         title_line_count = max(1, len(matched_card.title_lines)) if matched_card is not None else 1
         return rel_y == title_line_count + 2
+
+
+# ------------------------------------------------------------------
+# Pre-baked card frame builders
+# ------------------------------------------------------------------
+
+
+def _bake_node_card(card: RenderedCard) -> BakedCometBox:
+    """Pre-bake static and animated frames for an `ExplorationGraph` card with multi-row metrics."""
+    if card.mini:
+        clean_title = normalize_card_title(card.title or card.status_label)
+        title_style = "bold" if card.selected else ("dim" if card.muted else "")
+        mini_row = padded_card_line(Text(clean_title, style=title_style, no_wrap=True), card.width)
+
+        def build_mini_interior(_spinner: str | None) -> list[Text]:
+            return [mini_row]
+
+        return bake_comet_box(
+            width=card.width,
+            height=card.height,
+            color=card.color,
+            selected=card.selected,
+            muted=card.muted,
+            working=card.working,
+            interior_builder=build_mini_interior,
+            header_left=card.header_left,
+            header_right=card.header_right,
+            header_right_style=card.header_right_style,
+        )
+
+    prefix_cells = (cell_width(card.id_prefix) + 1) if card.id_prefix else 0
+    if card.title_lines:
+        resolved_titles: Sequence[str] = card.title_lines
+    elif card.title.strip():
+        resolved_titles = wrap_card_title(
+            card.title,
+            max(8, card.width - 4 - prefix_cells),
+        )
+    else:
+        resolved_titles = ()
+    title_rows = [
+        _format_title_row(card, line_text, show_prefix=(idx == 0))
+        for idx, line_text in enumerate(resolved_titles)
+    ]
+    # Metric rows carry their own semantic colors, so unadopted (`muted`) cards dim only their frame,
+    # title, and status line while measured rows still show official/screen and rise/drop at a glance.
+    rendered_body = [padded_card_line(row, card.width) for row in card.body_rows]
+
+    def build_interior(spinner: str | None) -> list[Text]:
+        return [*title_rows, _format_status_row(card, spinner), *rendered_body]
+
+    return bake_comet_box(
+        width=card.width,
+        height=card.height,
+        color=card.color,
+        selected=card.selected,
+        muted=card.muted,
+        working=card.working,
+        interior_builder=build_interior,
+        header_left=card.header_left,
+        header_right=card.header_right,
+        header_right_style=card.header_right_style,
+    )
+
+
+def _format_title_row(
+    card: RenderedCard,
+    line_text: str | None = None,
+    *,
+    show_prefix: bool = True,
+) -> Text:
+    """Build one left-aligned node title row inside `card.width`."""
+    clean_title = normalize_card_title(card.title if line_text is None else line_text)
+    row = Text(no_wrap=True)
+    if show_prefix and card.id_prefix:
+        badge_style = (
+            f"bold {card.color}"
+            if card.color != "default" and (card.selected or not card.muted)
+            else ("bold" if card.selected else ("dim" if card.muted else "bold"))
+        )
+        row.append(card.id_prefix, style=badge_style)
+        if clean_title:
+            title_style = "bold" if card.selected else ("dim" if card.muted else "")
+            row.append(" " + clean_title, style=title_style)
+    else:
+        if card.muted and not card.selected:
+            title_style = "dim"
+        elif card.selected and card.color != "default":
+            title_style = f"bold {card.color}"
+        else:
+            title_style = "bold"
+        row.append(clean_title, style=title_style)
+    return padded_card_line(row, card.width)
+
+
+def _format_status_row(card: RenderedCard, spinner: str | None) -> Text:
+    """Build row 2 pairing status + total node duration on the left with lineage on the right."""
+    glyph = spinner if spinner is not None else card.status_glyph
+    if card.muted and not card.selected:
+        status_style = "dim"
+    elif card.color == "default":
+        status_style = "bold" if (card.selected or spinner is not None) else ""
+    elif (
+        card.selected
+        or spinner is not None
+        or card.color in (COLOR_GREEN, COLOR_LIME, COLOR_LAVENDER)
+    ):
+        status_style = f"bold {card.color}"
+    else:
+        status_style = card.color
+
+    status_head = Text(f"{glyph} {card.status_label}", style=status_style, no_wrap=True)
+    tag_style = (
+        "dim"
+        if (card.muted and not card.selected)
+        else (
+            f"bold {card.lineage_style}"
+            if card.selected and card.lineage_style != "dim"
+            else card.lineage_style
+        )
+    )
+    right = Text(card.lineage_tag, style=tag_style, no_wrap=True) if card.lineage_tag else Text()
+    inner_width = max(8, card.width - 4)
+    min_gap = 2 if card.width <= 36 else 3
+    if right.plain:
+        max_right = max(4, inner_width - min_gap - 8)
+        if right.cell_len > max_right:
+            right.truncate(max_right, overflow="ellipsis")
+        max_left = max(8, inner_width - right.cell_len - min_gap)
+    else:
+        max_left = inner_width
+
+    if card.status_total_label:
+        total_style = (
+            "dim" if (card.muted and not card.selected) else ("bold" if card.selected else "")
+        )
+        total_text = Text(card.status_total_label, style=total_style, no_wrap=True)
+        total_cells = total_text.cell_len
+        if status_head.cell_len + 2 + total_cells <= max_left:
+            left = Text.assemble(status_head, "  ", total_text)
+        elif status_head.cell_len + 1 + total_cells <= max_left:
+            left = Text.assemble(status_head, " ", total_text)
+        elif total_cells + 4 <= max_left:
+            status_head.truncate(max_left - 1 - total_cells, overflow="ellipsis")
+            left = Text.assemble(status_head, " ", total_text)
+        else:
+            left = Text.assemble(status_head, " ", total_text)
+            left.truncate(max_left, overflow="ellipsis")
+    else:
+        left = status_head
+        if left.cell_len > max_left:
+            left.truncate(max_left, overflow="ellipsis")
+
+    if not right.plain:
+        return padded_card_line(left, card.width)
+
+    gap = max(min_gap, inner_width - left.cell_len - right.cell_len)
+    combined = Text.assemble(left, " " * gap, right)
+    return padded_card_line(combined, card.width)

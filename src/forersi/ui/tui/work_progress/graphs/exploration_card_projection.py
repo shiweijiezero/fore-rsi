@@ -29,7 +29,7 @@ from forersi.reporting import (
     relative_improvement_percent,
     resolve_parent_metric_anchors,
 )
-from forersi.ui.tui.work_progress.graphs.canvas_view import ARROWHEAD, node_midpoint
+from forersi.ui.tui.work_progress.graphs.canvas_geometry import ARROWHEAD, node_midpoint
 from forersi.ui.tui.work_progress.graphs.dag_layout import (
     BOX_WIDTH,
     CANVAS_PAD_X,
@@ -95,7 +95,6 @@ __all__ = [
     "body_rows_cache_key",
     "build_card_footer",
     "build_card_metric_or_stage_rows",
-    "build_card_metric_row",
     "build_lineage_badge",
     "build_mini_card_rails",
     "build_provisional_cards",
@@ -259,7 +258,7 @@ def build_lineage_badge(
     )
 
 
-def build_card_metric_row(
+def _build_card_metric_row(
     item: ExplorationItem,
     measurement: ExperimentMetricResult,
     *,
@@ -379,7 +378,7 @@ def build_card_metric_or_stage_rows(
             return (condition_rank.get(cond_key, len(condition_rank)), seq)
 
         def build_row(measurement: ExperimentMetricResult) -> tuple[CardMetricRow, float | None]:
-            return build_card_metric_row(
+            return _build_card_metric_row(
                 item,
                 measurement,
                 baselines=baselines,
@@ -523,7 +522,7 @@ def build_mini_card_rails(
             max_rows=1,
             allow_reference=status_name == "reference",
         )[0]
-        row, gain = build_card_metric_row(
+        row, gain = _build_card_metric_row(
             item,
             lead,
             baselines=baselines,

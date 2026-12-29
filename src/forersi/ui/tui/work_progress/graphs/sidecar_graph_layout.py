@@ -24,7 +24,7 @@ from rich.text import Text
 from textual.geometry import Region
 
 from forersi.reporting import BASELINE_ID
-from forersi.ui.tui.work_progress.graphs.canvas_view import (
+from forersi.ui.tui.work_progress.graphs.canvas_geometry import (
     ARROWHEAD,
     LINE_DOWN,
     LINE_LEFT,
