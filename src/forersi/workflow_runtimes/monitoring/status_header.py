@@ -34,7 +34,6 @@ from forersi.sessions.location import read_session_workflow_record
 from forersi.utils.paths import read_json_object, write_private_text
 from forersi.utils.prompt_renderer import format_human_list, format_human_wake_reasons
 from forersi.workflow_runtimes import exploration_pool as pool_mod
-from forersi.workflow_runtimes import loader
 from forersi.workflow_runtimes.evaluation import metrics as mc
 from forersi.workflow_runtimes.evaluation.metrics import (
     BASELINE_ID,
@@ -85,6 +84,7 @@ from forersi.workflow_runtimes.monitoring.activity_pulse import (
     resolve_live_transcript_path,
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
+from forersi.workflow_runtimes.runtime import loader
 from forersi.workflow_runtimes.workspaces import change_summary as ledger_mod
 from forersi.workflow_runtimes.workspaces.reclamation import inspect_workspace_disk_waterline
 
