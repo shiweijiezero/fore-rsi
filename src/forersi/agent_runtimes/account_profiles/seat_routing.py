@@ -37,7 +37,9 @@ from .inspection import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     compute_agy_oauth_digest,
+    compute_agy_oauth_match_digests,
     is_local_desktop_host,
+    matches_agy_desktop_identity,
     parse_agy_oauth_token_dict,
     read_desktop_agy_oauth_payload,
 )
@@ -177,6 +179,7 @@ def resolve_member_session_oauth_profile_id(
             agent_name=agent_name,
             model=default_model,
             allow_idle_ignition=False,
+            allow_desktop_subprocess=False,
             home=home,
             now=base_now,
         )
@@ -954,8 +957,9 @@ def _desktop_interactive_identity_for_low_short_windows(
     assessments: Sequence[ProfileRunwayAssessment],
     *,
     home: Path | None,
-) -> tuple[str, str] | None:
-    """Resolve the active local Desktop login `(fingerprint, email)` only when a 5h window < 20%."""
+    allow_subprocess: bool = True,
+) -> tuple[str, str, frozenset[str]] | None:
+    """Resolve the active local Desktop login `(fingerprint, email, match_digests)` when a 5h < 20%."""
     if normalized_harness != "antigravity":
         return None
     if not any(
@@ -966,20 +970,27 @@ def _desktop_interactive_identity_for_low_short_windows(
         return None
     if not is_local_desktop_host():
         return None
-    payload = read_desktop_agy_oauth_payload(home=home, use_cache=True)
+    payload = read_desktop_agy_oauth_payload(
+        home=home,
+        use_cache=True,
+        allow_subprocess=allow_subprocess,
+    )
     if payload is None:
         return None
     has_oauth, email, access_token, refresh_token = parse_agy_oauth_token_dict(payload[1])
     if not has_oauth:
         return None
     fingerprint, _ = compute_agy_oauth_digest(email, refresh_token, access_token)
+    match_digests = compute_agy_oauth_match_digests(email, refresh_token, access_token)
     email_lower = email.strip().lower() if "@" in email else ""
-    return (fingerprint, email_lower) if (fingerprint or email_lower) else None
+    if not fingerprint and not email_lower and not match_digests:
+        return None
+    return (fingerprint, email_lower, match_digests)
 
 
 def _needs_desktop_interactive_headroom(
     item: ProfileRunwayAssessment,
-    desktop_identity: tuple[str, str] | None,
+    desktop_identity: tuple[str, str, frozenset[str]] | None,
 ) -> bool:
     """Return `True` only when `item` is the active local Desktop account with 5h < 20%."""
     if (
@@ -988,10 +999,15 @@ def _needs_desktop_interactive_headroom(
         or item.short_remaining_fraction >= _DESKTOP_INTERACTIVE_SHORT_WINDOW_BUFFER
     ):
         return False
-    desktop_fp, desktop_email_lower = desktop_identity
-    if desktop_fp and item.profile.fingerprint and item.profile.fingerprint == desktop_fp:
-        return True
-    return bool(desktop_email_lower and item.profile.label.strip().lower() == desktop_email_lower)
+    desktop_fp, desktop_email_lower, desktop_match_digests = desktop_identity
+    return matches_agy_desktop_identity(
+        profile_fingerprint=item.profile.fingerprint,
+        profile_label=item.profile.label,
+        profile_credential_digests=item.profile.credential_digests,
+        desktop_fingerprint=desktop_fp,
+        desktop_email_lower=desktop_email_lower,
+        desktop_match_digests=desktop_match_digests,
+    )
 
 
 def _physical_waterfall_sort_key(
@@ -1052,7 +1068,7 @@ def _strictly_outranks_for_yield(
     *,
     soft_cap: float,
     incoming_weight: float,
-    desktop_identity: tuple[str, str] | None = None,
+    desktop_identity: tuple[str, str, frozenset[str]] | None = None,
 ) -> bool:
     """Return `True` when `candidate` strictly outranks `current` at a clean handoff without ping-pong."""
     if candidate.pi_tier > current.pi_tier:
@@ -1087,6 +1103,7 @@ def _find_tighter_yield_candidate(
     model: str | None,
     home: Path | None,
     now: float,
+    allow_desktop_subprocess: bool = True,
 ) -> ProfileRunwayAssessment | None:
     current_profile_id = current_assessed.profile.profile_id
     soft_cap = _soft_concurrency_cap_for_model(normalized, model)
@@ -1120,6 +1137,7 @@ def _find_tighter_yield_candidate(
         normalized,
         (current_assessed, *candidate_assessments),
         home=home,
+        allow_subprocess=allow_desktop_subprocess,
     )
     tighter = [
         assessed
@@ -1147,6 +1165,7 @@ def _evaluate_desired_seat_profile(
     allow_idle_ignition: bool,
     home: Path | None,
     now: float,
+    allow_desktop_subprocess: bool = True,
 ) -> tuple[ProfileRunwayAssessment | None, str]:
     clean_group, clean_agent, base_agent, base_full_seat = normalize_member_base_seat(
         workgroup_name, agent_name
@@ -1229,6 +1248,7 @@ def _evaluate_desired_seat_profile(
                     model=model,
                     home=home,
                     now=now,
+                    allow_desktop_subprocess=allow_desktop_subprocess,
                 )
             ) is not None:
                 return (waterfall_yield, waterfall_yield.profile.profile_id)
@@ -1277,6 +1297,7 @@ def _evaluate_desired_seat_profile(
         base_full_seat=base_full_seat,
         model=model,
         allow_idle_ignition=allow_idle_ignition,
+        allow_desktop_subprocess=allow_desktop_subprocess,
         home=home,
         now=now,
     )
@@ -1298,6 +1319,7 @@ def _select_waterfall_profile(
     incoming_weight: float,
     allow_idle_ignition: bool,
     home: Path | None = None,
+    allow_desktop_subprocess: bool = True,
 ) -> ProfileRunwayAssessment:
     """Select the single highest-priority waterfall account within its anti-risk soft cap.
 
@@ -1320,6 +1342,7 @@ def _select_waterfall_profile(
         normalized_harness,
         ordered,
         home=home,
+        allow_subprocess=allow_desktop_subprocess,
     )
 
     primary_healthy = [
@@ -1388,6 +1411,7 @@ def _select_best_profile_for_seat(
     model: str | None,
     exclude_profile_ids: Collection[str] = (),
     allow_idle_ignition: bool = True,
+    allow_desktop_subprocess: bool = True,
     home: Path | None = None,
     now: float | None = None,
 ) -> ProfileRunwayAssessment | None:
@@ -1442,6 +1466,7 @@ def _select_best_profile_for_seat(
         incoming_weight=_seat_load_weight(base_full_seat),
         allow_idle_ignition=allow_idle_ignition,
         home=home,
+        allow_desktop_subprocess=allow_desktop_subprocess,
     )
 
 
