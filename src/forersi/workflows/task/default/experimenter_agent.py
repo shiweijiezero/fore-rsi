@@ -92,7 +92,7 @@ class ExperimenterAgent(BaseAgent):
         self.tracked_in_turn: set[str] = set()
         self.completed_infra_ready: bool | None = None
         self.run_turn_started_monotonic: float | None = None
-        self.in_concurrent_maintenance: bool = False
+        self.concurrent_maintenance_epoch: int | None = None
 
         tools = [
             register_agent_tool(self.complete_environment_study),
@@ -911,28 +911,35 @@ class ExperimenterAgent(BaseAgent):
         if not clear and evaluation_contract is None and not shared_file_updates:
             return None, []
         det = self.workflow.experiments.deterministic
-        allow_clear_fault = not self.in_concurrent_maintenance
+        expected_epoch = self.concurrent_maintenance_epoch
+        allow_clear_fault = expected_epoch is None
         set_waiting = False
         if (
-            det.shared_rw_lock.active_readers > 0 or det.shared_rw_lock.has_writer_or_waiting
-        ) and self.state == AgentState.RUNNING:
+            not det.shared_rw_lock.is_write_owner(self.agent_name)
+            and (det.shared_rw_lock.active_readers > 0 or det.shared_rw_lock.has_writer_or_waiting)
+            and self.state == AgentState.RUNNING
+        ):
             await self.set_state(AgentState.WAITING)
             set_waiting = True
-        promoted_files: list[str] = []
         try:
             if clear:
                 await det.clear_contract(
                     owner_id=self.agent_name,
                     allow_clear_fault=allow_clear_fault,
+                    expected_shared_epoch=expected_epoch,
                 )
+                if expected_epoch is not None:
+                    self.concurrent_maintenance_epoch = det.shared_write_epoch
                 return None, []
-            manifest = await det.register_contract(
+            manifest, promoted_files = await det.register_contract(
                 evaluation_contract,
                 owner_id=self.agent_name,
                 shared_file_updates=shared_file_updates,
                 allow_clear_fault=allow_clear_fault,
-                promoted_out=promoted_files,
+                expected_shared_epoch=expected_epoch,
             )
+            if expected_epoch is not None:
+                self.concurrent_maintenance_epoch = det.shared_write_epoch
             sealed = (
                 len(manifest.entries) + len(manifest.workspace_entries)
                 if manifest is not None

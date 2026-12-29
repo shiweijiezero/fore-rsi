@@ -114,6 +114,27 @@ class DeterministicEvalScheduler:
         self.runners: WaveRunnerPool = WaveRunnerPool(self)
         self._consecutive_unknown_crashes: int = 0
         self.outer_write_sealed: bool = False
+        self.shared_write_epoch: int = 0
+
+    def _check_concurrent_commit_guard(
+        self,
+        *,
+        allow_clear_fault: bool,
+        expected_shared_epoch: int | None,
+    ) -> None:
+        if not allow_clear_fault and (
+            self.fault_reason is not None or self.table.maintenance.study_in_progress
+        ):
+            reason = self.fault_reason or "exclusive `shared/` study or fault repair in progress"
+            raise ValueError(
+                f"Exclusive `shared/` maintenance or fault repair is active (`{reason}`); "
+                "aborting concurrent maintenance commit so dedicated recovery completes cleanly."
+            )
+        if expected_shared_epoch is not None and self.shared_write_epoch != expected_shared_epoch:
+            raise ValueError(
+                "`shared/` or `evaluation_contract` was updated by another exclusive write during "
+                "this concurrent maintenance turn; inspect the latest `shared/` state before committing."
+            )
 
     @property
     def workflow(self) -> TaskDefaultWorkflow:
@@ -391,19 +412,23 @@ class DeterministicEvalScheduler:
         owner_id: str | None = None,
         shared_file_updates: Mapping[str, str] | None = None,
         allow_clear_fault: bool = True,
-        promoted_out: list[str] | None = None,
-    ) -> ReadonlyIntegrityManifest | None:
+        expected_shared_epoch: int | None = None,
+    ) -> tuple[ReadonlyIntegrityManifest | None, list[str]]:
         """Validate contract and/or atomically replace `shared/` files, re-seal, and arm waves."""
+        self._check_concurrent_commit_guard(
+            allow_clear_fault=allow_clear_fault,
+            expected_shared_epoch=expected_shared_epoch,
+        )
         if contract is not None:
             validate_contract_registration(contract, self.table.resource_units)
         clean_owner = (owner_id or "").strip() or None
         shared_root = (self.workflow.session_directory.resolve() / "shared").resolve()
+        promoted: list[str] = []
         async with self.authorized_shared_edit_scope(owner_id=clean_owner):
-            if not allow_clear_fault and self.fault_reason is not None:
-                raise ValueError(
-                    f"Deterministic evaluation fault is active (`{self.fault_reason}`); "
-                    "dedicated fault repair must resolve it before concurrent maintenance updates `shared/`."
-                )
+            self._check_concurrent_commit_guard(
+                allow_clear_fault=allow_clear_fault,
+                expected_shared_epoch=expected_shared_epoch,
+            )
             target_contract = contract if contract is not None else self.contract
             promoted, snapshots = (
                 await asyncio.to_thread(
@@ -440,29 +465,32 @@ class DeterministicEvalScheduler:
                 self.workflow.save_checkpoint()
                 if self.shared_rw_lock.active_writers == 1:
                     self.outer_write_sealed = True
-            if promoted_out is not None:
-                promoted_out.extend(promoted)
+            self.shared_write_epoch += 1
         if self.contract is not None:
             self.ensure_wave_supervisor()
             self.workflow.ensure_worker_pool_capacity()
             self.table.notify_queue()
             self.workflow.explorers.wake_all()
             self.workflow.coordinator_wake_event.set()
-        return self.readonly_manifest
+        return self.readonly_manifest, promoted
 
     async def clear_contract(
         self,
         *,
         owner_id: str | None = None,
         allow_clear_fault: bool = True,
+        expected_shared_epoch: int | None = None,
     ) -> None:
         """Disarm 0-token deterministic execution and restore `Experimenter` LLM measurement turns."""
+        self._check_concurrent_commit_guard(
+            allow_clear_fault=allow_clear_fault,
+            expected_shared_epoch=expected_shared_epoch,
+        )
         async with self.authorized_shared_edit_scope(owner_id=owner_id):
-            if not allow_clear_fault and self.fault_reason is not None:
-                raise ValueError(
-                    f"Deterministic evaluation fault is active (`{self.fault_reason}`); "
-                    "dedicated fault repair must resolve it before clearing the contract."
-                )
+            self._check_concurrent_commit_guard(
+                allow_clear_fault=allow_clear_fault,
+                expected_shared_epoch=expected_shared_epoch,
+            )
             prior_manifest = self.readonly_manifest
             self.contract = None
             self.contract_owner = None
@@ -484,6 +512,7 @@ class DeterministicEvalScheduler:
                     prior_manifest,
                 )
             self.workflow.save_checkpoint()
+            self.shared_write_epoch += 1
         self.workflow.ensure_worker_pool_capacity()
         self.table.notify_queue()
         self.workflow.explorers.wake_all()
@@ -575,6 +604,10 @@ class DeterministicEvalScheduler:
         cleaned = " ".join(reason.split())
         logger.warning("Deterministic evaluator escalated to Experimenter LLM: {}", cleaned)
         self.fault_reason = cleaned
+        self.shared_write_epoch += 1
+        self.table.maintenance.preempt_concurrent_maintenance(
+            reason=f"Deterministic evaluation fault triggered (`{cleaned}`); dedicated fault repair takes precedence."
+        )
         self.workflow.save_checkpoint()
         self.workflow.ensure_worker_pool_capacity()
         publish_runtime_hook_alert(self.workflow, f"Deterministic evaluator alert: {cleaned}")

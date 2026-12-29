@@ -206,6 +206,35 @@ class ExperimenterMaintenanceController:
                     )
                 )
 
+    def preempt_concurrent_maintenance(
+        self,
+        *,
+        reason: str,
+        exclude_agent_name: str | None = None,
+    ) -> None:
+        """Preempt active concurrent maintenance turns when a fault or exclusive `shared/` write starts."""
+        if not self._idle_maintenance_turns or self.workflow.should_stop_execution():
+            return
+        excluded = (exclude_agent_name or "").strip()
+        for maint_agent, maint_mode in tuple(self._idle_maintenance_turns.items()):
+            if (excluded and maint_agent.agent_name == excluded) or (
+                maint_agent in self._preempted_idle_agents
+            ):
+                continue
+            self._preempted_idle_agents.add(maint_agent)
+            notice = (
+                f"{reason} End this concurrent maintenance turn immediately without modifying "
+                "`shared/` or registering stale contracts."
+                if maint_mode == "host_maintenance"
+                else f"{reason} Wrap up immediately without modifying `shared/` or registering stale "
+                "contracts, and call `complete_environment_study(infra_ready=False)` right away."
+            )
+            with suppress(RuntimeError):
+                asyncio.get_running_loop()
+                self.workflow.subflow_tasks.create_task(
+                    self._deliver_idle_preemption(maint_agent, notice)
+                )
+
     # ------------------------------------------------------------------
     # Shared-lock turn entry points
     # ------------------------------------------------------------------
@@ -473,6 +502,8 @@ class ExperimenterMaintenanceController:
             agent = await self.table.seats.ensure_worker_agent(worker_index, workspace_id, agent)
             if (
                 not self.table.seats.is_live_worker_agent(worker_index, agent)
+                or self.study_in_progress
+                or self.table.deterministic.fault_reason is not None
                 or self.table.deterministic.is_draining_for_shared_write
                 or self.table.has_claimable_queued_experiment(
                     worker_index=worker_index,
@@ -716,7 +747,7 @@ class ExperimenterMaintenanceController:
         idle_peer_workers = max(0, desired_workers - len(busy_peer_names) - 1)
         if idle_peer_workers <= 0:
             return True
-        spare_free_units = max(0, len(self.table.free_units()) - 1)
+        spare_free_units = len(self.table.free_units())
         return (
             len(llm_queued_units) > idle_peer_workers
             or sum(llm_queued_units.values()) > spare_free_units
@@ -744,6 +775,9 @@ class ExperimenterMaintenanceController:
                 f"`{self.workflow.runbook_path}`, and call `complete_environment_study` right away "
                 "so candidate evaluation starts without delay."
             )
+        await self._deliver_idle_preemption(agent, notice)
+
+    async def _deliver_idle_preemption(self, agent: ExperimenterAgent, notice: str) -> None:
         steered = await agent.preempt_and_steer(notice, sender="workflow", queue_if_idle=False)
         if not steered:
             self._preempted_idle_agents.discard(agent)
@@ -782,7 +816,9 @@ class ExperimenterMaintenanceController:
         try:
             if is_concurrent:
                 if (
-                    self.table.deterministic.is_draining_for_shared_write
+                    self.study_in_progress
+                    or self.table.deterministic.fault_reason is not None
+                    or self.table.deterministic.is_draining_for_shared_write
                     or self.table.has_claimable_queued_experiment(
                         worker_index=worker_index,
                         llm_only=True,
@@ -794,17 +830,21 @@ class ExperimenterMaintenanceController:
                     return None, agent
                 self._idle_maintenance_turns[agent] = idle_maintenance_mode
                 self._preempted_idle_agents.discard(agent)
-                agent.in_concurrent_maintenance = True
+                agent.concurrent_maintenance_epoch = self.table.deterministic.shared_write_epoch
                 try:
                     return await _dispatch_turn()
                 finally:
-                    agent.in_concurrent_maintenance = False
+                    agent.concurrent_maintenance_epoch = None
                     was_preempted = agent in self._preempted_idle_agents
                     self._idle_maintenance_turns.pop(agent, None)
                     self._preempted_idle_agents.discard(agent)
                     if idle_preempted_out is not None and was_preempted:
                         idle_preempted_out[0] = True
 
+            self.preempt_concurrent_maintenance(
+                reason="An exclusive `shared/` study, fault repair, or oversight directive is starting.",
+                exclude_agent_name=agent.agent_name,
+            )
             if (
                 self.table.deterministic.shared_rw_lock.active_readers > 0
                 or self.table.deterministic.shared_rw_lock.has_writer_or_waiting

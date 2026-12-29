@@ -104,6 +104,11 @@ class SharedHarnessRWLock:
         """Return the number of urgent writers currently waiting for readers/writers to drain."""
         return self._waiting_writers
 
+    def is_write_owner(self, owner_id: str | None) -> bool:
+        """Return `True` when `owner_id` currently holds the exclusive write lock."""
+        clean_owner = (owner_id or "").strip()
+        return self._active_writers > 0 and bool(clean_owner) and self._write_owner == clean_owner
+
     def _normalize_owner(self, owner_id: str | None) -> str:
         clean_owner = (owner_id or "").strip()
         if clean_owner:
@@ -273,7 +278,8 @@ def replace_shared_files(
                     rel_dst = dst_path.relative_to(prefix).as_posix()
                     break
         else:
-            trimmed = clean_dst.lstrip("/").removeprefix("shared/")
+            normalized = PurePosixPath(clean_dst).as_posix() if clean_dst else ""
+            trimmed = normalized.lstrip("/").removeprefix("shared/")
             rel_dst = PurePosixPath(trimmed).as_posix() if trimmed else ""
         if not rel_dst or rel_dst in (".", "shared") or ".." in PurePosixPath(rel_dst).parts:
             raise ValueError(f"Target path must stay cleanly inside `shared/`: `{raw_dst}`.")
@@ -302,9 +308,9 @@ def replace_shared_files(
             snapshots[dst] = (dst.read_bytes(), orig_mode) if (dst_existed and orig_mode is not None) else None
             exec_bit = bool((os.lstat(src).st_mode & 0o111) or ((orig_mode or 0) & 0o111))
             tmp = dst.parent / f".{dst.name}.tmp-{secrets.token_hex(6)}"
+            staged_tmps.append((tmp, dst))
             shutil.copyfile(src, tmp)
             os.chmod(tmp, 0o700 if exec_bit else 0o600)
-            staged_tmps.append((tmp, dst))
         for tmp, dst in staged_tmps:
             os.replace(tmp, dst)
     except BaseException:
@@ -322,13 +328,33 @@ def restore_shared_files(
     shared_root: Path | None = None,
 ) -> None:
     """Restore prior `shared/` file bytes and modes after a failed post-replacement seal."""
+    resolved_shared = shared_root.resolve() if shared_root is not None else None
     for dst, snap in reversed(list(snapshots.items())):
         with suppress(OSError):
+            if (
+                resolved_shared is not None
+                and dst.parent.is_dir()
+                and dst.parent.resolve().is_relative_to(resolved_shared)
+                and (os.lstat(dst.parent).st_mode & 0o200) == 0
+            ):
+                os.chmod(dst.parent, 0o700)
             if snap is None:
                 dst.unlink(missing_ok=True)
-                if shared_root is not None and dst.parent != shared_root:
-                    with suppress(OSError):
-                        dst.parent.rmdir()
+                if resolved_shared is not None:
+                    cur_dir = dst.parent
+                    while cur_dir != resolved_shared and cur_dir.is_relative_to(resolved_shared):
+                        if (
+                            cur_dir.parent != resolved_shared
+                            and cur_dir.parent.is_relative_to(resolved_shared)
+                            and (os.lstat(cur_dir.parent).st_mode & 0o200) == 0
+                        ):
+                            with suppress(OSError):
+                                os.chmod(cur_dir.parent, 0o700)
+                        try:
+                            cur_dir.rmdir()
+                        except OSError:
+                            break
+                        cur_dir = cur_dir.parent
             else:
                 data, mode = snap
                 tmp = dst.parent / f".{dst.name}.restore-{secrets.token_hex(6)}"
@@ -375,9 +401,11 @@ async def authorized_shared_edit_scope(
             scheduler.ensure_wave_supervisor()
             scheduler.table.notify_queue()
         raise
+    entry_epoch = scheduler.shared_write_epoch
     if outermost_entry:
         scheduler.outer_write_sealed = False
     unlock_interrupted = False
+    yielded_cleanly = False
     try:
         if outermost_entry and scheduler.readonly_manifest is not None:
             try:
@@ -390,6 +418,7 @@ async def authorized_shared_edit_scope(
                 unlock_interrupted = True
                 raise
         yield
+        yielded_cleanly = True
     finally:
         try:
             if scheduler.shared_rw_lock.active_writers == 1 and scheduler.contract is not None:
@@ -438,6 +467,8 @@ async def authorized_shared_edit_scope(
         finally:
             is_outermost_exit = scheduler.shared_rw_lock.release_write()
             if is_outermost_exit:
+                if yielded_cleanly and scheduler.shared_write_epoch == entry_epoch:
+                    scheduler.shared_write_epoch += 1
                 scheduler.outer_write_sealed = False
                 scheduler.ensure_wave_supervisor()
                 scheduler.table.notify_queue()
