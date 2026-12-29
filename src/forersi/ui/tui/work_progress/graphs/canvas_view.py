@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Protocol, cast
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual import events
 from textual.binding import BindingType
@@ -44,6 +45,7 @@ __all__ = [
     "LINE_LEFT",
     "LINE_RIGHT",
     "LINE_UP",
+    "NARROW_VIEWPORT_THRESHOLD",
     "SPINNER_FRAMES",
     "AnimatedCanvasCard",
     "BakedCometBox",
@@ -59,6 +61,7 @@ __all__ = [
     "format_left_right_card_line",
     "node_midpoint",
     "padded_card_line",
+    "truncate_cells",
 ]
 
 ARROWHEAD = "►"
@@ -66,6 +69,7 @@ BRIDGE_CROSS_GLYPH = "╪"
 SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 ANIMATION_INTERVAL_SECONDS = 0.07
 HORIZONTAL_WHEEL_CELLS = 6
+NARROW_VIEWPORT_THRESHOLD = 86
 
 LINE_LEFT = 1
 LINE_RIGHT = 2
@@ -466,6 +470,23 @@ class BakedCometBox:
         return tuple(rows)
 
 
+def truncate_cells(text: str, max_cells: int, *, strip_trailing: str = "") -> str:
+    """Truncate `text` to at most `max_cells` terminal cells with an ellipsis, safely handling CJK."""
+    if max_cells <= 0 or not text:
+        return ""
+    if cell_len(text) <= max_cells:
+        return text
+    fitted = Text(text, no_wrap=True)
+    fitted.truncate(max_cells, overflow="ellipsis")
+    plain = fitted.plain
+    if not strip_trailing:
+        return plain
+    if plain.endswith("…"):
+        stem = plain[:-1].rstrip(strip_trailing)
+        return f"{stem}…" if stem else ""
+    return plain.rstrip(strip_trailing)
+
+
 def padded_card_line(content: Text, width: int) -> Text:
     """Truncate or right-pad `content` to `width - 4` inner cells with 1-space inner margins."""
     inner_w = max(4, width - 4)
@@ -524,15 +545,11 @@ def bake_comet_box(
         if left_text.plain and right_text.plain:
             right_budget = max(0, inner_top_w - left_text.cell_len - 1)
             if right_budget >= 4:
-                trimmed_r = Text(header_right, no_wrap=True)
-                trimmed_r.truncate(right_budget - 3, overflow="ellipsis")
-                clean_r = trimmed_r.plain
-                if clean_r.endswith("…"):
-                    stem_r = clean_r[:-1].rstrip("-_./ ")
-                    clean_r = f"{stem_r}…" if stem_r else ""
-                else:
-                    clean_r = clean_r.rstrip("-_./ ")
-                header_right = clean_r
+                header_right = truncate_cells(
+                    header_right,
+                    right_budget - 3,
+                    strip_trailing="-_./ ",
+                )
                 right_text = (
                     Text(f" {header_right} {horiz}", no_wrap=True)
                     if header_right
