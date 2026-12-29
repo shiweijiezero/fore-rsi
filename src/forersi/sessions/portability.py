@@ -52,7 +52,7 @@ from forersi.sessions.location import (
     resolve_session_workspace_subpath,
     split_workflow_spec_class_suffix,
 )
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import safe_expanduser, write_private_text
 from forersi.workflow_runtimes.exploration_pool import sync_rebased_exploration_files
 from forersi.workflow_runtimes.runtime.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
@@ -116,7 +116,10 @@ def inspect_cli_session_target(
     # Break import cycle with sessions.manager -> workflow_runner -> session_portability.
     from forersi.sessions.manager import read_session_bindings
 
-    resolved_output = output_dir.expanduser().resolve()
+    expanded_output = safe_expanduser(output_dir)
+    if expanded_output is None:
+        raise ValueError(f"Invalid --output-dir path: {str(output_dir)!r}.")
+    resolved_output = expanded_output.resolve()
     active_bindings = read_session_bindings() if bindings is None else bindings
     if raw_session is None:
         return inspect_named_session_target(
@@ -132,7 +135,9 @@ def inspect_cli_session_target(
     cleaned = raw_session.strip()
     if not cleaned:
         raise ValueError("--session cannot be empty.")
-    expanded = Path(cleaned).expanduser()
+    expanded = safe_expanduser(cleaned)
+    if expanded is None:
+        raise ValueError(f"Invalid --session path: {raw_session!r}.")
     is_explicit_path = (
         "/" in cleaned or "\\" in cleaned or cleaned in {".", ".."} or expanded.is_absolute()
     )

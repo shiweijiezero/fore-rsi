@@ -190,6 +190,20 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                 raise SystemExit(2)
             config.session = trimmed_remote_session
 
+    if config.ssh is None:
+        from forersi.utils.paths import safe_expanduser
+
+        for flag_name, raw_dir_path in (
+            ("--output-dir", config.output_dir),
+            ("--cache-dir", config.cache_dir),
+        ):
+            if safe_expanduser(raw_dir_path) is None:
+                print(
+                    f"forersi: Invalid {flag_name} path: {str(raw_dir_path)!r}.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+
     if config.ssh is None and config.session is not None:
         # Lazy import to keep `--help`/`--version` CLI startup lightweight.
         from forersi.sessions.location import is_valid_terminal_session_name
@@ -255,7 +269,11 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             config.workflow.task is not None
             and builtin_task_name_for_path(config.workflow.task) is not None
         )
-        resolved_output_dir = resolve_project_path(config.output_dir, anchor_to_cwd=anchor_cwd)
+        try:
+            resolved_output_dir = resolve_project_path(config.output_dir, anchor_to_cwd=anchor_cwd)
+        except ValueError as error:
+            print(f"forersi: {error}", file=sys.stderr)
+            raise SystemExit(2) from None
         target_inspected = None
         if config.session_action != "check":
             try:

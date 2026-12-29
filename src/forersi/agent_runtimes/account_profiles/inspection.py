@@ -1032,7 +1032,8 @@ def has_local_pi_credentials(environment: Mapping[str, str], *, home: Path | Non
     default_dir = default_harness_config_dir("pi", home=home)
     effective_env = dict(environment) if "PATH" in environment else (os.environ | dict(environment))
     override = effective_env.get("PI_CODING_AGENT_DIR")
-    profile_dir = Path(override).expanduser().absolute() if override else default_dir
+    expanded_override = safe_expanduser(override) if override else None
+    profile_dir = expanded_override.absolute() if expanded_override is not None else default_dir
     is_default = True
     with suppress(OSError):
         is_default = profile_dir.resolve() == default_dir.resolve()
@@ -1300,10 +1301,12 @@ def adapt_pi_google_model_provider(
     """
     if config_dir is not None:
         effective_dir = config_dir.expanduser()
-    elif environment is not None and (
-        raw_env_dir := str(environment.get("PI_CODING_AGENT_DIR") or "").strip()
+    elif (
+        environment is not None
+        and (raw_env_dir := str(environment.get("PI_CODING_AGENT_DIR") or "").strip())
+        and (expanded_env_dir := safe_expanduser(raw_env_dir)) is not None
     ):
-        effective_dir = Path(raw_env_dir).expanduser()
+        effective_dir = expanded_env_dir
     else:
         effective_dir = default_harness_config_dir("pi", home=home)
 

@@ -426,19 +426,20 @@ def match_session_workspace_node_id(
     spec_path_text, _ = split_workflow_spec_class_suffix(raw_workflow_path.strip())
     if not spec_path_text:
         return None
-    candidate_path = Path(spec_path_text).expanduser()
-    if candidate_path.name == "workflow.py":
-        candidate_path = candidate_path.parent
-    with suppress(OSError):
-        resolved = candidate_path.resolve()
-        if (direct_id := workspace_path_to_id.get(resolved)) is not None:
-            return direct_id
-        if resolved.parent == workspaces_directory.resolve():
-            prefix, separator, _ = resolved.name.partition("-")
-            if separator and (
-                prefix in node_ids or (allow_unregistered_numeric_prefix and prefix.isdigit())
-            ):
-                return prefix
+    candidate_path = safe_expanduser(spec_path_text)
+    if candidate_path is not None:
+        if candidate_path.name == "workflow.py":
+            candidate_path = candidate_path.parent
+        with suppress(OSError):
+            resolved = candidate_path.resolve()
+            if (direct_id := workspace_path_to_id.get(resolved)) is not None:
+                return direct_id
+            if resolved.parent == workspaces_directory.resolve():
+                prefix, separator, _ = resolved.name.partition("-")
+                if separator and (
+                    prefix in node_ids or (allow_unregistered_numeric_prefix and prefix.isdigit())
+                ):
+                    return prefix
 
     normalized = spec_path_text.replace("\\", "/").rstrip("/").removesuffix("/workflow.py")
     parts = [part for part in normalized.split("/") if part]
@@ -545,7 +546,8 @@ def rebase_workflow_spec(
         return cleaned_spec
 
     portable_directory = session_root / WorkflowConfig.RUNTIME_DIR_NAME / PORTABLE_WORKFLOW_DIR_NAME
-    if prefer_portable and not is_inside(Path(spec_path_text).expanduser(), session_root):
+    spec_expanded = safe_expanduser(spec_path_text)
+    if prefer_portable and (spec_expanded is None or not is_inside(spec_expanded, session_root)):
         in_session_workspace = resolve_session_workspace_subpath(
             spec_path_text,
             session_root=session_root,
@@ -566,7 +568,7 @@ def rebase_workflow_spec(
 
     if resolve_local_workflow_spec_dir(spec_path_text) is not None:
         return cleaned_spec
-    if spec_path_text.endswith(".py") and Path(spec_path_text).expanduser().is_file():
+    if spec_path_text.endswith(".py") and spec_expanded is not None and spec_expanded.is_file():
         return cleaned_spec
 
     workspace_target = resolve_session_workspace_subpath(
@@ -643,8 +645,9 @@ def detect_unmarked_session_relocation(
         )
         if co_relocated is None:
             return False
-        with suppress(OSError):
-            return Path(raw_path_text).expanduser().resolve() != co_relocated
+        if (expanded_raw := safe_expanduser(raw_path_text)) is not None:
+            with suppress(OSError):
+                return expanded_raw.resolve() != co_relocated
         return True
 
     active_path = runtime_dir / "active_workflow.json"
@@ -657,11 +660,20 @@ def detect_unmarked_session_relocation(
                 )
                 for dir_key in ("workflow_dir", "fallback_dir", "previous_workflow_dir"):
                     active_dir = str(active_payload.get(dir_key) or "").strip()
-                    if active_dir and (
-                        (dir_key == effective_key and not Path(active_dir).expanduser().is_dir())
+                    if not active_dir:
+                        continue
+                    active_expanded = safe_expanduser(active_dir)
+                    if (
+                        (
+                            dir_key == effective_key
+                            and (active_expanded is None or not active_expanded.is_dir())
+                        )
                         or (
                             rebase_session_internal_path(active_dir, session_root) != active_dir
-                            and not is_inside(Path(active_dir).expanduser(), session_root)
+                            and (
+                                active_expanded is None
+                                or not is_inside(active_expanded, session_root)
+                            )
                         )
                         or points_to_foreign_co_relocated_workspace(active_dir)
                     ):
@@ -681,7 +693,10 @@ def detect_unmarked_session_relocation(
                     if (
                         archived_dir
                         and rebase_session_internal_path(archived_dir, session_root) != archived_dir
-                        and not is_inside(Path(archived_dir).expanduser(), session_root)
+                        and (
+                            (archived_expanded := safe_expanduser(archived_dir)) is None
+                            or not is_inside(archived_expanded, session_root)
+                        )
                     ):
                         return True
                     for spec_key in ("previous_workflow_spec", "next_workflow_dir"):
@@ -692,20 +707,18 @@ def detect_unmarked_session_relocation(
 
     saved_working_dir = record.get("working_directory")
     if isinstance(saved_working_dir, str) and saved_working_dir.strip():
-        working_dir_candidate = Path(saved_working_dir).expanduser()
-        if not working_dir_candidate.is_dir():
+        working_dir_candidate = safe_expanduser(saved_working_dir)
+        if working_dir_candidate is None or not working_dir_candidate.is_dir():
             return True
         if rebase_session_internal_path(
             saved_working_dir, session_root
         ) != saved_working_dir and not is_inside(working_dir_candidate, session_root):
             return True
     saved_agent_cwd = record.get("agent_working_directory")
-    if (
-        isinstance(saved_agent_cwd, str)
-        and saved_agent_cwd.strip()
-        and not Path(saved_agent_cwd).expanduser().is_dir()
-    ):
-        return True
+    if isinstance(saved_agent_cwd, str) and saved_agent_cwd.strip():
+        agent_cwd_candidate = safe_expanduser(saved_agent_cwd)
+        if agent_cwd_candidate is None or not agent_cwd_candidate.is_dir():
+            return True
     saved_cache = record.get("cache_dir")
     if (
         isinstance(saved_cache, str)
@@ -715,8 +728,8 @@ def detect_unmarked_session_relocation(
         return True
     saved_task = record.get("task")
     if isinstance(saved_task, str) and saved_task.strip():
-        task_candidate = Path(saved_task).expanduser()
-        if not task_candidate.is_file():
+        task_candidate = safe_expanduser(saved_task)
+        if task_candidate is None or not task_candidate.is_file():
             return True
         if rebase_session_internal_path(saved_task, session_root) != saved_task and not is_inside(
             task_candidate, session_root
@@ -724,10 +737,11 @@ def detect_unmarked_session_relocation(
             return True
     saved_spec = str(record.get("workflow_spec") or "").strip()
     spec_path_text, _ = split_workflow_spec_class_suffix(saved_spec)
+    spec_expanded = safe_expanduser(spec_path_text) if saved_spec else None
     if saved_spec and (
         (
             rebase_session_internal_path(spec_path_text, session_root) != spec_path_text
-            and not is_inside(Path(spec_path_text).expanduser(), session_root)
+            and (spec_expanded is None or not is_inside(spec_expanded, session_root))
         )
         or points_to_foreign_co_relocated_workspace(spec_path_text)
     ):
@@ -736,7 +750,7 @@ def detect_unmarked_session_relocation(
         saved_spec
         and looks_like_workflow_path_spec(spec_path_text)
         and resolve_local_workflow_spec_dir(spec_path_text) is None
-        and not Path(spec_path_text).expanduser().exists()
+        and (spec_expanded is None or not spec_expanded.exists())
     )
 
 
@@ -817,8 +831,9 @@ def detect_unmarked_subworkflows_relocation(runtime_dir: Path, session_root: Pat
             if not isinstance(entry, dict):
                 continue
             raw_subworkflow_dir = str(entry.get("directory") or "").strip()
-            if raw_subworkflow_dir and not is_inside(
-                Path(raw_subworkflow_dir).expanduser(), session_root
+            if raw_subworkflow_dir and (
+                (sub_path := safe_expanduser(raw_subworkflow_dir)) is None
+                or not is_inside(sub_path, session_root)
             ):
                 return True
     return False
@@ -842,18 +857,20 @@ def detect_unmarked_lineage_relocation(session_root: Path) -> bool:
         workspace_path_text = str(raw_workspace_path).strip()
         if not workspace_path_text:
             continue
+        ws_expanded = safe_expanduser(workspace_path_text)
         if (
             segment_match := WORKSPACES_SEGMENT_RE.search(workspace_path_text.rstrip("/\\"))
         ) is not None:
-            if not is_inside(Path(workspace_path_text).expanduser(), session_root) and (
+            if (ws_expanded is None or not is_inside(ws_expanded, session_root)) and (
                 str(exploration_id) != "0"
-                or not Path(workspace_path_text).expanduser().exists()
+                or ws_expanded is None
+                or not ws_expanded.exists()
                 or (
                     session_root / WorkflowConfig.WORKSPACES_DIR_NAME / segment_match.group(1)
                 ).exists()
             ):
                 return True
-        elif str(exploration_id) == "0" and not Path(workspace_path_text).expanduser().exists():
+        elif str(exploration_id) == "0" and (ws_expanded is None or not ws_expanded.exists()):
             return True
     return False
 

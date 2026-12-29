@@ -51,18 +51,40 @@ def safe_expanduser(path: str | Path) -> Path | None:
 
     Returns `None` for empty/whitespace strings, embedded NUL bytes, or unresolvable tilde
     tokens such as prose quantities (`~50`, `~8GB`, `~30s`) where Python's `Path.expanduser()`
-    raises `RuntimeError` (or `OSError` / `ValueError`). Valid `~/...`, existing `~user/...`,
+    raises `RuntimeError` on POSIX or synthesizes a nonexistent sibling profile under
+    `C:\\Users\\<token>` on Windows. Valid `~`, `~/...`, `~\\...`, existing `~user/...`,
     absolute, and relative paths return the same `Path` as `Path(path).expanduser()`.
     """
     if isinstance(path, str):
         if not path.strip() or "\x00" in path:
             return None
+        raw_text = path
         candidate = Path(path)
     else:
-        if "\x00" in str(path):
+        raw_text = str(path)
+        if "\x00" in raw_text:
             return None
         candidate = path
     try:
+        if (
+            os.name == "nt"
+            and raw_text.startswith("~")
+            and len(raw_text) > 1
+            and raw_text[1] not in ("/", "\\")
+        ):
+            sep_indices = [
+                idx for idx in (raw_text.find("/"), raw_text.find("\\")) if idx != -1
+            ]
+            sep_idx = min(sep_indices) if sep_indices else len(raw_text)
+            tilde_head = raw_text[:sep_idx]
+            target_user = tilde_head[1:]
+            current_user = os.environ.get("USERNAME", "").strip()
+            is_current_user = (
+                bool(current_user) and target_user.casefold() == current_user.casefold()
+            )
+            expanded_home = Path(tilde_head).expanduser()
+            if not is_current_user and not expanded_home.is_dir():
+                return None
         return candidate.expanduser()
     except (RuntimeError, OSError, ValueError):
         return None
@@ -78,7 +100,10 @@ def resolve_project_path(path: Path, *, anchor_to_cwd: bool = False) -> Path:
     climbing to an unrelated ancestor `.git`. Absolute paths (after `~` expansion) are returned
     unchanged.
     """
-    path = path.expanduser()
+    expanded = safe_expanduser(path)
+    if expanded is None:
+        raise ValueError(f"Invalid path (could not expand home directory): {path!r}.")
+    path = expanded
     if path.is_absolute():
         return path
     startup_dir = Path.cwd()

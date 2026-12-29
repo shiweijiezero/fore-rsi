@@ -243,6 +243,15 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     raw_output_dir = request_config.get("output_dir")
     explicit_output_dir = str(raw_output_dir) if isinstance(raw_output_dir, str) else None
 
+    if explicit_output_dir and _safe_expanduser(explicit_output_dir) is None:
+        emit_protocol_frame(
+            {
+                "type": "error",
+                "message": f"Invalid --output-dir path: {explicit_output_dir!r}.",
+            }
+        )
+        return
+
     if mode == "list":
         emit_protocol_frame(
             {"type": "list", "rows": list_remote_sessions_table(explicit_output_dir)}
@@ -2363,8 +2372,9 @@ def detect_remote_unmarked_relocation(
             if not isinstance(entry, dict):
                 continue
             raw_subworkflow_dir = str(entry.get("directory") or "").strip()
-            if raw_subworkflow_dir and not remote_path_is_inside(
-                Path(raw_subworkflow_dir).expanduser(), session_root
+            if raw_subworkflow_dir and (
+                (sub_path := _safe_expanduser(raw_subworkflow_dir)) is None
+                or not remote_path_is_inside(sub_path, session_root)
             ):
                 return True
 
@@ -2388,23 +2398,23 @@ def detect_remote_unmarked_relocation(
             workspace_path_text = str(raw_workspace_path).strip()
             if not workspace_path_text:
                 continue
+            ws_expanded = _safe_expanduser(workspace_path_text)
             normalized_workspace = workspace_path_text.replace("\\", "/").rstrip("/")
             if "/workspaces/" in normalized_workspace:
                 workspace_leaf = normalized_workspace.rsplit("/workspaces/", 1)[1]
                 if (
                     workspace_leaf
                     and "/" not in workspace_leaf
-                    and not remote_path_is_inside(
-                        Path(workspace_path_text).expanduser(), session_root
-                    )
+                    and (ws_expanded is None or not remote_path_is_inside(ws_expanded, session_root))
                     and (
                         str(exploration_id) != "0"
-                        or not Path(workspace_path_text).expanduser().exists()
+                        or ws_expanded is None
+                        or not ws_expanded.exists()
                         or (session_root / "workspaces" / workspace_leaf).exists()
                     )
                 ):
                     return True
-            elif str(exploration_id) == "0" and not Path(workspace_path_text).expanduser().exists():
+            elif str(exploration_id) == "0" and (ws_expanded is None or not ws_expanded.exists()):
                 return True
 
     harnesses_dir = runtime_dir / "harnesses"
@@ -2421,7 +2431,9 @@ def detect_remote_unmarked_relocation(
                     continue
                 if _is_foreign_os_path(raw_link):
                     return True
-                link_path = Path(raw_link).expanduser()
+                link_path = _safe_expanduser(raw_link)
+                if link_path is None:
+                    continue
                 if link_path.is_symlink():
                     resolved_target = link_path.resolve()
                     normalized_target = str(resolved_target).replace("\\", "/")
@@ -2474,22 +2486,26 @@ def detect_remote_unmarked_relocation(
         )
         for dir_key in ("workflow_dir", "fallback_dir", "previous_workflow_dir"):
             active_dir = str(active_payload.get(dir_key) or "").strip()
-            if active_dir and (
-                (dir_key == effective_key and not Path(active_dir).expanduser().is_dir())
-                or (
-                    remote_path_has_session_internal_marker(active_dir, session_root)
-                    and not remote_path_is_inside(Path(active_dir).expanduser(), session_root)
+            if not active_dir:
+                continue
+            active_expanded = _safe_expanduser(active_dir)
+            if (
+                dir_key == effective_key
+                and (active_expanded is None or not active_expanded.is_dir())
+            ) or (
+                remote_path_has_session_internal_marker(active_dir, session_root)
+                and (
+                    active_expanded is None
+                    or not remote_path_is_inside(active_expanded, session_root)
                 )
             ):
                 return True
 
     working_dir = record.get("working_directory")
-    if (
-        isinstance(working_dir, str)
-        and working_dir.strip()
-        and not Path(working_dir).expanduser().is_dir()
-    ):
-        return True
+    if isinstance(working_dir, str) and working_dir.strip():
+        wd_expanded = _safe_expanduser(working_dir)
+        if wd_expanded is None or not wd_expanded.is_dir():
+            return True
 
     cache_dir = record.get("cache_dir")
     if (
@@ -2501,8 +2517,8 @@ def detect_remote_unmarked_relocation(
 
     saved_task = record.get("task")
     if isinstance(saved_task, str) and saved_task.strip():
-        task_candidate = Path(saved_task).expanduser()
-        if not task_candidate.is_file():
+        task_candidate = _safe_expanduser(saved_task)
+        if task_candidate is None or not task_candidate.is_file():
             return True
         if remote_path_has_session_internal_marker(
             saved_task, session_root
@@ -2512,21 +2528,23 @@ def detect_remote_unmarked_relocation(
     saved_spec = str(record.get("workflow_spec") or "").strip()
     if saved_spec:
         spec_path_text = strip_remote_workflow_spec_class_suffix(saved_spec)
-        if remote_path_has_session_internal_marker(
-            spec_path_text, session_root
-        ) and not remote_path_is_inside(Path(spec_path_text).expanduser(), session_root):
+        spec_expanded = _safe_expanduser(spec_path_text)
+        if remote_path_has_session_internal_marker(spec_path_text, session_root) and (
+            spec_expanded is None or not remote_path_is_inside(spec_expanded, session_root)
+        ):
             return True
         looks_like_local_spec = (
             "/" in spec_path_text
             or "\\" in spec_path_text
             or spec_path_text.endswith(".py")
+            or spec_path_text.startswith((".", "~"))
             or (
                 len(spec_path_text) >= 2
                 and spec_path_text[0].isalpha()
                 and spec_path_text[1] == ":"
             )
         )
-        if looks_like_local_spec and not Path(spec_path_text).expanduser().exists():
+        if looks_like_local_spec and (spec_expanded is None or not spec_expanded.exists()):
             return True
     return False
 
@@ -2541,16 +2559,37 @@ def remote_path_is_inside(candidate: Path, root: Path) -> bool:
 
 
 def _safe_expanduser(path: str | Path) -> Path | None:
-    """Expand `~` / `~user` without raising `RuntimeError` on non-home tilde strings."""
+    """Expand `~` / `~user` without raising `RuntimeError` or fabricating Windows profiles."""
     if isinstance(path, str):
         if not path.strip() or "\x00" in path:
             return None
+        raw_text = path
         candidate = Path(path)
     else:
-        if "\x00" in str(path):
+        raw_text = str(path)
+        if "\x00" in raw_text:
             return None
         candidate = path
     try:
+        if (
+            os.name == "nt"
+            and raw_text.startswith("~")
+            and len(raw_text) > 1
+            and raw_text[1] not in ("/", "\\")
+        ):
+            sep_indices = [
+                idx for idx in (raw_text.find("/"), raw_text.find("\\")) if idx != -1
+            ]
+            sep_idx = min(sep_indices) if sep_indices else len(raw_text)
+            tilde_head = raw_text[:sep_idx]
+            target_user = tilde_head[1:]
+            current_user = os.environ.get("USERNAME", "").strip()
+            is_current_user = (
+                bool(current_user) and target_user.casefold() == current_user.casefold()
+            )
+            expanded_home = Path(tilde_head).expanduser()
+            if not is_current_user and not expanded_home.is_dir():
+                return None
         return candidate.expanduser()
     except (RuntimeError, OSError, ValueError):
         return None
@@ -2738,9 +2777,13 @@ def read_linux_boot_time_seconds() -> float | None:
 def list_remote_sessions_table(explicit_output_dir: str | None) -> list[list[str]]:
     """Collect `[session_name, workflow_name, workflow_state, remote_status]` rows on this host."""
     bindings = read_remote_session_bindings()
-    search_roots = [
-        Path(explicit_output_dir).expanduser() if explicit_output_dir else Path("./outputs")
-    ]
+    if explicit_output_dir:
+        expanded_output = _safe_expanduser(explicit_output_dir)
+        if expanded_output is None:
+            raise ValueError(f"Invalid --output-dir path: {explicit_output_dir!r}.")
+        search_roots = [expanded_output]
+    else:
+        search_roots = [Path("./outputs")]
     for bound_directory in bindings.values():
         if bound_directory not in search_roots:
             search_roots.append(bound_directory)
@@ -2790,8 +2833,12 @@ def resolve_remote_session_directory(session_name: str, explicit_output_dir: str
     """Locate `<output_dir>/<session_name>` from explicit flag, `sessions.sqlite3`, or `./outputs`."""
     bindings = read_remote_session_bindings()
     candidates: list[Path] = []
+    expanded_explicit: Path | None = None
     if explicit_output_dir:
-        candidates.append(Path(explicit_output_dir).expanduser())
+        expanded_explicit = _safe_expanduser(explicit_output_dir)
+        if expanded_explicit is None:
+            raise ValueError(f"Invalid --output-dir path: {explicit_output_dir!r}.")
+        candidates.append(expanded_explicit)
     if session_name in bindings:
         candidates.append(bindings[session_name])
     candidates.append(Path("./outputs"))
@@ -2800,8 +2847,8 @@ def resolve_remote_session_directory(session_name: str, explicit_output_dir: str
         if (candidate_directory / "runtime" / "workflow.json").is_file():
             return candidate_directory.resolve()
     fallback = (
-        Path(explicit_output_dir).expanduser()
-        if explicit_output_dir
+        expanded_explicit
+        if expanded_explicit is not None
         else bindings.get(session_name, Path("./outputs"))
     )
     return (fallback / session_name).resolve()

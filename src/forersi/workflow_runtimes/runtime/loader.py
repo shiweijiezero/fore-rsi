@@ -916,8 +916,8 @@ def detect_active_session_workflow_snapshot_dir(session_dir: Path) -> Path | Non
         else parsed_active.get("fallback_snapshot_dir")
     )
     if isinstance(raw_snap, str) and raw_snap.strip():
-        cand = Path(raw_snap.strip()).expanduser()
-        if cand.is_dir() and (cand / "workflow.py").is_file():
+        cand = safe_expanduser(raw_snap.strip())
+        if cand is not None and cand.is_dir() and (cand / "workflow.py").is_file():
             return cand.resolve()
     return None
 
