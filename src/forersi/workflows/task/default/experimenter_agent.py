@@ -250,7 +250,9 @@ class ExperimenterAgent(BaseAgent):
             "infra_ready": bool(self.completed_infra_ready),
             "units": list(self.workflow.experiments.resource_units),
             "deterministic_contract_active": (
-                self.workflow.experiments.deterministic.contract is not None
+                commit_result.contract_active
+                if commit_result is not None
+                else self.workflow.experiments.deterministic.contract is not None
             ),
             "summary": summary.strip(),
         }
@@ -950,7 +952,7 @@ class ExperimenterAgent(BaseAgent):
             return None
         det = self.workflow.experiments.deterministic
         expected_epoch = self.concurrent_maintenance_epoch
-        allow_clear_fault = expected_epoch is None
+        allow_clear_fault = det.shared_rw_lock.is_write_owner(self.agent_name)
         try:
             result = await det.commit_shared_update(
                 evaluation_contract,
@@ -960,7 +962,7 @@ class ExperimenterAgent(BaseAgent):
                 allow_clear_fault=allow_clear_fault,
                 expected_shared_epoch=expected_epoch,
             )
-            if not result.deferred and expected_epoch is not None:
+            if expected_epoch is not None:
                 self.concurrent_maintenance_epoch = det.shared_write_epoch
             return result
         except _DOMAIN_TOOL_ERRORS as error:

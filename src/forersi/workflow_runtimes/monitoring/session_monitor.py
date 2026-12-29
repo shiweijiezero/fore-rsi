@@ -1165,11 +1165,29 @@ def resolve_inspected_primary_path(
         ws_name = resolved.relative_to(ws_root).parts[0]
         if (ws_root / ws_name).exists():
             return None
-        exp_dir = resolved_session / EXPLORATIONS_DIR_NAME
+        exp_dir = (resolved_session / EXPLORATIONS_DIR_NAME).resolve()
+        if not exp_dir.is_dir():
+            continue
         base_name, sep, suffix = ws_name.rpartition("--")
         canonical_name = base_name if (sep and suffix.isdigit() and base_name) else ws_name
-        if (exp_dir / ws_name).is_dir() or (exp_dir / canonical_name).is_dir():
-            return resolved
+        for candidate_name in dict.fromkeys((ws_name, canonical_name)):
+            if (
+                not candidate_name
+                or candidate_name in (".", "..")
+                or "/" in candidate_name
+                or "\\" in candidate_name
+            ):
+                continue
+            cand_dir = exp_dir / candidate_name
+            try:
+                if (
+                    not cand_dir.is_symlink()
+                    and cand_dir.is_dir()
+                    and cand_dir.resolve().parent == exp_dir
+                ):
+                    return resolved
+            except OSError:
+                continue
     return None
 
 

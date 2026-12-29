@@ -104,6 +104,7 @@ class SharedHarnessRWLock:
         self._active_writers: int = 0
         self._waiting_writers: int = 0
         self._write_owner: str | None = None
+        self._write_task: asyncio.Task[object] | None = None
         self._anon_seq: int = 0
         self._read_waiters: deque[asyncio.Future[None]] = deque()
         self._write_waiters: deque[asyncio.Future[None]] = deque()
@@ -132,6 +133,10 @@ class SharedHarnessRWLock:
         """Return `True` when `owner_id` currently holds the exclusive write lock."""
         clean_owner = (owner_id or "").strip()
         return self._active_writers > 0 and bool(clean_owner) and self._write_owner == clean_owner
+
+    def is_write_task(self, task: asyncio.Task[object] | None) -> bool:
+        """Return `True` when `task` currently holds the outermost exclusive write lock."""
+        return self._active_writers > 0 and task is not None and self._write_task is task
 
     def _normalize_owner(self, owner_id: str | None) -> str:
         clean_owner = (owner_id or "").strip()
@@ -198,6 +203,7 @@ class SharedHarnessRWLock:
                     with suppress(ValueError):
                         self._write_waiters.remove(fut)
             self._write_owner = clean_owner
+            self._write_task = asyncio.current_task()
             self._active_writers = 1
             acquired = True
             return True
@@ -212,6 +218,7 @@ class SharedHarnessRWLock:
         is_outermost = self._active_writers == 0
         if is_outermost:
             self._write_owner = None
+            self._write_task = None
             self._wake()
         return is_outermost
 

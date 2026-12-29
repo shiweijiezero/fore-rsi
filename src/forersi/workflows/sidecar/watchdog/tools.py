@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
@@ -60,6 +60,16 @@ type WatchdogActionKind = Literal[
 ]
 type WatchdogHorizonMode = Literal["tight", "normal", "relaxed"]
 type WatchdogKickDisposition = Literal["preserve_node", "reset_and_retire"]
+
+_HORIZON_MODE_DESCRIPTION = (
+    "Top-level check-in posture (`'normal'`, `'tight'`, or `'relaxed'`). "
+    "Pass at top level on `submit_watchdog_audit`, never inside `wake_policy`."
+)
+_WAKE_POLICY_DESCRIPTION = (
+    "Optional nested wake-policy object (`min_quiet_seconds`, `settle_batch_size`, "
+    "`focus_members`, `snooze_members_until_step_change`, `unsnooze_members`, etc.; "
+    "excludes top-level `horizon_mode`)."
+)
 
 __all__ = [
     "AuditorAgent",
@@ -227,18 +237,11 @@ class WatchdogDecision(BaseModel):
     expected_delta_evidence: str = Field(default="")
     horizon_mode: WatchdogHorizonMode = Field(
         default="normal",
-        description=(
-            "Top-level check-in posture (`'normal'`, `'tight'`, or `'relaxed'`). "
-            "Pass at top level on `submit_watchdog_audit`, never inside `wake_policy`."
-        ),
+        description=_HORIZON_MODE_DESCRIPTION,
     )
     wake_policy: WatchdogWakePolicy | None = Field(
         default=None,
-        description=(
-            "Optional nested wake-policy object (`min_quiet_seconds`, `settle_batch_size`, "
-            "`focus_members`, `snooze_members_until_step_change`, `unsnooze_members`, etc.; "
-            "excludes top-level `horizon_mode`)."
-        ),
+        description=_WAKE_POLICY_DESCRIPTION,
     )
 
     def steers_map(self) -> dict[str, str]:
@@ -412,8 +415,14 @@ class AuditorAgent(BaseAgent):
         knowledge_scout_focus: str | None = None,
         next_check_after_seconds: int | None = None,
         expected_delta_evidence: str = "",
-        horizon_mode: WatchdogHorizonMode = "normal",
-        wake_policy: WatchdogWakePolicy | None = None,
+        horizon_mode: Annotated[
+            WatchdogHorizonMode,
+            Field(description=_HORIZON_MODE_DESCRIPTION),
+        ] = "normal",
+        wake_policy: Annotated[
+            WatchdogWakePolicy | None,
+            Field(description=_WAKE_POLICY_DESCRIPTION),
+        ] = None,
     ) -> dict[str, object]:
         """Submit the single-step Priority-0 Watchdog verdict and dynamic next check-in schedule."""
         self.require_tool_submission("submit_watchdog_audit")
