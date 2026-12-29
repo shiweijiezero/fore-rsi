@@ -60,7 +60,6 @@ def resolve_target_probe_environment(
     *,
     live_env_vars: Mapping[str, str] | None = None,
     fallback_working_dir: Path | None = None,
-    preferred_workspace_root: Path | None = None,
     include_workspace_roots: bool = True,
 ) -> ResolvedProbeEnvironment:
     """Resolve `(task_env, working_directory, probe_python)` from the true target task session.
@@ -71,10 +70,10 @@ def resolve_target_probe_environment(
     `Explorer` shells by reading `target_session_dir`'s latest task revision (`read_latest_task_revision`),
     read-only `explorations` commands (`zero_touch=True`, sorting non-baseline `mature` checkouts ahead
     of `#0`), and `shared/experiment_runbook.md` to populate `FORERSI_PROBE_PYTHON`, `PYTHONPATH`, and
-    `LD_LIBRARY_PATH`. When `preferred_workspace_root` points to an active checkout, its paths take
-    precedence on `PYTHONPATH` and sibling `<session>/workspaces/<other>` paths from historical commands
-    are excluded. When `include_workspace_roots=False` (used for long-lived `Explorer` shells), all
-    per-node `<session>/workspaces/*` paths are omitted so process-level env stays stable across nodes.
+    `LD_LIBRARY_PATH`. When `include_workspace_roots=False` (used for long-lived `Explorer` shells),
+    all per-node `<session>/workspaces/*` paths are omitted symmetrically from `PYTHONPATH` and
+    `LD_LIBRARY_PATH`, and dynamic pool-command external paths are sorted deterministically after
+    explicit task and runbook paths so process-level env stays stable across nodes.
 
     Output and side effects:
         Returns an immutable `ResolvedProbeEnvironment`; performs strictly read-only disk/SQLite reads.
@@ -135,61 +134,60 @@ def resolve_target_probe_environment(
     if working_dir is None and fallback_working_dir is not None and fallback_working_dir.is_dir():
         working_dir = fallback_working_dir.resolve()
 
-    clue_texts = (*pool_cmds, *([runbook_text] if runbook_text else ()), *task_texts)
-    raw_discovered_py_paths = _extract_env_var_assignments("PYTHONPATH", clue_texts)
+    static_clue_texts = (*([runbook_text] if runbook_text else ()), *task_texts)
     session_workspaces_root = target_session_dir.expanduser().resolve() / "workspaces"
-    resolved_preferred_ws: Path | None = None
-    if (
-        preferred_workspace_root is not None
-        and not preferred_workspace_root.is_symlink()
-        and preferred_workspace_root.is_dir()
-    ):
-        resolved_preferred_ws = preferred_workspace_root.resolve()
 
-    if resolved_preferred_ws is not None:
-        effective_ws_roots = [resolved_preferred_ws]
-        discovered_py_paths = _filter_session_workspace_py_paths(
-            raw_discovered_py_paths,
-            session_workspaces_root,
-            keep_root=resolved_preferred_ws,
-        )
-    elif include_workspace_roots:
-        effective_ws_roots = workspace_roots
-        discovered_py_paths = raw_discovered_py_paths
-    else:
-        effective_ws_roots = []
-        discovered_py_paths = _filter_session_workspace_py_paths(
-            raw_discovered_py_paths,
-            session_workspaces_root,
-            keep_root=None,
-        )
+    static_py_paths = _extract_env_var_assignments("PYTHONPATH", static_clue_texts)
+    pool_py_paths = _extract_env_var_assignments("PYTHONPATH", pool_cmds)
+    static_ld_paths = _extract_env_var_assignments("LD_LIBRARY_PATH", static_clue_texts)
+    pool_ld_paths = _extract_env_var_assignments("LD_LIBRARY_PATH", pool_cmds)
 
-    workspace_py_roots: list[str] = []
-    for ws_root in effective_ws_roots:
-        src_sub = ws_root / "src"
-        if src_sub.is_dir():
-            workspace_py_roots.append(str(src_sub))
-        workspace_py_roots.append(str(ws_root))
-    if resolved_preferred_ws is not None:
-        merged_pythonpath = _merge_path_tokens(
-            *workspace_py_roots,
-            env_vars.get("PYTHONPATH", ""),
-            *discovered_py_paths,
-        )
-    else:
+    if include_workspace_roots:
+        workspace_py_roots: list[str] = []
+        for ws_root in workspace_roots:
+            src_sub = ws_root / "src"
+            if src_sub.is_dir():
+                workspace_py_roots.append(str(src_sub))
+            workspace_py_roots.append(str(ws_root))
         merged_pythonpath = _merge_path_tokens(
             env_vars.get("PYTHONPATH", ""),
             *workspace_py_roots,
-            *discovered_py_paths,
+            *pool_py_paths,
+            *static_py_paths,
         )
+        merged_ld_path = _merge_path_tokens(
+            env_vars.get("LD_LIBRARY_PATH", ""),
+            *pool_ld_paths,
+            *static_ld_paths,
+        )
+    else:
+        filtered_static_py = _filter_session_workspace_paths(
+            static_py_paths,
+            session_workspaces_root,
+        )
+        filtered_pool_py = _sort_unique_path_tokens(
+            _filter_session_workspace_paths(pool_py_paths, session_workspaces_root)
+        )
+        merged_pythonpath = _merge_path_tokens(
+            env_vars.get("PYTHONPATH", ""),
+            *filtered_static_py,
+            *filtered_pool_py,
+        )
+        filtered_static_ld = _filter_session_workspace_paths(
+            static_ld_paths,
+            session_workspaces_root,
+        )
+        filtered_pool_ld = _sort_unique_path_tokens(
+            _filter_session_workspace_paths(pool_ld_paths, session_workspaces_root)
+        )
+        merged_ld_path = _merge_path_tokens(
+            env_vars.get("LD_LIBRARY_PATH", ""),
+            *filtered_static_ld,
+            *filtered_pool_ld,
+        )
+
     if merged_pythonpath:
         env_vars["PYTHONPATH"] = merged_pythonpath
-
-    discovered_ld_paths = _extract_env_var_assignments("LD_LIBRARY_PATH", clue_texts)
-    merged_ld_path = _merge_path_tokens(
-        env_vars.get("LD_LIBRARY_PATH", ""),
-        *discovered_ld_paths,
-    )
     if merged_ld_path:
         env_vars["LD_LIBRARY_PATH"] = merged_ld_path
 
@@ -241,13 +239,11 @@ def apply_probe_shell_environment(
     return resolved
 
 
-def _filter_session_workspace_py_paths(
+def _filter_session_workspace_paths(
     raw_paths: Sequence[str],
     session_workspaces_root: Path,
-    *,
-    keep_root: Path | None,
 ) -> list[str]:
-    """Filter out `<session>/workspaces/<other>` tokens from discovered `PYTHONPATH` strings."""
+    """Strip any `<session>/workspaces/*` absolute tokens from discovered `PYTHONPATH`/`LD_LIBRARY_PATH` values."""
     filtered: list[str] = []
     for raw in raw_paths:
         kept_tokens: list[str] = []
@@ -258,14 +254,24 @@ def _filter_session_workspace_py_paths(
             cand = safe_expanduser(cleaned)
             if cand is not None and cand.is_absolute():
                 resolved_cand = cand.resolve(strict=False)
-                if resolved_cand.is_relative_to(session_workspaces_root) and (
-                    keep_root is None or not resolved_cand.is_relative_to(keep_root)
-                ):
+                if resolved_cand.is_relative_to(session_workspaces_root):
                     continue
             kept_tokens.append(cleaned)
         if kept_tokens:
             filtered.append(os.pathsep.join(kept_tokens))
     return filtered
+
+
+def _sort_unique_path_tokens(raw_paths: Sequence[str]) -> list[str]:
+    """Deduplicate and deterministically sort path tokens so dynamic `pool_cmds` order never churns shell env."""
+    by_norm: dict[str, str] = {}
+    for raw in raw_paths:
+        for token in raw.split(os.pathsep):
+            cleaned = token.strip()
+            if not cleaned:
+                continue
+            by_norm.setdefault(os.path.normcase(cleaned), cleaned)
+    return [by_norm[key] for key in sorted(by_norm)]
 
 
 def _collect_nested_strings(value: object, out: list[str]) -> None:
