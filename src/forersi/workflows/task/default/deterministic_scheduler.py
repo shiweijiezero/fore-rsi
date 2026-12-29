@@ -855,30 +855,6 @@ class DeterministicEvalScheduler:
         )
         parent_ws = resolve_primary_parent_workspace(self.workflow, item)
         ancestors_baselines = build_ancestor_baselines_map(self.workflow, eid)
-        resolved_rung = contract.resolve_rung(evaluation_mode)
-        effective_rung_id = resolved_rung.rung_id if resolved_rung is not None else evaluation_mode
-        effective_scope = contract.scope_for(evaluation_mode)
-        if contract.cleanup_command:
-            lease.cleanup_command = render_contract_cleanup_command(
-                contract.cleanup_command,
-                session_directory=self.workflow.session_directory,
-                shared_directory=self.workflow.shared_directory,
-                item_directory=item_dir,
-                workspace_path=ws_path,
-                parent_workspace_path=parent_ws,
-                exploration_id=eid,
-                evaluation_mode=evaluation_mode,
-                leased_units=lease.units,
-                resident_topology=resident_topology,
-                expected_execution_mode=planned_exec,
-                topology_key=topology_key,
-                milestone_file=contract.milestone_file,
-                rung_id=effective_rung_id,
-                evaluation_scope=effective_scope,
-            )
-        if cmd_tmpl := (contract.command_for(evaluation_mode) or ""):
-            lease.experiment_commands = (cmd_tmpl,)
-        self.workflow.publish_agent_states()
 
         started_clock = self.workflow.sample_active_work_clock()
         started_mono = time.monotonic()
@@ -962,17 +938,44 @@ class DeterministicEvalScheduler:
                         or eid in self._aborted_eval_items
                         or not latest_contract.command_for(evaluation_mode)
                     ):
-                        if result is None:
-                            result = DeterministicEvalResult(
-                                kind="cancelled",
-                                executed_command="",
-                                reason=(
-                                    "Evaluation skipped before launch because contract or stop "
-                                    "state changed while waiting for `shared/` read lock."
-                                ),
-                            )
+                        result = DeterministicEvalResult(
+                            kind="cancelled",
+                            executed_command=result.executed_command if result is not None else "",
+                            reason=(
+                                "Evaluation skipped before launch because contract or stop "
+                                "state changed while waiting for `shared/` read lock."
+                            ),
+                        )
                         break
                     active_contract = latest_contract
+                    active_rung = active_contract.resolve_rung(evaluation_mode)
+                    active_rung_id = (
+                        active_rung.rung_id if active_rung is not None else evaluation_mode
+                    )
+                    active_scope = active_contract.scope_for(evaluation_mode)
+                    if active_contract.cleanup_command:
+                        lease.cleanup_command = render_contract_cleanup_command(
+                            active_contract.cleanup_command,
+                            session_directory=self.workflow.session_directory,
+                            shared_directory=self.workflow.shared_directory,
+                            item_directory=item_dir,
+                            workspace_path=ws_path,
+                            parent_workspace_path=parent_ws,
+                            exploration_id=eid,
+                            evaluation_mode=evaluation_mode,
+                            leased_units=lease.units,
+                            resident_topology=resident_topology,
+                            expected_execution_mode=planned_exec,
+                            topology_key=topology_key,
+                            milestone_file=active_contract.milestone_file,
+                            rung_id=active_rung_id,
+                            evaluation_scope=active_scope,
+                        )
+                    else:
+                        lease.cleanup_command = ""
+                    if cmd_tmpl := (active_contract.command_for(evaluation_mode) or ""):
+                        lease.experiment_commands = (cmd_tmpl,)
+                    self.workflow.publish_agent_states()
                     result = await execute_deterministic_evaluation(
                         contract=active_contract,
                         manifest=self.readonly_manifest,
@@ -1031,12 +1034,22 @@ class DeterministicEvalScheduler:
                         ),
                         timeout=backoff,
                     )
+                latest_after_backoff = self.contract
                 if (
                     self.workflow.should_stop_execution()
                     or eid in self._aborted_eval_items
-                    or self.contract is None
+                    or latest_after_backoff is None
                     or self.fault_reason is not None
+                    or not latest_after_backoff.command_for(evaluation_mode)
                 ):
+                    result = DeterministicEvalResult(
+                        kind="cancelled",
+                        executed_command=result.executed_command if result is not None else "",
+                        reason=(
+                            "Evaluation retry skipped because contract or stop state changed "
+                            "during transient SSH retry backoff."
+                        ),
+                    )
                     break
                 cur_reattach = None
                 cur_prior_elapsed = 0.0
@@ -1769,6 +1782,17 @@ class DeterministicEvalScheduler:
                 self.workflow.task.wait_for_stop(),
             )
 
+    def _group_has_live_reattach_pid(self, unit_group: tuple[str, ...]) -> bool:
+        """Return `True` when any non-interrupted auto lease on `unit_group` still has a live PID."""
+        return any(
+            lease.owner == AUTO_EVAL_AGENT_NAME
+            and lease.units == unit_group
+            and not lease.interrupted
+            and lease.pid is not None
+            and is_pid_alive(lease.pid)
+            for lease in self.table.active_leases.values()
+        )
+
     async def _run_unit_group_wave(self, unit_group: tuple[str, ...]) -> None:
         group_label = ",".join(unit_group)
         try:
@@ -1779,14 +1803,46 @@ class DeterministicEvalScheduler:
             ):
                 active_lease: ActiveExperimentLease | None = None
                 async with self.wave_dispatch_lock:
+                    if self.is_draining_for_shared_write and not self._group_has_live_reattach_pid(
+                        unit_group
+                    ):
+                        self._release_wave_standby_leases(unit_group)
+                        self.workflow.save_checkpoint()
+                        self.workflow.publish_agent_states()
+                        return
                     await self._ensure_group_topology_prechecks(unit_group)
+                    if self.is_draining_for_shared_write and not self._group_has_live_reattach_pid(
+                        unit_group
+                    ):
+                        self._release_wave_standby_leases(unit_group)
+                        self.workflow.save_checkpoint()
+                        self.workflow.publish_agent_states()
+                        return
                     self._replan_unit_group_wave_order(unit_group)
                     active_lease = self._select_and_lock_next_group_lease(unit_group)
 
                 if active_lease is None:
+                    if self.is_draining_for_shared_write:
+                        return
                     await self.dispatch_deterministic_waves()
                     async with self.wave_dispatch_lock:
+                        if (
+                            self.is_draining_for_shared_write
+                            and not self._group_has_live_reattach_pid(unit_group)
+                        ):
+                            self._release_wave_standby_leases(unit_group)
+                            self.workflow.save_checkpoint()
+                            self.workflow.publish_agent_states()
+                            return
                         await self._ensure_group_topology_prechecks(unit_group)
+                        if (
+                            self.is_draining_for_shared_write
+                            and not self._group_has_live_reattach_pid(unit_group)
+                        ):
+                            self._release_wave_standby_leases(unit_group)
+                            self.workflow.save_checkpoint()
+                            self.workflow.publish_agent_states()
+                            return
                         self._replan_unit_group_wave_order(unit_group)
                         active_lease = self._select_and_lock_next_group_lease(unit_group)
                     if active_lease is None:
@@ -1807,6 +1863,14 @@ class DeterministicEvalScheduler:
                 if contract is None or self.fault_reason is not None:
                     if self.fault_reason is not None:
                         self._release_wave_standby_leases(unit_group)
+                    return
+                if self.is_draining_for_shared_write and not (
+                    active_lease.pid is not None and is_pid_alive(active_lease.pid)
+                ):
+                    self.table.release_item_lease(eid, requeue=True)
+                    self._release_wave_standby_leases(unit_group)
+                    self.workflow.save_checkpoint()
+                    self.workflow.publish_agent_states()
                     return
                 try:
                     item = self.workflow.exploration_pool.get(eid)
@@ -1927,6 +1991,7 @@ class DeterministicEvalScheduler:
                                 if (
                                     self.fault_reason is not None
                                     or self.contract is None
+                                    or self.is_draining_for_shared_write
                                     or (cur_cal_lease is not None and cur_cal_lease.interrupted)
                                 ):
                                     break
@@ -1946,6 +2011,7 @@ class DeterministicEvalScheduler:
                                 if (
                                     self.fault_reason is not None
                                     or self.contract is None
+                                    or self.is_draining_for_shared_write
                                     or (cur_cal_lease is not None and cur_cal_lease.interrupted)
                                 ):
                                     break
@@ -1989,16 +2055,18 @@ class DeterministicEvalScheduler:
                         if not interrupted_after_run:
                             self._release_wave_standby_leases(unit_group)
                         return
-                    async with self.wave_dispatch_lock:
-                        await self._ensure_group_topology_prechecks(unit_group)
-                        self._replan_unit_group_wave_order(unit_group)
+                    if not self.is_draining_for_shared_write:
+                        async with self.wave_dispatch_lock:
+                            await self._ensure_group_topology_prechecks(unit_group)
+                            self._replan_unit_group_wave_order(unit_group)
                     continue
 
                 if result.kind == "candidate_bounced":
                     self.table.return_queued_item(eid, reason=result.reason, retire=False)
-                    async with self.wave_dispatch_lock:
-                        await self._ensure_group_topology_prechecks(unit_group)
-                        self._replan_unit_group_wave_order(unit_group)
+                    if not self.is_draining_for_shared_write:
+                        async with self.wave_dispatch_lock:
+                            await self._ensure_group_topology_prechecks(unit_group)
+                            self._replan_unit_group_wave_order(unit_group)
                     self.workflow.explorers.wake_all()
                     self.workflow.save_checkpoint()
                     continue
@@ -2030,9 +2098,10 @@ class DeterministicEvalScheduler:
                             f"{result.reason}). Verify shared host/harness health."
                         )
                         return
-                    async with self.wave_dispatch_lock:
-                        await self._ensure_group_topology_prechecks(unit_group)
-                        self._replan_unit_group_wave_order(unit_group)
+                    if not self.is_draining_for_shared_write:
+                        async with self.wave_dispatch_lock:
+                            await self._ensure_group_topology_prechecks(unit_group)
+                            self._replan_unit_group_wave_order(unit_group)
                     continue
 
                 self.table.release_item_lease(eid, requeue=(result.kind != "tamper_detected"))

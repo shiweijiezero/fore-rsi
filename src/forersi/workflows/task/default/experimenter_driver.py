@@ -1205,19 +1205,22 @@ class ExperimentLeaseTable:
     def has_pending_oversight_inbox(self) -> bool:
         """Return `True` when any eligible `Experimenter` worker has unread oversight/system mail.
 
-        Purpose: let 0-token wave dispatch and inline fast-screen gently drain active waves as
-            soon as `Coordinator`, `Watchdog`, or `Supervisor` posts a maintenance directive,
-            including during the brief spawn window for a dormant seat with `saved_inboxes`.
+        Purpose: let 0-token wave dispatch, standby promotion, and inline fast-screen gently drain
+            active waves as soon as `Coordinator`, `Watchdog`, or `Supervisor` posts a maintenance
+            directive, including across the Stage-2 startup window after `pop_saved_inbox` moves
+            mail onto a starting member in `workgroup.agents` before `_live_worker_agents` binds.
         Caller: `DeterministicEvalScheduler.is_draining_for_shared_write`.
         Output and side effects: pure read-only `bool`; zero state mutation.
         Failure invariants: returns `False` when no Experimenter slots are authorized, runbook is
-            unready, or a dormant seat has closeout pending or no healthy quota to spawn.
+            unready, Stage-2 startup fails and rolls back `workgroup.agents`, or a dormant seat
+            has closeout pending or no healthy quota to spawn.
         """
         if not (self.runbook_ready or self.workflow.runbook_path.is_file()):
             return False
         desired_workers = self.desired_worker_count()
         if desired_workers <= 0:
             return False
+        group = self.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
         for worker_idx in range(desired_workers):
             live = self.seats.live_agent(worker_idx)
             if (
@@ -1227,7 +1230,19 @@ class ExperimentLeaseTable:
             ):
                 if _has_oversight_inbox_message(live.inbox):
                     return True
-            elif (
+                continue
+            if group is not None:
+                expected_name = self.seats.expected_worker_seat_name(worker_idx)
+                starting = group.agents.get(expected_name)
+                if (
+                    starting is not None
+                    and not starting.agent_runtime.closed
+                    and starting.state
+                    not in (AgentState.RETIRED, AgentState.FAILED, AgentState.QUOTA_EXHAUSTED)
+                    and _has_oversight_inbox_message(starting.inbox)
+                ):
+                    return True
+            if (
                 self.seats.worker_has_saved_inbox(worker_idx, oversight_only=True)
                 and not self.workflow.has_pending_closeout_request()
                 and self.workflow.agent_scheduler.has_healthy_quota((ExperimenterAgent,))
