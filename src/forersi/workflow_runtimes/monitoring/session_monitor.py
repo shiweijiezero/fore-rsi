@@ -361,7 +361,6 @@ class SessionMonitor:
                 )
                 if (
                     cleaned_overlay
-                    and allow_routine
                     and ref == primary_ref
                     and current.exists
                     and current.settled_items != last_overlay_checked_settled

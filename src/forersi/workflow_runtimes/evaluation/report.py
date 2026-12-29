@@ -221,11 +221,11 @@ class WarmStateHygieneReceipt(BaseModel):
     max_workload_drift_pct: FiniteFloat = Field(
         default=0.0,
         ge=0,
-        le=100.0,
+        le=20.0,
         description=(
             "Maximum permitted relative drift percentage between `observed_workload_units` and "
-            "`expected_workload_units` (`0.0` for exact counts; positive tolerance only when "
-            "stochastic output length varies within `#0` parity rules)."
+            "`expected_workload_units` (`0.0` for exact counts; up to `20.0` only when stochastic "
+            "output length varies within `#0` parity rules)."
         ),
     )
     evidence: RequiredText = Field(

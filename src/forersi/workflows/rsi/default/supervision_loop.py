@@ -96,6 +96,9 @@ __all__ = [
 ]
 
 
+_SUPPRESSED_POLL_BACKOFF_SECONDS: tuple[float, ...] = (2.5, 5.0, 15.0, 30.0)
+
+
 class RsiStep(StrEnum):
     """Explicit small-step cognitive states for Workflow-layer `RsiDefaultWorkflow`."""
 
@@ -357,6 +360,7 @@ async def run_supervision_subflow(
 
             sleep_deadline = monotonic() + horizon_sec if horizon_sec is not None else None
             macro_reasons: list[str] = []
+            suppressed_backoff_index = 0
             while not macro_reasons:
                 remaining_seconds: float | None = None
                 if sleep_deadline is not None:
@@ -517,10 +521,14 @@ async def run_supervision_subflow(
                 ):
                     workflow.checkpoint.last_process_imbalance_bucket = next_imbalance_bucket
                 if not macro_reasons and suppressed_non_timeout_reasons:
+                    backoff_sec = _SUPPRESSED_POLL_BACKOFF_SECONDS[
+                        min(suppressed_backoff_index, len(_SUPPRESSED_POLL_BACKOFF_SECONDS) - 1)
+                    ]
+                    suppressed_backoff_index += 1
                     pace_sleep = (
-                        min(2.5, max(0.2, sleep_deadline - monotonic()))
+                        min(backoff_sec, max(0.2, sleep_deadline - monotonic()))
                         if sleep_deadline is not None
-                        else 2.5
+                        else backoff_sec
                     )
                     with suppress(TimeoutError):
                         await asyncio.wait_for(
@@ -531,6 +539,8 @@ async def run_supervision_subflow(
                             ),
                             timeout=pace_sleep,
                         )
+                elif not suppressed_non_timeout_reasons:
+                    suppressed_backoff_index = 0
 
             woken_inner_dir = resolve_active_inner_dir(workflow)
             last_reviewed_kicks = read_inner_kick_counts(woken_inner_dir)

@@ -1970,7 +1970,10 @@ class DeterministicEvalScheduler:
                             raise
 
                     cur_lease_after_run = self.table.active_leases.get(eid)
-                    if cur_lease_after_run is not None and cur_lease_after_run.interrupted:
+                    interrupted_after_run = bool(
+                        cur_lease_after_run is not None and cur_lease_after_run.interrupted
+                    )
+                    if interrupted_after_run:
                         self._release_wave_standby_leases(unit_group)
                     else:
                         with suppress(ValueError):
@@ -1978,22 +1981,19 @@ class DeterministicEvalScheduler:
                                 eid,
                                 owner=AUTO_EVAL_AGENT_NAME,
                             )
-                        if self.fault_reason is not None:
-                            self._release_wave_standby_leases(unit_group)
-                        else:
-                            async with self._wave_dispatch_lock:
-                                await self._ensure_group_topology_prechecks(unit_group)
-                                self._replan_unit_group_wave_order(unit_group)
                     self._spawn_settlement_task(
                         eid,
                         started_monotonic=started_mono,
                         baseline_reference_rows=cal_rows,
                         baseline_reference_cmd="; ".join(cal_cmds),
                     )
-                    if self.fault_reason is not None or (
-                        cur_lease_after_run is not None and cur_lease_after_run.interrupted
-                    ):
+                    if self.fault_reason is not None or interrupted_after_run:
+                        if not interrupted_after_run:
+                            self._release_wave_standby_leases(unit_group)
                         return
+                    async with self._wave_dispatch_lock:
+                        await self._ensure_group_topology_prechecks(unit_group)
+                        self._replan_unit_group_wave_order(unit_group)
                     continue
 
                 if result.kind == "candidate_bounced":
@@ -2019,9 +2019,6 @@ class DeterministicEvalScheduler:
                             eid,
                             owner=AUTO_EVAL_AGENT_NAME,
                         )
-                    async with self._wave_dispatch_lock:
-                        await self._ensure_group_topology_prechecks(unit_group)
-                        self._replan_unit_group_wave_order(unit_group)
                     self._spawn_settlement_task(
                         eid,
                         started_monotonic=started_mono,
@@ -2035,6 +2032,9 @@ class DeterministicEvalScheduler:
                             f"{result.reason}). Verify shared host/harness health."
                         )
                         return
+                    async with self._wave_dispatch_lock:
+                        await self._ensure_group_topology_prechecks(unit_group)
+                        self._replan_unit_group_wave_order(unit_group)
                     continue
 
                 self.table.release_item_lease(eid, requeue=(result.kind != "tamper_detected"))
@@ -2060,6 +2060,9 @@ class DeterministicEvalScheduler:
                 wave_err,
             )
             self._release_unstarted_group_leases(unit_group)
+            contract_cleanup = (
+                self.contract.cleanup_command.strip() if self.contract is not None else ""
+            )
             for other_eid, other_lease in list(self.table.active_leases.items()):
                 if (
                     other_lease.owner != AUTO_EVAL_AGENT_NAME
@@ -2067,11 +2070,22 @@ class DeterministicEvalScheduler:
                     or other_lease.interrupted
                 ):
                     continue
-                if other_lease.pid is not None and is_pid_alive(other_lease.pid):
+                raw_cleanup = other_lease.cleanup_command.strip() or contract_cleanup
+                has_live_pid = other_lease.pid is not None and is_pid_alive(other_lease.pid)
+                if has_live_pid or (not other_lease.co_lease_standby and bool(raw_cleanup)):
+                    rendered_cleanup = raw_cleanup
+                    if raw_cleanup:
+                        with suppress(Exception):
+                            rendered_cleanup = self._render_lease_cleanup_for_item(
+                                other_eid,
+                                other_lease,
+                                raw_cleanup,
+                            )
                     self._quarantine_dirty_lease(
                         other_eid,
                         reason="wave_runner_exception",
                         cleanup_detail=f"{type(wave_err).__name__}: {wave_err}",
+                        rendered_cleanup=rendered_cleanup,
                     )
                 else:
                     self._wave_entries.pop(other_eid, None)

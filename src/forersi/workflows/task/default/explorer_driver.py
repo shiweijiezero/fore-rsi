@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from collections import Counter
 from collections.abc import Sequence
@@ -641,10 +642,19 @@ class ExplorerPoolDriver:
                 ):
                     with suppress(FileNotFoundError):
                         base_item = self.workflow.exploration_pool.get(BASELINE_ID)
-                        if base_item.status in (
+                        can_unbind_baseline = base_item.status in (
                             "queued_for_experiment",
                             "experimenting",
-                        ) and await asyncio.to_thread(
+                        ) or (
+                            base_item.status == "exploring"
+                            and bool(base_item.experiment_result)
+                            and any(
+                                m.status == "valid" and m.value is not None
+                                for m in base_item.measurements
+                            )
+                            and not any(m.status == "failed" for m in base_item.measurements)
+                        )
+                        if can_unbind_baseline and await asyncio.to_thread(
                             self.workflow.is_baseline_workspace_unmodified,
                             base_item,
                         ):
@@ -667,7 +677,7 @@ class ExplorerPoolDriver:
                 if next_state in (ExplorerStep.PREPARE_BASELINE, ExplorerStep.ADOPT_REFERENCE):
                     self.baseline_claim_owner_slot = slot.slot_index
                 if unbound_baseline_now:
-                    self.ensure_unbound_baseline_watcher()
+                    self.ensure_unbound_baseline_watcher(include_exploring=True)
                     self.wake_all()
                 elif (
                     was_study
@@ -1939,7 +1949,7 @@ class ExplorerPoolDriver:
         self._unbound_baseline_task = None
         self._select_direction_active_slot = None
 
-    def ensure_unbound_baseline_watcher(self) -> None:
+    def ensure_unbound_baseline_watcher(self, *, include_exploring: bool = False) -> None:
         """Start the 0-token background watcher when `#0` is queued/measuring without a bound Explorer slot."""
         if (
             self.workflow.should_stop_execution()
@@ -1951,7 +1961,12 @@ class ExplorerPoolDriver:
             base_item = self.workflow.exploration_pool.get(BASELINE_ID)
         except FileNotFoundError:
             return
-        if base_item.status not in ("queued_for_experiment", "experimenting"):
+        allowed_statuses = (
+            ("queued_for_experiment", "experimenting", "exploring")
+            if include_exploring
+            else ("queued_for_experiment", "experimenting")
+        )
+        if base_item.status not in allowed_statuses:
             return
         existing = self._unbound_baseline_task
         if existing is None or existing.done():
@@ -1961,8 +1976,12 @@ class ExplorerPoolDriver:
 
     async def _watch_unbound_baseline(self) -> None:
         """Auto-promote an unmodified unbound `#0` once measured, or wake an Explorer if it bounced/failed."""
+        wake_needed = False
         try:
-            await self.workflow.experiments.wait_until_measured(BASELINE_ID)
+            try:
+                await self.workflow.experiments.wait_until_measured(BASELINE_ID)
+            except FileNotFoundError:
+                return
             if self.workflow.should_stop_execution():
                 return
             if any(s.active_item_id == BASELINE_ID for s in self.slots):
@@ -1975,33 +1994,60 @@ class ExplorerPoolDriver:
                 return
             has_valid = any(m.status == "valid" and m.value is not None for m in item.measurements)
             has_failed = any(m.status == "failed" for m in item.measurements)
+            if (
+                item.status != "exploring"
+                or not item.experiment_result
+                or not has_valid
+                or has_failed
+            ):
+                wake_needed = True
+                return
             unmodified = await asyncio.to_thread(
                 self.workflow.is_baseline_workspace_unmodified,
                 item,
             )
+            if self.workflow.should_stop_execution():
+                return
+            if any(s.active_item_id == BASELINE_ID for s in self.slots):
+                return
+            try:
+                fresh_item = self.workflow.exploration_pool.get(BASELINE_ID)
+            except FileNotFoundError:
+                return
+            fresh_has_valid = any(
+                m.status == "valid" and m.value is not None for m in fresh_item.measurements
+            )
+            fresh_has_failed = any(m.status == "failed" for m in fresh_item.measurements)
             if (
-                item.status == "exploring"
-                and item.experiment_result
-                and has_valid
-                and not has_failed
-                and unmodified
+                unmodified
+                and fresh_item.status == "exploring"
+                and fresh_item.experiment_result
+                and fresh_has_valid
+                and not fresh_has_failed
             ):
                 summary = (
-                    item.experiment_summary
+                    fresh_item.experiment_summary
                     or "Unmodified baseline `#0` measured cleanly by Experimenter and settled as `mature`."
                 )
                 await self._promote_unmodified_baseline_record(
-                    item,
+                    fresh_item,
                     analysis_summary=summary,
                 )
                 self.workflow.save_checkpoint()
                 self.workflow.publish_agent_states()
-                self.wake_all()
-                return
-            self.wake_all()
+            wake_needed = True
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as err:
+            logger.warning(
+                "Unbound `#0` background watcher encountered a recoverable error; "
+                "falling back to Explorer Stage 2b: {}",
+                err,
+            )
+            wake_needed = True
         finally:
             if self._unbound_baseline_task is asyncio.current_task():
                 self._unbound_baseline_task = None
+            if wake_needed and not self.workflow.should_stop_execution():
+                self.wake_all()
 
     def wake_all(self, *, reconsider_parked: bool = True) -> None:
         """Wake waiting `ExplorerSlot` coroutines; reopen all parked searches only on new evidence."""
@@ -2189,9 +2235,13 @@ class ExplorerPoolDriver:
             return False
 
         # Stage 2b: If an unbound `#0` bounced or failed measurement and needs Explorer follow-up,
-        # bind this unbound slot to fix or conclude `#0`.
+        # bind this unbound slot to fix or conclude `#0` (only when the 0-token watcher is inactive).
+        watcher_active = (
+            self._unbound_baseline_task is not None and not self._unbound_baseline_task.done()
+        )
         if (
             self.workflow.has_team_experimenter()
+            and not watcher_active
             and self.primary_study_owner_slot != slot.slot_index
             and not any(s.active_item_id == BASELINE_ID for s in self.slots)
         ):
@@ -2839,12 +2889,16 @@ class ExplorerPoolDriver:
             f"retired — {' | '.join(details)}. Check `{record_path}` if your active branch touches "
             "the same premise so you do not repeat this dead probe."
         )
-        retired_parents = set(retired_item.parent_exploration_ids)
+        retired_parents = {
+            pid for pid in retired_item.parent_exploration_ids if pid != BASELINE_ID
+        }
         source_specialty = (
             (source_slot.agent.specialty or "").strip().lower()
             if source_slot.agent is not None
             else ""
         )
+        desired_slots = self.desired_active_slots()
+        coalesce_key = f"peer_falsification:{fam.lower()}" if fam else "peer_falsification"
         for peer in self.slots:
             if peer is source_slot or peer.agent is None:
                 continue
@@ -2852,6 +2906,11 @@ class ExplorerPoolDriver:
             if peer_agent.agent_runtime.closed or peer_agent.state in (
                 AgentState.RETIRED,
                 AgentState.FAILED,
+                AgentState.SLEEPING,
+            ):
+                continue
+            if peer.active_item_id is None and (
+                peer.slot_index >= desired_slots or peer.no_viable_direction_parked
             ):
                 continue
             in_flight_active = peer.state in (
@@ -2881,6 +2940,7 @@ class ExplorerPoolDriver:
                     notice,
                     sender=source_label,
                     steer=False,
+                    coalesce_key=coalesce_key,
                     recipient=peer_agent.get_full_name(),
                 )
 
