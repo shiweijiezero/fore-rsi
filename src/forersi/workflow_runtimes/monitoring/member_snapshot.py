@@ -28,6 +28,7 @@ from forersi.agent_runtimes.account_profiles import (
     select_member_session_api_key,
     summarize_session_oauth_pool_health,
 )
+from forersi.agent_runtimes.lifecycle.cache_lifecycle import evaluate_window_lifecycle
 from forersi.agent_runtimes.pane_state import (
     PAUSED_PANE_STATES,
     PRESERVED_PAUSE_MEMBER_STATES,
@@ -42,6 +43,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budg
 from forersi.workflow_runtimes.handoffs.briefing import check_boundary_rotation_due
 
 if TYPE_CHECKING:
+    from forersi.agent_runtimes.usage.store import MemberUsage
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
@@ -53,7 +55,6 @@ __all__ = [
     "build_saved_member_state_entry",
     "capture_workflow_agent_states_snapshot",
     "list_workflow_team_members",
-    "publish_workflow_agent_states",
     "read_preserved_pause_member_states",
     "resolve_effective_member_state",
     "write_workflow_agent_states_snapshot",
@@ -84,9 +85,9 @@ class _LiveMemberCapture:
     native_session_id: str | None
     tool_calls: int
     compaction_events: int
+    rotation_recommended: bool
     turn_active: bool
     launched_profile_id: str | None
-    operator_chat_owned: bool
     paused_all: bool
     completed_all: bool
 
@@ -104,9 +105,11 @@ class AgentStatesSnapshot:
     live_members: tuple[_LiveMemberCapture, ...]
     uninstantiated_specs: tuple[tuple[str, str, str, str, str | None, tuple[str, ...]], ...] | None
     uninstantiated_entries: tuple[dict[str, object], ...]
+    candidate_retired_specs: tuple[tuple[str, str, str], ...]
     retired_records: tuple[tuple[str, tuple[tuple[str, tuple[Path, ...]], ...]], ...]
     active_paused_pairs: frozenset[tuple[str, str]]
     member_tool_call_counts: dict[str, int]
+    cached_member_usages: dict[tuple[str, str, str], MemberUsage]
     role_activity_kinds: dict[str, str]
     auth_required_harnesses: tuple[str, ...]
     quota_notices: tuple[dict[str, object], ...]
@@ -326,6 +329,8 @@ def build_saved_member_state_entry(
     item_ids: Sequence[str] = (),
     paused_all: bool = False,
     completed_all: bool = False,
+    cached_member_usages: Mapping[tuple[str, str, str], MemberUsage] | None = None,
+    member_tool_call_counts: Mapping[str, int] | None = None,
 ) -> dict[str, object]:
     """Build one canonical `agent_states.json` member entry for an uninstantiated saved member.
 
@@ -343,6 +348,16 @@ def build_saved_member_state_entry(
         normalize_model_and_effort,
     )
 
+    usages_map = (
+        cached_member_usages
+        if cached_member_usages is not None
+        else workflow.usage_ledger.cached_member_usages
+    )
+    tool_counts_map = (
+        member_tool_call_counts
+        if member_tool_call_counts is not None
+        else workflow.member_tool_call_counts
+    )
     own_harnesses = find_saved_member_harnesses(
         workflow.session_directory,
         workgroup,
@@ -352,9 +367,7 @@ def build_saved_member_state_entry(
     if not own_harnesses:
         usage_harnesses = [
             canonical_harness_name(h_key)
-            for (wg_k, ag_k, h_key), u_entry in tuple(
-                workflow.usage_ledger.cached_member_usages.items()
-            )
+            for (wg_k, ag_k, h_key), u_entry in tuple(usages_map.items())
             if wg_k == workgroup and ag_k == agent_name and u_entry.usage.turns > 0
         ]
         own_harnesses = tuple(dict.fromkeys(usage_harnesses))
@@ -366,9 +379,7 @@ def build_saved_member_state_entry(
             agent_name,
             preferred_harness=raw_harness,
         )
-        recorded_usage = workflow.usage_ledger.cached_member_usages.get(
-            (workgroup, agent_name, harness_name)
-        )
+        recorded_usage = usages_map.get((workgroup, agent_name, harness_name))
         if recorded_usage is not None and recorded_usage.models:
             resolved_model, resolved_effort = normalize_model_and_effort(
                 recorded_usage.models[-1],
@@ -461,7 +472,7 @@ def build_saved_member_state_entry(
     )
     tool_calls = max(
         0,
-        workflow.member_tool_call_counts.get(f"{workgroup}/{agent_name}", 0),
+        tool_counts_map.get(f"{workgroup}/{agent_name}", 0),
     )
     max_subagents = (
         generic_role_cfg.max_subagents
@@ -605,6 +616,31 @@ def list_workflow_team_members(
     return listed_members
 
 
+def _is_live_member_rotation_recommended(
+    workflow: BaseWorkflow,
+    agent: BaseAgent,
+    *,
+    inactive_all: bool,
+) -> bool:
+    """Compute pure in-memory `rotation_recommended` on the event loop without disk or ledger mutations."""
+    if inactive_all:
+        return False
+    runtime = agent.agent_runtime
+    if not runtime.operator_chat_owned and (
+        agent.role_name == "Checker"
+        or runtime.is_entry_pane
+        or runtime.closed
+        or workflow.shutting_down
+        or agent.state.value in ("retired", "failed")
+    ):
+        return False
+    return evaluate_window_lifecycle(
+        latest_prompt_tokens=agent.last_observed_prompt_tokens,
+        compaction_events=agent.observed_compaction_events,
+        auto_compact_tokens=runtime.effective_auto_compact_tokens(),
+    ).should_recycle
+
+
 def capture_workflow_agent_states_snapshot(
     workflow: BaseWorkflow,
     *,
@@ -632,6 +668,7 @@ def capture_workflow_agent_states_snapshot(
         else frozenset()
     )
     tool_counts_copy = dict(workflow.member_tool_call_counts)
+    usages_copy = dict(workflow.usage_ledger.cached_member_usages)
     live_captures: list[_LiveMemberCapture] = []
     pane_badge_updates: list[tuple[BaseAgent, str]] = []
     retired_groups: list[tuple[str, tuple[tuple[str, tuple[Path, ...]], ...]]] = []
@@ -699,6 +736,11 @@ def capture_workflow_agent_states_snapshot(
                 if runtime.launched_profile_stamp is not None
                 else None
             )
+            rotation_due = _is_live_member_rotation_recommended(
+                workflow,
+                agent,
+                inactive_all=entry_inactive,
+            )
             live_captures.append(
                 _LiveMemberCapture(
                     agent=agent,
@@ -721,9 +763,9 @@ def capture_workflow_agent_states_snapshot(
                     native_session_id=runtime.native_session_id(),
                     tool_calls=tool_calls,
                     compaction_events=agent.observed_compaction_events,
+                    rotation_recommended=rotation_due,
                     turn_active=runtime.turn_active,
                     launched_profile_id=launched_pid,
-                    operator_chat_owned=runtime.operator_chat_owned,
                     paused_all=entry_paused,
                     completed_all=entry_completed,
                 )
@@ -735,10 +777,11 @@ def capture_workflow_agent_states_snapshot(
     uninstantiated_paused = (effective_paused or workflow.standby) and not effective_completed
     raw_specs = workflow.uninstantiated_member_state_specs(paused_all=uninstantiated_paused)
     if raw_specs is not None:
-        uninstantiated_specs: tuple[
-            tuple[str, str, str, str, str | None, tuple[str, ...]], ...
-        ] | None = tuple(raw_specs)
+        uninstantiated_specs: (
+            tuple[tuple[str, str, str, str, str | None, tuple[str, ...]], ...] | None
+        ) = tuple(raw_specs)
         uninstantiated_entries: tuple[dict[str, object], ...] = ()
+        candidate_retired_specs = tuple(workflow.uninstantiated_retired_member_candidates())
     else:
         uninstantiated_specs = None
         uninstantiated_entries = tuple(
@@ -747,6 +790,7 @@ def capture_workflow_agent_states_snapshot(
                 paused_all=uninstantiated_paused
             )
         )
+        candidate_retired_specs = ()
 
     quota_notices: tuple[dict[str, object], ...] = ()
     team_meta: dict[str, object] = {}
@@ -766,9 +810,11 @@ def capture_workflow_agent_states_snapshot(
         live_members=tuple(live_captures),
         uninstantiated_specs=uninstantiated_specs,
         uninstantiated_entries=uninstantiated_entries,
+        candidate_retired_specs=candidate_retired_specs,
         retired_records=tuple(retired_groups),
         active_paused_pairs=active_paused_pairs,
         member_tool_call_counts=tool_counts_copy,
+        cached_member_usages=usages_copy,
         role_activity_kinds=dict(workflow.declared_role_activity_kinds()),
         auth_required_harnesses=(
             tuple(sorted(workflow.auth_required_harnesses)) if not shutdown_inactive else ()
@@ -786,11 +832,6 @@ def _materialize_captured_live_member(
     inactive_all = cap.paused_all or cap.completed_all
     runtime = cap.agent.agent_runtime
     files = runtime.conversation_files()
-    rotation_due = (not inactive_all) and (
-        cap.agent.evaluate_window_lifecycle_decision().should_recycle
-        if cap.operator_chat_owned
-        else (check_boundary_rotation_due(cap.agent) is not None)
-    )
     mid_conv = is_member_mid_conversation(
         member_state=cap.state,
         active_item_ids=cap.item_ids,
@@ -834,7 +875,7 @@ def _materialize_captured_live_member(
         account_profile=acct_profile,
         account_label=acct_label,
         compaction_events=cap.compaction_events,
-        rotation_recommended=rotation_due,
+        rotation_recommended=cap.rotation_recommended,
         paused_all=cap.paused_all,
         completed_all=cap.completed_all,
     )
@@ -876,6 +917,9 @@ def write_workflow_agent_states_snapshot(
     ]
     live_keys = {(str(m["workgroup"]), str(m["agent"])) for m in members}
 
+    from forersi.agent_runtimes import find_saved_member_harnesses
+    from forersi.agent_runtimes.usage.saved_transcript import list_saved_member_transcript_files
+
     uninstantiated_paused = (effective_paused or snapshot.standby) and not effective_completed
     uninstantiated_list: list[dict[str, object]] = []
     if snapshot.uninstantiated_specs is not None:
@@ -892,8 +936,30 @@ def write_workflow_agent_states_snapshot(
                     step=step,
                     item_ids=item_ids,
                     paused_all=uninstantiated_paused,
+                    cached_member_usages=snapshot.cached_member_usages,
+                    member_tool_call_counts=snapshot.member_tool_call_counts,
                 )
             )
+        for wg_name, ag_name, role_name in snapshot.candidate_retired_specs:
+            if (wg_name, ag_name) in live_keys:
+                continue
+            if find_saved_member_harnesses(
+                workflow.session_directory, wg_name, ag_name
+            ) or list_saved_member_transcript_files(
+                workflow.session_directory, wg_name, ag_name
+            ):
+                uninstantiated_list.append(
+                    build_saved_member_state_entry(
+                        workflow,
+                        workgroup=wg_name,
+                        agent_name=ag_name,
+                        role_name=role_name,
+                        state="retired",
+                        paused_all=uninstantiated_paused,
+                        cached_member_usages=snapshot.cached_member_usages,
+                        member_tool_call_counts=snapshot.member_tool_call_counts,
+                    )
+                )
     else:
         uninstantiated_list.extend(dict(e) for e in snapshot.uninstantiated_entries)
 
@@ -915,8 +981,6 @@ def write_workflow_agent_states_snapshot(
                 extra_entry = {**extra_entry, "state": prior_preserved}
             live_keys.add(extra_key)
             members.append(extra_entry)
-
-    from forersi.agent_runtimes import find_saved_member_harnesses
 
     role_by_prefix = {role_name.lower(): role_name for role_name in workflow.agent_roles}
     for comp_name in getattr(workflow, "companion_role_names", ()):
@@ -950,6 +1014,8 @@ def write_workflow_agent_states_snapshot(
                     state="failed" if prior_retired_state == "failed" else "retired",
                     paused_all=effective_paused,
                     completed_all=effective_completed,
+                    cached_member_usages=snapshot.cached_member_usages,
+                    member_tool_call_counts=snapshot.member_tool_call_counts,
                 )
             )
 
@@ -1116,23 +1182,6 @@ def write_workflow_agent_states_snapshot(
                 workflow.agent_states_written_seq = max(workflow.agent_states_written_seq, seq)
         except OSError as error:
             logger.warning("Failed to persist agent_states snapshot {}: {}", states_file, error)
-
-
-def publish_workflow_agent_states(
-    workflow: BaseWorkflow,
-    *,
-    paused_all: bool = False,
-    completed_all: bool = False,
-) -> None:
-    """Persist `<session>/runtime/agent_states.json` synchronously and reconcile resting badges."""
-    snapshot = capture_workflow_agent_states_snapshot(
-        workflow,
-        paused_all=paused_all,
-        completed_all=completed_all,
-        force_sync=True,
-    )
-    if snapshot is not None:
-        write_workflow_agent_states_snapshot(workflow, snapshot)
 
 
 def _project_team_member_listing(

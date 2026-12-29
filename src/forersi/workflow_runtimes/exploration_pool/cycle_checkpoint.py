@@ -65,6 +65,7 @@ __all__ = [
     "build_saved_live_member_states",
     "build_saved_workgroup_member_names",
     "build_uninstantiated_member_state_entries",
+    "build_uninstantiated_member_state_specs",
     "calibrate_scheduler_seat_counters",
     "configured_role_quota_cap",
     "flush_checkpoint_snapshot",
@@ -374,18 +375,28 @@ def load_pool_checkpoint[CheckpointT: LeadCheckerCheckpoint](
     return checkpoint_cls.model_validate(raw)
 
 
-def save_pool_checkpoint(session_directory: Path, checkpoint: BaseModel) -> None:
+def save_pool_checkpoint(
+    session_directory: Path,
+    checkpoint: BaseModel | None = None,
+    *,
+    serialized_json: str | None = None,
+) -> None:
     """Atomically write `checkpoint` to `<session>/runtime/workflow/checkpoint.json`.
 
     Called by `flush_checkpoint_snapshot` and `reset_paused_stop_checkpoint`. Uses private temp-file
     replacement via `write_private_text` so interrupted writes never tear `checkpoint.json`.
     """
+    if serialized_json is None:
+        if checkpoint is None:
+            raise ValueError(
+                "save_pool_checkpoint requires either `checkpoint` or `serialized_json`."
+            )
+        serialized_json = (
+            json.dumps(checkpoint.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n"
+        )
     path = _pool_checkpoint_path(session_directory)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(
-        path,
-        json.dumps(checkpoint.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
-    )
+    write_private_text(path, serialized_json)
 
 
 def reset_paused_stop_checkpoint(
@@ -478,27 +489,42 @@ def build_checkpoint_snapshot[CheckpointT: LeadCheckerCheckpoint](
         "coordinator_open_watchpoints": list(workflow.coordinator_open_watchpoints),
     }
     workflow.checkpoint = workflow.checkpoint.model_copy(update=checkpoint_updates)
-    return workflow.checkpoint
+    return workflow.checkpoint.model_copy(deep=True)
 
 
 def flush_checkpoint_snapshot(
     workflow: LeadCheckerPoolWorkflow[Any],
-    snapshot: LeadCheckerCheckpoint,
+    snapshot: LeadCheckerCheckpoint | None = None,
+    *,
+    checkpoint_json: str | None = None,
+    elapsed_json: str | None = None,
+    telemetry_lines: Sequence[str] | None = None,
 ) -> None:
-    """Write an immutable `snapshot` and active elapsed time atomically to disk.
+    """Write an immutable checkpoint snapshot and active elapsed time atomically to disk.
 
-    Safe to call via `asyncio.to_thread` after `build_checkpoint_snapshot` ran on the event loop.
-    Preserves the invariant that `standby` and `storage_abandoned` sessions never overwrite disk
-    checkpoints or telemetry summaries.
+    Safe to call via `asyncio.to_thread` after event-loop capture. Preserves the invariant that
+    `standby` and `storage_abandoned` sessions never overwrite disk checkpoints or telemetry summaries.
     """
     if workflow.standby or workflow.storage_abandoned:
         return
-    workflow.task.flush_elapsed()
-    save_pool_checkpoint(workflow.session_directory, snapshot)
+    if elapsed_json is not None:
+        workflow.task.write_elapsed_json(elapsed_json)
+    elif checkpoint_json is None:
+        workflow.task.flush_elapsed()
+    save_pool_checkpoint(
+        workflow.session_directory,
+        snapshot,
+        serialized_json=checkpoint_json,
+    )
     if workflow.has_owned_exploration_pool():
+        lines = (
+            telemetry_lines
+            if telemetry_lines is not None
+            else workflow.telemetry_progress_lines()
+        )
         write_workflow_telemetry_summary(
             workflow.session_directory,
-            workflow.telemetry_progress_lines(),
+            lines,
             uses_experimenter="Experimenter" in workflow.agent_roles,
         )
 
@@ -742,15 +768,17 @@ def build_saved_workgroup_member_names(
     return tuple(dict.fromkeys(name for name in names if name))
 
 
-def build_uninstantiated_member_state_entries(
+def build_uninstantiated_member_state_specs(
     workflow: LeadCheckerPoolWorkflow[Any],
-    *,
-    paused_all: bool = False,
-) -> list[dict[str, object]]:
-    """Return `agent_states.json` member entries for saved lead/checker members not yet spawned."""
+) -> tuple[
+    list[tuple[str, str, str, str, str | None, tuple[str, ...]]],
+    list[tuple[str, str, str]],
+]:
+    """Return pure in-memory `(active_specs, retired_candidates)` for saved lead/checker seats."""
     if workflow.prior_state == WorkflowState.COMPLETED and not workflow.active_event.is_set():
-        return []
-    entries: list[dict[str, object]] = []
+        return [], []
+    active_specs: list[tuple[str, str, str, str, str | None, tuple[str, ...]]] = []
+    retired_candidates: list[tuple[str, str, str]] = []
     seen_pairs: set[tuple[str, str]] = set()
     obs_cid = getattr(workflow.checkpoint, "observing_candidate_id", None)
     lead_item_ids = (str(obs_cid),) if isinstance(obs_cid, str) and obs_cid else ()
@@ -783,36 +811,52 @@ def build_uninstantiated_member_state_entries(
             if group is not None and member_name in group.agents:
                 continue
             seen_pairs.add((wg_name, member_name))
-            entries.append(
-                build_saved_member_state_entry(
-                    workflow,
-                    workgroup=wg_name,
-                    agent_name=member_name,
-                    role_name=role_cls.role_name,
-                    state=idle_state,
-                    item_ids=item_ids,
-                    paused_all=paused_all,
-                )
+            active_specs.append(
+                (wg_name, member_name, role_cls.role_name, idle_state, None, item_ids)
             )
         for saved_member in _saved_role_member_names(workflow, wg_name, role_cls):
             if saved_member in active_set or (wg_name, saved_member) in seen_pairs:
                 continue
             if group is not None and saved_member in group.agents:
                 continue
-            if not _is_retired_member_name(
-                workflow, wg_name, saved_member
-            ) and _has_saved_member_history(workflow, wg_name, saved_member):
+            if not _is_retired_member_name(workflow, wg_name, saved_member):
                 seen_pairs.add((wg_name, saved_member))
-                entries.append(
-                    build_saved_member_state_entry(
-                        workflow,
-                        workgroup=wg_name,
-                        agent_name=saved_member,
-                        role_name=role_cls.role_name,
-                        state="retired",
-                        paused_all=paused_all,
-                    )
+                retired_candidates.append((wg_name, saved_member, role_cls.role_name))
+    return active_specs, retired_candidates
+
+
+def build_uninstantiated_member_state_entries(
+    workflow: LeadCheckerPoolWorkflow[Any],
+    *,
+    paused_all: bool = False,
+) -> list[dict[str, object]]:
+    """Return `agent_states.json` member entries for saved lead/checker members not yet spawned."""
+    active_specs, retired_candidates = build_uninstantiated_member_state_specs(workflow)
+    entries: list[dict[str, object]] = [
+        build_saved_member_state_entry(
+            workflow,
+            workgroup=wg_name,
+            agent_name=member_name,
+            role_name=role_name,
+            state=idle_state,
+            step=step,
+            item_ids=item_ids,
+            paused_all=paused_all,
+        )
+        for wg_name, member_name, role_name, idle_state, step, item_ids in active_specs
+    ]
+    for wg_name, saved_member, role_name in retired_candidates:
+        if _has_saved_member_history(workflow, wg_name, saved_member):
+            entries.append(
+                build_saved_member_state_entry(
+                    workflow,
+                    workgroup=wg_name,
+                    agent_name=saved_member,
+                    role_name=role_name,
+                    state="retired",
+                    paused_all=paused_all,
                 )
+            )
     return entries
 
 

@@ -71,8 +71,58 @@ _LINEAGE_GEN_BLOCK_RE = re.compile(
 _NODE_ID_REF_RE = re.compile(r"#(\d+)\b")
 _MD_SUBSECTION_HEADING_RE = re.compile(r"^(#{2,4})\s+(.+?)\s*$")
 _MD_HEADING_NORM_RE = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
+_MD_LEADING_ENUM_RE = re.compile(r"^(?:\d+(?:\.\d+)*|[ivxlcdm]+)\s+")
 _FINAL_CONCLUSION_PREFIX = "- Final conclusion:"
-_ASSISTANT_TURN_HEADER_RE = re.compile(r"(?m)^Turn \d+ \(Assistant\):\s*$")
+_SETTLED_STEP_HEADER_RE = re.compile(r"^Settled step \d+:\s*$")
+_HUMAN_TURN_START_RE = re.compile(r"^Turn (\d+) \((?:User|Autonomous Coordinator)\):\s*$")
+_DIAGNOSTIC_PATH_RE = re.compile(
+    r"(?:^|[\s`(])(?:/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+|[A-Za-z0-9_.-]+\.(?:py|rs|ts|tsx|js|json|jsonl|sqlite3|log|patch|sh|yaml|yml|toml|c|cpp|cu|h))\b"
+)
+_DIAGNOSTIC_TRACE_RE = re.compile(
+    r"(?:traceback \(most recent call last\)|\b(?:error|exception|failed|regression|falsified|disproved)\b\s*[:(])",
+    flags=re.IGNORECASE,
+)
+_PURE_RECAP_HEADINGS: frozenset[str] = frozenset(
+    {
+        "source intent",
+        "source intent governing causal summary",
+        "source intent and governing causal summary",
+        "source intent governing principles",
+        "source intent and governing principles",
+        "source intent governing causal principles",
+        "source intent and governing causal principles",
+        "user intent",
+        "user intent governing principles",
+        "user intent and governing principles",
+        "user intent governing causal summary",
+        "user intent and governing causal summary",
+        "original intent",
+        "original intent governing principles",
+        "original intent and governing principles",
+        "governing causal summary",
+        "governing principles",
+        "governing causal principles",
+        "governing principles recap",
+        "governing principles review",
+        "principles recap",
+        "principles review",
+        "principles summary",
+        "principles alignment",
+        "principles reanchor",
+        "principles re anchor",
+        "源头意图",
+        "原始意图",
+        "用户源头意图",
+        "源头意图与因果原则",
+        "源头意图与原则回顾",
+        "用户意图与原则回顾",
+        "用户意图与因果原则",
+        "因果原则",
+        "原则回顾",
+        "原则复述",
+        "原则自省",
+    }
+)
 _FINAL_SHIFT_ENTRY_RE = re.compile(
     r"(?m)^(?:Settled step \d+:|Turn \d+ \(User\):|Turn \d+ \(Autonomous Coordinator\):|"
     r"Latest user message still awaiting a prose reply before handoff:)"
@@ -799,35 +849,26 @@ def _render_active_live_heritage_markdown(
     return "\n\n".join(blocks).rstrip() + "\n"
 
 
-def _is_recurring_source_intent_heading(heading: str) -> bool:
-    """Return `True` when a `##/###/####` heading restates source intent or governing causal principles."""
+def _normalize_pure_recap_heading(heading: str) -> str | None:
+    """Return canonical pure intent/principles recap heading key, or `None` for substantive titles."""
     norm = _MD_HEADING_NORM_RE.sub(" ", heading.lower()).strip()
+    norm = _MD_LEADING_ENUM_RE.sub("", norm).strip()
     if not norm:
-        return False
-    if any(
-        phrase in norm
-        for phrase in (
-            "source intent",
-            "user intent",
-            "original intent",
-            "governing causal",
-            "governing principle",
-            "源头意图",
-            "原始意图",
-            "原则回顾",
-            "原则复述",
-            "原则自省",
-            "因果原则",
-        )
-    ):
+        return None
+    return norm if norm in _PURE_RECAP_HEADINGS else None
+
+
+def _is_confirmed_pure_recap_body(body: str) -> bool:
+    """Return `True` only when `body` contains no code blocks, node refs, file paths, or error traces."""
+    if not body:
         return True
-    has_zh_intent = "用户意图" in norm and any(
-        tok in norm for tok in ("原则", "因果", "复述", "回顾", "重锚", "总结")
-    )
-    has_en_principle_recap = "principle" in norm and any(
-        tok in norm for tok in ("recap", "review", "reanchor", "re anchor", "summary", "alignment")
-    )
-    return has_zh_intent or has_en_principle_recap
+    if "```" in body or "~~~" in body:
+        return False
+    if _NODE_ID_REF_RE.search(body):
+        return False
+    if _DIAGNOSTIC_PATH_RE.search(body):
+        return False
+    return _DIAGNOSTIC_TRACE_RE.search(body) is None
 
 
 def _split_markdown_subsections(
@@ -863,10 +904,13 @@ def _split_markdown_subsections(
 
 
 def _split_entry_prose(entry: str, *, is_human_chat_role: bool) -> tuple[str, str, str]:
-    """Split a heritage entry into `(preserved_prefix, prose_marker, prose_body)`."""
+    """Split a heritage entry into `(preserved_prefix, prose_marker, prose_body)` safely."""
     if not is_human_chat_role:
         lines = entry.splitlines()
-        for idx, line in enumerate(lines):
+        if not lines or _SETTLED_STEP_HEADER_RE.match(lines[0]) is None:
+            return entry, "", ""
+        for idx in range(1, len(lines)):
+            line = lines[idx]
             if line.startswith(_FINAL_CONCLUSION_PREFIX):
                 prefix = "\n".join(lines[:idx]).rstrip()
                 first_body = line[len(_FINAL_CONCLUSION_PREFIX) :].lstrip()
@@ -877,11 +921,19 @@ def _split_entry_prose(entry: str, *, is_human_chat_role: bool) -> tuple[str, st
                     else (first_body or "\n".join(rest_lines))
                 ).strip()
                 return prefix, _FINAL_CONCLUSION_PREFIX, body
+            if not line.startswith(("- Incoming notice:", "- Submitted:")):
+                break
         return entry, "", ""
 
-    match = _ASSISTANT_TURN_HEADER_RE.search(entry)
-    if match is None:
+    first_line = entry.partition("\n")[0]
+    turn_match = _HUMAN_TURN_START_RE.match(first_line)
+    if turn_match is None:
         return entry, "", ""
+    turn_no = turn_match.group(1)
+    assistant_matches = list(re.finditer(rf"(?m)^Turn {turn_no} \(Assistant\):\s*$", entry))
+    if not assistant_matches:
+        return entry, "", ""
+    match = assistant_matches[-1]
     prefix = entry[: match.start()].rstrip()
     marker = match.group(0).strip()
     body = entry[match.end() :].strip()
@@ -893,7 +945,7 @@ def _deduplicate_live_heritage_entries(
     *,
     is_human_chat_role: bool,
 ) -> tuple[str, ...]:
-    """Keep only the latest recurring source-intent recap and latest identical `##/###/####` sections."""
+    """Fold strictly cross-turn exact duplicate sections and confirmed pure recap duplicates."""
     if len(entries) <= 1:
         return tuple(entries)
     parsed_entries: list[tuple[str, str, str, list[tuple[int, str, str]]]] = []
@@ -905,7 +957,7 @@ def _deduplicate_live_heritage_entries(
         preamble, sections = _split_markdown_subsections(body)
         parsed_entries.append((prefix, marker, preamble, sections))
 
-    seen_source_intent = False
+    seen_pure_recap_headings: set[str] = set()
     seen_exact_sections: set[tuple[str, str]] = set()
     kept_reversed: list[str] = []
 
@@ -913,25 +965,35 @@ def _deduplicate_live_heritage_entries(
         if not marker:
             kept_reversed.append(prefix)
             continue
-        kept_sections_rev: list[tuple[int, str, str]] = []
-        for level, heading, raw_section in reversed(sections):
-            body_only = raw_section.partition("\n")[2].strip()
-            if _is_recurring_source_intent_heading(heading):
-                if seen_source_intent:
-                    continue
-                seen_source_intent = True
-                kept_sections_rev.append((level, heading, raw_section))
-                continue
-            if body_only:
-                norm_head = " ".join(heading.split()).lower()
-                norm_body = " ".join(body_only.split())
-                exact_key = (norm_head, norm_body)
-                if exact_key in seen_exact_sections:
-                    continue
-                seen_exact_sections.add(exact_key)
-            kept_sections_rev.append((level, heading, raw_section))
+        turn_recap_headings: set[str] = set()
+        turn_exact_sections: set[tuple[str, str]] = set()
+        kept_sections: list[tuple[int, str, str]] = []
 
-        kept_sections = list(reversed(kept_sections_rev))
+        for level, heading, raw_section in sections:
+            body_only = raw_section.partition("\n")[2].strip()
+            norm_head = " ".join(heading.split()).lower()
+            norm_body = " ".join(body_only.split()) if body_only else ""
+            exact_key = (norm_head, norm_body) if body_only else None
+            recap_key = _normalize_pure_recap_heading(heading)
+
+            if exact_key is not None and exact_key in seen_exact_sections:
+                continue
+            if (
+                recap_key is not None
+                and recap_key in seen_pure_recap_headings
+                and _is_confirmed_pure_recap_body(body_only)
+            ):
+                continue
+
+            kept_sections.append((level, heading, raw_section))
+            if exact_key is not None:
+                turn_exact_sections.add(exact_key)
+            if recap_key is not None and _is_confirmed_pure_recap_body(body_only):
+                turn_recap_headings.add(recap_key)
+
+        seen_exact_sections.update(turn_exact_sections)
+        seen_pure_recap_headings.update(turn_recap_headings)
+
         # Drop any empty parent heading whose children were all deduplicated away.
         pruned_sections: list[str] = []
         for idx, (level, _heading, raw_section) in enumerate(kept_sections):

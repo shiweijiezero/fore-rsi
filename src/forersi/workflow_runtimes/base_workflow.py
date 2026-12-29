@@ -373,6 +373,7 @@ class BaseWorkflow(ABC):
         self._pending_agent_states: tuple[int, AgentStatesSnapshot] | None = None
         self._agent_states_writer_task: asyncio.Task[None] | None = None
         self._agent_states_coalesce_wake: asyncio.Event | None = None
+        self._checkpoint_seq_lock = threading.Lock()
         self._checkpoint_write_lock = threading.Lock()
         self._checkpoint_latest_seq: int = 0
         self._checkpoint_written_seq: int = 0
@@ -680,6 +681,10 @@ class BaseWorkflow(ABC):
         """Optional pure in-memory specs `(wg, agent, role, state, step, items)` for off-loop publishing."""
         _ = paused_all
         return None
+
+    def uninstantiated_retired_member_candidates(self) -> Sequence[tuple[str, str, str]]:
+        """Optional pure in-memory `(workgroup, agent_name, role_name)` retired candidates checked off-loop."""
+        return ()
 
     def uninstantiated_member_state_entries(
         self,
@@ -2005,10 +2010,15 @@ class BaseWorkflow(ABC):
         self._pending_agent_states = None
         write_workflow_agent_states_snapshot(self, snapshot, seq=seq)
 
+    def _allocate_checkpoint_seq(self) -> int:
+        """Allocate the next monotonic checkpoint write sequence number thread-safely in O(1)."""
+        with self._checkpoint_seq_lock:
+            self._checkpoint_latest_seq += 1
+            return self._checkpoint_latest_seq
+
     def schedule_checkpoint_flush(self, flush_fn: Callable[[], None]) -> None:
-        """Flush a pure in-memory checkpoint snapshot off-loop during active runs, or synchronously."""
-        self._checkpoint_latest_seq += 1
-        seq = self._checkpoint_latest_seq
+        """Flush a pre-serialized checkpoint snapshot off-loop during active runs, or synchronously."""
+        seq = self._allocate_checkpoint_seq()
         force_sync = self.shutting_down or self.standby or not self.async_persistence_enabled
         if not force_sync:
             try:
@@ -2025,6 +2035,30 @@ class BaseWorkflow(ABC):
                 return
         self._pending_checkpoint_flush = None
         self._run_guarded_checkpoint_flush(seq, flush_fn, force_sync=True)
+
+    def flush_checkpoint_sync(self, flush_fn: Callable[[], None]) -> None:
+        """Synchronously flush a checkpoint snapshot under the single checkpoint write lock and sequence guard."""
+        seq = self._allocate_checkpoint_seq()
+        self._pending_checkpoint_flush = None
+        self._run_guarded_checkpoint_flush(seq, flush_fn, force_sync=True)
+
+    async def flush_checkpoint_now(self, flush_fn: Callable[[], None]) -> None:
+        """Await an off-loop checkpoint flush serialized under the single checkpoint lock and sequence guard."""
+        seq = self._allocate_checkpoint_seq()
+        self._pending_checkpoint_flush = None
+        write_task = asyncio.create_task(
+            asyncio.to_thread(
+                self._run_guarded_checkpoint_flush,
+                seq,
+                flush_fn,
+                force_sync=True,
+            )
+        )
+        try:
+            await asyncio.shield(write_task)
+        except asyncio.CancelledError:
+            await drain_tasks_uncancelled((write_task,), cancel=False)
+            raise
 
     def wake_background_persistence_for_shutdown(self) -> None:
         """Interrupt any pending coalesce timers so background writers drain immediately on stop."""
@@ -2073,8 +2107,11 @@ class BaseWorkflow(ABC):
         with self._checkpoint_write_lock:
             if seq < self._checkpoint_written_seq:
                 return
-            if not force_sync and seq < self._checkpoint_latest_seq:
-                return
+            if not force_sync:
+                with self._checkpoint_seq_lock:
+                    latest_seq = self._checkpoint_latest_seq
+                if seq < latest_seq:
+                    return
             try:
                 flush_fn()
                 self._checkpoint_written_seq = max(self._checkpoint_written_seq, seq)

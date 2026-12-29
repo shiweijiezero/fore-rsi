@@ -1227,12 +1227,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             }
         )
         self.checkpoint = snapshot
+        checkpoint_json = snapshot.model_dump_json(indent=2, exclude_none=True) + "\n"
+        elapsed_json = self.task.snapshot_elapsed_json()
 
         def _flush() -> None:
             if self.standby or self.storage_abandoned:
                 return
-            self.task.flush_elapsed()
-            save_checkpoint(self.session_directory, snapshot)
+            if elapsed_json is not None:
+                self.task.write_elapsed_json(elapsed_json)
+            save_checkpoint(self.session_directory, serialized_json=checkpoint_json)
 
         self.schedule_checkpoint_flush(_flush)
 

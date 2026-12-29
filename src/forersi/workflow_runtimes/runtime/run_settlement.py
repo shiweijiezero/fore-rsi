@@ -392,8 +392,8 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                     workflow.mark_session_stopping_mode("pause")
                     workflow.publish_agent_states(paused_all=True)
                 await run_teardown_sequence(
-                    workflow.close_workflow,
                     workflow.drain_background_persistence,
+                    workflow.close_workflow,
                 )
     except BaseException as exc:
         settlement_ctl.latch_exception(workflow, exc)

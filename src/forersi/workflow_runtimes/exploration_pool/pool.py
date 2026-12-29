@@ -182,6 +182,17 @@ class PoolChangeMonitor:
                     and self._connection is not None
                     and self._db_identity == identity
                 )
+                prior_version_changed = False
+                if reopened_for_wal_only:
+                    assert self._connection is not None
+                    prior_cursor = self._connection.execute("PRAGMA data_version")
+                    try:
+                        prior_row = prior_cursor.fetchone()
+                    finally:
+                        prior_cursor.close()
+                    if prior_row is None:
+                        raise sqlite3.DatabaseError("PRAGMA data_version returned no row")
+                    prior_version_changed = int(prior_row[0]) != self._last_data_version
                 reopened = (
                     self._connection is None
                     or self._db_identity != identity
@@ -215,7 +226,9 @@ class PoolChangeMonitor:
                         self._db_identity = post_identity
                 data_version = int(row[0])
                 data_version_changed = (
-                    False if reopened_for_wal_only else (data_version != self._last_data_version)
+                    prior_version_changed
+                    if reopened_for_wal_only
+                    else (data_version != self._last_data_version)
                 )
                 token_changed = token != self._last_commit_token
                 changed = (

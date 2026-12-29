@@ -1014,10 +1014,10 @@ class Task:
             self.active_window_wall_start = None
         self.flush_elapsed()
 
-    def flush_elapsed(self) -> None:
-        """Persist total accumulated active seconds and `active_windows` to `elapsed.json`."""
-        if not self.task_revisions or not self.directory.is_dir():
-            return
+    def snapshot_elapsed_json(self) -> str | None:
+        """Serialize total accumulated active seconds and `active_windows` purely in memory."""
+        if not self.task_revisions:
+            return None
         now_elapsed = round(self.elapsed_seconds, 3)
         windows_out = list(self.active_windows)
         if (
@@ -1037,10 +1037,19 @@ class Task:
         payload: dict[str, object] = {"elapsed_seconds": now_elapsed}
         if windows_out:
             payload["active_windows"] = [asdict(w) for w in windows_out]
-        write_private_text(
-            self.directory / TASK_ELAPSED_FILENAME,
-            json.dumps(payload, indent=2) + "\n",
-        )
+        return json.dumps(payload, indent=2) + "\n"
+
+    def write_elapsed_json(self, payload_json: str) -> None:
+        """Atomically persist a pre-serialized `elapsed.json` payload when `self.directory` exists."""
+        if not self.directory.is_dir():
+            return
+        write_private_text(self.directory / TASK_ELAPSED_FILENAME, payload_json)
+
+    def flush_elapsed(self) -> None:
+        """Persist total accumulated active seconds and `active_windows` to `elapsed.json`."""
+        payload_json = self.snapshot_elapsed_json()
+        if payload_json is not None:
+            self.write_elapsed_json(payload_json)
 
     def clear_stop(self) -> None:
         """Clear a latched `TaskStop` and remove `runtime/task/stop.json` when resuming with an updated task."""
