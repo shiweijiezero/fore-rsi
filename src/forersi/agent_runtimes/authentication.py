@@ -48,6 +48,7 @@ __all__ = [
     "default_harness_model",
     "has_fast_local_harness_credentials",
     "normalize_and_validate_harness_model_effort",
+    "pi_default_model_for_provider",
     "prompt_login_choice",
     "prompt_secret",
     "run_auth_probe",
@@ -124,6 +125,63 @@ def default_harness_model(
     return None
 
 
+_PI_PROVIDER_PUBLIC_DEFAULT_MODELS: dict[str, str] = {
+    "openai": "openai/gpt-5.4",
+    "openai-codex": "openai-codex/gpt-5.4",
+    "anthropic": "anthropic/claude-sonnet-4-6",
+    "google": "google/gemini-2.5-pro",
+    "google-ai-ultra": "google-ai-ultra/gemini-2.5-pro",
+    "google-gemini-cli": "google-gemini-cli/gemini-2.5-pro",
+    "deepseek": "deepseek/deepseek-reasoner",
+    "openrouter": "openrouter/openai/gpt-5.4",
+    "xai": "xai/grok-3",
+    "groq": "groq/llama-3.3-70b-versatile",
+    "mistral": "mistral/mistral-large-latest",
+    "moonshot": "moonshotai/kimi-k2",
+    "moonshotai": "moonshotai/kimi-k2",
+    "moonshotai-cn": "moonshotai-cn/kimi-k2",
+    "github-copilot": "github-copilot/gpt-5.4",
+}
+
+
+def pi_default_model_for_provider(
+    provider: str,
+    *,
+    config_dir: Path | None = None,
+) -> str | None:
+    """Return a concrete non-Opus `provider/model` slug for Pi `provider` using cached catalogs first."""
+    clean_provider = provider.strip().lower()
+    if not clean_provider:
+        return None
+    if config_dir is not None:
+        for catalog_name in ("models-store.json", "models.json"):
+            catalog = read_json_object(config_dir / catalog_name)
+            if not isinstance(catalog, Mapping):
+                continue
+            providers_map = catalog.get("providers")
+            if isinstance(providers_map, Mapping):
+                prov_entry = providers_map.get(clean_provider)
+                raw_models = prov_entry.get("models") if isinstance(prov_entry, Mapping) else None
+                if isinstance(raw_models, list):
+                    for item in raw_models:
+                        raw_id = (
+                            item.get("id")
+                            if isinstance(item, Mapping)
+                            else (item if isinstance(item, str) else None)
+                        )
+                        if (
+                            isinstance(raw_id, str)
+                            and (cleaned := raw_id.strip())
+                            and "opus" not in cleaned.lower()
+                        ):
+                            return (
+                                cleaned
+                                if cleaned.startswith(f"{clean_provider}/")
+                                else f"{clean_provider}/{cleaned}"
+                            )
+    return _PI_PROVIDER_PUBLIC_DEFAULT_MODELS.get(clean_provider)
+
+
 def default_harness_allocation_model(
     harness: str,
     *,
@@ -140,10 +198,22 @@ def default_harness_allocation_model(
         return probed_slugs[0] if probed_slugs else "gemini-2.5-pro"
     if norm == "pi":
         from forersi.agent_runtimes.account_profiles import (
+            configured_pi_providers,
             healthy_family_canonical_slugs,
+            resolve_effective_harness_model,
+            resolve_profile_config_dir,
             summarize_session_model_family_readiness,
         )
 
+        pi_dir = resolve_profile_config_dir("pi")
+        auth_snap = describe_session_auth("pi", session_directory)
+        if auth_snap.mode == "api_key" and auth_snap.healthy_keys:
+            first_provider = auth_snap.healthy_keys[0].provider
+            if mapped := pi_default_model_for_provider(first_provider, config_dir=pi_dir):
+                return mapped
+        effective_pi = resolve_effective_harness_model("pi", None)
+        if effective_pi and "*" not in effective_pi and "/" in effective_pi:
+            return effective_pi
         rows = summarize_session_model_family_readiness(
             session_directory,
             default_harness="pi",
@@ -159,6 +229,10 @@ def default_harness_allocation_model(
             )
             if slugs:
                 return slugs[0]
+        providers = sorted(configured_pi_providers(pi_dir, include_ambient=True))
+        for prov in providers:
+            if mapped := pi_default_model_for_provider(prov, config_dir=pi_dir):
+                return mapped
     for candidate_harness, _, pool_model in STANDBY_HARNESS_MODELS:
         if candidate_harness == norm:
             return pool_model

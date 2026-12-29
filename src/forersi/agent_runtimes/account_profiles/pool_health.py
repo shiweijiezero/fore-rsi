@@ -722,6 +722,10 @@ def healthy_family_canonical_slugs(
         return tuple(dict.fromkeys(slugs))
 
     if short_harness == "pi":
+        from forersi.agent_runtimes.account_profiles.provisioning import resolve_profile_config_dir
+        from forersi.agent_runtimes.authentication import pi_default_model_for_provider
+
+        pi_dir = resolve_profile_config_dir("pi", home=home)
         configured = resolve_effective_harness_model("pi", None, home=home)
         slugs = []
         if norm_default == "pi" and clean_entry and "opus" not in clean_entry.lower():
@@ -735,8 +739,14 @@ def healthy_family_canonical_slugs(
             == clean_family
         ):
             slugs.append(configured)
-        if "google ultra" in clean_family:
-            pass
+        if is_api_key or clean_family == "api":
+            auth_snap = describe_session_auth("pi")
+            for entry in auth_snap.healthy_keys:
+                if mapped := pi_default_model_for_provider(entry.provider, config_dir=pi_dir):
+                    slugs.append(mapped)
+        elif "google ultra" in clean_family:
+            if mapped := pi_default_model_for_provider("google-ai-ultra", config_dir=pi_dir):
+                slugs.append(mapped)
         elif "google flash" in clean_family:
             slugs.append("google/gemini-2.5-flash")
         elif "google pro" in clean_family:
@@ -753,6 +763,8 @@ def healthy_family_canonical_slugs(
             slugs.append("openai/gpt-5.4")
         elif "deepseek" in clean_family:
             slugs.append("deepseek/deepseek-reasoner")
+        elif mapped := pi_default_model_for_provider(clean_family, config_dir=pi_dir):
+            slugs.append(mapped)
         return tuple(dict.fromkeys(slugs))
 
     return ()

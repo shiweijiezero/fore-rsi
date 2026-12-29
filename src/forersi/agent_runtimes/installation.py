@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -25,7 +26,12 @@ _INSTALLER_USER_AGENT = "forersi-cli-installer/1.0"
 
 
 def _download_installer_script(installer_url: str, destination: Path) -> None:
-    """Download `installer_url` to `destination` via Python stdlib `urllib.request`."""
+    """Download `installer_url` (`https://` only) to `destination` via Python stdlib `urllib.request`."""
+    parsed = urllib.parse.urlparse(installer_url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(
+            f"Refusing to download installer from non-HTTPS URL: {installer_url!r}"
+        )
     request = urllib.request.Request(
         installer_url,
         headers={"User-Agent": _INSTALLER_USER_AGENT},

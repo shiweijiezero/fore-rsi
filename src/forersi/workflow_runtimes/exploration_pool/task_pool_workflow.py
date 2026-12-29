@@ -44,7 +44,6 @@ from forersi.agent_runtimes.usage.summary import (
 )
 from forersi.config import CanonicalHarness, Config, WorkflowConfig
 from forersi.utils.paths import read_json_object, write_private_text
-from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_session_snapshot
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -1098,7 +1097,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         exploration_id: str | None = None,
     ) -> str:
         """Render `template` from `prompts_dirs` with shared session paths and stores."""
-        _ = exploration_id
         from forersi.workflow_runtimes.standards import PRINCIPLES_DIR
 
         intent_file = operator_intent_file_path(self.session_directory)
@@ -1127,7 +1125,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self._apply_coordinator_prompt_defaults(template, merged)
         if context:
             merged.update(context)
-        return render_prompt_from_dirs(template, self.prompts_dirs, merged)
+        return super().render_role_prompt(template, merged, exploration_id=exploration_id)
 
     async def activate_from_coordinator(
         self,

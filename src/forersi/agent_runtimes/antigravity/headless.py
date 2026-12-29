@@ -22,6 +22,7 @@ from forersi.agent_runtimes.ephemeral import (
     terminate_ephemeral_tree,
     wait_for_leader_exit,
 )
+from forersi.workflow_runtimes.knowledge.skills import sync_isolated_agy_credentials
 
 from .auth_gate import (
     ensure_agy_headless_auth,
@@ -157,6 +158,8 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                             process.wait(),
                             timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
                         )
+                    if runtime.last_isolated_agy_home is not None:
+                        sync_isolated_agy_credentials(runtime.last_isolated_agy_home)
                 finally:
                     if not stderr_task.done():
                         stderr_task.cancel()

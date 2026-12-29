@@ -20,7 +20,10 @@ from forersi.agent_runtimes.account_profiles import (
     configured_pi_providers,
     format_compact_eta_seconds,
 )
-from forersi.agent_runtimes.authentication import default_harness_effort
+from forersi.agent_runtimes.authentication import (
+    default_effort_for_harness_model,
+    default_harness_allocation_model,
+)
 from forersi.agent_runtimes.quota_monitor import AccountQuota, QuotaReading
 from forersi.config import AgentHarness, ReasoningEffort
 from forersi.ui.tui.work_progress.i18n import (
@@ -91,10 +94,14 @@ def _allocation_spec_key(
 ) -> tuple[str, str, str]:
     """Return canonical `(harness_badge, model, effort)` grouping key for `allocation`."""
     harness_raw = allocation.harness or default_harness
+    model_name = allocation.model.strip()
+    effective_effort = allocation.effort
+    if effective_effort is None:
+        effective_effort = default_effort_for_harness_model(harness_raw, model_name)
     return (
         display_harness_badge(harness_raw),
-        allocation.model.strip(),
-        (allocation.effort or default_harness_effort(harness_raw)).strip().lower(),
+        model_name,
+        (effective_effort or "").strip().lower(),
     )
 
 
@@ -109,7 +116,7 @@ def _claim_prior_allocations_for_chunk(
     *,
     harness_value: AgentHarness,
     model: str,
-    effort: ReasoningEffort,
+    effort: ReasoningEffort | None,
     quota_value: int | Literal["unlimited"],
     available_priors: list[AgentAllocation],
     exact_key: tuple[str, str, str] | None,
@@ -232,7 +239,13 @@ def parse_role_allocations_spec(
     default_subagents = prior_allocations[0].max_subagents if prior_allocations else None
     default_elastic = prior_allocations[0].elastic_slots if prior_allocations else None
     parsed_chunks: list[
-        tuple[AgentHarness, str, ReasoningEffort, int | Literal["unlimited"], tuple[str, str, str]]
+        tuple[
+            AgentHarness,
+            str,
+            ReasoningEffort | None,
+            int | Literal["unlimited"],
+            tuple[str, str, str],
+        ]
     ] = []
     for chunk in chunks:
         match = ALLOC_TOKEN_RE.match(chunk)
@@ -246,30 +259,37 @@ def parse_role_allocations_spec(
         harness_value: AgentHarness = (
             "agy" if canonical_harness == "antigravity" else canonical_harness
         )
+        model_name = raw_model.strip()
+        model_default_effort = default_effort_for_harness_model(canonical_harness, model_name)
         matching_prior_effort = next(
             (
                 prior.effort
                 for prior in prior_allocations
                 if canonical_harness_name(prior.harness or default_harness) == canonical_harness
+                and prior.effort is not None
             ),
             None,
         )
-        effort_text = (
-            (raw_effort or matching_prior_effort or default_harness_effort(canonical_harness))
-            .strip()
-            .lower()
-        )
-        if effort_text not in VALID_EFFORTS:
-            raise ValueError(
-                f"Unknown effort {effort_text!r} in {chunk!r} (valid: {', '.join(sorted(VALID_EFFORTS))})"
-            )
+        effort_text: str
+        effort_value: ReasoningEffort | None
+        if raw_effort is not None:
+            effort_text = raw_effort.strip().lower()
+            if effort_text not in VALID_EFFORTS:
+                raise ValueError(
+                    f"Unknown effort {effort_text!r} in {chunk!r} (valid: {', '.join(sorted(VALID_EFFORTS))})"
+                )
+            effort_value = cast("ReasoningEffort", effort_text)
+        elif model_default_effort is None:
+            effort_text = ""
+            effort_value = None
+        else:
+            effort_text = (matching_prior_effort or model_default_effort).strip().lower()
+            effort_value = cast("ReasoningEffort", effort_text)
         quota_value: int | Literal["unlimited"] = (
             1
             if raw_quota is None
             else ("unlimited" if raw_quota.lower() in ("unlimited", "∞") else int(raw_quota))
         )
-        model_name = raw_model.strip()
-        effort_value = cast("ReasoningEffort", effort_text)
         parsed_chunks.append(
             (harness_value, model_name, effort_value, quota_value, (badge, model_name, effort_text))
         )
@@ -345,7 +365,7 @@ def format_allocation_spec(
         else:
             grouped_quotas[key] = int(grouped_quotas[key]) + int(allocation.quota)
     return ", ".join(
-        f"{badge}/{model}@{effort} x "
+        f"{badge}/{model}{f'@{effort}' if effort else ''} x "
         f"{'∞' if grouped_quotas[(badge, model, effort)] == 'unlimited' else grouped_quotas[(badge, model, effort)]}"
         for badge, model, effort in grouped_order
     )
@@ -449,7 +469,6 @@ def build_backend_preset_role_spec(
     canonical_harness = normalize_budget_harness_key(harness_alias)
     badge = display_harness_badge(canonical_harness)
     total_quota: int | str = 0
-    default_effort = default_harness_effort(canonical_harness)
     prior_same_harness = next(
         (
             a.effort
@@ -458,7 +477,6 @@ def build_backend_preset_role_spec(
         ),
         None,
     )
-    effort = prior_same_harness or default_effort
     for allocation in current_allocations:
         if allocation.quota == "unlimited":
             total_quota = "unlimited"
@@ -467,22 +485,31 @@ def build_backend_preset_role_spec(
     quota_label = "∞" if total_quota == "unlimited" else str(max(1, int(total_quota)))
     is_lead = role_name.strip().lower() in LEAD_REVIEW_ROLES
     chosen_model = lead_model if is_lead else pool_model
+    model_default_effort = default_effort_for_harness_model(canonical_harness, chosen_model)
+    explicit_effort = lead_effort if is_lead else pool_effort
     chosen_effort = (
-        lead_effort
-        if (is_lead and lead_effort)
-        else (pool_effort if (not is_lead and pool_effort) else effort)
+        explicit_effort
+        if explicit_effort
+        else (None if model_default_effort is None else (prior_same_harness or model_default_effort))
     )
-    return f"{badge}/{chosen_model}@{chosen_effort} x {quota_label}", quota_label
+    effort_suffix = f"@{chosen_effort}" if chosen_effort else ""
+    return f"{badge}/{chosen_model}{effort_suffix} x {quota_label}", quota_label
 
 
 def append_standby_harness_spec(raw_spec: str, harness_alias: str) -> str:
     """Append an `x 0` standby failover slot for `harness_alias` if not already present."""
     canonical_harness = normalize_budget_harness_key(harness_alias)
-    model_name = DEFAULT_HARNESS_MODELS.get(canonical_harness, "gpt-5.4")
+    model_name = (
+        default_harness_allocation_model(canonical_harness)
+        if canonical_harness in ("antigravity", "pi")
+        else DEFAULT_HARNESS_MODELS.get(canonical_harness, "gpt-5.4")
+    )
     badge = display_harness_badge(canonical_harness)
     if f"{badge}/" in raw_spec:
         return raw_spec
-    standby_spec = f"{badge}/{model_name}@{default_harness_effort(canonical_harness)} x 0"
+    effort = default_effort_for_harness_model(canonical_harness, model_name)
+    effort_suffix = f"@{effort}" if effort else ""
+    standby_spec = f"{badge}/{model_name}{effort_suffix} x 0"
     existing = raw_spec.strip()
     return f"{existing}, {standby_spec}" if existing else standby_spec
 

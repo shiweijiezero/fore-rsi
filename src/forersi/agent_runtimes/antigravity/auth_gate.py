@@ -559,14 +559,25 @@ def read_agy_auth_state(
 
 
 def _resolve_agy_cli_dir_from_environment(environment: Mapping[str, str] | None) -> Path:
-    """Resolve the concrete `antigravity-cli` directory targeted by `environment`."""
-    if environment is not None and (
-        raw_home := str(environment.get("HOME") or environment.get("USERPROFILE") or "").strip()
-    ):
-        candidate = Path(raw_home).expanduser() / ".gemini" / "antigravity-cli"
-        with suppress(OSError):
-            return candidate.resolve()
-        return candidate
+    """Resolve the real source `antigravity-cli` profile directory targeted by `environment`."""
+    from forersi.workflow_runtimes.knowledge.skills import (
+        AGY_SOURCE_CLI_DIR_ENV,
+        read_isolated_agy_source_cli_dir,
+    )
+
+    if environment is not None:
+        if raw_source := str(environment.get(AGY_SOURCE_CLI_DIR_ENV) or "").strip():
+            candidate_src = Path(raw_source).expanduser()
+            with suppress(OSError):
+                return candidate_src.resolve()
+            return candidate_src
+        if raw_home := str(environment.get("HOME") or environment.get("USERPROFILE") or "").strip():
+            candidate = Path(raw_home).expanduser() / ".gemini" / "antigravity-cli"
+            if (pointed := read_isolated_agy_source_cli_dir(candidate)) is not None:
+                return pointed
+            with suppress(OSError):
+                return candidate.resolve()
+            return candidate
     resolved = resolve_profile_config_dir("antigravity")
     with suppress(OSError):
         return resolved.resolve()

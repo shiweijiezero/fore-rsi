@@ -102,6 +102,26 @@ READ_ONLY_WEB_TOOLS = ("WebSearch", "WebFetch")
 CLAUDE_READ_ONLY_TOOLS = ("Read", "Glob", "Grep", "LS")
 CLAUDE_WORKSPACE_EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 CLAUDE_WORKSPACE_SHELL_TOOLS = ("Bash",)
+_CLAUDE_READONLY_BASH_TOOLS = (
+    "Bash(git status:*)",
+    "Bash(git log:*)",
+    "Bash(git diff:*)",
+    "Bash(git show:*)",
+    "Bash(git rev-parse:*)",
+    "Bash(ls:*)",
+    "Bash(head:*)",
+    "Bash(tail:*)",
+    "Bash(wc:*)",
+    "Bash(cat:*)",
+)
+_CLAUDE_READ_EXEC_DISALLOWED_BASH_TOOLS = (
+    "Bash(git commit:*)",
+    "Bash(git push:*)",
+    "Bash(git reset:*)",
+    "Bash(git checkout:*)",
+    "Bash(git clean:*)",
+    "Bash(rm -rf:*)",
+)
 _CLAUDE_INTERACTIVE_DISALLOWED_TOOLS = ("EnterPlanMode", "ExitPlanMode", "AskUserQuestion")
 _CLAUDE_SUBAGENT_TOOLS = ("Task", "Agent")
 
@@ -112,18 +132,26 @@ def resolve_claude_tool_permissions(
     mcp_tool_names: Sequence[str] = (),
     allow_web_tools: bool = True,
     max_subagents: int | None = None,
+    has_skills: bool = False,
+    allow_readonly_bash: bool = False,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Derive `(allowed_tools, disallowed_tools)` for Claude Code `--permission-mode dontAsk`.
 
     Single source of truth shared by normal member sessions, headless turns, and ephemeral
     subagents so zero-config external users have working workspace tools without editing
-    `~/.claude/settings.json`, while read-only seats stay locked to read-only inspection and
-    user-defined `permissions.deny` rules in isolated `--settings` still take precedence.
+    `~/.claude/settings.json`, while read-only seats (`Watchdog`/`Auditor`) get read-only
+    inspection plus read-only git/file inspection commands without unrestricted shell writes,
+    `Checker` (`read_exec`) gets verification execution while blocking edits and destructive
+    git/rm commands, mounted skills unlock `Skill`, and `max_subagents != 0` unlocks `Task`/`Agent`.
     """
     allowed: list[str] = [*(f"mcp__forersi__{name}" for name in mcp_tool_names)]
     disallowed: list[str] = list(_CLAUDE_INTERACTIVE_DISALLOWED_TOOLS)
     if max_subagents == 0:
         disallowed.extend(_CLAUDE_SUBAGENT_TOOLS)
+    else:
+        allowed.extend(_CLAUDE_SUBAGENT_TOOLS)
+    if has_skills:
+        allowed.append("Skill")
     if allow_web_tools:
         allowed.extend(READ_ONLY_WEB_TOOLS)
     else:
@@ -131,10 +159,14 @@ def resolve_claude_tool_permissions(
 
     allowed.extend(CLAUDE_READ_ONLY_TOOLS)
     if workspace_permission == "read_only":
-        disallowed.extend((*CLAUDE_WORKSPACE_SHELL_TOOLS, *CLAUDE_WORKSPACE_EDIT_TOOLS))
+        disallowed.extend(CLAUDE_WORKSPACE_EDIT_TOOLS)
+        if allow_readonly_bash:
+            allowed.extend(_CLAUDE_READONLY_BASH_TOOLS)
+        else:
+            disallowed.extend(CLAUDE_WORKSPACE_SHELL_TOOLS)
     elif workspace_permission == "read_exec":
         allowed.extend(CLAUDE_WORKSPACE_SHELL_TOOLS)
-        disallowed.extend(CLAUDE_WORKSPACE_EDIT_TOOLS)
+        disallowed.extend((*CLAUDE_WORKSPACE_EDIT_TOOLS, *_CLAUDE_READ_EXEC_DISALLOWED_BASH_TOOLS))
     else:
         allowed.extend((*CLAUDE_WORKSPACE_EDIT_TOOLS, *CLAUDE_WORKSPACE_SHELL_TOOLS))
     return tuple(dict.fromkeys(allowed)), tuple(dict.fromkeys(disallowed))
@@ -374,6 +406,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             mcp_tool_names=tuple(tool.__name__ for tool in self.tools),
             allow_web_tools=True,
             max_subagents=self.agent_config.max_subagents,
+            has_skills=bool(self.skill_directories),
+            allow_readonly_bash=True,
         )
         self.launched_max_subagents = self.agent_config.max_subagents
         self.launched_context_settings = self.agent_config.auto_compact_tokens
@@ -1465,6 +1499,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             mcp_tool_names=tuple(tool.__name__ for tool in self.tools),
             allow_web_tools=True,
             max_subagents=self.agent_config.max_subagents,
+            has_skills=bool(self.skill_directories),
+            allow_readonly_bash=True,
         )
         args: list[str] = []
         if self.tools:
@@ -1595,6 +1631,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 permission,
                 allow_web_tools=not read_only,
                 max_subagents=0,
+                has_skills=skill_plugin_dir is not None,
+                allow_readonly_bash=False,
             )
             tool_args = [
                 *add_dir_args,

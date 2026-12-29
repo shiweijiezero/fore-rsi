@@ -80,7 +80,10 @@ from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.agent_runtimes.usage.pricing import int_field
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import read_unique_lines, write_private_text
-from forersi.workflow_runtimes.knowledge.skills import stage_merged_codex_home
+from forersi.workflow_runtimes.knowledge.skills import (
+    stage_merged_codex_home,
+    sync_isolated_codex_credentials,
+)
 
 __all__ = [
     "CodexAgentRuntime",
@@ -411,6 +414,7 @@ class CodexAgentRuntime(AgentRuntime):
         )
         self.launched_directories = self.accessible_directories()
         self.launched_skill_directories = self.skill_directories
+        self.last_codex_home = isolated_home
         self.acknowledge_profile_reload()
         await server.start(
             await self.ensure_installed(),
@@ -838,6 +842,8 @@ class CodexAgentRuntime(AgentRuntime):
         server, self.app_server = self.app_server, None
         if server is not None:
             await server.close()
+        if self.last_codex_home is not None:
+            sync_isolated_codex_credentials(self.last_codex_home)
 
     @classmethod
     def has_saved_member(
@@ -1275,17 +1281,20 @@ class CodexAgentRuntime(AgentRuntime):
             if effort is not None:
                 cmd.extend(["-c", f"model_reasoning_effort={json.dumps(effort)}"])
             cmd.append("-")
-            stdout, stderr, code, timed_out = await run_headless_cli(
-                cmd,
-                cwd=cwd,
-                stdin_text=prompt,
-                env=apply_harness_profile_environment(
-                    "codex",
-                    profile_id=effective_profile,
-                    extra_overrides=env_overrides,
-                ),
-                timeout_seconds=timeout_seconds,
-            )
+            try:
+                stdout, stderr, code, timed_out = await run_headless_cli(
+                    cmd,
+                    cwd=cwd,
+                    stdin_text=prompt,
+                    env=apply_harness_profile_environment(
+                        "codex",
+                        profile_id=effective_profile,
+                        extra_overrides=env_overrides,
+                    ),
+                    timeout_seconds=timeout_seconds,
+                )
+            finally:
+                sync_isolated_codex_credentials(merged_home)
             last_msg = (
                 last_msg_file.read_text(encoding="utf-8", errors="replace").strip()
                 if last_msg_file.is_file()

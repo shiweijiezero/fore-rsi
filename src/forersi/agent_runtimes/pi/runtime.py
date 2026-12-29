@@ -61,7 +61,10 @@ from forersi.config import AgentConfig, ReasoningEffort
 from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV
 from forersi.utils.paths import replace_path, stage_runtime_asset, write_private_text
 from forersi.utils.terminal import terminal_executable
-from forersi.workflow_runtimes.knowledge.skills import stage_isolated_pi_dir
+from forersi.workflow_runtimes.knowledge.skills import (
+    stage_isolated_pi_dir,
+    sync_isolated_pi_credentials,
+)
 
 __all__ = [
     "PI_AMBIENT_KEY_ENV_VARS",
@@ -146,6 +149,7 @@ class PiAgentRuntime(AgentRuntime):
         self.remote_idle = True
         self.remote_active_tools = 0
         self.last_editor_change_unix_ms: int | None = None
+        self.last_isolated_pi_dir: Path | None = None
         self.tool_mcp.custom_route("/model", methods=["POST"])(self.on_model_event)
         self.tool_mcp.custom_route("/fold", methods=["POST"])(self.on_fold_tool_output)
         self.session_directory = self.get_agent_file_path("").resolve()
@@ -543,6 +547,8 @@ class PiAgentRuntime(AgentRuntime):
         await terminate_ephemeral_tree(process, job)
         with suppress(BaseException):
             await process.wait()
+        if self.last_isolated_pi_dir is not None:
+            sync_isolated_pi_credentials(self.last_isolated_pi_dir)
 
     def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
         """Persist `.instructions.md` and member session directory before mounting a dormant pane."""
@@ -688,6 +694,7 @@ class PiAgentRuntime(AgentRuntime):
             source_pi_dir,
             self.get_agent_file_path(".isolated-pi"),
         )
+        self.last_isolated_pi_dir = isolated_pi_dir
         return {
             **base_overrides,
             "PI_CODING_AGENT_DIR": str(isolated_pi_dir),
@@ -935,6 +942,8 @@ class PiAgentRuntime(AgentRuntime):
             await self.stop_headless_process()
             await super().stop_agent_runtime(fast=fast)
         finally:
+            if self.last_isolated_pi_dir is not None:
+                sync_isolated_pi_credentials(self.last_isolated_pi_dir)
             self.cleanup_ipc_endpoint()
 
     @classmethod
@@ -1591,14 +1600,17 @@ class PiAgentRuntime(AgentRuntime):
         with TemporaryDirectory(prefix="forersi-pi-iso-") as isolated_root:
             isolated_pi_dir = stage_isolated_pi_dir(source_pi_dir, Path(isolated_root))
             isolated_env = {**environment, "PI_CODING_AGENT_DIR": str(isolated_pi_dir)}
-            stdout, stderr, code, timed_out = await run_headless_cli(
-                cmd,
-                cwd=cwd,
-                stdin_text=prompt,
-                env=isolated_env,
-                timeout_seconds=timeout_seconds,
-                stop_on_stdout_line=accumulator.observe_line,
-            )
+            try:
+                stdout, stderr, code, timed_out = await run_headless_cli(
+                    cmd,
+                    cwd=cwd,
+                    stdin_text=prompt,
+                    env=isolated_env,
+                    timeout_seconds=timeout_seconds,
+                    stop_on_stdout_line=accumulator.observe_line,
+                )
+            finally:
+                sync_isolated_pi_credentials(isolated_pi_dir)
         if accumulator.unpriced_model is not None and max_cost_usd is not None:
             raise unpriced_budget_model_error(repr(accumulator.unpriced_model))
         parsed = accumulator.build_result(stdout)

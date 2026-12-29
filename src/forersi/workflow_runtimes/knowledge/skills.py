@@ -42,6 +42,7 @@ from loguru import logger
 from forersi.config import WorkflowConfig, user_config_dir
 from forersi.sessions.location import resolve_enclosing_git_root
 from forersi.utils.paths import (
+    exclusive_file_lock,
     is_link_or_junction,
     link_directory,
     link_or_copy_shared_file,
@@ -49,10 +50,12 @@ from forersi.utils.paths import (
     read_unique_lines,
     remove_directory_tree,
     unlink_link_or_junction,
+    write_private_bytes,
     write_private_text,
 )
 
 __all__ = [
+    "AGY_SOURCE_CLI_DIR_ENV",
     "CLAUDE_PLUGIN_DIR_NAME",
     "SESSION_SKILLS_DIR_NAME",
     "SKILLS_MANIFEST_FILENAME",
@@ -70,6 +73,7 @@ __all__ = [
     "initialize_session_skills",
     "load_snapshotted_session_skills",
     "parse_skill_frontmatter",
+    "read_isolated_agy_source_cli_dir",
     "remove_isolated_agy_home",
     "remove_isolated_agy_workflow_homes",
     "resolve_skill_specs",
@@ -78,7 +82,16 @@ __all__ = [
     "stage_isolated_agy_home",
     "stage_isolated_pi_dir",
     "stage_merged_codex_home",
+    "sync_isolated_agy_credentials",
+    "sync_isolated_codex_credentials",
+    "sync_isolated_credential_file_back",
+    "sync_isolated_pi_credentials",
 ]
+
+AGY_SOURCE_CLI_DIR_ENV = "FORERSI_AGY_SOURCE_CLI_DIR"
+_AGY_SOURCE_CLI_DIR_FILENAME = ".forersi-source-cli-dir"
+_PI_SOURCE_DIR_FILENAME = ".forersi-source-pi-dir"
+_CODEX_SOURCE_HOME_FILENAME = ".forersi-source-codex-home"
 
 SKILL_FILENAME = "SKILL.md"
 SESSION_SKILLS_DIR_NAME = "skills"
@@ -614,6 +627,7 @@ _CODEX_CONFIG_ALLOW_KEYS = frozenset(
         "model_verbosity",
         "model_context_window",
         "model_auto_compact_token_limit",
+        "prompt_cache_retention",
         "chatgpt_base_url",
         "cli_auth_credentials_store",
         "forced_chatgpt_workspace_id",
@@ -691,6 +705,7 @@ def stage_merged_codex_home(
             "archived_sessions",
             "config.toml",
             ".forersi-mirrored",
+            _CODEX_SOURCE_HOME_FILENAME,
             "sqlite",
             "ipc",
             "app-server-control",
@@ -701,6 +716,8 @@ def stage_merged_codex_home(
             ".tmp",
         }
     )
+    if source_home.is_dir():
+        sync_isolated_credential_file_back(merged_home / "auth.json", source_home / "auth.json")
     source_entries: dict[str, Path] = {}
     if source_home.is_dir():
         for allow_name in sorted(_CODEX_ISOLATED_ALLOW_FILES):
@@ -746,6 +763,7 @@ def stage_merged_codex_home(
     for entry_name, entry in source_entries.items():
         with suppress(OSError):
             _link_or_copy_isolated_entry(entry, merged_home / entry_name)
+    _write_source_dir_pointer(merged_home / _CODEX_SOURCE_HOME_FILENAME, source_home)
     _sync_isolated_codex_config_toml(
         source_home / "config.toml",
         merged_home / "config.toml",
@@ -827,12 +845,16 @@ _AGY_ISOLATED_SHARED_DIRS = (
     "crashes",
 )
 _AGY_ISOLATED_OPTIONAL_DIRS = ("bin", "builtin")
-_AGY_ISOLATED_ALLOW_FILES = frozenset(
+_AGY_ISOLATED_CREDENTIAL_FILES = frozenset(
     {
         "antigravity-oauth-token",
         "antigravity-oauth-token-unified",
         "antigravity-oauth-token-unified-session",
         "oauth_creds.json",
+    }
+)
+_AGY_ISOLATED_ALLOW_FILES = _AGY_ISOLATED_CREDENTIAL_FILES | frozenset(
+    {
         "google_accounts.json",
         "installation_id",
         "jetski_state.pbtxt",
@@ -858,6 +880,7 @@ _AGY_ISOLATED_SETTINGS_ALLOW_KEYS = frozenset(
 _AGY_ISOLATED_TRANSIENT_FILES = frozenset(
     {
         "settings.json",
+        _AGY_SOURCE_CLI_DIR_FILENAME,
         "conversation_summaries.db",
         "conversation_summaries.db-wal",
         "conversation_summaries.db-shm",
@@ -1014,6 +1037,9 @@ def stage_isolated_agy_home(
     }
     copied_cli: list[str] = []
 
+    for cred_name in sorted(_AGY_ISOLATED_CREDENTIAL_FILES):
+        sync_isolated_credential_file_back(isolated_cli / cred_name, source_cli_dir / cred_name)
+
     for subdir in _AGY_ISOLATED_SHARED_DIRS:
         source_subdir = source_cli_dir / subdir
         with suppress(OSError):
@@ -1048,6 +1074,7 @@ def stage_isolated_agy_home(
         if copied:
             copied_cli.append(allow_file)
 
+    _write_source_dir_pointer(isolated_cli / _AGY_SOURCE_CLI_DIR_FILENAME, source_cli_dir)
     _sync_isolated_json_settings(
         source_cli_dir / "settings.json",
         isolated_cli / "settings.json",
@@ -1076,9 +1103,14 @@ def stage_isolated_pi_dir(
     isolated_pi.mkdir(mode=0o700, parents=True, exist_ok=True)
     resolved_source = source_pi_dir.expanduser().resolve()
 
-    expected_names: set[str] = {"settings.json", _AGY_COPIED_MANIFEST_FILENAME}
+    expected_names: set[str] = {
+        "settings.json",
+        _PI_SOURCE_DIR_FILENAME,
+        _AGY_COPIED_MANIFEST_FILENAME,
+    }
     copied_names: list[str] = []
     if resolved_source.is_dir() and resolved_source != isolated_pi:
+        sync_isolated_credential_file_back(isolated_pi / "auth.json", resolved_source / "auth.json")
         for allow_file in sorted(_PI_ISOLATED_ALLOW_FILES):
             source_file = resolved_source / allow_file
             if not (source_file.is_file() or source_file.is_symlink()):
@@ -1101,6 +1133,7 @@ def stage_isolated_pi_dir(
                 continue
             if copied:
                 copied_names.append(allow_file)
+        _write_source_dir_pointer(isolated_pi / _PI_SOURCE_DIR_FILENAME, resolved_source)
         _sync_isolated_json_settings(
             resolved_source / "settings.json",
             isolated_pi / "settings.json",
@@ -1121,10 +1154,87 @@ def stage_isolated_pi_dir(
     return isolated_pi
 
 
+def sync_isolated_credential_file_back(isolated_file: Path, source_file: Path) -> bool:
+    """Atomically write back an OAuth credential file replaced via CLI `tmp + rename` (or Windows copy).
+
+    When a native CLI refreshes OAuth tokens inside an isolated whitelist directory, atomic
+    `write(tmp) + rename` breaks any file-level symlink (and Windows 1314 fallbacks mutate a copy).
+    Syncing any newer valid regular file back to `source_file` under an exclusive lock preserves
+    refreshed OAuth tokens before re-linking or tearing down the isolated directory.
+    """
+    if is_link_or_junction(isolated_file) or not isolated_file.is_file():
+        return False
+    try:
+        iso_stat = isolated_file.stat()
+        new_bytes = isolated_file.read_bytes()
+    except OSError:
+        return False
+    if not new_bytes.strip():
+        return False
+    if isolated_file.suffix == ".json" or "oauth-token" in isolated_file.name:
+        try:
+            parsed = json.loads(new_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return False
+        if not isinstance(parsed, dict) or not parsed:
+            return False
+
+    source_parent = source_file.parent
+    source_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = source_parent / ".forersi-cred-sync.lock"
+    with suppress(OSError), exclusive_file_lock(lock_path):
+        if source_file.is_file() and not is_link_or_junction(source_file):
+            try:
+                src_stat = source_file.stat()
+                src_bytes = source_file.read_bytes()
+            except OSError:
+                return False
+            if new_bytes == src_bytes or iso_stat.st_mtime_ns <= src_stat.st_mtime_ns:
+                return False
+        write_private_bytes(source_file, new_bytes)
+        return True
+    return False
+
+
+def read_isolated_agy_source_cli_dir(cli_dir: Path) -> Path | None:
+    """Return the canonical real `antigravity-cli` source directory recorded inside `cli_dir`, if any."""
+    return _read_source_dir_pointer(cli_dir / _AGY_SOURCE_CLI_DIR_FILENAME)
+
+
+def sync_isolated_agy_credentials(isolated_home: Path) -> None:
+    """Write back any refreshed Antigravity OAuth token files from `isolated_home` to its source profile."""
+    isolated_cli = isolated_home / ".gemini" / "antigravity-cli"
+    source_cli = read_isolated_agy_source_cli_dir(isolated_cli)
+    if source_cli is None or source_cli == isolated_cli.resolve():
+        return
+    for cred_name in sorted(_AGY_ISOLATED_CREDENTIAL_FILES):
+        sync_isolated_credential_file_back(isolated_cli / cred_name, source_cli / cred_name)
+
+
+def sync_isolated_pi_credentials(isolated_pi_dir: Path) -> None:
+    """Write back any refreshed Pi `auth.json` from `isolated_pi_dir` to its source profile."""
+    source_pi = _read_source_dir_pointer(isolated_pi_dir / _PI_SOURCE_DIR_FILENAME)
+    if source_pi is None or source_pi == isolated_pi_dir.resolve():
+        return
+    sync_isolated_credential_file_back(isolated_pi_dir / "auth.json", source_pi / "auth.json")
+
+
+def sync_isolated_codex_credentials(isolated_codex_home: Path) -> None:
+    """Write back any refreshed Codex `auth.json` from `isolated_codex_home` to its source profile."""
+    source_codex = _read_source_dir_pointer(isolated_codex_home / _CODEX_SOURCE_HOME_FILENAME)
+    if source_codex is None or source_codex == isolated_codex_home.resolve():
+        return
+    sync_isolated_credential_file_back(
+        isolated_codex_home / "auth.json",
+        source_codex / "auth.json",
+    )
+
+
 def remove_isolated_agy_home(isolated_home: Path) -> None:
-    """Safely tear down `isolated_home` by unlinking direct symlinks/junctions before removing dirs."""
+    """Sync refreshed OAuth credentials back, then safely unlink and remove `isolated_home`."""
     if not isolated_home.exists() and not is_link_or_junction(isolated_home):
         return
+    sync_isolated_agy_credentials(isolated_home)
     gem_dir = isolated_home / ".gemini"
     cli_dir = gem_dir / "antigravity-cli"
     cfg_dir = gem_dir / "config"
@@ -1937,6 +2047,29 @@ def _sync_isolated_codex_config_toml(
         or dest_config.read_text(encoding="utf-8", errors="replace") != merged_text
     ):
         write_private_text(dest_config, merged_text)
+
+
+def _write_source_dir_pointer(pointer_path: Path, source_dir: Path) -> None:
+    """Persist the canonical `source_dir` path inside an isolated directory for auth & sync back."""
+    expected = str(source_dir.expanduser().resolve()) + "\n"
+    with suppress(OSError):
+        if (
+            not pointer_path.is_file()
+            or pointer_path.is_symlink()
+            or pointer_path.read_text(encoding="utf-8", errors="replace") != expected
+        ):
+            write_private_text(pointer_path, expected)
+
+
+def _read_source_dir_pointer(pointer_path: Path) -> Path | None:
+    """Read the canonical source directory from `pointer_path`, returning `None` if absent."""
+    if not pointer_path.is_file() or is_link_or_junction(pointer_path):
+        return None
+    with suppress(OSError, UnicodeError):
+        raw = pointer_path.read_text(encoding="utf-8", errors="replace").strip()
+        if raw:
+            return Path(raw).expanduser().resolve()
+    return None
 
 
 def _sync_isolated_json_settings(

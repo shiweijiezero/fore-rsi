@@ -2446,4 +2446,3 @@ def _default_entry_agent_effort(
         if supported is not None and "low" not in supported:
             return base_default
     return "low"
-
