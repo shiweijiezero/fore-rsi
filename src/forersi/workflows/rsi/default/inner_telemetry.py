@@ -10,6 +10,7 @@ Checker context sanitization from `RsiDefaultWorkflow` (`workflow.py`) and the s
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sqlite3
@@ -189,27 +190,16 @@ _NON_CRASH_STOP_REASON_TOKENS: tuple[str, ...] = (
 )
 
 
-def recover_first_lap_switch_on_inner_fault(
+def _recover_first_lap_switch_on_disk(
     workflow: RsiDefaultWorkflow,
     inner_dir: Path | None,
     wake_reasons: Sequence[str],
-) -> str | None:
-    """Detect or atomically stage `<1ms` `.workflow-switch` rollback when a first-lap overlay fails.
-
-    Called by `run_supervision_subflow` right after `SLEEP_MONITOR_INNER` wakes. Handles two
-    first-lap failure cases without stalling the inner session or mistaking quota/manual pauses
-    for crashes:
-      1. Inner host already rolled back or rejected `<inner>/runtime/active_workflow.json`:
-         clears stale `first_lap_hypothesis` and returns a concise diagnostic note for `Supervisor`.
-      2. Inner `runtime/workflow.json` recorded a real crash (`state == "failed"`, never a
-         recoverable `stopped` quota/budget/operator pause) during first lap (`0` settled nodes on
-         the switched overlay) while `active_workflow.json` still points to the suspect overlay:
-         marks `active_workflow.json` `rolled_back` with `fallback_dir` and unlinks any stale
-         `.workflow-switch` file so inner `resume` restores the stable baseline atomically via
-         `WorkflowOverlayController.restore_active_overlay()` without dual-write conflicts.
-    """
+    *,
+    hyp: FirstLapHypothesis | None,
+) -> tuple[str | None, bool]:
+    """Perform off-loop disk inspection and rollback staging without mutating workflow checkpoint."""
     if inner_dir is None or not inner_dir.is_dir():
-        return None
+        return None, False
     runtime_dir = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME
     active_wf_path = runtime_dir / ACTIVE_WORKFLOW_STATE_NAME
     active_payload: dict[str, Any] = {}
@@ -220,7 +210,6 @@ def recover_first_lap_switch_on_inner_fault(
                 active_payload = parsed
 
     status = str(active_payload.get("status") or "").strip().lower()
-    hyp = workflow.checkpoint.first_lap_hypothesis
     bare_reasons = [
         r.split("] ", 1)[-1] if r.startswith("[") and "] " in r else r for r in wake_reasons
     ]
@@ -237,17 +226,14 @@ def recover_first_lap_switch_on_inner_fault(
             or "base workflow"
         )
         err_excerpt = " ".join(str(active_payload.get("error") or "").split())[:260]
-        if hyp is not None:
-            workflow.checkpoint.first_lap_hypothesis = None
-            workflow.save_checkpoint()
         return (
             f"Inner `.workflow-switch` candidate `{failed_dir}` was automatically {status or 'rolled_back'} "
             f"to `{fallback_dir}` without stalling the inner session"
             + (f" ({err_excerpt})." if err_excerpt else ".")
-        )
+        ), (hyp is not None)
 
     if hyp is None or has_settled_node_on_active_overlay(inner_dir, hyp):
-        return None
+        return None, False
 
     inner_record: Mapping[str, Any] | None = None
     with suppress(OSError, ValueError, KeyError, TypeError):
@@ -262,17 +248,17 @@ def recover_first_lap_switch_on_inner_fault(
                 if isinstance(raw_wf, Mapping):
                     inner_record = raw_wf
     if not isinstance(inner_record, Mapping):
-        return None
+        return None, False
     inner_state = str(inner_record.get("state") or "").strip().lower()
     stop_reason_low = str(inner_record.get("stop_reason") or "").strip().lower()
     if inner_state != WorkflowState.FAILED.value:
-        return None
+        return None, False
     if any(token in stop_reason_low for token in _NON_CRASH_STOP_REASON_TOKENS):
-        return None
+        return None, False
 
     active_dir = str(active_payload.get("workflow_dir") or "").strip()
     if active_dir and active_dir != hyp.switched_workflow_dir.strip():
-        return None
+        return None, False
 
     fallback_target = _resolve_stable_fallback_workflow_dir(
         workflow,
@@ -280,7 +266,7 @@ def recover_first_lap_switch_on_inner_fault(
         suspect_dir=hyp.switched_workflow_dir,
     )
     if fallback_target is None:
-        return None
+        return None, False
 
     runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Inner is already stopped in `failed` state: persist `rolled_back` in `active_workflow.json`
@@ -303,8 +289,6 @@ def recover_first_lap_switch_on_inner_fault(
         switched_at_elapsed_seconds=float(active_payload.get("switched_at_elapsed_seconds") or 0.0),
         snapshot_portable=False,
     )
-    workflow.checkpoint.first_lap_hypothesis = None
-    workflow.save_checkpoint()
     logger.warning(
         "Outer L2 auto-rolled back first-lap `.workflow-switch` {} -> {} after inner state=failed ({})",
         hyp.switched_workflow_dir,
@@ -315,7 +299,32 @@ def recover_first_lap_switch_on_inner_fault(
         f"First-lap inner crash confirmed (`state=failed`, 0 settled nodes on "
         f"`{hyp.switched_workflow_dir}`); marked `active_workflow.json` `rolled_back` to stable "
         f"`{fallback_target}` for clean resume."
+    ), True
+
+
+async def recover_first_lap_switch_on_inner_fault(
+    workflow: RsiDefaultWorkflow,
+    inner_dir: Path | None,
+    wake_reasons: Sequence[str],
+) -> str | None:
+    """Detect or atomically stage `<1ms` `.workflow-switch` rollback when a first-lap overlay fails.
+
+    Called by `run_supervision_subflow` right after `SLEEP_MONITOR_INNER` wakes. Offloads pure disk
+    inspection and rollback file writes to `asyncio.to_thread`, while keeping `workflow.checkpoint`
+    mutations and `save_checkpoint()` strictly on the workflow event-loop thread.
+    """
+    hyp = workflow.checkpoint.first_lap_hypothesis
+    notice, should_clear_hyp = await asyncio.to_thread(
+        _recover_first_lap_switch_on_disk,
+        workflow,
+        inner_dir,
+        tuple(wake_reasons),
+        hyp=hyp,
     )
+    if should_clear_hyp and workflow.checkpoint.first_lap_hypothesis == hyp:
+        workflow.checkpoint.first_lap_hypothesis = None
+        workflow.save_checkpoint()
+    return notice
 
 
 def _collect_retired_workspace_dirs(workflow: RsiDefaultWorkflow) -> set[Path]:
@@ -458,27 +467,34 @@ def revert_inner_workflow_if_active(
             )
         else:
             switch_path.unlink(missing_ok=True)
+            active_status = str(active_payload.get("status") or "").strip().lower()
+            revoked_snapshot_dir: Path | None = None
+            fallback_snapshot_dir: Path | None = None
+            revoked_class_name = ""
+            if active_status == "active":
+                raw_snap = str(active_payload.get("snapshot_dir") or "").strip()
+                if raw_snap:
+                    revoked_snapshot_dir = Path(raw_snap)
+                revoked_class_name = str(active_payload.get("class_name") or "")
+                raw_prev_wf = str(active_payload.get("previous_workflow_dir") or "").strip()
+                raw_prev_snap = str(active_payload.get("previous_snapshot_dir") or "").strip()
+                if raw_prev_wf and raw_prev_snap:
+                    with suppress(OSError):
+                        if Path(raw_prev_wf).expanduser().resolve() == fallback_target.resolve():
+                            fallback_snapshot_dir = Path(raw_prev_snap)
+            elif active_status in ("rolled_back", "rejected"):
+                raw_fb_snap = str(active_payload.get("fallback_snapshot_dir") or "").strip()
+                if raw_fb_snap:
+                    revoked_snapshot_dir = Path(raw_fb_snap)
             write_active_workflow_state(
                 target_dir,
                 host_workflow_spec=str(active_payload.get("host_workflow_spec") or "task-default"),
                 status="rolled_back",
                 workflow_dir=retired_dir,
-                snapshot_dir=(
-                    Path(raw_snap)
-                    if (raw_snap := str(active_payload.get("snapshot_dir") or "").strip())
-                    else None
-                ),
-                class_name=str(active_payload.get("class_name") or ""),
+                snapshot_dir=revoked_snapshot_dir,
+                class_name=revoked_class_name,
                 fallback_dir=fallback_target,
-                fallback_snapshot_dir=(
-                    Path(raw_prev_snap)
-                    if (
-                        raw_prev_snap := str(
-                            active_payload.get("previous_snapshot_dir") or ""
-                        ).strip()
-                    )
-                    else None
-                ),
+                fallback_snapshot_dir=fallback_snapshot_dir,
                 previous_dir=fallback_target,
                 error=clean_reason,
                 switched_at_elapsed_seconds=float(
@@ -1058,12 +1074,22 @@ def compute_first_lap_slot_summary(
     on_active = 0
     on_legacy = 0
     if inner_dir is not None and inner_dir.is_dir():
+        switch_adopted = False
         active_wf_file = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME / ACTIVE_WORKFLOW_STATE_NAME
         if active_wf_file.is_file():
             with suppress(OSError, json.JSONDecodeError):
                 raw_aw = json.loads(active_wf_file.read_text(encoding="utf-8"))
-                if isinstance(raw_aw, dict) and raw_aw.get("workflow_dir"):
-                    active_dir = str(raw_aw["workflow_dir"]).strip() or active_dir
+                if isinstance(raw_aw, dict):
+                    eff_dir = effective_active_workflow_dir(raw_aw)
+                    if eff_dir is not None:
+                        if not active_dir:
+                            active_dir = str(eff_dir)
+                            switch_adopted = True
+                        elif matches_workflow_source(
+                            str(eff_dir),
+                            normalize_workflow_source_targets(active_dir),
+                        ):
+                            switch_adopted = True
         items_by_id = {}
         db_file = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
         if db_file.is_file():
@@ -1085,7 +1111,10 @@ def compute_first_lap_slot_summary(
                             continue
                         item_ids = entry.get("item_ids") or []
                         if not item_ids:
-                            on_active += 1
+                            if switch_adopted:
+                                on_active += 1
+                            else:
+                                on_legacy += 1
                             continue
                         item = items_by_id.get(str(item_ids[0]))
                         if item is not None and matches_workflow_source(

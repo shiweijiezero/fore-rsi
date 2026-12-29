@@ -558,8 +558,7 @@ async def run_supervision_subflow(
             woken_inner_dir = resolve_active_inner_dir(workflow)
             last_reviewed_kicks = read_inner_kick_counts(woken_inner_dir)
             wake_reasons = macro_reasons
-            rollback_notice = await asyncio.to_thread(
-                recover_first_lap_switch_on_inner_fault,
+            rollback_notice = await recover_first_lap_switch_on_inner_fault(
                 workflow,
                 woken_inner_dir,
                 wake_reasons,

@@ -319,16 +319,17 @@ def write_latest_rsi_review_ledger(
 def _collect_rolled_back_overlay_dirs(workflow: RsiDefaultWorkflow) -> set[Path]:
     """Return candidate workflow directories whose latest inner state ended in `rolled_back` or `rejected`.
 
-    Replays `history.jsonl` chronologically per managed inner session (clearing active membership
-    on rollback) and then overlays that inner session's `active_workflow.json` final state
-    (including `fallback_dir` when rolled back or rejected) and `workflow.json` `workflow_spec`.
+    Replays `history.jsonl` chronologically per managed inner session tracking a single current
+    active overlay per inner session, then overlays that inner session's `active_workflow.json`
+    final state (including `fallback_dir` when rolled back or rejected) and `workflow.json`
+    `workflow_spec`.
     """
     rolled_back: set[Path] = set()
     active_dirs: set[Path] = set()
     for inner_dir in find_managed_inner_directories(workflow.session_directory):
         runtime_dir = inner_dir / WorkflowConfig.RUNTIME_DIR_NAME
         inner_rolled_back: set[Path] = set()
-        inner_active: set[Path] = set()
+        inner_current_active: Path | None = None
         last_history_action: dict[Path, str] = {}
 
         history_path = runtime_dir / "workflow_archive" / "history.jsonl"
@@ -344,21 +345,31 @@ def _collect_rolled_back_overlay_dirs(workflow: RsiDefaultWorkflow) -> set[Path]
                         with suppress(OSError):
                             prev_resolved = Path(prev_raw).expanduser().resolve()
                             inner_rolled_back.add(prev_resolved)
-                            inner_active.discard(prev_resolved)
+                            if inner_current_active == prev_resolved:
+                                inner_current_active = None
                             last_history_action[prev_resolved] = "rollback"
                     if next_raw:
                         resolved_fb = resolve_local_workflow_spec_dir(next_raw)
                         if resolved_fb is not None:
                             fb_path = resolved_fb.resolve()
                             inner_rolled_back.discard(fb_path)
-                            inner_active.add(fb_path)
+                            inner_current_active = fb_path
                             last_history_action[fb_path] = "rollback_fallback"
+                        else:
+                            inner_current_active = None
                 elif action in ("hot_switch", "resume_reload") and next_raw:
-                    with suppress(OSError):
-                        next_resolved = Path(next_raw).expanduser().resolve()
+                    resolved_next = resolve_local_workflow_spec_dir(next_raw)
+                    if resolved_next is not None:
+                        next_resolved = resolved_next.resolve()
                         inner_rolled_back.discard(next_resolved)
-                        inner_active.add(next_resolved)
+                        inner_current_active = next_resolved
                         last_history_action[next_resolved] = action
+                    else:
+                        with suppress(OSError):
+                            next_resolved = Path(next_raw).expanduser().resolve()
+                            inner_rolled_back.discard(next_resolved)
+                            inner_current_active = next_resolved
+                            last_history_action[next_resolved] = action
 
         rec_spec_dir: Path | None = None
         rec_path = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
@@ -379,9 +390,10 @@ def _collect_rolled_back_overlay_dirs(workflow: RsiDefaultWorkflow) -> set[Path]
                 if isinstance(payload, Mapping):
                     status = str(payload.get("status") or "").strip().lower()
                     eff_dir = effective_active_workflow_dir(payload)
-                    if status == "active" and eff_dir is not None:
-                        inner_rolled_back.discard(eff_dir)
-                        inner_active.add(eff_dir)
+                    if status == "active":
+                        inner_current_active = eff_dir
+                        if eff_dir is not None:
+                            inner_rolled_back.discard(eff_dir)
                     elif status in ("rolled_back", "rejected"):
                         wf_raw = str(payload.get("workflow_dir") or "").strip()
                         failed_dir: Path | None = None
@@ -393,18 +405,24 @@ def _collect_rolled_back_overlay_dirs(workflow: RsiDefaultWorkflow) -> set[Path]
                             and rec_spec_dir == failed_dir
                             and last_history_action.get(failed_dir) == "resume_reload"
                         )
-                        if failed_dir is not None and not reloaded_after_rollback:
-                            inner_rolled_back.add(failed_dir)
-                            inner_active.discard(failed_dir)
-                        if eff_dir is not None and eff_dir != failed_dir:
-                            inner_rolled_back.discard(eff_dir)
-                            inner_active.add(eff_dir)
+                        if reloaded_after_rollback and failed_dir is not None:
+                            inner_rolled_back.discard(failed_dir)
+                            inner_current_active = failed_dir
+                        else:
+                            if failed_dir is not None:
+                                inner_rolled_back.add(failed_dir)
+                            if eff_dir is not None and eff_dir != failed_dir:
+                                inner_rolled_back.discard(eff_dir)
+                                inner_current_active = eff_dir
+                            else:
+                                inner_current_active = None
         elif rec_spec_dir is not None:
             inner_rolled_back.discard(rec_spec_dir)
-            inner_active.add(rec_spec_dir)
+            inner_current_active = rec_spec_dir
 
         rolled_back |= inner_rolled_back
-        active_dirs |= inner_active
+        if inner_current_active is not None:
+            active_dirs.add(inner_current_active)
     return rolled_back - active_dirs
 
 

@@ -455,8 +455,7 @@ class WorkflowRunner:
         process = psutil.Process()
         self.host_process = process
         stop_request = self.record_path.with_name(f".stop-{process.pid}")
-        if os.name == "nt":
-            stop_request.unlink(missing_ok=True)
+        stop_request.unlink(missing_ok=True)
 
         # Stage: drop resume/stop requests addressed to an earlier host before publishing this
         # host's identity, so a request written after publication is never discarded.
@@ -483,7 +482,7 @@ class WorkflowRunner:
             final_state, swallow = self.workflow._run_settlement.resolve_exception_state(
                 self.workflow,
                 error,
-                stop_marker_exists=os.name == "nt" and stop_request.is_file(),
+                stop_marker_exists=stop_request.is_file(),
             )
             # Invariant: never recreate `runtime/workflow.json` if the session directory was deleted
             # or superseded by another host while this process was shutting down.
@@ -497,7 +496,7 @@ class WorkflowRunner:
             final_state = self.workflow._run_settlement.apply_before_persistence(
                 self.workflow,
                 fallback_outcome=outcome,
-                stop_marker_exists=os.name == "nt" and stop_request.is_file(),
+                stop_marker_exists=stop_request.is_file(),
             )
             if not self.workflow.storage_abandoned and self.record_path.is_file():
                 record_proc = None if self.workflow.standby else process
@@ -512,8 +511,7 @@ class WorkflowRunner:
                 with suppress(OSError, ValueError):
                     self.workflow.flush_usage(force=True)
             self.host_process = None
-            if os.name == "nt":
-                stop_request.unlink(missing_ok=True)
+            stop_request.unlink(missing_ok=True)
 
     # ------------------------------------------------------------------
     # Canonical session directory, process identity, and read-only queries
@@ -1473,7 +1471,7 @@ class WorkflowRunner:
             read runtime/workflow.json (missing -> return None)
                 --> already terminal & no standby_pid --> return recorded state
                 --> match live host process by (pid, created_at)
-                    +-- live process found --> terminate (or write `.stop-<pid>` on Windows)
+                    +-- live process found --> write `.stop-<pid>` & terminate on POSIX
                                            --> poll until process exits
                                            +-- STOP_TIMEOUT elapsed --> kill descendants, then the host
                 --> re-read runtime/workflow.json --> verify clean terminal state --> return final_state
@@ -1565,16 +1563,15 @@ class WorkflowRunner:
 
         stop_markers: list[Path] = []
         try:
-            if os.name == "nt":
-                for pid, _ in targets:
-                    stop_marker = record_path.with_name(f".stop-{pid}")
-                    try:
-                        write_private_text(stop_marker, "stop\n")
-                        stop_markers.append(stop_marker)
-                    except OSError as error:
-                        if not best_effort:
-                            raise
-                        logger.warning("Failed to write stop marker {}: {}", stop_marker, error)
+            for pid, _ in targets:
+                stop_marker = record_path.with_name(f".stop-{pid}")
+                try:
+                    write_private_text(stop_marker, "stop\n")
+                    stop_markers.append(stop_marker)
+                except OSError as error:
+                    if not best_effort:
+                        raise
+                    logger.warning("Failed to write stop marker {}: {}", stop_marker, error)
 
             for pid, created_at in targets:
                 try:
@@ -1872,7 +1869,7 @@ class WorkflowRunner:
         workflow_cancel_sent = False
 
         def stop_marker_exists() -> bool:
-            return os.name == "nt" and stop_request.is_file()
+            return stop_request.is_file()
 
         def cancel_workflow_once() -> None:
             nonlocal workflow_cancel_sent

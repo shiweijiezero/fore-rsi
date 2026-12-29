@@ -1121,9 +1121,11 @@ def _verify_candidate_inner_adoption_on_disk(
     primary_runtime = primary_inner / WorkflowConfig.RUNTIME_DIR_NAME
     pending_switch = primary_runtime / WORKFLOW_SWITCH_REQUEST_NAME
     if pending_switch.is_file():
-        pending_req = parse_workflow_switch_request(
-            pending_switch.read_text(encoding="utf-8", errors="replace")
-        )
+        pending_req = None
+        with suppress(OSError):
+            pending_req = parse_workflow_switch_request(
+                pending_switch.read_text(encoding="utf-8", errors="replace")
+            )
         if (
             pending_req is not None
             and pending_req.action == "deploy"
@@ -1220,8 +1222,8 @@ def _verify_candidate_inner_adoption_on_disk(
 
     if not (primary_runtime / WorkflowConfig.SESSION_RECORD_NAME).is_file():
         return
-    active_ok, _ = _active_workflow_adopted(primary_runtime)
-    if not active_ok and not _workflow_record_adopted(primary_runtime):
+    active_ok, rolled_back = _active_workflow_adopted(primary_runtime)
+    if rolled_back or (not active_ok and not _workflow_record_adopted(primary_runtime)):
         active_wf_path = primary_runtime / ACTIVE_WORKFLOW_STATE_NAME
         raise ToolError(
             f"Candidate `#{candidate_id}` has not been adopted as active in `{active_wf_path}` "

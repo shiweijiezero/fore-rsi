@@ -12,6 +12,7 @@ validation/graduation handoff live in `candidate_overlay.py`.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hashlib
 import json
 import sqlite3
@@ -176,6 +177,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self.knowledge_live_sidecar = AttachedKnowledgeLiveSidecar(self)
         self._knowledge_sidecar_task: asyncio.Task[None] | None = None
         self._lead_subflow_active: bool = False
+        self._running_loop: asyncio.AbstractEventLoop | None = None
 
     def _has_persisted_outer_knowledge_sidecar_state(self) -> bool:
         """Return `True` when `<outer>/subworkflows/sidecar-knowledge-live/` holds prior work or pending review."""
@@ -242,6 +244,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             --> `run_supervision_subflow`
             --> [finally]: latch primary exit + drain spawned sidecars uncancelled
         """
+        self._running_loop = asyncio.get_running_loop()
         self.lead_subflow_concluded = False
         if self.checkpoint.managed_inner_sessions:
             await self.refresh_combined_budget_usage_async(force=True)
@@ -956,19 +959,19 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             write_upstream_graduation_handoff(self)
         return removed
 
-    def record_upstream_graduation_note(
+    def _stage_upstream_graduation_note_on_loop(
         self,
         note: str,
         *,
-        source: str = "sidecar-watchdog",
-        review_number: int | None = None,
-        inspected_paths: Sequence[str] = (),
-    ) -> Path:
-        """Persist outer Watchdog graduation notes in `RsiCheckpoint` and project `upstream_graduation.md`."""
+        source: str,
+        review_number: int | None,
+        inspected_paths: Sequence[str],
+    ) -> tuple[Path, str]:
+        """Persist a deduplicated outer Watchdog graduation note on the event-loop thread."""
         cleaned = note.strip()
         handoff_path = (self.shared_directory / "upstream_graduation.md").resolve()
         if not cleaned:
-            return handoff_path
+            return handoff_path, ""
         norm_note = " ".join(cleaned.split())
         existing_notes = {
             " ".join(str(entry.get("note") or "").split())
@@ -980,22 +983,115 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 "timestamp": datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ"),
                 "source": source,
                 "note": cleaned,
-                "inspected_paths": [str(p).strip() for p in list(inspected_paths)[:6] if str(p).strip()],
+                "inspected_paths": [
+                    str(p).strip() for p in list(inspected_paths)[:6] if str(p).strip()
+                ],
             }
             if review_number is not None:
                 entry["review_number"] = int(review_number)
             self.checkpoint.watchdog_graduation_notes.append(entry)
             self.save_checkpoint()
+        return handoff_path, cleaned
+
+    def _notify_upstream_graduation_note_on_loop(
+        self,
+        handoff_path: Path,
+        cleaned: str,
+        source: str,
+    ) -> None:
+        """Emit the Coordinator graduation intent notice strictly on the event-loop thread."""
+        if not cleaned or self.shutting_down:
+            return
+        norm_note = " ".join(cleaned.split())
+        digest = hashlib.sha256(norm_note.encode("utf-8")).hexdigest()[:12]
+        self.emit_coordinator_event(
+            kind="intent_notice",
+            source=source,
+            summary=f"Recorded upstream graduation note in `{handoff_path}`: {cleaned}",
+            coalesce_key=f"upstream_graduation:{digest}",
+            relay_to_team=False,
+        )
+
+    async def record_upstream_graduation_note_async(
+        self,
+        note: str,
+        *,
+        source: str = "sidecar-watchdog",
+        review_number: int | None = None,
+        inspected_paths: Sequence[str] = (),
+    ) -> Path:
+        """Persist Watchdog graduation note on the event loop and project `upstream_graduation.md` off-loop."""
+        handoff_path, cleaned = self._stage_upstream_graduation_note_on_loop(
+            note,
+            source=source,
+            review_number=review_number,
+            inspected_paths=inspected_paths,
+        )
+        if not cleaned:
+            return handoff_path
+        handoff_path = await asyncio.to_thread(write_upstream_graduation_handoff, self)
+        self._notify_upstream_graduation_note_on_loop(handoff_path, cleaned, source=source)
+        return handoff_path
+
+    def record_upstream_graduation_note(
+        self,
+        note: str,
+        *,
+        source: str = "sidecar-watchdog",
+        review_number: int | None = None,
+        inspected_paths: Sequence[str] = (),
+    ) -> Path:
+        """Persist outer Watchdog graduation notes in `RsiCheckpoint` and project `upstream_graduation.md`.
+
+        Marshals checkpoint writes and Coordinator wakeups onto the workflow event loop if invoked
+        from a worker thread (`asyncio.to_thread`).
+        """
+        current_loop: asyncio.AbstractEventLoop | None = None
+        with suppress(RuntimeError):
+            current_loop = asyncio.get_running_loop()
+        target_loop = self._running_loop
+        if current_loop is None and target_loop is not None and not target_loop.is_closed():
+            stage_fut: concurrent.futures.Future[tuple[Path, str]] = concurrent.futures.Future()
+
+            def _run_stage() -> None:
+                if stage_fut.cancelled():
+                    return
+                try:
+                    stage_fut.set_result(
+                        self._stage_upstream_graduation_note_on_loop(
+                            note,
+                            source=source,
+                            review_number=review_number,
+                            inspected_paths=inspected_paths,
+                        )
+                    )
+                except BaseException as exc:
+                    stage_fut.set_exception(exc)
+
+            target_loop.call_soon_threadsafe(_run_stage)
+            handoff_path, cleaned = stage_fut.result(timeout=15.0)
+            if not cleaned:
+                return handoff_path
+            handoff_path = write_upstream_graduation_handoff(self)
+            if not target_loop.is_closed():
+                target_loop.call_soon_threadsafe(
+                    self._notify_upstream_graduation_note_on_loop,
+                    handoff_path,
+                    cleaned,
+                    source,
+                )
+            return handoff_path
+
+        handoff_path, cleaned = self._stage_upstream_graduation_note_on_loop(
+            note,
+            source=source,
+            review_number=review_number,
+            inspected_paths=inspected_paths,
+        )
+        if not cleaned:
+            return handoff_path
         handoff_path = write_upstream_graduation_handoff(self)
-        if not self.shutting_down:
-            digest = hashlib.sha256(norm_note.encode("utf-8")).hexdigest()[:12]
-            self.emit_coordinator_event(
-                kind="intent_notice",
-                source=source,
-                summary=f"Recorded upstream graduation note in `{handoff_path}`: {cleaned}",
-                coalesce_key=f"upstream_graduation:{digest}",
-                relay_to_team=False,
-            )
+        self._notify_upstream_graduation_note_on_loop(handoff_path, cleaned, source=source)
         return handoff_path
 
     def write_upstream_graduation_handoff(self) -> Path:

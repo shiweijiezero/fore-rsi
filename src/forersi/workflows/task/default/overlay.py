@@ -810,13 +810,22 @@ class WorkflowOverlayController:
                         )
                         next_overlay = None
 
-        # Stage 2: Atomically commit stack, pin, blacklist, active overlay, and asset updates.
+        # Stage 2: Re-read live `self.active_overlay` after `await`, then atomically commit updates.
+        current_active = self.active_overlay
+
+        def _matches_revoked_live(cand: WorkflowOverlay | None) -> bool:
+            if cand is None:
+                return False
+            if resolved_revoked is None:
+                return cand is current_active or cand is prior_overlay
+            return cand.source_dir == resolved_revoked or cand.package_dir == resolved_revoked
+
         revoked_overlays: list[WorkflowOverlay] = []
-        if _matches_revoked(prior_overlay) and prior_overlay is not None:
-            revoked_overlays.append(prior_overlay)
+        if _matches_revoked_live(current_active) and current_active is not None:
+            revoked_overlays.append(current_active)
         kept_fallback: list[WorkflowOverlay] = []
         for stacked in self._fallback_stack:
-            if _matches_revoked(stacked):
+            if _matches_revoked_live(stacked):
                 revoked_overlays.append(stacked)
             elif stacked is reused_stacked:
                 continue
@@ -826,7 +835,7 @@ class WorkflowOverlayController:
 
         unpinned_node_ids: list[str] = []
         for nid, pinned in list(self.node_overlays.items()):
-            if _matches_revoked(pinned):
+            if _matches_revoked_live(pinned):
                 if pinned is not None:
                     revoked_overlays.append(pinned)
                 self.node_overlays.pop(nid, None)
@@ -837,11 +846,11 @@ class WorkflowOverlayController:
 
         replaced_overlays: list[WorkflowOverlay] = []
         if (
-            prior_overlay is not None
-            and prior_overlay is not next_overlay
-            and prior_overlay not in revoked_overlays
+            current_active is not None
+            and current_active is not next_overlay
+            and current_active not in revoked_overlays
         ):
-            replaced_overlays.append(prior_overlay)
+            replaced_overlays.append(current_active)
 
         self.active_overlay = next_overlay
         self._generation += 1
@@ -849,11 +858,11 @@ class WorkflowOverlayController:
 
         revoked_source = (
             resolved_revoked
-            or (prior_overlay.source_dir if prior_overlay is not None else resolved_fallback)
+            or (current_active.source_dir if current_active is not None else resolved_fallback)
         )
         revoked_snapshot = (
-            prior_overlay.package_dir
-            if prior_overlay is not None and _matches_revoked(prior_overlay)
+            current_active.package_dir
+            if current_active is not None and _matches_revoked_live(current_active)
             else (revoked_overlays[0].package_dir if revoked_overlays else None)
         )
         host_spec = self.host_workflow_spec_value()
@@ -890,7 +899,7 @@ class WorkflowOverlayController:
                 status="rolled_back",
                 workflow_dir=revoked_source,
                 snapshot_dir=revoked_snapshot,
-                class_name=(prior_overlay.workflow_cls.__name__ if prior_overlay else ""),
+                class_name=(current_active.workflow_cls.__name__ if current_active else ""),
                 fallback_dir=fallback_target,
                 fallback_snapshot_dir=fallback_snapshot,
                 error=rollback_reason,
