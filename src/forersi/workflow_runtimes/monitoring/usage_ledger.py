@@ -100,6 +100,23 @@ class SessionUsageLedger:
         self._last_usage_written_at: float = 0.0
         self._last_portable_snapshot_at: float | None = None
         self._portable_snapshot_task: asyncio.Task[None] | None = None
+        self._shutdown_portable_snapshot_done: bool = False
+        self._shutdown_usage_flushed: bool = False
+
+    def reset_shutdown_state(self) -> None:
+        """Clear run-scoped shutdown snapshot and usage flush latches at the start of a run."""
+        self._shutdown_portable_snapshot_done = False
+        self._shutdown_usage_flushed = False
+
+    @property
+    def has_completed_shutdown_snapshot(self) -> bool:
+        """Return `True` once post-member-close portable harness snapshotting succeeded this shutdown."""
+        return self._shutdown_portable_snapshot_done
+
+    @property
+    def has_completed_shutdown_usage_flush(self) -> bool:
+        """Return `True` once authoritative post-member-close usage was persisted this shutdown."""
+        return self._shutdown_usage_flushed
 
     # ── Read-only queries ─────────────────────────────────────────────────────
 
@@ -162,7 +179,8 @@ class SessionUsageLedger:
             self._by_node_usage = dict(summary.by_node)
             self._member_usage_watermarks = dict(summary.member_watermarks)
         self.cached_usage_summary = summary
-        self._ingest_member_cache_samples(summary.members)
+        if not workflow.shutting_down:
+            self._ingest_member_cache_samples(summary.members)
         return summary
 
     def ensure_node_usage_loaded(self) -> None:
@@ -517,6 +535,8 @@ class SessionUsageLedger:
         member runtimes have closed so relocated or resumed sessions retain complete transcripts.
         """
         workflow = self._workflow
+        if self._shutdown_portable_snapshot_done:
+            return
         in_flight = self._portable_snapshot_task
         if in_flight is not None and not in_flight.done():
             try:
@@ -535,6 +555,8 @@ class SessionUsageLedger:
                 workflow.session_directory,
             )
             self._last_portable_snapshot_at = time.monotonic()
+            if workflow.shutting_down:
+                self._shutdown_portable_snapshot_done = True
         except (OSError, sqlite3.Error) as exc:
             logger.warning(
                 "Final portable harness snapshot failed for {}: {}",
@@ -554,12 +576,23 @@ class SessionUsageLedger:
         workflow = self._workflow
         if workflow.storage_abandoned:
             return SessionUsageSummary()
+        if (
+            workflow.shutting_down
+            and self._shutdown_usage_flushed
+            and active_seconds is None
+            and items is None
+            and self.cached_usage_summary is not None
+        ):
+            return self.cached_usage_summary
         force_flush = force or workflow.shutting_down
         now = time.monotonic()
         if (
-            force_flush
-            or self._last_portable_snapshot_at is None
-            or (now - self._last_portable_snapshot_at) >= 5.0
+            not self._shutdown_portable_snapshot_done
+            and (
+                force_flush
+                or self._last_portable_snapshot_at is None
+                or (now - self._last_portable_snapshot_at) >= 5.0
+            )
         ):
             with suppress(OSError):
                 # Break import cycle with session_snapshots -> agent_runtimes.
@@ -569,6 +602,8 @@ class SessionUsageLedger:
 
                 snapshot_portable_harness_storage(workflow.session_directory)
                 self._last_portable_snapshot_at = time.monotonic()
+                if workflow.shutting_down:
+                    self._shutdown_portable_snapshot_done = True
         if (
             not force_flush
             and active_seconds is None
@@ -581,6 +616,8 @@ class SessionUsageLedger:
         if not summary.is_empty:
             save_session_usage(workflow.session_directory, summary)
             self._last_usage_written_at = time.monotonic()
+        if workflow.shutting_down:
+            self._shutdown_usage_flushed = True
         return summary
 
     def refresh_from_subworkflow_usage(self) -> None:
@@ -630,9 +667,12 @@ class SessionUsageLedger:
 
         now_mono = time.monotonic()
         recently_snapshotted = (
-            not workflow.shutting_down
-            and self._last_portable_snapshot_at is not None
-            and (now_mono - self._last_portable_snapshot_at) < 5.0
+            self._shutdown_portable_snapshot_done
+            or (
+                not workflow.shutting_down
+                and self._last_portable_snapshot_at is not None
+                and (now_mono - self._last_portable_snapshot_at) < 5.0
+            )
         )
         should_snapshot_harnesses = not recently_snapshotted and (
             has_final_outcome
@@ -704,16 +744,22 @@ class SessionUsageLedger:
         self.cached_usage_summary = merged_summary
         if snapshotted_harnesses:
             self._last_portable_snapshot_at = time.monotonic()
+            if workflow.shutting_down:
+                self._shutdown_portable_snapshot_done = True
         if not workflow.storage_abandoned and not merged_summary.is_empty:
             try:
                 save_session_usage(workflow.session_directory, merged_summary)
                 self._last_usage_written_at = time.monotonic()
+                if workflow.shutting_down:
+                    self._shutdown_usage_flushed = True
             except OSError as error:
                 logger.warning(
                     "Could not persist session usage summary for {}: {}",
                     workflow.session_directory,
                     error,
                 )
+        elif workflow.shutting_down and not workflow.storage_abandoned:
+            self._shutdown_usage_flushed = True
         return merged_summary
 
     # ── Internal helpers ──────────────────────────────────────────────────────

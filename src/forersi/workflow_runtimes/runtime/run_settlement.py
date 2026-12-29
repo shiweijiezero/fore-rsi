@@ -85,6 +85,7 @@ class RunSettlement:
         task = asyncio.current_task()
         entry_cancelling = task.cancelling() if task is not None else 0
         workflow.pausing_on_shutdown = False
+        workflow.usage_ledger.reset_shutdown_state()
         return task, entry_cancelling
 
     def is_pausing(
@@ -434,7 +435,9 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
             if not workflow.standby and not workflow.storage_abandoned:
                 await workflow.usage_ledger.drain_and_snapshot_portable_storage()
                 try:
-                    await workflow.refresh_member_tool_calls(include_saved=True)
+                    await workflow.refresh_member_tool_calls(
+                        include_saved=not workflow.saved_tool_calls_warmed
+                    )
                     workflow.publish_agent_states(
                         paused_all=final_paused,
                         completed_all=not final_paused,

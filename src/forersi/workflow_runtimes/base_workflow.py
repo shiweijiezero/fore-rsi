@@ -11,6 +11,7 @@ import json
 import math
 import os
 import sqlite3
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -1116,6 +1117,8 @@ class BaseWorkflow(ABC):
         usage: SessionUsageSummary | None = None,
         knowledge_store: KnowledgeStore | None = None,
         write_brief: bool = True,
+        render_charts: bool = True,
+        chart_abort_event: threading.Event | None = None,
     ) -> None:
         """Render `<session>/report.md` (and optional `frontier_brief.md`) via the default report publisher."""
         from forersi.reporting.task_report import write_task_report
@@ -1127,6 +1130,8 @@ class BaseWorkflow(ABC):
             usage=usage,
             knowledge_store=knowledge_store,
             write_brief=write_brief,
+            render_charts=render_charts,
+            chart_abort_event=chart_abort_event,
         )
 
     @classmethod
@@ -2172,6 +2177,11 @@ class BaseWorkflow(ABC):
                     if wg and ag and isinstance(raw_tc, int) and not isinstance(raw_tc, bool):
                         seeded[f"{wg}/{ag}"] = max(0, int(raw_tc))
         return seeded
+
+    @property
+    def saved_tool_calls_warmed(self) -> bool:
+        """Return `True` once historical saved-member tool-call counts have been warmed from disk."""
+        return self._saved_tool_calls_warmed
 
     async def refresh_member_tool_calls(
         self,
