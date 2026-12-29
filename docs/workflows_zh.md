@@ -199,7 +199,7 @@ super().__init__(
 - `self.workflow_runtime_directory`：工作流内部断点文件，位于 `<session>/runtime/workflow/`。
 - `self.shared_cache`：跨会话复用的仓库镜像（`SharedCache.repos_dir`）、论文全文缓存（`SharedCache.literature_dir`）、权重与编译缓存（统计单场会话的一手文献覆盖度时按 `<cache-dir>/{repos,literature}/<session>/` 会话命名空间隔离）。运行 `forersi delete` 只删除会话目录与隔离工作目录，保留 `self.shared_cache`。
 
-默认情况下，各角色终端在 ForeRSI 状态目录下的独立 `self.agent_working_directory` 中启动，避免外层仓库的 `AGENTS.md` 或 `CLAUDE.md` 混入任务上下文；宿主启动目录仍保留在 `self.working_directory` 中用于相对路径解析与代码副本检出。只有当工作流本身就是为了直接维护启动目录所在仓库并继承其规则时（例如 `forersi-maintain`），才在 `BaseWorkflow` 子类上声明 `binds_launch_repository_cwd = True`。为保护四个 CLI 后端的提示词 KV 缓存，已建立的活跃或恢复对话会冻结磁盘上的系统提示词前缀（`forersi-role.md`、`.agents/skills.json` 与 `.instructions.md`）以及 `--add-dir` 目录列表，后续引导变更通过排队用户消息一次性送达，并在全新首轮或干净重置前同步最新 `system_prompt`。
+默认情况下，各角色终端在 ForeRSI 状态目录下的独立 `self.agent_working_directory` 中启动，避免外层仓库的 `AGENTS.md` 或 `CLAUDE.md` 混入任务上下文；宿主启动目录仍保留在 `self.working_directory` 中用于相对路径解析与代码副本检出。只有当工作流本身就是为了直接维护启动目录所在仓库并继承其规则时（例如 `forersi-maintain`），才在 `BaseWorkflow` 子类上声明 `binds_launch_repository_cwd = True`。为保护四个 CLI 后端的提示词 KV 缓存，已建立的活跃或恢复对话会冻结磁盘上的系统提示词前缀（`agy` 为 `forersi-role.md` 与 `.agents/skills.json`，`codex`、`claude` 与 `pi` 为 `.instructions.md`），并避免因可访问目录变化重启在途对话（其中 `agy` 还会通过 `.add-dirs.json` 跨恢复持久冻结 `--add-dir` 目录列表，而 `pi` 没有 `--add-dir` 参数）。后续引导变更通过排队用户消息一次性送达，并在全新首轮或干净重置前同步最新 `system_prompt`。
 
 跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮提示词里传文件路径，不要把整段聊天记录塞进另一个角色的上下文。回环 MCP 工具、`delegate_subagent` 与 Pi 原生工具钩子会自动将超过 16 KB 的超长输出折叠为头部、关键诊断行与尾部摘要，并将完整原始输出写入 `<session>/runtime/tool_outputs/`（自动按 128 个文件或 64 MB 上限滚动回收）；Codex、Claude Code 与 Antigravity 则由回环 MCP 折叠配合各自原生 CLI 的终端输出限长。
 
@@ -271,7 +271,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 ### 绑定技能、知识包与晋级发布钩子
 
-你可以在任意 `BaseWorkflow` 子类上声明默认技能与只读知识包，或在命令行传入 `--skill` 与 `--knowledge`。位于 `knowledge/` 与 `local/knowledge/` 下的知识包由 `index.md` 与九小节认知文章 `<category>/<slug>.md` 组成，代码坐标（`code_refs.md`）、多文件实现、15 秒探针与本地私有叠加文件均放在同名 `<category>/<slug>/` 目录下（见[知识库说明](../knowledge/README_zh.md)）。在运行期整理、跨场提纯与外部调研三种模式下，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片，全程在私有 `staging_knowledge/` 目录编写并向 `knowledge-1` 与 `checker-1` 终端统一注入任务 Python（`FORERSI_PROBE_PYTHON`）、`PYTHONPATH` 与 `LD_LIBRARY_PATH`，支持整批或逐卡 `approved_cards` 盲审，通过后由 `mirror_knowledge_tree()` 原子发布，避免在跑角色读到未审草稿。ForeRSI 将已挂载知识包连同本地叠加文件快照至 `<session>/runtime/knowledge/`，与运行期 `<session>/knowledge/`（逻辑遮蔽同名 `<category>/<slug>.md` 已挂载旧卡）分开存放：
+你可以在任意 `BaseWorkflow` 子类上声明默认技能与只读知识包，或在命令行传入 `--skill` 与 `--knowledge`。位于 `knowledge/` 与 `local/knowledge/` 下的知识包由 `index.md` 与九小节认知文章 `<category>/<slug>.md` 组成，代码坐标（`code_refs.md`）、多文件实现、15 秒探针与本地私有叠加文件均放在同名 `<category>/<slug>/` 目录下（见[知识库说明](../knowledge/README_zh.md)）。在运行期整理、跨场提纯与外部调研三种模式下，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片，在私有 `staging_knowledge/` 目录连同预注入的任务探针环境完成编写，并在整批或逐卡盲审通过后原子发布，避免在跑角色读到未审草稿（机制细节见 [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md)）。ForeRSI 将已挂载知识包连同本地叠加文件快照至 `<session>/runtime/knowledge/`，与运行期 `<session>/knowledge/`（逻辑遮蔽同名 `<category>/<slug>.md` 已挂载旧卡）分开存放：
 
 | 扩展能力 | 类属性或可覆盖钩子 | 运行期行为 |
 | --- | --- | --- |

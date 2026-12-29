@@ -27,7 +27,7 @@ Depending on the task goal, `forersi-maintain` runs in three modes:
 
 ## Inputs and outputs
 
-- Inputs: Maintenance or review goal from `--task` or Coordinator chat, target repository root, optional read-only `--reference` sessions (automatically granting read access to sibling managed inner sessions of referenced `rsi-default` runs for L2 -> L3 graduation), and an explicit remote-PR authorization flag (off by default).
+- Inputs: Maintenance or review goal from `--task` or Coordinator chat, target repository root, optional read-only `--reference` sessions (automatically granting read access to sibling managed inner sessions of referenced `rsi-default` runs for L2-to-L3 graduation), and an explicit remote-PR authorization flag (off by default).
 - Candidate worktrees and slice plans: Isolated Git worktrees under `workspaces/` tracked in `explorations/lineage.sqlite3`, paired with `shared/codebase_hotspots.md` (`< 4 KB` cross-language symbol map refreshed across worktree creation, promotion, and retirement) and per-cycle slice plans under `runtime/workflow/`.
 - Blind reviews and reports: Maintainer audit reports and Watchdog oversight reviews under `watchdog/`, two-pass `Checker` verdicts stored on `ExplorationPool` records, clean-boundary slice handoff briefings, resident Coordinator pre-closeout verification, and `report.md`.
 
