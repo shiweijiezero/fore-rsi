@@ -35,9 +35,9 @@ from forersi.reporting import (
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.evaluation.ladder import (
     AUTO_EVAL_AGENT_NAME,
-    DETERMINISTIC_EVAL_LOG_RELPATH,
     DeterministicEvalContract,
     DeterministicEvalResult,
+    failed_evaluation_measurements,
 )
 from forersi.workflow_runtimes.evaluation.metrics import (
     ComparisonKey,
@@ -530,26 +530,18 @@ def write_candidate_crash_report(
     """Synthesize a structured `experiment_report.json` when a candidate crashes without one.
 
     Purpose: ensure crashed candidates still settle cleanly through standard report publication
-        with `status="failed"` rows, ancestor references, and the deterministic log path.
+        with `status="failed"` rows, ancestor references, and a snapshot of the evaluation log.
     Caller: `DeterministicEvalScheduler._run_unit_group_wave`, `execute_inline_fast_screen`
         (via `asyncio.to_thread`).
     Output and side effects: atomically writes `<item_dir>/experiment_report.json` with `0o600`
         permissions.
     Failure invariants: pure file write; leaves pool state untouched until report publication runs.
     """
-    failed_rows = [
-        ExperimentMetricResult(
-            condition=t.condition,
-            metric=t.metric,
-            unit=t.unit,
-            direction=t.direction,
-            status="failed",
-            value=None,
-            evidence=DETERMINISTIC_EVAL_LOG_RELPATH,
-            parents=list(ancestor_baselines.get((t.condition, t.metric, t.unit), ())),
-        )
-        for t in item.target_metrics
-    ]
+    failed_rows = failed_evaluation_measurements(
+        item_directory=item_dir,
+        target_metrics=item.target_metrics,
+        ancestor_baselines=ancestor_baselines,
+    )
     submission = ExperimentReportSubmission(
         exploration_id=item.exploration_id or "",
         experiment_commands=[result.executed_command] if result.executed_command else [],

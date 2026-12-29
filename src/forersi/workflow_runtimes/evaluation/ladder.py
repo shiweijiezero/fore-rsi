@@ -30,7 +30,9 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal, Self
+from uuid import uuid4
 
+from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
 from forersi.utils.paths import write_private_text
@@ -66,6 +68,7 @@ __all__ = [
     "WaveCandidateDescriptor",
     "cleanup_orphan_eval_tmp_dirs",
     "execute_deterministic_evaluation",
+    "failed_evaluation_measurements",
     "order_wave_candidates_by_affinity",
     "rebase_readonly_manifest_dict",
     "relock_shared_readonly_paths",
@@ -1632,7 +1635,7 @@ async def execute_deterministic_evaluation(
     artifacts_dir = (item_directory / "artifacts").resolve()
     report_json_path = (item_directory / EXPERIMENT_REPORT_FILENAME).resolve()
     milestones_path = (item_directory / contract.milestone_file).resolve()
-    log_path = (item_directory / DETERMINISTIC_EVAL_LOG_RELPATH).resolve()
+    log_path = item_directory.resolve() / DETERMINISTIC_EVAL_LOG_RELPATH
     run_tmp_dir = (runtime_directory / "eval_tmp" / f"eval-{exploration_id}").resolve()
 
     resolved_rung = contract.resolve_rung(evaluation_mode)
@@ -1668,8 +1671,8 @@ async def execute_deterministic_evaluation(
     if reattach_pid is None:
 
         def _prepare_dirs() -> None:
-            artifacts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # Create artifacts/ and replace the live log without truncating archived hard links.
+            write_private_text(log_path, "")
             milestones_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             shutil.rmtree(run_tmp_dir, ignore_errors=True)
             run_tmp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1679,7 +1682,7 @@ async def execute_deterministic_evaluation(
 
         await asyncio.to_thread(_prepare_dirs)
         env["TMPDIR"] = env["TMP"] = env["TEMP"] = str(run_tmp_dir)
-        with log_path.open("wb") as log_handle:
+        with log_path.open("ab") as log_handle:
             try:
                 proc = await asyncio.create_subprocess_shell(
                     rendered_cmd,
@@ -2076,6 +2079,31 @@ async def execute_deterministic_evaluation(
         or bool(matched_infra_line)
     )
     return _outcome("infra_fault" if is_infra else "candidate_crashed", failure_summary)
+
+
+def failed_evaluation_measurements(
+    *,
+    item_directory: Path,
+    target_metrics: Sequence[MetricTarget],
+    ancestor_baselines: Mapping[tuple[str, str, str], tuple[ParentMetricValue, ...]],
+) -> list[ExperimentMetricResult]:
+    """Share one log snapshot across the unfinished targets of a crash or early stop."""
+    if not target_metrics:
+        return []
+    evidence = _snapshot_failure_log(item_directory)
+    return [
+        ExperimentMetricResult(
+            condition=t.condition,
+            metric=t.metric,
+            unit=t.unit,
+            direction=t.direction,
+            status="failed",
+            value=None,
+            evidence=evidence,
+            parents=list(ancestor_baselines.get((t.condition, t.metric, t.unit), ())),
+        )
+        for t in target_metrics
+    ]
 
 
 # ------------------------------------------------------------------
@@ -3129,6 +3157,33 @@ def _normalize_raw_measurement_dict(
     return row
 
 
+def _snapshot_failure_log(item_directory: Path) -> str:
+    """Keep the finished log accessible after the next launch replaces its live name."""
+    relative_log = Path(DETERMINISTIC_EVAL_LOG_RELPATH)
+    log = item_directory / relative_log
+    partial: Path | None = None
+    try:
+        if not stat.S_ISREG(log.lstat().st_mode) or not log.resolve().is_relative_to(
+            item_directory.resolve()
+        ):
+            raise OSError("Expected a regular evaluation log inside the item directory")
+        snapshot = log.with_name(f"{log.stem}.failed-{uuid4().hex[:12]}{log.suffix}")
+        try:
+            snapshot.hardlink_to(log)
+        except OSError:
+            # Some network and removable filesystems do not support hard links.
+            with log.open("rb") as source, snapshot.open("xb") as target:
+                partial = snapshot
+                shutil.copyfileobj(source, target)
+        return relative_log.with_name(snapshot.name).as_posix()
+    except OSError as exc:
+        if partial is not None:
+            with suppress(OSError):
+                partial.unlink(missing_ok=True)
+        logger.warning("Cannot preserve evaluation log {}: {}", log, exc)
+        return "Evaluation log unavailable. See the failure summary in this report."
+
+
 def _write_early_stopped_report(
     *,
     report_json_path: Path,
@@ -3143,21 +3198,18 @@ def _write_early_stopped_report(
 ) -> str | None:
     measurements = list(completed_milestones.values())
     seen = set(completed_milestones.keys())
+    pending = []
     for t in target_metrics:
         if (t.condition, t.metric) not in seen:
             seen.add((t.condition, t.metric))
-            measurements.append(
-                ExperimentMetricResult(
-                    condition=t.condition,
-                    metric=t.metric,
-                    unit=t.unit,
-                    direction=t.direction,
-                    status="failed",
-                    value=None,
-                    evidence=DETERMINISTIC_EVAL_LOG_RELPATH,
-                    parents=list(ancestor_baselines.get((t.condition, t.metric, t.unit), ())),
-                )
-            )
+            pending.append(t)
+    measurements.extend(
+        failed_evaluation_measurements(
+            item_directory=report_json_path.parent,
+            target_metrics=pending,
+            ancestor_baselines=ancestor_baselines,
+        )
+    )
     try:
         validated = ExperimentReportSubmission.model_validate(
             {
