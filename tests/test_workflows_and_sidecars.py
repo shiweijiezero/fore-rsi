@@ -27,7 +27,11 @@ from forersi.ui.tui.work_progress.panels.node_tabs import clean_inline_record_ma
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes import WorkflowRunner
-from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
+from forersi.workflow_runtimes.evaluation.report import (
+    ExperimentMetricResult,
+    ExperimentReportSubmission,
+    MetricTarget,
+)
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
@@ -53,13 +57,16 @@ from forersi.workflows.rsi.default.tools import (
     validate_candidate_workflow_directory,
 )
 from forersi.workflows.sidecar.watchdog.checkpoint import SidecarWatchdogCheckpoint
+from forersi.workflows.task.default.state_machine import ExplorerSlot, ExplorerStep
 
 from .conftest import ForersiSandbox, write_cli_launcher
+from .test_reporting_and_ui import seed_measured_pool
 from .test_stores_and_git_lineage import build_sample_submission, init_git_repo
 
 __all__ = [
     "test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap",
     "test_reference_frontier_adoption_and_sidecar_knowledge_curation",
+    "test_report_invalidation_across_stages",
     "test_task_default_full_lifecycle_with_attached_checker_and_watchdog",
 ]
 
@@ -714,6 +721,93 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         ).read_text(encoding="utf-8")
         assert "LOC: 45L" in brief_text and "LOC: 420L" in brief_text
         assert "## Reference Nodes" in brief_text and "#1" in brief_text
+
+
+async def test_report_invalidation_across_stages(isolated_forersi_sandbox: ForersiSandbox) -> None:
+    """Check live rankings and checkpoint recovery after Checker and Watchdog invalidations."""
+    session = seed_measured_pool(isolated_forersi_sandbox).workspace
+    workflow = forersi.TaskDefaultWorkflow(
+        WorkflowConfig(workflow_name="task-default"),
+        session,
+        cache_directory=isolated_forersi_sandbox.cache_dir,
+    )
+    workflow.task.publish_task(build_sample_submission("Measure throughput."))
+    pool = workflow.exploration_pool
+    full = pool.get("1").measurements[0].model_copy(update={"value": 160.0})
+    screen = full.model_copy(update={"status": "reference"})
+    report = ExperimentReportSubmission(
+        exploration_id="3",
+        experiment_summary="Throughput",
+        resources_released=True,
+        measurements=[screen],
+    )
+    screen_json = report.model_dump_json(exclude_defaults=True)
+    full_json = report.model_copy(update={"measurements": [full]}).model_dump_json()
+    current = pool.item_file("3", "experiment_report.json")
+    # Force a collision at stage 1, then damage or duplicate the later archives.
+    previous = current.with_name("experiment_report.stage-1-30s.json")
+    write_private_text(previous, full_json)
+    for _ in range(4):
+        write_private_text(current, screen_json)
+        pool.update("3", measurements=[screen], experiment_duration_seconds=30)
+        pool.update("3", reset_experiment="advance")
+
+    preserved = {
+        current.with_name("experiment_report.stage-1-90s.json"): screen_json,
+        current.with_name("experiment_report.stage-2-30s.json"): "{",
+        current.with_name("experiment_report.stage-3-30s.json"): screen_json,
+        current.with_name("experiment_report.stage-3-30s-2.json"): screen_json,
+        current.with_name("experiment_report.stage-4-30s.json"): full_json,
+    }
+    for path, text in preserved.items():
+        write_private_text(path, text)
+
+    write_private_text(current, full_json)
+    pool.update("3", measurements=[full], status="pending_confirmation")
+    workflow.explorers.slots = [
+        ExplorerSlot(slot_index=0, state=ExplorerStep.BLIND_CHECK, active_item_id="3")
+    ]
+    workflow.save_checkpoint()
+    assert pool.comparison_catalog()[0]["best_value"] == 160
+    pool.invalidate_measurements("3", "Incomplete run", retire=True, checker_name="checker")
+    workflow.restore_saved_state()
+    assert workflow.explorers.slots[0].state == ExplorerStep.SELECT_DIRECTION
+    assert workflow.explorers.slots[0].active_item_id is None
+    assert pool.comparison_catalog()[0]["best_value"] == 148
+    assert previous.read_bytes() == full_json.encode()
+    for path, text in preserved.items():
+        assert path.read_bytes() == text.encode()
+    archive = current.with_name("experiment_report.stage-1-30s-2.json")
+    for path in (current, archive):
+        row = ExperimentReportSubmission.model_validate_json(path.read_bytes()).measurements[0]
+        assert row.status == "failed" and row.value is None
+
+    broken = pool.item_file("1", "experiment_report.json")
+    write_private_text(broken, "[]")
+    repaired = await workflow.execute_watchdog_pool_repair(
+        invalidate_node_ids=["1"], demote_mature_node_ids=[], role_quotas={}, reason="Truncated"
+    )
+    assert repaired["invalidated"] == ["1"]
+    assert broken.read_bytes() == b"[]"
+    reopened = ExplorationPool(session, read_only=True)
+    for eid, names in (("1", ["experiment_report.json"]), ("3", ["stage-2", "stage-3", "stage-4"])):
+        item = reopened.get(eid)
+        assert item.status == "retired"
+        notes = reopened.exploration_record_path(eid).read_text(encoding="utf-8")
+        assert all(name in notes for name in names)
+        assert item.measurements[0].status == "failed"
+        assert all(
+            stage.measurements[0].status == "failed" for stage in item.prior_stage_evaluations
+        )
+    ranking = reopened.comparison_catalog()[0]
+    assert ranking["best_value"] == 100 and ranking["best_reference_value"] is None
+
+    # Reversing the invalidation restores the active report only.
+    archived = archive.read_bytes()
+    assert pool.restore_node_snapshot("3", status="mature", measurements=[full.model_dump()])
+    restored = ExperimentReportSubmission.model_validate_json(current.read_bytes())
+    assert restored.measurements == [full] and archive.read_bytes() == archived
+    assert pool.comparison_catalog()[0]["best_value"] == 160
 
 
 def test_reference_frontier_adoption_and_sidecar_knowledge_curation(

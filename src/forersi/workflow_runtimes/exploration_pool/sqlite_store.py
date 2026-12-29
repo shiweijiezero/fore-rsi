@@ -23,7 +23,7 @@ from typing import NamedTuple
 from pydantic import ValidationError
 
 from forersi.sessions.location import rebase_workspace_path_string
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import write_private_bytes, write_private_text
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentMetricResult,
@@ -881,33 +881,77 @@ def downgrade_measurements_to_failed(
 
 def sync_report_json_measurements(
     directory: Path,
-    new_measurements: Sequence[ExperimentMetricResult],
-    new_prior_evals: Sequence[StageEvaluationRecord],
+    before_item: ExplorationItem,
+    after_item: ExplorationItem,
     *,
     active_changed: bool,
     prior_changed: bool,
     undo: ExitStack,
-) -> None:
-    """Synchronize downgraded `measurements` into `experiment_report.json` and `stage-*.json` files."""
+) -> str:
+    """Sync unambiguous reports and flag stale copies without blocking SQLite invalidation."""
+    warnings: list[str] = []
 
-    def rewrite_json_file(json_path: Path, rows: Sequence[ExperimentMetricResult]) -> None:
-        if not json_path.is_file():
+    def rewrite_report(
+        paths: list[Path],
+        rows: list[ExperimentMetricResult],
+        original: list[ExperimentMetricResult] | None = None,
+    ) -> None:
+        if not paths:
             return
-        with suppress(OSError, ValueError):
-            before_json = json_path.read_text(encoding="utf-8")
-            parsed = json.loads(before_json)
-            if isinstance(parsed, dict):
-                parsed["measurements"] = [metric.model_dump(mode="json") for metric in rows]
-                after_json = json.dumps(parsed, indent=2, ensure_ascii=False) + "\n"
-                if after_json != before_json:
-                    write_private_text(json_path, after_json)
-                    undo.callback(write_private_text, json_path, before_json)
+        # A collision suffix alone cannot identify the original stage. Check every candidate.
+        matches = []
+        try:
+            for path in paths:
+                if original is None and not path.exists():
+                    return
+                require_record_file(path)
+                content = path.read_bytes()
+                payload = json.loads(content)
+                raw_rows = payload.get("measurements") if isinstance(payload, dict) else None
+                if not isinstance(raw_rows, list):
+                    raise ValueError("Expected a report object with a measurements list")
+                if original is not None:
+                    stored = [ExperimentMetricResult.model_validate(row) for row in raw_rows]
+                    if stored != original:
+                        continue
+                matches.append((path, content, payload))
+            if len(matches) != 1:
+                names = ", ".join(path.name for path in paths)
+                warnings.append(
+                    f"Expected one matching archive, found {len(matches)} among {names}."
+                )
+                return
+            path, content, payload = matches[0]
+            payload["measurements"] = [metric.model_dump(mode="json") for metric in rows]
+            write_private_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+            undo.callback(write_private_bytes, path, content)
+        except (OSError, ValueError, RecursionError) as error:
+            warnings.append(f"Cannot sync `{path.name}` ({type(error).__name__}).")
 
     if active_changed:
-        rewrite_json_file(directory / EXPERIMENT_REPORT_FILENAME, new_measurements)
+        rewrite_report([directory / EXPERIMENT_REPORT_FILENAME], after_item.measurements)
     if prior_changed:
-        for stage_record in new_prior_evals:
-            for stage_file in sorted(
-                directory.glob(f"experiment_report.stage-{stage_record.stage}-*.json")
+        archives: dict[str, list[Path]] = {}
+        try:
+            for path in directory.iterdir():
+                if path.name.startswith("experiment_report.stage-") and path.suffix == ".json":
+                    base, _, suffix = path.stem.rpartition("-")
+                    stem = base if suffix.isdecimal() else path.stem
+                    archives.setdefault(stem, []).append(path)
+        except OSError as error:
+            warnings.append(f"Cannot list stage reports ({type(error).__name__}).")
+        else:
+            for before, after in zip(
+                before_item.prior_stage_evaluations, after_item.prior_stage_evaluations, strict=True
             ):
-                rewrite_json_file(stage_file, stage_record.measurements)
+                if before.measurements != after.measurements:
+                    rewrite_report(
+                        archives.get(before.report_stem, []),
+                        after.measurements,
+                        before.measurements,
+                    )
+    if not warnings:
+        return ""
+    return "Report sync incomplete. Use `lineage.sqlite3` for current measurements. " + " ".join(
+        warnings
+    )

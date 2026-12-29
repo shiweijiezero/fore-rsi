@@ -783,8 +783,7 @@ class ExplorationPool:
                 )
                 changes["prior_stage_evaluations"] = [*history, stage]
                 if has_report_files:
-                    tag = f"{stage.duration_seconds}s" if stage.duration_seconds else "exploratory"
-                    base_stem = f"experiment_report.stage-{stage.stage}-{tag}"
+                    base_stem = stage.report_stem
                     archive_stem = base_stem
                     collision_idx = 2
                     while (directory / f"{archive_stem}.json").exists() or (
@@ -1002,11 +1001,12 @@ class ExplorationPool:
         both `Checker` and `Watchdog` invalidation paths leave identical failed-trace lineage without
         leaking invalidated performance claims into `exploration_map.md` or `report.md`.
 
-        Write flow (atomic across SQLite and item files):
+        Write flow (SQLite and successful file edits roll back together):
             BEGIN IMMEDIATE --> rewrite matching `"valid"`/`"reference"` rows to `status="failed", value=None`
                 --> retire non-`#0` nodes when `retire=True` or when a `mature` node is left without valid metrics
                 --> archive & clear unverified claims when zero `"valid"`/`"reference"` rows remain
-                --> rewrite `experiment_report*.json` & sync `record.md`
+                --> sync current and changed stage reports, recording any stale copies as warnings
+                --> append note to `record.md`
                 --> COMMIT --> fire `on_update`
         """
         clean_reason = " ".join(reason.split()).strip()
@@ -1187,10 +1187,10 @@ class ExplorationPool:
             database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
 
             directory = self.item_directory(exploration_id, updated.name)
-            sync_report_json_measurements(
+            report_warning = sync_report_json_measurements(
                 directory,
-                new_measurements,
-                new_prior_evals,
+                item,
+                updated,
                 active_changed=active_changed,
                 prior_changed=prior_changed,
                 undo=undo,
@@ -1217,6 +1217,8 @@ class ExplorationPool:
                 note_sections.append(
                     "Invalidated experiment results:\n" + "\n".join(archived_blocks)
                 )
+            if report_warning:
+                note_sections.append(report_warning)
             if all_usable_gone:
                 if orig_analysis:
                     note_sections.append(f"Original analysis: {orig_analysis}")
@@ -1243,6 +1245,8 @@ class ExplorationPool:
                 undo,
                 extra_entry="\n\n".join(note_sections),
             )
+        if report_warning:
+            logger.warning("#{}: {}", exploration_id, report_warning)
         became_reclaimable = (
             updated.status in SETTLED_EXPLORATION_STATUSES
             and not updated.cleanup_pending
@@ -1320,15 +1324,19 @@ class ExplorationPool:
             )
             database.execute(UPDATE_EXPLORATION_SQL, row_values(restored))
             directory = self.item_directory(exploration_id, restored.name)
-            sync_report_json_measurements(
+            report_warning = sync_report_json_measurements(
                 directory,
-                restored_measurements,
-                restored.prior_stage_evaluations,
+                item,
+                restored,
                 active_changed=True,
                 prior_changed=False,
                 undo=undo,
             )
+            if report_warning:
+                clean_reason += f"\n\n{report_warning}"
             sync_record_file(directory, item, restored, undo, extra_entry=clean_reason)
+        if report_warning:
+            logger.warning("#{}: {}", exploration_id, report_warning)
         return True
 
     def _settle_candidate_timing_and_spans(

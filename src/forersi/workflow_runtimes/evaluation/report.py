@@ -383,6 +383,12 @@ class StageEvaluationRecord(BaseModel):
     profile_paths: list[RequiredText] = Field(default_factory=list)
     measurements: list[ExperimentMetricResult] = Field(default_factory=list)
 
+    @property
+    def report_stem(self) -> str:
+        """Return the archive stem before any filename collision suffix."""
+        tag = f"{self.duration_seconds}s" if self.duration_seconds else "exploratory"
+        return f"experiment_report.stage-{self.stage}-{tag}"
+
     def effective_duration_seconds(self) -> int:
         """Return wall-clock seconds, falling back to `startup_load_seconds + active_eval_seconds`."""
         if self.duration_seconds > 0:
