@@ -34,7 +34,7 @@ Once running, outer `Supervisor` and outer `Watchdog` sleep at zero tokens until
 
 - Workflow friction is recorded in `<inner>/shared/upstream_graduation.md` or cross-seat structural stalls repeat.
 - An inner zero-evaluation burn or process-imbalance circuit breaker trips (inner spend or elapsed window reached with zero formal evaluations, excessive off-node spend share, or evaluation-hardware idle rate above 90%).
-- An active live-switch hypothesis reaches its verification horizon, or a full settled wave of at least 6 nodes (or `active_explorer_slots`) completes.
+- An active live-switch hypothesis reaches its verification horizon, or a full wave of at least `max(6, active_explorer_slots)` settled nodes completes.
 
 Every `watchdog_reflection_interval` supervision cycles (default 5, 0 to disable; synced across managed inner sessions), `Supervisor` runs a full-owner strategic reflection across primary bottlenecks, single-node gain magnitude, wave-over-wave turnaround acceleration, per-node cost efficiency, and combined supervision spend share.
 

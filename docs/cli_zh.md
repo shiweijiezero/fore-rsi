@@ -105,8 +105,8 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--workflow TARGET` | `rsi-default` | 启动 / 恢复 / 预检 | 内置工作流名、已安装插件名、本地目录、Python 脚本路径或 `module:ClassName` |
 | `--task PATH` / `NAME` | 无 | 启动 / 预检 | Markdown 任务文件路径或内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`） |
 | `--reference SESSION [...]` | 无 | 启动 / 预检 | 以只读方式挂载一个或多个历史会话名或目录，支持空格、逗号或重复传参（详见[用户指南](guide_zh.md#延续历史会话与跨机迁移)） |
-| `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按短名、分类相对路径或目录路径挂载可选 Agent Skill，依次检索 `local/skills/`、`<user_config_dir>/skills/` 与 `skills/`。支持展开父级目录、快照至 `<session>/runtime/skills/`（`resume` 时增量追加），在四后端隔离宿主机无关个人技能，且跳过盲审 `Checker` 与 `check` 走查（仅在 `--task` 提名字不会加载） |
-| `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按包名、`<pkg>/<category>` 切片或目录路径挂载只读知识包，依次检索 `local/knowledge/`、`knowledge/` 与 `<user_config_dir>/knowledge/`。校验九小节 `index.md` 目录树，合并 `local/knowledge/` 配套叠加文件至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且跳过盲审 `Checker` 与 `check` 走查（见[知识库说明](../knowledge/README_zh.md)） |
+| `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、短名或分类相对路径挂载可选 Agent Skill，按优先级依次检索显式路径、`local/skills/`、项目 `skills/`、`<user_config_dir>/skills/` 与随包内置 `skills/`。支持展开父级目录、快照至 `<session>/runtime/skills/`（`resume` 时增量追加），在四后端隔离宿主机无关个人技能，且跳过盲审 `Checker` 与 `check` 走查（仅在 `--task` 提名字不会加载） |
+| `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、包名或 `<pkg>/<category>` 切片挂载只读知识包，按优先级依次检索显式路径、`local/knowledge/`、项目 `knowledge/`、`<user_config_dir>/knowledge/` 与随包内置 `knowledge/`。校验九小节 `index.md` 目录树，合并 `local/knowledge/` 配套叠加文件至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且跳过盲审 `Checker` 与 `check` 走查（见[知识库说明](../knowledge/README_zh.md)） |
 | `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）限定当前会话启用的 OAuth 账号子集或绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定），支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（同时兼容 `antigravity` 全称） |
 | `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（`agy` OAuth/ADC 默认 `gemini-4-neon`） |
@@ -116,7 +116,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--auto-resume-on-quota-reset` | `False` | 启动 / 恢复 | 在服务商滚动额度重置到期后自动从断点续跑，并在宿主进程意外终止时自动拉起 |
 | `--pause-after-cost USD` | 无 | 启动 / 恢复 | 从本次启动或恢复起再累计花满 `USD` 美元后自动无损暂停复盘。在 `rsi-default` 上按内外层合并花费判定，对所有智能体不可见且不改总预算，配额自动续跑沿用原水位，触发或普通 `forersi resume` 后清零 |
 
-每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/oauth_profiles.json`，不改写宿主机全局 `active.json`。你可以传入启用账号列表（如 `codex:default,acct-99a1b2c3`），或单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代。在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则重新启用全部已保存账号并清空旧绑定：
+每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/oauth_profiles.json`，不改写宿主机全局 `active.json`。你可以传入启用账号列表（如 `codex:default,acct-99a1b2c3`），或单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代（其余席位继续共享其他已保存账号）。在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则重新启用全部已保存账号并清空旧绑定：
 
 ```bash
 forersi --session multi-acct --harness agy \
