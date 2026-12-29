@@ -56,6 +56,7 @@ from forersi.sessions.location import (
     resolve_archived_workflow_source,
     resolve_local_workflow_spec_dir,
 )
+from forersi.utils.paths import remove_directory_tree
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
@@ -1445,7 +1446,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             resolved = Path(self.workflow_package_dir).expanduser().resolve()
             if resolved.is_dir():
                 return resolved
-        if (local_dir := resolve_local_workflow_spec_dir(str(self.config.workflow_name))) is not None:
+        raw_cfg_spec = str(self.config.workflow_name).strip()
+        if (
+            raw_cfg_spec
+            and raw_cfg_spec != self.workflow_name
+            and (local_dir := resolve_local_workflow_spec_dir(raw_cfg_spec)) is not None
+        ):
             return local_dir.resolve()
         record_file = self.runtime_directory / WorkflowConfig.SESSION_RECORD_NAME
         if record_file.is_file():
@@ -1453,7 +1459,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 rec = json.loads(record_file.read_text(encoding="utf-8"))
                 if isinstance(rec, Mapping):
                     raw_spec = str(rec.get("workflow_spec") or "").strip()
-                    if raw_spec:
+                    if raw_spec and raw_spec != self.workflow_name:
                         rebased = rebase_session_internal_path(raw_spec, self.session_directory)
                         if (saved_dir := resolve_local_workflow_spec_dir(rebased)) is not None:
                             return saved_dir.resolve()
@@ -2614,8 +2620,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def restore_pinned_node_overlays(self) -> None:
         """Reconstruct `self.node_overlays` from `ExplorationItem.workflow_source` on resume."""
         current_source = self.active_workflow_source()
+        launch_dir = self.launch_workflow_package_dir()
         root_source = self.host_workflow_spec_value()
         root_sources = {root_source, str(self.config.workflow_name)}
+        if launch_dir is not None:
+            root_sources.add(str(launch_dir))
+            root_sources.add(str(launch_dir / "workflow.py"))
         cached_by_dir: dict[Path, WorkflowOverlay] = {}
         for item in self.exploration_pool.list():
             eid = item.exploration_id
@@ -2636,6 +2646,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     continue
                 src_path = archived
             resolved = src_path.resolve()
+            if launch_dir is not None and resolved == launch_dir:
+                self.node_overlays[eid] = None
+                continue
             if resolved not in cached_by_dir:
                 try:
                     cached_by_dir[resolved] = compile_workflow_overlay(self, resolved)
@@ -2934,8 +2947,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     fallback_dir=fallback_target,
                     error=tb,
                     switched_at_elapsed_seconds=switched_at,
-                    snapshot_portable=False,
+                    snapshot_portable=(self.active_overlay is not None),
                 )
+                if self.active_overlay is None:
+                    portable_active_dir = (
+                        self.runtime_directory / PORTABLE_ACTIVE_WORKFLOW_DIR_NAME
+                    )
+                    if portable_active_dir.exists():
+                        remove_directory_tree(portable_active_dir, ignore_errors=True)
         evict_dynamic_workflow_package(failed_overlay.workflow_cls, force=True)
 
     def invoke_overlay_hook(

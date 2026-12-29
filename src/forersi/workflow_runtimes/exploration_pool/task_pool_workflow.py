@@ -292,8 +292,9 @@ class TaskPoolWorkflow(BaseWorkflow):
         self._workspace_reclaim_task: asyncio.Task[None] | None = None
         self._operator_pause_file_sig: tuple[int, int, int] | None = None
         self._outer_operator_pause_cache: tuple[
-            Path | None, tuple[int, int, int] | None, float | None
+            Path | None, tuple[int, int, int] | None, tuple[int, float] | None
         ] = (None, None, None)
+        self._live_outer_pause_latch: tuple[Path, int, float] | None = None
         self._event_loop: asyncio.AbstractEventLoop | None = None
         with suppress(RuntimeError):
             self._event_loop = asyncio.get_running_loop()
@@ -1860,29 +1861,63 @@ class TaskPoolWorkflow(BaseWorkflow):
         self,
         outer_session_dir: Path | None,
     ) -> float | None:
-        """Stat-cached read of the authoritative outer session's `pause_at_cost_usd` watermark."""
+        """Read the authoritative outer session's active `pause_at_cost_usd` watermark safely.
+
+        Only mirrors the outer watermark while the outer session is actively `RUNNING` (and not
+        parked with `armed_for_next_resume=True`), or when this inner process already observed that
+        exact `(outer_dir, rev)` watermark while the outer session was `RUNNING` before an abrupt
+        mid-run outer crash (`INTERRUPTED`). Standalone `forersi resume --session <inner>` while
+        the outer session is stopped/standby never inherits a stale unconsumed outer watermark.
+        """
         if outer_session_dir is None:
             return None
         resolved_outer = outer_session_dir.resolve()
         sig = self._stat_operator_pause_file(resolved_outer)
-        cached_dir, cached_sig, cached_target = self._outer_operator_pause_cache
+        cached_dir, cached_sig, cached_entry = self._outer_operator_pause_cache
         if cached_dir == resolved_outer and cached_sig == sig:
-            return cached_target
-        target = (
-            read_operator_pause_state(resolved_outer).pause_at_cost_usd
-            if sig is not None
-            else None
-        )
-        self._outer_operator_pause_cache = (resolved_outer, sig, target)
-        return target
+            entry = cached_entry
+        else:
+            if sig is None:
+                entry = None
+            else:
+                state = read_operator_pause_state(resolved_outer)
+                entry = (
+                    (state.rev, state.pause_at_cost_usd)
+                    if state.pause_at_cost_usd is not None and not state.armed_for_next_resume
+                    else None
+                )
+            self._outer_operator_pause_cache = (resolved_outer, sig, entry)
+        if entry is None:
+            if (
+                self._live_outer_pause_latch is not None
+                and self._live_outer_pause_latch[0] == resolved_outer
+            ):
+                self._live_outer_pause_latch = None
+            return None
+
+        outer_rev, outer_target = entry
+        observed_state = WorkflowState.UNKNOWN
+        with suppress(OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            rec = WorkflowRunner.read_workflow_session(resolved_outer)
+            if isinstance(rec, Mapping):
+                observed_state = WorkflowState(str(rec.get("state") or WorkflowState.UNKNOWN.value))
+        if observed_state == WorkflowState.RUNNING:
+            self._live_outer_pause_latch = (resolved_outer, outer_rev, outer_target)
+            return outer_target
+        if (
+            observed_state == WorkflowState.INTERRUPTED
+            and self._live_outer_pause_latch == (resolved_outer, outer_rev, outer_target)
+        ):
+            return outer_target
+        return None
 
     def _resolve_effective_pause_target(
         self,
         coupled_snapshot: EffectiveSessionBudgetSnapshot | None = None,
     ) -> tuple[float | None, bool]:
-        """Return `(pause_target_usd, from_outer_watermark)` for local or coupled managed inner runs."""
-        if self.pause_at_cost_usd is not None:
-            return self.pause_at_cost_usd, False
+        """Return `(pause_target_usd, from_outer_watermark)` picking the tighter active ceiling."""
+        local_target = self.pause_at_cost_usd
+        outer_target: float | None = None
         if (
             coupled_snapshot is not None
             and coupled_snapshot.is_coupled
@@ -1892,8 +1927,14 @@ class TaskPoolWorkflow(BaseWorkflow):
             outer_target = self._read_coupled_outer_pause_at_cost(
                 coupled_snapshot.outer_session_directory
             )
-            if outer_target is not None:
+        if local_target is not None and outer_target is not None:
+            if outer_target < local_target:
                 return outer_target, True
+            return local_target, False
+        if outer_target is not None:
+            return outer_target, True
+        if local_target is not None:
+            return local_target, False
         return None, False
 
     def _sync_external_pause_at_cost(self, *, force: bool = False) -> None:
@@ -1936,7 +1977,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         coupled_snapshot: EffectiveSessionBudgetSnapshot | None = None,
     ) -> bool:
         """Trigger a clean lossless review pause once `current_cost_usd` reaches the active watermark."""
-        target, _ = self._resolve_effective_pause_target(coupled_snapshot)
+        target, from_outer = self._resolve_effective_pause_target(coupled_snapshot)
         if (
             target is None
             or self.shutting_down
@@ -1945,6 +1986,8 @@ class TaskPoolWorkflow(BaseWorkflow):
             or current_cost_usd < target
         ):
             return False
+        if from_outer:
+            self._live_outer_pause_latch = None
         self._trigger_spend_checkpoint_pause(current_cost_usd, target)
         return True
 

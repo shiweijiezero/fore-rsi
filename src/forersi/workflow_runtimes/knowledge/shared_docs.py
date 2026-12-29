@@ -525,7 +525,7 @@ def format_byte_size(num_bytes: int) -> str:
 
 
 _BOTTLENECK_SIGNAL_RE = re.compile(
-    r"(?:\b\d+(?:\.\d+)?\s*%|\bbottleneck\b|\bdominant\b|\bsink\b|\bshare\b|\bheadroom\b|瓶颈|占比|耗时)",
+    r"(?:(?<!\d)\d+(?:\.\d+)?\s*%|\bbottleneck\b|\bdominant\b|\bsink\b|\bshare\b|\bheadroom\b|瓶颈|占比|耗时)",
     flags=re.IGNORECASE,
 )
 _BOTTLENECK_SECTION_RE = re.compile(
@@ -533,11 +533,11 @@ _BOTTLENECK_SECTION_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _DEAD_END_SECTION_RE = re.compile(
-    r"(?:\bdisproof|\bdisproved|\bfalsifi|\bdead[\s-]*end|\bruled[\s-]*out|\banti[\s-]*pattern|\bpitfall|\berrata|\bcard\s+repair|\bknowledge\s+card\s+repair|\binfeasible|\bdo\s+not\b|\brejected\b|证伪|死路|排除|禁区|不可行|勘误|避坑|反面)",
+    r"(?:\bdisproof|\bdisproved|\bfalsifi|\bdead[\s-]*end|\bruled[\s-]*out|\banti[\s-]*pattern|\bpitfall|\berrata|\bcard\s+repair|\bknowledge\s+card\s+repair|\bdo\s+not\b|证伪|死路|排除|禁区|勘误|避坑|反面)",
     flags=re.IGNORECASE,
 )
 _DEAD_END_LINE_RE = re.compile(
-    r"(?:\bdisproof\b|\bdisproved\b|\bfalsified\b|\bis\s+falsified\b|\bruled[\s-]*out\b|\bdead[\s-]*end\b|\bdirectly\s+refuted\b|\bphysically\s+infeasible\b|已证伪|物理证伪|死路|直接反驳|不可行)",
+    r"(?:\bdisproof\b|\bdisproved\b|\bfalsified\b|\bis\s+falsified\b|\bruled[\s-]*out\b|\bdead[\s-]*end\b|\bdirectly\s+refuted\b|\bphysically\s+infeasible\b|已证伪|物理证伪|死路|直接反驳)",
     flags=re.IGNORECASE,
 )
 _MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -587,6 +587,8 @@ def extract_target_profile_top_bottleneck(
     for idx, raw_line in enumerate(raw_lines):
         stripped = raw_line.strip()
         if stripped.startswith("```"):
+            if len(stripped) > 3 and stripped.endswith("```"):
+                continue
             in_fence = not in_fence
             continue
         if in_fence or not stripped:
@@ -647,7 +649,7 @@ def extract_target_profile_top_bottleneck(
 
         fallback_lines.append(cleaned)
         score = 0
-        if re.search(r"\b\d+(?:\.\d+)?\s*%", cleaned):
+        if re.search(r"(?<!\d)\d+(?:\.\d+)?\s*%", cleaned):
             score += 4
         if _BOTTLENECK_SIGNAL_RE.search(cleaned):
             score += 3

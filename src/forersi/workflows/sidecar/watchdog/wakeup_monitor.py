@@ -46,7 +46,7 @@ from forersi.workflow_runtimes.monitoring.activity_pulse import (
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     ProportionalPacingSnapshot,
     compute_proportional_pacing,
-    read_task_budgets,
+    resolve_effective_session_budget_and_usage,
     resolve_session_proportional_pacing,
 )
 from forersi.workflow_runtimes.monitoring.session_monitor import (
@@ -333,10 +333,14 @@ async def wait_for_watchdog_anomaly(
                     active_leases_count = len(parent_leases)
             watchdog_own_cost = (
                 float(workflow.cached_usage_summary.total.cost_usd)
-                if workflow.cached_usage_summary is not None
+                if parent is not None and workflow.cached_usage_summary is not None
                 else 0.0
             )
-            cost_budget_usd = read_task_budgets(target_dir).cost_budget
+            eff_budget_snap = await asyncio.to_thread(
+                resolve_effective_session_budget_and_usage,
+                target_dir,
+            )
+            cost_budget_usd = eff_budget_snap.budgets.cost_budget
             reasons.extend(
                 _evaluate_queue_circuit_breakers(
                     ckpt=ckpt,
@@ -1095,7 +1099,10 @@ def _evaluate_queue_circuit_breakers(
         elapsed_s = int(q_metrics.get("elapsed_seconds") or 0)
         formal_evals = int(q_metrics.get("formal_evaluations") or 0)
         tot_cost = float(q_metrics.get("total_cost_usd") or 0.0)
-        oversight_cost = float(q_metrics.get("oversight_cost_usd") or 0.0)
+        is_coupled_rsi = bool(int(q_metrics.get("is_coupled_rsi") or 0))
+        oversight_cost = (
+            float(q_metrics.get("oversight_cost_usd") or 0.0) if not is_coupled_rsi else 0.0
+        )
         excluded_self_cost = max(0.0, float(watchdog_own_cost_usd), oversight_cost)
         non_watchdog_cost = max(0.0, tot_cost - excluded_self_cost)
         off_pct = float(q_metrics.get("off_node_spend_share_pct") or 0.0)
@@ -1108,11 +1115,14 @@ def _evaluate_queue_circuit_breakers(
         )
         dilation = max(1.0, pacing.overhead_dilation) if pacing is not None else 1.0
         stall_window_s = max(180, pacing.cold_start_stall_seconds) if pacing is not None else 900
-        spend_step = (
-            max(2.0, min(cost_budget_usd * 0.15, math.sqrt(cost_budget_usd) * 1.2)) * dilation
-            if cost_budget_usd is not None and cost_budget_usd > 0.0
-            else None
-        )
+        if cost_budget_usd is not None and cost_budget_usd > 0.0:
+            raw_step = min(cost_budget_usd * 0.15, math.sqrt(cost_budget_usd) * 1.2)
+            spend_step: float | None = min(
+                cost_budget_usd * 0.50,
+                max(0.01, raw_step * dilation),
+            )
+        else:
+            spend_step = None
         if formal_evals == 0 and eff_active_leases == 0:
             dilated_stall_s = max(180, round(stall_window_s * dilation))
             time_bucket = elapsed_s // dilated_stall_s
@@ -1131,10 +1141,13 @@ def _evaluate_queue_circuit_breakers(
             int(non_watchdog_cost // spend_step) if spend_step is not None else 0
         )
         imb_bucket = imb_spend_bucket + (elapsed_s // imb_window_s)
+        has_nonzero_imbalance_spend = (
+            non_watchdog_cost >= spend_step if spend_step is not None else non_watchdog_cost > 0.0
+        )
         if (
             eff_active_leases == 0
             and elapsed_s >= imb_window_s
-            and (spend_step is None or non_watchdog_cost >= spend_step)
+            and has_nonzero_imbalance_spend
             and off_pct >= 75.0
             and (total_u == 0 or hw_idle_pct > 90.0)
             and imb_bucket > ckpt.seen_off_node_imbalance_watermark

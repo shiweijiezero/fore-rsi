@@ -349,12 +349,18 @@ def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
         if not item.code_workspace_path or not Path(item.code_workspace_path).is_dir():
             continue
         cand_dir = Path(item.code_workspace_path).resolve()
-        for rel_path, content in sorted(collect_workflow_files(cand_dir).items()):
+        cand_files = collect_workflow_files(cand_dir)
+        for rel_path, content in sorted(cand_files.items()):
             if baseline_files.get(rel_path) != content:
                 label = f"- `#{item.exploration_id}` `{rel_path}` (`{cand_dir / rel_path}`)"
                 changed_labels.append(label)
                 if is_blind_verified_non_baseline:
                     blind_verified_changed_labels.append(label)
+        for rel_path in sorted(set(baseline_files) - set(cand_files)):
+            label = f"- `#{item.exploration_id}` `{rel_path}` (deleted)"
+            changed_labels.append(label)
+            if is_blind_verified_non_baseline:
+                blind_verified_changed_labels.append(label)
 
     if blind_verified_changed_labels:
         graduation_status = "ready_for_l3_graduation"
