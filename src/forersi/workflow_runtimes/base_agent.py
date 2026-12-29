@@ -3006,10 +3006,11 @@ class BaseAgent:
                             await self.agent_runtime.kick_and_archive_conversation()
                     finally:
                         with suppress(OSError, ValueError, sqlite3.Error):
-                            self.base_workflow.record_member_turn_usage(
+                            await self.base_workflow.record_member_turn_usage_async(
                                 self,
                                 node_ids=self.active_usage_node_ids()
                                 or self.temporary_bound_node_ids,
+                                uncancelled=True,
                             )
                     self.agent_runtime.failure = None
                     self.clear_prompt_observation_state()

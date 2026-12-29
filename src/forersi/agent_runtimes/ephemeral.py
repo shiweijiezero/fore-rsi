@@ -942,17 +942,19 @@ async def finish_headless_turn_process(
             {stderr_task},
             timeout=min(0.4, HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS),
         )
-        if stderr_task in done:
-            err_bytes = stderr_task.result()
-        else:
+        if stderr_task not in done:
             close_asyncio_subprocess_transport(process)
             done, _ = await asyncio.wait({stderr_task}, timeout=0.2)
-            if stderr_task in done:
-                err_bytes = stderr_task.result()
-            else:
+            if stderr_task not in done:
                 stderr_task.cancel()
                 await asyncio.gather(stderr_task, return_exceptions=True)
-                err_bytes = b""
+        err_bytes = (
+            stderr_task.result()
+            if stderr_task.done()
+            and not stderr_task.cancelled()
+            and stderr_task.exception() is None
+            else b""
+        )
     finally:
         try:
             if not stderr_task.done():

@@ -391,31 +391,31 @@ async def terminate_process_tree(
                     await process.wait()
     finally:
         try:
-            if process.returncode is None and waited_grace:
-                more_children, more_pgids = await asyncio.to_thread(
-                    _snapshot_descendant_tree,
-                    pid,
-                    host_pid=host_pid,
-                    host_pgid=host_pgid,
-                    root_pgid=root_pgid,
+            try:
+                if process.returncode is None and waited_grace:
+                    more_children, more_pgids = await asyncio.to_thread(
+                        _snapshot_descendant_tree,
+                        pid,
+                        host_pid=host_pid,
+                        host_pgid=host_pgid,
+                        root_pgid=root_pgid,
+                    )
+                    seen_children.update(more_children)
+                    extra_pgids.update(more_pgids)
+            finally:
+                _force_kill_tree_sync(
+                    process,
+                    job=job,
+                    is_pgrp_leader=is_pgrp_leader,
+                    extra_pgids=extra_pgids,
+                    seen_children=seen_children,
                 )
-                seen_children.update(more_children)
-                extra_pgids.update(more_pgids)
-        finally:
-            _force_kill_tree_sync(
-                process,
-                job=job,
-                is_pgrp_leader=is_pgrp_leader,
-                extra_pgids=extra_pgids,
-                seen_children=seen_children,
-            )
-        try:
             if sys.platform == "win32" and (process.returncode is None or seen_children):
                 await _run_windows_taskkill_tree(pid, timeout=2.0)
+            await _reap_asyncio_process(process, close_transport=close_transport)
         except BaseException:
             close_asyncio_subprocess_transport(process)
             raise
-        await _reap_asyncio_process(process, close_transport=close_transport)
         if seen_children:
             with suppress(psutil.Error, OSError):
                 await asyncio.to_thread(
