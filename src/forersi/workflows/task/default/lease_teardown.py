@@ -82,8 +82,12 @@ _EXPLICIT_LOCALITY_RE = re.compile(
     r"(?:^|[\s,;(])locality\s*[:=]\s*(local|remote)(?=$|[\s,;)\]}])",
     re.IGNORECASE,
 )
-_NEGATED_CLAUSE_RE = re.compile(
-    r"\b(?:no|without|not|non-?)\s+[^,;.)\]]+|(?:无|非)(?:远端|远程|云端|集群)",
+_NEGATED_REMOTE_CLAUSE_RE = re.compile(
+    r"\b(?:no|without|not|non-?)\s+(?:external\s+|off-?box\s+)?"
+    r"(?:remote|cloud|cluster|ssh|slurm|sbatch|srun|kubectl|k8s|colab|colab_pool|colab-pool|"
+    r"runpod|vastai|modal|sagemaker|vertex|skypilot|jumphost|proxyjump)"
+    r"(?:\s+(?:cluster|cloud|server|node|host|access|gpu|machine|transport|pool|execution|runner|slot))*\b"
+    r"|(?:无|非)(?:远端|远程|云端|集群)+",
     re.IGNORECASE,
 )
 _CLOUD_PROVIDER_UNIT_RE = re.compile(
@@ -827,18 +831,18 @@ def _contains_remote_ipv4_address(text: str) -> bool:
 
 def _unit_metadata_targets_remote_host(text: str, *, local_hosts: frozenset[str]) -> bool:
     """Detect off-box hosts, cloud/cluster transports, or non-loopback IPv4 targets against `local_hosts`."""
-    positive_text = _NEGATED_CLAUSE_RE.sub(" ", text)
-    if _CLOUD_PROVIDER_UNIT_RE.search(positive_text) or _REMOTE_TRANSPORT_UNIT_RE.search(
-        positive_text
+    positive_keywords = _NEGATED_REMOTE_CLAUSE_RE.sub(" ", text)
+    if _CLOUD_PROVIDER_UNIT_RE.search(positive_keywords) or _REMOTE_TRANSPORT_UNIT_RE.search(
+        positive_keywords
     ):
         return True
-    for match in _REMOTE_URI_HOST_RE.finditer(positive_text):
+    for match in _REMOTE_URI_HOST_RE.finditer(text):
         if _is_remote_host_target(match.group(1), local_hosts=local_hosts):
             return True
-    for match in _EXPLICIT_HOST_KV_RE.finditer(positive_text):
+    for match in _EXPLICIT_HOST_KV_RE.finditer(text):
         if _is_remote_host_target(match.group(1), local_hosts=local_hosts):
             return True
-    for match in _USER_AT_HOST_RE.finditer(positive_text):
+    for match in _USER_AT_HOST_RE.finditer(text):
         raw_host = match.group(2)
         lower_host = raw_host.lower()
         if lower_host in _NON_HOST_AT_TAGS:
@@ -851,7 +855,7 @@ def _unit_metadata_targets_remote_host(text: str, *, local_hosts: frozenset[str]
                 continue
         if _is_remote_host_target(raw_host, local_hosts=local_hosts):
             return True
-    return _contains_remote_ipv4_address(positive_text)
+    return _contains_remote_ipv4_address(text)
 
 
 def _split_shell_command_segments(command: str) -> list[list[str]]:
@@ -958,13 +962,14 @@ def _ssh_args_target_remote_host(args: list[str], *, local_hosts: frozenset[str]
         if tok.startswith("-"):
             idx += 1
             continue
-        dest = tok.rsplit("@", 1)[-1]
-        if dest.startswith("ssh://"):
-            match = _REMOTE_URI_HOST_RE.match(dest)
-            dest = match.group(1) if match is not None else dest
-        return _is_remote_host_target(dest, local_hosts=local_hosts)
+        break
     if idx < len(args):
-        dest = args[idx].rsplit("@", 1)[-1]
+        raw_dest = args[idx]
+        if raw_dest.lower().startswith("ssh://"):
+            match = _REMOTE_URI_HOST_RE.match(raw_dest)
+            dest = match.group(1) if match is not None else raw_dest
+        else:
+            dest = raw_dest.rsplit("@", 1)[-1]
         return _is_remote_host_target(dest, local_hosts=local_hosts)
     return True
 

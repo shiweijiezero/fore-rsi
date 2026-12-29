@@ -456,7 +456,43 @@ def snapshot_claude_portable_storage(workflow_directory: Path, claude_directory:
         return True
     default_profile = resolve_profile_config_dir("claude")
     all_ok = True
-    for member_stem, _, binding, is_history in _iter_claude_session_bindings(claude_directory):
+    try:
+        record_files = sorted(claude_directory.glob("member-*.session"))
+        history_files = sorted(claude_directory.glob("member-*.history-sessions"))
+    except OSError as error:
+        logger.warning("Failed to list Claude session bindings in {}: {}", claude_directory, error)
+        return False
+
+    bindings: list[tuple[str, dict[str, object], bool]] = []
+    for record_file in record_files:
+        stem, _ = _canonical_anchor_session_record(claude_directory, record_file)
+        try:
+            parsed = json.loads(record_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as error:
+            logger.warning("Failed to read Claude session binding {}: {}", record_file, error)
+            all_ok = False
+            continue
+        if not isinstance(parsed, dict):
+            logger.warning("Invalid Claude session binding {} (expected JSON object).", record_file)
+            all_ok = False
+            continue
+        bindings.append((stem, parsed, False))
+    for history_file in history_files:
+        stem = history_file.name.removesuffix(".history-sessions")
+        seen_lines: set[str] = set()
+        try:
+            rows = read_jsonl_objects(history_file)
+        except OSError as error:
+            logger.warning("Failed to read Claude history file {}: {}", history_file, error)
+            all_ok = False
+            continue
+        for row in rows:
+            sig = json.dumps(row, sort_keys=True, ensure_ascii=False)
+            if sig not in seen_lines:
+                seen_lines.add(sig)
+                bindings.append((stem, row, True))
+
+    for member_stem, binding, is_history in bindings:
         if not mirror_claude_binding(
             claude_directory,
             resolved_workflow,
@@ -531,13 +567,16 @@ def reconcile_claude_relocated_storage(workflow_directory: Path, claude_director
 
     for record_file in record_files:
         try:
-            binding = read_json_object(record_file)
-        except OSError as error:
+            parsed_binding = json.loads(record_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as error:
             logger.warning("Failed to read Claude session binding {}: {}", record_file, error)
             all_ok = False
             continue
-        if binding is None:
+        if not isinstance(parsed_binding, dict):
+            logger.warning("Invalid Claude session binding {} (expected JSON object).", record_file)
+            all_ok = False
             continue
+        binding = parsed_binding
         conv_id = str(binding.get("id") or "").strip()
         saved_prof = str(binding.get("native_profile") or "").strip()
         raw_link = str(binding.get("transcript_link") or "").strip()

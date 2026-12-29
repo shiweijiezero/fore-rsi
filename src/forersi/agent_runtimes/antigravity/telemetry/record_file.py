@@ -124,6 +124,7 @@ def _collect_owned_agy_conversation_ids(
     *conversation_ids: str | None,
     active_only: bool = False,
     include_scopes: bool = False,
+    strict: bool = False,
 ) -> tuple[Path, list[str], set[str]]:
     """Resolve `(agy_dir, root_and_descendant_uuids, active_uuid_set)` excluding foreign host IDs."""
     from forersi.agent_runtimes.antigravity.telemetry.usage import (
@@ -139,17 +140,22 @@ def _collect_owned_agy_conversation_ids(
             "",
         )
         if not raw_active and member_id_file.is_file():
-            with suppress(OSError):
+            if strict:
                 raw_active = member_id_file.read_text(encoding="utf-8", errors="replace").strip()
+            else:
+                with suppress(OSError):
+                    raw_active = member_id_file.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).strip()
         roots = _normalize_owned_uuids((raw_active,), foreign_ids=foreign_ids)
         active_set = set(roots)
     else:
-        active_id, history_ids = read_agy_member_ids(member_id_file)
+        active_id, history_ids = read_agy_member_ids(member_id_file, strict=strict)
         explicit = [c for c in conversation_ids if isinstance(c, str) and c.strip()]
         if active_id:
             explicit.append(active_id)
         scope_ids: list[str] = []
-        if include_scopes:
+        if include_scopes and not strict:
             with suppress(OSError):
                 for sf in sorted(agy_dir.glob(f"{member_id_file.stem}.scope-*.id")):
                     if sf.is_file() and (
@@ -279,11 +285,20 @@ def snapshot_agy_member_conversations(
     *conversation_ids: str | None,
 ) -> bool:
     """Mirror unlinked native `brain/<uuid>` root and subagent logs into `<session>/runtime/harnesses/agy/`."""
-    agy_dir, all_ids, _ = _collect_owned_agy_conversation_ids(
-        member_id_file,
-        *conversation_ids,
-        include_scopes=True,
-    )
+    try:
+        agy_dir, all_ids, _ = _collect_owned_agy_conversation_ids(
+            member_id_file,
+            *conversation_ids,
+            include_scopes=True,
+            strict=True,
+        )
+    except OSError as error:
+        logger.warning(
+            "Failed to read Antigravity member bindings for {}: {}",
+            member_id_file,
+            error,
+        )
+        return False
     if all_ids:
         return mirror_agy_conversation_ids(member_id_file, agy_dir, all_ids)
     return True

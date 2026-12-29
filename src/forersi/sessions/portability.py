@@ -221,13 +221,13 @@ def rebase_relocated_session_directory(
         check `<session>/runtime/.host-location.json` against `(hostname, session_root)`
             +-- matches & `!force` --> return `False` in `<1 ms`
             +-- missing / mismatch / `force`:
-                --> rewrite `runtime/workflow.json` (`session_name`, foreign PIDs, `task`, `cache_dir`, `workflow_spec`)
+                --> compute rebased `runtime/workflow.json` fields in memory (`session_name`, PIDs, `task`, `cache_dir`, `workflow_spec`)
                 --> clean foreign-host transient markers/locks (`clean_relocated_transient_markers`)
                 --> rebase `active_workflow.json`, `subworkflows.json`, `checkpoint.json`, and `lineage.sqlite3`
                 --> repair `workspaces/*/.git` worktree links (preserving parent-child Git ancestry)
                 --> invoke `AgentRuntime.reconcile_relocated_storage` across all installed adapters
-                +-- all steps succeeded --> stamp `<session>/runtime/.host-location.json` & return `True`
-                +-- any step failed     --> log warning, skip stamp (next open retries), return `False`
+                +-- all steps succeeded --> persist `runtime/workflow.json`, stamp `.host-location.json` & return `True`
+                +-- any step failed     --> preserve pending relocation signal, skip stamp (next open retries), return `False`
     """
     return (
         _rebase_relocated_session_directory(
@@ -448,10 +448,22 @@ def _rebase_relocated_session_directory(
         if not reconcile_relocated_harness_storage(session_root):
             rebase_ok = False
 
+    def _preserve_pending_relocation_marker() -> None:
+        if not relocated_copy:
+            return
+        if prior_marker_location is None or prior_marker_location == host_identifier:
+            try:
+                write_private_text(
+                    marker_file,
+                    json.dumps({"host_location": ""}, ensure_ascii=False) + "\n",
+                )
+            except OSError:
+                if prior_marker_location == host_identifier:
+                    with suppress(OSError):
+                        marker_file.unlink(missing_ok=True)
+
     if not rebase_ok:
-        if prior_marker_location == host_identifier:
-            with suppress(OSError):
-                marker_file.unlink(missing_ok=True)
+        _preserve_pending_relocation_marker()
         logger.warning(
             "Skipping {} and {} commit for {} because one or more relocation rebase steps failed; "
             "next open will retry with original relocation indicators intact.",
@@ -468,9 +480,7 @@ def _rebase_relocated_session_directory(
             write_private_text(record_file, json.dumps(record, indent=2, ensure_ascii=False) + "\n")
         except OSError as error:
             logger.warning("Failed to persist rebased workflow record {}: {}", record_file, error)
-            if prior_marker_location == host_identifier:
-                with suppress(OSError):
-                    marker_file.unlink(missing_ok=True)
+            _preserve_pending_relocation_marker()
             return "failed"
         else:
             try:

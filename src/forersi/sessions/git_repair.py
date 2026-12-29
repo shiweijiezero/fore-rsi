@@ -91,6 +91,7 @@ def repair_relocated_git_workspaces(
         return False
     topology = build_workspace_topology(lineage_rows)
     dangling_workspaces: list[Path] = []
+    failed_workspaces: set[Path] = set()
     all_ok = True
 
     try:
@@ -105,10 +106,12 @@ def repair_relocated_git_workspaces(
         dot_git = workspace_dir / ".git"
         if not dot_git.is_file():
             continue
+        resolved_workspace = workspace_dir.resolve()
         try:
             raw_pointer = dot_git.read_text(encoding="utf-8", errors="replace").strip()
         except OSError as error:
             logger.warning("Failed to read Git pointer {}: {}", dot_git, error)
+            failed_workspaces.add(resolved_workspace)
             all_ok = False
             continue
         if not raw_pointer.startswith("gitdir:"):
@@ -137,6 +140,7 @@ def repair_relocated_git_workspaces(
                         local_worktree,
                         error,
                     )
+                    failed_workspaces.add(resolved_workspace)
                     all_ok = False
                 continue
 
@@ -160,6 +164,7 @@ def repair_relocated_git_workspaces(
                         back_pointer,
                         error,
                     )
+                    failed_workspaces.add(resolved_workspace)
                     all_ok = False
             continue
 
@@ -182,10 +187,11 @@ def repair_relocated_git_workspaces(
                         local_worktree,
                         error,
                     )
+                    failed_workspaces.add(resolved_workspace)
                     all_ok = False
                 continue
 
-        dangling_workspaces.append(workspace_dir.resolve())
+        dangling_workspaces.append(resolved_workspace)
 
     referenced_parents = {
         parent_dir for _, parent_dir in topology.values() if parent_dir is not None
@@ -209,7 +215,7 @@ def repair_relocated_git_workspaces(
         tier = 0 if (parent_dir is None or status_value == "mature") else 1
         return (depth, tier, candidate.name)
 
-    failed_workspaces: set[Path] = set()
+    pending_dangling: set[Path] = set(dangling_workspaces)
     materialized_dirs: list[Path] = []
 
     def has_blocked_ancestor(candidate: Path) -> bool:
@@ -219,7 +225,11 @@ def repair_relocated_git_workspaces(
             _, ancestor = topology.get(current, ("", None))
             if ancestor is None or ancestor in seen:
                 return False
-            if ancestor in failed_workspaces or (ancestor / ".git").is_file():
+            if (
+                ancestor in failed_workspaces
+                or ancestor in pending_dangling
+                or ((ancestor / ".git").is_file() and resolve_git_head(ancestor) is None)
+            ):
                 return True
             seen.add(ancestor)
             current = ancestor
@@ -245,37 +255,43 @@ def repair_relocated_git_workspaces(
             ),
         )
         if materialized_ok:
+            pending_dangling.discard(workspace_dir)
             materialized_dirs.append(workspace_dir)
         else:
             failed_workspaces.add(workspace_dir)
             all_ok = False
 
-    primary_standalone_common = select_primary_standalone_common_dir(session_root, workspaces_root)
-    if primary_standalone_common is not None:
-        try:
-            hydrate_relocated_git_lineage_refs(session_root, (primary_standalone_common,))
-        except (OSError, subprocess.SubprocessError, ValueError) as error:
-            logger.warning(
-                "Failed to hydrate relocated Git lineage refs for {}: {}",
-                session_root,
-                error,
-            )
-            all_ok = False
-    if isolate_external_worktrees:
-        try:
-            rotate_isolated_session_lineage_namespace(
-                session_root,
-                local_common_dirs=(
-                    (primary_standalone_common,) if primary_standalone_common is not None else ()
-                ),
-            )
-        except (OSError, subprocess.SubprocessError, ValueError) as error:
-            logger.warning(
-                "Failed to rotate isolated Git lineage namespace for {}: {}",
-                session_root,
-                error,
-            )
-            all_ok = False
+    if not failed_workspaces:
+        primary_standalone_common = select_primary_standalone_common_dir(
+            session_root, workspaces_root
+        )
+        if primary_standalone_common is not None:
+            try:
+                hydrate_relocated_git_lineage_refs(session_root, (primary_standalone_common,))
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                logger.warning(
+                    "Failed to hydrate relocated Git lineage refs for {}: {}",
+                    session_root,
+                    error,
+                )
+                all_ok = False
+        if isolate_external_worktrees:
+            try:
+                rotate_isolated_session_lineage_namespace(
+                    session_root,
+                    local_common_dirs=(
+                        (primary_standalone_common,)
+                        if primary_standalone_common is not None
+                        else ()
+                    ),
+                )
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                logger.warning(
+                    "Failed to rotate isolated Git lineage namespace for {}: {}",
+                    session_root,
+                    error,
+                )
+                all_ok = False
 
     if materialized_dirs:
         if not remap_relocated_workspace_patch_heads(session_root, materialized_dirs, lineage_rows):
@@ -458,43 +474,50 @@ def materialize_standalone_git_workspace(
             return False
 
     try:
-        if parent_workspace is not None and parent_workspace != workspace_dir:
-            parent_dot_git = parent_workspace / ".git"
-            if parent_dot_git.is_file():
-                raise RuntimeError(
-                    f"Parent workspace {parent_workspace} still has an unmaterialized .git pointer"
-                )
+        parent_has_git = (
+            parent_workspace is not None
+            and parent_workspace != workspace_dir
+            and (parent_workspace / ".git").exists()
+        )
+        parent_head = (
+            resolve_git_head(parent_workspace)
+            if parent_has_git and parent_workspace is not None
+            else None
+        )
+        if (
+            parent_has_git
+            and parent_workspace is not None
+            and parent_head is None
+            and ((parent_workspace / ".git").is_file() or not commit_snapshot)
+        ):
+            raise RuntimeError(
+                f"Parent workspace {parent_workspace} has unmaterialized or HEAD-less .git metadata"
+            )
         dot_git.unlink(missing_ok=True)
         run_git(workspace_dir, ["init", "-q"], timeout=15, check=True)
         anchored_on_parent = False
-        if (
-            parent_workspace is not None
-            and parent_workspace != workspace_dir
-            and (parent_workspace / ".git").is_dir()
-        ):
-            parent_head = resolve_git_head(parent_workspace)
-            if parent_head is not None:
-                fetch_result = run_git(
-                    workspace_dir,
-                    ["fetch", "-q", str(parent_workspace), "HEAD"],
-                    timeout=30,
+        if parent_workspace is not None and parent_head is not None:
+            fetch_result = run_git(
+                workspace_dir,
+                ["fetch", "-q", str(parent_workspace), "HEAD"],
+                timeout=30,
+            )
+            if fetch_result.returncode != 0:
+                raise RuntimeError(
+                    f"git fetch from parent workspace {parent_workspace} failed "
+                    f"(exit {fetch_result.returncode})"
                 )
-                if fetch_result.returncode != 0:
-                    raise RuntimeError(
-                        f"git fetch from parent workspace {parent_workspace} failed "
-                        f"(exit {fetch_result.returncode})"
-                    )
-                reset_result = run_git(
-                    workspace_dir,
-                    ["reset", "--mixed", "-q", "FETCH_HEAD"],
-                    timeout=15,
+            reset_result = run_git(
+                workspace_dir,
+                ["reset", "--mixed", "-q", "FETCH_HEAD"],
+                timeout=15,
+            )
+            if reset_result.returncode != 0:
+                raise RuntimeError(
+                    f"git reset --mixed FETCH_HEAD against {parent_workspace} failed "
+                    f"(exit {reset_result.returncode})"
                 )
-                if reset_result.returncode != 0:
-                    raise RuntimeError(
-                        f"git reset --mixed FETCH_HEAD against {parent_workspace} failed "
-                        f"(exit {reset_result.returncode})"
-                    )
-                anchored_on_parent = True
+            anchored_on_parent = True
         if commit_snapshot or not anchored_on_parent:
             if anchored_on_parent:
                 run_git(workspace_dir, ["add", "-u"], timeout=30, check=True)
