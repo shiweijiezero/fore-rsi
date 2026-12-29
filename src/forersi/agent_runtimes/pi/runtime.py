@@ -9,7 +9,6 @@ import json
 import os
 import secrets
 import shutil
-import signal
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
@@ -69,6 +68,7 @@ from forersi.utils.paths import (
     stage_runtime_asset,
     write_private_text,
 )
+from forersi.utils.process import terminate_process_tree
 from forersi.utils.terminal import terminal_executable
 
 __all__ = [
@@ -543,18 +543,16 @@ class PiAgentRuntime(AgentRuntime):
             return
         if process.stdin is not None:
             with suppress(OSError):
-                process.stdin.close()
-        if process.returncode is None and os.name != "nt":
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(process.pid, signal.SIGTERM)
-            with suppress(TimeoutError, OSError):
-                async with asyncio.timeout(0.5):
-                    await process.wait()
-        await terminate_ephemeral_tree(process, job)
-        with suppress(BaseException):
-            await process.wait()
+                if not process.stdin.is_closing():
+                    process.stdin.close()
+        await terminate_process_tree(
+            process,
+            timeout=0.5,
+            job=job,
+            assume_pgrp_leader=(os.name != "nt"),
+        )
         if self.last_isolated_pi_dir is not None:
-            sync_isolated_pi_credentials(self.last_isolated_pi_dir)
+            await asyncio.to_thread(sync_isolated_pi_credentials, self.last_isolated_pi_dir)
 
     def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
         """Persist `.instructions.md` and member session directory before mounting a dormant pane."""
@@ -951,7 +949,7 @@ class PiAgentRuntime(AgentRuntime):
             await super().stop_agent_runtime(fast=fast)
         finally:
             if self.last_isolated_pi_dir is not None:
-                sync_isolated_pi_credentials(self.last_isolated_pi_dir)
+                await asyncio.to_thread(sync_isolated_pi_credentials, self.last_isolated_pi_dir)
             self.cleanup_ipc_endpoint()
 
     @classmethod

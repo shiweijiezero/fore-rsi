@@ -53,7 +53,7 @@ from forersi.sessions.manager import (
     unbind_session_storage,
 )
 from forersi.utils.paths import remove_directory_tree, safe_expanduser, write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
 from forersi.utils.terminal import run_terminal
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
 from forersi.workflow_runtimes.exploration_pool.operator_intent import (
@@ -746,16 +746,11 @@ async def _reap_bootstrap_subprocess(
     """Terminate/wait an unfinished detached launcher child and return `(stdout_tail, stderr_tail)`."""
     if proc is None:
         return ("", "")
-    if proc.returncode is None:
-        with suppress(ProcessLookupError, OSError):
-            proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=3.0)
-        except TimeoutError:
-            with suppress(ProcessLookupError, OSError):
-                proc.kill()
-            with suppress(ProcessLookupError, OSError):
-                await proc.wait()
+    await terminate_process_tree(
+        proc,
+        timeout=1.5,
+        assume_pgrp_leader=(os.name != "nt"),
+    )
     captured: list[str] = []
     for stream in (proc.stdout, proc.stderr):
         text = ""
@@ -970,9 +965,21 @@ async def _bootstrap_managed_inner_session_zero_token_locked(
                 pass
         if not launch_ok and _inspect_inner_bootstrap_record_state(inner_dir) == "live":
             launch_ok = True
-        if launch_ok and proc is not None and proc.returncode is None:
-            with suppress(TimeoutError):
+        if launch_ok and proc is not None:
+            wait_timed_out = False
+            try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except TimeoutError:
+                wait_timed_out = True
+            if wait_timed_out:
+                # Close launcher pipes so a detached descendant inheriting stdout/stderr cannot
+                # block `BaseSubprocessTransport._try_finish()` or hold the CLI child un-reaped.
+                transport = getattr(proc, "_transport", None)
+                if transport is not None:
+                    with suppress(OSError, RuntimeError):
+                        transport.close()
+                with suppress(TimeoutError, OSError, ProcessLookupError):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
     except Exception as error:
         logger.warning(
             "Zero-token detached inner session launch failed on {} ({}); falling back to Supervisor bootstrap.",

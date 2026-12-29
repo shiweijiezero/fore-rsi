@@ -60,16 +60,14 @@ from forersi.agent_runtimes.claude_code.record_file import (
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
-    HEADLESS_LEADER_EXIT_GRACE_SECONDS,
-    HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
+    finish_headless_turn_process,
     iter_ndjson_objects,
     resolve_ephemeral_subagent_auth,
     run_headless_cli,
     spawn_headless_tree,
     stop_headless_runner,
     terminate_ephemeral_tree,
-    wait_for_leader_exit,
     write_headless_stdin,
 )
 from forersi.agent_runtimes.installation import (
@@ -93,6 +91,7 @@ from forersi.utils.paths import (
     stage_runtime_asset,
     write_private_text,
 )
+from forersi.utils.process import terminate_process_tree
 from forersi.workflow_runtimes.handoffs.turn_errors import CLAUDE_THINKING_SIGNATURE_RE
 
 __all__ = [
@@ -529,7 +528,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         Headless turn loop:
             select `queue` or `steers` --> `build_headless_command` --> `spawn_headless_tree`
                 --> feed prompt via stdin --> stream NDJSON events (`model`, `tool_use`, `result`)
-                --> wait_for_leader_exit --> `sync_headless_transcript` (`bind_session_transcript`)
+                --> `finish_headless_turn_process` --> `sync_headless_transcript` (`bind_session_transcript`)
                 --> notify `self.changed` until queues empty or failure latched
         """
         try:
@@ -576,55 +575,34 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 stderr_task = asyncio.create_task(process.stderr.read())
                 result_error: str | None = None
                 err_bytes = b""
+                clean_result_received = False
+                leader_timed_out = False
                 try:
                     await write_headless_stdin(process, prompt, append_newline=True)
                     async for event in iter_ndjson_objects(process.stdout):
                         if stream_error := await self.apply_headless_stream_event(event):
                             result_error = stream_error
+                        if event.get("type") == "result":
+                            clean_result_received = result_error is None
+                            break
                 except BaseException:
                     await terminate_ephemeral_tree(process, job)
                     raise
                 finally:
                     try:
                         # Reap child tree and bind `<uuid>.jsonl` into workflow storage after FD close.
-                        try:
-                            if not await wait_for_leader_exit(
-                                process,
-                                timeout=HEADLESS_LEADER_EXIT_GRACE_SECONDS,
-                            ):
-                                logger.warning(
-                                    "Claude Code headless leader PID {} did not exit within {:.1f}s after stream EOF; "
-                                    "terminating process tree.",
-                                    process.pid,
-                                    HEADLESS_LEADER_EXIT_GRACE_SECONDS,
-                                )
-                        finally:
-                            await terminate_ephemeral_tree(process, job)
-                        try:
-                            err_bytes = await asyncio.wait_for(
-                                stderr_task,
-                                timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
-                            )
-                        except TimeoutError:
-                            stderr_task.cancel()
-                            await asyncio.gather(stderr_task, return_exceptions=True)
-                            err_bytes = b""
-                        with suppress(BaseException):
-                            await asyncio.wait_for(
-                                process.wait(),
-                                timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
-                            )
+                        was_cancelled = (
+                            self.complete_step_requested or self.headless_preempt_requested
+                        )
+                        err_bytes, leader_timed_out = await finish_headless_turn_process(
+                            process,
+                            job,
+                            stderr_task=stderr_task,
+                            harness_label="Claude Code",
+                            clean_result_received=clean_result_received,
+                            cancelled=was_cancelled,
+                        )
                     finally:
-                        if not stderr_task.done():
-                            stderr_task.cancel()
-                            with suppress(BaseException):
-                                await asyncio.wait_for(
-                                    asyncio.gather(stderr_task, return_exceptions=True),
-                                    timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
-                                )
-                        if job is not None:
-                            with suppress(OSError):
-                                job.close()
                         self.headless_process = None
                         self.headless_job = None
                         self.headless_in_flight_tool_ids.clear()
@@ -637,7 +615,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         if (
                             self.headless_preempt_requested
                             or result_error is not None
-                            or (process.returncode or 0) != 0
+                            or (
+                                (process.returncode or 0) != 0
+                                and not (clean_result_received and leader_timed_out)
+                            )
                         ) and self.conversation_id is not None:
                             owned_path = (
                                 session_directory(self.get_agent_file_path(""))
@@ -679,9 +660,10 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         else:
                             self.pending_delivery = None
                     if not was_completed_step and not was_preempted and not self.closed:
+                        killed_after_clean_result = clean_result_received and leader_timed_out
                         if result_error:
                             self.failure = result_error
-                        elif rc != 0:
+                        elif rc != 0 and not killed_after_clean_result:
                             err_tail = err_bytes.decode("utf-8", errors="replace").strip()[-800:]
                             self.failure = (
                                 f"Claude Code headless turn failed: {err_tail}"
@@ -876,8 +858,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     async def purge_unsettled_conversation_files(self) -> bool:
         """Delete a zero-progress Turn-1 `.session` binding without recording `.history-sessions`."""
-        from loguru import logger
-
         from forersi.sessions.location import owns_native_harness_storage
 
         session_file = self.get_agent_file_path(".session")
@@ -976,7 +956,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.headless_runner_task = asyncio.create_task(self.run_headless_turn_loop())
                 self.changed.notify_all()
             if process is not None:
-                await terminate_ephemeral_tree(process, job)
+                await terminate_process_tree(
+                    process,
+                    timeout=0.5,
+                    job=job,
+                    assume_pgrp_leader=(os.name != "nt"),
+                )
             return True
 
     async def kick_and_archive_conversation(self) -> bool:
@@ -1218,7 +1203,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     job = self.headless_job
                     self.changed.notify_all()
             if process is not None:
-                await terminate_ephemeral_tree(process, job)
+                await terminate_process_tree(
+                    process,
+                    timeout=0.5,
+                    job=job,
+                    assume_pgrp_leader=(os.name != "nt"),
+                )
             return
         async with self.changed:
             if self.connected and self.workflow_turn is not None and not self.pending_delivery:

@@ -852,7 +852,7 @@ class CodexAgentRuntime(AgentRuntime):
         if server is not None:
             await server.close()
         if self.last_codex_home is not None:
-            sync_isolated_codex_credentials(self.last_codex_home)
+            await asyncio.to_thread(sync_isolated_codex_credentials, self.last_codex_home)
 
     @classmethod
     def has_saved_member(

@@ -57,6 +57,8 @@ __all__ = [
     "EphemeralSubagentError",
     "EphemeralSubagentResult",
     "EphemeralSubagentRuntime",
+    "close_headless_stdin",
+    "finish_headless_turn_process",
     "iter_jsonl_dicts",
     "iter_ndjson_objects",
     "resolve_ephemeral_subagent_auth",
@@ -71,7 +73,7 @@ __all__ = [
 ]
 
 DEFAULT_EPHEMERAL_TIMEOUT_SECONDS = 900
-HEADLESS_LEADER_EXIT_GRACE_SECONDS = 5.0
+HEADLESS_LEADER_EXIT_GRACE_SECONDS = 2.0
 HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS = 2.0
 
 
@@ -845,6 +847,107 @@ async def stop_headless_runner(
         await asyncio.gather(runner_task, return_exceptions=True)
 
 
+async def close_headless_stdin(
+    process: asyncio.subprocess.Process,
+    *,
+    flush_timeout: float = 0.2,
+) -> None:
+    """Close `process.stdin` and briefly await transport close so EOF reaches the child promptly."""
+    if process.stdin is None:
+        return
+    with suppress(OSError):
+        if not process.stdin.is_closing():
+            process.stdin.close()
+    if flush_timeout > 0:
+        with suppress(BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
+            async with asyncio.timeout(flush_timeout):
+                await process.stdin.wait_closed()
+
+
+async def finish_headless_turn_process(
+    process: asyncio.subprocess.Process,
+    job: WindowsProcessJob | None,
+    *,
+    stderr_task: asyncio.Task[bytes],
+    harness_label: str,
+    clean_result_received: bool,
+    cancelled: bool,
+) -> tuple[bytes, bool]:
+    """Close `stdin`, wait briefly for natural exit, escalate gracefully, drain stderr, and reap.
+
+    Shared by headless `agy` and `claude` turn loops so both backends follow identical, bounded,
+    zombie-free process-tree teardown. Returns `(err_bytes, leader_timed_out)`.
+
+    Teardown sequence:
+        close & flush `stdin`
+            --> `wait_for_leader_exit(leader_grace)` (0.25s cancelled | 0.6s clean result | 1.5s other)
+            +-- exited cleanly --> `terminate_process_tree(timeout=0.0)` to reap orphaned descendants
+            +-- still alive    --> `terminate_process_tree(timeout=graceful_term)` (`SIGTERM` -> `SIGKILL`)
+            --> drain `stderr_task` (bounded) & close `job`
+    """
+    err_bytes = b""
+    leader_timed_out = False
+    try:
+        await close_headless_stdin(process)
+        if cancelled:
+            leader_grace = 0.25
+            graceful_term = 0.0
+        elif clean_result_received:
+            leader_grace = 0.6
+            graceful_term = 0.6
+        else:
+            leader_grace = 1.5
+            graceful_term = 0.6
+
+        exited_cleanly = await wait_for_leader_exit(process, timeout=leader_grace)
+        if not exited_cleanly:
+            leader_timed_out = True
+            if not cancelled:
+                if clean_result_received:
+                    logger.debug(
+                        "{} headless leader PID {} still running {:.1f}s after result; "
+                        "sending graceful SIGTERM to process tree.",
+                        harness_label,
+                        process.pid,
+                        leader_grace,
+                    )
+                else:
+                    logger.warning(
+                        "{} headless leader PID {} did not exit within {:.1f}s after stream EOF; "
+                        "terminating process tree.",
+                        harness_label,
+                        process.pid,
+                        leader_grace,
+                    )
+        await terminate_process_tree(
+            process,
+            timeout=0.0 if exited_cleanly else graceful_term,
+            job=job,
+            assume_pgrp_leader=(os.name != "nt"),
+        )
+        try:
+            err_bytes = await asyncio.wait_for(
+                stderr_task,
+                timeout=min(0.4, HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS),
+            )
+        except TimeoutError:
+            stderr_task.cancel()
+            await asyncio.gather(stderr_task, return_exceptions=True)
+            err_bytes = b""
+    finally:
+        if not stderr_task.done():
+            stderr_task.cancel()
+            with suppress(BaseException):
+                await asyncio.wait_for(
+                    asyncio.gather(stderr_task, return_exceptions=True),
+                    timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                )
+        if job is not None:
+            with suppress(OSError):
+                job.close()
+    return err_bytes, leader_timed_out
+
+
 async def wait_for_leader_exit(
     process: asyncio.subprocess.Process,
     *,
@@ -854,10 +957,11 @@ async def wait_for_leader_exit(
 
     Returns `True` when the leader exited cleanly (or is already zombie/dead) before `timeout`, or
     `False` when a finite `timeout` elapsed while the leader was still alive so callers can
-    immediately escalate to `terminate_ephemeral_tree`.
+    immediately escalate to `terminate_process_tree`.
     """
 
     async def _poll_until_exit() -> None:
+        poll_interval = 0.025
         while process.returncode is None:
             try:
                 proc = psutil.Process(process.pid)
@@ -865,13 +969,18 @@ async def wait_for_leader_exit(
                     psutil.STATUS_ZOMBIE,
                     psutil.STATUS_DEAD,
                 ):
+                    # Yield once so the event loop's child watcher (`PidfdChildWatcher`) can reap
+                    # the exited leader and populate `process.returncode`.
+                    await asyncio.sleep(0)
                     return
             except psutil.NoSuchProcess:
+                await asyncio.sleep(0)
                 return
             except psutil.Error:
                 await process.wait()
                 return
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(poll_interval)
+            poll_interval = min(0.05, poll_interval + 0.01)
 
     if timeout is None:
         await _poll_until_exit()
