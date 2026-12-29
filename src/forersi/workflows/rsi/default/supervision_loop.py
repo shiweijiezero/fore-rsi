@@ -61,7 +61,7 @@ from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflows.rsi.change_ledger import compute_directory_overlay_ledger
 
 from .candidate_overlay import supervisor_principle_file_paths
-from .checkpoint import InnerSleepBaseline
+from .checkpoint import DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, InnerSleepBaseline
 from .inner_bootstrap import (
     bootstrap_managed_inner_session_zero_token,
     build_inner_launch_defaults,
@@ -369,17 +369,44 @@ async def run_supervision_subflow(
                 state = RsiStep.DIAGNOSE_INNER
                 continue
 
-            macro_wave_target = max(
-                workflow.default_outer_wave_events(sleep_inner_dir),
-                workflow.checkpoint.wake_after_inner_events,
+            p50_sec = (
+                pre_sleep_snap.settled_node_p50_seconds
+                if pre_sleep_snap is not None and pre_sleep_snap.settled_node_p50_seconds > 0
+                else None
             )
+            default_wave = workflow.default_outer_wave_events(
+                sleep_inner_dir,
+                node_duration_p50_seconds=p50_sec,
+            )
+            configured_wave = workflow.checkpoint.wake_after_inner_events
+            if configured_wave is None or (
+                p50_sec is not None
+                and configured_wave == DEFAULT_OUTER_WAKE_EVENTS
+                and default_wave < DEFAULT_OUTER_WAKE_EVENTS
+            ):
+                macro_wave_target = default_wave
+            else:
+                macro_wave_target = max(MIN_OUTER_WAKE_EVENTS, configured_wave)
             configured_check_sec = int(workflow.checkpoint.next_check_after_seconds or 0)
             stopped_cap = float(max(30, min(configured_check_sec or 300, 300)))
+            active_hyp_for_horizon = workflow.checkpoint.first_lap_hypothesis
+            explicit_verif_horizon = (
+                int(active_hyp_for_horizon.verification_horizon_sec)
+                if active_hyp_for_horizon is not None
+                and active_hyp_for_horizon.verification_horizon_sec is not None
+                and active_hyp_for_horizon.verification_horizon_sec > 0
+                else 0
+            )
             if has_pending_overlay_observation:
+                desired_verif = (
+                    explicit_verif_horizon
+                    or configured_check_sec
+                    or outer_pacing.outer_verification_horizon_seconds
+                )
                 normal_horizon_sec: float | None = float(
                     max(
-                        outer_pacing.outer_verification_horizon_seconds,
-                        configured_check_sec or outer_pacing.outer_verification_horizon_seconds,
+                        round(outer_pacing.outer_min_review_gap_seconds),
+                        desired_verif,
                     )
                 )
             elif configured_check_sec > 0:
@@ -474,7 +501,9 @@ async def run_supervision_subflow(
                     max(
                         0.0,
                         outer_pacing.outer_min_review_gap_seconds
-                        - max(0.0, float(workflow.task.elapsed_seconds) - float(last_review_elapsed)),
+                        - max(
+                            0.0, float(workflow.task.elapsed_seconds) - float(last_review_elapsed)
+                        ),
                     )
                     if last_review_elapsed is not None
                     else 0.0
@@ -1942,5 +1971,7 @@ def append_rsi_working_register(
         touched_paths=active_cand_touched,
         active_workspace=active_cand_ws,
         default_topics=("oversight", "eval", "code_style"),
-        items=() if step_label == RsiStep.DIAGNOSE_INNER.value else tuple(workflow.exploration_pool.list()),
+        items=()
+        if step_label == RsiStep.DIAGNOSE_INNER.value
+        else tuple(workflow.exploration_pool.list()),
     )

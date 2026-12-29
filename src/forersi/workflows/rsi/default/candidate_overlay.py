@@ -42,8 +42,11 @@ from forersi.workflow_runtimes.workflow_check import verify_workflow_contracts
 from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
 from forersi.workflows.task.default.overlay import (
     ACTIVE_WORKFLOW_STATE_NAME,
+    HOT_SWITCH_DELEGATED_CLASS_ATTRS,
+    HOT_SWITCH_DELEGATED_HOOKS,
     effective_active_workflow_dir,
     find_hot_switch_incompatible_overrides,
+    find_non_compositional_overlay_hooks,
 )
 
 from .inner_sessions import validate_non_recursive_inner_session
@@ -224,11 +227,19 @@ def validate_candidate_workflow_directory(
         raise ToolError(
             f"{label} failed workflow contract verification: {list(contract_bundle.violations)}"
         )
+    if non_compositional := find_non_compositional_overlay_hooks(loaded_cls):
+        raise ToolError(
+            f"{label} broke `WorkflowOverlayController` compositional `super()` delegation: "
+            f"{non_compositional}"
+        )
     if require_hot_switch_compatible and (
         incompatible := find_hot_switch_incompatible_overrides(loaded_cls)
     ):
         raise ToolError(
-            f"{label} overrides {incompatible} incompatible with live `.workflow-switch`."
+            f"{label} overrides {incompatible}, which is outside the live `.workflow-switch` "
+            f"delegated surface (class attrs: {list(HOT_SWITCH_DELEGATED_CLASS_ATTRS)}; "
+            f"hooks: {list(HOT_SWITCH_DELEGATED_HOOKS)}). Either stay within the delegated "
+            "surface or deploy structural changes via `forersi stop` + `forersi resume --workflow`."
         )
 
 
@@ -431,9 +442,7 @@ def _collect_rolled_back_overlay_dirs(workflow: RsiDefaultWorkflow) -> set[Path]
 
 def _compute_superseded_mature_ids(mature_items: list[ExplorationItem]) -> dict[str, list[str]]:
     """Map each superseded mature `exploration_id` to the mature descendant IDs that cover its lineage."""
-    mature_by_id = {
-        it.exploration_id: it for it in mature_items if it.exploration_id is not None
-    }
+    mature_by_id = {it.exploration_id: it for it in mature_items if it.exploration_id is not None}
     superseded_by: dict[str, list[str]] = {}
     for item in mature_items:
         desc_id = item.exploration_id
@@ -499,20 +508,14 @@ def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
 
     # Traverse frontier heads (non-superseded mature candidates) first so superseded ancestors
     # do not emit obsolete duplicate file entries for files already superseded by a mature child.
-    frontier_mature = [
-        it for it in active_mature if (it.exploration_id or "") not in superseded_by
-    ]
-    ancestor_mature = [
-        it for it in active_mature if (it.exploration_id or "") in superseded_by
-    ]
+    frontier_mature = [it for it in active_mature if (it.exploration_id or "") not in superseded_by]
+    ancestor_mature = [it for it in active_mature if (it.exploration_id or "") in superseded_by]
     for item in (*frontier_mature, *ancestor_mature):
         eid = item.exploration_id or ""
         parents_str = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or "root"
         checker_tag = item.checker_name or "unrecorded"
         is_blind_verified_non_baseline = (
-            eid != BASELINE_ID
-            and bool(item.checker_name)
-            and item.checker_name != "host-bootstrap"
+            eid != BASELINE_ID and bool(item.checker_name) and item.checker_name != "host-bootstrap"
         )
         superseded_tag = (
             f"; superseded by {', '.join(f'`#{d}`' for d in superseded_by[eid])}"
@@ -561,7 +564,11 @@ def write_upstream_graduation_handoff(workflow: RsiDefaultWorkflow) -> Path:
         stamp = str(raw_note.get("timestamp") or "").strip()
         source = str(raw_note.get("source") or "sidecar-watchdog").strip()
         rev_num = raw_note.get("review_number")
-        rev_tag = f" check-in #{rev_num}" if isinstance(rev_num, int) and not isinstance(rev_num, bool) else ""
+        rev_tag = (
+            f" check-in #{rev_num}"
+            if isinstance(rev_num, int) and not isinstance(rev_num, bool)
+            else ""
+        )
         header_line = f"### [{stamp}] `{source}`{rev_tag}" if stamp else f"### `{source}`{rev_tag}"
         watchdog_note_lines.extend(["", header_line, body])
         raw_ev = raw_note.get("inspected_paths")

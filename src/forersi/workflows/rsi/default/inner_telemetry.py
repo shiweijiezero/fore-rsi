@@ -35,6 +35,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
     compute_settled_since_primary_advance,
+    count_trailing_zero_hardware_retirements,
     is_unprobed_draft_retirement,
     is_zero_hardware_local_retirement,
     item_settlement_order_key,
@@ -106,6 +107,16 @@ _IMMEDIATE_OUTER_WAKE_PREFIXES: tuple[str, ...] = (
     "coordinator_",
     "supervisor_kicked_respawn",
     "checker_rework_requested",
+)
+_STRUCTURAL_COOLDOWN_BYPASS_PREFIXES: tuple[str, ...] = (
+    "inner_process_imbalance",
+    "inner_landmark_gap_stagnation",
+    "inner_frontier_stagnation",
+    "inner_local_self_retire_stagnation",
+    "frontier_stall_streak",
+    "external_reference_lag_streak",
+    "local_self_retire_without_promotion_streak",
+    "zero_hardware_local_self_retire_streak",
 )
 _BLIND_CHECKER_SPEND_KEYS: frozenset[str] = frozenset(
     {
@@ -871,6 +882,12 @@ def detect_inner_frontier_or_gap_stagnation(inner_dir: Path | None) -> str | Non
                 f"inner_local_self_retire_stagnation(streak={self_retire_streak},"
                 f"slots={active_slots})"
             )
+        zero_hw_streak = count_trailing_zero_hardware_retirements(items)
+        if zero_hw_streak >= max(MIN_OUTER_WAKE_EVENTS, active_slots):
+            return (
+                f"zero_hardware_local_self_retire_streak(streak={zero_hw_streak},"
+                f"slots={active_slots})"
+            )
     return None
 
 
@@ -904,7 +921,16 @@ def evaluate_inner_process_imbalance_wakeups(
     inner_cost = float(metrics.get("total_cost_usd") or 0.0)
     off_node_pct = float(metrics.get("off_node_spend_share_pct") or 0.0)
     hw_idle_pct = float(metrics.get("eval_hardware_idle_pct") or 0.0)
+    recent_window_s = float(metrics.get("recent_window_seconds") or 0.0)
+    recent_hw_idle_pct = float(metrics.get("recent_eval_hardware_idle_pct") or hw_idle_pct)
+    recent_settled = int(metrics.get("recent_settled_nodes") or 0)
+    recent_hw_settled = int(metrics.get("recent_hardware_settled_nodes") or 0)
+    recent_zd_nodes = int(metrics.get("recent_zero_diff_retired_nodes") or 0)
+    recent_zd_ratio_pct = float(metrics.get("recent_zero_diff_retired_ratio_pct") or 0.0)
+    zd_nodes = int(metrics.get("zero_diff_retired_nodes") or 0)
+    zd_spend_pct = float(metrics.get("zero_diff_retired_spend_share_pct") or 0.0)
     total_units = int(metrics.get("experiment_resource_units") or 0)
+    active_slots = max(1, read_active_explorer_slot_count(inner_dir))
 
     eff_pacing = pacing or resolve_session_proportional_pacing(
         workflow.session_directory,
@@ -951,28 +977,56 @@ def evaluate_inner_process_imbalance_wakeups(
 
     imbalance_window = max(300, round(window_sec * eff_pacing.outer_overhead_dilation))
     imbalance_bucket = int(spend_ratio // 0.15) + (elapsed_s // imbalance_window)
-    high_hw_idle = total_units > 0 and hw_idle_pct > 90.0 and elapsed_s >= imbalance_window
+    has_recent_window = recent_window_s >= min(300.0, imbalance_window * 0.5)
+    effective_hw_idle_pct = recent_hw_idle_pct if has_recent_window else hw_idle_pct
+    high_hw_idle = (
+        total_units > 0 and effective_hw_idle_pct >= 85.0 and elapsed_s >= imbalance_window
+    )
+    zd_min_nodes = max(3, min(6, active_slots))
+    high_zero_diff_churn = (
+        zd_nodes >= zd_min_nodes
+        and zd_spend_pct >= 15.0
+        and (recent_zd_nodes >= 2 or effective_hw_idle_pct >= 80.0)
+    ) or (recent_settled >= zd_min_nodes and recent_zd_ratio_pct >= 60.0 and recent_hw_settled == 0)
     high_inner_off_node_stall = off_node_pct >= 78.0 and (formal_evals == 0 or high_hw_idle)
     next_imbalance_bucket: int | None = None
     if (
         elapsed_s >= imbalance_window
-        and (inner_cost >= 4.0 or spend_ratio >= 0.10)
-        and (high_inner_off_node_stall or high_hw_idle)
+        and (inner_cost >= 4.0 or spend_ratio >= 0.10 or high_zero_diff_churn)
+        and (high_inner_off_node_stall or high_hw_idle or high_zero_diff_churn)
         and imbalance_bucket > prior_imbalance_bucket
     ):
         next_imbalance_bucket = imbalance_bucket
+        recent_win_m = max(1, round(recent_window_s / 60.0)) if recent_window_s >= 60.0 else 0
+        hw_label = (
+            f"recent_{recent_win_m}m_hw_idle={recent_hw_idle_pct:.0f}%/cum={hw_idle_pct:.0f}%"
+            if recent_win_m > 0
+            else f"hw_idle={hw_idle_pct:.0f}%"
+        )
+        zd_label = (
+            f",zero_diff_retired={zd_nodes}({zd_spend_pct:.1f}%)"
+            f",recent_zero_diff={recent_zd_nodes}/{recent_settled}"
+            if zd_nodes > 0
+            else ""
+        )
         triggers.append(
             f"inner_process_imbalance(off_node={off_node_pct:.0f}%,"
-            f"hw_idle={hw_idle_pct:.0f}%,"
+            f"{hw_label}{zd_label},"
             f"formal_evals={formal_evals},inner_cost=${inner_cost:.2f})"
         )
     return triggers, next_zero_bucket, next_imbalance_bucket
 
 
 def _is_immediate_outer_wake_reason(reason: str) -> bool:
-    """Return `True` for hard inner faults, operator steers, or post-switch overlay progress."""
+    """Return `True` for hard inner faults, operator steers, or zero-eval burn."""
     bare = reason.split("] ", 1)[-1] if reason.startswith("[") and "] " in reason else reason
     return bare.startswith(_IMMEDIATE_OUTER_WAKE_PREFIXES)
+
+
+def _is_structural_cooldown_bypass_reason(reason: str) -> bool:
+    """Return `True` for bucket/watermark-deduplicated structural imbalance or stagnation signals."""
+    bare = reason.split("] ", 1)[-1] if reason.startswith("[") and "] " in reason else reason
+    return bare.startswith(_STRUCTURAL_COOLDOWN_BYPASS_PREFIXES)
 
 
 def filter_macro_outer_wake_reasons(
@@ -1032,7 +1086,11 @@ def filter_macro_outer_wake_reasons(
             continue
         if bare == "inner_watchdog_intervention_published":
             continue
-        if in_outer_cooldown and not _is_immediate_outer_wake_reason(reason):
+        if (
+            in_outer_cooldown
+            and not _is_immediate_outer_wake_reason(reason)
+            and (observing_overlay or not _is_structural_cooldown_bypass_reason(reason))
+        ):
             continue
         macro.append(reason)
 
@@ -1048,11 +1106,15 @@ def filter_macro_outer_wake_reasons(
     stagnation_wave_step = max(MIN_OUTER_WAKE_EVENTS, wave_target)
     next_stagnation_count = last_stagnation_settled_count
     next_self_retire_watermark = last_self_retire_escalation_watermark
+    # Structural stagnation and self-retire streaks carry their own wave/watermark deduplication:
+    # bypass routine cooldown on baseline `#0` so ongoing waste never sleeps unreviewed, while
+    # still giving a newly deployed `.workflow-switch` candidate its first cooldown lap to settle.
+    allow_structural_stagnation = (not in_outer_cooldown) or (not observing_overlay)
     stagnation_due = (
-        not in_outer_cooldown
+        allow_structural_stagnation
         and current_settled >= last_stagnation_settled_count + stagnation_wave_step
     )
-    if not in_outer_cooldown and inner_dir is not None:
+    if allow_structural_stagnation and inner_dir is not None:
         db_file = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
         if db_file.is_file():
             with suppress(OSError, sqlite3.Error, ValueError):
@@ -1062,13 +1124,19 @@ def filter_macro_outer_wake_reasons(
                     inner_items,
                     active_explorer_slots=inner_slots,
                 )
-                if self_retire_streak == 0:
+                zero_hw_streak = count_trailing_zero_hardware_retirements(inner_items)
+                zero_hw_threshold = max(MIN_OUTER_WAKE_EVENTS, inner_slots)
+                effective_local_streak = max(
+                    self_retire_streak,
+                    zero_hw_streak if zero_hw_streak >= zero_hw_threshold else 0,
+                )
+                if effective_local_streak == 0:
                     next_self_retire_watermark = 0
                 elif (
                     next_self_retire_watermark == 0
-                    or self_retire_streak >= next_self_retire_watermark + max(2, inner_slots)
+                    or effective_local_streak >= next_self_retire_watermark + max(2, inner_slots)
                 ):
-                    next_self_retire_watermark = self_retire_streak
+                    next_self_retire_watermark = effective_local_streak
                     stagnation_due = True
     if stagnation_due and (stagnation := detect_inner_frontier_or_gap_stagnation(inner_dir)):
         next_stagnation_count = current_settled
