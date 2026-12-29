@@ -679,7 +679,27 @@ def count_trailing_zero_hardware_retirements(items: Sequence[ExplorationItem]) -
     return streak
 
 
-_MARKDOWN_LINK_RE = re.compile(r"^\[[^\]]*\]\(([^()\s]+(?:\([^()]*\)[^()\s]*)*)\)$")
+_MARKDOWN_LINK_RE = re.compile(
+    r"""^\[[^\]]*\]\(\s*(?:<([^<>\s]+)>|([^()\s]+(?:\([^()]*\)[^()\s]*)*))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)$"""
+)
+_SESSION_INTERNAL_CACHE_PARENT_DIRS = frozenset(
+    {
+        "workspace",
+        "runtime",
+        "shared",
+        "artifacts",
+        "attempts",
+        "revisions",
+        "knowledge",
+    }
+)
+_SESSION_INTERNAL_CACHE_GRANDPARENT_DIRS = frozenset(
+    {
+        "workspaces",
+        "explorations",
+        "subworkflows",
+    }
+)
 
 
 def _strip_trailing_parenthetical_notes(text: str) -> str:
@@ -713,18 +733,27 @@ def _strip_trailing_parenthetical_notes(text: str) -> str:
 
 def _has_valid_cache_external_subpath(normalized_slashes: str) -> bool:
     """Return `True` only for non-empty `cache/repos/<asset>` or `cache/literature/<asset>` paths."""
-    if any(ch.isspace() for ch in normalized_slashes):
+    if any(ch.isspace() for ch in normalized_slashes) or "://" in normalized_slashes:
+        return False
+    all_parts = [seg for seg in normalized_slashes.split("/") if seg]
+    if not all_parts or ".." in all_parts:
         return False
     lower = normalized_slashes.lower()
+    is_abs = normalized_slashes.startswith("/") or bool(re.match(r"^[a-zA-Z]:/", normalized_slashes))
     for prefix in ("cache/repos/", "cache/literature/"):
         tail: str | None = None
         if lower.startswith(prefix):
             tail = normalized_slashes[len(prefix) :].strip("/")
-        elif (idx := lower.find(f"/{prefix}")) >= 0:
+        elif is_abs and (idx := lower.find(f"/{prefix}")) >= 0:
+            prefix_parts = [seg.lower() for seg in normalized_slashes[:idx].split("/") if seg]
+            if prefix_parts and prefix_parts[-1] in _SESSION_INTERNAL_CACHE_PARENT_DIRS:
+                return False
+            if len(prefix_parts) >= 2 and prefix_parts[-2] in _SESSION_INTERNAL_CACHE_GRANDPARENT_DIRS:
+                return False
             tail = normalized_slashes[idx + len(prefix) + 1 :].strip("/")
         if tail is not None:
             parts = [seg for seg in tail.split("/") if seg]
-            return bool(parts) and ".." not in parts and any(seg != "." for seg in parts)
+            return bool(parts) and any(seg != "." for seg in parts)
     return False
 
 
@@ -740,7 +769,7 @@ def normalize_external_reference(ref: str) -> str | None:
         return None
     stripped_outer = _strip_trailing_parenthetical_notes(cleaned).strip().strip("`'\"").strip()
     if md_match := _MARKDOWN_LINK_RE.match(stripped_outer):
-        stripped_outer = md_match.group(1).strip()
+        stripped_outer = (md_match.group(1) or md_match.group(2) or "").strip()
     core = _strip_trailing_parenthetical_notes(stripped_outer).strip().strip("`'\"").strip()
     if not core:
         return None

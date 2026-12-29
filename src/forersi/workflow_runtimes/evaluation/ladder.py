@@ -25,7 +25,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -72,6 +72,7 @@ __all__ = [
     "run_candidate_wave_precheck",
     "seal_readonly_integrity_manifest",
     "unlock_shared_readonly_paths",
+    "validate_contract_env_references",
 ]
 
 AUTO_EVAL_AGENT_NAME = "auto-eval"
@@ -136,8 +137,17 @@ _CONTRACT_ENV_VAR_NAMES: frozenset[str] = frozenset(
         "FRSI_UNIT_COUNT",
     }
 )
-_FRSI_ENV_ASSIGN_RE = re.compile(r"(?:^|[\s;&|(])(?:export\s+)?(FRSI_[A-Za-z0-9_]+)\s*=")
-_FRSI_ENV_REF_RE = re.compile(r"\$(?:\{(FRSI_[A-Za-z0-9_]+)\b|(FRSI_[A-Za-z0-9_]+)\b)")
+_FRSI_ENV_ASSIGN_RE = re.compile(
+    r"""(?:^|[\s;&|('"`])(?:(?:export|local|readonly|declare|typeset)(?:\s+-[A-Za-z]+)*\s+)?(FRSI_[A-Za-z0-9_]+)\+?="""
+)
+_FRSI_FOR_SELECT_BIND_RE = re.compile(
+    r"""(?:^|[\s;&|('"`])(?:for|select)\s+(FRSI_[A-Za-z0-9_]+)\b"""
+)
+_FRSI_PRINTF_V_BIND_RE = re.compile(r"""\bprintf\s+-v\s+(FRSI_[A-Za-z0-9_]+)\b""")
+_FRSI_READ_CMD_RE = re.compile(r"""(?:^|[\s;&|('"`])read\b((?:"[^"]*"|'[^']*'|[^;&|\n)`'"])+)""")
+_FRSI_DEFAULT_ASSIGN_RE = re.compile(r"""\$\{(FRSI_[A-Za-z0-9_]+):?=""")
+_FRSI_IDENT_RE = re.compile(r"FRSI_[A-Za-z0-9_]+")
+_READ_FLAGS_WITH_VALUE = frozenset({"d", "i", "n", "N", "p", "t", "u"})
 _SHARED_SCRIPT_REF_RE = re.compile(
     r"""(?:(?:\{shared_dir\}|\$\{?FRSI_SHARED_DIR\}?|\{session_dir\}/shared|\$\{?FRSI_SESSION_DIR\}?/shared)/|(?:^|[\s"'`=])(?:\./)?shared/)([A-Za-z0-9._/-]+)"""
 )
@@ -151,6 +161,8 @@ _MUTABLE_SESSION_TOP_DIRS = frozenset(
         "explorations",
         "subworkflows",
         "knowledge",
+        "cache",
+        "report_assets",
     }
 )
 _SPEC_EXPLICIT_TOPOLOGY_RE = re.compile(
@@ -458,35 +470,13 @@ class DeterministicEvalContract(BaseModel):
                     if pat not in clean_specs:
                         clean_specs.append(pat)
 
-        labeled_commands: list[tuple[str, str]] = [
-            (f"ladder.rungs[{rung.rung_id!r}].command", rung.command) for rung in self.ladder.rungs
-        ]
-        if self.precheck_command:
-            labeled_commands.append(("precheck_command", self.precheck_command))
-        if clean_cleanup := self.cleanup_command.strip():
-            labeled_commands.append(("cleanup_command", clean_cleanup))
-        for label, cmd in labeled_commands:
-            inline_assigned = {m.group(1) for m in _FRSI_ENV_ASSIGN_RE.finditer(cmd)}
-            unknown_vars = sorted(
-                {
-                    var_name
-                    for m in _FRSI_ENV_REF_RE.finditer(cmd)
-                    if (var_name := m.group(1) or m.group(2))
-                    and var_name not in _CONTRACT_ENV_VAR_NAMES
-                    and var_name not in inline_assigned
-                    and var_name not in os.environ
-                }
-            )
-            if unknown_vars:
-                valid_list = ", ".join(sorted(_CONTRACT_ENV_VAR_NAMES))
-                bad_list = ", ".join(f"`${name}`" for name in unknown_vars)
-                errors.append(
-                    f"`{label}` references unknown `FRSI_*` environment variable(s) {bad_list} "
-                    f"(supported contract variables: {valid_list})."
-                )
-
         if errors:
-            raise ValueError(errors[0] if len(errors) == 1 else "Multiple `DeterministicEvalContract` validation errors:\n- " + "\n- ".join(errors))
+            raise ValueError(
+                errors[0]
+                if len(errors) == 1
+                else "Multiple `DeterministicEvalContract` validation errors:\n- "
+                + "\n- ".join(errors)
+            )
 
         def _norm_globs(items: Sequence[str]) -> list[str]:
             return list(
@@ -507,7 +497,7 @@ class DeterministicEvalContract(BaseModel):
         }
         self.hot_reload_paths = _norm_globs(self.hot_reload_paths)
         self.milestone_file = clean_milestone
-        self.cleanup_command = clean_cleanup
+        self.cleanup_command = self.cleanup_command.strip()
         return self
 
     def resolve_rung(self, mode: _DeterministicEvalMode) -> EvaluationRung | None:
@@ -1048,6 +1038,7 @@ def _render_deterministic_command(
     env = {
         **os.environ,
         "PYTHONUTF8": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
         "ARTIFACTS_DIR": artifacts_str,
         "FRSI_SESSION_DIR": session_str,
         "FRSI_SHARED_DIR": shared_str,
@@ -1373,9 +1364,7 @@ def seal_readonly_integrity_manifest(
     entries: list[_ReadonlyFileEntry] = []
     for fpath in sorted(files_to_seal, key=str):
         st = os.lstat(fpath)
-        in_session = _is_sealable_session_path(
-            fpath, session_root=session_root, shared_root=shared_root
-        )
+        in_session = fpath.is_relative_to(shared_root)
         entries.append(
             _ReadonlyFileEntry(
                 path=_encode(fpath),
@@ -1629,6 +1618,7 @@ async def execute_deterministic_evaluation(
             run_tmp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             report_json_path.unlink(missing_ok=True)
             milestones_path.unlink(missing_ok=True)
+            _purge_workspace_readonly_bytecode(workspace_path, manifest)
 
         await asyncio.to_thread(_prepare_dirs)
         env["TMPDIR"] = env["TMP"] = env["TEMP"] = str(run_tmp_dir)
@@ -2449,21 +2439,36 @@ def _collect_contract_readonly_roots(
             seen.add(canonical)
             resolved_roots.append(canonical)
 
+    def _first_symlink_component(target: Path, stop_root: Path) -> Path | None:
+        cur = target
+        while cur != stop_root and cur != cur.parent:
+            if cur.is_symlink():
+                return cur
+            cur = cur.parent
+        return None
+
     def _try_add_workspace_rel(rel_posix: str, *, raw_entry: str) -> bool:
         for ws_root in _get_ref_workspaces():
             cand = ws_root / rel_posix
-            if not cand.exists() and not cand.is_symlink():
+            sym_component = _first_symlink_component(cand, ws_root)
+            if not cand.exists() and sym_component is None:
                 continue
-            if cand.is_symlink():
+            if sym_component is not None:
+                if not cand.exists():
+                    raise ValueError(
+                        f"Workspace read-only path `{raw_entry}` (`{cand}`) is a broken symlink."
+                    )
                 target = cand.resolve()
                 if not target.is_relative_to(ws_root):
                     raise ValueError(
                         f"Workspace read-only path `{raw_entry}` (`{cand}`) is a symlink escaping `{ws_root}`."
                     )
-                if not cand.exists():
-                    raise ValueError(
-                        f"Workspace read-only path `{raw_entry}` (`{cand}`) is a broken symlink."
-                    )
+                resolved_rel = target.relative_to(ws_root).as_posix()
+                sym_rel = sym_component.relative_to(ws_root).as_posix()
+                raise ValueError(
+                    f"Workspace read-only path `{raw_entry}` traverses symlink `{sym_rel}`; "
+                    f"list the resolved relative target path `{resolved_rel}` directly in `readonly_paths`."
+                )
             canonical = cand.resolve()
             if not canonical.is_relative_to(ws_root):
                 raise ValueError(
@@ -2571,6 +2576,183 @@ def _collect_contract_readonly_roots(
                         ):
                             _add(resolved_tp, explicit=False)
     return resolved_roots, workspace_roots
+
+
+def validate_contract_env_references(
+    contract: DeterministicEvalContract,
+    *,
+    allowed_env_vars: Collection[str] | None = None,
+) -> list[str]:
+    """Return validation errors for unknown `$FRSI_*` variable references in `contract` commands.
+
+    Called at contract registration time (never during Pydantic `checkpoint.json` deserialization)
+    so persisted sessions never fail to reload across ambient shell environment differences.
+    Respects single-quoted literals, backslash-escaped `\\$`, POSIX defaulted/conditional expansions
+    (`${FRSI_X:-...}`, `:=`, `:+`, `-`, `=`, `+`), and inline shell bindings (`=`, `+=`, `for`,
+    `select`, `read`, `printf -v`).
+    """
+    labeled_commands: list[tuple[str, str]] = [
+        (f"ladder.rungs[{rung.rung_id!r}].command", rung.command) for rung in contract.ladder.rungs
+    ]
+    if contract.precheck_command:
+        labeled_commands.append(("precheck_command", contract.precheck_command))
+    if contract.cleanup_command:
+        labeled_commands.append(("cleanup_command", contract.cleanup_command))
+
+    ambient_allowed = frozenset(allowed_env_vars or ())
+    errors: list[str] = []
+    valid_list = ", ".join(sorted(_CONTRACT_ENV_VAR_NAMES))
+    for label, cmd in labeled_commands:
+        inline_defined = _collect_inline_defined_frsi_vars(cmd)
+        allowed = _CONTRACT_ENV_VAR_NAMES | inline_defined | ambient_allowed
+        unknown = _find_unknown_frsi_env_refs(cmd, allowed_names=allowed)
+        if unknown:
+            bad_list = ", ".join(f"`${name}`" for name in unknown)
+            errors.append(
+                f"`{label}` references unknown `FRSI_*` environment variable(s) {bad_list} "
+                f"(supported contract variables: {valid_list})."
+            )
+    return errors
+
+
+def _collect_inline_defined_frsi_vars(cmd: str) -> set[str]:
+    """Collect `FRSI_*` variable names bound inline via shell assignment, `for`, `select`, `read`, or `printf -v`."""
+    defined: set[str] = set()
+    for pattern in (
+        _FRSI_ENV_ASSIGN_RE,
+        _FRSI_FOR_SELECT_BIND_RE,
+        _FRSI_PRINTF_V_BIND_RE,
+        _FRSI_DEFAULT_ASSIGN_RE,
+    ):
+        for match in pattern.finditer(cmd):
+            defined.add(match.group(1))
+    for read_match in _FRSI_READ_CMD_RE.finditer(cmd):
+        tail = read_match.group(1)
+        try:
+            tokens = shlex.split(tail)
+        except ValueError:
+            tokens = tail.split()
+        skip_next = False
+        for tok in tokens:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok == "--":
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                if tok[-1] in _READ_FLAGS_WITH_VALUE:
+                    skip_next = True
+                continue
+            if _FRSI_IDENT_RE.fullmatch(tok):
+                defined.add(tok)
+    return defined
+
+
+def _find_unknown_frsi_env_refs(cmd: str, *, allowed_names: Collection[str]) -> list[str]:
+    """Scan unquoted and double-quoted shell text for active `$FRSI_*` references outside `allowed_names`."""
+    unknown: set[str] = set()
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if not in_double and ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n:
+            if cmd[i + 1] == "{":
+                match = _FRSI_IDENT_RE.match(cmd, i + 2)
+                if match is not None:
+                    var_name = match.group(0)
+                    end_idx = match.end()
+                    rest = cmd[end_idx:]
+                    if (
+                        not rest.startswith((":-", ":=", ":+", "-", "=", "+"))
+                        and var_name not in allowed_names
+                    ):
+                        unknown.add(var_name)
+                    i = end_idx
+                    continue
+            else:
+                match = _FRSI_IDENT_RE.match(cmd, i + 1)
+                if match is not None:
+                    var_name = match.group(0)
+                    if var_name not in allowed_names:
+                        unknown.add(var_name)
+                    i = match.end()
+                    continue
+        i += 1
+    return sorted(unknown)
+
+
+def _purge_workspace_readonly_bytecode(
+    workspace_path: Path | None,
+    manifest: ReadonlyIntegrityManifest | None,
+) -> None:
+    """Purge pre-existing `.pyc`/`.pyo`/`__pycache__` inside writable workspace read-only paths before eval."""
+    if (
+        workspace_path is None
+        or manifest is None
+        or not manifest.workspace_readonly_roots
+        or not workspace_path.is_dir()
+    ):
+        return
+    ws_root = workspace_path.resolve()
+    for raw_ws_root in manifest.workspace_readonly_roots:
+        rel_root = raw_ws_root.strip().replace("\\", "/").lstrip("/")
+        if not rel_root or ".." in Path(rel_root).parts:
+            continue
+        ws_target = ws_root / rel_root
+        if ws_target.is_symlink() or not ws_target.exists():
+            continue
+        resolved_target = ws_target.resolve()
+        if not resolved_target.is_relative_to(ws_root):
+            continue
+        if resolved_target.is_file():
+            pycache_dir = resolved_target.parent / "__pycache__"
+            if pycache_dir.is_dir() and not pycache_dir.is_symlink():
+                stem = resolved_target.stem
+                for suffix in (".pyc", ".pyo"):
+                    for cached in pycache_dir.glob(f"{stem}.*{suffix}"):
+                        if cached.is_file() and not cached.is_symlink():
+                            with suppress(OSError):
+                                cached.unlink(missing_ok=True)
+            for suffix in (".pyc", ".pyo"):
+                direct = resolved_target.with_suffix(suffix)
+                if direct != resolved_target and direct.is_file() and not direct.is_symlink():
+                    with suppress(OSError):
+                        direct.unlink(missing_ok=True)
+        elif resolved_target.is_dir():
+            for dirpath_str, dirnames, filenames in os.walk(
+                resolved_target, topdown=True, followlinks=False
+            ):
+                cur_dir = Path(dirpath_str)
+                for dname in list(dirnames):
+                    if dname == "__pycache__":
+                        cdir = cur_dir / dname
+                        if not cdir.is_symlink():
+                            shutil.rmtree(cdir, ignore_errors=True)
+                        dirnames.remove(dname)
+                for fname in filenames:
+                    if fname.lower().endswith((".pyc", ".pyo")):
+                        cfile = cur_dir / fname
+                        if not cfile.is_symlink():
+                            with suppress(OSError):
+                                cfile.unlink(missing_ok=True)
 
 
 def _is_ephemeral_readonly_cache_entry(path: Path, root: Path) -> bool:
