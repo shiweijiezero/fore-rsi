@@ -492,7 +492,7 @@ def flush_checkpoint_snapshot(
     snapshot: LeadCheckerCheckpoint | None = None,
     *,
     checkpoint_json: str | None = None,
-    elapsed_json: str | None = None,
+    elapsed_snapshot: tuple[int, str] | None = None,
     telemetry_lines: Sequence[str] | None = None,
 ) -> None:
     """Write an immutable checkpoint snapshot and active elapsed time atomically to disk.
@@ -502,8 +502,9 @@ def flush_checkpoint_snapshot(
     """
     if workflow.standby or workflow.storage_abandoned:
         return
-    if elapsed_json is not None:
-        workflow.task.write_elapsed_json(elapsed_json)
+    if elapsed_snapshot is not None:
+        elapsed_seq, elapsed_json = elapsed_snapshot
+        workflow.task.write_elapsed_json(elapsed_json, seq=elapsed_seq)
     elif checkpoint_json is None:
         workflow.task.flush_elapsed()
     save_pool_checkpoint(

@@ -225,6 +225,7 @@ class _CoalescedDiskWriter:
         self._written_seq = 0
         self._pending: tuple[int, Callable[[], None]] | None = None
         self._task: asyncio.Task[None] | None = None
+        self._inflight_writes: set[asyncio.Task[None]] = set()
         self._wake: asyncio.Event | None = None
 
     def _next_seq(self) -> int:
@@ -279,6 +280,8 @@ class _CoalescedDiskWriter:
         write_task = asyncio.create_task(
             asyncio.to_thread(self._run_guarded, seq, write_fn, force_sync=force_sync)
         )
+        self._inflight_writes.add(write_task)
+        write_task.add_done_callback(self._inflight_writes.discard)
         try:
             await asyncio.shield(write_task)
         except asyncio.CancelledError:
@@ -295,12 +298,20 @@ class _CoalescedDiskWriter:
     async def drain(self) -> None:
         if self._wake is not None:
             self._wake.set()
-        await drain_tasks_uncancelled((self._task,), cancel=False)
+        while True:
+            inflight = tuple(
+                task
+                for task in (self._task, *self._inflight_writes)
+                if task is not None and not task.done()
+            )
+            if not inflight:
+                break
+            await drain_tasks_uncancelled(inflight, cancel=False)
         self._task = None
         if (pending := self._pending) is not None:
             self._pending = None
             seq, write_fn = pending
-            await asyncio.to_thread(self._run_guarded, seq, write_fn, force_sync=True)
+            await self._run_off_loop(seq, write_fn, force_sync=True)
 
     async def _drain_loop(self, can_coalesce: Callable[[], bool]) -> None:
         while self._pending is not None:

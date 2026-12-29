@@ -795,23 +795,50 @@ def _render_active_live_heritage_markdown(
     return "\n\n".join(blocks).rstrip() + "\n"
 
 
+_MIN_DEDUP_PARAGRAPH_BYTES = 120
+
+
+def _fence_run(stripped: str) -> tuple[str, int, str] | None:
+    """Return `(fence_char, run_length, trailing_text)` when `stripped` starts with `>=3` `` ` `` or `~`."""
+    if not stripped or stripped[0] not in ("`", "~"):
+        return None
+    ch = stripped[0]
+    run = len(stripped) - len(stripped.lstrip(ch))
+    return (ch, run, stripped[run:]) if run >= 3 else None
+
+
+def _is_atx_heading(block: str) -> bool:
+    """Return `True` only for single-line ATX Markdown headings (`1..6` `#` + space/tab/EOL)."""
+    if "\n" in block:
+        return False
+    stripped = block.lstrip()
+    hashes = len(stripped) - len(stripped.lstrip("#"))
+    return 1 <= hashes <= 6 and (hashes == len(stripped) or stripped[hashes] in (" ", "\t"))
+
+
 def _split_prose_blocks(prose: str) -> list[tuple[str, bool]]:
     """Split `prose` into `(block, is_fenced)` paragraphs while keeping fenced code blocks intact."""
     blocks: list[tuple[str, bool]] = []
     buf: list[str] = []
-    in_fence = False
-    fence_marker = ""
+    fence_char = ""
+    fence_len = 0
     has_fence = False
     for line in prose.splitlines():
         stripped = line.lstrip()
-        if stripped.startswith(("```", "~~~")):
-            marker = stripped[:3]
-            if not in_fence:
-                in_fence, fence_marker, has_fence = True, marker, True
-            elif marker == fence_marker:
-                in_fence, fence_marker = False, ""
+        fence = _fence_run(stripped)
+        if not fence_char and fence is not None and (fence[0] == "~" or "`" not in fence[2]):
+            fence_char, fence_len, has_fence = fence[0], fence[1], True
             buf.append(line)
-        elif not in_fence and not line.strip():
+        elif (
+            fence_char
+            and fence is not None
+            and fence[0] == fence_char
+            and fence[1] >= fence_len
+            and not fence[2].strip()
+        ):
+            fence_char, fence_len = "", 0
+            buf.append(line)
+        elif not fence_char and not line.strip():
             if buf:
                 blocks.append(("\n".join(buf).strip(), has_fence))
                 buf.clear()
@@ -860,7 +887,7 @@ def _deduplicate_live_heritage_entries(
     *,
     is_human_chat_role: bool,
 ) -> tuple[str, ...]:
-    """Fold exact cross-turn duplicate paragraphs across assistant prose, keeping the latest copy."""
+    """Fold exact cross-turn duplicate long paragraphs across assistant prose, keeping the latest copy."""
     if len(entries) <= 1:
         return tuple(entries)
     seen_across_turns: set[str] = set()
@@ -874,14 +901,19 @@ def _deduplicate_live_heritage_entries(
         turn_seen: set[str] = set()
         kept_blocks: list[tuple[str, bool, bool]] = []
         for block, is_fenced in _split_prose_blocks(body):
-            is_heading = "\n" not in block and block.lstrip().startswith("#")
+            is_heading = _is_atx_heading(block)
             norm = " ".join(block.split())
-            if not is_fenced and not is_heading and norm in seen_across_turns:
+            dedup_eligible = (
+                not is_fenced
+                and not is_heading
+                and len(norm.encode("utf-8")) >= _MIN_DEDUP_PARAGRAPH_BYTES
+            )
+            if dedup_eligible and norm in seen_across_turns:
                 if kept_blocks and kept_blocks[-1][1]:
                     kept_blocks[-1] = (kept_blocks[-1][0], True, True)
                 continue
             kept_blocks.append((block, is_heading, False))
-            if not is_fenced and not is_heading and norm:
+            if dedup_eligible:
                 turn_seen.add(norm)
         seen_across_turns.update(turn_seen)
         pruned_blocks = [
@@ -895,8 +927,7 @@ def _deduplicate_live_heritage_entries(
         ]
         rebuilt_body = "\n\n".join(pruned_blocks).strip()
         if not rebuilt_body:
-            if prefix:
-                kept_reversed.append(prefix)
+            kept_reversed.append(entry)
             continue
         sep = "\n" if is_human_chat_role else " "
         rebuilt = f"{prefix}\n{marker}{sep}{rebuilt_body}" if prefix else f"{marker}{sep}{rebuilt_body}"

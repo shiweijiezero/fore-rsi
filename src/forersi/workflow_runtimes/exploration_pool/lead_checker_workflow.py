@@ -1206,14 +1206,14 @@ class LeadCheckerPoolWorkflow[
         checkpoint_json = (
             json.dumps(snapshot.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n"
         )
-        elapsed_json = self.task.snapshot_elapsed_json()
+        elapsed_snapshot = self.task.snapshot_elapsed_json()
         telemetry_lines: tuple[str, ...] | None = (
             tuple(self.telemetry_progress_lines()) if self.has_owned_exploration_pool() else None
         )
         return lambda: flush_checkpoint_snapshot(
             self,
             checkpoint_json=checkpoint_json,
-            elapsed_json=elapsed_json,
+            elapsed_snapshot=elapsed_snapshot,
             telemetry_lines=telemetry_lines,
         )
 
