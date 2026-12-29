@@ -1212,7 +1212,7 @@ class KnowledgeWorkflowBase[
         target_session = self.resolve_target_session_dir()
         working_dir: Path | None = None
         with suppress(OSError, ValueError):
-            from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+            from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
             rec = WorkflowRunner.read_workflow_session(target_session)
             raw_wd = (

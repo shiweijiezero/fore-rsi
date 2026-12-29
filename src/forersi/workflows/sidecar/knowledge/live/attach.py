@@ -439,6 +439,8 @@ class AttachedKnowledgeLiveSidecar:
                         "pending_review",
                         review_manifest.before_tree_digest if review_manifest is not None else "",
                         tuple(review_manifest.changed_files) if review_manifest is not None else (),
+                        (sub_wf.checkpoint.pending_feedback or "").strip(),
+                        tuple(sub_wf.checkpoint.pending_wake_reasons),
                     )
                     if not explicit_flush:
                         if (
@@ -567,6 +569,7 @@ class AttachedKnowledgeLiveSidecar:
                         tuple(unprocessed) if batch_due else (),
                         scout_plan.trigger_signatures,
                         (sub_wf.checkpoint.pending_feedback or "").strip(),
+                        tuple(sub_wf.checkpoint.pending_wake_reasons),
                     )
                     if has_primary_trigger
                     else ("pending_draft",)

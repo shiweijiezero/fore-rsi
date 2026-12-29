@@ -47,6 +47,7 @@ __all__ = [
     "EXPLORATION_NAME_FIELD_DESCRIPTION",
     "EXPLORATION_RECORD_FILENAME",
     "NODE_PREFIX_PATH_RE",
+    "NON_KNOWLEDGE_BARE_PREFIXES",
     "PROGRESS_FILENAME",
     "SETTLED_EXPLORATION_STATUSES",
     "ExecutionEfficiencySummary",
@@ -76,7 +77,7 @@ PROGRESS_FILENAME = "progress.md"
 _BARE_KNOWLEDGE_REL_RE = re.compile(
     r"^(?:\.\./)?([A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*){1,3}\.[A-Za-z0-9_-]+)$"
 )
-_NON_KNOWLEDGE_BARE_PREFIXES: frozenset[str] = frozenset(
+NON_KNOWLEDGE_BARE_PREFIXES: frozenset[str] = frozenset(
     {
         "cache",
         "shared",
@@ -1228,7 +1229,7 @@ def normalize_knowledge_ref_entry(
             head = parts[0].lower()
             tail_name = parts[-1].lower()
             if (
-                head not in _NON_KNOWLEDGE_BARE_PREFIXES
+                head not in NON_KNOWLEDGE_BARE_PREFIXES
                 and tail_name not in _NON_KNOWLEDGE_BARE_FILENAMES
             ):
                 rel_knowledge = f"knowledge/{rel_body}"

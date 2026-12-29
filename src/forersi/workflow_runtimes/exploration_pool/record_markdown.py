@@ -17,6 +17,7 @@ from textwrap import indent
 
 from forersi.workflow_runtimes.exploration_pool.models import (
     EXPLORATION_RECORD_FILENAME,
+    NON_KNOWLEDGE_BARE_PREFIXES,
     ExplorationItem,
     format_item_execution_efficiency,
     format_minute_duration,
@@ -62,6 +63,9 @@ _PROSE_BARE_CARD_PATH_RE = re.compile(
 )
 _BUILTIN_KNOWLEDGE_PACKAGE_PREFIXES: frozenset[str] = frozenset(
     {"general", "inference", "quantum", "workflows"}
+)
+_NON_KNOWLEDGE_WORKFLOW_LAYER_DIRS: frozenset[str] = frozenset(
+    {"task", "rsi", "maintain", "sidecar"}
 )
 _BARE_CARD_CONTEXT_PREFIX_RE = re.compile(
     r"(?:\b(?:knowledge|mounted|prior|cited|existing|reference|domain)?\s*cards?\b|"
@@ -252,6 +256,13 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
                     match.group(0),
                     allow_bare_category=False,
                 )
+                norm_tail = _canonical_knowledge_tail(norm_path)
+                if norm_tail not in canonical_by_tail and (
+                    linked := unique_ref_suffixes.get(norm_tail)
+                ):
+                    record_ref(linked, explicit_disproved or clause_disproved)
+                    matched_in_clause.add(linked)
+                    continue
                 if canonical := record_ref(norm_path, explicit_disproved or clause_disproved):
                     matched_in_clause.add(canonical)
             for match in _PROSE_RELATIVE_CARD_PATH_RE.finditer(clause):
@@ -284,6 +295,11 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
                 is_builtin_pkg_card = (
                     len(bare_parts) == 3
                     and bare_parts[0] in _BUILTIN_KNOWLEDGE_PACKAGE_PREFIXES
+                    and bare_parts[1] not in NON_KNOWLEDGE_BARE_PREFIXES
+                    and not (
+                        bare_parts[0] == "workflows"
+                        and bare_parts[1] in _NON_KNOWLEDGE_WORKFLOW_LAYER_DIRS
+                    )
                 )
                 prefix_window = clause[max(0, start - 36) : start]
                 has_card_context = bool(_BARE_CARD_CONTEXT_PREFIX_RE.search(prefix_window))
