@@ -58,6 +58,7 @@ from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflows.rsi.change_ledger import compute_directory_overlay_ledger
 
 from .candidate_overlay import supervisor_principle_file_paths
+from .checkpoint import InnerSleepBaseline
 from .inner_bootstrap import (
     bootstrap_managed_inner_session_zero_token,
     build_inner_launch_defaults,
@@ -327,11 +328,6 @@ async def run_supervision_subflow(
                 workflow.default_outer_wave_events(sleep_inner_dir),
                 workflow.checkpoint.wake_after_inner_events,
             )
-            pre_sleep_settled = (
-                pre_sleep_snap.hardware_settled_items
-                if pre_sleep_snap is not None
-                else read_settled_non_baseline_count(sleep_inner_dir)
-            )
             configured_check_sec = int(workflow.checkpoint.next_check_after_seconds or 0)
             if not inner_healthy_running:
                 horizon_sec: float | None = float(max(30, min(configured_check_sec or 300, 300)))
@@ -351,18 +347,113 @@ async def run_supervision_subflow(
                 )
             else:
                 horizon_sec = None
-            sleep_baselines: dict[str, SessionSnapshot] = {}
+
             active_ref = (workflow.checkpoint.active_inner_session or "").strip()
-            if active_ref and pre_sleep_snap is not None:
-                sleep_baselines[active_ref] = pre_sleep_snap
+            tracked_refs: list[str] = []
+            if active_ref:
+                tracked_refs.append(active_ref)
             for managed_ref in workflow.checkpoint.managed_inner_sessions:
                 clean_ref = (managed_ref or "").strip()
-                if clean_ref and clean_ref not in sleep_baselines:
-                    managed_snap = await workflow.inner_monitor.snapshot_async(clean_ref)
-                    if managed_snap is not None:
-                        sleep_baselines[clean_ref] = managed_snap
+                if clean_ref and clean_ref not in tracked_refs:
+                    tracked_refs.append(clean_ref)
 
-            sleep_deadline = monotonic() + horizon_sec if horizon_sec is not None else None
+            saved_baselines = workflow.checkpoint.last_review_sleep_baselines
+            baselines_changed = False
+            for stale_ref in [ref for ref in saved_baselines if ref not in tracked_refs]:
+                saved_baselines.pop(stale_ref, None)
+                baselines_changed = True
+
+            sleep_baselines: dict[str, SessionSnapshot] = {}
+            active_kicks_now = read_inner_kick_counts(sleep_inner_dir)
+            active_hyp_entry = workflow.checkpoint.first_lap_hypothesis
+            active_overlay_settled_now = (
+                await asyncio.to_thread(
+                    count_settled_nodes_for_workflow_source,
+                    sleep_inner_dir,
+                    active_hyp_entry.switched_workflow_dir,
+                )
+                if active_hyp_entry is not None
+                else None
+            )
+            for ref in tracked_refs:
+                live_snap = (
+                    pre_sleep_snap
+                    if ref == active_ref and pre_sleep_snap is not None
+                    else await workflow.inner_monitor.snapshot_async(ref)
+                )
+                if live_snap is None:
+                    continue
+                saved_watermark = saved_baselines.get(ref)
+                if saved_watermark is not None:
+                    sleep_baselines[ref] = saved_watermark.align_snapshot(live_snap)
+                    if ref == active_ref:
+                        last_reviewed_kicks = {
+                            member: min(count, active_kicks_now.get(member, 0))
+                            for member, count in saved_watermark.kick_counts.items()
+                            if min(count, active_kicks_now.get(member, 0)) > 0
+                        }
+                        if (
+                            active_overlay_settled_now is not None
+                            and saved_watermark.overlay_settled_items is not None
+                        ):
+                            last_reviewed_overlay_settled = min(
+                                saved_watermark.overlay_settled_items,
+                                active_overlay_settled_now,
+                            )
+                else:
+                    sleep_baselines[ref] = live_snap
+                    saved_baselines[ref] = InnerSleepBaseline.from_snapshot(
+                        live_snap,
+                        kick_counts=active_kicks_now if ref == active_ref else None,
+                        overlay_settled_items=(
+                            active_overlay_settled_now if ref == active_ref else None
+                        ),
+                    )
+                    baselines_changed = True
+            if baselines_changed:
+                workflow.save_checkpoint()
+
+            active_baseline_snap = sleep_baselines.get(active_ref) if active_ref else None
+            pre_sleep_settled = (
+                active_baseline_snap.hardware_settled_items
+                if active_baseline_snap is not None
+                else (
+                    pre_sleep_snap.hardware_settled_items
+                    if pre_sleep_snap is not None
+                    else read_settled_non_baseline_count(sleep_inner_dir)
+                )
+            )
+            cooldown_remaining = (
+                max(0.0, outer_pacing.outer_min_review_gap_seconds - elapsed_since_last_review)
+                if elapsed_since_last_review is not None
+                else 0.0
+            )
+            if horizon_sec is None:
+                sleep_deadline = None
+            else:
+                elapsed_for_horizon = (
+                    elapsed_since_last_review
+                    if elapsed_since_last_review is not None
+                    else (
+                        max(0.0, float(workflow.task.elapsed_seconds))
+                        if workflow.checkpoint.supervisor_review_number == 0
+                        else None
+                    )
+                )
+                if elapsed_for_horizon is None:
+                    remaining_horizon = horizon_sec
+                elif inner_healthy_running:
+                    remaining_horizon = max(0.0, horizon_sec - elapsed_for_horizon)
+                    if in_outer_cooldown:
+                        remaining_horizon = max(remaining_horizon, cooldown_remaining)
+                else:
+                    due_horizon = (
+                        float(configured_check_sec) if configured_check_sec > 0 else horizon_sec
+                    )
+                    remaining_horizon = min(
+                        horizon_sec, max(0.0, due_horizon - elapsed_for_horizon)
+                    )
+                sleep_deadline = monotonic() + remaining_horizon
             macro_reasons: list[str] = []
             suppressed_backoff_index = 0
             while not macro_reasons:
@@ -403,6 +494,7 @@ async def run_supervision_subflow(
                     if workflow.checkpoint.active_inner_session
                     else None
                 )
+                new_baselines_persisted = False
                 for candidate_ref in (
                     workflow.checkpoint.active_inner_session,
                     *workflow.checkpoint.managed_inner_sessions,
@@ -416,7 +508,19 @@ async def run_supervision_subflow(
                             else await workflow.inner_monitor.snapshot_async(clean_cand)
                         )
                         if cand_snap is not None:
-                            sleep_baselines[clean_cand] = cand_snap
+                            saved_cand = workflow.checkpoint.last_review_sleep_baselines.get(
+                                clean_cand
+                            )
+                            if saved_cand is not None:
+                                sleep_baselines[clean_cand] = saved_cand.align_snapshot(cand_snap)
+                            else:
+                                sleep_baselines[clean_cand] = cand_snap
+                                workflow.checkpoint.last_review_sleep_baselines[clean_cand] = (
+                                    InnerSleepBaseline.from_snapshot(cand_snap)
+                                )
+                                new_baselines_persisted = True
+                if new_baselines_persisted:
+                    workflow.save_checkpoint()
                 active_hyp = workflow.checkpoint.first_lap_hypothesis
                 if monotonic() - pacing_refreshed_at >= 60.0:
                     outer_pacing = await asyncio.to_thread(
@@ -798,9 +902,7 @@ async def run_supervision_subflow(
                     workflow.checkpoint.supervisor_review_number = next_review_num
                     workflow.checkpoint.next_check_after_seconds = review.next_check_after_seconds
                     workflow.checkpoint.wake_after_inner_events = review.wake_after_inner_events
-                    workflow.checkpoint.last_review_completed_elapsed_seconds = round(
-                        float(workflow.task.elapsed_seconds), 3
-                    )
+                    _mark_review_sleep_boundary(workflow)
                     feedback = None
                     RSI_STATE_GRAPH.validate_transition(
                         RsiStep.DIAGNOSE_INNER, RsiStep.SLEEP_MONITOR_INNER
@@ -978,9 +1080,7 @@ async def run_supervision_subflow(
                     inner_dir,
                     active_hyp.switched_workflow_dir,
                 )
-            workflow.checkpoint.last_review_completed_elapsed_seconds = round(
-                float(workflow.task.elapsed_seconds), 3
-            )
+            _mark_review_sleep_boundary(workflow)
             feedback = None
             RSI_STATE_GRAPH.validate_transition(state, RsiStep.SLEEP_MONITOR_INNER)
             state = RsiStep.SLEEP_MONITOR_INNER
@@ -1036,9 +1136,7 @@ async def run_supervision_subflow(
                 else RsiStep.SLEEP_MONITOR_INNER
             )
             if next_s == RsiStep.SLEEP_MONITOR_INNER:
-                workflow.checkpoint.last_review_completed_elapsed_seconds = round(
-                    float(workflow.task.elapsed_seconds), 3
-                )
+                _mark_review_sleep_boundary(workflow)
             RSI_STATE_GRAPH.validate_transition(state, next_s)
             state = next_s
             workflow.mark_prenode_cycle_settled()
@@ -1210,9 +1308,7 @@ async def run_supervision_subflow(
                     summary=f"Promoted workflow candidate `#{cid or '0'}` to `mature`: {verdict.reason}",
                 )
             feedback = None
-            workflow.checkpoint.last_review_completed_elapsed_seconds = round(
-                float(workflow.task.elapsed_seconds), 3
-            )
+            _mark_review_sleep_boundary(workflow)
             RSI_STATE_GRAPH.validate_transition(RsiStep.BLIND_CHECK, RsiStep.SLEEP_MONITOR_INNER)
             state = RsiStep.SLEEP_MONITOR_INNER
             workflow.checkpoint.current_stage = state.value
@@ -1458,6 +1554,14 @@ async def run_blind_rsi_checker(
 # ------------------------------------------------------------------
 # Single-step observation check, briefings, and working register
 # ------------------------------------------------------------------
+
+
+def _mark_review_sleep_boundary(workflow: RsiDefaultWorkflow) -> None:
+    """Record review completion elapsed watermark and clear stale sleep baselines for the next cycle."""
+    workflow.checkpoint.last_review_completed_elapsed_seconds = round(
+        float(workflow.task.elapsed_seconds), 3
+    )
+    workflow.checkpoint.last_review_sleep_baselines.clear()
 
 
 def _drain_pending_outer_wake_reasons(
