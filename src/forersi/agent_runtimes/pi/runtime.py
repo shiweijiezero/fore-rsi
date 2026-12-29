@@ -730,12 +730,8 @@ class PiAgentRuntime(AgentRuntime):
         return self.remote_compacting or self.remote_active_tools > 0
 
     async def refresh_foreground_work_state(self) -> None:
-        """Re-poll `GET /state` while compaction or foreground tools keep `/complete-step` deferred."""
-        if (
-            not (self.remote_compacting or self.remote_active_tools > 0)
-            or self.ipc_endpoint is None
-            or self.closed
-        ):
+        """Re-poll `GET /state` so post-submission compaction or tool starts defer `/complete-step`."""
+        if self.ipc_endpoint is None or self.closed or self.pending_settled_seq is None:
             return
         with suppress(OSError, TimeoutError, httpx2.HTTPError, ValueError):
             async with asyncio.timeout(2.0), self.ipc_client() as client:
@@ -948,9 +944,9 @@ class PiAgentRuntime(AgentRuntime):
             await self.stop_headless_process()
             await super().stop_agent_runtime(fast=fast)
         finally:
+            self.cleanup_ipc_endpoint()
             if self.last_isolated_pi_dir is not None:
                 await asyncio.to_thread(sync_isolated_pi_credentials, self.last_isolated_pi_dir)
-            self.cleanup_ipc_endpoint()
 
     @classmethod
     def has_saved_member(

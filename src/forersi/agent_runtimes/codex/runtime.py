@@ -815,8 +815,10 @@ class CodexAgentRuntime(AgentRuntime):
                 await self.recover_idle_server(server)
 
     def has_active_foreground_work(self) -> bool:
-        """Return whether `CodexAppServer` currently has an in-flight tool or command item."""
-        return self.app_server is not None and bool(self.app_server.in_flight_items)
+        """Return whether `CodexAppServer` has in-flight tools, reasoning, or active subagents."""
+        return self.app_server is not None and (
+            bool(self.app_server.in_flight_items) or self.app_server.active_subagents_count() > 0
+        )
 
     def is_operator_turn_busy(self) -> bool:
         """Return whether Codex is executing a workflow turn or an interactive manual operator turn."""

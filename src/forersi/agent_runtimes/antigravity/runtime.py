@@ -350,7 +350,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.background_wait_deadline = None
             self.background_wait_started_wall = 0.0
             self.background_wait_started_mono = 0.0
-            self.subagents.pending_step_spawns = 0
+            self.subagents.clear_pending_spawns()
             self.completed_step_cancelled = False
             self.failure = None
             self.changed.notify_all()
@@ -1159,7 +1159,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.headless_stop_event.set()
                 await terminate_process_tree(
                     process,
-                    timeout=0.5,
+                    timeout=1.5,
                     job=job,
                     assume_pgrp_leader=(os.name != "nt"),
                 )
@@ -1213,7 +1213,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.background_wait_deadline = None
             self.background_wait_started_wall = 0.0
             self.background_wait_started_mono = 0.0
-            self.subagents.pending_step_spawns = 0
+            self.subagents.clear_pending_spawns()
             self.active_turn = False
             self.workflow_turn_active = False
             self.failure = None
@@ -1297,23 +1297,28 @@ class AntigravityAgentRuntime(AgentRuntime):
             return False
         return self.status_ready and self.mcp_ready and await super().is_healthy()
 
+    def _read_conversation_id_readonly(self) -> str | None:
+        """Read `conversation_id` from memory or `.id` without mutating `self.conversation_id`."""
+        if self.conversation_id is not None:
+            return self.conversation_id
+        if self.id_file.is_file():
+            with suppress(OSError, ValueError):
+                return str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
+        return None
+
     def native_session_id(self) -> str | None:
         """Return this member's Antigravity `conversation_id` UUID (live or persisted in `.id`)."""
-        if self.conversation_id is None and self.id_file.is_file():
-            with suppress(OSError, ValueError):
-                self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
+        if self.conversation_id is None:
+            resolved = self._read_conversation_id_readonly()
+            if resolved is not None:
+                self.conversation_id = resolved
         return self.conversation_id
 
     def native_active_subagents(self) -> int:
         """Return the number of active native `agy` subagents tracked in `transcript.jsonl`."""
         if self.closed or self.dormant:
             return 0
-        _, active_on_disk, _ = self.subagents.inspect(
-            self.conversation_files(),
-            id_file=self.id_file,
-            include_child_mtime=False,
-        )
-        return active_on_disk + self.subagents.pending_step_spawns
+        return self.subagents.active_count(self.conversation_files(), id_file=self.id_file)
 
     def sync_owned_conversations(
         self,
@@ -1364,7 +1369,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def conversation_files(self) -> tuple[Path, ...]:
         """Return workflow-owned (or first-turn native) `transcript.jsonl` for `conversation_id`."""
-        conversation_id = self.native_session_id()
+        conversation_id = self._read_conversation_id_readonly()
         if conversation_id is None:
             return ()
         transcript_path = find_agy_transcript(

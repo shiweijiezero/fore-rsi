@@ -20,6 +20,7 @@ import psutil
 __all__ = [
     "BACKGROUND_PROCESS_FLAGS",
     "CloseableProcessJob",
+    "close_asyncio_subprocess_transport",
     "is_pid_alive",
     "iter_stream_lines",
     "process_create_time",
@@ -52,6 +53,7 @@ def is_pid_alive(pid: int | None) -> bool:
 
 
 async def _run_windows_taskkill_tree(pid: int, *, timeout: float = 2.5) -> None:
+    killer: asyncio.subprocess.Process | None = None
     with suppress(OSError):
         killer = await asyncio.create_subprocess_exec(
             "taskkill",
@@ -64,9 +66,22 @@ async def _run_windows_taskkill_tree(pid: int, *, timeout: float = 2.5) -> None:
             stderr=asyncio.subprocess.DEVNULL,
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
+    if killer is None:
+        return
+    try:
         with suppress(TimeoutError, OSError):
             async with asyncio.timeout(timeout):
                 await killer.wait()
+    finally:
+        if killer.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                killer.kill()
+            close_asyncio_subprocess_transport(killer)
+            with suppress(TimeoutError, OSError, ProcessLookupError):
+                async with asyncio.timeout(0.5):
+                    await killer.wait()
+        else:
+            close_asyncio_subprocess_transport(killer)
 
 
 def reap_detached_popen_in_background(process: subprocess.Popen[Any]) -> None:
@@ -95,8 +110,15 @@ def _snapshot_descendant_tree(
     *,
     host_pid: int,
     host_pgid: int,
+    root_pgid: int = -1,
 ) -> tuple[dict[int, psutil.Process], set[int]]:
-    """Collect recursive `psutil` descendants of `pid` and any separate POSIX process group IDs."""
+    """Collect recursive `psutil` descendants of `pid` and child-owned POSIX process groups.
+
+    Only records a descendant's `child_pgid` when it is distinct from `host_pgid`, `root_pgid`,
+    and `pid`, and its process-group leader PID is itself a verified member of `seen_children`.
+    This prevents signalling an inherited parent or sibling process group when `pid` is not a
+    process-group leader.
+    """
     seen_children: dict[int, psutil.Process] = {}
     extra_pgids: set[int] = set()
     with suppress(psutil.Error, OSError):
@@ -104,16 +126,28 @@ def _snapshot_descendant_tree(
             if child.pid == host_pid:
                 continue
             seen_children.setdefault(child.pid, child)
-            if sys.platform != "win32":
-                with suppress(ProcessLookupError, PermissionError, OSError):
-                    child_pgid = os.getpgid(child.pid)
-                    if child_pgid > 0 and child_pgid != host_pgid and child_pgid != pid:
-                        extra_pgids.add(child_pgid)
+    if sys.platform != "win32" and seen_children:
+        for child_pid in seen_children:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                child_pgid = os.getpgid(child_pid)
+                if (
+                    child_pgid > 0
+                    and child_pgid != host_pgid
+                    and child_pgid != root_pgid
+                    and child_pgid != pid
+                    and child_pgid in seen_children
+                ):
+                    extra_pgids.add(child_pgid)
     return seen_children, extra_pgids
 
 
-def _close_asyncio_subprocess_transport(process: asyncio.subprocess.Process) -> None:
-    """Close `process`'s underlying asyncio transport pipes to unblock `BaseSubprocessTransport._try_finish`."""
+def close_asyncio_subprocess_transport(process: asyncio.subprocess.Process) -> None:
+    """Close `process`'s underlying asyncio transport pipes to release FDs and unblock `_try_finish`.
+
+    Callers should invoke this only after `process` has exited or is being forcefully terminated,
+    because Python 3.13 `BaseSubprocessTransport.close()` sends `SIGKILL` when the underlying child
+    has not exited yet.
+    """
     if process.stdin is not None:
         with suppress(OSError):
             if not process.stdin.is_closing():
@@ -124,29 +158,64 @@ def _close_asyncio_subprocess_transport(process: asyncio.subprocess.Process) -> 
             transport.close()
 
 
+def _force_kill_tree_sync(
+    process: asyncio.subprocess.Process,
+    *,
+    job: CloseableProcessJob | None,
+    is_pgrp_leader: bool,
+    extra_pgids: set[int],
+    seen_children: dict[int, psutil.Process],
+) -> None:
+    """Synchronously force-kill `process`, its Win32 job, safe POSIX process groups, and children.
+
+    Runs with zero `await` points so outer task cancellation cannot skip final kill safeguards.
+    """
+    if job is not None:
+        with suppress(OSError):
+            job.close()
+    if sys.platform != "win32":
+        if is_pgrp_leader:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(process.pid, signal.SIGKILL)
+        for child_pgid in extra_pgids:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(child_pgid, signal.SIGKILL)
+    for child in seen_children.values():
+        with suppress(psutil.Error, OSError):
+            child.kill()
+    if process.returncode is None:
+        with suppress(ProcessLookupError, OSError):
+            process.kill()
+
+
 async def _reap_asyncio_process(
     process: asyncio.subprocess.Process,
     *,
     wait_timeout: float = 0.5,
+    close_transport: bool = True,
 ) -> None:
-    """Await `process.wait()` with a pipe-closing fallback so orphaned FD holders never hang reaping.
+    """Await `process.wait()` with cancellation-safe pipe closure so orphaned FDs never hang or leak.
 
-    In Python 3.13 `asyncio.BaseSubprocessTransport`, `_try_finish()` does not resolve `_exit_waiters`
-    until every pipe transport (`stdin`/`stdout`/`stderr`) disconnects, even after the leader PID has
-    already exited and been reaped. If `process.wait()` does not finish within `wait_timeout` after
-    termination, closing the transport disconnects our read ends of the pipes so `_try_finish()`
-    completes immediately while the event loop's child watcher still reaps the leader cleanly.
+    In Python 3.13 `asyncio.BaseSubprocessTransport`, `_try_finish()` does not complete until every
+    pipe transport disconnects, and `await process.wait()` returns immediately once `_returncode`
+    is set even while orphaned grandchildren keep pipes open (leaking read-end FDs). On timeout or
+    cancellation, closes the transport synchronously before propagating; when `close_transport` is
+    `True`, also closes the transport after `process.wait()` succeeds so no pipe FDs linger.
     """
     try:
         async with asyncio.timeout(max(0.05, wait_timeout)):
             await process.wait()
-        return
     except TimeoutError:
-        pass
-    _close_asyncio_subprocess_transport(process)
-    with suppress(TimeoutError, OSError, ProcessLookupError):
-        async with asyncio.timeout(1.0):
-            await process.wait()
+        close_asyncio_subprocess_transport(process)
+        with suppress(TimeoutError, OSError, ProcessLookupError):
+            async with asyncio.timeout(1.0):
+                await process.wait()
+    except BaseException:
+        close_asyncio_subprocess_transport(process)
+        raise
+    else:
+        if close_transport:
+            close_asyncio_subprocess_transport(process)
 
 
 async def terminate_local_pid_tree(
@@ -160,24 +229,25 @@ async def terminate_local_pid_tree(
         return True
 
     host_pgid = -1
+    root_pgid = -1
+    is_safe_pgrp_leader = False
     if sys.platform != "win32":
         with suppress(ProcessLookupError, PermissionError, OSError):
             host_pgid = os.getpgid(host_pid)
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            root_pgid = os.getpgid(pid)
+            is_safe_pgrp_leader = root_pgid == pid and root_pgid != host_pgid
 
     seen_children, extra_pgids = await asyncio.to_thread(
         _snapshot_descendant_tree,
         pid,
         host_pid=host_pid,
         host_pgid=host_pgid,
+        root_pgid=root_pgid,
     )
     root_proc: psutil.Process | None = None
     with suppress(psutil.Error, OSError):
         root_proc = psutil.Process(pid)
-
-    is_safe_pgrp_leader = False
-    if sys.platform != "win32":
-        with suppress(ProcessLookupError, PermissionError, OSError):
-            is_safe_pgrp_leader = os.getpgid(pid) == pid and os.getpgid(pid) != host_pgid
 
     if grace_seconds > 0:
         if sys.platform != "win32":
@@ -205,6 +275,7 @@ async def terminate_local_pid_tree(
             pid,
             host_pid=host_pid,
             host_pgid=host_pgid,
+            root_pgid=root_pgid,
         )
         seen_children.update(extra_children)
         extra_pgids.update(more_pgids)
@@ -234,62 +305,73 @@ async def terminate_process_tree(
     timeout: float = 0.8,
     job: CloseableProcessJob | None = None,
     assume_pgrp_leader: bool = False,
+    close_transport: bool = True,
 ) -> None:
     """Terminate `process` and all descendant tool/subagent processes across macOS, Linux, and Windows.
 
     Called by `CodexAppServer.close`, `terminate_ephemeral_tree`, and `AgentRuntime` mid-turn
     preemption / kick handlers. Captures recursive descendants and any child-created POSIX process
     groups off the event loop before signalling `process` so `setsid` tool shells and reparented
-    children are still reaped, and bounds `process.wait()` with a transport-close fallback so
-    leaked pipe FDs never hang teardown.
+    children are still reaped, executes final `SIGKILL` / `job.close()` / `process.kill()` in a
+    synchronous `finally` block impervious to `CancelledError`, and bounds `process.wait()` with a
+    transport-close fallback so leaked pipe FDs never hang or leak.
+
+    Pass `close_transport=False` when the caller drains `stdout`/`stderr` reader tasks immediately
+    afterwards and owns calling `close_asyncio_subprocess_transport(process)` in its own `finally`.
 
     Termination flow:
-        off-loop snapshot descendants & child PGIDs
+        off-loop snapshot descendants & child-owned PGIDs (excluding `host_pgid` & `root_pgid`)
             --> `timeout > 0`? graceful `SIGTERM` (leader PGID + child PGIDs + leader)
                 --> await `process.wait()` up to `timeout`
-            --> `finally`: close Win32 `job` / `taskkill /T /F` on Windows or `SIGKILL` all PGIDs
-                --> kill all captured & newly spawned descendants
-                --> pipe-safe `_reap_asyncio_process(process)` & brief off-loop `wait_procs`
+            --> `finally`: optional post-grace snapshot
+                --> synchronous `_force_kill_tree_sync` (`job.close()`, `SIGKILL`, `child.kill()`, `process.kill()`)
+                --> [win32] `_run_windows_taskkill_tree`
+                --> cancellation-safe `_reap_asyncio_process(process)` & brief off-loop `wait_procs`
     """
     if job is not None and timeout <= 0:
-        with suppress(OSError):
-            job.close()
-        if process.returncode is None:
-            with suppress(ProcessLookupError, OSError):
-                process.kill()
-        with suppress(BaseException):
-            await _reap_asyncio_process(process)
+        _force_kill_tree_sync(
+            process,
+            job=job,
+            is_pgrp_leader=False,
+            extra_pgids=set(),
+            seen_children={},
+        )
+        await _reap_asyncio_process(process, close_transport=close_transport)
         return
 
     pid = process.pid
     host_pid = os.getpid()
     host_pgid = -1
+    root_pgid = -1
     is_pgrp_leader = False
     if sys.platform != "win32":
         with suppress(ProcessLookupError, PermissionError, OSError):
             host_pgid = os.getpgid(host_pid)
         try:
-            is_pgrp_leader = os.getpgid(pid) == pid and pid != host_pgid
+            root_pgid = os.getpgid(pid)
+            is_pgrp_leader = root_pgid == pid and pid != host_pgid
         except ProcessLookupError:
             # POSIX retains a process group ID until its last surviving member exits, so a
             # leader launched with `start_new_session=True` can safely reap orphaned descendants
             # via `os.killpg(pid, SIGKILL)` even after the leader itself was already reaped.
             is_pgrp_leader = assume_pgrp_leader and pid > 0 and pid != host_pgid
+            if is_pgrp_leader:
+                root_pgid = pid
         except (PermissionError, OSError):
             is_pgrp_leader = False
 
     seen_children: dict[int, psutil.Process] = {}
     extra_pgids: set[int] = set()
-    if process.returncode is None:
-        seen_children, extra_pgids = await asyncio.to_thread(
-            _snapshot_descendant_tree,
-            pid,
-            host_pid=host_pid,
-            host_pgid=host_pgid,
-        )
-
     waited_grace = False
     try:
+        if process.returncode is None:
+            seen_children, extra_pgids = await asyncio.to_thread(
+                _snapshot_descendant_tree,
+                pid,
+                host_pid=host_pid,
+                host_pgid=host_pgid,
+                root_pgid=root_pgid,
+            )
         if process.returncode is None and timeout > 0:
             waited_grace = True
             if sys.platform != "win32":
@@ -308,37 +390,32 @@ async def terminate_process_tree(
                 async with asyncio.timeout(timeout):
                     await process.wait()
     finally:
-        if process.returncode is None and waited_grace:
-            more_children, more_pgids = await asyncio.to_thread(
-                _snapshot_descendant_tree,
-                pid,
-                host_pid=host_pid,
-                host_pgid=host_pgid,
+        try:
+            if process.returncode is None and waited_grace:
+                more_children, more_pgids = await asyncio.to_thread(
+                    _snapshot_descendant_tree,
+                    pid,
+                    host_pid=host_pid,
+                    host_pgid=host_pgid,
+                    root_pgid=root_pgid,
+                )
+                seen_children.update(more_children)
+                extra_pgids.update(more_pgids)
+        finally:
+            _force_kill_tree_sync(
+                process,
+                job=job,
+                is_pgrp_leader=is_pgrp_leader,
+                extra_pgids=extra_pgids,
+                seen_children=seen_children,
             )
-            seen_children.update(more_children)
-            extra_pgids.update(more_pgids)
-        if job is not None:
-            with suppress(OSError):
-                job.close()
-        if sys.platform == "win32":
-            if process.returncode is None or seen_children:
+        try:
+            if sys.platform == "win32" and (process.returncode is None or seen_children):
                 await _run_windows_taskkill_tree(pid, timeout=2.0)
-        else:
-            if is_pgrp_leader:
-                with suppress(ProcessLookupError, PermissionError, OSError):
-                    os.killpg(pid, signal.SIGKILL)
-            for child_pgid in extra_pgids:
-                with suppress(ProcessLookupError, PermissionError, OSError):
-                    os.killpg(child_pgid, signal.SIGKILL)
-
-        for child in seen_children.values():
-            with suppress(psutil.Error, OSError):
-                child.kill()
-        if process.returncode is None:
-            with suppress(ProcessLookupError, OSError):
-                process.kill()
-        with suppress(BaseException):
-            await _reap_asyncio_process(process)
+        except BaseException:
+            close_asyncio_subprocess_transport(process)
+            raise
+        await _reap_asyncio_process(process, close_transport=close_transport)
         if seen_children:
             with suppress(psutil.Error, OSError):
                 await asyncio.to_thread(
