@@ -561,12 +561,8 @@ class DeterministicEvalScheduler:
             return self.shared_write_epoch
         return expected_shared_epoch
 
-    async def _cancel_deferred_commit(
-        self,
-        *,
-        wait_if_applying: bool = True,
-    ) -> _PendingDeferredCommit | None:
-        """Cancel a queued (not yet write-locked) deferred commit and return its uncommitted payload."""
+    async def _cancel_deferred_commit(self) -> _PendingDeferredCommit | None:
+        """Cancel a queued deferred commit (or wait if already write-locked) and return its uncommitted payload."""
         pending = self._pending_deferred_commit
         if pending is None or pending.task is asyncio.current_task():
             return None
@@ -574,7 +570,7 @@ class DeterministicEvalScheduler:
         if task.done():
             self._clear_deferred_commit_refs(task)
             return None
-        if wait_if_applying and self.shared_rw_lock.is_write_task(task):
+        if self.shared_rw_lock.is_write_task(task):
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
@@ -666,10 +662,26 @@ class DeterministicEvalScheduler:
         finally:
             self._clear_deferred_commit_refs(current)
 
-    def _reject_conflicting_exclusive_writer(self, clean_owner: str | None) -> None:
-        if self.shared_rw_lock.has_writer_or_waiting and not self.shared_rw_lock.is_write_owner(
-            clean_owner
-        ):
+    def _reject_conflicting_exclusive_writer(
+        self,
+        clean_owner: str | None,
+        *,
+        pending_task: asyncio.Task[None] | None = None,
+    ) -> None:
+        if self.shared_rw_lock.is_write_owner(clean_owner):
+            return
+        if pending_task is not None and not pending_task.done():
+            has_other_writer = (
+                self.shared_rw_lock.waiting_writers > 0
+                if self.shared_rw_lock.is_write_task(pending_task)
+                else (
+                    self.shared_rw_lock.active_writers > 0
+                    or self.shared_rw_lock.waiting_writers > 1
+                )
+            )
+        else:
+            has_other_writer = self.shared_rw_lock.has_writer_or_waiting
+        if has_other_writer:
             raise ValueError(
                 "Another exclusive `shared/` maintenance or repair turn currently holds or awaits "
                 "the write lock; let it complete rather than retrying this update."
@@ -780,8 +792,10 @@ class DeterministicEvalScheduler:
                         f"Another validated `shared/` update from `{owner_label}` is "
                         "already queued for reader drain; wait for it to settle before submitting another update."
                     )
-                if not has_live_deferred:
-                    self._reject_conflicting_exclusive_writer(clean_owner)
+                self._reject_conflicting_exclusive_writer(
+                    clean_owner,
+                    pending_task=pending.task if pending is not None else None,
+                )
 
             cancelled = await self._cancel_deferred_commit()
             if cancelled is not None and clean_owner is not None and cancelled.owner == clean_owner:
@@ -865,6 +879,8 @@ class DeterministicEvalScheduler:
                         raise ValueError(
                             "Queued `shared/` update was superseded before applying; inspect the latest `shared/` state."
                         )
+                    elif (exc := task.exception()) is not None:
+                        raise exc
                 self.table.notify_queue()
                 return SharedCommitResult(
                     deferred=True,
