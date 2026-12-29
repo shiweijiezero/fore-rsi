@@ -903,12 +903,9 @@ async def wait_for_watchdog_anomaly(
             probe_counter_evidence = [
                 it
                 for it in newly_settled_candidates
-                if has_local_probe_disproof(it)
-                and (
-                    any(is_disproved for _, is_disproved in resolve_item_knowledge_refs(it))
-                    or "knowledge/" in it.causal_notes
-                    or "target_profile" in it.causal_notes
-                )
+                if it.status == "retired"
+                and has_local_probe_disproof(it)
+                and any(is_disproved for _, is_disproved in resolve_item_knowledge_refs(it))
             ]
             new_probe_counter_evidence = [
                 it

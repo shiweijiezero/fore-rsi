@@ -73,27 +73,27 @@ _BARE_CARD_CONTEXT_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _KNOWLEDGE_DISPROOF_CUE_RE = re.compile(
-    r"(?:disprov\w*|falsif\w*|invalidat\w*|contradict\w*|outdated|supersed\w*|"
+    r"(?:disprov\w*|falsif(?:y|ies|ied|ying)\b|invalidat\w*|contradict\w*|outdated|supersed\w*|"
     r"counter-?evidence|counter-?example\w*|inapplicable|non-?firing|untriggered|"
     r"refut(?:e[ds]?|ing)\b|"
     r"(?:cannot|can't|could\s+not|couldn't|does\s+not|doesn't|did\s+not|didn't|"
     r"will\s+not|won't|never|fail(?:s|ed)?\s+to)\s+"
-    r"(?:fire|trigger|match|apply|hold|activate|reduce|improve|help|work)\b|"
+    r"(?:fire|trigger|match|apply|hold|activate)\b|"
     r"(?:not|no\s+longer)\s+(?:applicable|valid|true|supported|effective|firing|triggered|holding)\b|"
-    r"\b(?:zero|0)\s+(?:matches|hits|triggers|firings|applications|gain|reduction|speedup|improvement)\b|"
+    r"\b(?:zero|0)\s+(?:matches|hits|triggers|firings|applications)\b|"
     r"(?:premise|assumption|precondition|hypothesis|condition)\s+"
     r"(?:fails?|failed|broken|violated|falsified|does\s+not\s+hold|doesn't\s+hold|is\s+false|was\s+false|not\s+met)\b|"
     r"breaks?\s+down\b|broke\s+down\b|"
     r"narrow(?:s|ed|ing)?\s+(?:the\s+)?(?:card|claim|scope|applicability|premise|assumption|boundary|knowledge/)|"
     r"(?:card|claim|scope|applicability|premise|assumption)\s+(?:is|was|were|must\s+be|should\s+be)\s+narrowed|"
-    r"证伪|推翻|反证|反例|不成立|失效|过时|不适用|无法触发|未触发|触发不了|不能触发|无法命中|零命中|零收益|"
+    r"证伪|推翻|反证|反例|不成立|失效|过时|不适用|无法触发|未触发|触发不了|不能触发|无法命中|零命中|"
     r"前提不成立|假设不成立|"
     r"收窄(?:了|该|此|原|旧)?\s*(?:卡|卡片|结论|前提|适用|范围|边界|knowledge/))",
     re.IGNORECASE,
 )
 _ANAPHORIC_CARD_REF_RE = re.compile(
     r"(?:\b(?:the|this|mounted|prior|cited|existing)\s+"
-    r"(?:card|knowledge(?:\s+card)?|prior|rule|pass|technique)\b|"
+    r"(?:card|knowledge(?:\s+card)?|prior)\b|"
     r"该卡|此卡|原卡|挂载卡|知识卡)",
     re.IGNORECASE,
 )
@@ -174,10 +174,12 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
 
     Single source of truth consumed by `record_markdown`, `progress_markdown`, `dossier`,
     `sidecar-knowledge-live` instant disproof wakes, and TUI node views so both explicit
-    `knowledge_refs` submissions and cited/disproved card paths (with or without a leading
-    `knowledge/` prefix, such as `quantum/<category>/<slug>.md`) in `causal_notes`,
-    `branch_stop_reason`, `analysis_summary`, `probe_summary`, or `description` surface uniformly
-    without modifying SQLite rows on read.
+    `knowledge_refs` submissions and cited card paths (with or without a leading `knowledge/`
+    prefix, such as `quantum/<category>/<slug>.md`) in `causal_notes`, `branch_stop_reason`,
+    `analysis_summary`, `probe_summary`, or `description` surface uniformly without modifying
+    SQLite rows on read. Explicit disproof tags in `knowledge_refs` apply on any status; prose
+    clause disproof inference runs strictly on `retired` nodes so promoted `mature` nodes that
+    mention falsification checks or prior failed variants never trigger false disproof flushes.
     """
     ordered: list[str] = []
     disproved_by_path: dict[str, bool] = {}
@@ -232,11 +234,12 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
         tok: next(iter(paths)) for tok, paths in token_to_paths.items() if len(paths) == 1
     }
 
+    allow_prose_disproof_for_status = item.status == "retired"
     for text_block, allow_prose_disproof in (
-        (item.causal_notes, True),
-        (item.branch_stop_reason or "", True),
-        (item.analysis_summary or "", True),
-        (item.probe_summary, True),
+        (item.causal_notes, allow_prose_disproof_for_status),
+        (item.branch_stop_reason or "", allow_prose_disproof_for_status),
+        (item.analysis_summary or "", allow_prose_disproof_for_status),
+        (item.probe_summary, allow_prose_disproof_for_status),
         (item.description, False),
     ):
         if not text_block:
