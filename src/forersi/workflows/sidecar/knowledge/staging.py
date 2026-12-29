@@ -40,7 +40,11 @@ from forersi.workflow_runtimes.knowledge.store import (
     resolve_knowledge_tree_visibility,
 )
 from forersi.workflow_runtimes.types import RequiredText
-from forersi.workflows.sidecar.checker.checker import KnowledgeReviewMode, KnowledgeReviewSpec
+from forersi.workflows.sidecar.checker.checker import (
+    KnowledgeCheckVerdict,
+    KnowledgeReviewMode,
+    KnowledgeReviewSpec,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import ExpectedToolCalls
@@ -120,6 +124,8 @@ class StagedKnowledgeState(BaseModel):
     evidence_paths: list[str] = Field(default_factory=list)
     verified_tree_digest: str = ""
     verified_executed_probes: list[str] = Field(default_factory=list)
+    pending_verdict: KnowledgeCheckVerdict | None = None
+    pending_verdict_digest: str = ""
     rework_rounds_used: int = 0
     last_precheck_error: str = ""
     last_checker_feedback: str = ""
@@ -658,25 +664,55 @@ async def _run_staged_blind_review_and_publish(
         evidence_paths = tuple(Path(p) for p in current_state.evidence_paths)
         dossier_path = Path(current_state.dossier_path) if current_state.dossier_path else None
 
-        verdict, _, _ = await checker_sidecar.review_knowledge_turn(
-            KnowledgeReviewSpec(
-                mode=current_state.mode,
-                target_knowledge_dir=staging_dir,
-                published_target_knowledge_dir=target_dir,
-                overlay_knowledge_dir=staging_overlay_dir,
-                visibility=target_visibility,
-                turn_diff=turn_diff,
-                author_summary=submission.summary,
-                evidence_paths=evidence_paths,
-                dossier_path=dossier_path,
-                verified_tree_digest=verified_digest,
-                verified_executed_probes=verified_probes,
-                task_env=resolved_probe.task_env,
-                working_directory=resolved_probe.working_directory,
-                target_session_dir=workflow.resolve_target_session_dir(),
-            ),
-            author=active_agent,
-        )
+        if (
+            current_state.pending_verdict is not None
+            and current_state.pending_verdict_digest == live_digest
+        ):
+            verdict = current_state.pending_verdict
+        else:
+
+            def _persist_submitted_verdict(
+                recorded_verdict: KnowledgeCheckVerdict,
+                *,
+                digest: str = live_digest,
+                fallback_state: StagedKnowledgeState = current_state,
+            ) -> None:
+                latest_on_disk = store.read_state() or fallback_state
+                store.write_state(
+                    latest_on_disk.model_copy(
+                        update={
+                            "pending_verdict": recorded_verdict,
+                            "pending_verdict_digest": digest,
+                        }
+                    )
+                )
+
+            verdict, _, _ = await checker_sidecar.review_knowledge_turn(
+                KnowledgeReviewSpec(
+                    mode=current_state.mode,
+                    target_knowledge_dir=staging_dir,
+                    published_target_knowledge_dir=target_dir,
+                    overlay_knowledge_dir=staging_overlay_dir,
+                    visibility=target_visibility,
+                    turn_diff=turn_diff,
+                    author_summary=submission.summary,
+                    evidence_paths=evidence_paths,
+                    dossier_path=dossier_path,
+                    verified_tree_digest=verified_digest,
+                    verified_executed_probes=verified_probes,
+                    task_env=resolved_probe.task_env,
+                    working_directory=resolved_probe.working_directory,
+                    target_session_dir=workflow.resolve_target_session_dir(),
+                    on_verdict_submitted=_persist_submitted_verdict,
+                ),
+                author=active_agent,
+            )
+            current_state = current_state.model_copy(
+                update={
+                    "pending_verdict": verdict,
+                    "pending_verdict_digest": live_digest,
+                }
+            )
         if verdict.approved:
             await asyncio.to_thread(
                 mirror_knowledge_tree,
@@ -734,6 +770,8 @@ async def _run_staged_blind_review_and_publish(
                     update={
                         "base_tree_digest": compute_knowledge_tree_digest(current_before),
                         "published_cards": list(published_cards),
+                        "pending_verdict": None,
+                        "pending_verdict_digest": "",
                     }
                 )
                 await asyncio.to_thread(store.write_state, current_state)
@@ -802,6 +840,8 @@ async def _run_staged_blind_review_and_publish(
             update={
                 "status": "drafting",
                 "published_cards": list(published_cards),
+                "pending_verdict": None,
+                "pending_verdict_digest": "",
                 "rework_rounds_used": current_state.rework_rounds_used + 1,
                 "last_checker_feedback": verdict.reason[:1200],
             }
@@ -834,11 +874,12 @@ async def _run_staged_blind_review_and_publish(
             f"- Required fixes: {verdict.reason}"
             f"{partial_note}{rejected_clause}\n\n"
             "Repair or remove the flagged sections/cards directly inside staging "
-            f"`{staging_dir}`{overlay_rework_clause} (verifying primary `artifacts/` or "
-            '`cache/` sources, `<15s` real-import probes via `"$FORERSI_PROBE_PYTHON" -B`, '
-            "natural mental-model-first prose with clickable `- [1] ...` Section-9 "
-            "references matching inline `[1]` citations per `ui_and_copy.md`, and valid "
-            "relative links), then call `submit_knowledge_turn` at the end of this turn."
+            f"`{staging_dir}`{overlay_rework_clause} (consolidating updates cleanly in place "
+            "without single-session node-ID diaries or append-only patch walls, verifying primary "
+            "`artifacts/` or `cache/` sources, any attached `<15s` `verify_probe.py` via "
+            '`"$FORERSI_PROBE_PYTHON" -B`, natural mental-model-first prose with clickable '
+            "`- [1] ...` Section-9 references matching inline `[1]` citations per `ui_and_copy.md`, "
+            "and valid relative links), then call `submit_knowledge_turn` at the end of this turn."
         )
         rework_submission = await active_agent.run_staged_submission(
             staging_turn=ActiveStagingTurn(
@@ -1291,14 +1332,27 @@ def _publish_approved_card_subset_sync(
         has_overlay = False
         for rel_key, payload in sorted(merged.items()):
             if rel_key.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX):
-                dest = tmp_overlay / rel_key.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
+                ov_rel = rel_key.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
+                dest = tmp_overlay / ov_rel
+                prior_src = (
+                    (paired_overlay_dir / ov_rel) if paired_overlay_dir is not None else None
+                )
                 has_overlay = True
             else:
                 dest = tmp_base / rel_key
+                prior_src = target_dir / rel_key
             dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
             dest.write_bytes(payload)
             with suppress(OSError):
                 dest.chmod(0o644)
+                if (
+                    prior_src is not None
+                    and rel_key in before_files
+                    and before_files[rel_key] == payload
+                    and prior_src.is_file()
+                ):
+                    st = prior_src.stat()
+                    os.utime(dest, ns=(st.st_atime_ns, st.st_mtime_ns))
 
         changed_rels = (*subset_diff.added, *subset_diff.modified)
         verify_knowledge_turn_precheck(

@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from contextlib import suppress
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -456,9 +457,14 @@ class ExplorerSeatManager:
             slot.agent = created
             slot.saved_agent_name = created.agent_name
             created.bound_slot = slot
+            active_ws_root: Path | None = None
             if slot.active_item_id is not None:
                 with suppress(FileNotFoundError):
                     bound_item = wf.exploration_pool.get(slot.active_item_id)
+                    if bound_item.code_workspace_path:
+                        cand_ws = Path(bound_item.code_workspace_path)
+                        if cand_ws.is_dir():
+                            active_ws_root = cand_ws
                     if (
                         bound_item.status in ACTIVE_EXPLORATION_STATUSES
                         and bound_item.explorer_name != created.agent_name
@@ -474,6 +480,7 @@ class ExplorerSeatManager:
                             explorer_model=active_model,
                         )
                         wf.request_report_refresh()
+            await wf.apply_explorer_probe_environment(created, workspace_root=active_ws_root)
             wf.save_checkpoint()
             wf.publish_agent_states()
             if slot.slot_index >= wf.authorized_explorer_slots():

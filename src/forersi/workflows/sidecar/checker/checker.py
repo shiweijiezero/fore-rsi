@@ -142,6 +142,7 @@ class KnowledgeReviewSpec:
     task_env: Mapping[str, str] | None = None
     working_directory: Path | None = None
     target_session_dir: Path | None = None
+    on_verdict_submitted: Callable[[KnowledgeCheckVerdict], None] | None = None
 
 
 class PublicationVerdict(BaseModel):
@@ -1200,8 +1201,8 @@ class CheckerAgent(BaseAgent):
             update={"approved_cards": norm_approved, "rejected_cards": norm_rejected}
         )
 
-        if verdict.approved:
-            if active_req.probe_precheck_error:
+        if verdict.approved or verdict.approved_cards:
+            if verdict.approved and active_req.probe_precheck_error:
                 raise ToolError(
                     "Cannot approve knowledge turn while deterministic `<15s` probe or tree "
                     f"verification failed: {active_req.probe_precheck_error}"
@@ -1231,37 +1232,56 @@ class CheckerAgent(BaseAgent):
                     changed_rel_paths=changed_rels,
                     probe_python=probe_py,
                 )
-                if not (
-                    active_req.verified_tree_digest
+                whole_tree_verified = bool(
+                    not active_req.probe_precheck_error
+                    and active_req.verified_tree_digest
                     and active_req.verified_tree_digest == current_digest
-                ):
+                )
+                if not whole_tree_verified:
+                    if verdict.approved:
+                        target_changed_rels = changed_rels
+                    else:
+                        approved_set = set(verdict.approved_cards)
+                        target_changed_rels = tuple(
+                            rel
+                            for rel in changed_rels
+                            if _card_key_for_knowledge_rel(rel) in approved_set
+                        )
                     try:
                         await asyncio.to_thread(
                             verify_knowledge_turn_precheck,
                             spec.target_knowledge_dir,
                             overlay_root=active_overlay_dir,
                             visibility=active_req.effective_visibility,
-                            changed_rel_paths=changed_rels,
+                            changed_rel_paths=target_changed_rels,
                             probe_python=probe_py,
                             task_env=spec.task_env,
                             working_directory=spec.working_directory,
                         )
-                        post_files = await asyncio.to_thread(
-                            snapshot_knowledge_files,
-                            spec.target_knowledge_dir,
-                            overlay_root=active_overlay_dir,
-                        )
-                        active_req.verified_tree_digest = compute_knowledge_tree_digest(
-                            post_files,
-                            changed_rel_paths=changed_rels,
-                            probe_python=probe_py,
-                        )
+                        if verdict.approved:
+                            post_files = await asyncio.to_thread(
+                                snapshot_knowledge_files,
+                                spec.target_knowledge_dir,
+                                overlay_root=active_overlay_dir,
+                            )
+                            active_req.verified_tree_digest = compute_knowledge_tree_digest(
+                                post_files,
+                                changed_rel_paths=changed_rels,
+                                probe_python=probe_py,
+                            )
                     except ValueError as precheck_err:
+                        scope_txt = (
+                            "knowledge turn"
+                            if verdict.approved
+                            else f"`approved_cards` {verdict.approved_cards!r}"
+                        )
                         raise ToolError(
-                            "Cannot approve knowledge turn: `<15s` companion probe or tree check "
+                            f"Cannot approve {scope_txt}: `<15s` companion probe or tree check "
                             f"failed ({precheck_err})."
                         ) from precheck_err
         active_req.verdict = verdict
+        if spec.on_verdict_submitted is not None:
+            await asyncio.to_thread(spec.on_verdict_submitted, verdict)
         return {
             "recorded": True,
             "approved": verdict.approved,
@@ -1608,18 +1628,25 @@ def extract_inspected_file_clues(
     return tuple(clues)
 
 
+def _card_key_for_knowledge_rel(raw_rel: str) -> str | None:
+    """Map a knowledge file or companion/overlay relative path to its `<category>/<slug>.md` card key."""
+    clean = raw_rel.strip().removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX).lstrip("./")
+    if not clean or clean == INDEX_FILENAME:
+        return None
+    parts = clean.split("/")
+    if len(parts) == 2 and parts[1].endswith(".md"):
+        return clean
+    if len(parts) >= 3:
+        return f"{parts[0]}/{parts[1]}.md"
+    return None
+
+
 def _extract_touched_card_paths(turn_diff: KnowledgeTurnDiff) -> tuple[str, ...]:
     """Return sorted `<category>/<slug>.md` card paths owning every added, modified, or removed file."""
     cards: set[str] = set()
     for raw_rel in (*turn_diff.added, *turn_diff.modified, *turn_diff.removed):
-        clean = raw_rel.strip().removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX).lstrip("./")
-        if not clean or clean == INDEX_FILENAME:
-            continue
-        parts = clean.split("/")
-        if len(parts) == 2 and parts[1].endswith(".md"):
-            cards.add(clean)
-        elif len(parts) >= 3:
-            cards.add(f"{parts[0]}/{parts[1]}.md")
+        if card_key := _card_key_for_knowledge_rel(raw_rel):
+            cards.add(card_key)
     return tuple(sorted(cards))
 
 

@@ -60,15 +60,19 @@ def resolve_target_probe_environment(
     *,
     live_env_vars: Mapping[str, str] | None = None,
     fallback_working_dir: Path | None = None,
+    preferred_workspace_root: Path | None = None,
 ) -> ResolvedProbeEnvironment:
     """Resolve `(task_env, working_directory, probe_python)` from the true target task session.
 
     Called by `KnowledgeWorkflowBase.resolve_probe_environment`, `KnowledgeAgent.submit_knowledge_turn`,
-    and the staged blind-review loop. Works symmetrically for attached sidecars and standalone
-    `--reference <task_session>` runs by reading `target_session_dir`'s latest task revision
-    (`read_latest_task_revision`), read-only `explorations` commands (`zero_touch=True`, sorting
-    non-baseline `mature` checkouts ahead of `#0`), and `shared/experiment_runbook.md` to populate
-    `FORERSI_PROBE_PYTHON`, `PYTHONPATH`, and `LD_LIBRARY_PATH`.
+    `TaskDefaultWorkflow.apply_explorer_probe_environment`, and the staged blind-review loop. Works
+    symmetrically for attached sidecars, standalone `--reference <task_session>` runs, and live
+    `Explorer` shells by reading `target_session_dir`'s latest task revision (`read_latest_task_revision`),
+    read-only `explorations` commands (`zero_touch=True`, sorting non-baseline `mature` checkouts ahead
+    of `#0`), and `shared/experiment_runbook.md` to populate `FORERSI_PROBE_PYTHON`, `PYTHONPATH`, and
+    `LD_LIBRARY_PATH`. When `preferred_workspace_root` points to an active checkout (for example an
+    `Explorer`'s own candidate workspace), `PYTHONPATH` uses that checkout instead of foreign sibling
+    checkouts so local probes never shadow candidate edits with stale branches.
 
     Output and side effects:
         Returns an immutable `ResolvedProbeEnvironment`; performs strictly read-only disk/SQLite reads.
@@ -131,8 +135,17 @@ def resolve_target_probe_environment(
 
     clue_texts = (*pool_cmds, *([runbook_text] if runbook_text else ()), *task_texts)
     discovered_py_paths = _extract_env_var_assignments("PYTHONPATH", clue_texts)
+    effective_ws_roots: list[Path]
+    if (
+        preferred_workspace_root is not None
+        and not preferred_workspace_root.is_symlink()
+        and preferred_workspace_root.is_dir()
+    ):
+        effective_ws_roots = [preferred_workspace_root.resolve()]
+    else:
+        effective_ws_roots = workspace_roots
     workspace_py_roots: list[str] = []
-    for ws_root in workspace_roots:
+    for ws_root in effective_ws_roots:
         src_sub = ws_root / "src"
         if src_sub.is_dir():
             workspace_py_roots.append(str(src_sub))
