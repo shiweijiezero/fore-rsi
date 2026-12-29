@@ -35,7 +35,7 @@ from forersi.agent_runtimes.usage.transcript_heritage import (
     resolve_logical_seat_identity,
 )
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import safe_expanduser, write_private_text
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -387,34 +387,37 @@ def _persist_seat_heritage(
             if rendered_body:
                 target_label = gen_label
                 existing_body = prior_blocks.get(gen_label, "").strip()
-                rendered_stripped = rendered_body.strip()
-                if (
-                    existing_body
-                    and existing_body != rendered_stripped
-                    and existing_body not in rendered_stripped
-                    and "#shift-" not in gen_label
-                ):
-                    shift_prefix = f"{gen_label}#shift-"
-                    matching_existing = next(
-                        (
-                            lbl
-                            for lbl in prior_order
-                            if lbl.startswith(shift_prefix)
-                            and prior_blocks.get(lbl, "").strip() == rendered_stripped
-                        ),
-                        None,
-                    )
-                    if matching_existing is not None:
-                        target_label = matching_existing
-                    else:
-                        shift_nums = [
-                            int(suffix)
-                            for lbl in prior_order
-                            if lbl.startswith(shift_prefix)
-                            and (suffix := lbl.removeprefix(shift_prefix)).isdigit()
-                        ]
-                        next_num = max(shift_nums, default=1) + 1
-                        target_label = f"{shift_prefix}{next_num}"
+                if existing_body and "#shift-" not in gen_label:
+                    existing_sources = _extract_shift_source_transcript_keys(existing_body)
+                    current_sources = _normalize_shift_source_transcript_keys(gen_files)
+                    if (
+                        existing_sources
+                        and current_sources
+                        and existing_sources.isdisjoint(current_sources)
+                    ):
+                        shift_prefix = f"{gen_label}#shift-"
+                        matching_existing = next(
+                            (
+                                lbl
+                                for lbl in prior_order
+                                if lbl.startswith(shift_prefix)
+                                and not _extract_shift_source_transcript_keys(
+                                    prior_blocks.get(lbl, "")
+                                ).isdisjoint(current_sources)
+                            ),
+                            None,
+                        )
+                        if matching_existing is not None:
+                            target_label = matching_existing
+                        else:
+                            shift_nums = [
+                                int(suffix)
+                                for lbl in prior_order
+                                if lbl.startswith(shift_prefix)
+                                and (suffix := lbl.removeprefix(shift_prefix)).isdigit()
+                            ]
+                            next_num = max(shift_nums, default=1) + 1
+                            target_label = f"{shift_prefix}{next_num}"
                 if target_label not in prior_order:
                     prior_order.append(target_label)
                 prior_blocks[target_label] = rendered_body
@@ -634,6 +637,32 @@ def _collect_rotation_generations(
                 )
                 rotation_generations.append((next_shift_lbl, uncovered_rot))
     return rotation_generations
+
+
+def _normalize_shift_source_transcript_keys(paths: Sequence[Path | str]) -> frozenset[str]:
+    """Normalize shift transcript paths for overlap checks (`transcript_full` == `transcript`)."""
+    keys: set[str] = set()
+    for raw in paths:
+        text = str(raw).strip()
+        if not text:
+            continue
+        cand = safe_expanduser(text) or Path(text)
+        with suppress(OSError):
+            cand = cand.resolve()
+        if cand.name == "transcript_full.jsonl":
+            cand = cand.with_name("transcript.jsonl")
+        keys.add(str(cand).replace("\\", "/").lower())
+    return frozenset(keys)
+
+
+def _extract_shift_source_transcript_keys(shift_body: str) -> frozenset[str]:
+    """Extract normalized `- Source transcripts (...): ...` header paths from a shift document."""
+    for line in shift_body.splitlines()[:10]:
+        if line.startswith("- Source transcripts"):
+            _, sep, tail = line.partition(": ")
+            if sep:
+                return _normalize_shift_source_transcript_keys(re.findall(r"`([^`]+)`", tail))
+    return frozenset()
 
 
 def _load_seeded_shift_bodies(

@@ -547,11 +547,13 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
                     push_user(text)
                 elif role in ("assistant", "agent") and text:
                     push_assistant(text)
-            elif ptype in ("function_call", "custom_tool_call"):
+            elif ptype in ("function_call", "custom_tool_call", "web_search_call"):
                 terminal_assistant_parts.clear()
-                if summary := format_submission_call_if_relevant(
-                    str(payload.get("name") or ""),
-                    payload.get("arguments") or payload.get("input"),
+                if ptype != "web_search_call" and (
+                    summary := format_submission_call_if_relevant(
+                        str(payload.get("name") or ""),
+                        payload.get("arguments") or payload.get("input"),
+                    )
                 ):
                     submissions.append(summary)
             continue
