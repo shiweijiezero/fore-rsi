@@ -537,7 +537,8 @@ def private_eval_root(session_directory: Path) -> Path:
     Purpose: give evaluators, blind `Checker`, and `Watchdog` one portable session-scoped home
         for blind/unseen holdout splits (`splits/`) and per-candidate blind traces (`<id>/`) that
         is never advertised to `Explorer`.
-    Caller: `private_eval_directory_for_item`, `checker`, `experimenter_prompts`, `promotion_hooks`.
+    Caller: `private_eval_directory_for_item` (and exported for workflow/sidecar callers needing
+        the shared private evaluation root).
     Output and side effects: pure path resolution with zero filesystem mutation.
     Failure invariants: always resolves inside `<session>/runtime/private_eval`.
     """
@@ -553,24 +554,38 @@ def private_eval_directory_for_item(
     """Return the per-node private evaluation output directory for `exploration_id`.
 
     Purpose: map normal exploration runs to `<session>/runtime/private_eval/<exploration_id>`
-        while isolating ephemeral `<session>/runtime/eval_tmp/...` calibration runs under
+        while isolating ephemeral `<session>/runtime/eval_tmp/<run>/...` calibration runs under
         `<item_directory>/private_eval` so `#0` screen calibration never overwrites `#0`'s
         canonical private evaluation traces.
     Caller: `EvalCommandContext.for_item`, `render_deterministic_command`, `lease_teardown`,
-        `promotion_hooks`, `baseline_calibration`, `experimenter_prompts`, and `checker`.
+        `promotion_hooks`, `baseline_calibration`, `experimenter_agent`, `experimenter_prompts`,
+        and `checker`.
     Output and side effects: pure path resolution with zero filesystem mutation.
-    Failure invariants: sanitizes `exploration_id` to path-safe characters and never escapes
-        `<session>/runtime/`.
+    Failure invariants: sanitizes `exploration_id` (stripping leading/trailing dots to prevent
+        `.`/`..` traversal and Windows trailing-dot collisions), reserves `splits`
+        (case-insensitively) for frozen holdout data, requires `item_directory` to be a strict
+        subpath of `<session>/runtime/eval_tmp`, and verifies the resolved path stays strictly
+        under `<session>/runtime/private_eval`.
     """
     session_root = session_directory.resolve()
     eval_tmp_root = (session_root / "runtime" / "eval_tmp").resolve()
     if item_directory is not None:
         resolved_item = item_directory.resolve()
-        if resolved_item.is_relative_to(eval_tmp_root):
+        if resolved_item != eval_tmp_root and resolved_item.is_relative_to(eval_tmp_root):
             return (resolved_item / PRIVATE_EVAL_SUBDIR).resolve()
-    clean_id = exploration_id.strip() or "unknown"
-    safe_id = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in clean_id)
-    return (private_eval_root(session_root) / safe_id).resolve()
+    clean_id = exploration_id.strip()
+    safe_id = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in clean_id).strip(".")
+    if not safe_id:
+        safe_id = "unknown"
+    elif safe_id.lower() == "splits":
+        safe_id = f"node_{safe_id}"
+    root = private_eval_root(session_root)
+    candidate = (root / safe_id).resolve()
+    if candidate == root or not candidate.is_relative_to(root):
+        raise ValueError(
+            f"Private evaluation directory for exploration {exploration_id!r} escapes `{root}`."
+        )
+    return candidate
 
 
 @dataclass(frozen=True, slots=True)

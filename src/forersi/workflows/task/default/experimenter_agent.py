@@ -28,7 +28,10 @@ from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.evaluation.ladder import DeterministicEvalContract
+from forersi.workflow_runtimes.evaluation.ladder import (
+    DeterministicEvalContract,
+    private_eval_directory_for_item,
+)
 from forersi.workflow_runtimes.evaluation.report import (
     EXPERIMENT_REPORT_FILENAME,
     ExecutionMode,
@@ -159,13 +162,18 @@ class ExperimenterAgent(BaseAgent):
                     extra_flags += f", cleanup_command={lease.cleanup_command!r}"
                 if lease.last_cleanup_status:
                     extra_flags += f", last_cleanup_status={lease.last_cleanup_status!r}"
+                private_eval_dir = private_eval_directory_for_item(
+                    self.workflow.session_directory, eid
+                )
                 lines.append(
                     f"- Active lease `#{eid}` (`{item.name}`): units={list(lease.units)}, "
                     f"mode=`{lease.evaluation_mode}`"
                     f"{f', execution_mode=`{lease.execution_mode}`' if lease.execution_mode else ''}, "
                     f"pid={lease.pid}{extra_flags}, "
                     f"estimated_seconds={lease.estimated_seconds}, note={lease.note!r}, "
-                    f"artifacts=`{item_dir / 'artifacts'}`, report_json=`{item_dir / EXPERIMENT_REPORT_FILENAME}`"
+                    f"artifacts=`{item_dir / 'artifacts'}`, "
+                    f"private_eval_dir=`{private_eval_dir}`, "
+                    f"report_json=`{item_dir / EXPERIMENT_REPORT_FILENAME}`"
                 )
         return tuple(lines)
 

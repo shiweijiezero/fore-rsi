@@ -846,6 +846,8 @@ def _collect_contract_readonly_roots(
     contract: DeterministicEvalContract,
 ) -> tuple[list[Path], list[tuple[str, Path, Path]]]:
     shared_root = (session_root / "shared").resolve()
+    runtime_root = (session_root / "runtime").resolve()
+    private_eval_dir_root = (runtime_root / PRIVATE_EVAL_SUBDIR).resolve()
     resolved_roots: list[Path] = []
     seen: set[Path] = set()
     workspace_roots: list[tuple[str, Path, Path]] = []
@@ -866,6 +868,16 @@ def _collect_contract_readonly_roots(
             ):
                 raise ValueError(
                     f"Read-only path `{raw_path}` is a symlink escaping `{session_root}`."
+                )
+        if explicit:
+            resolved_explicit = raw_path.resolve()
+            if resolved_explicit in (runtime_root, private_eval_dir_root):
+                rel_bad = resolved_explicit.relative_to(session_root).as_posix()
+                raise ValueError(
+                    f"Declared `readonly_paths` entry `{raw_path}` targets mutable session "
+                    f"directory `{rel_bad}`, which receives per-run runtime state and "
+                    f"per-candidate `$FRSI_PRIVATE_EVAL_DIR` traces. Seal frozen blind holdout "
+                    f"splits under `runtime/{PRIVATE_EVAL_SUBDIR}/splits` instead."
                 )
         if not raw_path.exists():
             if explicit:
@@ -965,10 +977,17 @@ def _collect_contract_readonly_roots(
                 )
                 continue
             session_cand = session_root / rel_posix
-            if session_cand.exists() or rel_posix == "shared" or rel_posix.startswith("shared/"):
+            if (
+                session_cand.exists()
+                or rel_posix in ("shared", f"runtime/{PRIVATE_EVAL_SUBDIR}")
+                or rel_posix.startswith("shared/")
+            ):
                 _add(session_cand, explicit=True)
                 continue
             if _try_add_workspace_rel(rel_posix, raw_entry=raw_entry):
+                continue
+            if rel_posix == "runtime":
+                _add(session_cand, explicit=True)
                 continue
             checked_ws = ", ".join(f"`{w / rel_posix}`" for w in _get_ref_workspaces())
             ws_clause = f" or baseline workspace ({checked_ws})" if checked_ws else ""

@@ -556,10 +556,6 @@ async def execute_deterministic_evaluation(
                     with suppress(OSError):
                         if private_eval_dir.is_dir() and not any(private_eval_dir.iterdir()):
                             private_eval_dir.rmdir()
-                        if private_eval_dir.parent.is_dir() and not any(
-                            private_eval_dir.parent.iterdir()
-                        ):
-                            private_eval_dir.parent.rmdir()
 
     wall_seconds = max(0.001, prior_elapsed + (time.monotonic() - started_mono))
 
