@@ -348,6 +348,10 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
             sync_warnings=initial_sync_warnings,
         )
         last_sync_warning_keys = _sync_warning_dedup_key(initial_sync_warnings)
+        initial_updates.clear()
+        initial_appends.clear()
+        initial_removed.clear()
+        initial_sync_warnings.clear()
         last_heartbeat_at = time.monotonic()
 
         while True:
@@ -414,6 +418,10 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
                 )
                 if warnings_changed:
                     last_sync_warning_keys = warning_keys
+                updates.clear()
+                appends.clear()
+                removed.clear()
+                sync_warnings.clear()
                 last_heartbeat_at = time.monotonic()
             elif time.monotonic() - last_heartbeat_at >= HEARTBEAT_INTERVAL_SECONDS:
                 emit_protocol_frame({"type": "keepalive"})
@@ -561,26 +569,101 @@ class _RemoteChildProcessTracker:
             proc.wait(timeout=2.0)
 
 
-_DEFAULT_CHILD_TRACKER = _RemoteChildProcessTracker()
+class _SyncFileSizeLimitError(Exception):
+    """Raised when a file grows past `MAX_SYNCED_FILE_BYTES` while being read."""
+
+    def __init__(self, observed_size: int) -> None:
+        super().__init__(f"File exceeded sync cap ({observed_size} bytes)")
+        self.observed_size = observed_size
 
 
 def _sync_warning_dedup_key(
     sync_warnings: Sequence[Mapping[str, object]],
-) -> tuple[tuple[str, str, int], ...]:
-    """Build a 1 MiB-bucketed dedup key so growing oversized files report promptly without 0.5s spam."""
-    keys: list[tuple[str, str, int]] = []
+) -> tuple[tuple[str, str], ...]:
+    """Deduplicate skipped-file warnings by `(path, reason)` so growing files warn once."""
+    keys: list[tuple[str, str]] = []
     for entry in sync_warnings:
         path = str(entry.get("path") or "")
         reason = str(entry.get("reason") or "")
-        raw_size = entry.get("size_bytes")
-        size_mib = (
-            int(raw_size) // 1_048_576
-            if isinstance(raw_size, int) and not isinstance(raw_size, bool)
-            else 0
-        )
-        keys.append((path, reason, size_mib))
+        keys.append((path, reason))
     keys.sort()
     return tuple(keys)
+
+
+def _iter_delta_entries(
+    updates: Mapping[str, str],
+    appends: Sequence[tuple[str, str]],
+) -> Iterator[tuple[str, str, str]]:
+    """Yield `(kind, relative_posix, encoded_blob)` lazily, slicing oversized blobs on demand."""
+    for relative_posix, encoded_blob in updates.items():
+        if len(encoded_blob) <= MAX_DELTA_FRAME_ENCODED_BYTES:
+            yield ("update", relative_posix, encoded_blob)
+        else:
+            for offset in range(0, len(encoded_blob), MAX_DELTA_FRAME_ENCODED_BYTES):
+                yield (
+                    "update_chunk",
+                    relative_posix,
+                    encoded_blob[offset : offset + MAX_DELTA_FRAME_ENCODED_BYTES],
+                )
+    for relative_posix, encoded_blob in appends:
+        yield ("append", relative_posix, encoded_blob)
+
+
+def _iter_delta_batches(
+    updates: Mapping[str, str],
+    appends: Sequence[tuple[str, str]],
+) -> Iterator[tuple[dict[str, str], list[list[str]], list[list[str]]]]:
+    """Pack lazy delta entries into bounded `<= MAX_DELTA_FRAME_ENCODED_BYTES` frame batches."""
+    current_updates: dict[str, str] = {}
+    current_update_chunks: list[list[str]] = []
+    current_appends: list[list[str]] = []
+    current_encoded_bytes = 0
+    for entry_kind, relative_posix, encoded_blob in _iter_delta_entries(updates, appends):
+        entry_bytes = len(relative_posix) + len(encoded_blob) + 12
+        if (
+            current_updates or current_update_chunks or current_appends
+        ) and current_encoded_bytes + entry_bytes > MAX_DELTA_FRAME_ENCODED_BYTES:
+            yield (current_updates, current_update_chunks, current_appends)
+            current_updates = {}
+            current_update_chunks = []
+            current_appends = []
+            current_encoded_bytes = 0
+        if entry_kind == "update":
+            current_updates[relative_posix] = encoded_blob
+        elif entry_kind == "update_chunk":
+            current_update_chunks.append([relative_posix, encoded_blob])
+        else:
+            current_appends.append([relative_posix, encoded_blob])
+        current_encoded_bytes += entry_bytes
+    if current_updates or current_update_chunks or current_appends:
+        yield (current_updates, current_update_chunks, current_appends)
+
+
+def _emit_packed_delta_batch(
+    batch: tuple[dict[str, str], list[list[str]], list[list[str]]],
+    *,
+    initial: bool,
+    batch_index: int,
+    is_final_batch: bool,
+    removed: list[str],
+    warnings_list: list[dict[str, object]] | None,
+) -> None:
+    """Emit one bounded `delta` protocol frame from a packed batch tuple."""
+    batch_updates, batch_update_chunks, batch_appends = batch
+    frame: dict[str, object] = {
+        "type": "delta",
+        "initial": initial,
+        "batch_complete": is_final_batch,
+        "updates": batch_updates,
+        "removed": removed if batch_index == 0 else [],
+    }
+    if batch_update_chunks:
+        frame["update_chunks"] = batch_update_chunks
+    if batch_appends:
+        frame["appends"] = batch_appends
+    if is_final_batch and warnings_list is not None:
+        frame["sync_warnings"] = warnings_list
+    emit_protocol_frame(frame)
 
 
 def emit_delta_frames(
@@ -591,11 +674,11 @@ def emit_delta_frames(
     initial: bool,
     sync_warnings: Sequence[Mapping[str, object]] | None = None,
 ) -> None:
-    """Split `updates`, chunked oversized blobs, `appends`, and `removed` into bounded `delta` frames.
+    """Stream `updates`, chunked oversized blobs, `appends`, and `removed` as bounded `delta` frames.
 
-    Any single compressed Base64 update exceeding `MAX_DELTA_FRAME_ENCODED_BYTES` is sliced into
-    ordered `update_chunks` frames and reassembled atomically on the mirror when `batch_complete`
-    is `True`, preventing large session JSON/Markdown/SQLite payloads from exceeding frame bounds.
+    Any single compressed Base64 update exceeding `MAX_DELTA_FRAME_ENCODED_BYTES` is sliced lazily
+    into ordered `update_chunks` frames using 1-batch lookahead (holding at most one frame batch in
+    memory at a time) and reassembled atomically on the mirror when `batch_complete` is `True`.
     """
     removed_list = list(removed)
     warnings_list = [dict(entry) for entry in sync_warnings] if sync_warnings is not None else None
@@ -612,65 +695,29 @@ def emit_delta_frames(
         emit_protocol_frame(empty_frame)
         return
 
-    packed_batches: list[tuple[dict[str, str], list[list[str]], list[list[str]]]] = []
-    current_updates: dict[str, str] = {}
-    current_update_chunks: list[list[str]] = []
-    current_appends: list[list[str]] = []
-    current_encoded_bytes = 0
-    all_entries: list[tuple[str, str, str]] = []
-    for relative_posix, encoded_blob in updates.items():
-        if len(encoded_blob) <= MAX_DELTA_FRAME_ENCODED_BYTES:
-            all_entries.append(("update", relative_posix, encoded_blob))
-        else:
-            for offset in range(0, len(encoded_blob), MAX_DELTA_FRAME_ENCODED_BYTES):
-                all_entries.append(
-                    (
-                        "update_chunk",
-                        relative_posix,
-                        encoded_blob[offset : offset + MAX_DELTA_FRAME_ENCODED_BYTES],
-                    )
-                )
-    all_entries.extend(("append", relative_posix, encoded_blob) for relative_posix, encoded_blob in appends)
-
-    for entry_kind, relative_posix, encoded_blob in all_entries:
-        entry_bytes = len(relative_posix) + len(encoded_blob) + 12
-        if (
-            current_updates or current_update_chunks or current_appends
-        ) and current_encoded_bytes + entry_bytes > MAX_DELTA_FRAME_ENCODED_BYTES:
-            packed_batches.append((current_updates, current_update_chunks, current_appends))
-            current_updates = {}
-            current_update_chunks = []
-            current_appends = []
-            current_encoded_bytes = 0
-        if entry_kind == "update":
-            current_updates[relative_posix] = encoded_blob
-        elif entry_kind == "update_chunk":
-            current_update_chunks.append([relative_posix, encoded_blob])
-        else:
-            current_appends.append([relative_posix, encoded_blob])
-        current_encoded_bytes += entry_bytes
-    if current_updates or current_update_chunks or current_appends:
-        packed_batches.append((current_updates, current_update_chunks, current_appends))
-
-    total_batches = len(packed_batches)
-    for batch_index, (batch_updates, batch_update_chunks, batch_appends) in enumerate(
-        packed_batches
-    ):
-        is_final_batch = batch_index == total_batches - 1
-        frame: dict[str, object] = {
-            "type": "delta",
-            "initial": initial,
-            "batch_complete": is_final_batch,
-            "updates": batch_updates,
-            "removed": removed_list if batch_index == 0 else [],
-        }
-        if batch_update_chunks:
-            frame["update_chunks"] = batch_update_chunks
-        if batch_appends:
-            frame["appends"] = batch_appends
-        if is_final_batch and warnings_list is not None:
-            frame["sync_warnings"] = warnings_list
-        emit_protocol_frame(frame)
+    pending_batch: tuple[dict[str, str], list[list[str]], list[list[str]]] | None = None
+    batch_index = 0
+    for next_batch in _iter_delta_batches(updates, appends):
+        if pending_batch is not None:
+            _emit_packed_delta_batch(
+                pending_batch,
+                initial=initial,
+                batch_index=batch_index,
+                is_final_batch=False,
+                removed=removed_list,
+                warnings_list=warnings_list,
+            )
+            batch_index += 1
+        pending_batch = next_batch
+    if pending_batch is not None:
+        _emit_packed_delta_batch(
+            pending_batch,
+            initial=initial,
+            batch_index=batch_index,
+            is_final_batch=True,
+            removed=removed_list,
+            warnings_list=warnings_list,
+        )
 
 
 def drain_pending_commands(
@@ -789,9 +836,31 @@ def collect_session_delta(
                 pre_wal_signature = (
                     read_sqlite_wal_signature(full_path) if file_name == "lineage.sqlite3" else ()
                 )
-                payload_bytes = read_syncable_file_bytes(
-                    full_path, relative_path.parts, file_stat.st_size
-                )
+                try:
+                    payload_bytes = read_syncable_file_bytes(
+                        full_path,
+                        relative_path.parts,
+                        file_stat.st_size,
+                        raise_on_size_limit=True,
+                    )
+                except _SyncFileSizeLimitError as size_err:
+                    latest_mtime_ns = file_stat.st_mtime_ns
+                    with suppress(OSError):
+                        latest_mtime_ns = full_path.stat().st_mtime_ns
+                    known_signatures[relative_posix] = (
+                        -1,
+                        latest_mtime_ns,
+                        size_err.observed_size,
+                    )
+                    sync_warnings.append(
+                        {
+                            "path": relative_posix,
+                            "reason": "size_limit",
+                            "size_bytes": size_err.observed_size,
+                            "limit_bytes": MAX_SYNCED_FILE_BYTES,
+                        }
+                    )
+                    continue
                 if payload_bytes is None:
                     continue
                 if (
@@ -1774,10 +1843,24 @@ def build_file_signature(
     return tuple(parts)
 
 
+def _read_bounded_file_bytes(full_path: Path, limit_bytes: int) -> bytes:
+    """Read at most `limit_bytes + 1` bytes and raise `_SyncFileSizeLimitError` if the file exceeds `limit_bytes`."""
+    with full_path.open("rb") as handle:
+        data = handle.read(limit_bytes + 1)
+    if len(data) > limit_bytes:
+        observed_size = len(data)
+        with suppress(OSError):
+            observed_size = max(observed_size, full_path.stat().st_size)
+        raise _SyncFileSizeLimitError(observed_size)
+    return data
+
+
 def read_syncable_file_bytes(
     full_path: Path,
     relative_parts: Sequence[str],
     file_size: int,
+    *,
+    raise_on_size_limit: bool = False,
 ) -> bytes | None:
     """Read consistent SQLite backup bytes, reconciled workflow JSON, or bounded metadata files."""
     try:
@@ -1786,7 +1869,11 @@ def read_syncable_file_bytes(
         if is_workflow_record_relative_parts(relative_parts):
             raw_record = _read_json(full_path)
             if not raw_record:
-                return full_path.read_bytes() if file_size <= MAX_SYNCED_FILE_BYTES else None
+                if file_size > MAX_SYNCED_FILE_BYTES:
+                    if raise_on_size_limit:
+                        raise _SyncFileSizeLimitError(file_size)
+                    return None
+                return _read_bounded_file_bytes(full_path, MAX_SYNCED_FILE_BYTES)
             target_session_dir = full_path.parent.parent
             reconciled_record, _, _ = reconcile_remote_workflow_record(
                 raw_record,
@@ -1800,21 +1887,28 @@ def read_syncable_file_bytes(
             return (json.dumps(reconciled_record, indent=2, ensure_ascii=False) + "\n").encode(
                 "utf-8"
             )
-        if (
-            len(relative_parts) >= 2
-            and tuple(relative_parts[-2:]) == ("runtime", "workflow.log")
-            and file_size > WORKFLOW_LOG_TAIL_BYTE_CAP
-        ):
+        if len(relative_parts) >= 2 and tuple(relative_parts[-2:]) == ("runtime", "workflow.log"):
             with full_path.open("rb") as handle:
-                handle.seek(max(0, file_size - WORKFLOW_LOG_TAIL_BYTE_CAP))
-                tail_chunk = handle.read()
-            newline_offset = tail_chunk.find(b"\n")
-            return tail_chunk[newline_offset + 1 :] if newline_offset != -1 else tail_chunk
-        if file_size <= MAX_SYNCED_FILE_BYTES:
-            return full_path.read_bytes()
+                handle.seek(0, os.SEEK_END)
+                current_size = handle.tell()
+                if current_size > WORKFLOW_LOG_TAIL_BYTE_CAP:
+                    handle.seek(current_size - WORKFLOW_LOG_TAIL_BYTE_CAP)
+                    tail_chunk = handle.read(WORKFLOW_LOG_TAIL_BYTE_CAP)
+                    newline_offset = tail_chunk.find(b"\n")
+                    return tail_chunk[newline_offset + 1 :] if newline_offset != -1 else tail_chunk
+                handle.seek(0)
+                return handle.read(WORKFLOW_LOG_TAIL_BYTE_CAP)
+        if file_size > MAX_SYNCED_FILE_BYTES:
+            if raise_on_size_limit:
+                raise _SyncFileSizeLimitError(file_size)
+            return None
+        return _read_bounded_file_bytes(full_path, MAX_SYNCED_FILE_BYTES)
+    except _SyncFileSizeLimitError:
+        if raise_on_size_limit:
+            raise
+        return None
     except (OSError, sqlite3.Error, UnicodeError, ValueError):
         return None
-    return None
 
 
 def should_sync_relative_path(relative_parts: Sequence[str]) -> bool:
@@ -1856,10 +1950,9 @@ def handle_remote_control_command(
     session_directory: Path,
     session_name: str,
     *,
-    child_tracker: _RemoteChildProcessTracker | None = None,
+    child_tracker: _RemoteChildProcessTracker,
 ) -> None:
     """Apply stop/resume requests, task revisions, `stop.json` clears, or workflow preferences atomically."""
-    tracker = child_tracker if child_tracker is not None else _DEFAULT_CHILD_TRACKER
     command_kind = str(command_message.get("cmd") or "")
     target_workflow_dir = resolve_target_workflow_directory(
         session_directory, command_message.get("subworkflow")
@@ -1906,7 +1999,7 @@ def handle_remote_control_command(
                     target_workflow_dir / "runtime" / ".stop-request", b"finish\n"
                 )
                 with suppress(OSError, subprocess.SubprocessError):
-                    tracker.spawn_detached_control(
+                    child_tracker.spawn_detached_control(
                         build_remote_forersi_cli_command(
                             "stop",
                             session_name=target_session_name,
@@ -1933,7 +2026,7 @@ def handle_remote_control_command(
                 {**os.environ, "FORERSI_PRESERVE_PAUSE_AT_COST": "1"} if preserve_pause else None
             )
             with suppress(OSError, subprocess.SubprocessError):
-                tracker.spawn_detached_control(
+                child_tracker.spawn_detached_control(
                     build_remote_forersi_cli_command(
                         "resume",
                         "--detach",
@@ -2010,10 +2103,9 @@ def refresh_remote_account_pools_snapshot(
     session_directory: Path,
     *,
     background: bool = False,
-    child_tracker: _RemoteChildProcessTracker | None = None,
+    child_tracker: _RemoteChildProcessTracker,
 ) -> None:
     """Invoke `forersi.agent_runtimes.session_profiles --snapshot-remote-accounts` on the remote host."""
-    tracker = child_tracker if child_tracker is not None else _DEFAULT_CHILD_TRACKER
     record_file = session_directory / "runtime" / "workflow.json"
     raw_record = _read_json(record_file)
     remote_python = resolve_workflow_record_python(
@@ -2029,7 +2121,7 @@ def refresh_remote_account_pools_snapshot(
     ]
     with suppress(OSError, subprocess.SubprocessError):
         if background:
-            tracker.spawn_account_snapshot(argv)
+            child_tracker.spawn_account_snapshot(argv)
         else:
             subprocess.run(
                 argv,

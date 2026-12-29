@@ -47,6 +47,7 @@ from forersi.reporting import (
 )
 from forersi.sessions.location import owns_native_harness_storage
 from forersi.sessions.manager import resolve_session_storage
+from forersi.sessions.remote_mirror import format_ssh_sync_warning_entry
 from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
     CompanionSidecarBundle,
     SidecarGraphPollCache,
@@ -185,7 +186,7 @@ class SessionViewSnapshot:
     sidecar_projection: SidecarViewProjection | None = None
     report_timestamps: Mapping[Path, str] = field(default_factory=dict)
     item_record_paths: Mapping[str, tuple[Path, Path]] = field(default_factory=dict)
-    ssh_sync_warnings: tuple[str, ...] = ()
+    ssh_sync_warnings: tuple[tuple[str, str, str], ...] = ()
 
     def data_signature(self) -> tuple[object, ...]:
         """Return the structural tuple controlling full `WorkProgressApp.redraw()` passes."""
@@ -1128,8 +1129,10 @@ def _read_ssh_disconnect_marker(session_directory: Path) -> str | None:
     return content or None
 
 
-def _read_ssh_sync_warnings_marker(session_directory: Path) -> tuple[str, ...]:
-    """Read `<session>/runtime/.client-ssh-sync-warnings.json` when remote files exceed sync bounds."""
+def _read_ssh_sync_warnings_marker(
+    session_directory: Path,
+) -> tuple[tuple[str, str, str], ...]:
+    """Read `<session>/runtime/.client-ssh-sync-warnings.json` as `(path, reason, label)` tuples."""
     marker = WorkflowRunner.runtime_directory(session_directory) / ".client-ssh-sync-warnings.json"
     if not marker.is_file():
         return ()
@@ -1142,27 +1145,16 @@ def _read_ssh_sync_warnings_marker(session_directory: Path) -> tuple[str, ...]:
     raw_warnings = parsed.get("warnings")
     if not isinstance(raw_warnings, list):
         return ()
-    entries: list[str] = []
+    entries: list[tuple[str, str, str]] = []
     for item in raw_warnings:
         if not isinstance(item, Mapping):
             continue
         path = str(item.get("path") or "").strip()
         if not path:
             continue
-        raw_size = item.get("size_bytes")
-        raw_limit = item.get("limit_bytes")
-        if (
-            isinstance(raw_size, int)
-            and not isinstance(raw_size, bool)
-            and isinstance(raw_limit, int)
-            and not isinstance(raw_limit, bool)
-            and raw_limit > 0
-        ):
-            entries.append(
-                f"{path} ({raw_size / 1_048_576:.1f} MiB > {raw_limit / 1_048_576:.0f} MiB)"
-            )
-        else:
-            entries.append(path)
+        reason = str(item.get("reason") or "").strip()
+        entries.append((path, reason, format_ssh_sync_warning_entry(item)))
+    entries.sort(key=lambda entry: (entry[0], entry[1]))
     return tuple(entries)
 
 

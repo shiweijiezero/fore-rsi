@@ -28,7 +28,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import closing, suppress
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 from loguru import logger
 
@@ -73,6 +73,7 @@ from forersi.workflow_runtimes.types import WorkflowState
 
 __all__ = [
     "RemoteSessionMirror",
+    "format_ssh_sync_warning_entry",
     "prune_stale_remote_mirrors",
     "read_next_protocol_frame",
     "remote_python_shell_command",
@@ -84,6 +85,7 @@ REMOTE_RESPONDER_FILE = Path(__file__).with_name("remote_responder.py")
 MAX_CACHED_REMOTE_MIRRORS = 16
 REMOTE_MIRROR_MAX_AGE_SECONDS = 7 * 86_400
 MAX_PROTOCOL_FRAME_BYTES = 134_217_728
+MAX_PENDING_BATCH_CHUNK_BYTES = 268_435_456
 REMOTE_HANDSHAKE_TIMEOUT_SECONDS = 60.0
 LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
     {
@@ -140,10 +142,11 @@ class RemoteSessionMirror:
         self.pending_initial_paths: set[str] | None = None
         self.pending_batch_updates: dict[str, str] = {}
         self.pending_batch_update_chunks: dict[str, list[str]] = {}
+        self.pending_batch_update_chunk_bytes: int = 0
         self.pending_batch_appends: list[tuple[str, str]] = []
         self.pending_batch_removed: set[str] = set()
         self.pending_batch_sync_warnings: list[dict[str, object]] | None = None
-        self._active_sync_warnings: list[dict[str, object]] = []
+        self._active_sync_warning_keys: tuple[tuple[str, str], ...] = ()
         self.batch_in_progress = False
         self.pane_sync_task: asyncio.Task[None] | None = None
         self.pane_focus_task: asyncio.Task[None] | None = None
@@ -253,6 +256,7 @@ class RemoteSessionMirror:
             self.pending_initial_paths = set()
             self.pending_batch_updates.clear()
             self.pending_batch_update_chunks.clear()
+            self.pending_batch_update_chunk_bytes = 0
             self.pending_batch_appends.clear()
             self.pending_batch_removed.clear()
             self.pending_batch_sync_warnings = None
@@ -262,7 +266,11 @@ class RemoteSessionMirror:
                 relative_string = str(entry)
                 self.pending_batch_removed.add(relative_string)
                 self.pending_batch_updates.pop(relative_string, None)
-                self.pending_batch_update_chunks.pop(relative_string, None)
+                dropped_chunks = self.pending_batch_update_chunks.pop(relative_string, None)
+                if dropped_chunks:
+                    self.pending_batch_update_chunk_bytes -= sum(
+                        len(part) for part in dropped_chunks
+                    )
                 if self.pending_batch_appends:
                     self.pending_batch_appends = [
                         pair for pair in self.pending_batch_appends if pair[0] != relative_string
@@ -275,7 +283,11 @@ class RemoteSessionMirror:
                     self.pending_initial_paths.add(relative_string)
                 if isinstance(encoded_blob, str):
                     self.pending_batch_updates[relative_string] = encoded_blob
-                    self.pending_batch_update_chunks.pop(relative_string, None)
+                    dropped_chunks = self.pending_batch_update_chunks.pop(relative_string, None)
+                    if dropped_chunks:
+                        self.pending_batch_update_chunk_bytes -= sum(
+                            len(part) for part in dropped_chunks
+                        )
                     self.pending_batch_removed.discard(relative_string)
                     if self.pending_batch_appends:
                         self.pending_batch_appends = [
@@ -293,6 +305,20 @@ class RemoteSessionMirror:
                     and isinstance(pair[1], str)
                 ):
                     relative_string, chunk_blob = pair
+                    next_chunk_bytes = self.pending_batch_update_chunk_bytes + len(chunk_blob)
+                    if next_chunk_bytes > MAX_PENDING_BATCH_CHUNK_BYTES:
+                        self.pending_initial_paths = None
+                        self.pending_batch_updates.clear()
+                        self.pending_batch_update_chunks.clear()
+                        self.pending_batch_update_chunk_bytes = 0
+                        self.pending_batch_appends.clear()
+                        self.pending_batch_removed.clear()
+                        self.pending_batch_sync_warnings = None
+                        self.batch_in_progress = False
+                        raise RuntimeError(
+                            "Remote SSH sync chunk buffer exceeded "
+                            f"{MAX_PENDING_BATCH_CHUNK_BYTES} bytes."
+                        )
                     if self.pending_initial_paths is not None:
                         self.pending_initial_paths.add(relative_string)
                     self.pending_batch_removed.discard(relative_string)
@@ -304,6 +330,7 @@ class RemoteSessionMirror:
                     self.pending_batch_update_chunks.setdefault(relative_string, []).append(
                         chunk_blob
                     )
+                    self.pending_batch_update_chunk_bytes = next_chunk_bytes
 
         if isinstance(raw_appends, list):
             for pair in raw_appends:
@@ -334,20 +361,17 @@ class RemoteSessionMirror:
             return set()
 
         self.batch_in_progress = False
-        staged_removed = set(self.pending_batch_removed)
-        staged_updates = dict(self.pending_batch_updates)
-        staged_update_chunks = {
-            key: list(parts) for key, parts in self.pending_batch_update_chunks.items()
-        }
-        staged_appends = list(self.pending_batch_appends)
+        staged_removed = self.pending_batch_removed
+        staged_updates = self.pending_batch_updates
+        staged_update_chunks = self.pending_batch_update_chunks
+        staged_appends = self.pending_batch_appends
         staged_sync_warnings = self.pending_batch_sync_warnings
-        self.pending_batch_removed.clear()
-        self.pending_batch_updates.clear()
-        self.pending_batch_update_chunks.clear()
-        self.pending_batch_appends.clear()
+        self.pending_batch_removed = set()
+        self.pending_batch_updates = {}
+        self.pending_batch_update_chunks = {}
+        self.pending_batch_update_chunk_bytes = 0
+        self.pending_batch_appends = []
         self.pending_batch_sync_warnings = None
-        for relative_string, chunk_parts in staged_update_chunks.items():
-            staged_updates[relative_string] = "".join(chunk_parts)
         completed_initial = self.pending_initial_paths is not None
         initial_paths = self.pending_initial_paths
         self.pending_initial_paths = None
@@ -366,34 +390,29 @@ class RemoteSessionMirror:
                     resolved[4].unlink(missing_ok=True)
                 changed_paths.add(relative_string)
 
-        for relative_string, encoded_blob in staged_updates.items():
+        while staged_updates:
+            relative_string, encoded_blob = staged_updates.popitem()
             resolved = self.resolve_mirror_entry(relative_string)
             if resolved is None:
+                del encoded_blob
                 continue
-            root_dir, local_name, remote_name, local_rel, target = resolved
-            root_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            touched_roots.add(root_dir)
-            raw_bytes = zlib.decompress(base64.b64decode(encoded_blob))
-            if target.name == "lineage.sqlite3":
-                apply_sqlite_snapshot(target, raw_bytes)
-            elif is_mirrored_workflow_record_path(local_rel):
-                raw_bytes = rewrite_mirrored_workflow_record(
-                    raw_bytes,
-                    local_session_name=local_name,
-                    ssh_target=self.ssh_target,
-                    remote_session_name=remote_name,
-                    is_root=(local_rel == "runtime/workflow.json"),
-                )
-                write_private_bytes(target, raw_bytes)
-            else:
-                task_filename = _mirrored_task_filename(local_rel)
-                if task_filename is not None:
-                    self.synced_task_files[relative_string] = (
-                        _parse_task_stop_summary(raw_bytes)
-                        if task_filename == TASK_STOP_FILENAME
-                        else None
-                    )
-                write_private_bytes(target, raw_bytes)
+            compressed_bytes = base64.b64decode(encoded_blob, validate=True)
+            del encoded_blob
+            raw_bytes = zlib.decompress(compressed_bytes)
+            del compressed_bytes
+            self._commit_mirrored_update_bytes(relative_string, resolved, raw_bytes, touched_roots)
+            del raw_bytes
+            changed_paths.add(relative_string)
+
+        while staged_update_chunks:
+            relative_string, chunk_parts = staged_update_chunks.popitem()
+            resolved = self.resolve_mirror_entry(relative_string)
+            if resolved is None:
+                chunk_parts.clear()
+                continue
+            self._commit_mirrored_chunked_update(
+                relative_string, resolved, chunk_parts, touched_roots
+            )
             changed_paths.add(relative_string)
 
         for relative_string, encoded_blob in staged_appends:
@@ -467,6 +486,86 @@ class RemoteSessionMirror:
         if staged_sync_warnings is not None:
             self._record_ssh_sync_warnings(staged_sync_warnings)
         return changed_paths
+
+    def _commit_mirrored_update_bytes(
+        self,
+        relative_string: str,
+        resolved: tuple[Path, str, str, str, Path],
+        raw_bytes: bytes,
+        touched_roots: set[Path],
+    ) -> None:
+        """Write one decoded non-chunked update atomically to its mirrored path."""
+        root_dir, local_name, remote_name, local_rel, target = resolved
+        root_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        touched_roots.add(root_dir)
+        if target.name == "lineage.sqlite3":
+            apply_sqlite_snapshot(target, raw_bytes)
+        elif is_mirrored_workflow_record_path(local_rel):
+            rewritten = rewrite_mirrored_workflow_record(
+                raw_bytes,
+                local_session_name=local_name,
+                ssh_target=self.ssh_target,
+                remote_session_name=remote_name,
+                is_root=(local_rel == "runtime/workflow.json"),
+            )
+            write_private_bytes(target, rewritten)
+        else:
+            task_filename = _mirrored_task_filename(local_rel)
+            if task_filename is not None:
+                self.synced_task_files[relative_string] = (
+                    _parse_task_stop_summary(raw_bytes)
+                    if task_filename == TASK_STOP_FILENAME
+                    else None
+                )
+            write_private_bytes(target, raw_bytes)
+
+    def _commit_mirrored_chunked_update(
+        self,
+        relative_string: str,
+        resolved: tuple[Path, str, str, str, Path],
+        chunk_parts: list[str],
+        touched_roots: set[Path],
+    ) -> None:
+        """Stream-decode chunked Base64/zlib payloads directly to a temp file and commit atomically."""
+        root_dir, local_name, remote_name, local_rel, target = resolved
+        root_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        touched_roots.add(root_dir)
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                prefix=".mirror-chunk-",
+                dir=str(target.parent),
+                delete=False,
+            ) as handle:
+                temp_path = Path(handle.name)
+                _decompress_base64_chunks_to_file(chunk_parts, handle)
+            if target.name == "lineage.sqlite3":
+                _apply_sqlite_snapshot_from_file(target, temp_path)
+            elif is_mirrored_workflow_record_path(local_rel):
+                rewritten = rewrite_mirrored_workflow_record(
+                    temp_path.read_bytes(),
+                    local_session_name=local_name,
+                    ssh_target=self.ssh_target,
+                    remote_session_name=remote_name,
+                    is_root=(local_rel == "runtime/workflow.json"),
+                )
+                write_private_bytes(target, rewritten)
+            else:
+                task_filename = _mirrored_task_filename(local_rel)
+                if task_filename is not None:
+                    self.synced_task_files[relative_string] = (
+                        _parse_task_stop_summary(temp_path.read_bytes())
+                        if task_filename == TASK_STOP_FILENAME
+                        else None
+                    )
+                replace_path(temp_path, target)
+        finally:
+            chunk_parts.clear()
+            if temp_path is not None:
+                with suppress(OSError):
+                    temp_path.unlink(missing_ok=True)
 
     async def send_command(self, payload: Mapping[str, object]) -> None:
         """Send one JSON control command over the active SSH stdin pipe."""
@@ -936,31 +1035,21 @@ class RemoteSessionMirror:
                 backoff_seconds = min(15.0, backoff_seconds * 1.8)
 
     def _record_ssh_sync_warnings(self, warnings: list[dict[str, object]]) -> None:
-        """Persist or clear `.client-ssh-sync-warnings.json` and log when remote files exceed sync bounds."""
+        """Persist or clear `.client-ssh-sync-warnings.json` and log once per `(path, reason)` set."""
         if not warnings:
-            self._active_sync_warnings = []
+            self._active_sync_warning_keys = ()
             self._ssh_sync_warning_marker.unlink(missing_ok=True)
             return
-        if warnings == self._active_sync_warnings:
+        warning_keys = tuple(
+            sorted(
+                (str(entry.get("path") or "").strip(), str(entry.get("reason") or "").strip())
+                for entry in warnings
+            )
+        )
+        if warning_keys == self._active_sync_warning_keys and self._ssh_sync_warning_marker.is_file():
             return
-        self._active_sync_warnings = [dict(entry) for entry in warnings]
-        summary_parts: list[str] = []
-        for entry in warnings[:4]:
-            path = str(entry.get("path") or "?")
-            raw_size = entry.get("size_bytes")
-            raw_limit = entry.get("limit_bytes")
-            if (
-                isinstance(raw_size, int)
-                and not isinstance(raw_size, bool)
-                and isinstance(raw_limit, int)
-                and not isinstance(raw_limit, bool)
-                and raw_limit > 0
-            ):
-                summary_parts.append(
-                    f"{path} ({raw_size / 1_048_576:.1f} MiB > {raw_limit / 1_048_576:.0f} MiB)"
-                )
-            else:
-                summary_parts.append(path)
+        self._active_sync_warning_keys = warning_keys
+        summary_parts = [format_ssh_sync_warning_entry(entry) for entry in warnings[:4]]
         if len(warnings) > 4:
             summary_parts.append(f"+{len(warnings) - 4} more")
         logger.warning(
@@ -1000,6 +1089,7 @@ class RemoteSessionMirror:
         self.pending_initial_paths = None
         self.pending_batch_updates.clear()
         self.pending_batch_update_chunks.clear()
+        self.pending_batch_update_chunk_bytes = 0
         self.pending_batch_appends.clear()
         self.pending_batch_removed.clear()
         self.pending_batch_sync_warnings = None
@@ -1034,10 +1124,70 @@ class RemoteSessionMirror:
     async def close(self) -> None:
         """Close the persistent SSH stdio connection without stopping the remote workflow."""
         self._closing = True
-        self._active_sync_warnings = []
+        self._active_sync_warning_keys = ()
         self._ssh_error_marker.unlink(missing_ok=True)
         self._ssh_sync_warning_marker.unlink(missing_ok=True)
         await self._reset_failed_handshake()
+
+
+def format_ssh_sync_warning_entry(entry: Mapping[str, object]) -> str:
+    """Format one skipped-file warning with ceiling 0.1 MiB rounding so displayed size exceeds limit."""
+    path = str(entry.get("path") or "?").strip() or "?"
+    raw_size = entry.get("size_bytes")
+    raw_limit = entry.get("limit_bytes")
+    if (
+        isinstance(raw_size, int)
+        and not isinstance(raw_size, bool)
+        and isinstance(raw_limit, int)
+        and not isinstance(raw_limit, bool)
+        and raw_limit > 0
+    ):
+        limit_mib = raw_limit / 1_048_576
+        limit_label = f"{limit_mib:.0f}" if raw_limit % 1_048_576 == 0 else f"{limit_mib:.1f}"
+        size_tenths = (raw_size * 10 + 1_048_575) // 1_048_576
+        if raw_size > raw_limit:
+            size_tenths = max(size_tenths, round(limit_mib * 10) + 1)
+        return f"{path} ({size_tenths / 10:.1f} MiB > {limit_label} MiB)"
+    return path
+
+
+class _BytesWriter(Protocol):
+    """Minimal writable binary sink accepted by `_decompress_base64_chunks_to_file`."""
+
+    def write(self, data: bytes, /) -> int: ...
+
+
+def _decompress_base64_chunks_to_file(chunk_parts: list[str], handle: _BytesWriter) -> None:
+    """Incrementally Base64-decode and zlib-decompress `chunk_parts` into `handle`, freeing each chunk."""
+    decompressor = zlib.decompressobj()
+    carry = ""
+    for index in range(len(chunk_parts)):
+        part = chunk_parts[index]
+        chunk_parts[index] = ""
+        if not part:
+            continue
+        buf = carry + part if carry else part
+        usable = len(buf) - (len(buf) % 4)
+        if usable:
+            compressed = base64.b64decode(buf[:usable], validate=True)
+            carry = buf[usable:]
+            if compressed:
+                decompressed = decompressor.decompress(compressed)
+                if decompressed:
+                    handle.write(decompressed)
+        else:
+            carry = buf
+    if carry:
+        compressed = base64.b64decode(carry, validate=True)
+        if compressed:
+            decompressed = decompressor.decompress(compressed)
+            if decompressed:
+                handle.write(decompressed)
+    tail = decompressor.flush()
+    if tail:
+        handle.write(tail)
+    if not decompressor.eof or decompressor.unused_data:
+        raise zlib.error("Incomplete or trailing compressed sync payload")
 
 
 def prune_stale_remote_mirrors(
@@ -1676,6 +1826,19 @@ def resolve_safe_mirror_path(mirror_directory: Path, relative_posix: str) -> Pat
     return candidate if candidate.is_relative_to(mirror_directory) else None
 
 
+def _apply_sqlite_snapshot_from_file(destination: Path, source_temp_path: Path) -> None:
+    """Apply a staged SQLite file at `source_temp_path` onto `destination` via replace or online backup."""
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not destination.is_file():
+        replace_path(source_temp_path, destination)
+        return
+    with (
+        closing(sqlite3.connect(source_temp_path, timeout=10.0)) as source_connection,
+        closing(sqlite3.connect(destination, timeout=15.0)) as target_connection,
+    ):
+        source_connection.backup(target_connection)
+
+
 def apply_sqlite_snapshot(destination: Path, raw_sqlite_bytes: bytes) -> None:
     """Update `destination` SQLite DB in place via SQLite online backup (safe on open Windows handles)."""
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1685,14 +1848,7 @@ def apply_sqlite_snapshot(destination: Path, raw_sqlite_bytes: bytes) -> None:
         handle.write(raw_sqlite_bytes)
         temp_path = Path(handle.name)
     try:
-        if not destination.is_file():
-            replace_path(temp_path, destination)
-            return
-        with (
-            closing(sqlite3.connect(temp_path, timeout=10.0)) as source_connection,
-            closing(sqlite3.connect(destination, timeout=15.0)) as target_connection,
-        ):
-            source_connection.backup(target_connection)
+        _apply_sqlite_snapshot_from_file(destination, temp_path)
     finally:
         with suppress(OSError):
             temp_path.unlink(missing_ok=True)
