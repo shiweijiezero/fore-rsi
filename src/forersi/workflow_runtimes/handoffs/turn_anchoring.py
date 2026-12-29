@@ -218,18 +218,23 @@ def build_seat_prompt_knowledge_context(
             package_roots=(*overlay_roots, *mounted_dirs),
         )
 
+    shadowed_relpaths = set(scoped_store.shadowed_package_map())
     slice_entries: list[dict[str, Any]] = []
     for kb, sub, focus_dir in slices:
         comp_files = list_knowledge_companion_files(kb.directory, category=sub)
         kb_root_resolved = kb.directory.resolve()
-        rel_comp_files = tuple(
-            (
+        active_comp_files: list[str] = []
+        for comp_file in comp_files:
+            rel_posix = (
                 comp_file.resolve().relative_to(kb_root_resolved).as_posix()
                 if comp_file.resolve().is_relative_to(kb_root_resolved)
                 else comp_file.resolve().as_posix()
             )
-            for comp_file in comp_files[:12]
-        )
+            parts = rel_posix.split("/")
+            if len(parts) >= 3 and f"{parts[0]}/{parts[1]}.md" in shadowed_relpaths:
+                continue
+            active_comp_files.append(rel_posix)
+        rel_comp_files = tuple(active_comp_files[:12])
         slice_entries.append(
             {
                 "slug": kb.slug,
@@ -240,7 +245,7 @@ def build_seat_prompt_knowledge_context(
                 "focus_directory": focus_dir,
                 "index_path": kb.index_path,
                 "companion_files": rel_comp_files,
-                "companion_total": len(comp_files),
+                "companion_total": len(active_comp_files),
             }
         )
     out: dict[str, Any] = {

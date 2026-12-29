@@ -64,6 +64,7 @@ __all__ = [
     "KnowledgeEntry",
     "KnowledgeStore",
     "KnowledgeTurnDiff",
+    "build_probe_shell_environment",
     "cleanup_knowledge_bytecode_artifacts",
     "compute_knowledge_tree_digest",
     "copy_knowledge_tree",
@@ -77,11 +78,13 @@ __all__ = [
     "list_knowledge_companion_directories",
     "list_knowledge_companion_files",
     "locate_public_knowledge_anchor",
+    "mirror_companion_overlay_tree",
     "mirror_knowledge_tree",
     "parse_knowledge_markdown",
     "read_snapshot_package_provenance",
     "rebuild_knowledge_index",
     "resolve_knowledge_probe_python",
+    "resolve_knowledge_tree_visibility",
     "resolve_session_knowledge_directory",
     "resolve_sibling_local_overlay_dir",
     "resolve_sibling_local_overlay_path",
@@ -318,28 +321,74 @@ class KnowledgeStore:
         """Return published session `KnowledgeEntry` items from `<session>/knowledge/index.md`."""
         return _read_indexed_entries(self.directory, source="session")
 
-    def list_packages(self) -> list[KnowledgeEntry]:
-        """Return mounted package `KnowledgeEntry` items across `self.package_roots`."""
-        seen: set[tuple[str, str]] = set()
+    def list_packages(self, *, include_shadowed: bool = False) -> list[KnowledgeEntry]:
+        """Return mounted package entries deduplicated by logical `<category>/<slug>.md` key.
+
+        When `include_shadowed` is `False` (default), mounted entries whose logical
+        `<category>/<slug>.md` key has been superseded by a published card in
+        `<session>/knowledge/` are automatically shadowed so readers resolve session truth first.
+        """
+        shadowed_relpaths = (
+            set()
+            if include_shadowed
+            else {entry.relative_path for entry in self.list_session()}
+        )
+        seen_relpaths: set[str] = set()
         entries: list[KnowledgeEntry] = []
         for root in self.package_roots:
             for entry in _read_indexed_entries(root, source="builtin"):
-                key = (entry.package_name, entry.relative_path)
-                if key not in seen:
-                    seen.add(key)
-                    entries.append(entry)
+                rel = entry.relative_path
+                if rel in shadowed_relpaths or rel in seen_relpaths:
+                    continue
+                seen_relpaths.add(rel)
+                entries.append(entry)
         return entries
 
+    def shadowed_package_map(self) -> dict[str, tuple[str, ...]]:
+        """Map session-overridden `<category>/<slug>.md` keys to superseded mounted package names."""
+        session_relpaths = {entry.relative_path for entry in self.list_session()}
+        if not session_relpaths:
+            return {}
+        shadowed: dict[str, list[str]] = {}
+        for root in self.package_roots:
+            for entry in _read_indexed_entries(root, source="builtin"):
+                if entry.relative_path not in session_relpaths:
+                    continue
+                pkg = entry.package_name or root.name
+                bucket = shadowed.setdefault(entry.relative_path, [])
+                if pkg not in bucket:
+                    bucket.append(pkg)
+        return {rel: tuple(pkgs) for rel, pkgs in shadowed.items()}
+
     def list_all(self) -> list[KnowledgeEntry]:
-        """Return session entries followed by mounted package entries."""
+        """Return the single logical view: session entries followed by unshadowed mounted entries."""
+        return [*self.list_session(), *self.list_packages(include_shadowed=False)]
+
+    def session_card_highlights(self, *, limit: int = 8) -> list[dict[str, object]]:
+        """Return concise metadata for recent published `<session>/knowledge/` cards and probes."""
         session_entries = self.list_session()
-        seen_paths = {entry.path for entry in session_entries}
-        combined = list(session_entries)
-        for entry in self.list_packages():
-            if entry.path not in seen_paths:
-                seen_paths.add(entry.path)
-                combined.append(entry)
-        return combined
+        if not session_entries:
+            return []
+        shadowed_map = self.shadowed_package_map()
+        shown = session_entries[-limit:] if limit > 0 else session_entries
+        highlights: list[dict[str, object]] = []
+        for entry in shown:
+            probe_asset = next(
+                (asset for asset in entry.companion_assets if asset.path.name == "verify_probe.py"),
+                None,
+            )
+            highlights.append(
+                {
+                    "relative_path": entry.relative_path,
+                    "path": entry.path,
+                    "title": entry.title,
+                    "summary": entry.summary,
+                    "assets_dir": entry.assets_directory if entry.companion_assets else None,
+                    "probe_path": probe_asset.path if probe_asset is not None else None,
+                    "overrides_packages": shadowed_map.get(entry.relative_path, ()),
+                }
+            )
+        return highlights
 
 
 # ------------------------------------------------------------------
@@ -701,7 +750,7 @@ def locate_public_knowledge_anchor(root: Path) -> tuple[Path, tuple[str, ...]] |
     return None
 
 
-def _infer_knowledge_tree_visibility(
+def resolve_knowledge_tree_visibility(
     root: Path,
     *,
     source: Literal["session", "builtin"] = "builtin",
@@ -908,7 +957,7 @@ def validate_knowledge_tree(
         else (None, None, frozenset())
     )
     effective_visibility = (
-        _infer_knowledge_tree_visibility(resolved_root, source=source)
+        resolve_knowledge_tree_visibility(resolved_root, source=source)
         if visibility == "auto"
         else visibility
     )
@@ -1304,11 +1353,188 @@ def compute_knowledge_tree_digest(
     return digest.hexdigest()
 
 
+_PROTECTED_HARNESS_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "HOME",
+        "USERPROFILE",
+        "CODEX_HOME",
+        "CODEX_SQLITE_HOME",
+        "PI_CODING_AGENT_DIR",
+        "FORERSI_PYTHON",
+        "FORERSI_HOST_HOME",
+        "MCP_TOOL_TIMEOUT",
+        "GEMINI_API_KEY",
+        "GEMINI_API_KEYS",
+        "OPENAI_API_KEY",
+        "OPENAI_API_KEYS",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_API_KEYS",
+    }
+)
+_PROTECTED_HARNESS_ENV_PREFIXES: tuple[str, ...] = (
+    "FORERSI_AGY_",
+    "FORERSI_MCP_",
+    "FORERSI_PI_",
+    "FORERSI_CLAUDE_",
+    "AGY_",
+    "ANTIGRAVITY_",
+    "CLAUDE_",
+    "HERDR_",
+)
+
+
+def _is_protected_harness_env_key(key: str) -> bool:
+    upper = key.strip().upper()
+    return upper in _PROTECTED_HARNESS_ENV_KEYS or upper.startswith(
+        _PROTECTED_HARNESS_ENV_PREFIXES
+    )
+
+
+def _merge_delimited_env_entries(
+    *raw_values: str | Path | None,
+) -> str:
+    """Merge `os.pathsep`-delimited environment paths preserving order and deduplicating entries."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_values:
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        for token in text.split(os.pathsep):
+            cleaned = token.strip()
+            if not cleaned:
+                continue
+            norm = os.path.normcase(cleaned)
+            if norm not in seen:
+                seen.add(norm)
+                ordered.append(cleaned)
+    return os.pathsep.join(ordered)
+
+
+def build_probe_shell_environment(
+    *,
+    probe_python: str | Path | None = None,
+    task_env: Mapping[str, str] | None = None,
+    working_directory: Path | None = None,
+    extra_python_paths: Sequence[str | Path] = (),
+    base_env: Mapping[str, str] | None = None,
+    include_base_env: bool = False,
+) -> dict[str, str | None]:
+    """Build single-source task probe env overrides for agent shells and `verify_probe.py` subprocesses.
+
+    Propagates `FORERSI_PROBE_PYTHON`, venv/conda `PATH` + `VIRTUAL_ENV`/`CONDA_PREFIX` (with
+    `PYTHONHOME` cleared), `PYTHONPATH`, `LD_LIBRARY_PATH`, `PYTHONDONTWRITEBYTECODE=1`, and
+    non-harness task environment variables while protecting CLI harness auth/profile isolation keys.
+    """
+    host_env = dict(os.environ if base_env is None else base_env)
+    env_lookup_ci = {k.upper(): k for k in host_env} if os.name == "nt" else {}
+    effective_python = resolve_knowledge_probe_python(
+        probe_python=probe_python,
+        task_env=task_env,
+        working_directory=working_directory,
+    )
+    py_path = _normalize_executable_path(Path(effective_python))
+    bin_dir = py_path.parent
+    env_root = bin_dir.parent
+    is_venv = bin_dir.name.lower() in ("bin", "scripts") and (env_root / "pyvenv.cfg").is_file()
+    is_conda = (
+        bin_dir.name.lower() in ("bin", "scripts") and (env_root / "conda-meta").is_dir()
+    ) or (bin_dir / "conda-meta").is_dir()
+    conda_root = env_root if (env_root / "conda-meta").is_dir() else bin_dir
+
+    path_key = env_lookup_ci.get("PATH", "PATH") if os.name == "nt" else "PATH"
+    py_path_key = env_lookup_ci.get("PYTHONPATH", "PYTHONPATH") if os.name == "nt" else "PYTHONPATH"
+    ld_key = "LD_LIBRARY_PATH"
+    host_path = host_env.get(path_key, "")
+    host_pythonpath = host_env.get(py_path_key, "")
+    host_ld_path = host_env.get(ld_key, "")
+
+    overrides: dict[str, str | None] = {
+        KNOWLEDGE_PROBE_PYTHON_ENV_VAR: effective_python,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONHOME": None,
+    }
+    task_path_raw = ""
+    task_pythonpaths: list[str] = []
+    task_ld_paths: list[str] = []
+
+    if task_env:
+        for raw_key, raw_val in task_env.items():
+            clean_key = raw_key.strip()
+            if not clean_key or _is_protected_harness_env_key(clean_key):
+                continue
+            key_upper = clean_key.upper()
+            if key_upper == "PYTHONPATH":
+                if raw_val.strip():
+                    task_pythonpaths.append(raw_val.strip())
+                continue
+            if key_upper == "LD_LIBRARY_PATH":
+                if raw_val.strip():
+                    task_ld_paths.append(raw_val.strip())
+                continue
+            if key_upper == "PATH":
+                expanded = raw_val.replace("$PATH", host_path).replace("${PATH}", host_path)
+                if os.name == "nt":
+                    expanded = re.sub(r"%PATH%", host_path, expanded, flags=re.IGNORECASE)
+                task_path_raw = expanded
+                continue
+            if key_upper in ("VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME"):
+                continue
+            target_key = env_lookup_ci.get(key_upper, clean_key) if os.name == "nt" else clean_key
+            overrides[target_key] = raw_val
+
+    if is_venv:
+        overrides["VIRTUAL_ENV"] = str(env_root)
+        overrides["CONDA_PREFIX"] = None
+    elif is_conda:
+        overrides["CONDA_PREFIX"] = str(conda_root)
+        overrides["VIRTUAL_ENV"] = None
+    elif str(py_path) != str(_normalize_executable_path(Path(sys.executable))):
+        overrides["VIRTUAL_ENV"] = None
+        overrides["CONDA_PREFIX"] = None
+
+    if is_venv or is_conda or task_path_raw:
+        merged_path = _merge_delimited_env_entries(
+            str(bin_dir) if (is_venv or is_conda) else None,
+            task_path_raw or None,
+            host_path or None,
+        )
+        if merged_path:
+            overrides[path_key] = merged_path
+
+    merged_pythonpath = _merge_delimited_env_entries(
+        *(str(p) for p in extra_python_paths),
+        *task_pythonpaths,
+        host_pythonpath or None,
+    )
+    if merged_pythonpath:
+        overrides[py_path_key] = merged_pythonpath
+
+    if task_ld_paths:
+        merged_ld = _merge_delimited_env_entries(*task_ld_paths, host_ld_path or None)
+        if merged_ld:
+            overrides[ld_key] = merged_ld
+
+    if not include_base_env:
+        return overrides
+
+    combined: dict[str, str | None] = dict(host_env)
+    for key, val in overrides.items():
+        if val is None:
+            combined.pop(key, None)
+        else:
+            combined[key] = val
+    return combined
+
+
 def verify_knowledge_turn_precheck(
     root: Path,
     *,
     overlay_root: Path | None = None,
     source: Literal["session", "builtin"] = "builtin",
+    visibility: _KnowledgeTreeVisibility = "auto",
     changed_rel_paths: Sequence[str] | None = None,
     probe_timeout_seconds: float = DEFAULT_KNOWLEDGE_PROBE_TIMEOUT_SECONDS,
     probe_python: str | Path | None = None,
@@ -1336,7 +1562,11 @@ def verify_knowledge_turn_precheck(
     _clean_bytecode()
     try:
         rebuild_knowledge_index(resolved_root)
-        entries = validate_knowledge_tree(resolved_root, source=source)
+        entries = validate_knowledge_tree(
+            resolved_root,
+            source=source,
+            visibility=visibility,
+        )
         if resolved_overlay is not None and (
             resolved_overlay.exists() or resolved_overlay.is_symlink()
         ):
@@ -1363,6 +1593,7 @@ def verify_knowledge_turn_precheck(
                 timeout_seconds=bounded_timeout,
                 probe_python=resolved_python,
                 task_env=task_env,
+                working_directory=working_directory,
             )
             for probe_rel in entry_probes:
                 if probe_rel not in executed_probes:
@@ -1695,24 +1926,113 @@ def list_knowledge_companion_files(
     return tuple(interleaved)
 
 
-def mirror_knowledge_tree(source_dir: Path, target_dir: Path) -> Path:
+def mirror_knowledge_tree(
+    source_dir: Path,
+    target_dir: Path,
+    *,
+    visibility: _KnowledgeTreeVisibility = "auto",
+) -> Path:
     """Validate `source_dir` and atomically swap it into `target_dir`."""
     src = source_dir.expanduser().resolve()
     dst = target_dir.expanduser().resolve()
-    validate_knowledge_tree(src, source="builtin")
+    effective_visibility = (
+        resolve_knowledge_tree_visibility(dst) if visibility == "auto" else visibility
+    )
+    validate_knowledge_tree(src, source="builtin", visibility=effective_visibility)
     if src == dst:
         return dst
 
     dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    staging = dst.parent / f".{dst.name}.staging"
-    backup = dst.parent / f".{dst.name}.backup"
+    pid = os.getpid()
+    staging = dst.parent / f".{dst.name}.staging-{pid}"
+    backup = dst.parent / f".{dst.name}.backup-{pid}"
     if staging.exists():
         remove_directory_tree(staging)
     if backup.exists():
         remove_directory_tree(backup)
 
     copy_knowledge_tree(src, staging)
-    validate_knowledge_tree(staging, source="builtin")
+    validate_knowledge_tree(staging, source="builtin", visibility=effective_visibility)
+    had_existing = dst.exists()
+    if had_existing:
+        replace_path(dst, backup)
+    try:
+        replace_path(staging, dst)
+    except BaseException:
+        if had_existing and backup.exists() and not dst.exists():
+            replace_path(backup, dst)
+        raise
+    finally:
+        if staging.exists():
+            remove_directory_tree(staging)
+        if backup.exists():
+            remove_directory_tree(backup)
+    return dst
+
+
+def mirror_companion_overlay_tree(
+    source_overlay: Path | None,
+    target_overlay: Path,
+    *,
+    base_package_root: Path,
+) -> Path | None:
+    """Atomically publish or prune a validated private `local/knowledge/<pkg>/` companion overlay."""
+    dst = Path(os.path.abspath(target_overlay.expanduser()))
+    stop_root: Path | None = None
+    for parent in dst.parents:
+        if parent.name == KNOWLEDGE_DIR_NAME and parent.parent.name == "local":
+            stop_root = parent.parent
+            break
+
+    has_source_files = False
+    if source_overlay is not None and source_overlay.is_dir() and not source_overlay.is_symlink():
+        cleanup_knowledge_bytecode_artifacts(source_overlay)
+        has_source_files = any(
+            p.is_file()
+            and not p.is_symlink()
+            and not _is_ignored_asset_parts(p.relative_to(source_overlay).parts)
+            for p in _iter_tree_paths(source_overlay)
+        )
+
+    if not has_source_files or source_overlay is None:
+        if dst.is_symlink():
+            dst.unlink(missing_ok=True)
+        elif dst.is_dir():
+            remove_directory_tree(dst)
+        elif dst.is_file():
+            dst.unlink(missing_ok=True)
+        if stop_root is not None:
+            cur = dst.parent
+            while cur != stop_root and cur.is_relative_to(stop_root):
+                with suppress(OSError):
+                    if not cur.is_symlink() and cur.is_dir() and not any(cur.iterdir()):
+                        cur.rmdir()
+                        cur = cur.parent
+                        continue
+                break
+        return None
+
+    src = source_overlay.expanduser().resolve()
+    validate_companion_overlay_tree(src, base_package_root=base_package_root)
+    if src == dst:
+        return dst
+
+    dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    pid = os.getpid()
+    staging = dst.parent / f".{dst.name}.staging-{pid}"
+    backup = dst.parent / f".{dst.name}.backup-{pid}"
+    if staging.exists():
+        remove_directory_tree(staging)
+    if backup.exists():
+        remove_directory_tree(backup)
+
+    def ignore_names(_directory: str, names: list[str]) -> set[str]:
+        return {
+            n for n in names if n in IGNORED_KNOWLEDGE_ASSET_NAMES or n.endswith((".pyc", ".pyo"))
+        }
+
+    shutil.copytree(src, staging, symlinks=False, ignore=ignore_names)
+    validate_companion_overlay_tree(staging, base_package_root=base_package_root)
     had_existing = dst.exists()
     if had_existing:
         replace_path(dst, backup)
@@ -2049,6 +2369,7 @@ def _verify_entry_companion_probes(
     timeout_seconds: float,
     probe_python: str,
     task_env: Mapping[str, str] | None = None,
+    working_directory: Path | None = None,
 ) -> tuple[tuple[str, ...], list[str]]:
     """Syntax-check companion `.py` files and run explicit zero-arg `verify_probe.py` under `probe_python -B`."""
     base_assets_dir = (
@@ -2112,66 +2433,18 @@ def _verify_entry_companion_probes(
     if not probe_targets:
         return (), errors
 
-    base_env = dict(os.environ)
-    py_path_entries = [str(d) for d in (overlay_assets_dir, base_assets_dir) if d is not None]
-    env_lookup_ci = {k.upper(): k for k in base_env} if os.name == "nt" else {}
-    if task_env:
-        for raw_key, raw_val in task_env.items():
-            key_upper = raw_key.upper()
-            if key_upper == "PYTHONPATH":
-                if raw_val.strip():
-                    py_path_entries.append(raw_val.strip())
-                continue
-            if key_upper == "PATH":
-                target_key = env_lookup_ci.get("PATH", raw_key) if os.name == "nt" else "PATH"
-                host_path = base_env.get(target_key, "")
-                expanded_val = raw_val.replace("$PATH", host_path).replace("${PATH}", host_path)
-                if os.name == "nt":
-                    expanded_val = re.sub(r"%PATH%", host_path, expanded_val, flags=re.IGNORECASE)
-                if host_path and host_path not in expanded_val:
-                    base_env[target_key] = f"{expanded_val}{os.pathsep}{host_path}"
-                else:
-                    base_env[target_key] = expanded_val
-                continue
-            target_key = env_lookup_ci.get(key_upper, raw_key) if os.name == "nt" else raw_key
-            base_env[target_key] = raw_val
-
-    py_path_key = env_lookup_ci.get("PYTHONPATH", "PYTHONPATH") if os.name == "nt" else "PYTHONPATH"
-    existing_py_path = base_env.get(py_path_key, "").strip()
-    if existing_py_path and existing_py_path not in py_path_entries:
-        py_path_entries.append(existing_py_path)
-    base_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    base_env[py_path_key] = os.pathsep.join(py_path_entries)
-
+    companion_py_dirs = [d for d in (overlay_assets_dir, base_assets_dir) if d is not None]
     executed: list[str] = []
     for target_py, owning_assets_dir, rel_label in probe_targets:
         effective_python = _probe_python_from_shebang(target_py) or probe_python
-        probe_env = dict(base_env)
-        py_path = _normalize_executable_path(Path(effective_python))
-        bin_dir = py_path.parent
-        env_root = bin_dir.parent
-        is_venv = bin_dir.name.lower() in ("bin", "scripts") and (env_root / "pyvenv.cfg").is_file()
-        is_conda = (
-            (bin_dir.name.lower() in ("bin", "scripts") and (env_root / "conda-meta").is_dir())
-            or (bin_dir / "conda-meta").is_dir()
+        raw_probe_env = build_probe_shell_environment(
+            probe_python=effective_python,
+            task_env=task_env,
+            working_directory=working_directory,
+            extra_python_paths=companion_py_dirs,
+            include_base_env=True,
         )
-        probe_env.pop("PYTHONHOME", None)
-        if is_venv:
-            probe_env["VIRTUAL_ENV"] = str(env_root)
-            probe_env.pop("CONDA_PREFIX", None)
-        elif is_conda:
-            conda_root = env_root if (env_root / "conda-meta").is_dir() else bin_dir
-            probe_env["CONDA_PREFIX"] = str(conda_root)
-            probe_env.pop("VIRTUAL_ENV", None)
-        elif str(py_path) != str(_normalize_executable_path(Path(sys.executable))):
-            probe_env.pop("VIRTUAL_ENV", None)
-            probe_env.pop("CONDA_PREFIX", None)
-        if is_venv or is_conda:
-            path_key = env_lookup_ci.get("PATH", "PATH") if os.name == "nt" else "PATH"
-            existing_path = probe_env.get(path_key, "")
-            bin_str = str(bin_dir)
-            parts = [p for p in existing_path.split(os.pathsep) if p and p != bin_str]
-            probe_env[path_key] = os.pathsep.join([bin_str, *parts])
+        probe_env = {k: v for k, v in raw_probe_env.items() if v is not None}
         try:
             completed = subprocess.run(
                 [effective_python, "-B", str(target_py)],
@@ -2541,7 +2814,7 @@ def _read_indexed_entries(
         pkg_origin = manifest_origin
         live_sibling_overlay = None
     else:
-        vis = _infer_knowledge_tree_visibility(resolved_root, source="builtin")
+        vis = resolve_knowledge_tree_visibility(resolved_root, source="builtin")
         pkg_origin = "local" if vis == "private" else "builtin"
         live_sibling_overlay = (
             resolve_sibling_local_overlay_dir(resolved_root) if vis == "public" else None

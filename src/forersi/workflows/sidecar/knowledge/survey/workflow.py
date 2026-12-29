@@ -96,7 +96,7 @@ class SidecarKnowledgeSurveyWorkflow(
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Execute `SURVEY_AND_SCREEN` -> `AUTHOR_KNOWLEDGE` + `sidecar-checker` review, then exit."""
-        if (resumed := await self.resume_pending_blind_review()) is not None:
+        if (resumed := await self.resume_pending_blind_review(workspace_id=workspace_id)) is not None:
             _, resumed_outcome = resumed
             if resumed_outcome.approved:
                 return
@@ -155,6 +155,7 @@ class SidecarKnowledgeSurveyWorkflow(
         screening_lines.extend(
             (f"- Literature cache: `{lit_dir}`", f"- Repository cache: `{repos_dir}`")
         )
+        _, _, resolved_probe_py = self.apply_probe_shell_environment(agent)
         outbound, feedback = await self._build_knowledge_step_prompt(
             agent,
             template_name="knowledge/survey_and_screen.j2",
@@ -162,6 +163,9 @@ class SidecarKnowledgeSurveyWorkflow(
             active_step=SurveyStep.SURVEY_AND_SCREEN.value,
             target_dir=target_kb_dir,
             paired_overlay_dir=paired_overlay_dir,
+            published_dir=target_kb_dir,
+            published_overlay_dir=paired_overlay_dir,
+            probe_python_path=resolved_probe_py,
             prompt_context={"literature_cache_dir": lit_dir, "repos_cache_dir": repos_dir},
             section_title="Multi-Source Survey & Credibility Screening",
             section_lines=screening_lines,

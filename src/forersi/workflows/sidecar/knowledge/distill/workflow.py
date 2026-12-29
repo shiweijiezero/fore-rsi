@@ -57,7 +57,7 @@ class SidecarKnowledgeDistillWorkflow(
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Distill `--reference` sessions once into `target_knowledge_dir`, verify via `Checker`, and exit."""
         ref_dirs = self.resolve_all_reference_session_dirs()
-        if (resumed := await self.resume_pending_blind_review()) is not None:
+        if (resumed := await self.resume_pending_blind_review(workspace_id=workspace_id)) is not None:
             _, resumed_outcome = resumed
             if resumed_outcome.approved:
                 async with self._steering_lock:

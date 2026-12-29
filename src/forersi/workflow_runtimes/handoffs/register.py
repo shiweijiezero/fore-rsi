@@ -51,6 +51,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
 from forersi.workflow_runtimes.knowledge.store import (
     KnowledgeStore,
     list_knowledge_companion_files,
+    read_snapshot_package_provenance,
 )
 from forersi.workflow_runtimes.monitoring.telemetry_snapshot import resolve_cache_subdirs
 from forersi.workflow_runtimes.standards import PrincipleTopic, resolve_principle_paths
@@ -1502,14 +1503,14 @@ def build_and_persist_working_register(
             compacted=compaction_reanchor_due,
             default_topics=default_topics,
         )
-        focus_bits = [
-            f"session=`{resolved.name}`",
-            *([f"member=`{active_member}`"] if active_member else []),
-            *([f"step=`{active_step}`"] if active_step else []),
-            f"compactions={compaction_events}",
-            f"reanchor_due={'yes' if compaction_reanchor_due else 'no'}",
-        ]
-        lines: list[str] = [WORKING_REGISTER_HEADING, "- Live focus: " + " | ".join(focus_bits)]
+        focus_line = _format_register_live_focus_line(
+            resolved,
+            active_member=active_member,
+            active_step=active_step,
+            compaction_events=compaction_events,
+            compaction_reanchor_due=compaction_reanchor_due,
+        )
+        lines: list[str] = [WORKING_REGISTER_HEADING, focus_line]
         if goal or constraint_lines or intent_ptr:
             lines.extend(
                 [
@@ -1534,12 +1535,20 @@ def build_and_persist_working_register(
         knowledge_anchor_lines: list[str] = []
         kb_roots: list[tuple[str, Path]] = []
         seen_kb_roots: set[Path] = set()
+        seen_package_names: set[str] = set()
 
-        def _register_kb_root(label: str, path: Path) -> None:
+        def _register_kb_root(label: str, path: Path, *, package_key: str | None = None) -> None:
             resolved_kb = path.resolve()
-            if resolved_kb not in seen_kb_roots:
-                seen_kb_roots.add(resolved_kb)
-                kb_roots.append((label, resolved_kb))
+            if resolved_kb in seen_kb_roots:
+                return
+            if package_key is not None:
+                norm_pkg = package_key.strip().lower()
+                if norm_pkg and norm_pkg in seen_package_names:
+                    return
+                if norm_pkg:
+                    seen_package_names.add(norm_pkg)
+            seen_kb_roots.add(resolved_kb)
+            kb_roots.append((label, resolved_kb))
 
         scan_sessions: tuple[tuple[str, Path], ...] = (
             (("", target_session), ("local:", resolved))
@@ -1548,9 +1557,12 @@ def build_and_persist_working_register(
         )
         for prefix, sess_root in scan_sessions:
             session_kb_index = sess_root / "knowledge" / "index.md"
-            if session_kb_index.is_file():
+            if session_kb_index.is_file() and (
+                not prefix or KnowledgeStore(sess_root, package_roots=()).list_session()
+            ):
                 _register_kb_root(
-                    f"{prefix}session" if prefix else "session", session_kb_index.parent
+                    f"{prefix}session" if prefix else "session",
+                    session_kb_index.parent,
                 )
             runtime_kb_root = sess_root / WorkflowConfig.RUNTIME_DIR_NAME / "knowledge"
             if runtime_kb_root.is_dir():
@@ -1558,7 +1570,13 @@ def build_and_persist_working_register(
                     for pkg_dir in sorted(runtime_kb_root.iterdir()):
                         pkg_index = pkg_dir / "index.md"
                         if not pkg_dir.is_symlink() and pkg_dir.is_dir() and pkg_index.is_file():
-                            _register_kb_root(pkg_dir.name, pkg_dir)
+                            manifest_name, _, _ = read_snapshot_package_provenance(pkg_dir)
+                            logical_pkg = manifest_name or pkg_dir.name
+                            _register_kb_root(
+                                logical_pkg,
+                                pkg_dir,
+                                package_key=logical_pkg,
+                            )
         for kb_label, kb_root in kb_roots:
             comp_files = list_knowledge_companion_files(kb_root)
             if comp_files:
@@ -1836,6 +1854,42 @@ def _extract_persisted_dynamic_sections(register_file: Path) -> list[tuple[str, 
     return preserved
 
 
+def _format_register_live_focus_line(
+    resolved_session: Path,
+    *,
+    active_member: str | None,
+    active_step: str | None,
+    compaction_events: int,
+    compaction_reanchor_due: bool,
+) -> str:
+    """Format the canonical line-2 `- Live focus:` header written to `runtime/registers/<seat>.md`."""
+    focus_bits = [
+        f"session=`{resolved_session.name}`",
+        *([f"member=`{active_member}`"] if active_member else []),
+        *([f"step=`{active_step}`"] if active_step else []),
+        f"compactions={compaction_events}",
+        f"reanchor_due={'yes' if compaction_reanchor_due else 'no'}",
+    ]
+    return "- Live focus: " + " | ".join(focus_bits)
+
+
+def _register_header_is_stale(register_file: Path, *, expected_focus_line: str) -> bool:
+    """Return `True` when `register_file` is absent or its `- Live focus:` header no longer matches."""
+    if not register_file.is_file():
+        return True
+    with (
+        suppress(OSError, UnicodeDecodeError),
+        register_file.open("r", encoding="utf-8", errors="replace") as handle,
+    ):
+        for _ in range(4):
+            line = handle.readline()
+            if not line:
+                break
+            if line.startswith("- Live focus: "):
+                return line.strip() != expected_focus_line.strip()
+    return True
+
+
 def append_working_register_reminder(
     prompt: str,
     session_directory: Path,
@@ -1868,10 +1922,28 @@ def append_working_register_reminder(
             reg_file = working_register_path(session_directory, active_member)
             effective_dynamic = _extract_persisted_dynamic_sections(reg_file)
 
-    reg_file = working_register_path(session_directory, active_member)
-    if needs_full_register or not reg_file.is_file() or bool(touched_paths or planned_paths):
+    resolved_session = session_directory.expanduser().resolve()
+    reg_file = working_register_path(resolved_session, active_member)
+    expected_focus_line = _format_register_live_focus_line(
+        resolved_session,
+        active_member=active_member,
+        active_step=active_step,
+        compaction_events=compaction_events,
+        compaction_reanchor_due=compaction_reanchor_due,
+    )
+    has_dynamic_update = any(
+        title.strip() and any(row and row.strip() for row in rows)
+        for title, rows in effective_dynamic
+    )
+    should_refresh_disk = (
+        needs_full_register
+        or has_dynamic_update
+        or bool(touched_paths or planned_paths)
+        or _register_header_is_stale(reg_file, expected_focus_line=expected_focus_line)
+    )
+    if should_refresh_disk:
         register_md, reanchor_paths = build_and_persist_working_register(
-            session_directory,
+            resolved_session,
             target_session_directory=target_session_directory,
             active_step=active_step,
             active_member=active_member,
@@ -1893,7 +1965,7 @@ def append_working_register_reminder(
         tail_body = register_md
     else:
         tail_body = _build_compact_working_register_pointer(
-            session_directory,
+            resolved_session,
             target_session_directory=target_session_directory,
             active_step=active_step,
             active_member=active_member,
