@@ -109,7 +109,7 @@ def can_run_inline_fast_screen(
     contract = scheduler.contract
     if (
         eid == BASELINE_ID
-        or scheduler.shared_rw_lock.has_writer_or_waiting
+        or scheduler.is_draining_for_shared_write
         or contract is None
         or contract.is_canonical_mode(evaluation_mode)
         or not scheduler.can_evaluate(eid, evaluation_mode=evaluation_mode)

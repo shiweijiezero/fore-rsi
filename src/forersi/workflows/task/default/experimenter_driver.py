@@ -57,7 +57,11 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     isolate_local_worker_fault,
 )
 from forersi.workflow_runtimes.standards import resolve_principle_paths
-from forersi.workflow_runtimes.state_graph import ExpectedToolCalls
+from forersi.workflow_runtimes.state_graph import (
+    ExpectedToolCalls,
+    InboxMessage,
+    is_direct_oversight_sender,
+)
 
 from .checkpoint import (
     EXPERIMENTERS_WORKGROUP_NAME,
@@ -102,6 +106,11 @@ if TYPE_CHECKING:
 __all__ = [
     "ExperimentLeaseTable",
 ]
+
+
+def _has_oversight_inbox_message(messages: Sequence[InboxMessage]) -> bool:
+    """Return `True` when any unread notice comes from an oversight, coordination, or system sender."""
+    return any(is_direct_oversight_sender(str(entry.get("sender") or "")) for entry in messages)
 
 
 class ExperimentLeaseTable:
@@ -452,6 +461,9 @@ class ExperimentLeaseTable:
                     owner=self.seats.resolve_worker_owner_name(worker_index, agent),
                 )
                 has_inbox = bool(agent is not None and agent.inbox)
+                has_oversight_inbox = bool(
+                    agent is not None and _has_oversight_inbox_message(agent.inbox)
+                )
                 if agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(agent):
                     if (
                         worker_index < desired_workers
@@ -465,6 +477,7 @@ class ExperimentLeaseTable:
                                 park_idle=True,
                             )
                             has_inbox = bool(agent.inbox)
+                            has_oversight_inbox = _has_oversight_inbox_message(agent.inbox)
                         except AgentQuotaExhaustedError as quota_err:
                             live_ag = self.seats.live_agent(worker_index)
                             agent = await self.seats.handle_experimenter_quota_failover(
@@ -473,12 +486,14 @@ class ExperimentLeaseTable:
                                 quota_err,
                             )
                             has_inbox = False
+                            has_oversight_inbox = False
                             continue
                     elif await self.seats.retire_worker_agent_if_over_quota(
                         worker_index, agent
                     ) or not self.seats.is_live_worker_agent(worker_index, agent):
                         agent = None
                         has_inbox = False
+                        has_oversight_inbox = False
                 if (
                     not has_claimable
                     and not has_inbox
@@ -486,8 +501,13 @@ class ExperimentLeaseTable:
                     and worker_index < desired_workers
                     and self.runbook_ready
                     and not self.workflow.has_pending_closeout_request()
-                    and self.deterministic.can_enter_idle_shared_maintenance()
-                    and self.seats.worker_has_saved_inbox(worker_index)
+                    and (
+                        self.seats.worker_has_saved_inbox(worker_index, oversight_only=True)
+                        or (
+                            self.deterministic.can_enter_idle_shared_maintenance()
+                            and self.seats.worker_has_saved_inbox(worker_index)
+                        )
+                    )
                 ):
                     try:
                         agent = await self.seats.ensure_worker_agent(
@@ -496,6 +516,7 @@ class ExperimentLeaseTable:
                             agent,
                         )
                         has_inbox = bool(agent.inbox)
+                        has_oversight_inbox = _has_oversight_inbox_message(agent.inbox)
                     except AgentQuotaExhaustedError as quota_err:
                         live_ag = self.seats.live_agent(worker_index)
                         agent = await self.seats.handle_experimenter_quota_failover(
@@ -504,6 +525,7 @@ class ExperimentLeaseTable:
                             quota_err,
                         )
                         has_inbox = False
+                        has_oversight_inbox = False
                         continue
                 if not has_claimable and not has_inbox:
                     proactive_frontier = (
@@ -701,30 +723,44 @@ class ExperimentLeaseTable:
                 if (
                     has_inbox
                     and not has_claimable
-                    and not self.has_claimable_queued_experiment()
-                    and self.deterministic.can_enter_idle_shared_maintenance()
                     and agent is not None
+                    and (
+                        has_oversight_inbox
+                        or (
+                            not self.has_claimable_queued_experiment()
+                            and self.deterministic.can_enter_idle_shared_maintenance()
+                        )
+                    )
                 ):
                     if not self.seats.is_live_worker_agent(worker_index, agent):
                         agent = None
                         continue
-                    maint_prompt = self.render_worker_prompt(
-                        agent,
-                        "experimenter/study_framework.j2",
-                        {
-                            "maintenance_mode": "inbox_request",
-                            "allocations": {
-                                eid: list(lease.units) for eid, lease in self.active_leases.items()
+                    bound_maint_agent = agent
+
+                    def _render_maint_prompt(
+                        target_agent: ExperimenterAgent = bound_maint_agent,
+                    ) -> str:
+                        return self.render_worker_prompt(
+                            target_agent,
+                            "experimenter/study_framework.j2",
+                            {
+                                "maintenance_mode": "inbox_request",
+                                "allocations": {
+                                    eid: list(lease.units)
+                                    for eid, lease in self.active_leases.items()
+                                },
                             },
-                        },
-                    )
+                        )
+
                     try:
                         _, agent = await self._run_authorized_shared_turn(
                             worker_index=worker_index,
                             agent=agent,
-                            prompt=maint_prompt,
+                            prompt=_render_maint_prompt,
                             step_label="host_maintenance",
-                            idle_maintenance_mode="host_maintenance",
+                            idle_maintenance_mode=(
+                                None if has_oversight_inbox else "host_maintenance"
+                            ),
                         )
                     finally:
                         self.notify_queue()
@@ -1165,6 +1201,39 @@ class ExperimentLeaseTable:
             if is_direct_owner or is_adopted_orphan:
                 matched.append(eid)
         return matched
+
+    def has_pending_oversight_inbox(self) -> bool:
+        """Return `True` when any eligible `Experimenter` worker has unread oversight/system mail.
+
+        Purpose: let 0-token wave dispatch and inline fast-screen gently drain active waves as
+            soon as `Coordinator`, `Watchdog`, or `Supervisor` posts a maintenance directive,
+            including during the brief spawn window for a dormant seat with `saved_inboxes`.
+        Caller: `DeterministicEvalScheduler.is_draining_for_shared_write`.
+        Output and side effects: pure read-only `bool`; zero state mutation.
+        Failure invariants: returns `False` when no Experimenter slots are authorized, runbook is
+            unready, or a dormant seat has closeout pending or no healthy quota to spawn.
+        """
+        if not (self.runbook_ready or self.workflow.runbook_path.is_file()):
+            return False
+        desired_workers = self.desired_worker_count()
+        if desired_workers <= 0:
+            return False
+        for worker_idx in range(desired_workers):
+            live = self.seats.live_agent(worker_idx)
+            if (
+                live is not None
+                and not live.agent_runtime.closed
+                and live.state not in (AgentState.RETIRED, AgentState.FAILED)
+            ):
+                if _has_oversight_inbox_message(live.inbox):
+                    return True
+            elif (
+                self.seats.worker_has_saved_inbox(worker_idx, oversight_only=True)
+                and not self.workflow.has_pending_closeout_request()
+                and self.workflow.agent_scheduler.has_healthy_quota((ExperimenterAgent,))
+            ):
+                return True
+        return False
 
     def free_units(self) -> list[str]:
         """Return currently unleased unit IDs in deterministic configuration order."""
@@ -2546,7 +2615,7 @@ class ExperimentLeaseTable:
         *,
         worker_index: int,
         agent: ExperimenterAgent,
-        prompt: str,
+        prompt: str | Callable[[], str],
         step_label: str,
         expected_tools: ExpectedToolCalls | None = None,
         retry_prompt: str | None = None,
@@ -2557,13 +2626,16 @@ class ExperimentLeaseTable:
     ) -> tuple[bool | None, ExperimenterAgent | None]:
         """Run one `STUDY_ENVIRONMENT` or maintenance turn under `authorized_shared_edit_scope`.
 
-        Mandatory turns (`STUDY_ENVIRONMENT`, `deterministic_fault_repair`, `idle_maintenance_mode=None`)
-        wait on the writer-preferring `shared/` lock so repairs and contract updates cannot starve.
-        Opportunistic idle maintenance (`proactive_frontier_infra`, `host_maintenance`) uses a
+        Mandatory and oversight turns (`STUDY_ENVIRONMENT`, `deterministic_fault_repair`, and
+        `Coordinator`/`Watchdog`/`Supervisor` `host_maintenance`, all with `idle_maintenance_mode=None`)
+        wait on the writer-preferring `shared/` lock so active read-locked waves finish naturally
+        while new waves pause until the repair lands without starvation. Opportunistic idle
+        maintenance (`proactive_frontier_infra` and routine peer `host_maintenance`) uses a
         non-blocking try-lock (`wait=False`) and re-checks pending queue work before invoking the
         LLM so long-running read-locked evaluations and free slots are never head-of-line blocked.
         """
         is_idle_maintenance = idle_maintenance_mode is not None
+        waiting_for_readers = False
         try:
             if is_idle_maintenance and (
                 self.has_claimable_queued_experiment()
@@ -2572,10 +2644,14 @@ class ExperimentLeaseTable:
                 if idle_preempted_out is not None:
                     idle_preempted_out[0] = True
                 return None, agent
+            if not is_idle_maintenance and self.deterministic.shared_rw_lock.active_readers > 0:
+                await agent.set_state(AgentState.WAITING)
+                waiting_for_readers = True
             async with self.deterministic.authorized_shared_edit_scope(
                 owner_id=agent.agent_name,
                 wait=not is_idle_maintenance,
             ) as lock_acquired:
+                waiting_for_readers = False
                 if not lock_acquired:
                     if idle_preempted_out is not None:
                         idle_preempted_out[0] = True
@@ -2591,12 +2667,13 @@ class ExperimentLeaseTable:
                     self._idle_maintenance_agent = agent
                     self._idle_maintenance_mode = idle_maintenance_mode
                     self._idle_maintenance_preempted = False
+                resolved_prompt = prompt if isinstance(prompt, str) else prompt()
                 try:
                     if expected_tools is None:
-                        await agent.run_unstructured_turn(prompt, step=step_label)
+                        await agent.run_unstructured_turn(resolved_prompt, step=step_label)
                         return True, agent
                     submitted = await agent.request_submission(
-                        prompt,
+                        resolved_prompt,
                         expected_tools,
                         retry_prompt=retry_prompt,
                         is_step_complete=is_step_complete,
@@ -2645,3 +2722,11 @@ class ExperimentLeaseTable:
                 self.seats.drop_live_worker_agent(worker_index, agent)
                 return None, None
             raise
+        finally:
+            if (
+                waiting_for_readers
+                and agent.state == AgentState.WAITING
+                and not self.workflow.should_stop_execution()
+            ):
+                with suppress(Exception):
+                    await agent.set_state(agent.idle_state)

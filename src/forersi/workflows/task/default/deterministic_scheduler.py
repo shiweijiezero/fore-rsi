@@ -229,19 +229,33 @@ class DeterministicEvalScheduler:
             for eid in self.table.ordered_queued_ids(exclude_deferred=True)
         )
 
+    @property
+    def is_draining_for_shared_write(self) -> bool:
+        """Return `True` while an urgent/oversight `shared/` write is active, queued, or pending wakeup.
+
+        Pauses dispatching new unstarted waves and inline fast-screens while letting currently
+        running read-locked evaluations finish naturally, preventing starvation of `Coordinator`,
+        `Watchdog`, or `Supervisor` maintenance directives under continuous candidate queueing.
+        """
+        return (
+            self.shared_rw_lock.has_writer_or_waiting
+            or self.table.has_pending_oversight_inbox()
+        )
+
     def can_enter_idle_shared_maintenance(self) -> bool:
         """Return `True` when opportunistic `shared/` maintenance can acquire the lock without blocking evaluations.
 
-        Purpose: keep `proactive_frontier_infra` and idle `host_maintenance` out of the `shared/`
-            write lock whenever 0-token reads are active, deterministic leases are in flight, or
-            deterministic candidates/calibrations are waiting to dispatch.
+        Purpose: keep `proactive_frontier_infra` and routine peer `host_maintenance` out of the
+            `shared/` write lock whenever an urgent/oversight write is draining, 0-token reads are
+            active, deterministic leases are in flight, or deterministic candidates/calibrations
+            are waiting to dispatch.
         Caller: `ExperimentLeaseTable.run_experimenter_worker`, `_run_authorized_shared_turn`,
             `has_idle_proactive_infra_window`.
         Output and side effects: pure read-only `bool`; zero state mutation.
         Failure invariants: short-circuits on O(1) lock and active-lease checks while evaluations run.
         """
         return (
-            not self.shared_rw_lock.has_writer_or_waiting
+            not self.is_draining_for_shared_write
             and not self.has_active_runs()
             and not self.has_pending_work()
         )
@@ -686,7 +700,7 @@ class DeterministicEvalScheduler:
             if (
                 contract is None
                 or self.fault_reason is not None
-                or self.shared_rw_lock.has_writer_or_waiting
+                or self.is_draining_for_shared_write
                 or not (self.table.runbook_ready or self.workflow.runbook_path.is_file())
             ):
                 return
@@ -1704,7 +1718,7 @@ class DeterministicEvalScheduler:
                 if (
                     self.contract is not None
                     and self.fault_reason is None
-                    and not self.shared_rw_lock.has_writer_or_waiting
+                    and not self.is_draining_for_shared_write
                     and (self.table.runbook_ready or self.workflow.runbook_path.is_file())
                 ):
                     await self.dispatch_deterministic_waves()

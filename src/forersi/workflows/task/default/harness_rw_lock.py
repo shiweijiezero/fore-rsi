@@ -4,13 +4,14 @@
 """Cancellation-safe owner-reentrant RW lock and `shared/` edit-scope contract sealing.
 
 Owns the synchronization and read-only integrity sealing plane shared between authorized
-`Experimenter` maintenance turns (`STUDY_ENVIRONMENT`, fault repair, contract registration, and
-opportunistic idle maintenance) and concurrent 0-token deterministic wave/inline evaluations:
+`Experimenter` maintenance turns (`STUDY_ENVIRONMENT`, fault repair, contract registration,
+oversight `host_maintenance`, and opportunistic idle maintenance) and concurrent 0-token
+deterministic wave/inline evaluations:
 
     authorized_shared_edit_scope(scheduler, owner_id=..., wait=True|False)
-        --> [wait=True]  SharedHarnessRWLock.acquire_write(owner_id) [urgent, writer-preferring]
+        --> [wait=True]  SharedHarnessRWLock.acquire_write(owner_id) [mandatory/oversight gentle drain]
             +-- [cancelled before acquire] --> wake wave supervisor + queue if no writers remain
-        --> [wait=False] SharedHarnessRWLock.try_acquire_write(owner_id) [opportunistic, 0-wait]
+        --> [wait=False] SharedHarnessRWLock.try_acquire_write(owner_id) [opportunistic idle, 0-wait]
             +-- [busy] --> yield False immediately (never increments waiting_writers / never blocks reads)
         --> [outermost entry & manifest present] unlock_shared_readonly_paths(...)
         --> yield True (caller edits `shared/` or registers/clears contract)
@@ -61,12 +62,14 @@ class SharedHarnessRWLock:
     """Cancellation-safe, urgent-writer-preferring, owner-reentrant async RW lock for `shared/`.
 
     Multiple concurrent 0-token evaluations hold read locks (`acquire_read` / `read_lock`) while
-    mandatory `shared/` edits (`STUDY_ENVIRONMENT`, fault repair, contract updates) acquire
-    writer-preferring exclusive access (`acquire_write`). Opportunistic idle maintenance uses
-    non-blocking `try_acquire_write` so it never queues behind long-running reads and never
-    head-of-line blocks free hardware slots or incoming evaluations. Same-owner nested writes
-    re-enter without deadlocking, and cancelling any waiting reader or writer cleans up its
-    waiter queue entry and wakes eligible peers without leaking lock state.
+    mandatory or oversight `shared/` edits (`STUDY_ENVIRONMENT`, fault repair, contract updates,
+    and `Coordinator`/`Watchdog`/`Supervisor` maintenance directives) acquire writer-preferring
+    exclusive access (`acquire_write`), letting active reads finish naturally while pausing new
+    waves so oversight fixes never starve under continuous queueing. Opportunistic idle maintenance
+    (`proactive_frontier_infra` and routine peer mail) uses non-blocking `try_acquire_write` so it
+    never queues behind long-running reads and never head-of-line blocks free hardware slots.
+    Same-owner nested writes re-enter without deadlocking, and cancelling any waiting reader or
+    writer cleans up its waiter queue entry and wakes eligible peers without leaking lock state.
     """
 
     def __init__(self) -> None:
