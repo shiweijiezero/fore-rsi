@@ -557,7 +557,7 @@ def handoff_to_linux_gpu_terminal(
     else:
         command = [executable, "start", "--always-new-process", "--cwd", cwd, "--", *forersi_cmd]
     try:
-        from forersi.utils.process import reap_detached_process
+        from forersi.utils.process import reap_detached_popen_in_background
 
         proc = subprocess.Popen(
             command,
@@ -568,7 +568,7 @@ def handoff_to_linux_gpu_terminal(
             stderr=subprocess.DEVNULL,
             start_new_session=(os.name != "nt"),
         )
-        reap_detached_process(proc)
+        reap_detached_popen_in_background(proc)
     except (OSError, subprocess.SubprocessError):
         return None
     return format_workspace_handoff_notice(display_name, session_name)
@@ -599,7 +599,7 @@ def handoff_to_windows_gpu_terminal(
         else 0
     )
     try:
-        from forersi.utils.process import reap_detached_process
+        from forersi.utils.process import reap_detached_popen_in_background
 
         proc = subprocess.Popen(
             [
@@ -621,7 +621,7 @@ def handoff_to_windows_gpu_terminal(
             stderr=subprocess.DEVNULL,
             creationflags=creationflags,
         )
-        reap_detached_process(proc)
+        reap_detached_popen_in_background(proc)
     except (OSError, subprocess.SubprocessError):
         return None
     return format_workspace_handoff_notice(display_name, session_name)

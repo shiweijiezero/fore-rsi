@@ -41,7 +41,7 @@ from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.utils.paths import resolve_project_path, safe_expanduser, write_private_text
 from forersi.utils.process import (
     process_create_time,
-    reap_detached_process,
+    reap_detached_popen_in_background,
     terminate_local_pid_tree,
 )
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
@@ -694,7 +694,7 @@ async def start_interactive_host(
     with suppress(OSError):
         boot_log_path.unlink(missing_ok=True)
     # Reap the child process if it finishes while the launcher process is still attached.
-    reap_detached_process(host)
+    reap_detached_popen_in_background(host)
 
 
 async def reset_stopped_terminal_session(name: str) -> None:
@@ -974,8 +974,16 @@ def deserialize_host_config(payload: str) -> Config:
         output_dir=Path(raw["output_dir"]),
         cache_dir=Path(raw["cache_dir"]),
         detach=bool(raw.get("detach", False)),
-        timeout=(float(raw_timeout) if (raw_timeout := raw.get("timeout")) is not None else None),
-        budget=(float(raw_budget) if (raw_budget := raw.get("budget")) is not None else None),
+        timeout=(
+            float(raw_timeout)
+            if (raw_timeout := raw.get("timeout")) is not None
+            else None
+        ),
+        budget=(
+            float(raw_budget)
+            if (raw_budget := raw.get("budget")) is not None
+            else None
+        ),
         workflow=WorkflowConfig(
             workflow_name=workflow_payload["workflow_name"],
             task=(

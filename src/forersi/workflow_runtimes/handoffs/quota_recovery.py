@@ -68,7 +68,7 @@ from forersi.utils.paths import read_json_object, write_private_text
 from forersi.utils.process import (
     BACKGROUND_PROCESS_FLAGS,
     process_create_time,
-    reap_detached_process,
+    reap_detached_popen_in_background,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     normalize_budget_harness_key,
@@ -224,12 +224,12 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
             start_new_session=(os.name != "nt"),
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
-        reap_detached_process(process)
         write_private_text(
             lock_path,
             json.dumps(build_helper_lock_payload(process.pid, wf_sig=list(workflow_signature)))
             + "\n",
         )
+        reap_detached_popen_in_background(process)
         return True
     except OSError as error:
         logger.warning(
@@ -312,11 +312,11 @@ def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> 
             start_new_session=(os.name != "nt"),
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
-        reap_detached_process(process)
         write_private_text(
             lock_path,
             json.dumps(build_helper_lock_payload(process.pid, host_identity=host_identity)) + "\n",
         )
+        reap_detached_popen_in_background(process)
         return True
     except OSError as error:
         logger.warning(
@@ -360,7 +360,7 @@ def spawn_detached_session_resume(
             start_new_session=(os.name != "nt"),
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
-        reap_detached_process(process)
+        reap_detached_popen_in_background(process)
         return True
     except OSError as error:
         logger.warning(
@@ -613,9 +613,7 @@ def should_recover_unexpected_host_death(
             return False
         if stop_request_path(session_directory).is_file():
             return False
-        if (
-            session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{expected_pid}"
-        ).is_file():
+        if (session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{expected_pid}").is_file():
             return False
         if read_task_stop(session_directory) is not None:
             return False
