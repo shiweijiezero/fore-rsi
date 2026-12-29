@@ -177,11 +177,7 @@ def resolve_mounted_knowledge_slices(
         )
         if matched is None:
             continue
-        if (
-            subtopic
-            and raw_spec not in requested_specs
-            and not matched.resolve_focus_directory(subtopic).is_dir()
-        ):
+        if subtopic and not (matched.directory / subtopic).is_dir():
             continue
         key = (matched.slug, subtopic)
         if key in seen:
@@ -228,18 +224,18 @@ def build_seat_prompt_knowledge_context(
     slice_entries: list[dict[str, Any]] = []
     for kb, sub, focus_dir in slices:
         kb_root_resolved = kb.directory.resolve()
-        if shadowed_relpaths:
-            slice_cards = RuntimeKnowledgeStore(
-                scoped_store.session_directory,
-                directory=kb_root_resolved,
-                package_roots=(),
-            ).list_session()
-            if sub:
-                slice_cards = [entry for entry in slice_cards if entry.category == sub]
-            if slice_cards and all(
-                entry.relative_path in shadowed_relpaths for entry in slice_cards
-            ):
-                continue
+        slice_cards = RuntimeKnowledgeStore(
+            scoped_store.session_directory,
+            directory=kb_root_resolved,
+            package_roots=(),
+        ).list_session()
+        if sub:
+            slice_cards = [entry for entry in slice_cards if entry.category == sub]
+        if not slice_cards or (
+            shadowed_relpaths
+            and all(entry.relative_path in shadowed_relpaths for entry in slice_cards)
+        ):
+            continue
         comp_files = list_knowledge_companion_files(kb.directory, category=sub)
         overlay_root = resolve_sibling_local_overlay_dir(kb_root_resolved)
         active_comp_files: list[str] = []

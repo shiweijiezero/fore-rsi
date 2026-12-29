@@ -78,6 +78,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     locate_public_knowledge_anchor,
     mirror_companion_overlay_tree,
     mirror_knowledge_tree,
+    prune_shadowed_mounted_knowledge,
     resolve_knowledge_probe_python,
     resolve_knowledge_tree_visibility,
     resolve_sibling_local_overlay_path,
@@ -559,6 +560,8 @@ class KnowledgeAgent(BaseAgent):
         def add_slice(kb: SnapshottedKnowledge, subtopic: str | None) -> None:
             key = (kb.slug, subtopic)
             if key in seen:
+                return
+            if subtopic and not (kb.directory / subtopic).is_dir():
                 return
             focus_dir = kb.resolve_focus_directory(subtopic) if subtopic else kb.directory
             seen.add(key)
@@ -1928,6 +1931,7 @@ class KnowledgeWorkflowBase[
                         paired_overlay_dir,
                         base_package_root=target_dir,
                     )
+                await self._prune_shadowed_mounted_if_session_target(target_dir)
                 await asyncio.to_thread(self.clear_staging_workspace)
                 self._refresh_mounted_knowledge_stores()
                 await self._consume_feedback_and_bump_turn(feedback, turn_num)
@@ -1959,6 +1963,7 @@ class KnowledgeWorkflowBase[
                     for card in verdict.approved_cards:
                         if card not in published_cards:
                             published_cards.append(card)
+                    await self._prune_shadowed_mounted_if_session_target(target_dir)
                     self._refresh_mounted_knowledge_stores()
                     current_before = await asyncio.to_thread(
                         snapshot_knowledge_files,
@@ -2113,6 +2118,22 @@ class KnowledgeWorkflowBase[
                     update={"status": "pending_review", "submission": rework_submission}
                 )
             )
+
+    async def _prune_shadowed_mounted_if_session_target(self, target_dir: Path) -> None:
+        """Prune superseded mounted snapshots on disk whenever `target_dir` is `<session>/knowledge/`."""
+        resolved_target = target_dir.expanduser().resolve()
+        candidate_sessions: list[Path] = []
+        if self.attached_parent is not None:
+            candidate_sessions.append(self.attached_parent.session_directory.expanduser().resolve())
+        candidate_sessions.append(self.resolve_target_session_dir().expanduser().resolve())
+        candidate_sessions.append(self.session_directory.expanduser().resolve())
+        seen: set[Path] = set()
+        for sess_dir in candidate_sessions:
+            if sess_dir in seen:
+                continue
+            seen.add(sess_dir)
+            if (sess_dir / KNOWLEDGE_DIR_NAME).resolve() == resolved_target:
+                await asyncio.to_thread(prune_shadowed_mounted_knowledge, sess_dir)
 
     def _refresh_mounted_knowledge_stores(self) -> None:
         """Refresh session `KnowledgeStore` views and trigger `report.md` / `frontier_brief.md` republish."""
