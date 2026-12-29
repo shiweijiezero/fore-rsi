@@ -517,11 +517,12 @@ class SessionUsageLedger:
                     snapshot_portable_harness_storage,
                 )
 
-                await asyncio.to_thread(
+                snapshotted = await asyncio.to_thread(
                     snapshot_portable_harness_storage,
                     workflow.session_directory,
                 )
-                self._last_portable_snapshot_at = time.monotonic()
+                if snapshotted:
+                    self._last_portable_snapshot_at = time.monotonic()
             except (OSError, sqlite3.Error):
                 pass
             finally:
@@ -554,13 +555,14 @@ class SessionUsageLedger:
         try:
             from forersi.sessions.snapshots import snapshot_portable_harness_storage
 
-            await asyncio.to_thread(
+            snapshotted = await asyncio.to_thread(
                 snapshot_portable_harness_storage,
                 workflow.session_directory,
             )
-            self._last_portable_snapshot_at = time.monotonic()
-            if self._post_close_shutdown_active:
-                self._shutdown_portable_snapshot_done = True
+            if snapshotted:
+                self._last_portable_snapshot_at = time.monotonic()
+                if self._post_close_shutdown_active:
+                    self._shutdown_portable_snapshot_done = True
         except (OSError, sqlite3.Error) as exc:
             logger.warning(
                 "Final portable harness snapshot failed for {}: {}",
@@ -604,10 +606,10 @@ class SessionUsageLedger:
                     snapshot_portable_harness_storage,
                 )
 
-                snapshot_portable_harness_storage(workflow.session_directory)
-                self._last_portable_snapshot_at = time.monotonic()
-                if self._post_close_shutdown_active:
-                    self._shutdown_portable_snapshot_done = True
+                if snapshot_portable_harness_storage(workflow.session_directory):
+                    self._last_portable_snapshot_at = time.monotonic()
+                    if self._post_close_shutdown_active:
+                        self._shutdown_portable_snapshot_done = True
         if (
             not force_flush
             and active_seconds is None

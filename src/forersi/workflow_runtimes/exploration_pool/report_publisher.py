@@ -282,9 +282,10 @@ class TaskReportPublisher:
                 None if wf.shutting_down else self._background_chart_abort_event
             )
 
-            def render_snapshot() -> SessionUsageSummary:
+            def render_snapshot() -> tuple[SessionUsageSummary, bool]:
+                snapshotted_harnesses = False
                 if report_inputs.should_snapshot_harnesses:
-                    snapshot_portable_harness_storage(wf.session_directory)
+                    snapshotted_harnesses = snapshot_portable_harness_storage(wf.session_directory)
                 items = wf.exploration_pool.list()
                 usage = collect_session_usage(
                     wf.session_directory,
@@ -315,13 +316,13 @@ class TaskReportPublisher:
                 )
                 if not skip_baseline_copy:
                     snapshot_external_baseline_workspace(wf.session_directory)
-                return usage
+                return usage, snapshotted_harnesses
 
             captured_seq = max(1, self._dirty_seq)
             publication = asyncio.create_task(asyncio.to_thread(render_snapshot))
             # Invariant: Wait uncancelled for any in-flight staged replacement before propagating cancellation.
             try:
-                usage_snapshot = await asyncio.shield(publication)
+                usage_snapshot, snapshotted_harnesses = await asyncio.shield(publication)
             except asyncio.CancelledError:
                 await drain_tasks_uncancelled((publication,), cancel=False)
                 raise
@@ -332,7 +333,7 @@ class TaskReportPublisher:
                 merged_summary = wf.usage_ledger.merge_report_usage_snapshot(
                     usage_snapshot,
                     active_seconds=int(wf.task.elapsed_seconds),
-                    snapshotted_harnesses=report_inputs.should_snapshot_harnesses,
+                    snapshotted_harnesses=snapshotted_harnesses,
                     post_close_shutdown=report_inputs.post_close_shutdown,
                 )
                 await self.refresh_frontier_brief(outcome=effective_outcome)

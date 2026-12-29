@@ -152,7 +152,7 @@ def snapshot_portable_session_assets(
             session_root,
         )
         return
-    if not include_baseline_workspace or not include_git_lineage:
+    if not (include_baseline_workspace and include_git_lineage and include_harness_storage):
         return
     try:
         runtime_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -341,9 +341,9 @@ def _snapshot_external_baseline_workspace_checked(
     return copied, meta_ok
 
 
-def snapshot_portable_harness_storage(session_directory: Path) -> None:
+def snapshot_portable_harness_storage(session_directory: Path) -> bool:
     """Snapshot external native CLI transcripts into `session_directory` and any child `subworkflows/*`."""
-    _snapshot_portable_harness_storage_checked(session_directory, stamp_marker=True)
+    return _snapshot_portable_harness_storage_checked(session_directory, stamp_marker=True)
 
 
 def _snapshot_portable_harness_storage_checked(
