@@ -383,7 +383,6 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
             finally:
                 workflow.shutting_down = True
                 workflow.async_persistence_enabled = False
-                workflow.wake_background_persistence_for_shutdown()
                 workflow.pausing_on_shutdown = settlement_ctl.is_pausing(
                     workflow,
                     raw_outcome=raw_outcome,
@@ -404,7 +403,6 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
     finally:
         workflow.shutting_down = True
         workflow.async_persistence_enabled = False
-        workflow.wake_background_persistence_for_shutdown()
 
         async def _complete_run_teardown() -> None:
             await workflow.drain_background_persistence()

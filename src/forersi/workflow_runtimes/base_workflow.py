@@ -82,9 +82,10 @@ from forersi.workflow_runtimes.knowledge.skills import (
 )
 from forersi.workflow_runtimes.monitoring.activity_log import ActivityRecord, append_activity_record
 from forersi.workflow_runtimes.monitoring.member_snapshot import (
-    AgentStatesSnapshot,
+    SavedMemberSpec,
     capture_workflow_agent_states_snapshot,
     list_workflow_team_members,
+    materialize_saved_member_specs,
     resolve_effective_member_state,
     write_workflow_agent_states_snapshot,
 )
@@ -210,6 +211,111 @@ class SharedCache:
                 prune_git_worktrees(entry)
             elif (entry / "HEAD").is_file():
                 prune_git_common_dir(entry)
+
+
+class _CoalescedDiskWriter:
+    """Single-flight leading-edge + coalesced off-loop disk writer with monotonic sequence guard."""
+
+    def __init__(self, name: str, *, coalesce_seconds: float) -> None:
+        self._name = name
+        self._coalesce_seconds = coalesce_seconds
+        self._seq_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._latest_seq = 0
+        self._written_seq = 0
+        self._pending: tuple[int, Callable[[], None]] | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._wake: asyncio.Event | None = None
+
+    def _next_seq(self) -> int:
+        with self._seq_lock:
+            self._latest_seq += 1
+            return self._latest_seq
+
+    def _run_guarded(self, seq: int, write_fn: Callable[[], None], *, force_sync: bool) -> None:
+        with self._write_lock:
+            if seq < self._written_seq:
+                return
+            if not force_sync:
+                with self._seq_lock:
+                    if seq < self._latest_seq:
+                        return
+            try:
+                write_fn()
+                self._written_seq = max(self._written_seq, seq)
+            except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+                logger.warning("Failed to persist {} snapshot: {}", self._name, error)
+
+    def schedule(
+        self,
+        write_fn: Callable[[], None],
+        *,
+        force_sync: bool,
+        can_coalesce: Callable[[], bool],
+    ) -> None:
+        seq = self._next_seq()
+        if not force_sync:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                self._pending = (seq, write_fn)
+                if self._task is None or self._task.done():
+                    self._task = loop.create_task(self._drain_loop(can_coalesce), name=self._name)
+                return
+        self._pending = None
+        if self._wake is not None:
+            self._wake.set()
+        self._run_guarded(seq, write_fn, force_sync=True)
+
+    async def _run_off_loop(
+        self,
+        seq: int,
+        write_fn: Callable[[], None],
+        *,
+        force_sync: bool,
+    ) -> None:
+        write_task = asyncio.create_task(
+            asyncio.to_thread(self._run_guarded, seq, write_fn, force_sync=force_sync)
+        )
+        try:
+            await asyncio.shield(write_task)
+        except asyncio.CancelledError:
+            await drain_tasks_uncancelled((write_task,), cancel=False)
+            raise
+
+    async def flush_now(self, write_fn: Callable[[], None]) -> None:
+        seq = self._next_seq()
+        self._pending = None
+        if self._wake is not None:
+            self._wake.set()
+        await self._run_off_loop(seq, write_fn, force_sync=True)
+
+    async def drain(self) -> None:
+        if self._wake is not None:
+            self._wake.set()
+        await drain_tasks_uncancelled((self._task,), cancel=False)
+        self._task = None
+        if (pending := self._pending) is not None:
+            self._pending = None
+            seq, write_fn = pending
+            await asyncio.to_thread(self._run_guarded, seq, write_fn, force_sync=True)
+
+    async def _drain_loop(self, can_coalesce: Callable[[], bool]) -> None:
+        while self._pending is not None:
+            seq, write_fn = self._pending
+            self._pending = None
+            await self._run_off_loop(seq, write_fn, force_sync=False)
+            if self._pending is not None and can_coalesce():
+                wake = asyncio.Event()
+                self._wake = wake
+                try:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(wake.wait(), timeout=self._coalesce_seconds)
+                finally:
+                    if self._wake is wake:
+                        self._wake = None
 
 
 class BaseWorkflow(ABC):
@@ -367,19 +473,14 @@ class BaseWorkflow(ABC):
         self.usage_ledger: SessionUsageLedger = SessionUsageLedger(self)
         self.last_published_states_entry: tuple[tuple[int, int] | None, str] | None = None
         self.async_persistence_enabled: bool = False
-        self.agent_states_write_lock = threading.Lock()
-        self.agent_states_latest_seq: int = 0
-        self.agent_states_written_seq: int = 0
-        self._pending_agent_states: tuple[int, AgentStatesSnapshot] | None = None
-        self._agent_states_writer_task: asyncio.Task[None] | None = None
-        self._agent_states_coalesce_wake: asyncio.Event | None = None
-        self._checkpoint_seq_lock = threading.Lock()
-        self._checkpoint_write_lock = threading.Lock()
-        self._checkpoint_latest_seq: int = 0
-        self._checkpoint_written_seq: int = 0
-        self._pending_checkpoint_flush: tuple[int, Callable[[], None]] | None = None
-        self._checkpoint_writer_task: asyncio.Task[None] | None = None
-        self._checkpoint_coalesce_wake: asyncio.Event | None = None
+        self._agent_states_writer = _CoalescedDiskWriter(
+            "agent-states-writer",
+            coalesce_seconds=self.BACKGROUND_PERSIST_COALESCE_SECONDS,
+        )
+        self._checkpoint_writer = _CoalescedDiskWriter(
+            "checkpoint-writer",
+            coalesce_seconds=self.BACKGROUND_PERSIST_COALESCE_SECONDS,
+        )
         self.standby_started_at: float = time.monotonic()
         self.workflow_started_monotonic: float = self.standby_started_at
         self.standby_last_client_check: float = 0.0
@@ -673,17 +774,8 @@ class BaseWorkflow(ABC):
         """Return `(workgroup_name, agent_name) -> state` for active checkpointed members on resume."""
         return {}
 
-    def uninstantiated_member_state_specs(
-        self,
-        *,
-        paused_all: bool = False,
-    ) -> Sequence[tuple[str, str, str, str, str | None, tuple[str, ...]]] | None:
-        """Optional pure in-memory specs `(wg, agent, role, state, step, items)` for off-loop publishing."""
-        _ = paused_all
-        return None
-
-    def uninstantiated_retired_member_candidates(self) -> Sequence[tuple[str, str, str]]:
-        """Optional pure in-memory `(workgroup, agent_name, role_name)` retired candidates checked off-loop."""
+    def uninstantiated_member_state_specs(self) -> Sequence[SavedMemberSpec]:
+        """Return pure in-memory specs for active or retired saved members not yet instantiated."""
         return ()
 
     def uninstantiated_member_state_entries(
@@ -692,8 +784,11 @@ class BaseWorkflow(ABC):
         paused_all: bool = False,
     ) -> Sequence[dict[str, object]]:
         """Return `agent_states.json` member entries for active checkpointed members not yet instantiated."""
-        _ = paused_all
-        return ()
+        return materialize_saved_member_specs(
+            self,
+            self.uninstantiated_member_state_specs(),
+            paused_all=paused_all,
+        )
 
     def owns_workgroup_member_names_externally(self, workgroup_name: str) -> bool:
         """Return `True` when `workgroup_name` owns seat names per slot rather than scalar `saved_agent_names`."""
@@ -725,9 +820,9 @@ class BaseWorkflow(ABC):
     def logical_workgroup_names(self) -> tuple[str, ...]:
         """Return registered and uninstantiated logical workgroup names owned by this workflow."""
         names: list[str] = list(self.workgroups.workgroups_by_name)
-        for entry in self.uninstantiated_member_state_entries():
-            wg = str(entry.get("workgroup") or "").strip()
-            if wg and wg not in names:
+        for spec in self.uninstantiated_member_state_specs():
+            wg = spec.workgroup.strip()
+            if wg and not spec.require_saved_history and wg not in names:
                 names.append(wg)
         return tuple(names)
 
@@ -1964,19 +2059,23 @@ class BaseWorkflow(ABC):
         self.auth_badge_sync_tasks.add(task)
         task.add_done_callback(self.auth_badge_sync_tasks.discard)
 
+    def _can_coalesce_background_writes(self) -> bool:
+        return self.async_persistence_enabled and not self.shutting_down
+
     def publish_agent_states(
         self,
         *,
         paused_all: bool = False,
         completed_all: bool = False,
     ) -> None:
-        """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization.
-
-        During active execution on a running event loop, captures pure in-memory state on the loop
-        and delegates OAuth/account queries and NFS atomic writes to a single-flight coalesced
-        background writer guarded by a monotonic sequence number. Synchronous callers, tests,
-        standby, and shutdown transitions write synchronously under the same lock and sequence guard.
-        """
+        """Persist `<session>/runtime/agent_states.json` off-loop during active runs, or synchronously."""
+        snapshot = capture_workflow_agent_states_snapshot(
+            self,
+            paused_all=paused_all,
+            completed_all=completed_all,
+        )
+        if snapshot is None:
+            return
         force_sync = (
             paused_all
             or completed_all
@@ -1984,212 +2083,30 @@ class BaseWorkflow(ABC):
             or self.standby
             or not self.async_persistence_enabled
         )
-        snapshot = capture_workflow_agent_states_snapshot(
-            self,
-            paused_all=paused_all,
-            completed_all=completed_all,
+        self._agent_states_writer.schedule(
+            lambda: write_workflow_agent_states_snapshot(self, snapshot),
             force_sync=force_sync,
+            can_coalesce=self._can_coalesce_background_writes,
         )
-        if snapshot is None:
-            return
-        self.agent_states_latest_seq += 1
-        seq = self.agent_states_latest_seq
-        if not force_sync:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            if loop is not None:
-                self._pending_agent_states = (seq, snapshot)
-                if self._agent_states_writer_task is None or self._agent_states_writer_task.done():
-                    self._agent_states_writer_task = loop.create_task(
-                        self._drain_agent_states_writes(),
-                        name="agent-states-writer",
-                    )
-                return
-        self._pending_agent_states = None
-        write_workflow_agent_states_snapshot(self, snapshot, seq=seq)
-
-    def _allocate_checkpoint_seq(self) -> int:
-        """Allocate the next monotonic checkpoint write sequence number thread-safely in O(1)."""
-        with self._checkpoint_seq_lock:
-            self._checkpoint_latest_seq += 1
-            return self._checkpoint_latest_seq
 
     def schedule_checkpoint_flush(self, flush_fn: Callable[[], None]) -> None:
         """Flush a pre-serialized checkpoint snapshot off-loop during active runs, or synchronously."""
-        seq = self._allocate_checkpoint_seq()
         force_sync = self.shutting_down or self.standby or not self.async_persistence_enabled
-        if not force_sync:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            if loop is not None:
-                self._pending_checkpoint_flush = (seq, flush_fn)
-                if self._checkpoint_writer_task is None or self._checkpoint_writer_task.done():
-                    self._checkpoint_writer_task = loop.create_task(
-                        self._drain_checkpoint_writes(),
-                        name="checkpoint-writer",
-                    )
-                return
-        self._pending_checkpoint_flush = None
-        self._run_guarded_checkpoint_flush(seq, flush_fn, force_sync=True)
-
-    def flush_checkpoint_sync(self, flush_fn: Callable[[], None]) -> None:
-        """Synchronously flush a checkpoint snapshot under the single checkpoint write lock and sequence guard."""
-        seq = self._allocate_checkpoint_seq()
-        self._pending_checkpoint_flush = None
-        self._run_guarded_checkpoint_flush(seq, flush_fn, force_sync=True)
+        self._checkpoint_writer.schedule(
+            flush_fn,
+            force_sync=force_sync,
+            can_coalesce=self._can_coalesce_background_writes,
+        )
 
     async def flush_checkpoint_now(self, flush_fn: Callable[[], None]) -> None:
-        """Await an off-loop checkpoint flush serialized under the single checkpoint lock and sequence guard."""
-        seq = self._allocate_checkpoint_seq()
-        self._pending_checkpoint_flush = None
-        write_task = asyncio.create_task(
-            asyncio.to_thread(
-                self._run_guarded_checkpoint_flush,
-                seq,
-                flush_fn,
-                force_sync=True,
-            )
-        )
-        try:
-            await asyncio.shield(write_task)
-        except asyncio.CancelledError:
-            await drain_tasks_uncancelled((write_task,), cancel=False)
-            raise
-
-    def wake_background_persistence_for_shutdown(self) -> None:
-        """Interrupt any pending coalesce timers so background writers drain immediately on stop."""
-        if self._agent_states_coalesce_wake is not None:
-            self._agent_states_coalesce_wake.set()
-        if self._checkpoint_coalesce_wake is not None:
-            self._checkpoint_coalesce_wake.set()
+        """Await an off-loop checkpoint flush serialized under the single checkpoint write guard."""
+        await self._checkpoint_writer.flush_now(flush_fn)
 
     async def drain_background_persistence(self) -> None:
         """Disable async write offloading and wait uncancelled for all in-flight writers to finish."""
         self.async_persistence_enabled = False
-        self.wake_background_persistence_for_shutdown()
-        await drain_tasks_uncancelled(
-            (self._checkpoint_writer_task, self._agent_states_writer_task),
-            cancel=False,
-        )
-        self._checkpoint_writer_task = None
-        self._agent_states_writer_task = None
-        if (pending_ckpt := self._pending_checkpoint_flush) is not None:
-            self._pending_checkpoint_flush = None
-            ckpt_seq, flush_fn = pending_ckpt
-            await asyncio.to_thread(
-                self._run_guarded_checkpoint_flush,
-                ckpt_seq,
-                flush_fn,
-                force_sync=True,
-            )
-        if (pending_states := self._pending_agent_states) is not None:
-            self._pending_agent_states = None
-            state_seq, state_snap = pending_states
-            await asyncio.to_thread(
-                write_workflow_agent_states_snapshot,
-                self,
-                state_snap,
-                seq=state_seq,
-            )
-
-    def _run_guarded_checkpoint_flush(
-        self,
-        seq: int,
-        flush_fn: Callable[[], None],
-        *,
-        force_sync: bool = False,
-    ) -> None:
-        """Execute `flush_fn` serialized under `_checkpoint_write_lock` with monotonic sequence guard."""
-        with self._checkpoint_write_lock:
-            if seq < self._checkpoint_written_seq:
-                return
-            if not force_sync:
-                with self._checkpoint_seq_lock:
-                    latest_seq = self._checkpoint_latest_seq
-                if seq < latest_seq:
-                    return
-            try:
-                flush_fn()
-                self._checkpoint_written_seq = max(self._checkpoint_written_seq, seq)
-            except OSError as error:
-                logger.warning("Failed to persist workflow checkpoint snapshot: {}", error)
-
-    async def _drain_agent_states_writes(self) -> None:
-        """Single-flight leading-edge + coalesced background writer for `runtime/agent_states.json`."""
-        while self._pending_agent_states is not None:
-            seq, snapshot = self._pending_agent_states
-            self._pending_agent_states = None
-            write_task = asyncio.create_task(
-                asyncio.to_thread(
-                    write_workflow_agent_states_snapshot,
-                    self,
-                    snapshot,
-                    seq=seq,
-                )
-            )
-            try:
-                await asyncio.shield(write_task)
-            except asyncio.CancelledError:
-                await drain_tasks_uncancelled((write_task,), cancel=False)
-                raise
-            except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
-                logger.warning("Background agent_states write skipped: {}", error)
-            if (
-                self._pending_agent_states is not None
-                and self.async_persistence_enabled
-                and not self.shutting_down
-            ):
-                wake = asyncio.Event()
-                self._agent_states_coalesce_wake = wake
-                try:
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(
-                            wake.wait(),
-                            timeout=self.BACKGROUND_PERSIST_COALESCE_SECONDS,
-                        )
-                finally:
-                    if self._agent_states_coalesce_wake is wake:
-                        self._agent_states_coalesce_wake = None
-
-    async def _drain_checkpoint_writes(self) -> None:
-        """Single-flight leading-edge + coalesced background writer for `checkpoint.json`."""
-        while self._pending_checkpoint_flush is not None:
-            seq, flush_fn = self._pending_checkpoint_flush
-            self._pending_checkpoint_flush = None
-            write_task = asyncio.create_task(
-                asyncio.to_thread(
-                    self._run_guarded_checkpoint_flush,
-                    seq,
-                    flush_fn,
-                )
-            )
-            try:
-                await asyncio.shield(write_task)
-            except asyncio.CancelledError:
-                await drain_tasks_uncancelled((write_task,), cancel=False)
-                raise
-            except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
-                logger.warning("Background checkpoint write skipped: {}", error)
-            if (
-                self._pending_checkpoint_flush is not None
-                and self.async_persistence_enabled
-                and not self.shutting_down
-            ):
-                wake = asyncio.Event()
-                self._checkpoint_coalesce_wake = wake
-                try:
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(
-                            wake.wait(),
-                            timeout=self.BACKGROUND_PERSIST_COALESCE_SECONDS,
-                        )
-                finally:
-                    if self._checkpoint_coalesce_wake is wake:
-                        self._checkpoint_coalesce_wake = None
+        await self._checkpoint_writer.drain()
+        await self._agent_states_writer.drain()
 
     def mark_session_stopping_mode(self, mode: Literal["pause", "finish"]) -> None:
         """Mark an active `RUNNING` `runtime/workflow.json` as shutting down (`pause` or `finish`).

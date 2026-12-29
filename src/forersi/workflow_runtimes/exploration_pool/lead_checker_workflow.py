@@ -50,7 +50,6 @@ from forersi.workflow_runtimes.exploration_pool.cycle_checkpoint import (
     build_paused_checkpoint_members,
     build_saved_live_member_states,
     build_saved_workgroup_member_names,
-    build_uninstantiated_member_state_entries,
     build_uninstantiated_member_state_specs,
     calibrate_scheduler_seat_counters,
     flush_checkpoint_snapshot,
@@ -82,6 +81,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
 from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocs
 from forersi.workflow_runtimes.monitoring.budget_pacing import redact_worker_budget_figures
+from forersi.workflow_runtimes.monitoring.member_snapshot import SavedMemberSpec
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.runtime.agent_scheduler import (
     AgentAllocation,
@@ -561,28 +561,9 @@ class LeadCheckerPoolWorkflow[
             )
         )
 
-    def uninstantiated_member_state_specs(
-        self,
-        *,
-        paused_all: bool = False,
-    ) -> Sequence[tuple[str, str, str, str, str | None, tuple[str, ...]]] | None:
-        """Return pure in-memory active specs for saved lead/checker members not yet spawned."""
-        _ = paused_all
-        active_specs, _ = build_uninstantiated_member_state_specs(self)
-        return active_specs
-
-    def uninstantiated_retired_member_candidates(self) -> Sequence[tuple[str, str, str]]:
-        """Return pure in-memory saved retired member candidates checked off-loop."""
-        _, retired_candidates = build_uninstantiated_member_state_specs(self)
-        return retired_candidates
-
-    def uninstantiated_member_state_entries(
-        self,
-        *,
-        paused_all: bool = False,
-    ) -> Sequence[dict[str, object]]:
-        """Return `agent_states.json` member entries for saved lead/checker members not yet spawned."""
-        return build_uninstantiated_member_state_entries(self, paused_all=paused_all)
+    def uninstantiated_member_state_specs(self) -> Sequence[SavedMemberSpec]:
+        """Return pure in-memory specs for saved lead/checker members not yet spawned."""
+        return build_uninstantiated_member_state_specs(self)
 
     def paused_checkpoint_members(self) -> set[tuple[str, str]]:
         """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
@@ -1235,10 +1216,6 @@ class LeadCheckerPoolWorkflow[
             elapsed_json=elapsed_json,
             telemetry_lines=telemetry_lines,
         )
-
-    def flush_checkpoint_snapshot(self, snapshot: CheckpointT) -> None:
-        """Write an immutable `snapshot` atomically under the single checkpoint lock and sequence guard."""
-        self.flush_checkpoint_sync(self._build_checkpoint_flush(snapshot))
 
     def save_checkpoint(self) -> None:
         """Persist `self.checkpoint` and active elapsed runtime atomically to `checkpoint.json`."""

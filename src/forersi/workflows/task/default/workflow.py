@@ -78,7 +78,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
 )
 from forersi.workflow_runtimes.knowledge.skills import SnapshottedSkill
 from forersi.workflow_runtimes.monitoring.budget_pacing import redact_worker_budget_figures
-from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
+from forersi.workflow_runtimes.monitoring.member_snapshot import SavedMemberSpec
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.monitoring.team_queueing import collect_team_queueing_snapshot
 from forersi.workflow_runtimes.runtime.agent_scheduler import AgentAllocation
@@ -1004,16 +1004,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             states[wg_name, ag_name] = live_state
         return states
 
-    def uninstantiated_member_state_specs(
-        self,
-        *,
-        paused_all: bool = False,
-    ) -> Sequence[tuple[str, str, str, str, str | None, tuple[str, ...]]] | None:
+    def uninstantiated_member_state_specs(self) -> Sequence[SavedMemberSpec]:
         """Return pure in-memory specs for active slots whose agents have not spawned yet."""
-        _ = paused_all
         if self.prior_state == WorkflowState.COMPLETED and not self.active_event.is_set():
             return ()
-        specs: list[tuple[str, str, str, str, str | None, tuple[str, ...]]] = []
+        specs: list[SavedMemberSpec] = []
         for (
             wg_name,
             ag_name,
@@ -1025,29 +1020,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             group = self.workgroups.workgroups_by_name.get(wg_name)
             if group is not None and ag_name in group.agents:
                 continue
-            specs.append((wg_name, ag_name, role_name, live_state, step, item_ids))
-        return specs
-
-    def uninstantiated_member_state_entries(
-        self,
-        *,
-        paused_all: bool = False,
-    ) -> Sequence[dict[str, object]]:
-        """Return `agent_states.json` member entries for active slots whose agents have not spawned yet."""
-        specs = self.uninstantiated_member_state_specs(paused_all=paused_all) or ()
-        return [
-            build_saved_member_state_entry(
-                self,
-                workgroup=wg_name,
-                agent_name=ag_name,
-                role_name=role_name,
-                state=live_state,
-                step=step,
-                item_ids=item_ids,
-                paused_all=paused_all,
+            specs.append(
+                SavedMemberSpec(
+                    workgroup=wg_name,
+                    agent_name=ag_name,
+                    role_name=role_name,
+                    state=live_state,
+                    step=step,
+                    item_ids=item_ids,
+                )
             )
-            for wg_name, ag_name, role_name, live_state, step, item_ids in specs
-        ]
+        return specs
 
     def owns_workgroup_member_names_externally(self, workgroup_name: str) -> bool:
         """Manage `explorers` and `experimenters` seat identities exclusively in per-slot state."""

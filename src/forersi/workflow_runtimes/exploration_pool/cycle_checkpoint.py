@@ -20,11 +20,7 @@ from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from forersi.agent_runtimes import find_saved_member_harnesses
-from forersi.agent_runtimes.usage.saved_transcript import (
-    discover_saved_members,
-    list_saved_member_transcript_files,
-)
+from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import rebase_session_internal_path
@@ -38,7 +34,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     utf8_clip,
 )
 from forersi.workflow_runtimes.handoffs.roster import reconcile_checkpoint_seat_rosters
-from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
+from forersi.workflow_runtimes.monitoring.member_snapshot import SavedMemberSpec
 from forersi.workflow_runtimes.monitoring.telemetry_snapshot import write_workflow_telemetry_summary
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.state_graph import StepModelValidator
@@ -64,7 +60,6 @@ __all__ = [
     "build_paused_checkpoint_members",
     "build_saved_live_member_states",
     "build_saved_workgroup_member_names",
-    "build_uninstantiated_member_state_entries",
     "build_uninstantiated_member_state_specs",
     "calibrate_scheduler_seat_counters",
     "configured_role_quota_cap",
@@ -770,15 +765,11 @@ def build_saved_workgroup_member_names(
 
 def build_uninstantiated_member_state_specs(
     workflow: LeadCheckerPoolWorkflow[Any],
-) -> tuple[
-    list[tuple[str, str, str, str, str | None, tuple[str, ...]]],
-    list[tuple[str, str, str]],
-]:
-    """Return pure in-memory `(active_specs, retired_candidates)` for saved lead/checker seats."""
+) -> list[SavedMemberSpec]:
+    """Return pure in-memory active and retired-candidate specs for saved lead/checker seats."""
     if workflow.prior_state == WorkflowState.COMPLETED and not workflow.active_event.is_set():
-        return [], []
-    active_specs: list[tuple[str, str, str, str, str | None, tuple[str, ...]]] = []
-    retired_candidates: list[tuple[str, str, str]] = []
+        return []
+    specs: list[SavedMemberSpec] = []
     seen_pairs: set[tuple[str, str]] = set()
     obs_cid = getattr(workflow.checkpoint, "observing_candidate_id", None)
     lead_item_ids = (str(obs_cid),) if isinstance(obs_cid, str) and obs_cid else ()
@@ -811,8 +802,14 @@ def build_uninstantiated_member_state_specs(
             if group is not None and member_name in group.agents:
                 continue
             seen_pairs.add((wg_name, member_name))
-            active_specs.append(
-                (wg_name, member_name, role_cls.role_name, idle_state, None, item_ids)
+            specs.append(
+                SavedMemberSpec(
+                    workgroup=wg_name,
+                    agent_name=member_name,
+                    role_name=role_cls.role_name,
+                    state=idle_state,
+                    item_ids=item_ids,
+                )
             )
         for saved_member in _saved_role_member_names(workflow, wg_name, role_cls):
             if saved_member in active_set or (wg_name, saved_member) in seen_pairs:
@@ -821,43 +818,16 @@ def build_uninstantiated_member_state_specs(
                 continue
             if not _is_retired_member_name(workflow, wg_name, saved_member):
                 seen_pairs.add((wg_name, saved_member))
-                retired_candidates.append((wg_name, saved_member, role_cls.role_name))
-    return active_specs, retired_candidates
-
-
-def build_uninstantiated_member_state_entries(
-    workflow: LeadCheckerPoolWorkflow[Any],
-    *,
-    paused_all: bool = False,
-) -> list[dict[str, object]]:
-    """Return `agent_states.json` member entries for saved lead/checker members not yet spawned."""
-    active_specs, retired_candidates = build_uninstantiated_member_state_specs(workflow)
-    entries: list[dict[str, object]] = [
-        build_saved_member_state_entry(
-            workflow,
-            workgroup=wg_name,
-            agent_name=member_name,
-            role_name=role_name,
-            state=idle_state,
-            step=step,
-            item_ids=item_ids,
-            paused_all=paused_all,
-        )
-        for wg_name, member_name, role_name, idle_state, step, item_ids in active_specs
-    ]
-    for wg_name, saved_member, role_name in retired_candidates:
-        if _has_saved_member_history(workflow, wg_name, saved_member):
-            entries.append(
-                build_saved_member_state_entry(
-                    workflow,
-                    workgroup=wg_name,
-                    agent_name=saved_member,
-                    role_name=role_name,
-                    state="retired",
-                    paused_all=paused_all,
+                specs.append(
+                    SavedMemberSpec(
+                        workgroup=wg_name,
+                        agent_name=saved_member,
+                        role_name=role_cls.role_name,
+                        state="retired",
+                        require_saved_history=True,
+                    )
                 )
-            )
-    return entries
+    return specs
 
 
 def build_paused_checkpoint_members(
@@ -993,21 +963,6 @@ def _is_retired_member_name(
         return True
     group = workflow.workgroups.workgroups_by_name.get(workgroup_name)
     return group is not None and group.is_member_retired(agent_name)
-
-
-def _has_saved_member_history(
-    workflow: LeadCheckerPoolWorkflow[Any],
-    workgroup_name: str,
-    agent_name: str,
-) -> bool:
-    return bool(
-        find_saved_member_harnesses(workflow.session_directory, workgroup_name, agent_name)
-        or list_saved_member_transcript_files(
-            workflow.session_directory,
-            workgroup_name,
-            agent_name,
-        )
-    )
 
 
 def _saved_role_member_names(
