@@ -68,6 +68,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
 )
 from forersi.workflow_runtimes.knowledge.store import (
     discover_effective_session_knowledge_roots,
+    read_snapshot_package_provenance,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
@@ -2045,6 +2046,12 @@ def _validate_knowledge_refs_exist(
     session_root = session_directory.expanduser().resolve()
     kb_root_dir = knowledge_directory.expanduser().resolve()
     mounted_roots = discover_effective_session_knowledge_roots(session_root)
+    mounted_pkg_tokens: set[str] = set()
+    for mounted in mounted_roots:
+        mounted_pkg_tokens.add(mounted.name.lower())
+        manifest_name, _, _ = read_snapshot_package_provenance(mounted)
+        if manifest_name:
+            mounted_pkg_tokens.add(manifest_name.lower())
     staging_refs: list[str] = []
     superseded_refs: list[tuple[str, str]] = []
     missing: list[str] = []
@@ -2074,22 +2081,29 @@ def _validate_knowledge_refs_exist(
             candidates.append(raw_p)
         if any(cand.exists() for cand in candidates):
             continue
-        # If a seat cited a pruned mounted card (`runtime/knowledge/<pkg>/<cat>/<slug>.md` or
-        # its companion directory), redirect cleanly to the authoritative session override card.
+        # If a seat cited a pruned mounted card (`runtime/knowledge/<pkg>/<cat>/<slug>.md`,
+        # `knowledge/<pkg>/<cat>/<slug>.md`, `local/knowledge/<pkg>/<cat>/<slug>.md`, or its
+        # companion directory), redirect cleanly to the authoritative session override card.
         override_target: str | None = None
-        if norm_path.startswith("runtime/knowledge/"):
-            parts = norm_path.removeprefix("runtime/knowledge/").split("/")
-            if len(parts) >= 3:
-                logical_rel = "/".join(parts[1:])
-                card_rel = (
-                    logical_rel
-                    if len(parts) == 3 and parts[2].endswith(".md")
-                    else f"{parts[1]}/{parts[2]}.md"
-                )
-                if (kb_root_dir / logical_rel).exists():
-                    override_target = f"knowledge/{logical_rel}"
-                elif (kb_root_dir / card_rel).exists():
-                    override_target = f"knowledge/{card_rel}"
+        for prefix in ("runtime/knowledge/", "local/knowledge/", "knowledge/"):
+            if not norm_path.startswith(prefix):
+                continue
+            parts = norm_path.removeprefix(prefix).split("/")
+            if len(parts) < 3:
+                break
+            if prefix != "runtime/knowledge/" and parts[0].lower() not in mounted_pkg_tokens:
+                break
+            logical_rel = "/".join(parts[1:])
+            card_rel = (
+                logical_rel
+                if len(parts) == 3 and parts[2].endswith(".md")
+                else f"{parts[1]}/{parts[2]}.md"
+            )
+            if (kb_root_dir / logical_rel).exists():
+                override_target = f"knowledge/{logical_rel}"
+            elif (kb_root_dir / card_rel).exists():
+                override_target = f"knowledge/{card_rel}"
+            break
         if override_target is not None:
             superseded_refs.append((raw_ref, override_target))
         else:

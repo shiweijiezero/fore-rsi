@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -302,6 +303,226 @@ def _card_key_for_rel_path(rel_posix: str) -> str | None:
     return None
 
 
+_PARTIAL_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+_PARTIAL_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_PARTIAL_INLINE_CODE_SPLIT_RE = re.compile(r"(`[^`\n]+`)")
+_PARTIAL_MARKDOWN_LINK_RE = re.compile(r"(!?)\[([^\[\]\n]*)\]\(([^()\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
+_PARTIAL_INLINE_REL_LINK_RE = re.compile(
+    r"^`((?:\.\./[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*)"
+    r"|(?:\./[a-z0-9][a-z0-9-]*/[A-Za-z0-9_./-]+))`$"
+)
+_PARTIAL_INLINE_CITATION_RE = re.compile(r"(?<![!A-Za-z0-9_`])\[(\d+(?:\s*,\s*\d+)*)\](?!\s*[\(:])")
+_PARTIAL_RELATED_HEADINGS: frozenset[str] = frozenset({"Related Work", "相关工作与知识关联"})
+
+
+def _collect_parent_rel_dirs(relpaths: set[str]) -> set[str]:
+    """Return all ancestor relative POSIX directories for `relpaths`."""
+    dirs: set[str] = set()
+    for rel in relpaths:
+        parts = rel.split("/")
+        for depth in range(1, len(parts)):
+            dirs.add("/".join(parts[:depth]))
+    return dirs
+
+
+def _resolve_deferred_rel_target(
+    card_rel: str,
+    raw_target: str,
+    *,
+    deferred_relpaths: set[str],
+    deferred_dirs: set[str],
+) -> str | None:
+    """Return normalized deferred path when `raw_target` resolves into `deferred_relpaths`/`deferred_dirs`."""
+    cleaned = raw_target.strip()
+    if not cleaned or cleaned.startswith(("http://", "https://", "mailto:", "#", "file://")):
+        return None
+    path_part = cleaned.split("#", 1)[0].split("?", 1)[0].strip()
+    if not path_part or "<" in path_part or ">" in path_part or "{" in path_part:
+        return None
+    is_dir = path_part.endswith("/")
+    card_dir = posixpath.dirname(card_rel)
+    normalized = posixpath.normpath(posixpath.join(card_dir, path_part)).lstrip("./")
+    if not normalized or normalized == "." or normalized.startswith(("..", "/")):
+        return None
+    if is_dir:
+        return f"{normalized}/" if normalized in deferred_dirs else None
+    return normalized if normalized in deferred_relpaths else None
+
+
+def _replace_deferred_md_links_in_segment(
+    segment: str,
+    *,
+    card_rel: str,
+    deferred_relpaths: set[str],
+    deferred_dirs: set[str],
+    line_deferred: list[str],
+) -> str:
+    """Delink Markdown links inside `segment` whose target lies in `deferred_relpaths`/`deferred_dirs`."""
+
+    def _replace(match: re.Match[str]) -> str:
+        bang, label, target = match.group(1), match.group(2), match.group(3)
+        matched_def = _resolve_deferred_rel_target(
+            card_rel,
+            target,
+            deferred_relpaths=deferred_relpaths,
+            deferred_dirs=deferred_dirs,
+        )
+        if matched_def is None:
+            return match.group(0)
+        line_deferred.append(matched_def)
+        clean_label = label.strip()
+        if bang:
+            return clean_label
+        return clean_label or matched_def
+
+    return _PARTIAL_MARKDOWN_LINK_RE.sub(_replace, segment)
+
+
+def _strip_deferred_cross_links_from_card(
+    card_rel: str,
+    markdown_text: str,
+    *,
+    deferred_relpaths: set[str],
+    deferred_dirs: set[str],
+) -> tuple[str, list[str]]:
+    """Strip or delink relative links pointing strictly to unapproved same-batch staged files.
+
+    Never touches links to truly missing/hallucinated paths or escaping paths so downstream
+    `validate_knowledge_tree` continues catching genuine broken links without weakening checks.
+    """
+    lines = markdown_text.splitlines(keepends=True)
+    out_lines: list[str] = []
+    stripped_targets: list[str] = []
+    section8_line_indices: list[int] = []
+    section8_removable_bullets: set[int] = set()
+
+    active_fence: str | None = None
+    in_html_comment = False
+    current_h2 = ""
+
+    for idx, raw_line in enumerate(lines):
+        line_ending = "\r\n" if raw_line.endswith("\r\n") else ("\n" if raw_line.endswith("\n") else "")
+        body = raw_line[: len(raw_line) - len(line_ending)] if line_ending else raw_line
+        stripped = body.strip()
+
+        if in_html_comment:
+            if "-->" in body:
+                in_html_comment = False
+            out_lines.append(raw_line)
+            continue
+
+        fence_match = _PARTIAL_FENCE_RE.match(stripped)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                active_fence = marker[0] * len(marker)
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            out_lines.append(raw_line)
+            if current_h2 in _PARTIAL_RELATED_HEADINGS:
+                section8_line_indices.append(idx)
+            continue
+
+        if active_fence is not None:
+            out_lines.append(raw_line)
+            if current_h2 in _PARTIAL_RELATED_HEADINGS:
+                section8_line_indices.append(idx)
+            continue
+
+        if body.startswith("## ") and not body.startswith("### "):
+            current_h2 = body[3:].strip()
+            out_lines.append(raw_line)
+            continue
+
+        if current_h2 in _PARTIAL_RELATED_HEADINGS:
+            section8_line_indices.append(idx)
+
+        if "<!--" in body:
+            after_open = body.split("<!--", 1)[1]
+            if "-->" not in after_open:
+                in_html_comment = True
+                out_lines.append(raw_line)
+                continue
+
+        line_deferred: list[str] = []
+        html_parts = re.split(r"(<!--.*?-->)", body)
+        rebuilt_html_parts: list[str] = []
+        non_code_parts: list[str] = []
+        has_inline_rel_after = False
+        for html_idx, html_part in enumerate(html_parts):
+            if html_idx % 2 == 1:
+                rebuilt_html_parts.append(html_part)
+                continue
+            segments = _PARTIAL_INLINE_CODE_SPLIT_RE.split(html_part)
+            rebuilt_segments: list[str] = []
+            for seg_idx, segment in enumerate(segments):
+                if seg_idx % 2 == 1:
+                    m_rel = _PARTIAL_INLINE_REL_LINK_RE.fullmatch(segment)
+                    if m_rel is not None:
+                        matched_def = _resolve_deferred_rel_target(
+                            card_rel,
+                            m_rel.group(1),
+                            deferred_relpaths=deferred_relpaths,
+                            deferred_dirs=deferred_dirs,
+                        )
+                        if matched_def is not None:
+                            line_deferred.append(matched_def)
+                            rebuilt_segments.append(f"`{matched_def}`")
+                            continue
+                        has_inline_rel_after = True
+                    rebuilt_segments.append(segment)
+                else:
+                    replaced = _replace_deferred_md_links_in_segment(
+                        segment,
+                        card_rel=card_rel,
+                        deferred_relpaths=deferred_relpaths,
+                        deferred_dirs=deferred_dirs,
+                        line_deferred=line_deferred,
+                    )
+                    rebuilt_segments.append(replaced)
+                    non_code_parts.append(replaced)
+            rebuilt_html_parts.append("".join(rebuilt_segments))
+
+        if not line_deferred:
+            out_lines.append(raw_line)
+            continue
+
+        for target_rel in line_deferred:
+            if target_rel not in stripped_targets:
+                stripped_targets.append(target_rel)
+
+        sanitized_body = "".join(rebuilt_html_parts)
+        out_lines.append(sanitized_body + line_ending)
+
+        # In Section 8 (`Related Work` / `相关工作与知识关联`), mark standalone top-level bullets
+        # whose sole reference was the deferred card (no remaining links, no inline `[k]` citations,
+        # and no indented continuation lines) for clean removal if other Section 8 content survives.
+        if current_h2 in _PARTIAL_RELATED_HEADINGS and re.match(r"^[-*]\s+", body):
+            has_indented_child = (idx + 1) < len(lines) and lines[idx + 1].startswith(("  ", "\t"))
+            non_code_after = "".join(non_code_parts)
+            has_remaining_link = bool(
+                _PARTIAL_MARKDOWN_LINK_RE.search(non_code_after) or has_inline_rel_after
+            )
+            has_citation = bool(_PARTIAL_INLINE_CITATION_RE.search(non_code_after))
+            if not has_indented_child and not has_remaining_link and not has_citation:
+                section8_removable_bullets.add(idx)
+
+    if section8_removable_bullets:
+        remaining_substantive = [
+            idx
+            for idx in section8_line_indices
+            if idx not in section8_removable_bullets
+            and (cleaned := _PARTIAL_HTML_COMMENT_RE.sub("", out_lines[idx]).strip())
+            and not cleaned.startswith(">")
+        ]
+        if remaining_substantive:
+            out_lines = [
+                line for idx, line in enumerate(out_lines) if idx not in section8_removable_bullets
+            ]
+
+    return "".join(out_lines), stripped_targets
+
+
 def _publish_approved_card_subset_sync(
     *,
     before_files: Mapping[str, bytes],
@@ -314,11 +535,11 @@ def _publish_approved_card_subset_sync(
     probe_python: str,
     task_env: Mapping[str, str],
     working_directory: Path | None,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, tuple[str, ...]]:
     """Validate and atomically mirror only `approved_cards` into `target_dir` without touching rejected cards."""
     approved_set = {c.strip() for c in approved_cards if c.strip()}
     if not approved_set:
-        return False, "No approved cards specified."
+        return False, "No approved cards specified.", ()
 
     merged: dict[str, bytes] = {}
     for rel_key, payload in before_files.items():
@@ -335,9 +556,44 @@ def _publish_approved_card_subset_sync(
         if owner is not None and owner in approved_set:
             merged[rel_key] = payload
 
+    after_base_relpaths = {
+        rel
+        for rel in after_files
+        if not rel.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX) and rel != INDEX_FILENAME
+    }
+    merged_base_relpaths = {
+        rel
+        for rel in merged
+        if not rel.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX) and rel != INDEX_FILENAME
+    }
+    deferred_relpaths = after_base_relpaths - merged_base_relpaths
+    deferred_dirs = _collect_parent_rel_dirs(deferred_relpaths) - _collect_parent_rel_dirs(
+        merged_base_relpaths
+    )
+    deferred_link_notes: list[str] = []
+    if deferred_relpaths:
+        for card_rel in sorted(approved_set):
+            raw_bytes = merged.get(card_rel)
+            if raw_bytes is None:
+                continue
+            try:
+                raw_text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            sanitized_text, stripped_targets = _strip_deferred_cross_links_from_card(
+                card_rel,
+                raw_text,
+                deferred_relpaths=deferred_relpaths,
+                deferred_dirs=deferred_dirs,
+            )
+            if stripped_targets:
+                merged[card_rel] = sanitized_text.encode("utf-8")
+                for target_rel in stripped_targets:
+                    deferred_link_notes.append(f"`{card_rel}` -> `{target_rel}`")
+
     subset_diff = diff_knowledge_snapshots(before_files, merged)
     if not subset_diff.has_changes:
-        return False, "Approved card subset produced zero file changes."
+        return False, "Approved card subset produced zero file changes.", ()
 
     nonce = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
     tmp_root = staging_parent_dir / f".partial-publish-{nonce}"
@@ -382,9 +638,9 @@ def _publish_approved_card_subset_sync(
                 paired_overlay_dir,
                 base_package_root=target_dir,
             )
-        return True, ""
+        return True, "", tuple(deferred_link_notes)
     except (OSError, ValueError) as error:
-        return False, str(error)
+        return False, str(error), ()
     finally:
         if tmp_root.exists():
             remove_directory_tree(tmp_root, ignore_errors=True)
@@ -1946,7 +2202,7 @@ class KnowledgeWorkflowBase[
             # consume them right away while only rejected cards stay staged for rework.
             partial_note = ""
             if verdict.approved_cards:
-                ok_partial, partial_err = await asyncio.to_thread(
+                ok_partial, partial_err, deferred_link_notes = await asyncio.to_thread(
                     _publish_approved_card_subset_sync,
                     before_files=current_before,
                     after_files=after_files,
@@ -1977,10 +2233,27 @@ class KnowledgeWorkflowBase[
                         }
                     )
                     await asyncio.to_thread(self.write_staged_state, current_state)
+                    deferred_clause = (
+                        "\n- Cross-links from published card(s) to still-staged unapproved card(s) "
+                        "were temporarily omitted/delinked in live output so approved cards could "
+                        "publish right away ("
+                        + ", ".join(deferred_link_notes[:8])
+                        + (
+                            f", +{len(deferred_link_notes) - 8} more"
+                            if len(deferred_link_notes) > 8
+                            else ""
+                        )
+                        + "); once you fix the rejected card(s) in staging, those staged cross-links "
+                        "will be restored automatically on approval (or remove them from staging if "
+                        "you drop a rejected card)."
+                        if deferred_link_notes
+                        else ""
+                    )
                     partial_note = (
                         f"\n- Already published approved card(s) to `{target_dir}`: "
                         + ", ".join(f"`{c}`" for c in verdict.approved_cards)
                         + " (keep these intact; focus your fixes on the rejected card(s) below)."
+                        + deferred_clause
                     )
                 elif partial_err:
                     partial_note = (

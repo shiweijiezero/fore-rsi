@@ -273,12 +273,22 @@ def build_seat_prompt_knowledge_context(
         "mounted_knowledge": active_mounted_kbs,
         "mounted_knowledge_slices": tuple(slice_entries),
     }
-    if not agent.mounts_session_knowledge or requested_specs:
+    has_active_inference = any(
+        entry["slug"] == "inference" or entry["name"] == "inference" for entry in slice_entries
+    )
+    had_mounted_inference = any(
+        kb.slug == "inference" or kb.name == "inference" for kb in mounted_kbs
+    )
+    if (
+        not agent.mounts_session_knowledge
+        or requested_specs
+        or (had_mounted_inference and not has_active_inference)
+    ):
         inf_dir = next(
             (
-                focus_dir
-                for kb, _, focus_dir in slices
-                if kb.slug == "inference" or kb.name == "inference"
+                entry["focus_directory"]
+                for entry in slice_entries
+                if entry["slug"] == "inference" or entry["name"] == "inference"
             ),
             None,
         )

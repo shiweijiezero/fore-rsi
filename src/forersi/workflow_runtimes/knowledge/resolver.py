@@ -56,6 +56,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     locate_public_knowledge_anchor,
     prune_shadowed_mounted_knowledge,
     read_snapshot_package_provenance,
+    read_snapshot_shadowed_cards,
     resolve_sibling_local_overlay_dir,
     validate_companion_overlay_tree,
     validate_knowledge_tree,
@@ -137,6 +138,7 @@ class ResolvedKnowledge:
     subtopic: str | None = None
     overlay_directories: tuple[Path, ...] = ()
     local_overlay_files: tuple[str, ...] = ()
+    shadowed_cards: tuple[str, ...] = ()
 
     @property
     def total_count(self) -> int:
@@ -424,6 +426,11 @@ def resolve_knowledge_specs(
             if is_existing_snapshot:
                 assert snap_origin is not None
                 origin = snap_origin
+            snap_shadowed = (
+                tuple(sorted(read_snapshot_shadowed_cards(canonical_dir)))
+                if is_existing_snapshot
+                else ()
+            )
             clean_name = (
                 preferred_name or snap_name or canonical_dir.name
             ).strip() or canonical_dir.name
@@ -460,6 +467,7 @@ def resolve_knowledge_specs(
                     subtopic=subtopic,
                     overlay_directories=overlay_dirs,
                     local_overlay_files=tuple(sorted(snap_overlays)),
+                    shadowed_cards=snap_shadowed,
                 )
             )
     return tuple(resolved_items)
@@ -878,10 +886,11 @@ def snapshot_session_knowledge(
                     and not kb.local_overlay_files
                 ):
                     continue
+            in_place_reuse = kb.source_directory.resolve() == dest_dir
             overlay_relpaths: set[str] = set(kb.local_overlay_files)
-            if prior_snap is not None and kb.source_directory.resolve() == dest_dir:
+            if prior_snap is not None and in_place_reuse:
                 overlay_relpaths.update(prior_snap.local_overlay_files)
-            if kb.source_directory.resolve() != dest_dir:
+            if not in_place_reuse:
                 copy_knowledge_tree(kb.source_directory, dest_dir)
                 for overlay_dir in kb.overlay_directories:
                     overlay_relpaths.update(
@@ -894,6 +903,12 @@ def snapshot_session_knowledge(
                     if (dest_dir / rel).is_file() and not (dest_dir / rel).is_symlink()
                 )
             )
+            shadowed_relpaths: set[str] = set(kb.shadowed_cards)
+            if prior_snap is not None and in_place_reuse:
+                shadowed_relpaths.update(prior_snap.shadowed_cards)
+            verified_shadowed_cards = tuple(
+                sorted(rel for rel in shadowed_relpaths if rel and not (dest_dir / rel).exists())
+            )
             snap = SnapshottedKnowledge(
                 slug=target_slug,
                 name=kb.name,
@@ -903,7 +918,7 @@ def snapshot_session_knowledge(
                 origin=kb.origin,
                 source_directory=src_str,
                 local_overlay_files=verified_overlay_relpaths,
-                shadowed_cards=(prior_snap.shadowed_cards if prior_snap is not None else ()),
+                shadowed_cards=verified_shadowed_cards,
             )
             by_slug[target_slug] = snap
             by_source[src_str] = target_slug
@@ -940,10 +955,12 @@ def snapshot_session_knowledge(
         )
         with suppress(OSError):
             manifest_path.chmod(0o644)
-    session_kb_index = session_directory.expanduser().resolve() / KNOWLEDGE_DIR_NAME / INDEX_FILENAME
-    if session_kb_index.is_file() and prune_shadowed_mounted_knowledge(session_directory):
-        return load_snapshotted_session_knowledge(session_directory)
-    return ordered
+        session_kb_index = (
+            session_directory.expanduser().resolve() / KNOWLEDGE_DIR_NAME / INDEX_FILENAME
+        )
+        if session_kb_index.is_file() and prune_shadowed_mounted_knowledge(session_directory):
+            return load_snapshotted_session_knowledge(session_directory)
+        return ordered
 
 
 def load_snapshotted_session_knowledge(
@@ -1144,10 +1161,13 @@ def initialize_session_knowledge(
             additive=has_existing,
         )
     elif has_existing:
-        if (
+        session_kb_index = (
             session_directory.expanduser().resolve() / KNOWLEDGE_DIR_NAME / INDEX_FILENAME
-        ).is_file() and prune_shadowed_mounted_knowledge(session_directory):
-            snapshots = load_snapshotted_session_knowledge(session_directory)
+        )
+        if session_kb_index.is_file() and snapshots_root.is_dir():
+            with exclusive_file_lock(snapshots_root / ".manifest.lock"):
+                prune_shadowed_mounted_knowledge(session_directory)
+                snapshots = load_snapshotted_session_knowledge(session_directory)
         else:
             snapshots = existing_snapshots
     else:
@@ -1225,6 +1245,7 @@ def inherit_reference_session_knowledge(
                         source_directory=snap_kb.directory,
                         origin=snap_kb.origin,
                         local_overlay_files=snap_kb.local_overlay_files,
+                        shadowed_cards=snap_kb.shadowed_cards,
                     )
                 )
     if not inherited_kbs:

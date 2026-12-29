@@ -588,6 +588,7 @@ def commit_reference_adoption(
     if plan.knowledge_sessions:
         prune_shadowed_mounted_knowledge(workflow.session_directory)
         workflow.refresh_session_knowledge()
+        workflow.on_session_knowledge_refreshed()
 
     if not plan.nodes:
         copy_extra_knowledge_shared_docs(plan.knowledge_sessions, workflow=workflow)
