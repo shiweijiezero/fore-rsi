@@ -97,6 +97,34 @@ _ANAPHORIC_CARD_REF_RE = re.compile(
     r"该卡|此卡|原卡|挂载卡|知识卡)",
     re.IGNORECASE,
 )
+_DIRECT_DISPROOF_BEFORE_CARD_RE = re.compile(
+    r"(?:"
+    r"\b(?:disprov(?:e[ds]?|ing)|falsif(?:y|ies|ied|ying)|invalidat(?:e[ds]?|ing)|"
+    r"refut(?:e[ds]?|ing)|supersed(?:e[ds]?|ing)|narrow(?:s|ed|ing)?)\b"
+    r"(?:\s+(?:the|this|a|an|prior|mounted|existing|old|stale|cited|knowledge|cards?|claims?|bounds?|scope|of)){0,4}"
+    r"|"
+    r"(?:已)?(?:证伪|推翻|否定|收窄)了?(?:该|此|原|旧|先验|挂载)?(?:知识)?(?:卡|卡片)?"
+    r")[\s:：`'\"(\[【《]*$",
+    re.IGNORECASE,
+)
+_DIRECT_DISPROOF_AFTER_CARD_RE = re.compile(
+    r"^[\s`'\"\)\]】》]*(?:"
+    r"(?:is|was|were|has\s+been|had\s+been)\s+"
+    r"(?:disproved|falsified|invalidated|refuted|superseded|narrowed)\b|"
+    r"(?:\(|\[)\s*(?:disproved|falsified|invalidated|refuted|superseded|narrowed|已证伪|证伪)\b|"
+    r"(?:已|被)?(?:证伪|推翻|失效|过时|不适用|收窄)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _has_direct_card_disproof_adjacency(clause: str, start: int, end: int) -> bool:
+    """Return `True` when a direct card-disproof verb immediately governs `clause[start:end]`."""
+    prefix = clause[max(0, start - 56) : start]
+    if _DIRECT_DISPROOF_BEFORE_CARD_RE.search(prefix):
+        return True
+    suffix = clause[end : min(len(clause), end + 40)]
+    return bool(_DIRECT_DISPROOF_AFTER_CARD_RE.search(suffix))
 
 
 def _canonical_knowledge_tail(normalized_path: str) -> str:
@@ -177,9 +205,11 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
     `knowledge_refs` submissions and cited card paths (with or without a leading `knowledge/`
     prefix, such as `quantum/<category>/<slug>.md`) in `causal_notes`, `branch_stop_reason`,
     `analysis_summary`, `probe_summary`, or `description` surface uniformly without modifying
-    SQLite rows on read. Explicit disproof tags in `knowledge_refs` apply on any status; prose
-    clause disproof inference runs strictly on `retired` nodes so promoted `mature` nodes that
-    mention falsification checks or prior failed variants never trigger false disproof flushes.
+    SQLite rows on read. Explicit disproof tags in `knowledge_refs` apply on any status. Prose
+    clause disproof inference runs broadly on `retired` nodes, while `mature` nodes match only a
+    direct verb-object disproof immediately adjacent to an explicit card path (no anaphoric
+    pronouns or generic failure cues) so promoted nodes that mention falsification checks or
+    prior failed variants never trigger false disproof flushes.
     """
     ordered: list[str] = []
     disproved_by_path: dict[str, bool] = {}
@@ -234,12 +264,13 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
         tok: next(iter(paths)) for tok, paths in token_to_paths.items() if len(paths) == 1
     }
 
-    allow_prose_disproof_for_status = item.status == "retired"
+    use_broad_prose_disproof = item.status == "retired"
+    use_direct_mature_disproof = item.status == "mature"
     for text_block, allow_prose_disproof in (
-        (item.causal_notes, allow_prose_disproof_for_status),
-        (item.branch_stop_reason or "", allow_prose_disproof_for_status),
-        (item.analysis_summary or "", allow_prose_disproof_for_status),
-        (item.probe_summary, allow_prose_disproof_for_status),
+        (item.causal_notes, True),
+        (item.branch_stop_reason or "", True),
+        (item.analysis_summary or "", True),
+        (item.probe_summary, True),
         (item.description, False),
     ):
         if not text_block:
@@ -248,41 +279,54 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
         for clause in _split_clauses_preserving_parens(norm_block):
             if not clause.strip():
                 continue
-            clause_disproved = allow_prose_disproof and bool(
-                _KNOWLEDGE_DISPROOF_CUE_RE.search(clause)
+            clause_disproved = (
+                allow_prose_disproof
+                and use_broad_prose_disproof
+                and bool(_KNOWLEDGE_DISPROOF_CUE_RE.search(clause))
             )
+            check_direct_adjacent = allow_prose_disproof and use_direct_mature_disproof
             matched_in_clause: set[str] = set()
             occupied_spans: list[tuple[int, int]] = []
             for match in _PROSE_KNOWLEDGE_PATH_RE.finditer(clause):
-                occupied_spans.append(match.span())
+                start, end = match.span()
+                occupied_spans.append((start, end))
+                direct_disproved = check_direct_adjacent and _has_direct_card_disproof_adjacency(
+                    clause, start, end
+                )
                 norm_path, explicit_disproved = normalize_knowledge_ref_entry(
                     match.group(0),
                     allow_bare_category=False,
                 )
                 norm_tail = _canonical_knowledge_tail(norm_path)
+                is_ref_disproved = explicit_disproved or clause_disproved or direct_disproved
                 if norm_tail not in canonical_by_tail and (
                     linked := unique_ref_suffixes.get(norm_tail)
                 ):
-                    record_ref(linked, explicit_disproved or clause_disproved)
+                    record_ref(linked, is_ref_disproved)
                     matched_in_clause.add(linked)
                     continue
-                if canonical := record_ref(norm_path, explicit_disproved or clause_disproved):
+                if canonical := record_ref(norm_path, is_ref_disproved):
                     matched_in_clause.add(canonical)
             for match in _PROSE_RELATIVE_CARD_PATH_RE.finditer(clause):
                 start, end = match.span()
                 if any(s <= start and end <= e for s, e in occupied_spans):
                     continue
                 occupied_spans.append((start, end))
+                direct_disproved = check_direct_adjacent and _has_direct_card_disproof_adjacency(
+                    clause, start, end
+                )
                 rel_body = match.group(0).removeprefix("../").lower()
                 if linked := unique_ref_suffixes.get(rel_body):
-                    record_ref(linked, clause_disproved)
+                    record_ref(linked, clause_disproved or direct_disproved)
                     matched_in_clause.add(linked)
                     continue
                 norm_path, explicit_disproved = normalize_knowledge_ref_entry(
                     match.group(0),
                     allow_bare_category=True,
                 )
-                if canonical := record_ref(norm_path, explicit_disproved or clause_disproved):
+                if canonical := record_ref(
+                    norm_path, explicit_disproved or clause_disproved or direct_disproved
+                ):
                     matched_in_clause.add(canonical)
             for match in _PROSE_BARE_CARD_PATH_RE.finditer(clause):
                 start, end = match.span()
@@ -290,8 +334,11 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
                     continue
                 raw_bare = match.group(0)
                 bare_low = raw_bare.lower()
+                direct_disproved = check_direct_adjacent and _has_direct_card_disproof_adjacency(
+                    clause, start, end
+                )
                 if linked := unique_ref_suffixes.get(bare_low):
-                    record_ref(linked, clause_disproved)
+                    record_ref(linked, clause_disproved or direct_disproved)
                     matched_in_clause.add(linked)
                     continue
                 bare_parts = bare_low.split("/")
@@ -312,7 +359,9 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
                     raw_bare,
                     allow_bare_category=True,
                 )
-                if canonical := record_ref(norm_path, explicit_disproved or clause_disproved):
+                if canonical := record_ref(
+                    norm_path, explicit_disproved or clause_disproved or direct_disproved
+                ):
                     matched_in_clause.add(canonical)
             if clause_disproved and unique_ref_tokens:
                 clause_low = clause.lower()

@@ -480,9 +480,20 @@ def _collect_all_role_transcripts(
                     rows.append(f"- {prefix}`{wg_name}/{ag_name}` (`0..N` trajectory): {span}")
 
             if omitted_count > 0 and selected:
-                archive_dir = Path(
-                    os.path.commonpath([files[-1].resolve().parent for _, files, _, _ in entries])
-                )
+                harnesses_root = (
+                    root_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
+                ).resolve()
+                archive_dir = harnesses_root
+                try:
+                    common_dir = Path(
+                        os.path.commonpath(
+                            [files[-1].resolve().parent for _, files, _, _ in entries]
+                        )
+                    )
+                    if common_dir.is_relative_to(harnesses_root):
+                        archive_dir = common_dir
+                except ValueError:
+                    archive_dir = harnesses_root
                 rows.append(
                     f"- {prefix}`{wg_name}`: `{omitted_count}` earlier rotated/archived member "
                     f"transcript(s) omitted; inspect `{archive_dir}` on demand."
