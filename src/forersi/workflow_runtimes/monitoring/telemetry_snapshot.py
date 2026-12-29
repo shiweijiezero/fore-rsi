@@ -31,7 +31,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
     discover_saved_members,
 )
 from forersi.agent_runtimes.usage.store import stat_sig
-from forersi.agent_runtimes.usage.summary import SessionUsageSummary, TokenUsage
+from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import read_session_workflow_record
 from forersi.utils.paths import read_json_object, safe_expanduser, write_private_text
@@ -805,13 +805,13 @@ def summarize_idle_eval_units(
     resolved = session_directory.expanduser().resolve()
     payload = states_payload if states_payload is not None else load_agent_states_payload(resolved)
     (
-        agent_states,
+        _,
         hardware_leases,
         ordered_queued,
         exp_res_units,
         free_exp_units,
-        last_hw_busy,
-        last_hw_busy_elapsed,
+        _,
+        _,
         _,
         _,
     ) = _parse_agent_states_fields(payload)
@@ -830,46 +830,38 @@ def summarize_idle_eval_units(
             and isinstance(units := er.get("units"), Mapping)
         ):
             exp_res_units = len(units)
-    light_ctx = SessionTelemetryContext(
-        session_dir=resolved,
-        pool=None,
-        items=tuple(items),
-        items_by_id={},
-        settled_candidates=(),
-        mature_candidates=(),
-        usage=SessionUsageSummary(),
-        eff_budget=spend_mod.EffectiveSessionBudgetSnapshot(
-            session_directory=resolved,
-            authoritative_session_directory=resolved,
-            is_coupled=False,
-            is_outer_session=False,
-            budgets=task_state.TaskBudgets(),
-            own_usage=SessionUsageSummary(),
-            combined_usage=SessionUsageSummary(),
-            effective_elapsed_seconds=0.0,
-        ),
-        spend_split=spend_mod.OversightSpendBreakdown(
-            outer_session_name=None,
-            outer_total_usage=TokenUsage(),
-            worker_usage=TokenUsage(),
-            oversight_usage=TokenUsage(),
-            oversight_by_role=(),
-            worker_share_pct=0.0,
-            oversight_share_pct=0.0,
-            share_basis="usd",
-        ),
-        agent_states=agent_states,
-        hardware_leases=tuple(hardware_leases),
-        ordered_queued_experiments=tuple(ordered_queued),
-        experiment_resource_units=exp_res_units,
-        free_experiment_units=free_exp_units,
-        last_hardware_busy_epoch=last_hw_busy,
-        last_hardware_busy_elapsed=last_hw_busy_elapsed,
+    leased_units = {
+        str(u).strip()
+        for row in hardware_leases
+        if isinstance(raw_u := row.get("units"), list)
+        for u in raw_u
+        if str(u).strip()
+    }
+    total_units = max(exp_res_units, len(leased_units))
+    free_units = (
+        min(total_units, free_exp_units)
+        if free_exp_units is not None and total_units > 0
+        else max(0, total_units - len(leased_units))
     )
-    q_snap = summarize_evaluation_queue_backlog(light_ctx)
-    if q_snap.non_deferred_queued_nodes > 0 or q_snap.total_units <= 0 or q_snap.free_units <= 0:
+    if total_units <= 0 or free_units <= 0:
         return (0, 0)
-    return (q_snap.free_units, q_snap.total_units)
+    queued_ids = {
+        it.exploration_id
+        for it in items
+        if it.exploration_id and it.status == "queued_for_experiment"
+    }
+    if queued_ids:
+        seen_qids: set[str] = set()
+        deferred_qids: set[str] = set()
+        for row in ordered_queued:
+            qid = str(row.get("item_id") or "").strip()
+            if qid and qid in queued_ids and qid not in seen_qids:
+                seen_qids.add(qid)
+                if bool(row.get("deferred")):
+                    deferred_qids.add(qid)
+        if any(qid not in deferred_qids for qid in queued_ids):
+            return (0, 0)
+    return (free_units, total_units)
 
 
 def summarize_evaluation_queue_backlog(
