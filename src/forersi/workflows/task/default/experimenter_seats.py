@@ -468,6 +468,11 @@ class ExperimenterSeatPool:
                         self.saved_agent_names.pop()
                     self.table.workflow.save_checkpoint()
                 self.table.workflow.publish_agent_states()
+                if (
+                    not self.table.deterministic.is_draining_for_shared_write
+                    and self.table.deterministic.has_pending_work()
+                ):
+                    self.table.notify_queue()
             return retired
 
     async def rotate_worker_agent_if_needed(

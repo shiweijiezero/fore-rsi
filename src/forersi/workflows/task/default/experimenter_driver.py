@@ -2624,6 +2624,11 @@ class ExperimentLeaseTable:
             agent.run_turn_started_monotonic = None
             self._release_untracked_turn_claims(agent)
             self.reports.requeue_unreported_runs_for_owner(agent.agent_name)
+            if (
+                not self.deterministic.is_draining_for_shared_write
+                and self.deterministic.has_pending_work()
+            ):
+                self.notify_queue()
 
     async def _run_authorized_shared_turn(
         self,

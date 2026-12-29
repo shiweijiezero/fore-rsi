@@ -554,6 +554,14 @@ class DeterministicEvalScheduler:
             self.readonly_manifest = None
             self.fault_reason = None
             self._consecutive_unknown_crashes = 0
+            for eid, lease in list(self.table.active_leases.items()):
+                if (
+                    lease.owner == AUTO_EVAL_AGENT_NAME
+                    and not lease.interrupted
+                    and not (lease.pid is not None and is_pid_alive(lease.pid))
+                ):
+                    self._wave_entries.pop(eid, None)
+                    self.table.release_item_lease(eid, requeue=True)
             if prior_manifest is not None:
                 await asyncio.to_thread(
                     unlock_shared_readonly_paths,
@@ -723,7 +731,11 @@ class DeterministicEvalScheduler:
 
             # Stage: off-lease parallel pre-check & invalid candidate bounce.
             surviving = await self._precheck_queued_candidates(contract, candidate_ids)
-            if self.fault_reason is not None or self.contract is None:
+            if (
+                self.fault_reason is not None
+                or self.contract is None
+                or self.is_draining_for_shared_write
+            ):
                 return
 
             # Stage: pack parallel unit groups with single-standby lookahead, wide anti-starvation,
@@ -1249,6 +1261,12 @@ class DeterministicEvalScheduler:
                     for eid, item, _, topo_key in need_precheck
                 )
             )
+            if (
+                self.contract is None
+                or self.fault_reason is not None
+                or self.is_draining_for_shared_write
+            ):
+                return []
             bounced_ids: set[str] = set()
             for (eid, _, fp, topo_key), outcome in zip(need_precheck, outcomes, strict=True):
                 if eid in bounced_ids:
@@ -1483,14 +1501,23 @@ class DeterministicEvalScheduler:
                 claimed_groups.append(unit_group)
 
         # Phase 2: run topology pre-checks, replan wave order, and spawn runners; if an earlier
-        # group's pre-check trips `fault_reason`, release all unstarted leases on remaining groups.
+        # group's pre-check trips `fault_reason` or a shared write begins draining, release all
+        # unstarted leases on remaining groups.
         for idx, unit_group in enumerate(claimed_groups):
-            if self.fault_reason is not None or self.contract is None:
+            if (
+                self.fault_reason is not None
+                or self.contract is None
+                or self.is_draining_for_shared_write
+            ):
                 for rem_group in claimed_groups[idx:]:
                     self._release_unstarted_group_leases(rem_group)
                 break
             await self._ensure_group_topology_prechecks(unit_group)
-            if self.fault_reason is not None or self.contract is None:
+            if (
+                self.fault_reason is not None
+                or self.contract is None
+                or self.is_draining_for_shared_write
+            ):
                 for rem_group in claimed_groups[idx:]:
                     self._release_unstarted_group_leases(rem_group)
                 break
@@ -1574,7 +1601,11 @@ class DeterministicEvalScheduler:
     async def _ensure_group_topology_prechecks(self, unit_group: tuple[str, ...]) -> None:
         """Populate per-group `(fingerprint, anchor_topology)` pre-checks when `precheck_command` reads topology."""
         contract = self.contract
-        if contract is None or not _precheck_uses_resident_topology(contract):
+        if (
+            contract is None
+            or self.is_draining_for_shared_write
+            or not _precheck_uses_resident_topology(contract)
+        ):
             return
         anchor_topo = (self._unit_group_effective_topology(unit_group) or "").strip()
         pinned = self._pinned_active_lease(unit_group)
@@ -1611,6 +1642,12 @@ class DeterministicEvalScheduler:
                 for eid, item, _ in targets
             )
         )
+        if (
+            self.contract is None
+            or self.fault_reason is not None
+            or self.is_draining_for_shared_write
+        ):
+            return
         bounced = False
         for (eid, _, fp), outcome in zip(targets, outcomes, strict=True):
             if outcome.is_infra_fault:
@@ -1850,6 +1887,10 @@ class DeterministicEvalScheduler:
 
                 contract = self.contract
                 if contract is None:
+                    if not self._group_has_live_reattach_pid(unit_group):
+                        self._release_wave_standby_leases(unit_group)
+                        self.workflow.save_checkpoint()
+                        self.workflow.publish_agent_states()
                     return
                 eid = active_lease.item_id
                 try:
@@ -1861,8 +1902,12 @@ class DeterministicEvalScheduler:
                 await self.await_ancestor_settlements(item)
                 contract = self.contract
                 if contract is None or self.fault_reason is not None:
-                    if self.fault_reason is not None:
+                    if not self._group_has_live_reattach_pid(unit_group):
                         self._release_wave_standby_leases(unit_group)
+                        self.workflow.save_checkpoint()
+                        self.workflow.publish_agent_states()
+                    elif self.fault_reason is not None:
+                        self._release_unstarted_group_leases(unit_group)
                     return
                 if self.is_draining_for_shared_write and not (
                     active_lease.pid is not None and is_pid_alive(active_lease.pid)
@@ -2227,9 +2272,12 @@ class DeterministicEvalScheduler:
             return False
         pop_active_lease_and_advance_standby(self.table, BASELINE_ID)
         self.table.queued_modes.pop(BASELINE_ID, None)
-        if self.fault_reason is not None:
+        if self.fault_reason is not None or self.is_draining_for_shared_write:
             self._release_wave_standby_leases(unit_group)
             self.workflow.save_checkpoint()
+            self.workflow.publish_agent_states()
+            if self.fault_reason is None:
+                self.workflow.explorers.wake_all()
             return False
         async with self.wave_dispatch_lock:
             await self._ensure_group_topology_prechecks(unit_group)
