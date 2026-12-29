@@ -3940,7 +3940,13 @@ class BaseAgent:
         )
 
     async def apply_pending_seat_account_switch(self) -> bool:
-        """Apply any deferred seat-account assignment in place while preserving conversation ID."""
+        """Apply a deferred seat-account switch strictly at a clean or new conversation boundary.
+
+        Switching accounts while carrying an existing substantive `conversation_id` forces the
+        new account to replay the full conversation prefix uncached (`cr=0`, wiping KV cache and
+        thought continuity). Only apply when no saved conversation exists yet or the existing
+        record has zero substantive work history.
+        """
         runtime = self.agent_runtime
         if (
             runtime.closed
@@ -3958,6 +3964,9 @@ class BaseAgent:
         )
         if not pending_pin and not runtime.has_pending_credential_reload():
             return False
+        had_substantive_work = await asyncio.to_thread(self.has_substantive_work_history)
+        if runtime.has_saved_conversation() and had_substantive_work:
+            return False
         await asyncio.to_thread(
             bind_member_session_oauth_lease,
             runtime.harness_name,
@@ -3967,7 +3976,6 @@ class BaseAgent:
             default_model=model,
             allow_idle_ignition=True,
         )
-        had_substantive_work = await asyncio.to_thread(self.has_substantive_work_history)
         purged_stub = False
         if not had_substantive_work:
             runtime.consume_missing_session_briefing_reason()

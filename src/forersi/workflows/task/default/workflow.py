@@ -266,7 +266,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 Path(p).resolve()
                 for cls in type(self).__mro__
                 if issubclass(cls, TaskDefaultWorkflow)
-                and cls.__module__.startswith("forersi.workflows.")
                 for p in getattr(cls, "prompts_dirs", ())
             )
         ) or (PROMPTS_DIR.resolve(),)
@@ -1440,10 +1439,37 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 return catalog
         return [r for _, r in ranked]
 
+    def launch_workflow_package_dir(self) -> Path | None:
+        """Return the resolved launch workflow directory when started from a directory workflow."""
+        if self.workflow_package_dir is not None:
+            resolved = Path(self.workflow_package_dir).expanduser().resolve()
+            if resolved.is_dir():
+                return resolved
+        if (local_dir := resolve_local_workflow_spec_dir(str(self.config.workflow_name))) is not None:
+            return local_dir.resolve()
+        record_file = self.runtime_directory / WorkflowConfig.SESSION_RECORD_NAME
+        if record_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                rec = json.loads(record_file.read_text(encoding="utf-8"))
+                if isinstance(rec, Mapping):
+                    raw_spec = str(rec.get("workflow_spec") or "").strip()
+                    if raw_spec:
+                        rebased = rebase_session_internal_path(raw_spec, self.session_directory)
+                        if (saved_dir := resolve_local_workflow_spec_dir(rebased)) is not None:
+                            return saved_dir.resolve()
+        return None
+
+    def host_workflow_spec_value(self) -> str:
+        """Return the canonical root workflow spec (`<dir>` for directory launches, else `workflow_name`)."""
+        launch_dir = self.launch_workflow_package_dir()
+        if launch_dir is not None and launch_dir.name != PORTABLE_WORKFLOW_DIR_NAME:
+            return str(launch_dir)
+        return str(self.config.workflow_name)
+
     def active_workflow_source(self) -> str:
         """Return active workflow spec or mounted overlay path governing newly created nodes."""
         overlay = self.dispatch_overlay(self.active_overlay)
-        return str(overlay.package_dir) if overlay is not None else str(self.config.workflow_name)
+        return str(overlay.package_dir) if overlay is not None else self.host_workflow_spec_value()
 
     def active_prompts_dirs(self) -> tuple[Path, ...]:
         """Return active prompt directories (overlay-first when mounted)."""
@@ -2506,8 +2532,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return
 
         saved_host_spec = str(payload.get("host_workflow_spec") or "").strip()
-        current_host_spec = str(self.config.workflow_name).strip()
-        launch_dir = resolve_local_workflow_spec_dir(current_host_spec)
+        current_host_spec = self.host_workflow_spec_value().strip()
+        launch_dir = self.launch_workflow_package_dir() or resolve_local_workflow_spec_dir(
+            current_host_spec
+        )
         saved_host_dir = (
             resolve_local_workflow_spec_dir(
                 rebase_session_internal_path(saved_host_spec, self.session_directory)
@@ -2586,7 +2614,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def restore_pinned_node_overlays(self) -> None:
         """Reconstruct `self.node_overlays` from `ExplorationItem.workflow_source` on resume."""
         current_source = self.active_workflow_source()
-        root_source = str(self.config.workflow_name)
+        root_source = self.host_workflow_spec_value()
+        root_sources = {root_source, str(self.config.workflow_name)}
         cached_by_dir: dict[Path, WorkflowOverlay] = {}
         for item in self.exploration_pool.list():
             eid = item.exploration_id
@@ -2595,7 +2624,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 continue
             if not src or src == current_source:
                 continue
-            if src == root_source:
+            if src in root_sources:
                 self.node_overlays[eid] = None
                 continue
             src_path = Path(rebase_session_internal_path(src, self.session_directory)).expanduser()
@@ -2688,12 +2717,18 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
                 self.pin_node_workflow(item.exploration_id)
 
-        previous_dir = (
-            self.active_overlay.package_dir
-            if self.active_overlay is not None
-            and self.active_overlay.package_dir != overlay.package_dir
-            else None
-        )
+        launch_dir = self.launch_workflow_package_dir()
+        host_spec = self.host_workflow_spec_value()
+        if self.active_overlay is not None:
+            previous_dir = (
+                self.active_overlay.package_dir
+                if self.active_overlay.package_dir != overlay.package_dir
+                else None
+            )
+        elif launch_dir is not None and launch_dir != overlay.package_dir:
+            previous_dir = launch_dir
+        else:
+            previous_dir = None
         if (
             self.active_overlay is not None
             and self.active_overlay.package_dir != overlay.package_dir
@@ -2708,7 +2743,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await asyncio.to_thread(
                 write_active_workflow_state,
                 self.session_directory,
-                host_workflow_spec=str(self.config.workflow_name),
+                host_workflow_spec=host_spec,
                 status="active",
                 workflow_dir=overlay.package_dir,
                 class_name=overlay.workflow_cls.__name__,
@@ -2740,11 +2775,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             await asyncio.to_thread(
                                 write_active_workflow_state,
                                 self.session_directory,
-                                host_workflow_spec=str(self.config.workflow_name),
+                                host_workflow_spec=self.host_workflow_spec_value(),
                                 status="rejected",
                                 workflow_dir=Path(raw_target).expanduser(),
                                 fallback_dir=(
-                                    self.active_overlay.package_dir if self.active_overlay else None
+                                    self.active_overlay.package_dir
+                                    if self.active_overlay is not None
+                                    else self.launch_workflow_package_dir()
                                 ),
                                 error=err_tb,
                                 switched_at_elapsed_seconds=self.task.elapsed_seconds,
@@ -2872,22 +2909,25 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     loop = asyncio.get_running_loop()
                     if self.overlay_resync_task is None or self.overlay_resync_task.done():
                         self.overlay_resync_task = loop.create_task(self.sync_live_overlay_team())
-            fallback_target = self.active_overlay.package_dir if self.active_overlay else None
+            fallback_target = (
+                self.active_overlay.package_dir
+                if self.active_overlay is not None
+                else self.launch_workflow_package_dir()
+            )
+            host_spec = self.host_workflow_spec_value()
             switched_at = round(self.task.elapsed_seconds, 3)
             with suppress(OSError):
                 append_workflow_transition_history(
                     self.session_directory,
                     action="rollback",
                     previous_workflow_spec=str(failed_overlay.package_dir),
-                    next_workflow_spec=(
-                        str(fallback_target) if fallback_target else str(self.config.workflow_name)
-                    ),
+                    next_workflow_spec=(str(fallback_target) if fallback_target else host_spec),
                     switched_at_elapsed_seconds=switched_at,
                 )
             if not self.storage_abandoned:
                 write_active_workflow_state(
                     self.session_directory,
-                    host_workflow_spec=str(self.config.workflow_name),
+                    host_workflow_spec=host_spec,
                     status="rolled_back",
                     workflow_dir=failed_overlay.package_dir,
                     class_name=failed_overlay.workflow_cls.__name__,
