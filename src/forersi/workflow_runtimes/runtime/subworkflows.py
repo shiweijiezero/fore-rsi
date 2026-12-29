@@ -43,7 +43,7 @@ from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_text
 from forersi.agent_runtimes.usage.pricing import estimate_call_cost, load_pricing_overrides
 from forersi.agent_runtimes.usage.summary import TokenUsage
 from forersi.config import ReasoningEffort, WorkflowConfig
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import remove_directory_tree, safe_expanduser, write_private_text
 from forersi.workflow_runtimes.types import RequiredText, WorkflowState
 
 if TYPE_CHECKING:
@@ -1107,12 +1107,14 @@ def materialize_subworkflow_task(task: str | Path, *, subworkflow_directory: Pat
         if not task_path.is_file():
             raise FileNotFoundError(f"Subworkflow task file does not exist: {task_path}")
         return task_path
-    maybe_path = Path(task).expanduser()
     is_existing_file = False
+    maybe_path: Path | None = None
     if "\n" not in task and len(task) <= 1024:
-        with suppress(OSError):
-            is_existing_file = maybe_path.is_file()
-    if is_existing_file:
+        maybe_path = safe_expanduser(task)
+        if maybe_path is not None:
+            with suppress(OSError):
+                is_existing_file = maybe_path.is_file()
+    if is_existing_file and maybe_path is not None:
         return maybe_path.resolve()
     task_text = task.strip()
     if not task_text:

@@ -33,6 +33,7 @@ __all__ = [
     "remove_directory_tree",
     "replace_path",
     "resolve_project_path",
+    "safe_expanduser",
     "stage_runtime_asset",
     "try_lock_file_nonblocking",
     "unlink_link_or_junction",
@@ -43,6 +44,28 @@ __all__ = [
 
 WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
 WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
+
+
+def safe_expanduser(path: str | Path) -> Path | None:
+    """Expand a leading `~` / `~user` home prefix without crashing on non-home tilde tokens.
+
+    Returns `None` for empty/whitespace strings, embedded NUL bytes, or unresolvable tilde
+    tokens such as prose quantities (`~50`, `~8GB`, `~30s`) where Python's `Path.expanduser()`
+    raises `RuntimeError` (or `OSError` / `ValueError`). Valid `~/...`, existing `~user/...`,
+    absolute, and relative paths return the same `Path` as `Path(path).expanduser()`.
+    """
+    if isinstance(path, str):
+        if not path.strip() or "\x00" in path:
+            return None
+        candidate = Path(path)
+    else:
+        if "\x00" in str(path):
+            return None
+        candidate = path
+    try:
+        return candidate.expanduser()
+    except (RuntimeError, OSError, ValueError):
+        return None
 
 
 def resolve_project_path(path: Path, *, anchor_to_cwd: bool = False) -> Path:

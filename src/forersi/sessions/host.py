@@ -39,7 +39,7 @@ from forersi.sessions.manager import (
     unbind_session_storage,
 )
 from forersi.sessions.portability import rebase_relocated_session_directory
-from forersi.utils.paths import resolve_project_path, write_private_text
+from forersi.utils.paths import resolve_project_path, safe_expanduser, write_private_text
 from forersi.utils.process import process_create_time, terminate_local_pid_tree
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
@@ -130,8 +130,9 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
                     config.workflow.workflow_name
                 )
                 config.workflow.references = tuple(
-                    str(Path(reference).expanduser().resolve())
-                    if Path(reference).expanduser().is_dir()
+                    str(expanded_ref.resolve())
+                    if (expanded_ref := safe_expanduser(reference)) is not None
+                    and expanded_ref.is_dir()
                     else reference
                     for reference in config.workflow.references
                 )

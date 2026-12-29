@@ -193,12 +193,19 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
     if config.ssh is None and config.session is not None:
         # Lazy import to keep `--help`/`--version` CLI startup lightweight.
         from forersi.sessions.location import is_valid_terminal_session_name
+        from forersi.utils.paths import safe_expanduser
 
         cleaned_session = config.session.strip()
         if not cleaned_session:
             print("forersi: --session cannot be empty.", file=sys.stderr)
             raise SystemExit(2)
-        expanded_session = Path(cleaned_session).expanduser()
+        expanded_session = safe_expanduser(cleaned_session)
+        if expanded_session is None:
+            print(
+                f"forersi: Invalid --session path: {config.session!r}.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
         leaf_session_name = expanded_session.resolve().name
         if not leaf_session_name:
             print(
@@ -237,7 +244,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         # Lazy imports to keep CLI startup fast when `--reference` is not supplied.
         from forersi.sessions.manager import read_session_bindings
         from forersi.sessions.portability import inspect_cli_session_target
-        from forersi.utils.paths import resolve_project_path
+        from forersi.utils.paths import resolve_project_path, safe_expanduser
         from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
             builtin_task_name_for_path,
         )
@@ -264,7 +271,8 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                 raise SystemExit(2) from None
         for reference_name in config.workflow.references:
             cleaned_reference = reference_name.strip()
-            if not cleaned_reference or not Path(cleaned_reference).expanduser().resolve().name:
+            expanded_ref = safe_expanduser(cleaned_reference) if cleaned_reference else None
+            if expanded_ref is None or not expanded_ref.resolve().name:
                 print(
                     f"forersi: Invalid --reference session target {reference_name!r}.",
                     file=sys.stderr,

@@ -25,7 +25,7 @@ from typing import Any, Literal
 
 from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_executable
 from forersi.config import user_state_dir
-from forersi.utils.paths import read_json_object
+from forersi.utils.paths import read_json_object, safe_expanduser
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 __all__ = [
@@ -232,10 +232,11 @@ def default_harness_config_dir(harness_key: str, *, home: Path | None = None) ->
     """Return the baseline host configuration directory for `harness_key` without profile overrides."""
     normalized = normalize_budget_harness_key(harness_key)
     resolved_home = resolve_host_home(home)
-    if (env_var := HARNESS_DIR_ENV_VAR.get(normalized)) is not None and (
-        env_value := os.environ.get(env_var, "").strip()
+    if (
+        (env_var := HARNESS_DIR_ENV_VAR.get(normalized)) is not None
+        and (env_value := os.environ.get(env_var, "").strip())
+        and (env_path := safe_expanduser(env_value)) is not None
     ):
-        env_path = Path(env_value).expanduser()
         with suppress(OSError):
             resolved_env = env_path.resolve()
             profiles_root = (state_root_for_home(home) / "account_profiles").resolve()

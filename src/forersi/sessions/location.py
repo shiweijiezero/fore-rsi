@@ -25,6 +25,7 @@ from forersi.utils.paths import (
     read_json_object,
     read_jsonl_objects,
     remove_directory_tree,
+    safe_expanduser,
     write_private_text,
 )
 
@@ -169,8 +170,8 @@ def is_directory_usable_for_cache(candidate: Path | str) -> bool:
     if not raw_value or is_foreign_os_path(raw_value):
         return False
     try:
-        expanded = Path(raw_value).expanduser()
-        if not expanded.is_absolute():
+        expanded = safe_expanduser(raw_value)
+        if expanded is None or not expanded.is_absolute():
             return False
         if expanded.is_dir():
             return os.access(expanded, os.W_OK)
@@ -312,7 +313,9 @@ def resolve_local_workflow_spec_dir(workflow_spec: str) -> Path | None:
     if not raw_value:
         return None
     path_portion, _ = split_workflow_spec_class_suffix(raw_value)
-    candidate_path = Path(path_portion).expanduser()
+    candidate_path = safe_expanduser(path_portion)
+    if candidate_path is None:
+        return None
     if candidate_path.is_file() and candidate_path.name == "workflow.py":
         return candidate_path.parent.resolve()
     if candidate_path.is_dir() and (candidate_path / "workflow.py").is_file():
@@ -919,7 +922,9 @@ def detect_unmarked_harness_relocation(runtime_dir: Path, session_root: Path) ->
                         continue
                     if is_foreign_os_path(raw_link):
                         return True
-                    link_path = Path(raw_link).expanduser()
+                    link_path = safe_expanduser(raw_link)
+                    if link_path is None:
+                        continue
                     if link_path.is_symlink():
                         resolved_target = link_path.resolve()
                         normalized_target = str(resolved_target).replace("\\", "/")
@@ -1224,8 +1229,10 @@ def resolve_sibling_or_subworkflow_session_dir(
             return mirror_sibling
 
     if not is_foreign_os_path(cleaned):
-        candidate = Path(cleaned).expanduser()
-        if candidate.is_absolute() or len(candidate.parts) > 1 or "/" in normalized:
+        candidate = safe_expanduser(cleaned)
+        if candidate is not None and (
+            candidate.is_absolute() or len(candidate.parts) > 1 or "/" in normalized
+        ):
             with suppress(OSError):
                 resolved_candidate = candidate.resolve()
                 if resolved_candidate.is_dir():

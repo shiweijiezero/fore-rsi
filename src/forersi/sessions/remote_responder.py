@@ -1054,8 +1054,12 @@ def discover_remote_managed_inner_directories(session_directory: Path) -> list[t
     seen_names: set[str] = set()
     for raw_ref in refs:
         leaf = raw_ref.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
-        cand = Path(raw_ref).expanduser()
-        candidates = (cand, output_root / leaf) if cand.is_absolute() else (output_root / leaf,)
+        cand = _safe_expanduser(raw_ref)
+        candidates = (
+            (cand, output_root / leaf)
+            if cand is not None and cand.is_absolute()
+            else (output_root / leaf,)
+        )
         for cpath in candidates:
             with suppress(OSError):
                 resolved = cpath.resolve()
@@ -1503,8 +1507,8 @@ def collect_external_agy_and_claude_entries(
             claude_profile_roots.append(cand_active_claude)
     env_claude_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
     if env_claude_dir and not _is_foreign_os_path(env_claude_dir):
-        cand_env_claude = Path(env_claude_dir).expanduser()
-        if cand_env_claude.is_dir() and cand_env_claude not in claude_profile_roots:
+        cand_env_claude = _safe_expanduser(env_claude_dir)
+        if cand_env_claude is not None and cand_env_claude.is_dir() and cand_env_claude not in claude_profile_roots:
             claude_profile_roots.append(cand_env_claude)
     default_claude_dir = Path.home() / ".claude"
     if default_claude_dir.is_dir() and default_claude_dir not in claude_profile_roots:
@@ -1634,7 +1638,9 @@ def collect_external_agy_and_claude_entries(
                 for idx, link_str in enumerate(all_links):
                     if not link_str or _is_foreign_os_path(link_str):
                         continue
-                    link_cand = Path(link_str).expanduser()
+                    link_cand = _safe_expanduser(link_str)
+                    if link_cand is None:
+                        continue
                     if link_cand not in candidate_paths:
                         candidate_paths.append(link_cand)
                     if idx == 0:
@@ -1644,8 +1650,12 @@ def collect_external_agy_and_claude_entries(
                 if not bound_link_present:
                     raw_profile = str(parsed.get("native_profile") or "").strip()
                     search_profiles: list[Path] = []
-                    if raw_profile and not _is_foreign_os_path(raw_profile):
-                        search_profiles.append(Path(raw_profile).expanduser())
+                    if (
+                        raw_profile
+                        and not _is_foreign_os_path(raw_profile)
+                        and (prof_cand := _safe_expanduser(raw_profile)) is not None
+                    ):
+                        search_profiles.append(prof_cand)
                     for fb_prof in claude_profile_roots:
                         if fb_prof not in search_profiles:
                             search_profiles.append(fb_prof)
@@ -2530,6 +2540,22 @@ def remote_path_is_inside(candidate: Path, root: Path) -> bool:
         return False
 
 
+def _safe_expanduser(path: str | Path) -> Path | None:
+    """Expand `~` / `~user` without raising `RuntimeError` on non-home tilde strings."""
+    if isinstance(path, str):
+        if not path.strip() or "\x00" in path:
+            return None
+        candidate = Path(path)
+    else:
+        if "\x00" in str(path):
+            return None
+        candidate = path
+    try:
+        return candidate.expanduser()
+    except (RuntimeError, OSError, ValueError):
+        return None
+
+
 def _is_foreign_os_path(raw_path: str) -> bool:
     """Return whether `raw_path` uses another OS family's path syntax."""
     if os.name != "nt":
@@ -2578,8 +2604,8 @@ def remote_is_usable_cache_dir(raw_cache: str) -> bool:
     cleaned = raw_cache.strip()
     if not cleaned or _is_foreign_os_path(cleaned):
         return False
-    candidate = Path(cleaned).expanduser()
-    if not candidate.is_absolute():
+    candidate = _safe_expanduser(cleaned)
+    if candidate is None or not candidate.is_absolute():
         return False
     probe = candidate
     while not probe.exists():
