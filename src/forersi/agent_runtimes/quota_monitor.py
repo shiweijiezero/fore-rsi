@@ -63,6 +63,7 @@ from forersi.agent_runtimes.account_profiles.provisioning import (
 )
 from forersi.agent_runtimes.account_profiles.quota_state import CODEX_SPARK_TIER_TOKENS
 from forersi.agent_runtimes.account_profiles.session_keys import (
+    HOST_OCCUPANCY_STALE_SECONDS,
     read_cached_private_json,
     session_harness_dir,
 )
@@ -1142,7 +1143,7 @@ def _active_leased_profile_ids_for_session(
             and math.isfinite(float(raw_ts))
             and float(raw_ts) > 0.0
         ]
-        if not ts_candidates or (base_now - max(ts_candidates)) > 3600.0:
+        if not ts_candidates or (base_now - max(ts_candidates)) > HOST_OCCUPANCY_STALE_SECONDS:
             continue
         active_ids.add(pid)
     return active_ids

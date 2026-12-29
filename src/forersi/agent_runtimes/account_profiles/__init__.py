@@ -124,6 +124,7 @@ from .quota_state import (
 )
 from .session_keys import (
     API_KEY_PROBE_CACHE_FILENAME,
+    HOST_OCCUPANCY_STALE_SECONDS,
     SESSION_API_KEYS_FILENAME,
     SESSION_SINGLE_API_KEY_FILENAME,
     DisabledKeyRecord,
@@ -158,7 +159,6 @@ from .session_keys import (
 if TYPE_CHECKING:
     from .oauth_pool import (
         HOST_ACTIVE_OCCUPANCY_FILENAME,
-        HOST_OCCUPANCY_STALE_SECONDS,
         SESSION_OAUTH_PROFILES_FILENAME,
         CliAccountProfileSpec,
         SeatProfileLease,
@@ -225,7 +225,6 @@ if TYPE_CHECKING:
 
 _LAZY_SESSION_POOL_EXPORTS: dict[str, str] = {
     "HOST_ACTIVE_OCCUPANCY_FILENAME": "forersi.agent_runtimes.account_profiles.oauth_pool:HOST_ACTIVE_OCCUPANCY_FILENAME",
-    "HOST_OCCUPANCY_STALE_SECONDS": "forersi.agent_runtimes.account_profiles.oauth_pool:HOST_OCCUPANCY_STALE_SECONDS",
     "SESSION_OAUTH_PROFILES_FILENAME": "forersi.agent_runtimes.account_profiles.oauth_pool:SESSION_OAUTH_PROFILES_FILENAME",
     "CliAccountProfileSpec": "forersi.agent_runtimes.account_profiles.oauth_pool:CliAccountProfileSpec",
     "SeatProfileLease": "forersi.agent_runtimes.account_profiles.oauth_pool:SeatProfileLease",

@@ -32,7 +32,9 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.handoffs.briefing import (
+    PendingSeatLeaseRelease,
     archive_unspawned_member_retirement,
+    schedule_pending_seat_leases_release,
     utf8_clip,
 )
 from forersi.workflow_runtimes.handoffs.roster import reconcile_checkpoint_seat_rosters
@@ -577,6 +579,7 @@ def reconcile_restored_workgroup_seats(workflow: LeadCheckerPoolWorkflow[Any]) -
         for wg_name, ag_name in active_pairs
         if wg_name != workflow.config.GLOBAL_WORKGROUP_NAME
     }
+    pending_oauth_releases: list[PendingSeatLeaseRelease] = []
     for wg_name, ag_name in retired_pairs:
         if wg_name == workflow.config.GLOBAL_WORKGROUP_NAME:
             continue
@@ -590,6 +593,7 @@ def reconcile_restored_workgroup_seats(workflow: LeadCheckerPoolWorkflow[Any]) -
                 group,
                 ag_name,
                 release_oauth_lease=(retired_base_seat not in active_base_seats),
+                pending_oauth_releases=pending_oauth_releases,
             )
         if (
             workflow.checkpoint.workgroup_members
@@ -605,6 +609,7 @@ def reconcile_restored_workgroup_seats(workflow: LeadCheckerPoolWorkflow[Any]) -
             and workflow.checkpoint.checker_name == ag_name
         ):
             workflow.checkpoint.checker_name = None
+    schedule_pending_seat_leases_release(workflow.session_directory, pending_oauth_releases)
 
     grouped_active: dict[str, list[str]] = {}
     for wg_name, ag_name in active_pairs:

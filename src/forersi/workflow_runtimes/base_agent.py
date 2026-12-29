@@ -40,7 +40,6 @@ from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     bind_member_session_oauth_lease,
     has_pending_seat_assignment_switch,
-    normalize_member_base_seat,
     release_session_seat_lease,
     touch_session_seat_lease,
 )
@@ -2475,7 +2474,12 @@ class BaseAgent:
         finally:
             self._entry_handoff_in_flight = False
 
-    async def close(self, *, retire: bool = True) -> None:
+    async def close(
+        self,
+        *,
+        retire: bool = True,
+        release_oauth_lease: bool = True,
+    ) -> None:
         """Retire, yield, or pause the agent, close its native runtime, and release its scheduler slot."""
         self.step_tool_calls = None
         fast = self.base_workflow.shutting_down
@@ -2503,7 +2507,7 @@ class BaseAgent:
         )
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(self.agent_scheduler.release, self)
-            if retire and not pausing:
+            if retire and release_oauth_lease and not pausing:
                 cleanup.push_async_callback(self._release_retired_oauth_seat_lease)
             cleanup.callback(self.collect_undelivered_messages)
             cleanup.push_async_callback(
@@ -2548,23 +2552,8 @@ class BaseAgent:
         harness = normalize_budget_harness_key(self.agent_runtime.harness_name)
         if harness not in ISOLATED_PROFILE_HARNESSES:
             return
-        _, _, _, target_base_seat = normalize_member_base_seat(
-            self.workgroup.workgroup_name,
-            self.agent_name,
-        )
-        has_live_same_seat_peer = any(
-            peer is not self
-            and not peer.agent_runtime.closed
-            and not peer.state.is_terminal
-            and normalize_budget_harness_key(peer.agent_runtime.harness_name) == harness
-            and normalize_member_base_seat(
-                self.workgroup.workgroup_name,
-                peer.agent_name,
-            )[3]
-            == target_base_seat
-            for peer in tuple(self.workgroup.agents.values())
-        )
-        if has_live_same_seat_peer:
+        live_harnesses, _ = self.workgroup.same_seat_peer_state(self.agent_name, exclude=self)
+        if harness in live_harnesses:
             return
         with suppress(OSError, TimeoutError, ValueError):
             await asyncio.to_thread(

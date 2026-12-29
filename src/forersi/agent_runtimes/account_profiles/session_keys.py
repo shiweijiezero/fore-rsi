@@ -58,6 +58,7 @@ from .provisioning import (
 
 __all__ = [
     "API_KEY_PROBE_CACHE_FILENAME",
+    "HOST_OCCUPANCY_STALE_SECONDS",
     "SESSION_API_KEYS_FILENAME",
     "SESSION_SINGLE_API_KEY_FILENAME",
     "DisabledKeyRecord",
@@ -94,6 +95,7 @@ type SessionAuthMode = Literal["default", "oauth", "api_key"]
 SESSION_API_KEYS_FILENAME = "api_keys.json"
 SESSION_SINGLE_API_KEY_FILENAME = "api_key"
 API_KEY_PROBE_CACHE_FILENAME = "api_key_probes.json"
+HOST_OCCUPANCY_STALE_SECONDS = 3600.0
 
 _HARNESS_RUNTIME_SUBDIR: dict[str, str] = {
     "antigravity": "agy",

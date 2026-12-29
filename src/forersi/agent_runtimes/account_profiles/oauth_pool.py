@@ -63,6 +63,7 @@ from .provisioning import (
 )
 from .quota_state import harness_model_matches_quota_key
 from .session_keys import (
+    HOST_OCCUPANCY_STALE_SECONDS,
     SESSION_API_KEYS_FILENAME,
     SESSION_SINGLE_API_KEY_FILENAME,
     candidate_session_harness_dirs,
@@ -109,7 +110,6 @@ __all__ = [
 
 SESSION_OAUTH_PROFILES_FILENAME = "oauth_profiles.json"
 HOST_ACTIVE_OCCUPANCY_FILENAME = "active_occupancy.json"
-HOST_OCCUPANCY_STALE_SECONDS = 3600.0
 _HOST_OCCUPANCY_HEARTBEAT_INTERVAL_SECONDS = 120.0
 _HOST_OCCUPANCY_FRESHNESS_BUCKET_SECONDS = 600.0
 _LIGHT_CONTROL_SEAT_WEIGHT = 0.15
