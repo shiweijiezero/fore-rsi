@@ -191,16 +191,38 @@ async def run_headless_cli(
                 if not stopped_early:
                     timed_out = True
             await terminate_ephemeral_tree(process, job)
-            out_bytes, err_bytes = await asyncio.gather(out_task, err_task)
-            await process.wait()
+            try:
+                async with asyncio.timeout(HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS):
+                    out_bytes, err_bytes = await asyncio.gather(out_task, err_task)
+            except TimeoutError:
+                for reader in (out_task, err_task):
+                    if not reader.done():
+                        reader.cancel()
+                gathered = await asyncio.gather(out_task, err_task, return_exceptions=True)
+                out_bytes = gathered[0] if isinstance(gathered[0], bytes) else b""
+                err_bytes = gathered[1] if isinstance(gathered[1], bytes) else b""
+            with suppress(TimeoutError, OSError):
+                await asyncio.wait_for(
+                    process.wait(),
+                    timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                )
         except BaseException:
-            await terminate_ephemeral_tree(process, job)
-            for reader in (out_task, err_task):
-                if not reader.done():
-                    reader.cancel()
-            await asyncio.gather(out_task, err_task, return_exceptions=True)
-            with suppress(BaseException):
-                await process.wait()
+            try:
+                await terminate_ephemeral_tree(process, job)
+            finally:
+                for reader in (out_task, err_task):
+                    if not reader.done():
+                        reader.cancel()
+                with suppress(BaseException):
+                    await asyncio.wait_for(
+                        asyncio.gather(out_task, err_task, return_exceptions=True),
+                        timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                    )
+                with suppress(BaseException):
+                    await asyncio.wait_for(
+                        process.wait(),
+                        timeout=HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS,
+                    )
             raise
     return (
         out_bytes.decode("utf-8", errors="replace"),

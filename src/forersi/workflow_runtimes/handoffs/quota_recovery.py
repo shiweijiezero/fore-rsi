@@ -595,28 +595,31 @@ def should_recover_unexpected_host_death(
     # Break import cycle with workflow_runtimes.runtime.workflow_runner.
     from forersi.workflow_runtimes.runtime.workflow_runner import WorkflowRunner
 
-    if not effective_quota_auto_resume_enabled(session_directory):
-        return False
-    if WorkflowRunner.stop_request_path(session_directory).is_file():
-        return False
-    if (session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{expected_pid}").is_file():
-        return False
-    if read_task_stop(session_directory) is not None:
-        return False
-    raw_record = read_session_workflow_record(session_directory)
-    if raw_record is None or raw_record.get("remote_ssh_target"):
-        return False
-    if str(raw_record.get("state") or "") != WorkflowState.RUNNING.value:
-        return False
-    if raw_record.get("pid") != expected_pid:
-        return False
-    saved_created = raw_record.get("process_created_at")
-    if (
-        not isinstance(saved_created, int | float)
-        or abs(float(saved_created) - expected_created_at) > 1.0
-    ):
-        return False
-    if WorkflowRunner.matching_workflow_process(expected_pid, expected_created_at) is not None:
+    def _host_death_recovery_still_eligible() -> bool:
+        if not effective_quota_auto_resume_enabled(session_directory):
+            return False
+        if WorkflowRunner.stop_request_path(session_directory).is_file():
+            return False
+        if (session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{expected_pid}").is_file():
+            return False
+        if read_task_stop(session_directory) is not None:
+            return False
+        raw_record = read_session_workflow_record(session_directory)
+        if raw_record is None or raw_record.get("remote_ssh_target"):
+            return False
+        if str(raw_record.get("state") or "") != WorkflowState.RUNNING.value:
+            return False
+        if raw_record.get("pid") != expected_pid:
+            return False
+        saved_created = raw_record.get("process_created_at")
+        if (
+            not isinstance(saved_created, int | float)
+            or abs(float(saved_created) - expected_created_at) > 1.0
+        ):
+            return False
+        return WorkflowRunner.matching_workflow_process(expected_pid, expected_created_at) is None
+
+    if not _host_death_recovery_still_eligible():
         return False
 
     progress_signature = session_crash_progress_signature(session_directory)
@@ -671,6 +674,10 @@ def should_recover_unexpected_host_death(
         remaining_backoff = required_backoff - max(0.0, now_epoch - last_recovery_epoch)
         if remaining_backoff > 0.0:
             time.sleep(remaining_backoff)
+            # Re-verify stop/live-host guards after sleeping so manual stop or resume during the
+            # backoff window is never raced by a stale guardian recovery.
+            if not _host_death_recovery_still_eligible():
+                return False
             now_epoch = time.time()
 
     try:
