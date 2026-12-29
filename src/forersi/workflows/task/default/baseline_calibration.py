@@ -31,7 +31,9 @@ from forersi.reporting import (
 )
 from forersi.workflow_runtimes.evaluation.ladder import (
     AUTO_EVAL_AGENT_NAME,
+    PRIVATE_EVAL_SUBDIR,
     DeterministicEvalContract,
+    private_eval_directory_for_item,
 )
 from forersi.workflow_runtimes.evaluation.metrics import format_recorded_measurement_comparisons
 from forersi.workflow_runtimes.evaluation.report import (
@@ -324,6 +326,15 @@ async def auto_calibrate_baseline_screen_on_leased_units(
         if (cal_src := calib_dir / _ARTIFACTS_DIR_NAME).is_dir():
             await asyncio.to_thread(shutil.rmtree, cal_dst, True)
             await asyncio.to_thread(shutil.copytree, cal_src, cal_dst)
+        if (cal_priv_src := calib_dir / PRIVATE_EVAL_SUBDIR).is_dir() and any(
+            cal_priv_src.iterdir()
+        ):
+            priv_dst = (
+                private_eval_directory_for_item(workflow.session_directory, BASELINE_ID)
+                / rel_cal_dir
+            )
+            await asyncio.to_thread(shutil.rmtree, priv_dst, True)
+            await asyncio.to_thread(shutil.copytree, cal_priv_src, priv_dst)
 
         extra_rows: list[ExperimentMetricResult] = []
         for row in screen_sub.measurements:

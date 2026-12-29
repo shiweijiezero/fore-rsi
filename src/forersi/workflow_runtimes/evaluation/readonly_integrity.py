@@ -42,7 +42,10 @@ from pathlib import Path, PurePosixPath
 from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.utils.paths import safe_expanduser
-from forersi.workflow_runtimes.evaluation.ladder import DeterministicEvalContract
+from forersi.workflow_runtimes.evaluation.ladder import (
+    PRIVATE_EVAL_SUBDIR,
+    DeterministicEvalContract,
+)
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 __all__ = [
@@ -749,12 +752,14 @@ def _expand_contract_session_tokens(
 
 
 def _is_sealable_session_path(target: Path, *, session_root: Path, shared_root: Path) -> bool:
-    """Return `True` when `target` is inside `shared/` or a non-mutable top-level `<session>/` file."""
+    """Return `True` for `shared/`, `runtime/private_eval/splits/`, or non-mutable `<session>/` files."""
     if target == shared_root or target.is_relative_to(shared_root):
         return True
     if not target.is_relative_to(session_root) or target == session_root:
         return False
     rel_parts = target.relative_to(session_root).parts
+    if len(rel_parts) >= 3 and rel_parts[:3] == ("runtime", PRIVATE_EVAL_SUBDIR, "splits"):
+        return True
     return bool(rel_parts and rel_parts[0] not in _MUTABLE_SESSION_TOP_DIRS)
 
 
