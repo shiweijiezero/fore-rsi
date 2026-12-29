@@ -332,7 +332,11 @@ class CodexAgentRuntime(AgentRuntime):
             command = [str(executable), "login", *(["--device-auth"] if choice == 1 else [])]
             return_code = await run_interactive_login(command, environment=environment)
         target_home = Path(environment["CODEX_HOME"]) if "CODEX_HOME" in environment else None
-        return return_code == 0 and await cls.is_authenticated(executable, codex_home=target_home)
+        return return_code == 0 and await cls.is_authenticated(
+            executable,
+            codex_home=target_home,
+            ignore_ambient_api_key=(choice != 2),
+        )
 
     # -------------------------------------------------------------------------
     # Core member lifecycle (thread open, dispatch, app-server teardown)

@@ -1050,6 +1050,7 @@ async def _retire_faulted_checker_member(
                 workgroup,
                 prior_name,
                 explicit_files=checker.agent_runtime.conversation_files() or None,
+                release_oauth_lease=False,
             )
         discovered = await asyncio.to_thread(discover_saved_members, workflow.session_directory)
         historical_wg_names = tuple(

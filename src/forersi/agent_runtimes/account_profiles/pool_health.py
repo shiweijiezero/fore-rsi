@@ -1152,6 +1152,7 @@ def _collect_scope_raw_seat_records(
     scope_dir: Path,
     pool: SessionOAuthPoolSnapshot | None = None,
     live_members_override: tuple[Path, Sequence[Mapping[str, object]]] | None = None,
+    now: float | None = None,
 ) -> tuple[dict[str, dict[str, object]], list[str], bool, str, str]:
     """Single-owner scan of `workflow.json`, `agent_states.json`, `revision_<N>.json`, and `pool`."""
     wf_record = (
@@ -1394,7 +1395,7 @@ def _collect_scope_raw_seat_records(
         active_models.append(default_model)
 
     if pool is not None:
-        now_ts = time.time()
+        now_ts = time.time() if now is None else now
         lease_keys = (
             (
                 seat_key
@@ -1460,6 +1461,7 @@ def _discover_single_scope_seat_bindings(
         normalized,
         scope_dir=scope_dir,
         pool=pool,
+        now=now,
     )
     ordered_keys = sorted(
         seat_records,

@@ -1774,6 +1774,12 @@ async def query_account_windows(
                         [],
                         codex_home=str(codex_home),
                         cwd=Path(isolated_cwd),
+                        env_overrides=dict.fromkeys(
+                            (
+                                *HARNESS_AMBIENT_API_KEYS["codex"],
+                                *HARNESS_AMBIENT_OAUTH_GATEWAY_VARS["codex"],
+                            )
+                        ),
                     )
                     return parse_account_windows(
                         harness, await server.request("account/rateLimits/read", {})

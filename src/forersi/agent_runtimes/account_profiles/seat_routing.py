@@ -385,6 +385,16 @@ def select_ephemeral_session_oauth_profile(
 # -------------------------------------------------------------------------
 
 
+def _uses_single_profile_ephemeral_occupancy(pool: SessionOAuthPoolSnapshot) -> bool:
+    """Return `True` when a 1-profile session tracks seat occupancy solely in `active_occupancy.json`."""
+    return (
+        len(pool.enabled_profiles) == 1
+        and not pool.restrict_profiles
+        and not pool.assignments
+        and not pool.seat_leases
+    )
+
+
 def bind_member_session_oauth_lease(
     harness_key: str,
     workflow_directory: Path | None,
@@ -432,12 +442,7 @@ def bind_member_session_oauth_lease(
 
     chosen_profile = assessed.profile
     chosen_id = chosen_profile.profile_id
-    if (
-        len(pool.enabled_profiles) == 1
-        and not pool.restrict_profiles
-        and not pool.assignments
-        and not pool.seat_leases
-    ):
+    if _uses_single_profile_ephemeral_occupancy(pool):
         sync_session_host_occupancy(
             normalized,
             workflow_directory,
@@ -459,6 +464,7 @@ def bind_member_session_oauth_lease(
             base_full_seat,
             _build_new_seat_lease(assessed, model=default_model, now=base_now),
             home=home,
+            now=base_now,
         )
     else:
         prior_activity_ts = seat_lease_activity_timestamp(existing_lease)
@@ -481,7 +487,12 @@ def bind_member_session_oauth_lease(
         )
         if updated_existing != existing_lease:
             persist_seat_lease(
-                normalized, workflow_directory, base_full_seat, updated_existing, home=home
+                normalized,
+                workflow_directory,
+                base_full_seat,
+                updated_existing,
+                home=home,
+                now=base_now,
             )
         else:
             sync_session_host_occupancy(
@@ -516,29 +527,28 @@ def reconcile_seat_oauth_lease_after_turn(
         home=home,
         now=base_now,
     )
-    if pool is None or workflow_directory is None:
+    if pool is None or workflow_directory is None or not pool.enabled_profiles:
         return None
-    if len(pool.enabled_profiles) < 2:
-        if len(pool.enabled_profiles) == 1:
-            only_profile = pool.enabled_profiles[0]
-            if only_profile.profile_id == profile_id:
-                _, _, _, single_seat = normalize_member_base_seat(workgroup_name, agent_name)
-                sync_session_host_occupancy(
-                    normalized,
-                    workflow_directory,
-                    {
-                        single_seat: SeatProfileLease(
-                            profile_id=profile_id,
-                            model_key=normalize_quota_model_key(model),
-                            pinned_at=base_now,
-                            fingerprint=only_profile.fingerprint,
-                            last_turn_at=base_now,
-                        )
-                    },
-                    merge_existing_seats=True,
-                    home=home,
-                    now=base_now,
-                )
+    if _uses_single_profile_ephemeral_occupancy(pool):
+        only_profile = pool.enabled_profiles[0]
+        if only_profile.profile_id == profile_id:
+            _, _, _, single_seat = normalize_member_base_seat(workgroup_name, agent_name)
+            sync_session_host_occupancy(
+                normalized,
+                workflow_directory,
+                {
+                    single_seat: SeatProfileLease(
+                        profile_id=profile_id,
+                        model_key=normalize_quota_model_key(model),
+                        pinned_at=base_now,
+                        fingerprint=only_profile.fingerprint,
+                        last_turn_at=base_now,
+                    )
+                },
+                merge_existing_seats=True,
+                home=home,
+                now=base_now,
+            )
         return None
 
     clean_group, clean_agent, base_agent, base_full_seat = normalize_member_base_seat(
@@ -620,11 +630,18 @@ def reconcile_seat_oauth_lease_after_turn(
         base_agent=base_agent,
         base_full_seat=base_full_seat,
     )
-    if not allow_conversation_switch or (
-        explicit_target is not None and explicit_target.profile_id == profile_id
+    if (
+        len(pool.enabled_profiles) < 2
+        or not allow_conversation_switch
+        or (explicit_target is not None and explicit_target.profile_id == profile_id)
     ):
         persist_seat_lease(
-            normalized, workflow_directory, base_full_seat, updated_current_lease, home=home
+            normalized,
+            workflow_directory,
+            base_full_seat,
+            updated_current_lease,
+            home=home,
+            now=base_now,
         )
         return None
 
@@ -654,11 +671,17 @@ def reconcile_seat_oauth_lease_after_turn(
                 base_full_seat,
                 _build_new_seat_lease(yield_target, model=model, now=base_now),
                 home=home,
+                now=base_now,
             )
             return yield_target.profile.profile_id
 
     persist_seat_lease(
-        normalized, workflow_directory, base_full_seat, updated_current_lease, home=home
+        normalized,
+        workflow_directory,
+        base_full_seat,
+        updated_current_lease,
+        home=home,
+        now=base_now,
     )
     return None
 

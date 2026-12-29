@@ -1134,13 +1134,14 @@ def persist_seat_lease(
     lease: SeatProfileLease,
     *,
     home: Path | None = None,
+    now: float | None = None,
 ) -> None:
     """Atomically write one updated `SeatProfileLease` into `oauth_profiles.json` and mirror host occupancy."""
     target_session = enclosing_subworkflow_root_dir(workflow_directory)
     pool_file = (
         session_harness_dir(normalized_harness, target_session) / SESSION_OAUTH_PROFILES_FILENAME
     )
-    now_ts = time.time()
+    now_ts = time.time() if now is None else now
     mirrored_leases: dict[str, SeatProfileLease] | None = None
     with mutate_locked_private_json(pool_file) as payload:
         leases = parse_seat_leases_field(payload.get("seat_leases"))

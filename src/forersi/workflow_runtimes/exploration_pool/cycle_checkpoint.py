@@ -570,6 +570,13 @@ def reconcile_restored_workgroup_seats(workflow: LeadCheckerPoolWorkflow[Any]) -
         discovered_pairs=discovered,
         role_quota_caps=role_quota_caps,
     )
+    from forersi.agent_runtimes.account_profiles import normalize_member_base_seat
+
+    active_base_seats = {
+        normalize_member_base_seat(wg_name, ag_name)[3]
+        for wg_name, ag_name in active_pairs
+        if wg_name != workflow.config.GLOBAL_WORKGROUP_NAME
+    }
     for wg_name, ag_name in retired_pairs:
         if wg_name == workflow.config.GLOBAL_WORKGROUP_NAME:
             continue
@@ -577,7 +584,13 @@ def reconcile_restored_workgroup_seats(workflow: LeadCheckerPoolWorkflow[Any]) -
         if f"{wg_name}/{ag_name}" in group.retired_records:
             group.consume_saved_member_name(ag_name)
         else:
-            archive_unspawned_member_retirement(workflow, group, ag_name)
+            _, _, _, retired_base_seat = normalize_member_base_seat(wg_name, ag_name)
+            archive_unspawned_member_retirement(
+                workflow,
+                group,
+                ag_name,
+                release_oauth_lease=(retired_base_seat not in active_base_seats),
+            )
         if (
             workflow.checkpoint.workgroup_members
             and wg_name in workflow.checkpoint.workgroup_members

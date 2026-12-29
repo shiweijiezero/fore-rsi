@@ -641,6 +641,7 @@ def archive_unspawned_member_retirement(
     agent_name: str,
     *,
     explicit_files: Sequence[Path] | None = None,
+    release_oauth_lease: bool = True,
 ) -> bool:
     """Consume `agent_name` from saved member lists, archive transcripts, and release stale seat leases."""
     from forersi.agent_runtimes import find_saved_member_harnesses
@@ -688,7 +689,7 @@ def archive_unspawned_member_retirement(
     elif group is not None:
         group.consume_saved_member_name(clean_agent)
 
-    if not workflow.storage_abandoned:
+    if release_oauth_lease and not workflow.storage_abandoned:
         _, _, _, target_base_seat = normalize_member_base_seat(wg_name, clean_agent)
         live_same_seat_harnesses: set[str] = set()
         if group is not None:
@@ -699,6 +700,24 @@ def archive_unspawned_member_retirement(
                     live_same_seat_harnesses.add(
                         normalize_budget_harness_key(peer.agent_runtime.harness_name)
                     )
+            for saved_name in (*group.saved_member_names, *group.saved_agent_names.values()):
+                clean_saved = saved_name.strip()
+                if (
+                    not clean_saved
+                    or clean_saved == clean_agent
+                    or group.is_member_retired(clean_saved)
+                ):
+                    continue
+                if normalize_member_base_seat(wg_name, clean_saved)[3] != target_base_seat:
+                    continue
+                if saved_harnesses := find_saved_member_harnesses(
+                    session_dir, wg_name, clean_saved
+                ):
+                    live_same_seat_harnesses.update(
+                        normalize_budget_harness_key(h) for h in saved_harnesses
+                    )
+                else:
+                    live_same_seat_harnesses.update(ISOLATED_PROFILE_HARNESSES)
         for harness in ISOLATED_PROFILE_HARNESSES:
             if harness in live_same_seat_harnesses:
                 continue
@@ -816,6 +835,7 @@ def retire_unspawned_member_onto_successor_seat(
             workgroup,
             prior_short,
             explicit_files=files,
+            release_oauth_lease=False,
         )
         if workgroup.saved_agent_names.get(role_name) == prior_short:
             workgroup.saved_agent_names.pop(role_name, None)

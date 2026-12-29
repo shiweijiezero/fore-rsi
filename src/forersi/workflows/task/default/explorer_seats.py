@@ -767,6 +767,7 @@ class ExplorerSeatManager:
                     wf,
                     EXPLORERS_WORKGROUP_NAME,
                     prior_short_name,
+                    release_oauth_lease=(slot.slot_index >= wf.authorized_explorer_slots()),
                 )
             else:
                 had_unspawned_history = False
