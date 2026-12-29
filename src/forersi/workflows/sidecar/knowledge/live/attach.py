@@ -191,7 +191,7 @@ class AttachedKnowledgeLiveSidecar:
                 backoff_s = min(
                     _ATTACHED_FAULT_BACKOFF_MAX_SECONDS,
                     _ATTACHED_FAULT_BACKOFF_BASE_SECONDS
-                    * (2 ** max(0, self._consecutive_faults - 1)),
+                    * (2 ** min(max(0, self._consecutive_faults - 1), 10)),
                 )
                 self._fault_backoff_until = monotonic() + backoff_s
                 logger.opt(exception=True).warning(

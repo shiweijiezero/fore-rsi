@@ -272,7 +272,8 @@ class SidecarKnowledgeLiveWorkflow(
                         return
                     backoff_s = min(
                         _FAULT_BACKOFF_MAX_SECONDS,
-                        _FAULT_BACKOFF_BASE_SECONDS * (2 ** (consecutive_faults - 1)),
+                        _FAULT_BACKOFF_BASE_SECONDS
+                        * (2 ** min(max(0, consecutive_faults - 1), 10)),
                     )
                     logger.warning(
                         "Standalone sidecar-knowledge-live isolated transient pending-review "
@@ -388,7 +389,8 @@ class SidecarKnowledgeLiveWorkflow(
                         return
                     backoff_s = min(
                         _FAULT_BACKOFF_MAX_SECONDS,
-                        _FAULT_BACKOFF_BASE_SECONDS * (2 ** (consecutive_faults - 1)),
+                        _FAULT_BACKOFF_BASE_SECONDS
+                        * (2 ** min(max(0, consecutive_faults - 1), 10)),
                     )
                     logger.warning(
                         "Standalone sidecar-knowledge-live isolated transient curation/review "

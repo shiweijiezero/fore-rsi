@@ -18,12 +18,13 @@ synchronized external reference lines:
 from __future__ import annotations
 
 import io
+import logging
 import math
 import os
 import sys
 import threading
-from collections.abc import Callable, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -102,6 +103,12 @@ _CHART_RENDER_LOCK = threading.Lock()
 _FONT_SUFFIXES = frozenset({".ttf", ".otf", ".ttc"})
 _CJK_PROBE_CHARS = "中文基线最优实验"
 _LATIN_PROBE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-+%"
+_PLACEHOLDER_FONT_FAMILY_SUBSTRINGS: tuple[str, ...] = (
+    "last resort",
+    "lastresort",
+    "adobe blank",
+    "notdef",
+)
 _PREFERRED_CJK_SANS_FONTS: tuple[str, ...] = (
     "PingFang SC",
     "Hiragino Sans GB",
@@ -136,7 +143,8 @@ _SVG_WEB_SANS_FALLBACKS: tuple[str, ...] = (
     "WenQuanYi Micro Hei",
     "DejaVu Sans",
 )
-_RESOLVED_CHART_FONTS: tuple[list[str], list[str], bool] | None = None
+_RESOLVED_LATIN_FONTS: tuple[list[str], list[str]] | None = None
+_RESOLVED_CJK_FONTS: tuple[list[str], list[str], bool] | None = None
 _WARNED_MISSING_CJK_FONT = False
 
 
@@ -410,13 +418,12 @@ def _render_chart_pair(
             need_m = want_milestones and cached_milestones is None
             need_s = want_search and cached_search is None
             if need_m or need_s:
-                font_families, svg_sans_stack, has_cjk_font = _resolve_chart_fonts()
+                needs_cjk = _chart_requires_cjk_fonts(title, render_meta, observations)
+                font_families, svg_sans_stack, has_cjk_font = _resolve_chart_fonts(
+                    needs_cjk=needs_cjk
+                )
                 global _WARNED_MISSING_CJK_FONT
-                if (
-                    not has_cjk_font
-                    and not _WARNED_MISSING_CJK_FONT
-                    and (render_meta.is_zh or contains_cjk(title))
-                ):
+                if needs_cjk and not has_cjk_font and not _WARNED_MISSING_CJK_FONT:
                     _WARNED_MISSING_CJK_FONT = True
                     logger.warning(
                         "No CJK-capable font was found in Matplotlib or user/XDG font directories; "
@@ -430,15 +437,18 @@ def _render_chart_pair(
                     y_mode=effective_y_mode,
                     observations=observations,
                 )
-                with rc_context(
-                    {
-                        "font.family": font_families,
-                        "font.sans-serif": svg_sans_stack,
-                        "axes.unicode_minus": False,
-                        "mathtext.fontset": "dejavusans",
-                        "mathtext.default": "regular",
-                        "svg.fonttype": "none",
-                    }
+                with (
+                    rc_context(
+                        {
+                            "font.family": font_families,
+                            "font.sans-serif": svg_sans_stack,
+                            "axes.unicode_minus": False,
+                            "mathtext.fontset": "dejavusans",
+                            "mathtext.default": "regular",
+                            "svg.fonttype": "none",
+                        }
+                    ),
+                    _filter_matplotlib_font_weight_logs(),
                 ):
                     if need_m:
                         m_encoder = _render_milestones_chart(
@@ -1890,6 +1900,72 @@ def _draw_empty_notice(axis: Axes, message: str) -> None:
     )
 
 
+class _FontWeightFallbackLogFilter(logging.Filter):
+    """Drop benign Matplotlib font-weight rounding notices without hiding missing-glyph warnings."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "Failed to find font weight" not in record.getMessage()
+
+
+@contextmanager
+def _filter_matplotlib_font_weight_logs() -> Generator[None]:
+    """Attach a narrow `logging.Filter` for weight-fallback spam while preserving missing-glyph alerts."""
+    fm_logger = logging.getLogger("matplotlib.font_manager")
+    weight_filter = _FontWeightFallbackLogFilter()
+    fm_logger.addFilter(weight_filter)
+    try:
+        yield
+    finally:
+        fm_logger.removeFilter(weight_filter)
+
+
+def _chart_requires_cjk_fonts(
+    title: str,
+    meta: ChartSessionMeta,
+    observations: Sequence[Observation],
+) -> bool:
+    """Return `True` when this chart carries Chinese/CJK labels requiring CJK font discovery."""
+    if meta.is_zh:
+        return True
+    for text in (title, meta.condition, meta.metric, meta.unit, meta.baseline_name):
+        if text and contains_cjk(text):
+            return True
+    if any(contains_cjk(label) for label, _ in meta.reference_lines):
+        return True
+    if meta.activity_timeline is not None:
+        for lane in meta.activity_timeline.lanes:
+            if (lane.label and contains_cjk(lane.label)) or (
+                lane.group_label and contains_cjk(lane.group_label)
+            ):
+                return True
+    for obs in observations:
+        if obs.item_name and contains_cjk(obs.item_name):
+            return True
+        if contains_cjk(obs.measurement.condition) or contains_cjk(obs.measurement.metric):
+            return True
+    return False
+
+
+def _is_placeholder_font_family(family_name: str) -> bool:
+    """Return `True` for synthetic last-resort / blank placeholder fonts that draw fallback boxes."""
+    lower = family_name.strip().lower()
+    return any(tok in lower for tok in _PLACEHOLDER_FONT_FAMILY_SUBSTRINGS)
+
+
+def _safe_home_directory() -> Path | None:
+    """Return `Path.home()` or `None` when `HOME` / passwd entry is unavailable."""
+    with suppress(OSError, RuntimeError):
+        return Path.home()
+    return None
+
+
+def _safe_expanduser(raw_path: str) -> Path | None:
+    """Expand `~` on `raw_path`, returning `None` if home expansion fails."""
+    with suppress(OSError, RuntimeError):
+        return Path(raw_path).expanduser()
+    return None
+
+
 def _dedupe_existing_directories(candidates: Sequence[Path]) -> list[Path]:
     """Return existing directories from `candidates`, deduplicated by canonical path."""
     resolved_dirs: list[Path] = []
@@ -1908,18 +1984,23 @@ def _dedupe_existing_directories(candidates: Sequence[Path]) -> list[Path]:
 def _candidate_user_font_directories() -> list[Path]:
     """Return lightweight per-user / XDG font directories (e.g. `$XDG_DATA_HOME/fonts`, `~/.local/share/fonts`)."""
     candidates: list[Path] = []
-    home = Path.home()
+    home = _safe_home_directory()
     if sys.platform == "win32":
         for env_var in ("LOCALAPPDATA", "APPDATA"):
-            if raw := os.environ.get(env_var, "").strip():
-                candidates.append(Path(raw) / "Microsoft" / "Windows" / "Fonts")
+            if (raw := os.environ.get(env_var, "").strip()) and (
+                expanded := _safe_expanduser(raw)
+            ) is not None:
+                candidates.append(expanded / "Microsoft" / "Windows" / "Fonts")
     else:
-        if xdg_data := os.environ.get("XDG_DATA_HOME", "").strip():
-            candidates.append(Path(xdg_data).expanduser() / "fonts")
-        candidates.append(home / ".local" / "share" / "fonts")
-        candidates.append(home / ".fonts")
-        if sys.platform == "darwin":
-            candidates.append(home / "Library" / "Fonts")
+        if (xdg_data := os.environ.get("XDG_DATA_HOME", "").strip()) and (
+            expanded := _safe_expanduser(xdg_data)
+        ) is not None:
+            candidates.append(expanded / "fonts")
+        if home is not None:
+            candidates.append(home / ".local" / "share" / "fonts")
+            candidates.append(home / ".fonts")
+            if sys.platform == "darwin":
+                candidates.append(home / "Library" / "Fonts")
     return _dedupe_existing_directories(candidates)
 
 
@@ -1927,27 +2008,40 @@ def _candidate_system_font_directories() -> list[Path]:
     """Return system-wide OS / `XDG_DATA_DIRS` font directories consulted when user/cached fonts lack CJK."""
     candidates: list[Path] = []
     if sys.platform == "win32":
-        if windir := os.environ.get("WINDIR", "").strip():
-            candidates.append(Path(windir) / "Fonts")
+        if (windir := os.environ.get("WINDIR", "").strip()) and (
+            expanded := _safe_expanduser(windir)
+        ) is not None:
+            candidates.append(expanded / "Fonts")
     else:
         if xdg_dirs := os.environ.get("XDG_DATA_DIRS", "").strip():
             for raw_dir in xdg_dirs.split(os.pathsep):
                 cleaned = raw_dir.strip()
-                if cleaned:
-                    candidates.append(Path(cleaned).expanduser() / "fonts")
+                if cleaned and (expanded := _safe_expanduser(cleaned)) is not None:
+                    candidates.append(expanded / "fonts")
         if sys.platform == "darwin":
             candidates.extend((Path("/Library/Fonts"), Path("/System/Library/Fonts")))
     return _dedupe_existing_directories(candidates)
 
 
 def _collect_font_files_in_dirs(directories: Sequence[Path]) -> list[Path]:
-    """Return sorted `.ttf/.otf/.ttc` files found recursively under `directories`."""
+    """Return sorted `.ttf/.otf/.ttc` files under `directories`, skipping unreadable subtrees safely."""
     found: list[Path] = []
     for font_dir in directories:
-        with suppress(OSError):
-            for entry_path in sorted(font_dir.rglob("*")):
-                if entry_path.suffix.lower() in _FONT_SUFFIXES and entry_path.is_file():
-                    found.append(entry_path)
+        for root_str, dirnames, filenames in os.walk(
+            font_dir,
+            onerror=lambda _err: None,
+            followlinks=False,
+        ):
+            dirnames.sort()
+            filenames.sort()
+            root_path = Path(root_str)
+            for filename in filenames:
+                if Path(filename).suffix.lower() not in _FONT_SUFFIXES:
+                    continue
+                candidate = root_path / filename
+                with suppress(OSError):
+                    if candidate.is_file():
+                        found.append(candidate)
     return found
 
 
@@ -1964,88 +2058,112 @@ def _register_font_files(
         norm = os.path.normcase(os.path.abspath(str(font_path)))
         if norm in registered_paths:
             continue
-        with suppress(OSError, RuntimeError, ValueError):
+        try:
             fontManager.addfont(str(font_path))
-            registered_paths.add(norm)
+        except Exception:
+            # Skip malformed SFNT tables or unreadable user fonts without aborting chart renders.
+            continue
+        registered_paths.add(norm)
 
 
 def _font_covers_chars(
-    font_paths: Sequence[str],
-    family_name: str,
+    font_faces: Sequence[tuple[str, int]],
     probe_chars: str,
 ) -> bool:
-    """Return `True` when any face belonging to `family_name` in `font_paths` provides all `probe_chars`."""
+    """Return `True` when any `(path, face_index)` maps all `probe_chars` to distinct non-`.notdef` glyphs."""
     from matplotlib.ft2font import FT2Font
 
-    needed = tuple(ord(ch) for ch in probe_chars)
-    seen_files: set[str] = set()
-    for raw_path in font_paths:
-        norm = os.path.normcase(os.path.abspath(raw_path))
-        if norm in seen_files:
+    needed = tuple(dict.fromkeys(ord(ch) for ch in probe_chars))
+    if not needed:
+        return True
+    seen_faces: set[tuple[str, int]] = set()
+    for raw_path, face_idx in font_faces:
+        key = (os.path.normcase(os.path.abspath(raw_path)), int(face_idx))
+        if key in seen_faces:
             continue
-        seen_files.add(norm)
+        seen_faces.add(key)
         try:
-            primary = FT2Font(raw_path)
-        except (OSError, RuntimeError, ValueError):
-            continue
-        num_faces = max(1, int(getattr(primary, "num_faces", 1)))
-        for face_idx in range(num_faces):
-            try:
-                face = primary if face_idx == 0 else FT2Font(raw_path, face_index=face_idx)
-            except (OSError, RuntimeError, ValueError):
-                continue
-            if num_faces > 1 and face.family_name != family_name:
-                continue
+            face = FT2Font(raw_path, face_index=int(face_idx))
             charmap = face.get_charmap()
-            if all(code in charmap for code in needed):
-                return True
+        except Exception:
+            continue
+        glyph_ids = {charmap.get(code, 0) for code in needed}
+        if 0 not in glyph_ids and len(glyph_ids) == len(needed):
+            return True
     return False
 
 
-def _resolve_chart_fonts() -> tuple[list[str], list[str], bool]:
+def _resolve_chart_fonts(*, needs_cjk: bool = True) -> tuple[list[str], list[str], bool]:
     """Discover installed CJK + Latin fonts across OS/XDG dirs and build a per-glyph fallback chain.
 
-    Called under `_CHART_RENDER_LOCK` before configuring Matplotlib `rc_context`. Returns
-    `(font_family_chain, svg_sans_stack, has_cjk_font)` where `font_family_chain` is passed to
-    `rcParams["font.family"]` (enabling FreeType per-glyph fallback in Agg) and `svg_sans_stack`
+    Called under `_CHART_RENDER_LOCK` before configuring Matplotlib `rc_context`. Pure-Latin charts
+    (`needs_cjk=False`) resolve directly from Matplotlib's in-memory `fontManager.ttflist` without
+    scanning user/system directories or invoking `findSystemFonts()`. CJK charts (`needs_cjk=True`)
+    progressively scan user/XDG dirs and system fonts, verifying distinct non-`.notdef` FreeType
+    glyphs so placeholder fonts like `Last Resort High-Efficiency` are never selected.
+
+    Returns `(font_family_chain, svg_sans_stack, has_cjk_font)` where `font_family_chain` is passed
+    to `rcParams["font.family"]` (enabling FreeType per-glyph fallback in Agg) and `svg_sans_stack`
     is passed to `rcParams["font.sans-serif"]` (emitting a cross-platform CSS fallback stack when
     `svg.fonttype = "none"`).
     """
-    global _RESOLVED_CHART_FONTS
-    if _RESOLVED_CHART_FONTS is not None:
-        return _RESOLVED_CHART_FONTS
+    global _RESOLVED_CJK_FONTS, _RESOLVED_LATIN_FONTS
+    if needs_cjk and _RESOLVED_CJK_FONTS is not None:
+        return _RESOLVED_CJK_FONTS
+    if not needs_cjk and _RESOLVED_LATIN_FONTS is not None:
+        latin_chain, latin_svg_stack = _RESOLVED_LATIN_FONTS
+        return latin_chain, latin_svg_stack, False
 
     from matplotlib.font_manager import findSystemFonts, fontManager
+
+    def collect_family_faces() -> dict[str, list[tuple[str, int]]]:
+        mapping: dict[str, list[tuple[str, int]]] = {}
+        for font_entry in fontManager.ttflist:
+            face_idx = int(getattr(font_entry, "index", 0) or 0)
+            mapping.setdefault(font_entry.name, []).append((font_entry.fname, face_idx))
+        return mapping
+
+    faces_by_family = collect_family_faces()
+    if not needs_cjk:
+        latin_primary = next(
+            (
+                name
+                for name in _PREFERRED_LATIN_SANS_FONTS
+                if not _is_placeholder_font_family(name)
+                and (faces := faces_by_family.get(name)) is not None
+                and _font_covers_chars(faces, _LATIN_PROBE_CHARS)
+            ),
+            "DejaVu Sans",
+        )
+        latin_installed = [latin_primary]
+        if "DejaVu Sans" not in latin_installed and "DejaVu Sans" in faces_by_family:
+            latin_installed.append("DejaVu Sans")
+        latin_chain = [*latin_installed, "sans-serif"]
+        latin_svg_stack = list(dict.fromkeys((*latin_installed, *_SVG_WEB_SANS_FALLBACKS)))
+        _RESOLVED_LATIN_FONTS = (latin_chain, latin_svg_stack)
+        return latin_chain, latin_svg_stack, False
 
     registered_paths = {
         os.path.normcase(os.path.abspath(entry.fname)) for entry in fontManager.ttflist
     }
-
-    def collect_family_files() -> dict[str, list[str]]:
-        mapping: dict[str, list[str]] = {}
-        for font_entry in fontManager.ttflist:
-            mapping.setdefault(font_entry.name, []).append(font_entry.fname)
-        return mapping
-
     preferred_full_cjk = _PREFERRED_CJK_SANS_FONTS[:-1]
 
-    def has_preferred_full_cjk(mapping: dict[str, list[str]]) -> bool:
+    def has_preferred_full_cjk(mapping: dict[str, list[tuple[str, int]]]) -> bool:
         return any(
-            name in mapping and _font_covers_chars(mapping[name], name, _CJK_PROBE_CHARS)
+            name in mapping and _font_covers_chars(mapping[name], _CJK_PROBE_CHARS)
             for name in preferred_full_cjk
         )
 
-    files_by_family = collect_family_files()
-    if not has_preferred_full_cjk(files_by_family):
+    if not has_preferred_full_cjk(faces_by_family):
         # Stage: register lightweight user/XDG font directories (e.g. `$XDG_DATA_HOME/fonts`)
         # that are often absent from a stale Matplotlib `fontlist-*.json` cache.
         _register_font_files(
             _collect_font_files_in_dirs(_candidate_user_font_directories()),
             registered_paths,
         )
-        files_by_family = collect_family_files()
+        faces_by_family = collect_family_faces()
 
-    if not has_preferred_full_cjk(files_by_family):
+    if not has_preferred_full_cjk(faces_by_family):
         # Stage: fall back to `findSystemFonts()` (`fc-list` / `FONTCONFIG_FILE` / CoreText / Win32)
         # and system font directories when user dirs and Matplotlib's cache still lack full CJK.
         system_paths = [
@@ -2053,37 +2171,43 @@ def _resolve_chart_fonts() -> tuple[list[str], list[str], bool]:
             *_collect_font_files_in_dirs(_candidate_system_font_directories()),
         ]
         _register_font_files(system_paths, registered_paths)
-        files_by_family = collect_family_files()
+        faces_by_family = collect_family_faces()
 
     chosen_cjk: str | None = None
     cjk_covers_latin = False
     for name in _PREFERRED_CJK_SANS_FONTS:
-        paths = files_by_family.get(name)
-        if paths and _font_covers_chars(paths, name, _CJK_PROBE_CHARS):
+        faces = faces_by_family.get(name)
+        if faces and _font_covers_chars(faces, _CJK_PROBE_CHARS):
             chosen_cjk = name
-            cjk_covers_latin = _font_covers_chars(paths, name, _LATIN_PROBE_CHARS)
+            cjk_covers_latin = _font_covers_chars(faces, _LATIN_PROBE_CHARS)
             break
 
     if chosen_cjk is None:
         def _cjk_candidate_rank(family_name: str) -> tuple[int, str]:
             lower = family_name.lower()
-            is_sans = any(tok in lower for tok in ("sans", "hei", "gothic", "pingfang", "yahei", "wqy", "cjk", "han"))
+            is_sans = any(
+                tok in lower
+                for tok in ("sans", "hei", "gothic", "pingfang", "yahei", "wqy", "cjk", "han")
+            )
             is_mono_or_serif = any(tok in lower for tok in ("mono", "serif", "song", "ming", "kai"))
             return (0 if (is_sans and not is_mono_or_serif) else 1, lower)
 
-        for name in sorted(files_by_family, key=_cjk_candidate_rank):
-            paths = files_by_family[name]
-            if _font_covers_chars(paths, name, _CJK_PROBE_CHARS):
+        for name in sorted(faces_by_family, key=_cjk_candidate_rank):
+            if _is_placeholder_font_family(name):
+                continue
+            faces = faces_by_family[name]
+            if _font_covers_chars(faces, _CJK_PROBE_CHARS):
                 chosen_cjk = name
-                cjk_covers_latin = _font_covers_chars(paths, name, _LATIN_PROBE_CHARS)
+                cjk_covers_latin = _font_covers_chars(faces, _LATIN_PROBE_CHARS)
                 break
 
     latin_primary = next(
         (
             name
             for name in _PREFERRED_LATIN_SANS_FONTS
-            if (paths := files_by_family.get(name)) is not None
-            and _font_covers_chars(paths, name, _LATIN_PROBE_CHARS)
+            if not _is_placeholder_font_family(name)
+            and (faces := faces_by_family.get(name)) is not None
+            and _font_covers_chars(faces, _LATIN_PROBE_CHARS)
         ),
         "DejaVu Sans",
     )
@@ -2101,10 +2225,10 @@ def _resolve_chart_fonts() -> tuple[list[str], list[str], bool]:
     else:
         installed_chain.append(latin_primary)
 
-    if "DejaVu Sans" not in installed_chain and "DejaVu Sans" in files_by_family:
+    if "DejaVu Sans" not in installed_chain and "DejaVu Sans" in faces_by_family:
         installed_chain.append("DejaVu Sans")
 
     font_family_chain = [*installed_chain, "sans-serif"]
     svg_sans_stack = list(dict.fromkeys((*installed_chain, *_SVG_WEB_SANS_FALLBACKS)))
-    _RESOLVED_CHART_FONTS = (font_family_chain, svg_sans_stack, chosen_cjk is not None)
-    return _RESOLVED_CHART_FONTS
+    _RESOLVED_CJK_FONTS = (font_family_chain, svg_sans_stack, chosen_cjk is not None)
+    return _RESOLVED_CJK_FONTS
