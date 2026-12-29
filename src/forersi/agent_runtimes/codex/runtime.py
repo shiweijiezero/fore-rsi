@@ -375,7 +375,7 @@ class CodexAgentRuntime(AgentRuntime):
         profile_home = (
             materialize_session_key_home("codex", self.workflow_directory, key_entry)
             if key_entry is not None
-            else resolve_profile_config_dir("codex", member_profile_id)
+            else resolve_profile_config_dir("codex", member_profile_id, ensure_links=True)
         )
         member_home_root = (
             self.harness_dir(self.workflow_directory) / "homes" / self.get_agent_file_path("").name
@@ -1212,7 +1212,7 @@ class CodexAgentRuntime(AgentRuntime):
         codex_home = (
             materialize_session_key_home("codex", session_dir, key_entry)
             if key_entry is not None
-            else resolve_profile_config_dir("codex", effective_profile)
+            else resolve_profile_config_dir("codex", effective_profile, ensure_links=True)
         )
         resolved_codex_home = codex_home.resolve()
         native = await read_codex_effective_config(

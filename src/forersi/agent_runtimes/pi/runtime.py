@@ -688,7 +688,7 @@ class PiAgentRuntime(AgentRuntime):
         source_pi_dir = (
             Path(raw_pi_dir).expanduser().resolve()
             if raw_pi_dir
-            else resolve_profile_config_dir("pi", profile_id).resolve()
+            else resolve_profile_config_dir("pi", profile_id, ensure_links=True).resolve()
         )
         isolated_pi_dir = stage_isolated_pi_dir(
             source_pi_dir,
@@ -1595,7 +1595,7 @@ class PiAgentRuntime(AgentRuntime):
         source_pi_dir = (
             Path(raw_pi_dir).expanduser().resolve()
             if raw_pi_dir
-            else resolve_profile_config_dir("pi", effective_profile).resolve()
+            else resolve_profile_config_dir("pi", effective_profile, ensure_links=True).resolve()
         )
         with TemporaryDirectory(prefix="forersi-pi-iso-") as isolated_root:
             isolated_pi_dir = stage_isolated_pi_dir(source_pi_dir, Path(isolated_root))
