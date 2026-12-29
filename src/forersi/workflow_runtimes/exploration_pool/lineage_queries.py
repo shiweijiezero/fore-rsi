@@ -1715,7 +1715,6 @@ def compute_settled_since_primary_advance(
                     )
                     if is_canonical_mature_valid:
                         running_best[metric_key] = oriented_value
-                    if is_canonical_mature_valid:
                         floor_entry = strongest_floor_by_key.get(metric_key)
                         if floor_entry is not None:
                             floor_landmark, floor_oriented = floor_entry

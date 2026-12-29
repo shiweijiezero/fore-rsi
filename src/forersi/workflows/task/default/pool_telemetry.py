@@ -474,6 +474,7 @@ def build_comparison_catalog_summary(
     ranked: list[tuple[tuple[int, int, int], dict[str, object]]] = []
     mature_cond_seen: dict[str, int] = {}
     for idx, (key, obs_list) in enumerate(groups.items()):
+        base = comparison_baseline(obs_list, baseline_idx)
         is_scoped_only_series = bool(obs_list) and all(
             bool(o.measurement.scope) and o.measurement.scope.strip().lower() != "global"
             for o in obs_list
@@ -496,27 +497,36 @@ def build_comparison_catalog_summary(
                 )
             )
         ]
-        cand_obs = (
-            valid_only
-            or [
-                o
-                for o in obs_list
-                if o.is_mature
-                and o.measurement.status == "reference"
-                and o.measurement.value is not None
-            ]
-            or [
-                o
-                for o in obs_list
-                if o.exploration_id not in checker_rejected_ids
-                and o.measurement.status == "reference"
-                and o.measurement.value is not None
-            ]
-        )
+        baseline_valid = [
+            o
+            for o in obs_list
+            if o.exploration_id == BASELINE_ID
+            and o.exploration_id not in checker_rejected_ids
+            and o.measurement.status == "valid"
+            and o.measurement.value is not None
+            and (
+                is_scoped_only_series
+                or (
+                    o.measurement.condition in canonical_conds_by_id.get(o.exploration_id, ())
+                    and (
+                        not o.measurement.scope
+                        or o.measurement.scope.strip().lower() == "global"
+                    )
+                )
+            )
+        ]
+        mature_or_base_ref = [
+            o
+            for o in obs_list
+            if (o.is_mature or o.exploration_id == BASELINE_ID)
+            and o.exploration_id not in checker_rejected_ids
+            and o.measurement.status == "reference"
+            and o.measurement.value is not None
+        ]
+        cand_obs = valid_only or baseline_valid or mature_or_base_ref
         if not cand_obs:
             continue
         condition, metric, unit, direction = key
-        base = comparison_baseline(obs_list, baseline_idx)
         higher = direction == "higher"
         best = max(
             cand_obs,
@@ -525,6 +535,10 @@ def build_comparison_catalog_summary(
             ),
         )
         best_val = float(best.measurement.value or 0.0)
+        best_is_reference = best.measurement.status == "reference"
+        best_pending_confirmation = (
+            not best_is_reference and not best.is_mature and best.exploration_id == BASELINE_ID
+        )
         row: dict[str, object] = {
             "condition": condition,
             "metric": metric,
@@ -534,6 +548,8 @@ def build_comparison_catalog_summary(
             "baseline_settled": baseline_settled,
             "best_value": best.measurement.value,
             "best_item_id": best.exploration_id,
+            "best_is_reference": best_is_reference,
+            "best_pending_confirmation": best_pending_confirmation,
         }
         gaps = evaluate_landmark_gaps(key, best_val, landmarks)
         if gaps.matched_landmarks:

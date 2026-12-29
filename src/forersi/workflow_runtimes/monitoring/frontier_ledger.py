@@ -105,6 +105,9 @@ def summarize_frontier_ledger(
     mature_cond_seen: dict[str, int] = {}
 
     for idx, (key, observations) in enumerate(groups.items()):
+        base = mc.comparison_baseline(observations, baseline_index)
+        if base is not None:
+            baselines[key] = base
         is_scoped_only_series = bool(observations) and all(
             bool(o.measurement.scope) and o.measurement.scope.strip().lower() != "global"
             for o in observations
@@ -127,23 +130,33 @@ def summarize_frontier_ledger(
                 )
             )
         ]
-        cand_obs = (
-            valid_only
-            or [
-                o
-                for o in observations
-                if o.is_mature
-                and o.measurement.status == "reference"
-                and o.measurement.value is not None
-            ]
-            or [
-                o
-                for o in observations
-                if o.exploration_id not in checker_rejected_ids
-                and o.measurement.status == "reference"
-                and o.measurement.value is not None
-            ]
-        )
+        baseline_valid = [
+            o
+            for o in observations
+            if o.exploration_id == BASELINE_ID
+            and o.exploration_id not in checker_rejected_ids
+            and o.measurement.status == "valid"
+            and o.measurement.value is not None
+            and (
+                is_scoped_only_series
+                or (
+                    o.measurement.condition in canonical_conds_by_id.get(o.exploration_id, ())
+                    and (
+                        not o.measurement.scope
+                        or o.measurement.scope.strip().lower() == "global"
+                    )
+                )
+            )
+        ]
+        mature_or_base_ref = [
+            o
+            for o in observations
+            if (o.is_mature or o.exploration_id == BASELINE_ID)
+            and o.exploration_id not in checker_rejected_ids
+            and o.measurement.status == "reference"
+            and o.measurement.value is not None
+        ]
+        cand_obs = valid_only or baseline_valid or mature_or_base_ref
         if not cand_obs:
             g0 = evaluate_landmark_gaps(key, None, landmarks)
             if g0.strongest_floor is not None or any(
@@ -153,13 +166,16 @@ def summarize_frontier_ledger(
             continue
 
         cond, metric, unit, direction = key
-        if (base := mc.comparison_baseline(observations, baseline_index)) is not None:
-            baselines[key] = base
         sign = 1.0 if direction == "higher" else -1.0
         best_obs = max(cand_obs, key=lambda o: sign * float(o.measurement.value or 0.0))
         best_val = float(best_obs.measurement.value or 0.0)
         usuf = f" {unit}" if unit else ""
-        ref_tag = " (reference stage)" if best_obs.measurement.status == "reference" else ""
+        if best_obs.measurement.status == "reference":
+            best_tag = " (reference stage)"
+        elif not best_obs.is_mature and best_obs.exploration_id == BASELINE_ID:
+            best_tag = " (pending confirmation)"
+        else:
+            best_tag = ""
         gain_txt = ""
         base_txt = "not measured on #0" if base_settled else "pending #0"
         if base is not None:
@@ -183,7 +199,7 @@ def summarize_frontier_ledger(
             has_unmet = True
         clauses = [
             f"#0 baseline is {base_txt}",
-            f"current best is {mc.format_landmark_number(best_val)}{usuf} on #{best_obs.exploration_id}{ref_tag}{gain_txt}",
+            f"current best is {mc.format_landmark_number(best_val)}{usuf} on #{best_obs.exploration_id}{best_tag}{gain_txt}",
             *(_format_anchor_delta(d, floor_source=True) for d in gaps.all_deltas),
         ]
         row_text = f"- `{cond}` / `{metric}` ({direction} is better): {'; '.join(clauses)}."

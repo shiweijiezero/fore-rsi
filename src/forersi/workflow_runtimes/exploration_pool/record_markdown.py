@@ -50,7 +50,7 @@ _WORKSPACE_META_LINE_RE = re.compile(
     flags=re.MULTILINE,
 )
 _LEGACY_MATURE_STATUS_SUFFIX_RE = re.compile(
-    r"^([ \t]*- Status:[ \t]+`mature`)[ \t]+\((?:adopted:[^\n)]+|`adopted_conditions=\[\]` stepping stone)\)[ \t]*$",
+    r"^([ \t]*- Status:[ \t]+`mature`)[ \t]+\((?:adopted:[^\n]+|`adopted_conditions=\[\]` stepping stone|baseline anchor)\)[ \t]*$",
     flags=re.MULTILINE,
 )
 _KNOWLEDGE_REFS_META_LINE_RE = re.compile(
