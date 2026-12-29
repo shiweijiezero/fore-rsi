@@ -2074,8 +2074,8 @@ def _read_source_dir_pointer(pointer_path: Path) -> Path | None:
         return None
     with suppress(OSError, UnicodeError):
         raw = pointer_path.read_text(encoding="utf-8", errors="replace").strip()
-        if raw:
-            return Path(raw).expanduser().resolve()
+        if raw and (expanded := safe_expanduser(raw)) is not None:
+            return expanded.resolve()
     return None
 
 

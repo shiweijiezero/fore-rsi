@@ -1030,9 +1030,10 @@ def initialize_session_knowledge(
         *(snap.name.lower() for snap in existing_snapshots),
     }
     existing_sources = {
-        str(Path(snap.source_directory).expanduser().resolve())
+        str(expanded_src.resolve())
         for snap in existing_snapshots
         if snap.source_directory
+        and (expanded_src := safe_expanduser(snap.source_directory)) is not None
     }
 
     declared_specs_resolved: list[ResolvedKnowledge] = []

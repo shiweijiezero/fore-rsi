@@ -190,6 +190,16 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                 raise SystemExit(2)
             config.session = trimmed_remote_session
 
+    if config.logging.file is not None:
+        from forersi.utils.paths import safe_expanduser
+
+        if safe_expanduser(config.logging.file) is None:
+            print(
+                f"forersi: Invalid --log-file path: {str(config.logging.file)!r}.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+
     if config.ssh is None:
         from forersi.utils.paths import safe_expanduser
 

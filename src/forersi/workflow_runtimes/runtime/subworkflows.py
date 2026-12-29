@@ -498,7 +498,10 @@ def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBindi
         ):
             resolved_dir = local_fallback
         else:
-            resolved_dir = Path(raw_dir).expanduser().resolve()
+            expanded_raw_dir = safe_expanduser(raw_dir)
+            resolved_dir = (
+                expanded_raw_dir.resolve() if expanded_raw_dir is not None else local_fallback
+            )
         if resolved_dir == session_root:
             continue
         wf_name = str(
@@ -1514,11 +1517,15 @@ async def delegate_subagent(
             "pass `harness='agy'`, `'codex'`, `'claude'`, or `'pi'`."
         )
 
-    cwd = (
-        Path(working_directory).expanduser().resolve()
-        if working_directory
-        else caller.base_workflow.agent_working_directory
-    )
+    if working_directory:
+        expanded_cwd = safe_expanduser(working_directory)
+        if expanded_cwd is None:
+            raise ToolError(
+                f"working_directory does not exist or is not a directory: {working_directory}"
+            )
+        cwd = expanded_cwd.resolve()
+    else:
+        cwd = caller.base_workflow.agent_working_directory
     if not cwd.is_dir():
         raise ToolError(f"working_directory does not exist or is not a directory: {cwd}")
     session_root = caller.base_workflow.session_directory.resolve()

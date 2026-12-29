@@ -50,34 +50,31 @@ def safe_expanduser(path: str | Path) -> Path | None:
     """Expand a leading `~` / `~user` home prefix without crashing on non-home tilde tokens.
 
     Returns `None` for empty/whitespace strings, embedded NUL bytes, or unresolvable tilde
-    tokens such as prose quantities (`~50`, `~8GB`, `~30s`) where Python's `Path.expanduser()`
-    raises `RuntimeError` on POSIX or synthesizes a nonexistent sibling profile under
-    `C:\\Users\\<token>` on Windows. Valid `~`, `~/...`, `~\\...`, existing `~user/...`,
-    absolute, and relative paths return the same `Path` as `Path(path).expanduser()`.
+    tokens such as prose quantities (`~50`, `./~50`, `~8GB`, `~30s`, `~..`) where Python's
+    `Path.expanduser()` raises `RuntimeError` on POSIX or synthesizes a nonexistent/parent
+    profile under `C:\\Users\\<token>` on Windows. Valid `~`, `~/...`, `~\\...`, existing
+    `~user/...`, absolute, and relative paths return the same `Path` as `Path(path).expanduser()`.
     """
     if isinstance(path, str):
         if not path.strip() or "\x00" in path:
             return None
-        raw_text = path
         candidate = Path(path)
     else:
-        raw_text = str(path)
-        if "\x00" in raw_text:
+        if "\x00" in str(path):
             return None
         candidate = path
     try:
         if (
             os.name == "nt"
-            and raw_text.startswith("~")
-            and len(raw_text) > 1
-            and raw_text[1] not in ("/", "\\")
+            and not (candidate.drive or candidate.root)
+            and candidate.parts
+            and candidate.parts[0].startswith("~")
+            and candidate.parts[0] != "~"
         ):
-            sep_indices = [
-                idx for idx in (raw_text.find("/"), raw_text.find("\\")) if idx != -1
-            ]
-            sep_idx = min(sep_indices) if sep_indices else len(raw_text)
-            tilde_head = raw_text[:sep_idx]
+            tilde_head = candidate.parts[0]
             target_user = tilde_head[1:]
+            if target_user in (".", ".."):
+                return None
             current_user = os.environ.get("USERNAME", "").strip()
             is_current_user = (
                 bool(current_user) and target_user.casefold() == current_user.casefold()

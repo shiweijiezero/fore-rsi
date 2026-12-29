@@ -267,7 +267,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         Called by `sessions.host` before session creation and by `AgentRuntime.start()`.
         """
         if launcher := os.environ.get("FORERSI_CLAUDE_EXECUTABLE"):
-            executable = resolve_cli_executable(os.path.expanduser(launcher))
+            expanded_launcher = safe_expanduser(launcher)
+            executable = (
+                resolve_cli_executable(str(expanded_launcher))
+                if expanded_launcher is not None
+                else None
+            )
             if executable is None:
                 raise FileNotFoundError(
                     f"FORERSI_CLAUDE_EXECUTABLE is not an executable: {launcher!r}"

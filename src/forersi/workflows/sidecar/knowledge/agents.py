@@ -972,8 +972,11 @@ class KnowledgeWorkflowBase[
         """Resolve the 5-tier target knowledge directory purely read-only without mutating checkpoint state."""
         if self.attached_parent is not None:
             return self.attached_parent.knowledge_store.directory.resolve()
-        if saved_out := (self.checkpoint.output_target_dir or "").strip():
-            return Path(saved_out).expanduser().resolve()
+        if (
+            (saved_out := (self.checkpoint.output_target_dir or "").strip())
+            and (expanded_out := safe_expanduser(saved_out)) is not None
+        ):
+            return expanded_out.resolve()
 
         rev = self.task.current_task
         env_out = (
@@ -1497,12 +1500,20 @@ class KnowledgeWorkflowBase[
 
         expected_target_dir = self.resolve_target_knowledge_dir()
         expected_overlay_dir = self.resolve_paired_overlay_dir(expected_target_dir)
-        target_dir = Path(state.target_knowledge_dir).expanduser().resolve()
-        paired_overlay_dir = (
-            Path(state.overlay_knowledge_dir).expanduser().resolve()
-            if state.overlay_knowledge_dir
-            else None
+        expanded_target = safe_expanduser(state.target_knowledge_dir)
+        expanded_overlay = (
+            safe_expanduser(state.overlay_knowledge_dir) if state.overlay_knowledge_dir else None
         )
+        if expanded_target is None or (state.overlay_knowledge_dir and expanded_overlay is None):
+            logger.warning(
+                "Clearing staged knowledge under {} because persisted target path is invalid.",
+                staging_dir,
+            )
+            await asyncio.to_thread(self.clear_staging_workspace)
+            self._refresh_mounted_knowledge_stores()
+            return None
+        target_dir = expanded_target.resolve()
+        paired_overlay_dir = expanded_overlay.resolve() if expanded_overlay is not None else None
         if target_dir != expected_target_dir or paired_overlay_dir != expected_overlay_dir:
             logger.warning(
                 "Clearing staged knowledge under {} because target changed ({} -> {}).",
@@ -1583,16 +1594,28 @@ class KnowledgeWorkflowBase[
         # Stage: reuse matching private staging tree on resume (`pending_review` jumps straight to
         # blind review at 0 authoring tokens; `drafting` repairs in place without losing edits).
         existing_state = await asyncio.to_thread(self.read_staged_state)
+        existing_target = (
+            safe_expanduser(existing_state.target_knowledge_dir)
+            if existing_state is not None
+            else None
+        )
+        existing_overlay = (
+            safe_expanduser(existing_state.overlay_knowledge_dir)
+            if existing_state is not None and existing_state.overlay_knowledge_dir
+            else None
+        )
         staging_matches = (
             existing_state is not None
             and staging_dir.is_dir()
-            and Path(existing_state.target_knowledge_dir).expanduser().resolve() == target_dir
+            and existing_target is not None
+            and existing_target.resolve() == target_dir
             and (
-                Path(existing_state.overlay_knowledge_dir).expanduser().resolve()
+                (existing_overlay.resolve() if existing_overlay is not None else None)
                 if existing_state.overlay_knowledge_dir
                 else None
             )
             == paired_overlay_dir
+            and (not existing_state.overlay_knowledge_dir or existing_overlay is not None)
             and existing_state.base_tree_digest == before_digest
         )
         if (

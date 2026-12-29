@@ -192,10 +192,12 @@ class ProfileDirectoryInspection:
 def resolve_host_home(home: Path | None = None) -> Path:
     """Resolve the baseline host home directory, unwrapping isolated `FORERSI_HOST_HOME` panes."""
     if home is not None:
-        return home.expanduser()
+        return safe_expanduser(home) or home
     candidate = Path.home().expanduser()
-    if host_home := os.environ.get("FORERSI_HOST_HOME", "").strip():
-        host_path = Path(host_home).expanduser()
+    if (
+        (host_home := os.environ.get("FORERSI_HOST_HOME", "").strip())
+        and (host_path := safe_expanduser(host_home)) is not None
+    ):
         profile_roots = [
             user_state_dir() / "account_profiles",
             host_path / ".local" / "state" / "forersi" / "account_profiles",
@@ -254,7 +256,12 @@ def default_harness_config_dir(harness_key: str, *, home: Path | None = None) ->
 def find_claude_cli(home: Path | None = None) -> Path | None:
     """Locate the `claude` executable, honoring `$FORERSI_CLAUDE_EXECUTABLE` when configured."""
     if launcher := os.environ.get("FORERSI_CLAUDE_EXECUTABLE", "").strip():
-        return resolve_cli_executable(os.path.expanduser(launcher))
+        expanded_launcher = safe_expanduser(launcher)
+        return (
+            resolve_cli_executable(str(expanded_launcher))
+            if expanded_launcher is not None
+            else None
+        )
     resolved_home = resolve_host_home(home)
     return find_installed_cli(
         "claude", resolved_home / ".local/bin" / ("claude.exe" if os.name == "nt" else "claude")

@@ -568,7 +568,10 @@ async def start_interactive_host(
                 +-- published --> spawn daemon reaper thread --> return
     """
     session_dir = WorkflowRunner.session_directory(config.output_dir, cast(str, config.session))
-    log_path = (config.logging.file or WorkflowRunner.host_log_path(session_dir)).expanduser()
+    raw_log = config.logging.file or WorkflowRunner.host_log_path(session_dir)
+    log_path = safe_expanduser(raw_log)
+    if log_path is None:
+        raise ValueError(f"Invalid --log-file path: {str(raw_log)!r}.")
     log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     boot_log_path = log_path.with_name(".workflow-boot.log")
     from forersi.workflow_runtimes.handoffs.quota_recovery import (

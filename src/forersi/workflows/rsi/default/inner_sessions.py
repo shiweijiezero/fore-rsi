@@ -209,9 +209,13 @@ def extract_reference_session_directories(
                     resolved_refs.add(ref_dir.resolve())
                 continue
             raw_dir = entry.get("directory") if isinstance(entry, Mapping) else None
-            if isinstance(raw_dir, str) and raw_dir.strip():
+            if (
+                isinstance(raw_dir, str)
+                and raw_dir.strip()
+                and (expanded_dir := safe_expanduser(raw_dir)) is not None
+            ):
                 with suppress(OSError):
-                    resolved_refs.add(Path(raw_dir).expanduser().resolve())
+                    resolved_refs.add(expanded_dir.resolve())
     return frozenset(resolved_refs)
 
 

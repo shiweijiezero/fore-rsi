@@ -1053,19 +1053,25 @@ def resolve_session_agent_working_directory(
 
     if record is not None:
         raw_saved = record.get("agent_working_directory")
-        if isinstance(raw_saved, str) and raw_saved.strip():
-            saved_candidate = Path(raw_saved.strip()).expanduser()
-            if saved_candidate.is_dir():
-                resolved_saved = saved_candidate.resolve()
-                raw_scope = record.get("context_scope_root")
-                scope_root = (
-                    Path(raw_scope.strip()).expanduser().resolve()
-                    if isinstance(raw_scope, str)
-                    and raw_scope.strip()
-                    and Path(raw_scope.strip()).expanduser().is_dir()
-                    else resolved_saved
-                )
-                return session_uuid, resolved_saved, scope_root
+        if (
+            isinstance(raw_saved, str)
+            and raw_saved.strip()
+            and (saved_candidate := safe_expanduser(raw_saved.strip())) is not None
+            and saved_candidate.is_dir()
+        ):
+            resolved_saved = saved_candidate.resolve()
+            raw_scope = record.get("context_scope_root")
+            expanded_scope = (
+                safe_expanduser(raw_scope.strip())
+                if isinstance(raw_scope, str) and raw_scope.strip()
+                else None
+            )
+            scope_root = (
+                expanded_scope.resolve()
+                if expanded_scope is not None and expanded_scope.is_dir()
+                else resolved_saved
+            )
+            return session_uuid, resolved_saved, scope_root
 
     repo_root = resolve_enclosing_git_root(launch_working_directory)
     return session_uuid, repo_root, repo_root
@@ -1093,9 +1099,10 @@ def ensure_saved_session_agent_working_directory(
 
     binds_repo = bool(record.get("binds_launch_repository_cwd"))
     raw_wd = record.get("working_directory")
+    expanded_wd = safe_expanduser(raw_wd) if isinstance(raw_wd, str) and raw_wd.strip() else None
     launch_wd = (
-        Path(raw_wd).expanduser().resolve()
-        if isinstance(raw_wd, str) and raw_wd.strip() and Path(raw_wd).expanduser().is_dir()
+        expanded_wd.resolve()
+        if expanded_wd is not None and expanded_wd.is_dir()
         else (fallback_working_directory or Path.cwd()).expanduser().resolve()
     )
     session_uuid, agent_cwd, scope_root = resolve_session_agent_working_directory(
@@ -1140,9 +1147,13 @@ def cleanup_session_agent_working_directories(session_directory: Path) -> None:
             if isinstance(raw_uuid, str) and SAFE_SESSION_UUID_RE.fullmatch(raw_uuid.strip()):
                 candidates.append((cwds_root / raw_uuid.strip()).resolve())
             raw_agent_cwd = record.get("agent_working_directory")
-            if isinstance(raw_agent_cwd, str) and raw_agent_cwd.strip():
+            if (
+                isinstance(raw_agent_cwd, str)
+                and raw_agent_cwd.strip()
+                and (expanded_agent_cwd := safe_expanduser(raw_agent_cwd.strip())) is not None
+            ):
                 with suppress(OSError):
-                    candidates.append(Path(raw_agent_cwd.strip()).expanduser().resolve())
+                    candidates.append(expanded_agent_cwd.resolve())
             for target in dict.fromkeys(candidates):
                 if is_isolated_session_cwd(target) and target.exists():
                     remove_directory_tree(target, ignore_errors=True)
