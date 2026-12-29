@@ -48,6 +48,7 @@ __all__ = [
     "has_local_pi_credentials",
     "infer_harnesses_from_quota_text",
     "inspect_profile_directory",
+    "is_local_desktop_host",
     "parse_agy_oauth_token_dict",
     "parse_agy_oauth_token_file",
     "profile_config",
@@ -308,6 +309,23 @@ def parse_agy_oauth_token_file(token_path: Path) -> tuple[bool, str, str, str]:
     if not token_path.is_file():
         return (False, "", "", "")
     return parse_agy_oauth_token_dict(read_json_object(token_path) or {})
+
+
+def is_local_desktop_host(
+    environ: Mapping[str, str] | None = None,
+    *,
+    platform_name: str | None = None,
+) -> bool:
+    """Return `True` only on a local GUI desktop host, never over SSH, CI, or headless servers."""
+    env = os.environ if environ is None else environ
+    if any(env.get(ssh_var, "").strip() for ssh_var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
+        return False
+    if env.get("CI", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    target_platform = sys.platform if platform_name is None else platform_name
+    if target_platform.startswith("linux"):
+        return bool(env.get("WAYLAND_DISPLAY", "").strip() or env.get("DISPLAY", "").strip())
+    return target_platform in ("darwin", "win32")
 
 
 def read_desktop_agy_oauth_payload(

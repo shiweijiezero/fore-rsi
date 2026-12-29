@@ -38,6 +38,7 @@ from .inspection import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     default_harness_config_dir,
+    is_local_desktop_host,
     resolve_host_home,
     state_root_for_home,
 )
@@ -904,6 +905,7 @@ def build_seat_resolution_signature(
         env.get("ANTHROPIC_API_KEYS"),
         env.get("PI_API_KEYS"),
         env.get(AGY_MEMBERSHIP_LEDGER_ENV_VAR) if normalized == "antigravity" else None,
+        is_local_desktop_host() if normalized == "antigravity" else False,
         ledger_stat,
         tuple(_fast_stat_pair(p) for p in (*watched, *outer_watched)),
         tuple(meta_stats),

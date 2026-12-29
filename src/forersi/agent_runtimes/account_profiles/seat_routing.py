@@ -9,8 +9,9 @@ Sits directly above `oauth_pool` and `quota_monitor`:
     `min(long_resets_at, subscription_expires_at)` runway slack (permanent expiry breaks ties only
     within the same urgency hour), concentrating seats onto the #1 urgent healthy account up to a
     model-aware anti-risk soft concurrency cap (`25.0` default / `15.0` heavy reasoning; control
-    seats weighted `0.15`) before cascading smoothly to #2, #3+ on soft-cap fill, `<20%` 5h low
-    watermark, or `429` cooldown
+    seats weighted `0.15`). Only the active local desktop interactive account reserves a `20%` 5h
+    buffer; all non-desktop background accounts (including remote servers) drain to natural
+    depletion or `429` cooldown before cascading smoothly to #2, #3+
   - Off-loop lease binding (`bind_member_session_oauth_lease`), post-turn reconciliation & clean
     boundary yielding (`reconcile_seat_oauth_lease_after_turn`), single-family failover
     (`failover_member_oauth_profile`), and explicit per-seat pinning (`set_session_seat_assignment`).
@@ -32,7 +33,14 @@ from forersi.agent_runtimes.quota_monitor import (
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.monitoring.budget_pacing import read_parent_outer_session_dir
 
-from .inspection import ISOLATED_PROFILE_HARNESSES, SIGNED_OUT_PROFILE_ID
+from .inspection import (
+    ISOLATED_PROFILE_HARNESSES,
+    SIGNED_OUT_PROFILE_ID,
+    compute_agy_oauth_digest,
+    is_local_desktop_host,
+    parse_agy_oauth_token_dict,
+    read_desktop_agy_oauth_payload,
+)
 from .oauth_pool import (
     INNER_TASK_ONLY_WORKGROUPS,
     SESSION_OAUTH_PROFILES_FILENAME,
@@ -82,7 +90,7 @@ __all__ = [
 
 _SAME_URGENCY_HOUR_SECONDS = 3_600.0
 _TIGHTENING_MULTI_BUCKET_SLACK_SECONDS = 86_400.0
-_SHORT_WINDOW_LOW_WATERMARK = 0.20
+_DESKTOP_INTERACTIVE_SHORT_WINDOW_BUFFER = 0.20
 _DEFAULT_SOFT_CONCURRENCY_CAP = 25.0
 _HEAVY_REASONING_SOFT_CONCURRENCY_CAP = 15.0
 _SEAT_CAP_EPSILON = 1e-6
@@ -371,6 +379,7 @@ def select_ephemeral_session_oauth_profile(
         model=default_model,
         incoming_weight=_HEAVY_EXECUTION_SEAT_WEIGHT,
         allow_idle_ignition=True,
+        home=home,
     )
     return (chosen.profile.profile_id, session_dir)
 
@@ -940,12 +949,49 @@ def _soft_concurrency_cap_for_model(
     return _DEFAULT_SOFT_CONCURRENCY_CAP
 
 
-def _is_below_short_window_low_watermark(item: ProfileRunwayAssessment) -> bool:
-    """Return `True` when `item`'s 5h short window is measured below the 20% low watermark."""
-    return (
+def _desktop_interactive_identity_for_low_short_windows(
+    normalized_harness: str,
+    assessments: Sequence[ProfileRunwayAssessment],
+    *,
+    home: Path | None,
+) -> tuple[str, str] | None:
+    """Resolve the active local Desktop login `(fingerprint, email)` only when a 5h window < 20%."""
+    if normalized_harness != "antigravity":
+        return None
+    if not any(
         item.short_remaining_fraction is not None
-        and item.short_remaining_fraction < _SHORT_WINDOW_LOW_WATERMARK
-    )
+        and item.short_remaining_fraction < _DESKTOP_INTERACTIVE_SHORT_WINDOW_BUFFER
+        for item in assessments
+    ):
+        return None
+    if not is_local_desktop_host():
+        return None
+    payload = read_desktop_agy_oauth_payload(home=home, use_cache=True)
+    if payload is None:
+        return None
+    has_oauth, email, access_token, refresh_token = parse_agy_oauth_token_dict(payload[1])
+    if not has_oauth:
+        return None
+    fingerprint, _ = compute_agy_oauth_digest(email, refresh_token, access_token)
+    email_lower = email.strip().lower() if "@" in email else ""
+    return (fingerprint, email_lower) if (fingerprint or email_lower) else None
+
+
+def _needs_desktop_interactive_headroom(
+    item: ProfileRunwayAssessment,
+    desktop_identity: tuple[str, str] | None,
+) -> bool:
+    """Return `True` only when `item` is the active local Desktop account with 5h < 20%."""
+    if (
+        desktop_identity is None
+        or item.short_remaining_fraction is None
+        or item.short_remaining_fraction >= _DESKTOP_INTERACTIVE_SHORT_WINDOW_BUFFER
+    ):
+        return False
+    desktop_fp, desktop_email_lower = desktop_identity
+    if desktop_fp and item.profile.fingerprint and item.profile.fingerprint == desktop_fp:
+        return True
+    return bool(desktop_email_lower and item.profile.label.strip().lower() == desktop_email_lower)
 
 
 def _physical_waterfall_sort_key(
@@ -1006,15 +1052,16 @@ def _strictly_outranks_for_yield(
     *,
     soft_cap: float,
     incoming_weight: float,
+    desktop_identity: tuple[str, str] | None = None,
 ) -> bool:
     """Return `True` when `candidate` strictly outranks `current` at a clean handoff without ping-pong."""
     if candidate.pi_tier > current.pi_tier:
         return False
-    if _is_below_short_window_low_watermark(candidate):
+    if _needs_desktop_interactive_headroom(candidate, desktop_identity):
         return False
     if candidate.active_seat_load + incoming_weight > soft_cap + _SEAT_CAP_EPSILON:
         return False
-    if _is_below_short_window_low_watermark(current):
+    if _needs_desktop_interactive_headroom(current, desktop_identity):
         return True
     cand_slack = candidate.slack_seconds
     curr_slack = current.slack_seconds
@@ -1049,7 +1096,7 @@ def _find_tighter_yield_candidate(
         pool.enabled_profiles,
         exclude_seat=base_full_seat,
     )
-    tighter = [
+    candidate_assessments = [
         assessed
         for cand in pool.enabled_profiles
         if cand.profile_id != current_profile_id
@@ -1066,11 +1113,23 @@ def _find_tighter_yield_candidate(
             )
         )
         is not None
-        and _strictly_outranks_for_yield(
+    ]
+    if not candidate_assessments:
+        return None
+    desktop_identity = _desktop_interactive_identity_for_low_short_windows(
+        normalized,
+        (current_assessed, *candidate_assessments),
+        home=home,
+    )
+    tighter = [
+        assessed
+        for assessed in candidate_assessments
+        if _strictly_outranks_for_yield(
             assessed,
             current_assessed,
             soft_cap=soft_cap,
             incoming_weight=incoming_weight,
+            desktop_identity=desktop_identity,
         )
     ]
     if not tighter:
@@ -1238,13 +1297,15 @@ def _select_waterfall_profile(
     model: str | None,
     incoming_weight: float,
     allow_idle_ignition: bool,
+    home: Path | None = None,
 ) -> ProfileRunwayAssessment:
     """Select the single highest-priority waterfall account within its anti-risk soft cap.
 
-    Concentrates new seats onto the #1 most urgent healthy account (5h >= 20% and weighted load
-    within its model's soft cap: `25.0` default / `15.0` heavy reasoning) before cascading smoothly
-    to #2, #3, etc. Never dilutes seats onto low-urgency long-cycle accounts while urgent accounts
-    still have headroom.
+    Concentrates new seats onto the #1 most urgent healthy account within its model's soft cap
+    (`25.0` default / `15.0` heavy reasoning) before cascading smoothly to #2, #3, etc. Only the
+    active local desktop interactive account reserves a `20%` 5h buffer; all non-desktop
+    background accounts (including remote servers) drain right down to natural depletion or `429`
+    cooldown without early throttling.
     """
     if len(assessments) == 1:
         return assessments[0]
@@ -1255,11 +1316,16 @@ def _select_waterfall_profile(
 
     ordered = _rank_waterfall_profiles(tier_matched)
     soft_cap = _soft_concurrency_cap_for_model(normalized_harness, model)
+    desktop_identity = _desktop_interactive_identity_for_low_short_windows(
+        normalized_harness,
+        ordered,
+        home=home,
+    )
 
     primary_healthy = [
         item
         for item in ordered
-        if not _is_below_short_window_low_watermark(item)
+        if not _needs_desktop_interactive_headroom(item, desktop_identity)
         and item.active_seat_load + incoming_weight <= soft_cap + _SEAT_CAP_EPSILON
     ]
     lead_primary = primary_healthy[0] if primary_healthy else None
@@ -1297,7 +1363,9 @@ def _select_waterfall_profile(
         return under_cap_low[0]
 
     healthy_wave_pool = [
-        item for item in ordered if not _is_below_short_window_low_watermark(item)
+        item
+        for item in ordered
+        if not _needs_desktop_interactive_headroom(item, desktop_identity)
     ] or ordered
     min_wave = min(
         int((item.active_seat_load + _SEAT_CAP_EPSILON) // soft_cap)
@@ -1373,6 +1441,7 @@ def _select_best_profile_for_seat(
         model=model,
         incoming_weight=_seat_load_weight(base_full_seat),
         allow_idle_ignition=allow_idle_ignition,
+        home=home,
     )
 
 
