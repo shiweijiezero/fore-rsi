@@ -353,7 +353,8 @@ def snapshot_portable_harness_storage(
     When `dirty_members` / `dirty_subworkflows` are provided (periodic background snapshots),
     mirrors only the mutated `(harness, member_stem)` pairs on `session_directory` and the
     mutated child subworkflow directories. When omitted (startup and shutdown full drains),
-    performs a complete pass across every harness and subworkflow.
+    performs a complete pass across every harness and subworkflow. Returns `True` only when every
+    attempted harness snapshot and marker write succeeded.
     """
     return _snapshot_portable_harness_storage_checked(
         session_directory,

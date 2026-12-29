@@ -884,6 +884,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             return
         canonical, inner_dir = resolved
         self.checkpoint.active_inner_session = canonical
+        self._coupled_budget_dirty = True
         if inner_dir is not None:
             write_parent_outer_session_pointer(inner_dir, self.session_directory)
             sync_outer_operator_intent_to_inner(self, inner_dir)
@@ -901,6 +902,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             self.checkpoint.managed_inner_sessions.append(canonical)
         if make_active:
             self.checkpoint.active_inner_session = canonical
+        self._coupled_budget_dirty = True
         if inner_dir is not None:
             from forersi.agent_runtimes.account_profiles import seed_child_session_oauth_profiles
 
@@ -1135,6 +1137,41 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Publish `<session>/shared/upstream_graduation.md` for Infrastructure-layer graduation."""
         return write_upstream_graduation_handoff(self)
 
+    def _apply_coupled_session_budget_snapshot(
+        self,
+        eff: EffectiveSessionBudgetSnapshot | None,
+    ) -> EffectiveSessionBudgetSnapshot | None:
+        """Apply off-loop outer+inner spend snapshots across all stages, including active supervision."""
+        applied = super()._apply_coupled_session_budget_snapshot(eff)
+        if applied is not None and applied.is_coupled and not self.shutting_down:
+            combined = applied.combined_usage
+            inner_total = combined.total.subtract(applied.own_usage.total)
+            own_by_harness = normalize_harness_usage_map(applied.own_usage.by_harness)
+            combined_by_harness = normalize_harness_usage_map(combined.by_harness)
+            inner_by_harness = {
+                hk: delta
+                for hk, hu in combined_by_harness.items()
+                if (delta := hu.subtract(own_by_harness.get(hk, TokenUsage()))).total_tokens > 0
+                or delta.cost_usd > 0.0
+            }
+            self._cached_inner_usage = (inner_total, inner_by_harness)
+            self.task.record_usage(
+                total_tokens=combined.total.total_tokens,
+                cost_usd=combined.total.cost_usd,
+                by_harness=combined_by_harness,
+                priced_tokens=combined.total.priced_tokens,
+                unpriced_tokens=combined.total.unpriced_tokens,
+            )
+            if self.task.should_stop:
+                self.operator_interrupt.set()
+            else:
+                for hk, reason in self.task.exhausted_harness_budgets().items():
+                    if hk not in self.agent_scheduler.exhausted_harnesses:
+                        self.subflow_tasks.create_task(
+                            self.handle_harness_budget_exhausted(hk, reason)
+                        )
+        return applied
+
     def on_usage_updated(
         self,
         summary: SessionUsageSummary,
@@ -1162,7 +1199,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         merged_by_harness = normalize_harness_usage_map(summary.by_harness)
         for hk, hu in inner_by_harness.items():
             merged_by_harness[hk] = merged_by_harness.get(hk, TokenUsage()).add(hu)
+        combined_tokens = summary.total.total_tokens + inner_total.total_tokens
         combined_cost = summary.total.cost_usd + inner_total.cost_usd
+        combined_priced = summary.total.priced_tokens + inner_total.priced_tokens
+        combined_unpriced = summary.total.unpriced_tokens + inner_total.unpriced_tokens
         coupled_eff: EffectiveSessionBudgetSnapshot | None = None
         if (
             self.checkpoint.managed_inner_sessions
@@ -1173,13 +1213,23 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 self._latest_coupled_budget_snapshot,
                 own_override=summary,
             )
+            combined_tokens = max(combined_tokens, coupled_eff.combined_usage.total.total_tokens)
             combined_cost = max(combined_cost, coupled_eff.combined_usage.total.cost_usd)
+            combined_priced = max(combined_priced, coupled_eff.combined_usage.total.priced_tokens)
+            combined_unpriced = max(
+                combined_unpriced, coupled_eff.combined_usage.total.unpriced_tokens
+            )
+            for hk, hu in normalize_harness_usage_map(
+                coupled_eff.combined_usage.by_harness
+            ).items():
+                prev_h = merged_by_harness.get(hk)
+                merged_by_harness[hk] = hu if prev_h is None else prev_h.merge_max(hu)
         self.task.record_usage(
-            total_tokens=summary.total.total_tokens + inner_total.total_tokens,
+            total_tokens=combined_tokens,
             cost_usd=combined_cost,
             by_harness=merged_by_harness,
-            priced_tokens=summary.total.priced_tokens + inner_total.priced_tokens,
-            unpriced_tokens=summary.total.unpriced_tokens + inner_total.unpriced_tokens,
+            priced_tokens=combined_priced,
+            unpriced_tokens=combined_unpriced,
         )
         if self.task.should_stop or self._check_pause_at_cost_limit(
             max(self.task.used_cost_usd, combined_cost),
@@ -1198,23 +1248,41 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Poll merged outer+inner spend against `pause_at_cost_usd` during active supervision."""
         if self.pause_at_cost_usd is None or self.shutting_down:
             return
+        own_cost = (
+            self.cached_usage_summary.total.cost_usd
+            if self.cached_usage_summary is not None
+            else 0.0
+        )
+        inner_cost = (
+            self._cached_inner_usage[0].cost_usd if self._cached_inner_usage is not None else 0.0
+        )
+        fallback_cost = max(self.task.used_cost_usd, own_cost + inner_cost)
         if coupled_snapshot is not None and coupled_snapshot.is_coupled:
-            effective_cost = max(
-                self.task.used_cost_usd, coupled_snapshot.combined_usage.total.cost_usd
+            projected = self._merge_coupled_budget_snapshot_monotonically(
+                coupled_snapshot,
+                own_override=self.cached_usage_summary,
             )
-            if self._check_pause_at_cost_limit(effective_cost, coupled_snapshot=coupled_snapshot):
+            effective_cost = max(fallback_cost, projected.combined_usage.total.cost_usd)
+            if self._check_pause_at_cost_limit(effective_cost, coupled_snapshot=projected):
                 self.operator_interrupt.set()
             return
         if self.checkpoint.managed_inner_sessions:
             if self._coupled_budget_watcher_active and self.active_event.is_set():
                 cached_eff = self._latest_coupled_budget_snapshot
                 if cached_eff is not None and cached_eff.is_coupled:
-                    effective_cost = max(
-                        self.task.used_cost_usd,
-                        cached_eff.combined_usage.total.cost_usd,
+                    projected = self._merge_coupled_budget_snapshot_monotonically(
+                        cached_eff,
+                        own_override=self.cached_usage_summary,
                     )
-                    if self._check_pause_at_cost_limit(effective_cost, coupled_snapshot=cached_eff):
+                    effective_cost = max(fallback_cost, projected.combined_usage.total.cost_usd)
+                    if self._check_pause_at_cost_limit(
+                        effective_cost, coupled_snapshot=projected
+                    ):
                         self.operator_interrupt.set()
+                    return
+                self._coupled_budget_dirty = True
+                if self._check_pause_at_cost_limit(fallback_cost):
+                    self.operator_interrupt.set()
                 return
             self.refresh_combined_budget_usage()
         else:

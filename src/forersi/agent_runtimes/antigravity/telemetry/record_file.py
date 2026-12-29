@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import threading
-import time
 from collections import OrderedDict
 from collections.abc import Collection, Iterable
 from contextlib import suppress
@@ -55,11 +55,10 @@ __all__ = [
 AGY_BRAIN_STORES: tuple[str, ...] = ("antigravity-cli", "antigravity")
 
 _AGY_PROFILE_STORE_CACHE_LOCK = threading.Lock()
-_AGY_PROFILE_STORE_CACHE: tuple[Path, Path, tuple[int, int] | None, float, tuple[Path, ...]] | None = None
-_AGY_PROFILE_STORE_CACHE_TTL_SECONDS = 5.0
+_AGY_PROFILE_STORE_CACHE: tuple[Path, Path, tuple[object, ...], tuple[Path, ...]] | None = None
 
 _AGY_FOREIGN_IDS_CACHE_LOCK = threading.Lock()
-_AGY_FOREIGN_IDS_CACHE: OrderedDict[Path, tuple[tuple[int, int] | None, frozenset[str]]] = (
+_AGY_FOREIGN_IDS_CACHE: OrderedDict[Path, tuple[tuple[int, int, int] | None, frozenset[str]]] = (
     OrderedDict()
 )
 
@@ -85,35 +84,62 @@ def _normalize_owned_uuids(
     return ordered
 
 
+def _profile_store_tree_sig(profiles_root: Path) -> tuple[object, ...] | None:
+    """Build a structural signature across `profiles_root` and its `acct-*/{brain,conversations}` entries."""
+    try:
+        root_st = profiles_root.stat()
+        entries = sorted(profiles_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+    child_sigs: list[tuple[object, ...]] = []
+    for entry in entries:
+        try:
+            est = entry.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(est.st_mode) or is_link_or_junction(entry):
+            continue
+        sub_sigs: list[tuple[str, int, int, int, str | None]] = []
+        for sub_name in ("brain", "conversations"):
+            sub_path = entry / sub_name
+            try:
+                sst = sub_path.lstat()
+            except OSError:
+                continue
+            link_target: str | None = None
+            if stat.S_ISLNK(sst.st_mode) or is_link_or_junction(sub_path):
+                with suppress(OSError):
+                    link_target = os.readlink(sub_path)
+            sub_sigs.append((sub_name, sst.st_ino, sst.st_mtime_ns, sst.st_mode, link_target))
+        child_sigs.append((entry.name, est.st_ino, est.st_mtime_ns, tuple(sub_sigs)))
+    return (root_st.st_ino, root_st.st_mtime_ns, root_st.st_size, tuple(child_sigs))
+
+
 def iter_agy_profile_store_roots() -> tuple[Path, ...]:
     """Return deduplicated isolated profile store roots distinct from the active `$HOME/.gemini/*` stores.
 
     Includes both legacy unlinked profile directories and resolved targets of symlinked
     `profiles/acct-*/{brain,conversations}` (so alternate-`$HOME` processes sharing a host's
     `XDG_STATE_HOME` still discover, bind, snapshot, and clean their own conversations).
-    Cached by `(profiles_root, native_root, profiles_dir_sig)` with a 5s TTL so multi-member
-    snapshot and usage passes do not re-walk every isolated account directory per seat.
+    Cached by `(profiles_root, native_root, tree_sig)` covering child `acct-*` directories and
+    their `brain`/`conversations` symlink targets so mutations invalidate immediately.
     """
     global _AGY_PROFILE_STORE_CACHE
     profiles_root = isolated_profiles_directory("antigravity")
     native_root = resolve_host_home() / ".gemini"
-    try:
-        st = profiles_root.stat()
-        dir_sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
-    except OSError:
+    tree_sig = _profile_store_tree_sig(profiles_root)
+    if tree_sig is None:
         return ()
 
-    now_mono = time.monotonic()
     with _AGY_PROFILE_STORE_CACHE_LOCK:
         cached = _AGY_PROFILE_STORE_CACHE
         if (
             cached is not None
             and cached[0] == profiles_root
             and cached[1] == native_root
-            and cached[2] == dir_sig
-            and (now_mono - cached[3]) < _AGY_PROFILE_STORE_CACHE_TTL_SECONDS
+            and cached[2] == tree_sig
         ):
-            return cached[4]
+            return cached[3]
 
     seen: set[Path] = set()
     for store_name in AGY_BRAIN_STORES:
@@ -139,7 +165,7 @@ def iter_agy_profile_store_roots() -> tuple[Path, ...]:
                         roots.append(store_root)
     result = tuple(roots)
     with _AGY_PROFILE_STORE_CACHE_LOCK:
-        _AGY_PROFILE_STORE_CACHE = (profiles_root, native_root, dir_sig, now_mono, result)
+        _AGY_PROFILE_STORE_CACHE = (profiles_root, native_root, tree_sig, result)
     return result
 
 
@@ -368,7 +394,7 @@ def read_agy_foreign_host_ids(agy_directory: Path) -> set[str]:
     marker = agy_directory / ".foreign-host-ids"
     try:
         st = marker.stat()
-        sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        sig: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
         sig = None
     with _AGY_FOREIGN_IDS_CACHE_LOCK:

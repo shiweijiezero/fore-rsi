@@ -1551,14 +1551,16 @@ class BaseAgent:
             and calls.expected is expected
         ):
             self.step_tool_calls = None
-        await self.base_workflow.record_member_turn_usage_async(
-            self,
-            node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
-            uncancelled=True,
-        )
-        if self.active_step_name == step:
-            self.active_step_name = None
-            self.base_workflow.publish_agent_states()
+        try:
+            await self.base_workflow.record_member_turn_usage_async(
+                self,
+                node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                uncancelled=True,
+            )
+        finally:
+            if self.active_step_name == step:
+                self.active_step_name = None
+                self.base_workflow.publish_agent_states()
 
     # ------------------------------------------------------------------
     # Active-work spans, subagent slots, runtime tool sync, and lifecycle

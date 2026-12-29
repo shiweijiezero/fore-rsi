@@ -1466,15 +1466,6 @@ class BaseWorkflow(ABC):
         """Run workflow-level post-attempt hooks when an agent turn attempt settles."""
         _ = agent, credited_by_node, started_clock, ended_clock
 
-    def record_member_turn_usage(
-        self,
-        agent: BaseAgent,
-        *,
-        node_ids: Sequence[str] = (),
-    ) -> None:
-        """Attribute a member's newly consumed tokens/cost since its last turn watermark to `node_ids`."""
-        self.usage_ledger.record_member_turn_usage(agent, node_ids=node_ids)
-
     async def record_member_turn_usage_async(
         self,
         agent: BaseAgent,
@@ -2152,20 +2143,6 @@ class BaseWorkflow(ABC):
             return True
         return False
 
-    def flush_usage(
-        self,
-        *,
-        active_seconds: float | None = None,
-        items: Sequence[ExplorationItem] | None = None,
-        force: bool = False,
-    ) -> SessionUsageSummary:
-        """Persist session usage and schedule throttled off-loop portable snapshots."""
-        return self.usage_ledger.flush_usage(
-            active_seconds=active_seconds,
-            items=items,
-            force=force,
-        )
-
     async def flush_usage_async(
         self,
         *,
@@ -2173,7 +2150,7 @@ class BaseWorkflow(ABC):
         items: Sequence[ExplorationItem] | None = None,
         force: bool = False,
     ) -> SessionUsageSummary:
-        """Off-loop equivalent of `flush_usage` for async runtime and teardown paths."""
+        """Persist session usage off-loop via the singleflight writer and throttled snapshots."""
         return await self.usage_ledger.flush_usage_async(
             active_seconds=active_seconds,
             items=items,

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from collections import OrderedDict
@@ -65,7 +66,7 @@ AGY_SYSTEM_SENDER_RE = re.compile(r"\bsender=([0-9a-fA-F-]{36})\b")
 _AGY_TRANSCRIPT_PATH_CACHE: OrderedDict[tuple[Path | None, str | None, str], tuple[float, Path]] = (
     OrderedDict()
 )
-_AGY_BINDING_TEXT_CACHE: OrderedDict[Path, tuple[tuple[int, int] | None, str | None]] = (
+_AGY_BINDING_TEXT_CACHE: OrderedDict[Path, tuple[tuple[int, int, int] | None, str | None]] = (
     OrderedDict()
 )
 
@@ -323,23 +324,35 @@ def collect_single_agy_member(
     return built
 
 
-def _read_binding_text_cached_strict(path: Path) -> tuple[str | None, tuple[int, int] | None]:
-    """Read optional binding text using a `(mtime_ns, size)` cache, preserving strict lock semantics."""
-    sig = stat_sig(path)
-    if sig is None:
+def _read_binding_text_cached_strict(
+    path: Path,
+) -> tuple[str | None, tuple[int, int, int] | None]:
+    """Read optional binding text using an `(ino, mtime_ns, size)` cache, preserving strict lock semantics."""
+    try:
+        file_stat = path.stat()
+    except FileNotFoundError:
         return None, None
+    sig = (file_stat.st_ino, file_stat.st_mtime_ns, file_stat.st_size)
     with JSONL_CACHE_LOCK:
         cached = _AGY_BINDING_TEXT_CACHE.get(path)
         if cached is not None and cached[0] == sig:
             _AGY_BINDING_TEXT_CACHE.move_to_end(path)
             return cached[1], sig
-    text, actual_sig = read_binding_text_strict(path)
-    if actual_sig is not None:
-        with JSONL_CACHE_LOCK:
-            _AGY_BINDING_TEXT_CACHE[path] = (actual_sig, text)
-            _AGY_BINDING_TEXT_CACHE.move_to_end(path)
-            while len(_AGY_BINDING_TEXT_CACHE) > 4096:
-                _AGY_BINDING_TEXT_CACHE.popitem(last=False)
+    try:
+        with path.open("rb") as handle:
+            open_stat = os.fstat(handle.fileno())
+            raw = handle.read()
+    except FileNotFoundError:
+        if stat_sig(path) is not None:
+            raise
+        return None, None
+    text = raw.decode("utf-8", errors="replace")
+    actual_sig = (open_stat.st_ino, open_stat.st_mtime_ns, open_stat.st_size)
+    with JSONL_CACHE_LOCK:
+        _AGY_BINDING_TEXT_CACHE[path] = (actual_sig, text)
+        _AGY_BINDING_TEXT_CACHE.move_to_end(path)
+        while len(_AGY_BINDING_TEXT_CACHE) > 4096:
+            _AGY_BINDING_TEXT_CACHE.popitem(last=False)
     return text, actual_sig
 
 
@@ -375,7 +388,7 @@ def _collect_agy_member_with_status(
             if raw_history
             else []
         )
-        scope_sigs: list[tuple[Path, tuple[int, int] | None]] = []
+        scope_sigs: list[tuple[Path, tuple[int, int, int] | None]] = []
         for scope_file in scope_files:
             raw_scope, scope_sig = _read_binding_text_cached_strict(scope_file)
             if raw_scope is None:
@@ -509,21 +522,45 @@ def find_agy_transcript(
     """Locate Antigravity's `transcript.jsonl` in workflow-owned `conversations/` or `~/.gemini`."""
     raw_cache_key = (agy_dir, member_stem, conversation_id)
     now_mono = time.monotonic()
+    cached_path: Path | None = None
     with JSONL_CACHE_LOCK:
         cached = _AGY_TRANSCRIPT_PATH_CACHE.get(raw_cache_key)
-        if cached is not None and (now_mono - cached[0]) < 10.0 and cached[1].is_file():
+        if cached is not None and (now_mono - cached[0]) < 10.0:
             _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(raw_cache_key)
-            return cached[1]
+            cached_path = cached[1]
+    if cached_path is not None:
+        if cached_path.is_file():
+            return cached_path
+        with JSONL_CACHE_LOCK:
+            if (
+                (cur := _AGY_TRANSCRIPT_PATH_CACHE.get(raw_cache_key)) is not None
+                and cur[1] == cached_path
+            ):
+                _AGY_TRANSCRIPT_PATH_CACHE.pop(raw_cache_key, None)
 
     resolved_agy = agy_dir.resolve() if agy_dir is not None else None
     cache_key = (resolved_agy, member_stem, conversation_id)
     if cache_key != raw_cache_key:
+        cached_resolved: Path | None = None
+        cached_entry: tuple[float, Path] | None = None
         with JSONL_CACHE_LOCK:
             cached = _AGY_TRANSCRIPT_PATH_CACHE.get(cache_key)
-            if cached is not None and (now_mono - cached[0]) < 10.0 and cached[1].is_file():
+            if cached is not None and (now_mono - cached[0]) < 10.0:
                 _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(cache_key)
-                _AGY_TRANSCRIPT_PATH_CACHE[raw_cache_key] = cached
-                return cached[1]
+                cached_resolved = cached[1]
+                cached_entry = cached
+        if cached_resolved is not None:
+            if cached_resolved.is_file():
+                if cached_entry is not None:
+                    with JSONL_CACHE_LOCK:
+                        _AGY_TRANSCRIPT_PATH_CACHE[raw_cache_key] = cached_entry
+                return cached_resolved
+            with JSONL_CACHE_LOCK:
+                if (
+                    (cur := _AGY_TRANSCRIPT_PATH_CACHE.get(cache_key)) is not None
+                    and cur[1] == cached_resolved
+                ):
+                    _AGY_TRANSCRIPT_PATH_CACHE.pop(cache_key, None)
 
     rel_log = Path(".system_generated") / "logs" / "transcript.jsonl"
     owned_match: Path | None = None
@@ -547,11 +584,15 @@ def find_agy_transcript(
         *(native_root / store / "brain" / conversation_id for store in AGY_BRAIN_STORES),
         *(brain_root / conversation_id for brain_root in iter_unlinked_agy_profile_brain_dirs()),
     ]
+    has_unlinked_native = False
     for native_brain in candidate_brains:
-        if owned_match is not None and is_link_or_junction(native_brain):
+        is_linked = is_link_or_junction(native_brain)
+        if owned_match is not None and is_linked:
             continue
         candidate = native_brain / rel_log
-        if not candidate.is_file():
+        native_dir_exists = not is_linked and native_brain.is_dir()
+        candidate_exists = candidate.is_file()
+        if not native_dir_exists and not candidate_exists:
             continue
         if not can_use_native_agy_brain(
             conversation_id,
@@ -560,14 +601,26 @@ def find_agy_transcript(
             foreign_ids=foreign_ids,
         ):
             continue
+        if native_dir_exists:
+            has_unlinked_native = True
+        if not candidate_exists:
+            continue
         if owned_match is None:
             chosen = candidate.resolve()
             break
         with suppress(OSError):
-            if candidate.stat().st_size > owned_match.stat().st_size:
+            if candidate.stat().st_size >= owned_match.stat().st_size:
                 chosen = candidate.resolve()
                 break
-    if chosen is not None:
+    # Skip 10s path caching when an unlinked native brain coexists with a mirrored copy so
+    # newly appended native turns are never masked by a stale mirror path.
+    if has_unlinked_native:
+        with JSONL_CACHE_LOCK:
+            _AGY_TRANSCRIPT_PATH_CACHE.pop(cache_key, None)
+            _AGY_TRANSCRIPT_PATH_CACHE.pop(raw_cache_key, None)
+            if member_stem is not None and resolved_agy is not None:
+                _AGY_TRANSCRIPT_PATH_CACHE.pop((resolved_agy, None, conversation_id), None)
+    elif chosen is not None:
         with JSONL_CACHE_LOCK:
             _AGY_TRANSCRIPT_PATH_CACHE[cache_key] = (now_mono, chosen)
             _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(cache_key)
@@ -863,17 +916,3 @@ def _parse_acp_usd_cost(raw_cost: str | None) -> float | None:
     ):
         return float(cost_data["amount"])
     return None
-
-
-def read_acp_usd_cost(cost_file: Path, *, strict: bool = False) -> float | None:
-    """Read a positive USD cost amount from an Antigravity `.cost.json` file if present."""
-    if strict:
-        raw_cost, _ = read_binding_text_strict(cost_file)
-        return _parse_acp_usd_cost(raw_cost)
-    if not cost_file.is_file():
-        return None
-    try:
-        raw_cost = cost_file.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    return _parse_acp_usd_cost(raw_cost)

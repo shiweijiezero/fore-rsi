@@ -94,6 +94,8 @@ class SessionUsageLedger:
         self._workflow = workflow
         self._node_usage_loaded: bool = False
         self._node_usage_load_lock: asyncio.Lock | None = None
+        self._node_usage_load_task: asyncio.Task[None] | None = None
+        self._deferred_subworkflow_folds: list[tuple[str, SessionUsageSummary, str | None]] = []
         self._by_node_usage: dict[str, TokenUsage] = {}
         self._member_usage_watermarks: dict[str, TokenUsage] = {}
         self.cached_member_usages: dict[tuple[str, str, str], MemberUsage] = {}
@@ -289,6 +291,35 @@ class SessionUsageLedger:
             )
             self._ingest_member_cache_samples(live_baseline.members)
 
+        if self._deferred_subworkflow_folds:
+            deferred = list(self._deferred_subworkflow_folds)
+            self._deferred_subworkflow_folds.clear()
+            for sub_name, sub_summary, sub_node_id in deferred:
+                self.fold_subworkflow_usage(sub_name, sub_summary, node_id=sub_node_id)
+
+    def _schedule_initial_usage_hydration(self) -> None:
+        """Schedule off-loop resume hydration when a child update arrives before baseline load."""
+        if self._node_usage_loaded or self._workflow.storage_abandoned:
+            return
+        if self._node_usage_load_task is not None and not self._node_usage_load_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.ensure_node_usage_loaded_async(), name="usage-hydration")
+        self._node_usage_load_task = task
+
+        def _clear_ref(done_task: asyncio.Task[None]) -> None:
+            if self._node_usage_load_task is done_task:
+                self._node_usage_load_task = None
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.warning("Background usage ledger hydration failed: {}", exc)
+
+        task.add_done_callback(_clear_ref)
+
     def ensure_endpoint_cache_samples_hydrated(self) -> None:
         """Hydrate session-wide `CacheGapSample` observations once on the root workflow owner.
 
@@ -308,42 +339,6 @@ class SessionUsageLedger:
             if harnesses_dir.is_dir():
                 with suppress(OSError, ValueError):
                     wf.collect_usage()
-
-    def record_member_turn_usage(
-        self,
-        agent: BaseAgent,
-        *,
-        node_ids: Sequence[str] = (),
-    ) -> None:
-        """Attribute a member's newly consumed tokens/cost since its last turn watermark to `node_ids`.
-
-        Synchronous fallback for non-async callers. Async workflow paths should call
-        `record_member_turn_usage_async()` so transcript reads never block the event loop.
-        """
-        workflow = self._workflow
-        with suppress(OSError, ValueError):
-            self.ensure_node_usage_loaded()
-            if self.cached_usage_summary is None and not self.cached_member_usages:
-                self.collect_usage()
-            short_harness = normalize_short_harness(agent.agent_runtime.harness_name)
-            workgroup_name = agent.workgroup.workgroup_name
-            agent_name = agent.agent_name
-            live_member, fallback_prompt_tokens = self._read_single_member_usage_sync(
-                workflow.session_directory,
-                workgroup_name=workgroup_name,
-                agent_name=agent_name,
-                short_harness=short_harness,
-                role_names=tuple(workflow.agent_roles.keys()),
-            )
-            self._apply_member_turn_usage_on_loop(
-                agent,
-                workgroup_name=workgroup_name,
-                agent_name=agent_name,
-                short_harness=short_harness,
-                live_member=live_member,
-                fallback_prompt_tokens=fallback_prompt_tokens,
-                node_ids=node_ids,
-            )
 
     async def record_member_turn_usage_async(
         self,
@@ -390,7 +385,8 @@ class SessionUsageLedger:
             await _run()
             return
         task = asyncio.create_task(_run())
-        await drain_tasks_uncancelled((task,), cancel=False)
+        if await drain_tasks_uncancelled((task,), cancel=False):
+            raise asyncio.CancelledError()
 
     @staticmethod
     def _read_single_member_usage_sync(
@@ -439,7 +435,16 @@ class SessionUsageLedger:
             if live_member is not None
             and (
                 prior_member is None
-                or live_member.usage.total_tokens >= prior_member.usage.total_tokens
+                or (
+                    live_member.usage.total_tokens,
+                    live_member.usage.turns,
+                    live_member.usage.cost_usd,
+                )
+                >= (
+                    prior_member.usage.total_tokens,
+                    prior_member.usage.turns,
+                    prior_member.usage.cost_usd,
+                )
             )
             else prior_member
         )
@@ -613,7 +618,7 @@ class SessionUsageLedger:
 
     def persist_usage_coalesced(self, summary: SessionUsageSummary) -> None:
         """Schedule off-loop singleflight `runtime/usage.json` persistence with 150ms burst coalescing."""
-        if self._workflow.storage_abandoned or summary.is_empty:
+        if self._workflow.storage_abandoned or summary.is_empty or not self._node_usage_loaded:
             return
         self._stage_pending_usage_summary(summary)
         try:
@@ -630,10 +635,15 @@ class SessionUsageLedger:
         self._kick_usage_writer()
 
     def flush_pending_usage(self) -> None:
-        """Write any pending coalesced `SessionUsageSummary` snapshot synchronously (offline/shutdown)."""
+        """Write any pending coalesced `SessionUsageSummary` snapshot synchronously (offline/no-loop)."""
         summary = self._pending_usage_summary
         self._cancel_pending_usage_timer()
-        if summary is None or self._workflow.storage_abandoned or summary.is_empty:
+        if (
+            summary is None
+            or self._workflow.storage_abandoned
+            or summary.is_empty
+            or not self._node_usage_loaded
+        ):
             return
         with suppress(OSError):
             save_session_usage(self._workflow.session_directory, summary)
@@ -642,14 +652,33 @@ class SessionUsageLedger:
 
     async def drain_pending_usage_writes(self) -> None:
         """Drain any pending coalesced `runtime/usage.json` write to completion without cancellation loss."""
-        if self._pending_usage_handle is not None:
-            self._pending_usage_handle.cancel()
-            self._pending_usage_handle = None
-        if self._pending_usage_summary is not None and not self._workflow.storage_abandoned:
-            self._kick_usage_writer()
-        writer = self._usage_write_task
-        if writer is not None and not writer.done():
-            await drain_tasks_uncancelled((writer,), cancel=False)
+        caught_cancel = False
+        load_task = self._node_usage_load_task
+        if (
+            load_task is not None
+            and not load_task.done()
+            and await drain_tasks_uncancelled((load_task,), cancel=False)
+        ):
+            caught_cancel = True
+        for _ in range(3):
+            if self._pending_usage_handle is not None:
+                self._pending_usage_handle.cancel()
+                self._pending_usage_handle = None
+            if (
+                self._pending_usage_summary is not None
+                and not self._workflow.storage_abandoned
+                and self._node_usage_loaded
+            ):
+                self._kick_usage_writer()
+            writer = self._usage_write_task
+            if writer is None or writer.done():
+                break
+            if await drain_tasks_uncancelled((writer,), cancel=False):
+                caught_cancel = True
+            if self._pending_usage_summary is None:
+                break
+        if caught_cancel:
+            raise asyncio.CancelledError()
 
     def schedule_portable_harness_snapshot(
         self, *, force: bool = False
@@ -706,13 +735,13 @@ class SessionUsageLedger:
                     snapshot_portable_harness_storage,
                 )
 
-                snapshotted = await asyncio.to_thread(
+                ok = await asyncio.to_thread(
                     snapshot_portable_harness_storage,
                     workflow.session_directory,
                     dirty_members=dirty_members_arg,
                     dirty_subworkflows=dirty_subworkflows_arg,
                 )
-                if snapshotted:
+                if ok:
                     self._last_portable_snapshot_at = time.monotonic()
                     succeeded = True
             except (OSError, sqlite3.Error):
@@ -737,16 +766,23 @@ class SessionUsageLedger:
         member runtimes have closed so relocated or resumed sessions retain complete transcripts.
         """
         workflow = self._workflow
-        await self.drain_pending_usage_writes()
+        caught_cancel = False
+        try:
+            await self.drain_pending_usage_writes()
+        except asyncio.CancelledError:
+            caught_cancel = True
         if (
             self._post_close_shutdown_active
             and self._shutdown_portable_snapshot_done
             and not self._has_dirty_portable_targets()
         ):
+            if caught_cancel:
+                raise asyncio.CancelledError()
             return
         in_flight = self._portable_snapshot_task
         if in_flight is not None and not in_flight.done():
-            await drain_tasks_uncancelled((in_flight,), cancel=False)
+            if await drain_tasks_uncancelled((in_flight,), cancel=False):
+                caught_cancel = True
             if in_flight.done() and not in_flight.cancelled():
                 in_flight_exc = in_flight.exception()
                 if in_flight_exc is not None and not isinstance(
@@ -764,7 +800,8 @@ class SessionUsageLedger:
                 workflow.session_directory,
             )
         )
-        await drain_tasks_uncancelled((snapshot_call,), cancel=False)
+        if await drain_tasks_uncancelled((snapshot_call,), cancel=False):
+            caught_cancel = True
         snapshot_exc = (
             snapshot_call.exception()
             if snapshot_call.done() and not snapshot_call.cancelled()
@@ -781,83 +818,20 @@ class SessionUsageLedger:
                 workflow.session_directory,
                 snapshot_exc,
             )
-            return
-        if not snapshot_ok:
+        elif not snapshot_ok:
             logger.warning(
                 "Final portable harness snapshot reported partial failure for {}; keeping dirty state.",
                 workflow.session_directory,
             )
-            return
-        self._last_portable_snapshot_at = time.monotonic()
-        self._dirty_snapshot_members.clear()
-        self._dirty_snapshot_subworkflows.clear()
-        self._full_portable_snapshot_pending = False
-        if self._post_close_shutdown_active:
-            self._shutdown_portable_snapshot_done = True
-
-    def flush_usage(
-        self,
-        *,
-        active_seconds: float | None = None,
-        items: Sequence[ExplorationItem] | None = None,
-        force: bool = False,
-    ) -> SessionUsageSummary:
-        """Persist session usage without blocking the event loop on routine 5s portable snapshots.
-
-        During live execution (`force=False` and not `shutting_down`), returns the cached summary
-        with updated elapsed seconds, coalesces `runtime/usage.json` writes off-loop, and leaves
-        portable harness mirroring to the 180s throttled dirty-only background worker. Only forced
-        or teardown flushes run a full disk reconciliation.
-        """
-        workflow = self._workflow
-        if workflow.storage_abandoned:
-            self._cancel_pending_usage_timer()
-            return SessionUsageSummary()
-        if (
-            self._post_close_shutdown_active
-            and self._shutdown_usage_flushed
-            and active_seconds is None
-            and items is None
-            and self.cached_usage_summary is not None
-        ):
-            return self.cached_usage_summary
-        force_flush = force or workflow.shutting_down
-        if not force_flush:
-            self.schedule_portable_harness_snapshot()
-            if items is None and self.cached_usage_summary is not None:
-                cached = self.cached_usage_summary
-                if active_seconds is not None and cached.active_seconds != active_seconds:
-                    cached = replace(cached, active_seconds=active_seconds)
-                    self.cached_usage_summary = cached
-                if not cached.is_empty and (time.monotonic() - self._last_usage_written_at) >= 1.5:
-                    self.persist_usage_coalesced(cached)
-                return cached
-            summary = self.collect_usage(active_seconds=active_seconds, items=items)
-            if not summary.is_empty:
-                self.persist_usage_coalesced(summary)
-            return summary
-
-        self._cancel_pending_usage_timer()
-        if not self.has_completed_shutdown_snapshot or self._has_dirty_portable_targets():
-            with suppress(OSError, sqlite3.Error):
-                from forersi.sessions.snapshots import (
-                    snapshot_portable_harness_storage,
-                )
-
-                if snapshot_portable_harness_storage(workflow.session_directory):
-                    self._last_portable_snapshot_at = time.monotonic()
-                    self._dirty_snapshot_members.clear()
-                    self._dirty_snapshot_subworkflows.clear()
-                    self._full_portable_snapshot_pending = False
-                    if self._post_close_shutdown_active:
-                        self._shutdown_portable_snapshot_done = True
-        summary = self.collect_usage(active_seconds=active_seconds, items=items)
-        if not summary.is_empty:
-            save_session_usage(workflow.session_directory, summary)
-            self._last_usage_written_at = time.monotonic()
-        if self._post_close_shutdown_active:
-            self._shutdown_usage_flushed = True
-        return summary
+        else:
+            self._last_portable_snapshot_at = time.monotonic()
+            self._dirty_snapshot_members.clear()
+            self._dirty_snapshot_subworkflows.clear()
+            self._full_portable_snapshot_pending = False
+            if self._post_close_shutdown_active:
+                self._shutdown_portable_snapshot_done = True
+        if caught_cancel:
+            raise asyncio.CancelledError()
 
     async def flush_usage_async(
         self,
@@ -866,7 +840,7 @@ class SessionUsageLedger:
         items: Sequence[ExplorationItem] | None = None,
         force: bool = False,
     ) -> SessionUsageSummary:
-        """Off-loop equivalent of `flush_usage` used by async runner and subworkflow teardown paths."""
+        """Persist session usage off-loop via the singleflight writer and throttled snapshots."""
         workflow = self._workflow
         if workflow.storage_abandoned:
             self._cancel_pending_usage_timer()
@@ -903,9 +877,9 @@ class SessionUsageLedger:
             member_watermarks=watermarks_snap,
         )
         merged = self._merge_collected_usage_on_loop(collected)
-        if not merged.is_empty and not workflow.storage_abandoned:
-            await asyncio.to_thread(save_session_usage, workflow.session_directory, merged)
-            self._last_usage_written_at = time.monotonic()
+        if not merged.is_empty and not workflow.storage_abandoned and self._node_usage_loaded:
+            self._stage_pending_usage_summary(merged)
+            await self.drain_pending_usage_writes()
         return merged
 
     def fold_subworkflow_usage(
@@ -924,12 +898,26 @@ class SessionUsageLedger:
         if workflow.storage_abandoned:
             return
         with suppress(OSError, ValueError):
-            if not self._node_usage_loaded and not workflow.resume:
-                saved = read_saved_session_usage(workflow.session_directory)
-                self._apply_initial_usage_baseline_on_loop(saved, None)
             clean_sub = subworkflow_name.strip()
             if not clean_sub:
                 return
+            clean_nid = node_id.strip() if node_id and node_id.strip() else None
+            if not self._node_usage_loaded:
+                if not workflow.resume:
+                    saved = read_saved_session_usage(workflow.session_directory)
+                    self._apply_initial_usage_baseline_on_loop(saved, None)
+                else:
+                    # Never overwrite persisted parent history before resume hydration completes;
+                    # queue the child summary so it folds against real saved watermarks once loaded.
+                    self._deferred_subworkflow_folds = [
+                        item
+                        for item in self._deferred_subworkflow_folds
+                        if not (item[0] == clean_sub and item[2] == clean_nid)
+                    ]
+                    self._deferred_subworkflow_folds.append((clean_sub, sub_summary, clean_nid))
+                    self._dirty_snapshot_subworkflows.add(clean_sub)
+                    self._schedule_initial_usage_hydration()
+                    return
             changed = False
             for sub_member in sub_summary.members:
                 prefixed_wg = f"{clean_sub}/{sub_member.workgroup}"
@@ -968,7 +956,6 @@ class SessionUsageLedger:
                     self._member_usage_watermarks[wm_key] = next_wm
                     changed = True
 
-            clean_nid = node_id.strip() if node_id and node_id.strip() else None
             if clean_nid and (
                 sub_summary.total.total_tokens > 0 or sub_summary.total.cost_usd > 0.0
             ):
@@ -1054,25 +1041,27 @@ class SessionUsageLedger:
         )
 
     def _persist_usage_respecting_shutdown(self, summary: SessionUsageSummary) -> None:
-        """Persist `summary` off-loop during live runs, or synchronously once no writer is in flight."""
+        """Persist `summary` through the singleflight off-loop writer (never clobbering pre-hydration disk state)."""
         workflow = self._workflow
-        if workflow.storage_abandoned or summary.is_empty:
+        if workflow.storage_abandoned or summary.is_empty or not self._node_usage_loaded:
             return
-        writer_active = self._usage_write_task is not None and not self._usage_write_task.done()
-        if workflow.shutting_down and not writer_active:
-            self._cancel_pending_usage_timer()
+        if workflow.shutting_down:
             try:
-                save_session_usage(workflow.session_directory, summary)
-                self._last_usage_written_at = time.monotonic()
-            except OSError as error:
-                logger.warning(
-                    "Could not persist session usage summary for {}: {}",
-                    workflow.session_directory,
-                    error,
-                )
-            return
-        if workflow.shutting_down and writer_active:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                self._cancel_pending_usage_timer()
+                try:
+                    save_session_usage(workflow.session_directory, summary)
+                    self._last_usage_written_at = time.monotonic()
+                except OSError as error:
+                    logger.warning(
+                        "Could not persist session usage summary for {}: {}",
+                        workflow.session_directory,
+                        error,
+                    )
+                return
             self._stage_pending_usage_summary(summary)
+            self._kick_usage_writer()
             return
         self.persist_usage_coalesced(summary)
 
@@ -1080,14 +1069,18 @@ class SessionUsageLedger:
         prior = self._pending_usage_summary
         if prior is None or (
             summary.total.total_tokens,
+            summary.total.turns,
             summary.total.cost_usd,
             summary.active_seconds or 0.0,
             summary.experiment_seconds,
+            summary.experiment_unit_seconds,
         ) >= (
             prior.total.total_tokens,
+            prior.total.turns,
             prior.total.cost_usd,
             prior.active_seconds or 0.0,
             prior.experiment_seconds,
+            prior.experiment_unit_seconds,
         ):
             self._pending_usage_summary = summary
 
