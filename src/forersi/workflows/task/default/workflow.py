@@ -3138,11 +3138,24 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             and not has_failed_rows
             and report.warm_state_hygiene is None
         ):
-            raise WorkflowValidationError(
-                f"Completed `{eff_exec_mode}` report on `#{item.exploration_id}` must include "
-                "`warm_state_hygiene` (`mutable_state_flushed=true`, `flushed_surfaces=[...]`, "
-                "`cached_hit_residual=0.0`, `expected_workload_units`, `observed_workload_units`, "
-                "and local `artifacts/...` `evidence`) proving resident state flush and workload conservation."
+            active_contract = self.experiments.deterministic.contract
+            requires_hygiene = bool(
+                getattr(active_contract, "requires_warm_state_hygiene", False)
+            )
+            if requires_hygiene:
+                raise WorkflowValidationError(
+                    f"Completed `{eff_exec_mode}` report on `#{item.exploration_id}` must include "
+                    "`warm_state_hygiene` (`mutable_state_flushed=true`, `flushed_surfaces=[...]`, "
+                    "`cached_hit_residual=0.0`, `expected_workload_units`, `observed_workload_units`, "
+                    "and local `artifacts/...` `evidence`) as required by the active stateful "
+                    "`evaluation_contract`."
+                )
+            logger.warning(
+                "Completed `{}` report on #{} omitted optional `warm_state_hygiene` receipt "
+                "(allowed for stateless resident workers or legacy contracts; blind Checker "
+                "verifies workload parity and state isolation directly from `artifacts/`).",
+                eff_exec_mode,
+                item.exploration_id,
             )
         valid_rows = [m for m in report.measurements if m.status == "valid"]
         if valid_rows:

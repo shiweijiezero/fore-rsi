@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import sqlite3
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, Mapping, Sequence
@@ -1677,18 +1678,60 @@ class DeterministicEvalScheduler:
         self.table.reorder_unit_group_leases(unit_group, ordered_group_ids)
 
     async def _run_wave_supervisor(self) -> None:
-        await self.reconcile_pending_resume_cleanups()
+        consecutive_transient_errors = 0
         while not self.workflow.should_stop_execution():
-            if self._pending_resume_cleanup_ids:
-                await self.reconcile_pending_resume_cleanups()
             wake_signal = self.table.queue_wake
-            if (
-                self.contract is not None
-                and self.fault_reason is None
-                and not self._shared_rw_lock.has_writer_or_waiting
-                and (self.table.runbook_ready or self.workflow.runbook_path.is_file())
-            ):
-                await self.dispatch_deterministic_waves()
+            try:
+                if self._pending_resume_cleanup_ids:
+                    await self.reconcile_pending_resume_cleanups()
+                if (
+                    self.contract is not None
+                    and self.fault_reason is None
+                    and not self._shared_rw_lock.has_writer_or_waiting
+                    and (self.table.runbook_ready or self.workflow.runbook_path.is_file())
+                ):
+                    await self.dispatch_deterministic_waves()
+                consecutive_transient_errors = 0
+            except asyncio.CancelledError:
+                raise
+            except (sqlite3.OperationalError, OSError) as io_err:
+                consecutive_transient_errors += 1
+                logger.exception(
+                    "Deterministic wave supervisor encountered transient I/O/SQLite error ({}/3): {}",
+                    consecutive_transient_errors,
+                    io_err,
+                )
+                if consecutive_transient_errors >= 3:
+                    self._release_all_unstarted_auto_leases()
+                    self._trip_eval_fault(
+                        f"Deterministic wave supervisor failed after {consecutive_transient_errors} "
+                        f"consecutive I/O/SQLite errors ({type(io_err).__name__}: {io_err})",
+                        urgent_watchdog=True,
+                    )
+                    consecutive_transient_errors = 0
+                else:
+                    backoff = min(5.0, 0.5 * (2 ** (consecutive_transient_errors - 1)))
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            self.workflow.wait_for_first_signal(
+                                self.workflow.stop_requested.wait(),
+                                self.workflow.task.wait_for_stop(),
+                            ),
+                            timeout=backoff,
+                        )
+                    continue
+            except Exception as err:
+                logger.exception(
+                    "Deterministic wave supervisor failed unexpectedly; releasing unstarted leases "
+                    "and tripping eval fault: {}",
+                    err,
+                )
+                consecutive_transient_errors = 0
+                self._release_all_unstarted_auto_leases()
+                self._trip_eval_fault(
+                    f"Deterministic wave supervisor unexpected error ({type(err).__name__}: {err})",
+                    urgent_watchdog=True,
+                )
             await self.workflow.wait_for_first_signal(
                 wake_signal.wait(),
                 self.workflow.stop_requested.wait(),
@@ -2008,6 +2051,36 @@ class DeterministicEvalScheduler:
                     urgent_watchdog=(result.kind == "tamper_detected"),
                 )
                 return
+        except asyncio.CancelledError:
+            raise
+        except Exception as wave_err:
+            logger.exception(
+                "Deterministic wave runner on unit group {} failed unexpectedly: {}",
+                group_label,
+                wave_err,
+            )
+            self._release_unstarted_group_leases(unit_group)
+            for other_eid, other_lease in list(self.table.active_leases.items()):
+                if (
+                    other_lease.owner != AUTO_EVAL_AGENT_NAME
+                    or other_lease.units != unit_group
+                    or other_lease.interrupted
+                ):
+                    continue
+                if other_lease.pid is not None and is_pid_alive(other_lease.pid):
+                    self._quarantine_dirty_lease(
+                        other_eid,
+                        reason="wave_runner_exception",
+                        cleanup_detail=f"{type(wave_err).__name__}: {wave_err}",
+                    )
+                else:
+                    self._wave_entries.pop(other_eid, None)
+                    self.table.release_item_lease(other_eid, requeue=True)
+            self._trip_eval_fault(
+                f"Deterministic wave runner on unit group `{group_label}` failed unexpectedly "
+                f"({type(wave_err).__name__}: {wave_err})",
+                urgent_watchdog=True,
+            )
         finally:
             if self._wave_runners.get(unit_group) is asyncio.current_task():
                 self._wave_runners.pop(unit_group, None)
@@ -2403,6 +2476,16 @@ class DeterministicEvalScheduler:
             ):
                 self._wave_entries.pop(other_eid, None)
                 self.table.release_item_lease(other_eid, requeue=True)
+
+    def _release_all_unstarted_auto_leases(self) -> None:
+        """Release all unstarted 0-token leases across every unit group without disturbing live PIDs."""
+        groups = {
+            lease.units
+            for lease in self.table.active_leases.values()
+            if lease.owner == AUTO_EVAL_AGENT_NAME and not lease.interrupted
+        }
+        for unit_group in groups:
+            self._release_unstarted_group_leases(unit_group)
 
     def _release_wave_standby_leases(self, unit_group: tuple[str, ...]) -> None:
         for other_eid, other_lease in list(self.table.active_leases.items()):

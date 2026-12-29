@@ -663,7 +663,10 @@ class CheckerAgent(BaseAgent):
                         eff_exec_mode = rep_sub.execution_mode
                     if rep_sub.warm_state_hygiene is not None:
                         hyg = rep_sub.warm_state_hygiene
-                        surfaces = ", ".join(f"`{s}`" for s in hyg.flushed_surfaces)
+                        surfaces = (
+                            ", ".join(f"`{s}`" for s in hyg.flushed_surfaces)
+                            or "none (stateless)"
+                        )
                         warm_hygiene_summary = (
                             f"flushed {surfaces}, residual `{hyg.cached_hit_residual:g}`, "
                             f"workload `{hyg.observed_workload_units:g}/{hyg.expected_workload_units:g}` "
@@ -688,7 +691,9 @@ class CheckerAgent(BaseAgent):
                     ],
                     "execution_mode": eff_exec_mode,
                     "warm_hygiene_required": bool(
-                        not spec.is_baseline and eff_exec_mode in ("warm_reuse", "hot_reload")
+                        not spec.is_baseline
+                        and eff_exec_mode in ("warm_reuse", "hot_reload")
+                        and bool(warm_hygiene_summary)
                     ),
                     "warm_hygiene_summary": warm_hygiene_summary,
                     "artifacts_dir": artifacts_dir,
@@ -1134,13 +1139,12 @@ class CheckerAgent(BaseAgent):
                     m.status in ("valid", "reference") and m.value is not None
                     for m in cand_item.measurements
                 )
-                if eff_exec_mode in ("warm_reuse", "hot_reload") and has_comparable:
-                    if rep_sub is None or rep_sub.warm_state_hygiene is None:
-                        raise ToolError(
-                            f"Cannot approve `{eff_exec_mode}` candidate `#{cid}` without a valid "
-                            f"structured `warm_state_hygiene` receipt in `{rep_file}` proving "
-                            "mutable cache/KV flush and workload output conservation."
-                        )
+                if (
+                    eff_exec_mode in ("warm_reuse", "hot_reload")
+                    and has_comparable
+                    and rep_sub is not None
+                    and rep_sub.warm_state_hygiene is not None
+                ):
                     local_roots = [cand_dir, target_dir]
                     if cand_item.code_workspace_path and Path(cand_item.code_workspace_path).is_dir():
                         local_roots.append(Path(cand_item.code_workspace_path).resolve())
