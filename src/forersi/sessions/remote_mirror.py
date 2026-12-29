@@ -84,6 +84,8 @@ REMOTE_MIRROR_MAX_AGE_SECONDS = 7 * 86_400
 MAX_PROTOCOL_FRAME_BYTES = 134_217_728
 MAX_PENDING_BATCH_CHUNK_BYTES = 268_435_456
 REMOTE_HANDSHAKE_TIMEOUT_SECONDS = 60.0
+REMOTE_STREAM_IDLE_TIMEOUT_SECONDS = 60.0
+REMOTE_COMMAND_DRAIN_TIMEOUT_SECONDS = 10.0
 LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
     {
         ".account-control.jsonl",
@@ -94,6 +96,8 @@ LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
         ".client-ssh-sync-warnings.json",
         ".charts-overlay.json",
         ".host-location.json",
+        ".resume-request",
+        ".stop-request",
     }
 )
 
@@ -322,7 +326,9 @@ class RemoteSessionMirror:
                     self.pending_batch_updates.pop(relative_string, None)
                     if self.pending_batch_appends:
                         self.pending_batch_appends = [
-                            item for item in self.pending_batch_appends if item[0] != relative_string
+                            item
+                            for item in self.pending_batch_appends
+                            if item[0] != relative_string
                         ]
                     self.pending_batch_update_chunks.setdefault(relative_string, []).append(
                         chunk_blob
@@ -565,7 +571,7 @@ class RemoteSessionMirror:
                     temp_path.unlink(missing_ok=True)
 
     async def send_command(self, payload: Mapping[str, object]) -> None:
-        """Send one JSON control command over the active SSH stdin pipe."""
+        """Send one JSON control command over the active SSH stdin pipe within a bounded drain."""
         if (
             self.process is None
             or self.process.stdin is None
@@ -573,9 +579,16 @@ class RemoteSessionMirror:
         ):
             return
         encoded = (json.dumps(dict(payload), separators=(",", ":")) + "\n").encode("utf-8")
-        with suppress(OSError):
+        try:
             self.process.stdin.write(encoded)
-            await self.process.stdin.drain()
+            async with asyncio.timeout(REMOTE_COMMAND_DRAIN_TIMEOUT_SECONDS):
+                await self.process.stdin.drain()
+        except TimeoutError:
+            raise TimeoutError(
+                f"Timed out sending SSH control command to {self.ssh_target}."
+            ) from None
+        except OSError:
+            return
 
     async def forward_local_controls(self) -> None:
         """Forward local task revisions, `stop.json` clears, and preferences ahead of stop/resume requests.
@@ -948,13 +961,19 @@ class RemoteSessionMirror:
             return
         self.schedule_member_pane_sync()
         backoff_seconds = 1.5
+        seen_resume_sig: tuple[int, int] | None = None
         while not self._closing:
             reader_task: asyncio.Task[dict[str, object]] | None = None
             try:
                 while self.process is not None and self.process.returncode is None:
                     if reader_task is None:
                         reader_task = asyncio.create_task(
-                            read_next_protocol_frame(self.process, ssh_target=self.ssh_target)
+                            read_next_protocol_frame(
+                                self.process,
+                                ssh_target=self.ssh_target,
+                                timeout_seconds=REMOTE_STREAM_IDLE_TIMEOUT_SECONDS,
+                                phase="stream",
+                            )
                         )
                     done, _ = await asyncio.wait({reader_task}, timeout=0.25)
                     await self.forward_local_controls()
@@ -977,7 +996,15 @@ class RemoteSessionMirror:
                     f"SSH stream to {self.ssh_target} closed unexpectedly"
                     + (f" (exit status {exit_code})" if exit_code is not None else "")
                 )
-            except (EOFError, RuntimeError, OSError, ValueError, sqlite3.Error, zlib.error) as error:
+            except (
+                EOFError,
+                TimeoutError,
+                RuntimeError,
+                OSError,
+                ValueError,
+                sqlite3.Error,
+                zlib.error,
+            ) as error:
                 if self._closing:
                     break
                 logger.debug("Remote SSH sync stream closed ({}): {}", self.ssh_target, error)
@@ -995,18 +1022,27 @@ class RemoteSessionMirror:
             waited = 0.0
             while not self._closing and waited < backoff_seconds:
                 if resume_marker.is_file():
-                    resume_marker.unlink(missing_ok=True)
-                    break
+                    try:
+                        st = resume_marker.stat()
+                        current_sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        current_sig = None
+                    if current_sig is not None and current_sig != seen_resume_sig:
+                        seen_resume_sig = current_sig
+                        break
                 await asyncio.sleep(0.25)
                 waited += 0.25
             if self._closing:
                 break
             try:
                 await self.start(resume_remote=False)
+                await self.forward_local_controls()
                 self.schedule_member_pane_sync()
                 backoff_seconds = 1.5
+                seen_resume_sig = None
             except (
                 EOFError,
+                TimeoutError,
                 RuntimeError,
                 OSError,
                 ValueError,
@@ -1030,7 +1066,10 @@ class RemoteSessionMirror:
                 for entry in warnings
             )
         )
-        if warning_keys == self._active_sync_warning_keys and self._ssh_sync_warning_marker.is_file():
+        if (
+            warning_keys == self._active_sync_warning_keys
+            and self._ssh_sync_warning_marker.is_file()
+        ):
             return
         self._active_sync_warning_keys = warning_keys
         summary_parts = [format_ssh_sync_warning_entry(entry) for entry in warnings[:4]]
@@ -1083,10 +1122,11 @@ class RemoteSessionMirror:
             return
         active_process, self.process = self.process, None
         if active_process.returncode is None:
-            with suppress(OSError, RuntimeError):
+            with suppress(OSError, RuntimeError, TimeoutError):
                 if active_process.stdin is not None:
                     active_process.stdin.write(b'{"cmd":"quit"}\n')
-                    await active_process.stdin.drain()
+                    async with asyncio.timeout(1.0):
+                        await active_process.stdin.drain()
                     active_process.stdin.close()
             try:
                 await asyncio.wait_for(active_process.wait(), timeout=1.0)
@@ -1270,9 +1310,24 @@ class _RemoteConnectionClosedError(RuntimeError):
 
 def _encode_remote_payload(payload: Mapping[str, object]) -> str:
     """Serialize `payload` into a shell-metacharacter-free Base64 JSON token."""
-    return base64.b64encode(json.dumps(dict(payload), separators=(",", ":")).encode("utf-8")).decode(
-        "ascii"
-    )
+    return base64.b64encode(
+        json.dumps(dict(payload), separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+
+
+_POWERSHELL_QUOTED_CALL_ERROR_PATTERNS: tuple[str, ...] = (
+    "unexpected token",
+    "parsererror",
+    "at line:1 char:",
+    "in expression or statement",
+    "you must provide a value expression",
+)
+
+
+def _is_windows_powershell_quoted_command_error(error: Exception) -> bool:
+    """Return `True` when a remote PowerShell rejected a quoted executable path lacking `& `."""
+    lowered = str(error).lower()
+    return any(pattern in lowered for pattern in _POWERSHELL_QUOTED_CALL_ERROR_PATTERNS)
 
 
 def remote_python_shell_command(
@@ -1280,6 +1335,7 @@ def remote_python_shell_command(
     *,
     python_executable: str = "python3",
     python_args: Sequence[str] = (),
+    use_powershell_call: bool = False,
 ) -> str:
     """Build a compact `<250`-char SSH command reading compressed `remote_responder.py` from stdin."""
     config_b64 = _encode_remote_payload(payload)
@@ -1297,6 +1353,8 @@ def remote_python_shell_command(
         else python_executable
     )
     prefix_tokens = " ".join((quoted_python, *python_args))
+    if use_powershell_call and quoted_python.startswith('"'):
+        prefix_tokens = f"& {prefix_tokens}"
     return f'{prefix_tokens} -u -c "{bootstrap}" {config_b64}'
 
 
@@ -1316,7 +1374,7 @@ def _remote_posix_discovery_shell_command(payload: Mapping[str, object]) -> str:
     script = (
         'PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; '
         'fp=""; '
-        'f=$(command -v forersi 2>/dev/null || true); '
+        "f=$(command -v forersi 2>/dev/null || true); "
         'if [ -n "$f" ] && [ -r "$f" ]; then '
         'IFS= read -r h <"$f" 2>/dev/null || h=""; '
         'case "$h" in "#"*"python"*) '
@@ -1414,16 +1472,25 @@ async def _spawn_and_handshake_remote_command(
         stderr=asyncio.subprocess.PIPE,
     )
     try:
+        deadline = time.monotonic() + REMOTE_HANDSHAKE_TIMEOUT_SECONDS
         assert process.stdin is not None
         with suppress(OSError):
             process.stdin.write(responder_line)
-            await process.stdin.drain()
+            try:
+                async with asyncio.timeout(max(0.1, deadline - time.monotonic())):
+                    await process.stdin.drain()
+            except TimeoutError:
+                raise TimeoutError(
+                    f"SSH handshake write to {ssh_target} timed out after "
+                    f"{REMOTE_HANDSHAKE_TIMEOUT_SECONDS:.0f}s."
+                ) from None
             if close_stdin:
                 process.stdin.close()
+        remaining = max(0.1, deadline - time.monotonic())
         frame = await read_next_protocol_frame(
             process,
             ssh_target=ssh_target,
-            timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
+            timeout_seconds=remaining,
         )
         return process, frame
     except BaseException:
@@ -1462,17 +1529,33 @@ async def _open_remote_responder_handshake(
     """
     responder_line = encode_remote_responder_stdin_line()
     if configured := os.environ.get("FORERSI_SSH_PYTHON", "").strip():
-        process, frame = await _spawn_and_handshake_remote_command(
-            ssh_target,
-            remote_python_shell_command(payload, python_executable=configured),
-            responder_line=responder_line,
-            close_stdin=close_stdin,
-        )
-        return process, frame, False
+        needs_quote = any(char.isspace() for char in configured) or configured.startswith('"')
+        try:
+            process, frame = await _spawn_and_handshake_remote_command(
+                ssh_target,
+                remote_python_shell_command(payload, python_executable=configured),
+                responder_line=responder_line,
+                close_stdin=close_stdin,
+            )
+            return process, frame, False
+        except (RuntimeError, ValueError) as configured_error:
+            if not needs_quote or not _is_windows_powershell_quoted_command_error(configured_error):
+                raise
+            process, frame = await _spawn_and_handshake_remote_command(
+                ssh_target,
+                remote_python_shell_command(
+                    payload,
+                    python_executable=configured,
+                    use_powershell_call=True,
+                ),
+                responder_line=responder_line,
+                close_stdin=close_stdin,
+            )
+            return process, frame, False
 
-    async def _try_windows_fallbacks(initial_error: Exception) -> tuple[
-        asyncio.subprocess.Process, dict[str, object], bool
-    ]:
+    async def _try_windows_fallbacks(
+        initial_error: Exception,
+    ) -> tuple[asyncio.subprocess.Process, dict[str, object], bool]:
         last_win_error: Exception = initial_error
         for executable, extra_args in (("python", ()), ("py", ("-3",))):
             try:
@@ -1492,7 +1575,9 @@ async def _open_remote_responder_handshake(
                 if win_kind == "fatal":
                     raise
                 last_win_error = win_error
-        raise _missing_remote_python_error(ssh_target, detail=str(last_win_error)) from last_win_error
+        raise _missing_remote_python_error(
+            ssh_target, detail=str(last_win_error)
+        ) from last_win_error
 
     if prefer_posix_discovery:
         try:
@@ -1575,6 +1660,7 @@ async def read_next_protocol_frame(
     *,
     ssh_target: str,
     timeout_seconds: float | None = None,
+    phase: str = "handshake",
 ) -> dict[str, object]:
     """Read stdout lines skipping any login banner until the next `FORERSI_SYNC:` JSON frame."""
     assert process.stdout is not None
@@ -1586,9 +1672,14 @@ async def read_next_protocol_frame(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(
-                    f"SSH handshake with {ssh_target} timed out after {timeout_seconds:.0f}s."
+                    f"SSH {phase} with {ssh_target} timed out after {timeout_seconds:.0f}s."
                 )
-            raw_line = await asyncio.wait_for(read_coro, timeout=remaining)
+            try:
+                raw_line = await asyncio.wait_for(read_coro, timeout=remaining)
+            except TimeoutError:
+                raise TimeoutError(
+                    f"SSH {phase} with {ssh_target} timed out after {timeout_seconds:.0f}s."
+                ) from None
         else:
             raw_line = await read_coro
         if not raw_line or not raw_line.endswith(b"\n"):

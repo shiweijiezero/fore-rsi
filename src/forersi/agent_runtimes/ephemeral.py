@@ -717,6 +717,7 @@ async def spawn_headless_tree(
     stdin_mode: int | None = asyncio.subprocess.DEVNULL,
     stdout_mode: int | None = asyncio.subprocess.PIPE,
     stderr_mode: int | None = asyncio.subprocess.PIPE,
+    limit: int = 65_536,
 ) -> tuple[asyncio.subprocess.Process, WindowsProcessJob | None]:
     """Start an isolated POSIX process-group or Windows Job Object CLI process without a PTY."""
     job = None
@@ -735,6 +736,7 @@ async def spawn_headless_tree(
             stdin=stdin_mode,
             stdout=stdout_mode,
             stderr=stderr_mode,
+            limit=limit,
             start_new_session=(os.name != "nt"),
             creationflags=creationflags,
         )

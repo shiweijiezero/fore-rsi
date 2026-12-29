@@ -15,7 +15,6 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
 from collections import Counter
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -25,8 +24,12 @@ from typing import TYPE_CHECKING, Any, Protocol
 from loguru import logger
 
 from forersi.utils.paths import (
+    exclusive_file_lock,
+    link_directory,
+    link_or_copy_shared_file,
     remove_directory_tree,
     replace_path,
+    unlink_link_or_junction,
     write_private_bytes,
     write_private_text,
 )
@@ -116,9 +119,6 @@ FINGERPRINT_SKIPPED_DIRS = frozenset(
         "htmlcov",
     }
 )
-
-GIT_WORKTREE_GUARD = threading.Lock()
-GIT_WORKTREE_LOCKS: dict[str, threading.Lock] = {}
 
 
 class BytesHasher(Protocol):
@@ -314,31 +314,11 @@ def remove_git_worktree(common_dir: Path, backup: Path) -> None:
 @contextmanager
 def acquire_git_worktree_lock(common_dir: Path) -> Generator[None]:
     """Serialize `git worktree` mutations per `common_dir` across threads and OS processes."""
-    key = str(common_dir.resolve())
-    with GIT_WORKTREE_GUARD:
-        thread_lock = GIT_WORKTREE_LOCKS.get(key)
-        if thread_lock is None:
-            thread_lock = threading.Lock()
-            GIT_WORKTREE_LOCKS[key] = thread_lock
-    with thread_lock:
-        lock_file = common_dir / "forersi-worktree.lock"
-        fd: int | None = None
-        if os.name != "nt" and common_dir.is_dir():
-            import fcntl
-
-            with suppress(OSError):
-                fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-                fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            if fd is not None:
-                import fcntl
-
-                with suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                with suppress(OSError):
-                    os.close(fd)
+    if not common_dir.is_dir():
+        yield
+        return
+    with exclusive_file_lock(common_dir / "forersi-worktree.lock", timeout_seconds=120.0):
+        yield
 
 
 def clean_git_subprocess_env() -> dict[str, str]:
@@ -967,18 +947,28 @@ def copy_git_dirty_overlay(src: Path, dest: Path) -> None:
             continue
         if src_entry.is_symlink():
             if dest_entry.is_symlink() or dest_entry.is_file():
-                dest_entry.unlink(missing_ok=True)
+                unlink_link_or_junction(dest_entry)
             with suppress(OSError, ValueError):
                 raw_target = os.readlink(src_entry)
                 resolved_src = (src_entry.parent / raw_target).resolve(strict=False)
                 if resolved_src.is_relative_to(src):
-                    link_target = (
-                        str(dest / resolved_src.relative_to(src))
-                        if Path(raw_target).is_absolute()
-                        else raw_target
-                    )
+                    dest_target = dest / resolved_src.relative_to(src)
+                    link_target = str(dest_target) if Path(raw_target).is_absolute() else raw_target
+                    is_dir_target = resolved_src.is_dir()
                     dest_entry.parent.mkdir(parents=True, exist_ok=True)
-                    os.symlink(link_target, dest_entry)
+                    try:
+                        os.symlink(link_target, dest_entry, target_is_directory=is_dir_target)
+                    except OSError as error:
+                        if os.name != "nt" or getattr(error, "winerror", None) != 1314:
+                            raise
+                        if is_dir_target:
+                            link_directory(
+                                dest_entry,
+                                dest_target if dest_target.is_dir() else resolved_src,
+                                replace_stale=True,
+                            )
+                        elif resolved_src.is_file():
+                            link_or_copy_shared_file(dest_entry, resolved_src)
         elif src_entry.is_file():
             if dest_entry.is_symlink():
                 dest_entry.unlink(missing_ok=True)
