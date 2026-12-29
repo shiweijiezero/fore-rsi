@@ -1178,6 +1178,14 @@ class CheckerAgent(BaseAgent):
                 "Pass `approved=False` alongside `approved_cards` and `rejected_cards` when "
                 "approving only a subset of cards in a batch."
             )
+        if verdict.approved and norm_approved and touched_set and set(norm_approved) != touched_set:
+            missing = sorted(touched_set - set(norm_approved))
+            raise ToolError(
+                f"Cannot pass `approved=True` with only a subset in `approved_cards` "
+                f"(omitted: {missing!r}). For partial-batch sign-off, pass `approved=False` "
+                "with explicit `approved_cards` and `rejected_cards`; to approve the whole "
+                "batch, leave `approved_cards` empty or list every touched card."
+            )
         if verdict.approved and not norm_approved and active_req.touched_cards:
             norm_approved = list(active_req.touched_cards)
         elif not verdict.approved and norm_approved:

@@ -297,15 +297,18 @@ class KnowledgeStore:
 
     def active_package_index_paths(self) -> list[Path]:
         """Return mounted `<package_root>/index.md` paths with at least one unshadowed indexed article."""
-        shadowed_relpaths = {entry.relative_path for entry in self.list_session()}
-        return [
-            root / INDEX_FILENAME
-            for root in self.package_roots
-            if any(
-                entry.relative_path not in shadowed_relpaths
-                for entry in _read_indexed_entries(root, source="builtin")
-            )
-        ]
+        seen_relpaths = {entry.relative_path for entry in self.list_session()}
+        active_paths: list[Path] = []
+        for root in self.package_roots:
+            has_unshadowed = False
+            for entry in _read_indexed_entries(root, source="builtin"):
+                if entry.relative_path in seen_relpaths:
+                    continue
+                seen_relpaths.add(entry.relative_path)
+                has_unshadowed = True
+            if has_unshadowed:
+                active_paths.append(root / INDEX_FILENAME)
+        return active_paths
 
     def session_signature(self) -> tuple[tuple[str, int, int], ...]:
         """Return a deterministic `(rel_path, mtime_ns, size)` signature for `<session>/knowledge/`."""
