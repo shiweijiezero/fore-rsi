@@ -729,11 +729,6 @@ def list_saved_member_transcript_files(
             if cand_size > existing_path.stat().st_size:
                 discovered[existing_idx] = resolved
 
-    for raw in read_checkpoint_retired_records(session_directory).get(
-        f"{workgroup_name}/{agent_name}", ()
-    ):
-        add_path(Path(rebase_session_internal_path(raw, session_directory)))
-
     for harness in harnesses:
         runtime_cls = get_agent_runtime_class(harness)
         if runtime_cls.harness_name == "agy":
@@ -779,7 +774,13 @@ def list_saved_member_transcript_files(
                         with suppress(OSError):
                             if entry.is_dir():
                                 owned_dirs.append(entry)
-                    owned_dirs.sort(key=_safe_mtime)
+                    owned_dirs.sort(
+                        key=lambda d: (
+                            _safe_mtime(d / ".system_generated" / "logs" / "transcript.jsonl")
+                            or _safe_mtime(d),
+                            d.name,
+                        )
+                    )
                     for owned_dir in owned_dirs:
                         if owned_dir.name not in root_conversation_ids:
                             root_conversation_ids.append(owned_dir.name)
@@ -806,9 +807,14 @@ def list_saved_member_transcript_files(
                     )
                     for path in archived:
                         add_path(path)
-                    add_path(member_dir / "session.jsonl")
-                    for path in sorted(member_dir.glob("*.jsonl")):
+                    session_jsonl = member_dir / "session.jsonl"
+                    other_jsonl = sorted(
+                        (p for p in member_dir.glob("*.jsonl") if p.name != "session.jsonl"),
+                        key=_safe_mtime,
+                    )
+                    for path in other_jsonl:
                         add_path(path)
+                    add_path(session_jsonl)
         elif runtime_cls.harness_name == "claude":
             from forersi.agent_runtimes.account_profiles import (
                 default_harness_config_dir,
@@ -841,6 +847,7 @@ def list_saved_member_transcript_files(
 
             claude_by_name: OrderedDict[str, Path] = OrderedDict()
             claude_candidates: list[Path] = []
+            active_session_filename = ""
             history_file = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".history-sessions"
             )
@@ -883,8 +890,19 @@ def list_saved_member_transcript_files(
                     )
             with suppress(OSError, ValueError):
                 if session_file.is_file():
+                    session_payload = json.loads(session_file.read_text(encoding="utf-8"))
+                    if isinstance(session_payload, dict) and isinstance(
+                        raw_active_id := session_payload.get("id"), str
+                    ):
+                        clean_active_id = raw_active_id.strip()
+                        if (
+                            clean_active_id
+                            and "/" not in clean_active_id
+                            and "\\" not in clean_active_id
+                        ):
+                            active_session_filename = f"{clean_active_id}.jsonl"
                     _collect_claude_binding_candidates(
-                        json.loads(session_file.read_text(encoding="utf-8")),
+                        session_payload,
                         claude_dir=claude_dir,
                         project_directory=project_directory,
                         resolved_session_dir=resolved_session_dir,
@@ -899,6 +917,8 @@ def list_saved_member_transcript_files(
                     existing = claude_by_name.get(candidate.name)
                     if existing is None or candidate.stat().st_size > existing.stat().st_size:
                         claude_by_name[candidate.name] = candidate
+            if active_session_filename and active_session_filename in claude_by_name:
+                claude_by_name.move_to_end(active_session_filename)
             for claude_root in claude_by_name.values():
                 add_path(claude_root)
         elif runtime_cls.harness_name == "codex":
@@ -926,6 +946,12 @@ def list_saved_member_transcript_files(
                 )
             for rollout in merge_codex_rollout_files(native_rollouts, mirrored_rollouts):
                 add_path(rollout)
+
+    # Merge retired checkpoint paths last so historical `.history-ids`/archive scans never append behind them.
+    for raw in read_checkpoint_retired_records(session_directory).get(
+        f"{workgroup_name}/{agent_name}", ()
+    ):
+        add_path(Path(rebase_session_internal_path(raw, session_directory)))
 
     return discovered
 
