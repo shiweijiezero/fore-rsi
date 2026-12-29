@@ -16,6 +16,7 @@ import json
 import math
 import sqlite3
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
@@ -89,6 +90,46 @@ type _DatabaseFileIdentity = tuple[
     tuple[int, int] | None,
     tuple[int, int] | None,
 ]
+
+_MAX_SHARED_RO_POOL_SNAPSHOTS = 64
+_SHARED_RO_SNAPSHOT_LOCK = threading.Lock()
+_SHARED_RO_SNAPSHOT_CACHE: OrderedDict[
+    Path,
+    tuple[DatabaseCommitToken, tuple[ExplorationItem, ...], SessionProgress],
+] = OrderedDict()
+
+
+def _get_shared_ro_snapshot(
+    database_path: Path,
+    token: DatabaseCommitToken,
+) -> tuple[tuple[ExplorationItem, ...], SessionProgress] | None:
+    """Return cached `(items, progress)` when `database_path` matches `token`."""
+    with _SHARED_RO_SNAPSHOT_LOCK:
+        cached = _SHARED_RO_SNAPSHOT_CACHE.get(database_path)
+        if cached is not None and cached[0] == token:
+            _SHARED_RO_SNAPSHOT_CACHE.move_to_end(database_path)
+            return cached[1], cached[2]
+    return None
+
+
+def _store_shared_ro_snapshot(
+    database_path: Path,
+    token: DatabaseCommitToken,
+    items: tuple[ExplorationItem, ...],
+    progress: SessionProgress,
+) -> None:
+    """Publish a commit-token-verified immutable snapshot for ephemeral read-only pool readers."""
+    with _SHARED_RO_SNAPSHOT_LOCK:
+        _SHARED_RO_SNAPSHOT_CACHE[database_path] = (token, items, progress)
+        _SHARED_RO_SNAPSHOT_CACHE.move_to_end(database_path)
+        while len(_SHARED_RO_SNAPSHOT_CACHE) > _MAX_SHARED_RO_POOL_SNAPSHOTS:
+            _SHARED_RO_SNAPSHOT_CACHE.popitem(last=False)
+
+
+def _evict_shared_ro_snapshot(database_path: Path) -> None:
+    """Invalidate any process-wide cached read-only snapshot for `database_path`."""
+    with _SHARED_RO_SNAPSHOT_LOCK:
+        _SHARED_RO_SNAPSHOT_CACHE.pop(database_path, None)
 
 
 class PoolChangeMonitor:
@@ -378,6 +419,24 @@ class ExplorationPool:
                 and token == self._cached_progress_token
             ):
                 return list(self.cached_all_items), self._cached_session_progress
+            if (
+                self.read_only
+                and token is not None
+                and (shared := _get_shared_ro_snapshot(self.database_path, token)) is not None
+            ):
+                items_tuple, progress = shared
+                self.cached_all_items = items_tuple
+                self.cached_items_by_id = {
+                    item.exploration_id: item
+                    for item in items_tuple
+                    if item.exploration_id is not None
+                }
+                self.cached_catalog = None
+                self.cached_catalog_landmarks = None
+                self.cached_token = token
+                self._cached_progress_token = token
+                self._cached_session_progress = progress
+                return list(items_tuple), progress
             try:
                 with self.connection() as database, database:
                     database.execute("BEGIN")
@@ -416,6 +475,8 @@ class ExplorationPool:
             self.cached_token = valid_token
             self._cached_progress_token = valid_token
             self._cached_session_progress = progress
+            if valid_token is not None:
+                _store_shared_ro_snapshot(self.database_path, valid_token, items_tuple, progress)
             return list(items_tuple), progress
 
     def open_change_monitor(self) -> PoolChangeMonitor:
@@ -1604,6 +1665,7 @@ class ExplorationPool:
             self._cached_progress_token = None
             self.cached_catalog = None
             self.cached_catalog_landmarks = None
+            _evict_shared_ro_snapshot(self.database_path)
             if progress_field is not None and not external_write_seen and post_token is not None:
                 self.progress_field_cache[progress_field] = (progress_value, post_token)
             else:
@@ -1621,6 +1683,7 @@ class ExplorationPool:
             self.cached_catalog = None
             self.cached_catalog_landmarks = None
             self.progress_field_cache.clear()
+            _evict_shared_ro_snapshot(self.database_path)
 
     def refresh_snapshot_cache(self, *, require_db: bool) -> tuple[ExplorationItem, ...]:
         """Refresh `cached_all_items` and `cached_items_by_id` when the SQLite/WAL commit token changes."""
@@ -1658,6 +1721,22 @@ class ExplorationPool:
             self._cached_session_progress = SessionProgress()
             return ()
         if token is not None and token == self.cached_token:
+            return self.cached_all_items
+        if (
+            self.read_only
+            and token is not None
+            and (shared := _get_shared_ro_snapshot(self.database_path, token)) is not None
+        ):
+            items_tuple, progress = shared
+            self.cached_all_items = items_tuple
+            self.cached_items_by_id = {
+                item.exploration_id: item for item in items_tuple if item.exploration_id is not None
+            }
+            self.cached_catalog = None
+            self.cached_catalog_landmarks = None
+            self.cached_token = token
+            self._cached_progress_token = token
+            self._cached_session_progress = progress
             return self.cached_all_items
         with self.connection() as database:
             items = tuple(read_items(database, session_directory=self.directory.parent))

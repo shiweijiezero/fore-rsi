@@ -10,9 +10,10 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from collections.abc import AsyncIterator
 from contextlib import suppress
-from typing import Protocol
+from typing import Any, Protocol
 
 import psutil
 
@@ -23,6 +24,7 @@ __all__ = [
     "iter_stream_lines",
     "process_create_time",
     "read_stream_line",
+    "reap_detached_process",
     "terminate_local_pid_tree",
     "terminate_process_tree",
 ]
@@ -47,6 +49,28 @@ def is_pid_alive(pid: int | None) -> bool:
         return True
     except (OSError, ValueError, OverflowError):
         return False
+
+
+def reap_detached_process(process: subprocess.Popen[Any]) -> None:
+    """Reap a detached background child in a zero-CPU daemon thread so it never lingers as `<defunct>`.
+
+    Called after fire-and-forget `subprocess.Popen(...)` spawns (host launchers, detached quota
+    watchers, host guardians, session resumes, and system viewers) when the parent process remains
+    alive longer than the child. Polls once synchronously to reap already-exited children without
+    spawning a thread, then blocks in kernel `wait()` until exit on Linux, macOS, and Windows.
+    """
+    if process.poll() is not None:
+        return
+
+    def _wait_and_reap() -> None:
+        with suppress(OSError):
+            process.wait()
+
+    threading.Thread(
+        target=_wait_and_reap,
+        name=f"reap-pid-{process.pid}",
+        daemon=True,
+    ).start()
 
 
 async def _run_windows_taskkill_tree(pid: int, *, timeout: float = 2.5) -> None:

@@ -13,7 +13,10 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -26,9 +29,9 @@ from loguru import logger
 
 from forersi.agent_runtimes.usage.saved_transcript import (
     discover_saved_members,
-    list_saved_member_transcript_files,
 )
-from forersi.agent_runtimes.usage.summary import SessionUsageSummary
+from forersi.agent_runtimes.usage.store import stat_sig
+from forersi.agent_runtimes.usage.summary import SessionUsageSummary, TokenUsage
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import read_session_workflow_record
 from forersi.utils.paths import read_json_object, safe_expanduser, write_private_text
@@ -67,6 +70,9 @@ from forersi.workflow_runtimes.monitoring.activity_pulse import (
     load_agent_states_payload,
     resolve_live_transcript_path,
 )
+from forersi.workflow_runtimes.monitoring.member_tool_counts import (
+    list_cached_member_transcript_files,
+)
 from forersi.workflow_runtimes.monitoring.team_queueing import (
     TeamQueueingSnapshot,
     compute_team_queueing_snapshot,
@@ -84,6 +90,7 @@ __all__ = [
     "QueuedExperimentRow",
     "SessionTelemetryContext",
     "collect_session_telemetry_metrics",
+    "collect_watchdog_poll_metrics",
     "compute_session_team_queueing",
     "inspect_member_read_cursor",
     "load_session_telemetry_context",
@@ -91,6 +98,7 @@ __all__ = [
     "sample_session_pulses",
     "summarize_evaluation_queue_backlog",
     "summarize_full_evaluation_durations",
+    "summarize_idle_eval_units",
     "write_workflow_telemetry_summary",
 ]
 
@@ -105,6 +113,11 @@ _WORKFLOW_TELEMETRY_SUMMARY_FILENAME = "telemetry_summary.json"
 _EXPERIMENTER_CACHE: dict[str, bool] = {}
 _OWNER_READ_MONITOR = InFlightPulseMonitor()
 _OWNER_CURSOR_STORE = TranscriptCursorStore()
+_ROTATION_COUNTS_LOCK = threading.Lock()
+_ROTATION_COUNTS_CACHE: OrderedDict[Path, tuple[tuple[object, ...], tuple[int, int, int]]] = (
+    OrderedDict()
+)
+_MAX_CACHED_ROTATION_ROOTS = 128
 
 _STANDARD_SHARED_DOC_NAMES = frozenset(
     {
@@ -266,18 +279,17 @@ def load_session_telemetry_context(
     )
     res_usage = usage or spend_mod.collect_richer_session_usage(resolved, items=res_items)
     eff_budget = spend_mod.resolve_effective_session_budget_and_usage(
-        resolved, own_usage=res_usage, active_seconds=active_seconds
+        resolved,
+        own_usage=res_usage,
+        active_seconds=active_seconds,
+        companion_session_directory=companion_session_directory,
     )
     res_split = spend_mod.compute_oversight_spend_breakdown(
-        resolved, res_usage, companion_session_directory=companion_session_directory
+        resolved,
+        res_usage,
+        companion_session_directory=companion_session_directory,
+        effective_budget=eff_budget,
     )
-    agent_states: dict[str, Mapping[str, object]] = {}
-    hardware_leases: list[Mapping[str, object]] = []
-    ordered_queued: list[Mapping[str, object]] = []
-    exp_res_units = 0
-    free_exp_units: int | None = None
-    last_hw_busy: float | None = None
-    last_hw_busy_elapsed: float | None = None
     own_elapsed = (
         max(0.0, float(active_seconds))
         if active_seconds is not None
@@ -285,48 +297,17 @@ def load_session_telemetry_context(
             res_usage.active_seconds or spend_mod.read_persisted_elapsed_seconds(resolved) or 0.0
         )
     )
-    auth_slots: set[str] = set()
-    quota_notices: list[Mapping[str, object]] = []
-    if (payload := load_agent_states_payload(resolved)) is not None:
-        if isinstance(hl := payload.get("hardware_leases"), list):
-            hardware_leases = [row for row in hl if isinstance(row, Mapping)]
-        if isinstance(oq := payload.get("ordered_queued_experiments"), list):
-            ordered_queued = [row for row in oq if isinstance(row, Mapping)]
-        if isinstance(arh := payload.get("auth_required_harnesses"), list):
-            auth_slots.update(str(h).strip() for h in arh if str(h).strip())
-        if isinstance(qn := payload.get("quota_notices"), list):
-            quota_notices = [row for row in qn if isinstance(row, Mapping)]
-        if "experiment_resource_units" in payload:
-            exp_res_units = max(0, _coerce_int(payload.get("experiment_resource_units")))
-        if isinstance(raw_free := payload.get("free_experiment_units"), int) and not isinstance(
-            raw_free, bool
-        ):
-            free_exp_units = max(0, raw_free)
-        if (
-            isinstance(raw_lhb := payload.get("last_hardware_busy_epoch"), int | float)
-            and not isinstance(raw_lhb, bool)
-            and float(raw_lhb) > 0.0
-        ):
-            last_hw_busy = float(raw_lhb)
-        if (
-            isinstance(raw_lhbe := payload.get("last_hardware_busy_elapsed"), int | float)
-            and not isinstance(raw_lhbe, bool)
-            and float(raw_lhbe) >= 0.0
-        ):
-            last_hw_busy_elapsed = float(raw_lhbe)
-        if isinstance(members := payload.get("members"), list):
-            for entry in members:
-                if isinstance(entry, Mapping):
-                    if (
-                        entry.get("state") == "auth_required"
-                        and isinstance(eh := entry.get("harness"), str)
-                        and eh.strip()
-                    ):
-                        auth_slots.add(eh.strip())
-                    if (wg := str(entry.get("workgroup") or "").strip()) and (
-                        ag := str(entry.get("agent") or "").strip()
-                    ):
-                        agent_states[f"{wg}/{ag}"] = entry
+    (
+        agent_states,
+        hardware_leases,
+        ordered_queued,
+        exp_res_units,
+        free_exp_units,
+        last_hw_busy,
+        last_hw_busy_elapsed,
+        auth_slots,
+        quota_notices,
+    ) = _parse_agent_states_fields(load_agent_states_payload(resolved))
 
     rev_num, latest_rev = task_state.read_latest_task_revision_with_number(resolved)
     raw_sub = (
@@ -631,6 +612,264 @@ def collect_session_telemetry_metrics(
         "physical_cycle_seconds": round(queueing.physical_cycle_seconds, 1),
         **io_ledger,
     }
+
+
+def collect_watchdog_poll_metrics(
+    session_directory: Path,
+    *,
+    items: Sequence[ExplorationItem],
+    progress: pool_mod.SessionProgress | None = None,
+    states_payload: Mapping[str, object] | None = None,
+    usage: SessionUsageSummary | None = None,
+    active_seconds: float | None = None,
+    companion_session_directory: Path | None = None,
+    check_disk: bool = True,
+    cached_disk_status: tuple[float, str] | None = None,
+) -> tuple[dict[str, int | float | str], float | None]:
+    """Collect the lean Priority-0 circuit-breaker and pacing metrics needed by `wakeup_monitor`.
+
+    Reuses pre-loaded `(items, progress, states_payload, usage)` in a single pass, skipping
+    corpus cache walks, `KnowledgeStore` index parsing, `shared/` scans, `activity.jsonl`
+    re-parsing, retired workspace diffing, and seat-rotation harness scans. Returns
+    `(metrics_dict, cost_budget_usd)`.
+    """
+    resolved = session_directory.expanduser().resolve()
+    res_items = tuple(items)
+    settled = tuple(
+        it
+        for it in res_items
+        if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
+    )
+    res_usage = usage or spend_mod.collect_richer_session_usage(resolved, items=res_items)
+    eff_budget = spend_mod.resolve_effective_session_budget_and_usage(
+        resolved,
+        own_usage=res_usage,
+        active_seconds=active_seconds,
+        companion_session_directory=companion_session_directory,
+    )
+    sp = spend_mod.compute_oversight_spend_breakdown(
+        resolved,
+        res_usage,
+        companion_session_directory=companion_session_directory,
+        effective_budget=eff_budget,
+    )
+    own_elapsed = (
+        max(0.0, float(active_seconds))
+        if active_seconds is not None
+        else float(
+            res_usage.active_seconds or spend_mod.read_persisted_elapsed_seconds(resolved) or 0.0
+        )
+    )
+    payload = states_payload if states_payload is not None else load_agent_states_payload(resolved)
+    (
+        agent_states,
+        hardware_leases,
+        ordered_queued,
+        exp_res_units,
+        free_exp_units,
+        last_hw_busy,
+        last_hw_busy_elapsed,
+        _,
+        _,
+    ) = _parse_agent_states_fields(payload)
+    latest_rev: Mapping[str, object] | None = None
+    sub_map: Mapping[str, object] | None = None
+    if exp_res_units == 0 or not agent_states:
+        _, latest_rev = task_state.read_latest_task_revision_with_number(resolved)
+        raw_sub = (
+            latest_rev.get("task_submission", latest_rev)
+            if isinstance(latest_rev, Mapping)
+            else None
+        )
+        sub_map = raw_sub if isinstance(raw_sub, Mapping) else None
+        if (
+            exp_res_units == 0
+            and isinstance(sub_map, Mapping)
+            and isinstance(cons := sub_map.get("constraints"), Mapping)
+            and isinstance(res_m := cons.get("resources"), Mapping)
+            and isinstance(er := res_m.get("experiment_resources"), Mapping)
+            and isinstance(units := er.get("units"), Mapping)
+        ):
+            exp_res_units = len(units)
+
+    exp_flag: bool | None = None
+    sum_file = (
+        resolved
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / _WORKFLOW_TELEMETRY_SUMMARY_FILENAME
+    )
+    if (sobj := read_json_object(sum_file)) is not None and isinstance(
+        ue := sobj.get("uses_experimenter"), bool
+    ):
+        exp_flag = ue
+
+    light_ctx = SessionTelemetryContext(
+        session_dir=resolved,
+        pool=None,
+        items=res_items,
+        items_by_id={},
+        settled_candidates=settled,
+        mature_candidates=(),
+        usage=res_usage,
+        eff_budget=eff_budget,
+        spend_split=sp,
+        latest_revision=latest_rev,
+        task_submission=sub_map,
+        uses_experimenter=_infer_uses_experimenter(
+            resolved, res_items, exp_flag, sub_map, agent_states
+        ),
+        agent_states=agent_states,
+        hardware_leases=tuple(hardware_leases),
+        ordered_queued_experiments=tuple(ordered_queued),
+        experiment_resource_units=exp_res_units,
+        free_experiment_units=free_exp_units,
+        last_hardware_busy_epoch=last_hw_busy,
+        last_hardware_busy_elapsed=last_hw_busy_elapsed,
+        own_elapsed_seconds=own_elapsed,
+        experiment_blocker=(
+            (progress.experiment_blocker or "").strip() or None if progress is not None else None
+        ),
+    )
+    q_snap = summarize_evaluation_queue_backlog(light_ctx)
+    _, hw_idle_pct = _compute_cumulative_hardware_busy_pct(light_ctx, q_snap)
+    _, _, _, off_share_pct = _compute_in_off_node_spend(res_usage)
+    formal_evals = _count_formal_evaluations(res_items)
+    resolved_full_p50 = summarize_full_evaluation_durations(
+        res_items, active_seconds=res_usage.active_seconds
+    )[0]
+    durs = [
+        d
+        for it in settled
+        if (d := it.node_duration_seconds(res_usage.active_seconds)) is not None and d >= 0
+    ]
+    eval_durs = [
+        float(exp_s)
+        for it in res_items
+        if it.reused_from is None and (exp_s := it.total_experiment_seconds()) > 0
+    ]
+    elapsed = int(eff_budget.effective_elapsed_seconds or res_usage.active_seconds or 0)
+    t_budget = eff_budget.budgets.time_budget
+    if check_disk or cached_disk_status is None:
+        disk_status = inspect_workspace_disk_waterline(resolved)
+        disk_free_gib = disk_status.free_gib if disk_status is not None else -1.0
+        disk_waterline = disk_status.severity if disk_status is not None else "ok"
+    else:
+        disk_free_gib, disk_waterline = cached_disk_status
+
+    metrics: dict[str, int | float | str] = {
+        "elapsed_seconds": elapsed,
+        "own_elapsed_seconds": int(own_elapsed),
+        "disk_free_gib": disk_free_gib,
+        "disk_waterline": disk_waterline,
+        "uses_eval_pool": 1 if light_ctx.uses_eval_pool else 0,
+        "non_deferred_queued_nodes": q_snap.non_deferred_queued_nodes,
+        "tier1_screen_verified_full_queued_nodes": q_snap.tier1_queued_nodes,
+        "experimenting_nodes": q_snap.experimenting_nodes,
+        "experiment_resource_units": q_snap.total_units,
+        "free_experiment_units": q_snap.free_units,
+        "oldest_queued_wait_seconds": q_snap.oldest_wait_seconds,
+        "idle_units_with_queue_seconds": q_snap.idle_gap_seconds,
+        "idle_hardware_empty_queue_seconds": q_snap.idle_empty_queue_seconds,
+        "eval_duration_p50_sec": round(float(median(eval_durs)), 1) if eval_durs else 0.0,
+        "node_duration_p50_sec": round(float(median(durs)), 1) if durs else 0.0,
+        "full_eval_node_duration_p50_sec": (
+            resolved_full_p50 if resolved_full_p50 is not None else 0.0
+        ),
+        "total_tokens": res_usage.total.total_tokens,
+        "total_cost_usd": round(res_usage.total.cost_usd, 4),
+        "combined_tokens": eff_budget.combined_usage.total.total_tokens,
+        "time_budget_seconds": float(t_budget) if t_budget is not None else 0.0,
+        "is_coupled_rsi": 1 if eff_budget.is_coupled else 0,
+        "worker_share_pct": round(sp.worker_share_pct, 2),
+        "oversight_cost_usd": round(sp.oversight_usage.cost_usd, 4),
+        "oversight_share_pct": round(sp.oversight_share_pct, 2),
+        "knowledge_share_pct": round(sp.knowledge_share_pct, 2),
+        "formal_evaluations": formal_evals,
+        "off_node_spend_share_pct": off_share_pct,
+        "eval_hardware_idle_pct": hw_idle_pct,
+    }
+    return metrics, eff_budget.budgets.cost_budget
+
+
+def summarize_idle_eval_units(
+    session_directory: Path,
+    *,
+    items: Sequence[ExplorationItem],
+    states_payload: Mapping[str, object] | None = None,
+    foundation_ready: bool = True,
+) -> tuple[int, int]:
+    """Return `(free_units, total_units)` when `foundation_ready` and queue is empty without usage scans."""
+    if not foundation_ready:
+        return (0, 0)
+    resolved = session_directory.expanduser().resolve()
+    payload = states_payload if states_payload is not None else load_agent_states_payload(resolved)
+    (
+        agent_states,
+        hardware_leases,
+        ordered_queued,
+        exp_res_units,
+        free_exp_units,
+        last_hw_busy,
+        last_hw_busy_elapsed,
+        _,
+        _,
+    ) = _parse_agent_states_fields(payload)
+    if exp_res_units == 0:
+        _, latest_rev = task_state.read_latest_task_revision_with_number(resolved)
+        raw_sub = (
+            latest_rev.get("task_submission", latest_rev)
+            if isinstance(latest_rev, Mapping)
+            else None
+        )
+        if (
+            isinstance(raw_sub, Mapping)
+            and isinstance(cons := raw_sub.get("constraints"), Mapping)
+            and isinstance(res_m := cons.get("resources"), Mapping)
+            and isinstance(er := res_m.get("experiment_resources"), Mapping)
+            and isinstance(units := er.get("units"), Mapping)
+        ):
+            exp_res_units = len(units)
+    light_ctx = SessionTelemetryContext(
+        session_dir=resolved,
+        pool=None,
+        items=tuple(items),
+        items_by_id={},
+        settled_candidates=(),
+        mature_candidates=(),
+        usage=SessionUsageSummary(),
+        eff_budget=spend_mod.EffectiveSessionBudgetSnapshot(
+            session_directory=resolved,
+            authoritative_session_directory=resolved,
+            is_coupled=False,
+            is_outer_session=False,
+            budgets=task_state.TaskBudgets(),
+            own_usage=SessionUsageSummary(),
+            combined_usage=SessionUsageSummary(),
+            effective_elapsed_seconds=0.0,
+        ),
+        spend_split=spend_mod.OversightSpendBreakdown(
+            outer_session_name=None,
+            outer_total_usage=TokenUsage(),
+            worker_usage=TokenUsage(),
+            oversight_usage=TokenUsage(),
+            oversight_by_role=(),
+            worker_share_pct=0.0,
+            oversight_share_pct=0.0,
+            share_basis="usd",
+        ),
+        agent_states=agent_states,
+        hardware_leases=tuple(hardware_leases),
+        ordered_queued_experiments=tuple(ordered_queued),
+        experiment_resource_units=exp_res_units,
+        free_experiment_units=free_exp_units,
+        last_hardware_busy_epoch=last_hw_busy,
+        last_hardware_busy_elapsed=last_hw_busy_elapsed,
+    )
+    q_snap = summarize_evaluation_queue_backlog(light_ctx)
+    if q_snap.non_deferred_queued_nodes > 0 or q_snap.total_units <= 0 or q_snap.free_units <= 0:
+        return (0, 0)
+    return (q_snap.free_units, q_snap.total_units)
 
 
 def summarize_evaluation_queue_backlog(
@@ -1166,18 +1405,99 @@ def _compute_recent_rolling_window_ledger(
     }
 
 
-def _compute_structural_io_ledger(
-    ctx: SessionTelemetryContext,
-    *,
-    queue_backlog: EvaluationQueueSnapshot,
-    pulses: Sequence[MemberInFlightPulse],
-    cand_total: int,
-    ext_grounded: int,
-) -> dict[str, int | float]:
-    in_node_usd = sum(u.cost_usd for eid, u in ctx.usage.by_node.items() if eid)
-    in_node_tok = sum(u.total_tokens for eid, u in ctx.usage.by_node.items() if eid)
-    own_usd = max(0.0, float(ctx.usage.total.cost_usd))
-    own_tok = max(0, int(ctx.usage.total.total_tokens))
+def _parse_agent_states_fields(
+    payload: Mapping[str, object] | None,
+) -> tuple[
+    dict[str, Mapping[str, object]],
+    list[Mapping[str, object]],
+    list[Mapping[str, object]],
+    int,
+    int | None,
+    float | None,
+    float | None,
+    set[str],
+    list[Mapping[str, object]],
+]:
+    """Extract normalized runtime member, lease, queue, and hardware fields from `agent_states.json`."""
+    agent_states: dict[str, Mapping[str, object]] = {}
+    hardware_leases: list[Mapping[str, object]] = []
+    ordered_queued: list[Mapping[str, object]] = []
+    exp_res_units = 0
+    free_exp_units: int | None = None
+    last_hw_busy: float | None = None
+    last_hw_busy_elapsed: float | None = None
+    auth_slots: set[str] = set()
+    quota_notices: list[Mapping[str, object]] = []
+    if payload is None:
+        return (
+            agent_states,
+            hardware_leases,
+            ordered_queued,
+            exp_res_units,
+            free_exp_units,
+            last_hw_busy,
+            last_hw_busy_elapsed,
+            auth_slots,
+            quota_notices,
+        )
+    if isinstance(hl := payload.get("hardware_leases"), list):
+        hardware_leases = [row for row in hl if isinstance(row, Mapping)]
+    if isinstance(oq := payload.get("ordered_queued_experiments"), list):
+        ordered_queued = [row for row in oq if isinstance(row, Mapping)]
+    if isinstance(arh := payload.get("auth_required_harnesses"), list):
+        auth_slots.update(str(h).strip() for h in arh if str(h).strip())
+    if isinstance(qn := payload.get("quota_notices"), list):
+        quota_notices = [row for row in qn if isinstance(row, Mapping)]
+    if "experiment_resource_units" in payload:
+        exp_res_units = max(0, _coerce_int(payload.get("experiment_resource_units")))
+    if isinstance(raw_free := payload.get("free_experiment_units"), int) and not isinstance(
+        raw_free, bool
+    ):
+        free_exp_units = max(0, raw_free)
+    if (
+        isinstance(raw_lhb := payload.get("last_hardware_busy_epoch"), int | float)
+        and not isinstance(raw_lhb, bool)
+        and float(raw_lhb) > 0.0
+    ):
+        last_hw_busy = float(raw_lhb)
+    if (
+        isinstance(raw_lhbe := payload.get("last_hardware_busy_elapsed"), int | float)
+        and not isinstance(raw_lhbe, bool)
+        and float(raw_lhbe) >= 0.0
+    ):
+        last_hw_busy_elapsed = float(raw_lhbe)
+    if isinstance(members := payload.get("members"), list):
+        for entry in members:
+            if isinstance(entry, Mapping):
+                if (
+                    entry.get("state") == "auth_required"
+                    and isinstance(eh := entry.get("harness"), str)
+                    and eh.strip()
+                ):
+                    auth_slots.add(eh.strip())
+                if (wg := str(entry.get("workgroup") or "").strip()) and (
+                    ag := str(entry.get("agent") or "").strip()
+                ):
+                    agent_states[f"{wg}/{ag}"] = entry
+    return (
+        agent_states,
+        hardware_leases,
+        ordered_queued,
+        exp_res_units,
+        free_exp_units,
+        last_hw_busy,
+        last_hw_busy_elapsed,
+        auth_slots,
+        quota_notices,
+    )
+
+
+def _compute_in_off_node_spend(usage: SessionUsageSummary) -> tuple[float, float, float, float]:
+    """Return `(clamped_in_usd, off_node_usd, in_share_pct, off_share_pct)` for `usage`."""
+    in_node_usd = sum(u.cost_usd for eid, u in usage.by_node.items() if eid)
+    in_node_tok = sum(u.total_tokens for eid, u in usage.by_node.items() if eid)
+    own_usd = max(0.0, float(usage.total.cost_usd))
+    own_tok = max(0, int(usage.total.total_tokens))
     clamped_in_usd = min(own_usd, max(0.0, in_node_usd))
     off_node_usd = max(0.0, own_usd - clamped_in_usd)
     if own_usd > 0.0:
@@ -1188,6 +1508,100 @@ def _compute_structural_io_ledger(
         off_share_pct = round(100.0 - in_share_pct, 1)
     else:
         in_share_pct, off_share_pct = 0.0, 0.0
+    return clamped_in_usd, off_node_usd, in_share_pct, off_share_pct
+
+
+def _count_formal_evaluations(items: Sequence[ExplorationItem]) -> int:
+    """Count items with recorded formal or prior-stage measurements."""
+    return sum(
+        1
+        for it in items
+        if it.prior_stage_evaluations or any(m.value is not None for m in it.measurements)
+    )
+
+
+def _dir_mtime_ns(path: Path) -> int | None:
+    """Return directory `st_mtime_ns` via one `os.stat`, or `None` when absent."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_mtime_ns if stat.S_ISDIR(st.st_mode) else None
+
+
+def _root_rotation_cache_sig(rdir: Path) -> tuple[object, ...]:
+    """Build a lightweight ~10-stat invalidation token for seat rotation counts under `rdir`."""
+    rt = rdir / WorkflowConfig.RUNTIME_DIR_NAME
+    wf_rt = rt / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+    harnesses_root = rt / WorkflowConfig.HARNESSES_DIR_NAME
+    pi_dir = harnesses_root / "pi"
+    pi_subdirs_sig: tuple[tuple[str, int | None], ...] = ()
+    if _dir_mtime_ns(pi_dir) is not None:
+        pi_subdirs_sig = tuple(
+            sorted((p.name, _dir_mtime_ns(p)) for p in _safe_iterdir(pi_dir) if p.is_dir())
+        )
+    return (
+        stat_sig(wf_rt / "planned_rotations.json"),
+        stat_sig(wf_rt / "kick_respawns.json"),
+        stat_sig(wf_rt / "checkpoint.json"),
+        stat_sig(rt / WorkflowConfig.USAGE_RECORD_NAME),
+        _dir_mtime_ns(harnesses_root),
+        _dir_mtime_ns(harnesses_root / "agy"),
+        _dir_mtime_ns(harnesses_root / "agy" / "conversations"),
+        _dir_mtime_ns(harnesses_root / "claude"),
+        _dir_mtime_ns(harnesses_root / "claude" / "projects" / "agents"),
+        _dir_mtime_ns(harnesses_root / "codex"),
+        pi_subdirs_sig,
+    )
+
+
+def _count_root_seat_rotations(rdir: Path) -> tuple[int, int, int]:
+    """Return `(planned_rot, kick_rot, unexpected_rot)` for `rdir` with stat-gated caching."""
+    sig = _root_rotation_cache_sig(rdir)
+    with _ROTATION_COUNTS_LOCK:
+        cached = _ROTATION_COUNTS_CACHE.get(rdir)
+        if cached is not None and cached[0] == sig:
+            _ROTATION_COUNTS_CACHE.move_to_end(rdir)
+            return cached[1]
+
+    planned_rot = kick_rot = unexpected_rot = 0
+    wf_rt = rdir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+    p_counts, k_counts = read_planned_rotation_counts(wf_rt), read_kick_respawn_counts(wf_rt)
+    for wg_name, ag_name in discover_saved_members(rdir):
+        if wg_name in ("checkers", "global"):
+            continue
+        resets = max(0, len(list_cached_member_transcript_files(rdir, wg_name, ag_name)) - 1)
+        if resets <= 0:
+            continue
+        m_id = f"{wg_name}/{ag_name}"
+        pl = min(resets, p_counts.get(m_id, 0))
+        kr = min(max(0, resets - pl), k_counts.get(m_id, 0))
+        planned_rot += pl
+        kick_rot += kr
+        unexpected_rot += max(0, resets - pl - kr)
+
+    counts = (planned_rot, kick_rot, unexpected_rot)
+    with _ROTATION_COUNTS_LOCK:
+        _ROTATION_COUNTS_CACHE[rdir] = (sig, counts)
+        _ROTATION_COUNTS_CACHE.move_to_end(rdir)
+        while len(_ROTATION_COUNTS_CACHE) > _MAX_CACHED_ROTATION_ROOTS:
+            _ROTATION_COUNTS_CACHE.popitem(last=False)
+    return counts
+
+
+def _compute_structural_io_ledger(
+    ctx: SessionTelemetryContext,
+    *,
+    queue_backlog: EvaluationQueueSnapshot,
+    pulses: Sequence[MemberInFlightPulse],
+    cand_total: int,
+    ext_grounded: int,
+) -> dict[str, int | float]:
+    own_usd = max(0.0, float(ctx.usage.total.cost_usd))
+    own_tok = max(0, int(ctx.usage.total.total_tokens))
+    clamped_in_usd, off_node_usd, in_share_pct, off_share_pct = _compute_in_off_node_spend(
+        ctx.usage
+    )
 
     zero_diff_retired_ids: set[str] = set()
     zero_diff_retired_nodes = 0
@@ -1215,11 +1629,7 @@ def _compute_structural_io_ledger(
     else:
         zero_diff_retired_share_pct = 0.0
 
-    formal_evals = sum(
-        1
-        for it in ctx.items
-        if it.prior_stage_evaluations or any(m.value is not None for m in it.measurements)
-    )
+    formal_evals = _count_formal_evaluations(ctx.items)
     hw_busy_pct, hw_idle_pct = _compute_cumulative_hardware_busy_pct(ctx, queue_backlog)
     recent_ledger = _compute_recent_rolling_window_ledger(
         ctx,
@@ -1258,20 +1668,10 @@ def _compute_structural_io_ledger(
     if (sub_root := ctx.session_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).is_dir():
         scan_roots.extend(sorted(p for p in _safe_iterdir(sub_root) if p.is_dir()))
     for rdir in scan_roots:
-        wf_rt = rdir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        p_counts, k_counts = read_planned_rotation_counts(wf_rt), read_kick_respawn_counts(wf_rt)
-        for wg_name, ag_name in discover_saved_members(rdir):
-            if wg_name in ("checkers", "global"):
-                continue
-            resets = max(0, len(list_saved_member_transcript_files(rdir, wg_name, ag_name)) - 1)
-            if resets <= 0:
-                continue
-            m_id = f"{wg_name}/{ag_name}"
-            pl = min(resets, p_counts.get(m_id, 0))
-            kr = min(max(0, resets - pl), k_counts.get(m_id, 0))
-            planned_rot += pl
-            kick_rot += kr
-            unexpected_rot += max(0, resets - pl - kr)
+        pl, kr, un = _count_root_seat_rotations(rdir)
+        planned_rot += pl
+        kick_rot += kr
+        unexpected_rot += un
 
     return {
         "formal_evaluations": formal_evals,
