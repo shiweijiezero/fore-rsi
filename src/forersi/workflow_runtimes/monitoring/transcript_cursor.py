@@ -264,6 +264,7 @@ class TranscriptIncrementalCursor:
 
     device: int = 0
     inode: int = 0
+    generation: int = 0
     mtime_ns: int = 0
     offset: int = 0
     file_size: int = 0
@@ -317,6 +318,7 @@ class TranscriptCursorStore:
         """Initialize an empty cursor cache with its private synchronization lock."""
         self._max_cached_cursors = max(1, int(max_cached_cursors))
         self._lock = threading.Lock()
+        self._generation_seq = 0
         self._cursors: OrderedDict[Path, TranscriptIncrementalCursor] = OrderedDict()
 
     def advance(
@@ -330,16 +332,21 @@ class TranscriptCursorStore:
 
         Called by `InFlightPulseMonitor`, `MemberToolCounter`, and `telemetry_snapshot` on worker
         threads. Returns a `TranscriptIncrementalCursor` reflecting all newline-terminated JSONL
-        rows parsed so far without mutating disk. On `FileNotFoundError`, returns an empty cursor;
-        on transient `OSError` (e.g., Windows file sharing contention), returns the last cached
-        cursor if present so callers never see spurious zero resets.
+        rows parsed so far without mutating disk. On `FileNotFoundError`, evicts any stale cached
+        cursor for `resolved` (preventing stale prefix skips if POSIX reuses the unlinked inode)
+        and returns an empty cursor; on transient `OSError` (e.g., Windows file sharing
+        contention), returns the last cached cursor if present so callers never see zero resets.
 
         Concurrency & race invariants:
             - Fast-path `os.stat` matches `(st_dev, st_ino, st_mtime_ns, st_size)` before opening.
             - File identity is re-verified via `os.fstat(fd)` after opening to prevent path-swap TOCTOU.
+            - Every cold start, truncation reset, or inode replacement mints a strictly higher
+              `generation`, while incremental continuations keep `cached.generation`.
             - `file_size` records `start_offset + len(chunk)` when bytes append between `read()` and
               `end_stat`, guaranteeing the next poll picks up the newly appended tail immediately.
-            - Monotonic commit under `self._lock` never lets a slower reader regress a newer offset.
+            - Commit under `self._lock` orders same-file updates by `(generation, offset, file_size)`
+              and cross-inode replacements by `cursor.generation > existing.generation`, preventing
+              stale pre-truncation or pre-rotation readers from overwriting newer cursors.
         """
         if pre_resolved:
             resolved = transcript_path
@@ -352,7 +359,7 @@ class TranscriptCursorStore:
         try:
             quick_stat = os.stat(resolved)
         except FileNotFoundError:
-            return TranscriptIncrementalCursor()
+            return self._evict_and_empty(resolved)
         except OSError:
             return self._cached_or_empty(resolved)
 
@@ -362,7 +369,6 @@ class TranscriptCursorStore:
                 self._cursors.move_to_end(resolved)
                 return cached_fast
 
-        was_truncated = False
         try:
             with resolved.open("rb") as stream:
                 before_stat = os.fstat(stream.fileno())
@@ -372,10 +378,11 @@ class TranscriptCursorStore:
                         self._cursors.move_to_end(resolved)
                         return cached
                     if cached is None or _cursor_needs_reset(cached, before_stat):
-                        was_truncated = cached is not None and before_stat.st_size < cached.offset
+                        self._generation_seq += 1
                         cursor = TranscriptIncrementalCursor(
                             device=before_stat.st_dev,
                             inode=before_stat.st_ino,
+                            generation=self._generation_seq,
                         )
                     else:
                         cursor = replace(
@@ -390,7 +397,7 @@ class TranscriptCursorStore:
                 chunk = stream.read()
                 end_stat = os.fstat(stream.fileno())
         except FileNotFoundError:
-            return TranscriptIncrementalCursor()
+            return self._evict_and_empty(resolved)
         except OSError:
             return self._cached_or_empty(resolved)
 
@@ -422,14 +429,13 @@ class TranscriptCursorStore:
 
         with self._lock:
             existing = self._cursors.get(resolved)
-            same_file = existing is not None and _same_file_identity(existing, cursor)
-            if (
-                existing is None
-                or not same_file
-                or (was_truncated and existing is cached)
-                or cursor.offset > existing.offset
-                or (cursor.offset == existing.offset and cursor.file_size >= existing.file_size)
-            ):
+            should_commit = existing is None or (
+                (cursor.generation, cursor.offset, cursor.file_size)
+                >= (existing.generation, existing.offset, existing.file_size)
+                if _same_file_identity(existing, cursor)
+                else cursor.generation > existing.generation
+            )
+            if should_commit:
                 self._cursors[resolved] = cursor
                 self._cursors.move_to_end(resolved)
                 while len(self._cursors) > self._max_cached_cursors:
@@ -437,6 +443,11 @@ class TranscriptCursorStore:
                 return cursor
             self._cursors.move_to_end(resolved)
             return existing
+
+    def _evict_and_empty(self, resolved: Path) -> TranscriptIncrementalCursor:
+        with self._lock:
+            self._cursors.pop(resolved, None)
+        return TranscriptIncrementalCursor()
 
     def _cached_or_empty(self, resolved: Path) -> TranscriptIncrementalCursor:
         with self._lock:
