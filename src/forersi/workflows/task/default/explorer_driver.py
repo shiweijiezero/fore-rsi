@@ -513,24 +513,7 @@ class ExplorerPoolDriver:
                         self.heal_orphan_bound_slot(slot)
                     continue
 
-                active_ws_root: Path | None = None
-                if slot.active_item_id is not None:
-                    active_item_obj = next(
-                        (
-                            it
-                            for it in pool_items_all
-                            if (it.exploration_id or "").strip() == slot.active_item_id
-                        ),
-                        None,
-                    )
-                    if active_item_obj is not None and active_item_obj.code_workspace_path:
-                        cand_ws = Path(active_item_obj.code_workspace_path)
-                        if cand_ws.is_dir():
-                            active_ws_root = cand_ws
-                await self.workflow.apply_explorer_probe_environment(
-                    agent,
-                    workspace_root=active_ws_root,
-                )
+                await self.workflow.apply_explorer_probe_environment(agent)
 
                 usage_nodes = (
                     (slot.active_item_id,)

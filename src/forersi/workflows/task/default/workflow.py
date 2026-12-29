@@ -886,10 +886,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     async def apply_explorer_probe_environment(
         self,
         agent: BaseAgent,
-        *,
-        workspace_root: Path | None = None,
     ) -> ResolvedProbeEnvironment:
-        """Symmetrically inject task `FORERSI_PROBE_PYTHON`, `PYTHONPATH`, and `LD_LIBRARY_PATH` into an `Explorer` shell."""
+        """Symmetrically inject stable task-level probe env (`FORERSI_PROBE_PYTHON`, `PYTHONPATH`, `LD_LIBRARY_PATH`) into an `Explorer` shell."""
         live_rev = self.task.current_task
         live_env = (
             live_rev.task_submission.environment_variables
@@ -906,7 +904,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.session_directory,
             live_env_vars=live_env,
             fallback_working_dir=fallback_wd,
-            preferred_workspace_root=workspace_root,
+            include_workspace_roots=False,
         )
         return apply_probe_shell_environment(agent, resolved)
 

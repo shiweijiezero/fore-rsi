@@ -61,6 +61,7 @@ def resolve_target_probe_environment(
     live_env_vars: Mapping[str, str] | None = None,
     fallback_working_dir: Path | None = None,
     preferred_workspace_root: Path | None = None,
+    include_workspace_roots: bool = True,
 ) -> ResolvedProbeEnvironment:
     """Resolve `(task_env, working_directory, probe_python)` from the true target task session.
 
@@ -70,9 +71,10 @@ def resolve_target_probe_environment(
     `Explorer` shells by reading `target_session_dir`'s latest task revision (`read_latest_task_revision`),
     read-only `explorations` commands (`zero_touch=True`, sorting non-baseline `mature` checkouts ahead
     of `#0`), and `shared/experiment_runbook.md` to populate `FORERSI_PROBE_PYTHON`, `PYTHONPATH`, and
-    `LD_LIBRARY_PATH`. When `preferred_workspace_root` points to an active checkout (for example an
-    `Explorer`'s own candidate workspace), `PYTHONPATH` uses that checkout instead of foreign sibling
-    checkouts so local probes never shadow candidate edits with stale branches.
+    `LD_LIBRARY_PATH`. When `preferred_workspace_root` points to an active checkout, its paths take
+    precedence on `PYTHONPATH` and sibling `<session>/workspaces/<other>` paths from historical commands
+    are excluded. When `include_workspace_roots=False` (used for long-lived `Explorer` shells), all
+    per-node `<session>/workspaces/*` paths are omitted so process-level env stays stable across nodes.
 
     Output and side effects:
         Returns an immutable `ResolvedProbeEnvironment`; performs strictly read-only disk/SQLite reads.
@@ -134,27 +136,52 @@ def resolve_target_probe_environment(
         working_dir = fallback_working_dir.resolve()
 
     clue_texts = (*pool_cmds, *([runbook_text] if runbook_text else ()), *task_texts)
-    discovered_py_paths = _extract_env_var_assignments("PYTHONPATH", clue_texts)
-    effective_ws_roots: list[Path]
+    raw_discovered_py_paths = _extract_env_var_assignments("PYTHONPATH", clue_texts)
+    session_workspaces_root = target_session_dir.expanduser().resolve() / "workspaces"
+    resolved_preferred_ws: Path | None = None
     if (
         preferred_workspace_root is not None
         and not preferred_workspace_root.is_symlink()
         and preferred_workspace_root.is_dir()
     ):
-        effective_ws_roots = [preferred_workspace_root.resolve()]
-    else:
+        resolved_preferred_ws = preferred_workspace_root.resolve()
+
+    if resolved_preferred_ws is not None:
+        effective_ws_roots = [resolved_preferred_ws]
+        discovered_py_paths = _filter_session_workspace_py_paths(
+            raw_discovered_py_paths,
+            session_workspaces_root,
+            keep_root=resolved_preferred_ws,
+        )
+    elif include_workspace_roots:
         effective_ws_roots = workspace_roots
+        discovered_py_paths = raw_discovered_py_paths
+    else:
+        effective_ws_roots = []
+        discovered_py_paths = _filter_session_workspace_py_paths(
+            raw_discovered_py_paths,
+            session_workspaces_root,
+            keep_root=None,
+        )
+
     workspace_py_roots: list[str] = []
     for ws_root in effective_ws_roots:
         src_sub = ws_root / "src"
         if src_sub.is_dir():
             workspace_py_roots.append(str(src_sub))
         workspace_py_roots.append(str(ws_root))
-    merged_pythonpath = _merge_path_tokens(
-        env_vars.get("PYTHONPATH", ""),
-        *discovered_py_paths,
-        *workspace_py_roots,
-    )
+    if resolved_preferred_ws is not None:
+        merged_pythonpath = _merge_path_tokens(
+            *workspace_py_roots,
+            env_vars.get("PYTHONPATH", ""),
+            *discovered_py_paths,
+        )
+    else:
+        merged_pythonpath = _merge_path_tokens(
+            env_vars.get("PYTHONPATH", ""),
+            *workspace_py_roots,
+            *discovered_py_paths,
+        )
     if merged_pythonpath:
         env_vars["PYTHONPATH"] = merged_pythonpath
 
@@ -181,17 +208,21 @@ def apply_probe_shell_environment(
     agent: BaseAgent,
     resolved: ResolvedProbeEnvironment,
 ) -> ResolvedProbeEnvironment:
-    """Inject single-source task Python, `PYTHONPATH`, and `LD_LIBRARY_PATH` into `agent`'s shell.
+    """Incrementally inject single-source task Python, `PYTHONPATH`, and `LD_LIBRARY_PATH` into `agent`'s shell.
 
-    Called by `KnowledgeWorkflowBase.apply_probe_shell_environment` before authoring, screening,
-    and blind-review rework turns so `knowledge-1` executes `"$FORERSI_PROBE_PYTHON" -B` in the
-    same task environment used by `verify_knowledge_turn_precheck` and `sidecar-checker`.
+    Called by `KnowledgeWorkflowBase.apply_probe_shell_environment` (before authoring, screening,
+    and rework turns) and `TaskDefaultWorkflow.apply_explorer_probe_environment` (for live
+    `Explorer` shells) so `knowledge-1`, `checker-1`, and `Explorer` execute `"$FORERSI_PROBE_PYTHON" -B`
+    in the same task environment while preserving any custom non-probe environment variables set by
+    workflow subclasses.
 
     Output and side effects:
-        Updates `agent.agent_runtime.agent_config.environment_variables` when changed and marks
-        `config_restart_pending` (plus `profile_reload_pending` when idle with no saved thread).
+        Incrementally merges probe keys into `agent.agent_runtime.agent_config.environment_variables`
+        when changed and marks `config_restart_pending` (plus `profile_reload_pending` when idle
+        with no saved thread).
     Failure invariants:
-        Never restarts an active turn in place; runtime reload takes effect cleanly at turn start.
+        Never restarts an active turn in place and never clobbers unrelated custom env keys;
+        runtime reload takes effect cleanly at turn start.
     """
     shell_env = build_probe_shell_environment(
         probe_python=resolved.probe_python,
@@ -199,13 +230,42 @@ def apply_probe_shell_environment(
         working_directory=resolved.working_directory,
     )
     runtime = agent.agent_runtime
-    if runtime.agent_config.environment_variables != shell_env:
-        runtime.agent_config.environment_variables = shell_env
+    existing_env = dict(runtime.agent_config.environment_variables)
+    merged_env = {**existing_env, **shell_env}
+    if merged_env != existing_env:
+        runtime.agent_config.environment_variables = merged_env
         if not runtime.dormant and not runtime.closed:
             runtime.config_restart_pending = True
             if not runtime.has_saved_conversation() and not runtime.turn_active:
                 runtime.profile_reload_pending = True
     return resolved
+
+
+def _filter_session_workspace_py_paths(
+    raw_paths: Sequence[str],
+    session_workspaces_root: Path,
+    *,
+    keep_root: Path | None,
+) -> list[str]:
+    """Filter out `<session>/workspaces/<other>` tokens from discovered `PYTHONPATH` strings."""
+    filtered: list[str] = []
+    for raw in raw_paths:
+        kept_tokens: list[str] = []
+        for token in raw.split(os.pathsep):
+            cleaned = token.strip()
+            if not cleaned:
+                continue
+            cand = safe_expanduser(cleaned)
+            if cand is not None and cand.is_absolute():
+                resolved_cand = cand.resolve(strict=False)
+                if resolved_cand.is_relative_to(session_workspaces_root) and (
+                    keep_root is None or not resolved_cand.is_relative_to(keep_root)
+                ):
+                    continue
+            kept_tokens.append(cleaned)
+        if kept_tokens:
+            filtered.append(os.pathsep.join(kept_tokens))
+    return filtered
 
 
 def _collect_nested_strings(value: object, out: list[str]) -> None:

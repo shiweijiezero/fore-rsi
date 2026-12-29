@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -1239,26 +1240,17 @@ class CheckerAgent(BaseAgent):
                 )
                 if not whole_tree_verified:
                     if verdict.approved:
-                        target_changed_rels = changed_rels
-                    else:
-                        approved_set = set(verdict.approved_cards)
-                        target_changed_rels = tuple(
-                            rel
-                            for rel in changed_rels
-                            if _card_key_for_knowledge_rel(rel) in approved_set
-                        )
-                    try:
-                        await asyncio.to_thread(
-                            verify_knowledge_turn_precheck,
-                            spec.target_knowledge_dir,
-                            overlay_root=active_overlay_dir,
-                            visibility=active_req.effective_visibility,
-                            changed_rel_paths=target_changed_rels,
-                            probe_python=probe_py,
-                            task_env=spec.task_env,
-                            working_directory=spec.working_directory,
-                        )
-                        if verdict.approved:
+                        try:
+                            await asyncio.to_thread(
+                                verify_knowledge_turn_precheck,
+                                spec.target_knowledge_dir,
+                                overlay_root=active_overlay_dir,
+                                visibility=active_req.effective_visibility,
+                                changed_rel_paths=changed_rels,
+                                probe_python=probe_py,
+                                task_env=spec.task_env,
+                                working_directory=spec.working_directory,
+                            )
                             post_files = await asyncio.to_thread(
                                 snapshot_knowledge_files,
                                 spec.target_knowledge_dir,
@@ -1269,16 +1261,31 @@ class CheckerAgent(BaseAgent):
                                 changed_rel_paths=changed_rels,
                                 probe_python=probe_py,
                             )
-                    except ValueError as precheck_err:
-                        scope_txt = (
-                            "knowledge turn"
-                            if verdict.approved
-                            else f"`approved_cards` {verdict.approved_cards!r}"
-                        )
-                        raise ToolError(
-                            f"Cannot approve {scope_txt}: `<15s` companion probe or tree check "
-                            f"failed ({precheck_err})."
-                        ) from precheck_err
+                        except ValueError as precheck_err:
+                            raise ToolError(
+                                "Cannot approve knowledge turn: `<15s` companion probe or tree "
+                                f"check failed ({precheck_err})."
+                            ) from precheck_err
+                    else:
+                        try:
+                            await asyncio.to_thread(
+                                _verify_approved_card_subset_precheck,
+                                staged_files=current_files,
+                                staging_dir=spec.target_knowledge_dir,
+                                published_dir=spec.published_target_knowledge_dir,
+                                approved_cards=verdict.approved_cards,
+                                touched_cards=touched_set,
+                                changed_rels=changed_rels,
+                                visibility=active_req.effective_visibility,
+                                probe_python=probe_py,
+                                task_env=spec.task_env,
+                                working_directory=spec.working_directory,
+                            )
+                        except ValueError as precheck_err:
+                            raise ToolError(
+                                f"Cannot approve `approved_cards` {verdict.approved_cards!r}: "
+                                f"`<15s` companion probe or tree check failed ({precheck_err})."
+                            ) from precheck_err
         active_req.verdict = verdict
         if spec.on_verdict_submitted is not None:
             await asyncio.to_thread(spec.on_verdict_submitted, verdict)
@@ -1626,6 +1633,76 @@ def extract_inspected_file_clues(
                             block.get("input") or block.get("arguments"),
                         )
     return tuple(clues)
+
+
+def _verify_approved_card_subset_precheck(
+    *,
+    staged_files: Mapping[str, bytes],
+    staging_dir: Path,
+    published_dir: Path | None,
+    approved_cards: Sequence[str],
+    touched_cards: set[str],
+    changed_rels: Sequence[str],
+    visibility: Literal["public", "private", "session"],
+    probe_python: str,
+    task_env: Mapping[str, str] | None,
+    working_directory: Path | None,
+) -> None:
+    """Validate only `approved_cards` overlaid onto published baseline so broken rejected drafts never block valid approvals."""
+    approved_set = set(approved_cards)
+    resolved_staging = staging_dir.expanduser().resolve()
+    resolved_published = published_dir.expanduser().resolve() if published_dir is not None else None
+    if (
+        resolved_published is not None
+        and resolved_published != resolved_staging
+        and resolved_published.is_dir()
+    ):
+        base_files = snapshot_knowledge_files(resolved_published)
+    else:
+        base_files = {
+            rel: payload
+            for rel, payload in staged_files.items()
+            if rel != INDEX_FILENAME and _card_key_for_knowledge_rel(rel) not in touched_cards
+        }
+
+    merged: dict[str, bytes] = {
+        rel: payload
+        for rel, payload in base_files.items()
+        if rel != INDEX_FILENAME and _card_key_for_knowledge_rel(rel) not in approved_set
+    }
+    for rel, payload in staged_files.items():
+        if rel != INDEX_FILENAME and _card_key_for_knowledge_rel(rel) in approved_set:
+            merged[rel] = payload
+
+    target_changed_rels = tuple(
+        rel for rel in changed_rels if _card_key_for_knowledge_rel(rel) in approved_set
+    )
+    with tempfile.TemporaryDirectory(prefix="forersi-kb-subset-check-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        tmp_base = tmp_root / "knowledge"
+        tmp_overlay = tmp_root / "overlay"
+        tmp_base.mkdir(mode=0o755, parents=True, exist_ok=True)
+        preserved_index = base_files.get(INDEX_FILENAME) or staged_files.get(INDEX_FILENAME)
+        if preserved_index is not None:
+            (tmp_base / INDEX_FILENAME).write_bytes(preserved_index)
+        has_overlay = False
+        for rel_key, payload in sorted(merged.items()):
+            if rel_key.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX):
+                dest = tmp_overlay / rel_key.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
+                has_overlay = True
+            else:
+                dest = tmp_base / rel_key
+            dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            dest.write_bytes(payload)
+        verify_knowledge_turn_precheck(
+            tmp_base,
+            overlay_root=tmp_overlay if has_overlay else None,
+            visibility=visibility,
+            changed_rel_paths=target_changed_rels,
+            probe_python=probe_python,
+            task_env=task_env,
+            working_directory=working_directory,
+        )
 
 
 def _card_key_for_knowledge_rel(raw_rel: str) -> str | None:

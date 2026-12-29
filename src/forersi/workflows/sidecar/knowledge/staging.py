@@ -674,15 +674,27 @@ async def _run_staged_blind_review_and_publish(
             def _persist_submitted_verdict(
                 recorded_verdict: KnowledgeCheckVerdict,
                 *,
-                digest: str = live_digest,
+                before_snapshot: Mapping[str, bytes] = current_before,
                 fallback_state: StagedKnowledgeState = current_state,
+                probe_python: str = resolved_probe.probe_python,
             ) -> None:
+                cur_after = snapshot_knowledge_files(
+                    staging_dir,
+                    overlay_root=staging_overlay_dir,
+                )
+                cur_diff = diff_knowledge_snapshots(before_snapshot, cur_after)
+                cur_changed = (*cur_diff.added, *cur_diff.modified)
+                fresh_digest = compute_knowledge_tree_digest(
+                    cur_after,
+                    changed_rel_paths=cur_changed,
+                    probe_python=probe_python,
+                )
                 latest_on_disk = store.read_state() or fallback_state
                 store.write_state(
                     latest_on_disk.model_copy(
                         update={
                             "pending_verdict": recorded_verdict,
-                            "pending_verdict_digest": digest,
+                            "pending_verdict_digest": fresh_digest,
                         }
                     )
                 )
@@ -707,12 +719,19 @@ async def _run_staged_blind_review_and_publish(
                 ),
                 author=active_agent,
             )
-            current_state = current_state.model_copy(
-                update={
-                    "pending_verdict": verdict,
-                    "pending_verdict_digest": live_digest,
-                }
-            )
+            persisted_after_review = await asyncio.to_thread(store.read_state)
+            if (
+                persisted_after_review is not None
+                and persisted_after_review.pending_verdict is not None
+            ):
+                current_state = persisted_after_review
+            else:
+                current_state = current_state.model_copy(
+                    update={
+                        "pending_verdict": verdict,
+                        "pending_verdict_digest": live_digest,
+                    }
+                )
         if verdict.approved:
             await asyncio.to_thread(
                 mirror_knowledge_tree,
