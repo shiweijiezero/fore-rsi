@@ -2172,7 +2172,7 @@ class BaseAgent:
         if self.state != state:
             self.state = state
             if not self.base_workflow.storage_abandoned and not self.agent_runtime.closed:
-                from forersi.workflow_runtimes.monitoring.activity_pulse import (
+                from forersi.workflow_runtimes.monitoring.member_tool_counts import (
                     count_member_tool_calls,
                 )
 
@@ -2926,7 +2926,9 @@ class BaseAgent:
     async def _refresh_live_non_mcp_tool_count(self) -> int | None:
         if self.base_workflow.storage_abandoned or self.agent_runtime.closed:
             return None
-        from forersi.workflow_runtimes.monitoring.activity_pulse import count_member_tool_breakdown
+        from forersi.workflow_runtimes.monitoring.member_tool_counts import (
+            count_member_tool_breakdown,
+        )
 
         with suppress(OSError, ValueError):
             live_steps, disk_non_mcp = await asyncio.to_thread(
@@ -2977,7 +2979,7 @@ class BaseAgent:
         )
         non_mcp_tools = in_mem_tools
         if not self.base_workflow.storage_abandoned and not self.agent_runtime.closed:
-            from forersi.workflow_runtimes.monitoring.activity_pulse import (
+            from forersi.workflow_runtimes.monitoring.member_tool_counts import (
                 count_member_tool_breakdown,
             )
 
