@@ -209,7 +209,9 @@ class CodexAgentRuntime(AgentRuntime):
 
         async def _probe_one(profile_id: str | None) -> bool:
             candidate_home = (
-                resolve_profile_config_dir("codex", profile_id) if profile_id is not None else None
+                resolve_profile_config_dir("codex", profile_id, ensure_links=True)
+                if profile_id is not None
+                else None
             )
             return await cls.is_authenticated(
                 executable,
@@ -1124,7 +1126,11 @@ class CodexAgentRuntime(AgentRuntime):
         ignore_ambient_api_key: bool = False,
     ) -> bool:
         """Check local Codex credentials/config first, falling back to a short-lived `CodexAppServer`."""
-        profile_home = codex_home if codex_home is not None else resolve_profile_config_dir("codex")
+        profile_home = (
+            codex_home
+            if codex_home is not None
+            else resolve_profile_config_dir("codex", ensure_links=True)
+        )
         profile_home.mkdir(mode=0o700, parents=True, exist_ok=True)
         local_status = check_local_codex_auth(
             profile_home, ignore_ambient_api_key=ignore_ambient_api_key

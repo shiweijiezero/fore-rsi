@@ -643,8 +643,9 @@ class PiAgentRuntime(AgentRuntime):
                 await self.finalize_kicked_pane_and_permits()
 
     def on_session_credentials_updated(self) -> None:
-        """Clear cached Pi compaction budget when dormant credentials change."""
+        """Clear cached Pi compaction budget and isolated dir hint when dormant credentials change."""
         self.live_auto_compact_tokens = None
+        self.last_isolated_pi_dir = None
 
     def frozen_system_prompt_on_disk(self) -> str | None:
         """Return the frozen `.instructions.md` system prompt on disk for an active conversation."""
