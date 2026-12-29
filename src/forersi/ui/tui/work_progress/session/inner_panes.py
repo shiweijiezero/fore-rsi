@@ -401,7 +401,7 @@ class InnerSessionPaneRegistry:
                     hydrate_full_dormant,
                     member_state,
                     model_badge,
-                    tool_calls,
+                    tool_calls if hydrate_full_dormant else None,
                     language,
                     transcript_signature,
                 )
