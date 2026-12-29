@@ -794,6 +794,14 @@ class SessionUsageLedger:
                     )
         from forersi.sessions.snapshots import snapshot_portable_harness_storage
 
+        # Capture and clear pending dirty targets before yielding so concurrent updates arriving
+        # during the off-loop snapshot are never wiped on completion; restore on failure.
+        batch_members: set[tuple[str, str]] = set(self._dirty_snapshot_members)
+        batch_subworkflows: set[str] = set(self._dirty_snapshot_subworkflows)
+        self._dirty_snapshot_members.clear()
+        self._dirty_snapshot_subworkflows.clear()
+        self._full_portable_snapshot_pending = False
+
         snapshot_call = asyncio.create_task(
             asyncio.to_thread(
                 snapshot_portable_harness_storage,
@@ -813,22 +821,25 @@ class SessionUsageLedger:
             else False
         )
         if snapshot_exc is not None:
+            self._full_portable_snapshot_pending = True
+            self._dirty_snapshot_members.update(batch_members)
+            self._dirty_snapshot_subworkflows.update(batch_subworkflows)
             logger.warning(
                 "Final portable harness snapshot failed for {}: {}",
                 workflow.session_directory,
                 snapshot_exc,
             )
         elif not snapshot_ok:
+            self._full_portable_snapshot_pending = True
+            self._dirty_snapshot_members.update(batch_members)
+            self._dirty_snapshot_subworkflows.update(batch_subworkflows)
             logger.warning(
                 "Final portable harness snapshot reported partial failure for {}; keeping dirty state.",
                 workflow.session_directory,
             )
         else:
             self._last_portable_snapshot_at = time.monotonic()
-            self._dirty_snapshot_members.clear()
-            self._dirty_snapshot_subworkflows.clear()
-            self._full_portable_snapshot_pending = False
-            if self._post_close_shutdown_active:
+            if self._post_close_shutdown_active and not self._has_dirty_portable_targets():
                 self._shutdown_portable_snapshot_done = True
         if caught_cancel:
             raise asyncio.CancelledError()
@@ -845,6 +856,17 @@ class SessionUsageLedger:
         if workflow.storage_abandoned:
             self._cancel_pending_usage_timer()
             return SessionUsageSummary()
+        if (
+            self._post_close_shutdown_active
+            and self._shutdown_usage_flushed
+            and self.has_completed_shutdown_snapshot
+            and active_seconds is None
+            and items is None
+            and self.cached_usage_summary is not None
+            and not self._has_dirty_portable_targets()
+        ):
+            await self.drain_pending_usage_writes()
+            return self.cached_usage_summary
         force_flush = force or workflow.shutting_down
         if not force_flush:
             self.schedule_portable_harness_snapshot()
@@ -880,6 +902,8 @@ class SessionUsageLedger:
         if not merged.is_empty and not workflow.storage_abandoned and self._node_usage_loaded:
             self._stage_pending_usage_summary(merged)
             await self.drain_pending_usage_writes()
+        if self._post_close_shutdown_active and not workflow.storage_abandoned:
+            self._shutdown_usage_flushed = True
         return merged
 
     def fold_subworkflow_usage(
