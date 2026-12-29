@@ -759,7 +759,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def ensure_worker_pool_capacity(self) -> None:
         """Align `ExplorerSlot` and `Experimenter` worker coroutines with current authorized capacities."""
         self.explorers.ensure_slot_capacity(self.authorized_explorer_slots())
-        self.experiments.ensure_worker_capacity(self.experiments.desired_worker_count())
+        self.experiments.workers.ensure_capacity(self.experiments.desired_worker_count())
 
     def should_stop_execution(self) -> bool:
         """Return `True` when shutdown, operator pause, or a terminal `TaskStop` has latched."""
@@ -1192,10 +1192,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     self.checkpoint.coordinator_name,
                 ),
                 "experimenter_pool_agents": self.experiments.seats.snapshot_agent_names(),
-                "last_infra_frontier_id": self.experiments.last_infra_frontier_id,
-                "proactive_infra_ready": self.experiments.proactive_infra_ready,
+                "last_infra_frontier_id": self.experiments.maintenance.last_infra_frontier_id,
+                "proactive_infra_ready": self.experiments.maintenance.proactive_infra_ready,
                 "proactive_infra_settled_eval_count": (
-                    self.experiments.proactive_infra_settled_eval_count
+                    self.experiments.maintenance.proactive_infra_settled_eval_count
                 ),
                 "deterministic_scheduler": self.experiments.deterministic.snapshot(),
                 "explorer_pool_slots": self.explorers.snapshot_slot_checkpoints(),
@@ -1376,7 +1376,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if self.watchdog_sidecar_running:
             self.request_watchdog_review("operator_intent_updated")
         self.explorers.wake_all()
-        self.experiments.mark_proactive_infra_dirty()
+        self.experiments.maintenance.mark_proactive_infra_dirty()
         self.save_checkpoint()
         return []
 
@@ -1438,7 +1438,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await self.relay_operator_intent_update(notice, sender="coordinator")
             return
         self.explorers.wake_all()
-        self.experiments.mark_proactive_infra_dirty()
+        self.experiments.maintenance.mark_proactive_infra_dirty()
         self.save_checkpoint()
 
     def _sync_authorized_worker_concurrency_cap(
@@ -1753,7 +1753,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         await self.explorers.rotate_over_quota_idle_agents()
         await self.experiments.seats.rotate_over_quota_idle_agents()
         self.explorers.wake_all()
-        self.experiments.mark_proactive_infra_dirty()
+        self.experiments.maintenance.mark_proactive_infra_dirty()
         self.save_checkpoint()
 
     def notify_team_message_received(
