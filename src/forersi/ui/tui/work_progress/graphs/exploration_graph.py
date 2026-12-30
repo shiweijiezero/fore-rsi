@@ -1270,7 +1270,9 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 )
                 and not (by_id.get(k) and by_id[k].branch_stop_reason)
             ]
-            mat_p = [k for k in pos if isinstance(k, str) and statuses.get(k) == "mature"]
+            mat_p = [
+                k for k in pos if isinstance(k, str) and statuses.get(k) in ("mature", "reference")
+            ]
             pool_k = exp_p or act_p or mat_p or [k for k in pos if isinstance(k, str)]
             deep = max((depths[k] for k in pool_k), default=0)
             ancs = [k for k in pool_k if depths[k] == deep]

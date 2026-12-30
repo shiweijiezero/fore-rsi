@@ -455,6 +455,13 @@ class ExplorerPoolDriver:
         }
         if pending.reusable_contributions is not None:
             meta["reusable_contributions"] = list(pending.reusable_contributions)
+        settled = is_mature or is_reference or is_ret
+        if settled and not is_base and item.name == f"Node #{eid}":
+            raw_title = (item.analysis_summary or verdict.reason or "").strip()
+            first_line = next((ln.strip() for ln in raw_title.splitlines() if ln.strip()), "")
+            concise = " ".join(first_line.split()).strip(" .:-")
+            if concise:
+                meta["name"] = concise[:72].rstrip(" ,;:-") if len(concise) > 72 else concise
 
         if is_mature:
             pool.update(eid, {**meta, "status": "mature"})
@@ -481,17 +488,13 @@ class ExplorerPoolDriver:
                 shared_cache=wf.shared_cache,
             )
         else:
-            revise_to_work = item.direction_committed or raw_next == "work"
             revise_updates: dict[str, Any] = {
                 **meta,
-                "status": "exploring" if revise_to_work else "selecting",
+                "status": "exploring" if item.direction_committed else "selecting",
             }
-            if revise_to_work and not item.direction_committed:
-                revise_updates["direction_committed"] = True
             pool.update(eid, revise_updates)
             slot.pending_check, slot.feedback = None, feedback
 
-        settled = is_mature or is_reference or is_ret
         if settled:
             wf.notify_knowledge_curation_progress()
             slot.active_item_id, slot.pending_check, slot.experiment_return_step = None, None, None
@@ -509,7 +512,7 @@ class ExplorerPoolDriver:
                 nxt = ExplorerStep.STUDY
             elif raw_next == "reflect":
                 nxt = ExplorerStep.REFLECT
-            elif raw_next == "select_direction" and not item.direction_committed:
+            elif not item.direction_committed:
                 nxt = ExplorerStep.SELECT_DIRECTION
             else:
                 nxt = ExplorerStep.WORK

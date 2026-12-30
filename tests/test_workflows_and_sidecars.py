@@ -576,6 +576,7 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert base_item.direction_committed is True
         assert ref_item.status == "reference"
         assert ref_item.direction_committed is False
+        assert ref_item.name != "Node #1"
         assert ref_item.parent_exploration_ids == ["0"]
         assert ref_item.code_workspace_path and Path(ref_item.code_workspace_path).is_dir()
         assert Path(ref_item.code_workspace_path).name == "1"

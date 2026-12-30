@@ -949,6 +949,11 @@ class ExplorerAgent(BaseAgent):
             ]
         if clean_reusable is not None:
             updates["reusable_contributions"] = list(clean_reusable)
+        if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+            updates["submitted_workspace_fingerprint"] = await asyncio.to_thread(
+                compute_workspace_fingerprint,
+                Path(item.code_workspace_path),
+            )
 
         preview_item = item.model_copy(
             update={k: v for k, v in updates.items() if k in ExplorationItem.model_fields}
