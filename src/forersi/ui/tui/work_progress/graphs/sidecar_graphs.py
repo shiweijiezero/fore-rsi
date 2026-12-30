@@ -1023,7 +1023,7 @@ class SidecarGraphPollCache:
 
         mat, exp = (
             sum(1 for it in items if it.status == "mature"),
-            sum(1 for it in items if it.status == "exploring"),
+            sum(1 for it in items if it.status in ("exploring", "selecting")),
         )
         runs = [
             it.exploration_id

@@ -1851,7 +1851,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             return tuple(r for _, r in sorted(entries[:MAX_CARD_METRIC_ROWS], key=lambda p: p[0]))
 
         if fail_n:
-            if st in ("pending_confirmation", "approved", "exploring"):
+            if st in ("pending_confirmation", "approved", "exploring", "selecting"):
                 return (Text(self.app.tr("Revising for retry"), style=COLOR_BLUE),)
             if is_b and st == "mature":
                 return (

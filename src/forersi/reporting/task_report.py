@@ -94,6 +94,7 @@ MAX_REPORT_USAGE_NODE_ROWS = 25
 MAX_REPORT_CHART_SERIES = 8
 
 _ZH_STATUS = {
+    "selecting": "选方向中",
     "pending_confirmation": "待确认",
     "approved": "已批准",
     "rejected": "已拒绝",
@@ -104,7 +105,7 @@ _ZH_STATUS = {
     "retired": "未采纳",
     "mature": "已成熟",
 }
-_EN_STATUS = {"queued_for_experiment": "queued"}
+_EN_STATUS = {"selecting": "selecting", "queued_for_experiment": "queued"}
 
 
 def write_task_report(

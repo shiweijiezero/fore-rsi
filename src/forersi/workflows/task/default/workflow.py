@@ -1364,6 +1364,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "experimenter_claims": self.experiments.snapshot_claims(),
                 "explorer_pool_agents": self.explorers.snapshot_agent_names(),
                 "queued_experiments": self.experiments.snapshot_queue(),
+                "experiment_return_steps": self.explorers.snapshot_experiment_return_steps(),
                 "pending_checks": self.explorers.snapshot_pending_checks(),
                 "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
                 "retired_records": retired_records,
@@ -1407,7 +1408,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         claimed = {
             s.suggested_direction
             for s in tuple(self.explorers.slots)
-            if s.active_item_id is None and s.suggested_direction
+            if not self.explorers.slot_has_committed_direction(s) and s.suggested_direction
         }
         for direction in cleaned:
             if direction not in claimed and direction not in self.checkpoint.requested_directions:
@@ -2232,6 +2233,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         evaluation_mode: EvaluationMode | None,
     ) -> None:
         """Validate physical submission contracts before queuing an experiment."""
+        if not item.direction_committed:
+            if evaluation_mode is not None and not (experiment_spec or "").strip():
+                raise WorkflowValidationError(
+                    "Pass a non-empty `experiment_spec` describing the profiling or diagnostic check to run on this pre-commit node."
+                )
+            return
         effective_record = (
             render_exploration_record_markdown(item) if record_markdown is None else record_markdown
         )
