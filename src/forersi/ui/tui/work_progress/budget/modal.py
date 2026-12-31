@@ -336,7 +336,7 @@ def load_budget_modal_snapshot(
     is_rem = rem_t is not None
     owns = not is_rem and owns_native_harness_storage(rsess)
     psnap = load_account_pool_snapshot(
-        rsess, remote_ssh=is_rem, remote_ssh_target=rem_t, owns_local_storage=owns
+        rsess, remote_ssh=is_rem, remote_ssh_target=rem_t
     )
     rcnts = _read_recorded_pool_counts(rsess)
     paused_h = (
@@ -360,7 +360,6 @@ def load_budget_modal_snapshot(
             paused_on_quota=(hk in paused_h),
             session_directory=rsess,
             remote_ssh=is_rem,
-            owns_local_storage=owns,
             recorded_pool_count=rcnts.get(hk, 0),
             pool_snapshot=psnap,
         )

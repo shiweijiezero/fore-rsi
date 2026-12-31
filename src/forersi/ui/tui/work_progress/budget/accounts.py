@@ -1192,7 +1192,6 @@ def probe_harness_account_status(
     session_directory: Path | None = None,
     paused_at: float | None = None,
     remote_ssh: bool = False,
-    owns_local_storage: bool = True,
     recorded_pool_count: int = 0,
     pool_snapshot: AccountPoolSnapshot | None = None,
 ) -> HarnessAccountStatus:
@@ -1200,7 +1199,7 @@ def probe_harness_account_status(
     own, norm = _owning_dir(session_directory), normalize_budget_harness_key(harness_key)
     title = HARNESS_PROVIDER_TITLES.get(norm, norm)
     snap = pool_snapshot or load_account_pool_snapshot(
-        own, remote_ssh=remote_ssh, owns_local_storage=owns_local_storage, target_harness=norm
+        own, remote_ssh=remote_ssh, target_harness=norm
     )
     view = snap.harnesses[norm]
     if view.source_mode == "offline_snapshot":
