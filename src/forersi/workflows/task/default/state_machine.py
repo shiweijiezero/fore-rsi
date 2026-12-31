@@ -331,6 +331,46 @@ def compute_desired_active_explorers(
     )
 
 
+_PLACEHOLDER_DESCRIPTIONS: frozenset[str] = frozenset(
+    {
+        "Selecting exploration direction.",
+        "Preparing baseline #0.",
+    }
+)
+
+
+def _format_peer_item_activity(
+    label: str,
+    item: ExplorationItem,
+    *,
+    step_label: str,
+    suggested_direction: str | None = None,
+    focus_snippet: str = "",
+) -> str:
+    """Format one active peer node with name, mechanism family, hypothesis, parents, and focus."""
+    fam = f", family `{item.mechanism_family}`" if item.mechanism_family else ""
+    parents = (
+        ", ".join(f"#{pid}" for pid in dict.fromkeys(item.parent_exploration_ids))
+        or ("unset" if not item.direction_committed else "root")
+    )
+    raw_desc = " ".join((item.description or "").split())
+    hypothesis = (
+        raw_desc[:140] if (raw_desc and raw_desc not in _PLACEHOLDER_DESCRIPTIONS) else ""
+    )
+    if not hypothesis and suggested_direction and not item.direction_committed:
+        hypothesis = " ".join(suggested_direction.split())[:140]
+    hypothesis_part = f", hypothesis: {hypothesis}" if hypothesis else ""
+    focus_part = f", focus: {focus_snippet}" if focus_snippet else ""
+    status_part = (
+        "selecting" if (item.status == "selecting" and not item.direction_committed) else ""
+    )
+    title_part = f"{item.name}{fam}, {status_part}" if status_part else f"{item.name}{fam}"
+    return (
+        f"`explorers/{label}` on `#{item.exploration_id}` ({title_part}, "
+        f"parents: {parents}, step `{step_label}`{hypothesis_part}{focus_part})"
+    )
+
+
 def collect_peer_slot_activities(
     slots: Sequence[ExplorerSlot],
     items: Sequence[ExplorationItem],
@@ -339,6 +379,13 @@ def collect_peer_slot_activities(
 ) -> list[str]:
     """List sibling Explorer seats and their current SQLite directions for direct coordination."""
     by_id = {it.exploration_id: it for it in items if it.exploration_id}
+    viewer_item_id = next(
+        (s.active_item_id for s in slots if s.slot_index == viewer_slot_index),
+        None,
+    )
+    seen_item_ids: set[str] = set()
+    if viewer_item_id:
+        seen_item_ids.add(viewer_item_id)
     activities: list[str] = []
     for peer in slots:
         if peer.slot_index == viewer_slot_index:
@@ -356,25 +403,16 @@ def collect_peer_slot_activities(
         if (active_it := by_id.get(peer.active_item_id or "")) is not None:
             if active_it.status not in ACTIVE_EXPLORATION_STATUSES:
                 continue
-            fam = f", family `{active_it.mechanism_family}`" if active_it.mechanism_family else ""
-            parents = (
-                ", ".join(f"#{pid}" for pid in dict.fromkeys(active_it.parent_exploration_ids))
-                or ("unset" if not active_it.direction_committed else "root")
-            )
-            focus_part = f", focus: {focus_snippet}" if focus_snippet else ""
-            status_part = (
-                "selecting"
-                if (active_it.status == "selecting" and not active_it.direction_committed)
-                else ""
-            )
-            title_part = (
-                f"{active_it.name}{fam}, {status_part}"
-                if status_part
-                else f"{active_it.name}{fam}"
-            )
+            if peer.active_item_id:
+                seen_item_ids.add(peer.active_item_id)
             activities.append(
-                f"`explorers/{label}` on `#{peer.active_item_id}` ({title_part}, "
-                f"parents: {parents}, step `{peer.state}`{focus_part})"
+                _format_peer_item_activity(
+                    label,
+                    active_it,
+                    step_label=str(peer.state),
+                    suggested_direction=peer.suggested_direction,
+                    focus_snippet=focus_snippet,
+                )
             )
         elif peer.state == ExplorerStep.STUDY and (peer.agent or peer.saved_agent_name):
             hint = f": {focus_snippet}" if focus_snippet else ""
@@ -388,4 +426,20 @@ def collect_peer_slot_activities(
         ):
             hint = f": {peer.suggested_direction[:120]}" if peer.suggested_direction else ""
             activities.append(f"`explorers/{label}` selecting direction{hint}")
+    for it in items:
+        if (
+            not it.exploration_id
+            or it.exploration_id in seen_item_ids
+            or it.status not in ACTIVE_EXPLORATION_STATUSES
+        ):
+            continue
+        seen_item_ids.add(it.exploration_id)
+        label = it.explorer_name or "peer"
+        activities.append(
+            _format_peer_item_activity(
+                label,
+                it,
+                step_label=it.status,
+            )
+        )
     return activities

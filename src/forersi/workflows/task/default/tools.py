@@ -499,8 +499,11 @@ class ExplorerAgent(BaseAgent):
     async def set_parents(
         self,
         parent_exploration_ids: list[str],
+        name: ExplorationNameInput | None = None,
+        description: str | None = None,
+        mechanism_family: str | None = None,
     ) -> dict[str, object]:
-        """Update parent metadata on the slot's active non-settled `#N` without copying or cloning files."""
+        """Update parent metadata (and optional `name`, `description`, `mechanism_family`) atomically without copying files."""
         slot = self.bound_slot
         if slot is None or slot.active_item_id is None:
             raise ToolError("No active exploration node is bound to this slot yet.")
@@ -538,6 +541,23 @@ class ExplorerAgent(BaseAgent):
             if eid in parents:
                 raise ToolError(f"Exploration `#{eid}` cannot list itself as a parent.")
 
+        updates: dict[str, Any] = {
+            "parent_exploration_ids": parents,
+            "provisioned_from_parent_id": chosen_primary,
+        }
+        if name is not None:
+            clean_name = name.strip()
+            if not clean_name:
+                raise ToolError("`name` must be non-empty when provided to `set_parents`.")
+            updates["name"] = clean_name
+        if description is not None:
+            clean_description = description.strip()
+            if not clean_description:
+                raise ToolError("`description` must be non-empty when provided to `set_parents`.")
+            updates["description"] = clean_description
+        if mechanism_family is not None:
+            updates["mechanism_family"] = " ".join(mechanism_family.split())[:120]
+
         if parents:
             pool_items_now = self.workflow.exploration_pool.list()
             items_by_id = {
@@ -557,15 +577,14 @@ class ExplorerAgent(BaseAgent):
                     check_cadence_limits=not was_merge,
                 )
         try:
-            updated = self.workflow.exploration_pool.update(
-                eid,
-                parent_exploration_ids=parents,
-                provisioned_from_parent_id=chosen_primary,
-            )
+            updated = self.workflow.exploration_pool.update(eid, updates)
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
         return {
             "exploration_id": eid,
+            "name": updated.name,
+            "description": updated.description,
+            "mechanism_family": updated.mechanism_family,
             "parent_exploration_ids": list(updated.parent_exploration_ids),
             "provisioned_from_parent_id": updated.provisioned_from_parent_id,
             "code_workspace_path": updated.code_workspace_path,
@@ -1541,8 +1560,9 @@ class ExperimenterAgent(BaseAgent):
         estimated_seconds_by_candidate: dict[str, int] | None = None,
         watch_pids: list[int] | None = None,
         watch_paths: list[str] | None = None,
+        watch_done_paths: list[str] | None = None,
     ) -> dict[str, object]:
-        """Schedule a `$0` check-in (`<= 0` sleeps until work arrives) with optional `watch_pids`/`watch_paths` exit wakeups and ETA updates."""
+        """Schedule a `$0` check-in (`<= 0` sleeps until work arrives) with optional `watch_pids`/`watch_done_paths` completion wakeups and ETA updates."""
         self.require_tool_submission("schedule_checkin", allow_multiple=True)
         result = self.workflow.experiments.schedule_checkin(
             self.agent_name,
@@ -1552,6 +1572,7 @@ class ExperimenterAgent(BaseAgent):
             estimated_seconds_by_candidate=estimated_seconds_by_candidate,
             watch_pids=watch_pids,
             watch_paths=watch_paths,
+            watch_done_paths=watch_done_paths,
         )
         for cid in self.workflow.experiments.claimed_candidate_ids_for_seat(self.agent_name):
             self._record_turn_candidate_id(cid)

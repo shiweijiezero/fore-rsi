@@ -102,6 +102,7 @@ PRIVATE_EVAL_DIR_NAME = "private_eval"
 CLEANUP_SCRIPT_NAME = "cleanup.sh"
 _CLEANUP_DONE_MARKER_NAME = ".cleanup_done"
 _CLEANUP_TIMEOUT_SECONDS = 30.0
+_NEW_QUEUE_DEBOUNCE_SECONDS = 60.0
 _ACTIVE_EVAL_STATUSES = ("queued_for_experiment", "experimenting")
 _LOWER_IS_BETTER_TOKENS: frozenset[str] = frozenset(
     {
@@ -170,8 +171,10 @@ class _CheckinTimer:
     wake_at_monotonic: float
     note: str
     queue_epoch_at_schedule: int
+    scheduled_at_monotonic: float = field(default_factory=time.monotonic)
     watch_pids: tuple[int, ...] = ()
     watch_paths: tuple[tuple[Path, float | None], ...] = ()
+    watch_done_paths: tuple[tuple[Path, tuple[int, int, int] | None], ...] = ()
 
 
 def _path_mtime_or_none(path: Path) -> float | None:
@@ -180,8 +183,16 @@ def _path_mtime_or_none(path: Path) -> float | None:
     return None
 
 
+def _path_sentinel_sig_or_none(path: Path) -> tuple[int, int, int] | None:
+    """Snapshot `(st_ino, st_mtime_ns, st_size)` for atomic completion-sentinel transition detection."""
+    with suppress(OSError):
+        st = path.stat()
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    return None
+
+
 def _check_timer_watch_triggered(timer: _CheckinTimer) -> str | None:
-    """Return a wakeup reason at $0 tokens when any watched PID exits or watched path appears/updates."""
+    """Return a wakeup reason at $0 tokens when any watched PID exits, path updates, or done sentinel appears/replaces."""
     for pid in timer.watch_pids:
         if pid <= 1:
             continue
@@ -192,6 +203,21 @@ def _check_timer_watch_triggered(timer: _CheckinTimer) -> str | None:
             return f"Watched background process PID {pid} exited."
         except psutil.Error:
             continue
+    for path, initial_sig in timer.watch_done_paths:
+        current_sig = _path_sentinel_sig_or_none(path)
+        if current_sig is None:
+            continue
+        if initial_sig is None:
+            return f"Watched completion sentinel appeared: {path}."
+        init_ino, init_mtime_ns, init_size = initial_sig
+        cur_ino, cur_mtime_ns, cur_size = current_sig
+        if init_ino and cur_ino:
+            if cur_ino != init_ino:
+                return f"Watched completion sentinel replaced: {path}."
+            if init_size == 0 and cur_size == 0 and cur_mtime_ns > init_mtime_ns:
+                return f"Watched completion sentinel updated: {path}."
+        elif cur_mtime_ns > init_mtime_ns:
+            return f"Watched completion sentinel updated: {path}."
     for path, initial_mtime in timer.watch_paths:
         current_mtime = _path_mtime_or_none(path)
         if current_mtime is None:
@@ -1024,6 +1050,7 @@ class ExperimenterDriver:
         estimated_seconds_by_candidate: Mapping[str, int] | None = None,
         watch_pids: Sequence[int] | None = None,
         watch_paths: Sequence[str] | None = None,
+        watch_done_paths: Sequence[str] | None = None,
     ) -> dict[str, object]:
         """Schedule (or clear when `<= 0`) this logical seat's simple periodic check-in timer."""
         logical_seat = _logical_seat_name(seat_name)
@@ -1075,12 +1102,25 @@ class ExperimenterDriver:
             )
         clean_path_objs = tuple(dict.fromkeys(resolved_watch_paths))
         clean_paths = tuple((p, _path_mtime_or_none(p)) for p in clean_path_objs)
+        resolved_done_paths: list[Path] = []
+        for raw in watch_done_paths or ():
+            if not isinstance(raw, str) or not (stripped := raw.strip()):
+                continue
+            cand = Path(stripped).expanduser()
+            resolved_done_paths.append(
+                cand.resolve() if cand.is_absolute() else (worker_root / cand).resolve()
+            )
+        clean_done_path_objs = tuple(dict.fromkeys(resolved_done_paths))
+        clean_done_paths = tuple((p, _path_sentinel_sig_or_none(p)) for p in clean_done_path_objs)
+        now_mono = time.monotonic()
         self._checkin_timers[logical_seat] = _CheckinTimer(
-            time.monotonic() + seconds,
+            now_mono + seconds,
             cleaned,
             observed_epoch,
+            scheduled_at_monotonic=now_mono,
             watch_pids=clean_pids,
             watch_paths=clean_paths,
+            watch_done_paths=clean_done_paths,
         )
         if w_idx is not None:
             slot = self._slot(w_idx)
@@ -1119,6 +1159,8 @@ class ExperimenterDriver:
             result["watch_pids"] = list(clean_pids)
         if clean_path_objs:
             result["watch_paths"] = [str(p) for p in clean_path_objs]
+        if clean_done_path_objs:
+            result["watch_done_paths"] = [str(p) for p in clean_done_path_objs]
         return result
 
     def has_pending_checkin(self, seat_name: str) -> bool:
@@ -1136,16 +1178,28 @@ class ExperimenterDriver:
     # Worker pool loop, checkpointing, rotation, and quota failover
     # ------------------------------------------------------------------
 
-    def ensure_worker_capacity(self, max_workers: int) -> None:
-        """Ensure worker coroutines exist for `0..max_workers-1`."""
+    def ensure_saved_slot_names(self, max_workers: int) -> bool:
+        """Populate default logical seat names for authorized slots `0..max_workers-1`."""
+        changed = False
+        for idx in range(max(0, int(max_workers))):
+            slot = self._slot(idx)
+            if not slot.saved_agent_name:
+                slot.saved_agent_name = self._seat_name(idx)
+                changed = True
+        return changed
+
+    def ensure_worker_capacity(self, max_workers: int) -> bool:
+        """Ensure worker coroutines exist for `0..max_workers-1`; return `True` if seat names grew."""
+        scaled_up = self.ensure_saved_slot_names(max_workers)
         if (workspace_id := self.workflow.active_pool_workspace_id) is None:
-            return
+            return scaled_up
         for idx in range(max(0, int(max_workers))):
             slot = self._slot(idx)
             if slot.task is None or slot.task.done():
                 slot.task = self.workflow.spawn_pool_worker_task(
                     self.run_experimenter_worker(idx, workspace_id)
                 )
+        return scaled_up
 
     def clear_worker_tasks(self) -> tuple[asyncio.Task[None], ...]:
         """Detach and return tracked worker task handles on workflow exit."""
@@ -1410,16 +1464,28 @@ class ExperimenterDriver:
                 ]
                 unclaimed_for_timer = [cid for cid in unclaimed_ids if cid not in slot.claimed_ids]
                 has_idle_peer = desired > 1 and self._has_idle_peer_worker(worker_index, desired)
+                new_queue_debounce_rem: float | None = None
                 if timer is None:
                     new_queue = bool(unclaimed_ids) and (
                         suppressed_idle_signature != (tuple(unclaimed_ids), self._queue_epoch)
                     )
                 else:
-                    new_queue = (
+                    raw_new_queue = (
                         not has_idle_peer
                         and bool(unclaimed_for_timer)
                         and self._queue_epoch > timer.queue_epoch_at_schedule
                     )
+                    if raw_new_queue and slot.claimed_ids:
+                        debounce_rem = (
+                            timer.scheduled_at_monotonic + _NEW_QUEUE_DEBOUNCE_SECONDS
+                        ) - now
+                        if debounce_rem > 0:
+                            new_queue = False
+                            new_queue_debounce_rem = debounce_rem
+                        else:
+                            new_queue = True
+                    else:
+                        new_queue = raw_new_queue
                 if timer_due or has_inbox or new_queue:
                     pending_checkin_note = ""
                     fired_checkin = None
@@ -1461,9 +1527,12 @@ class ExperimenterDriver:
                 sleep_timeout: float | None = None
                 if timer is not None:
                     rem = max(0.5, timer.wake_at_monotonic - now)
-                    sleep_timeout = (
-                        min(5.0, rem) if (timer.watch_pids or timer.watch_paths) else rem
+                    if new_queue_debounce_rem is not None:
+                        rem = min(rem, max(0.5, new_queue_debounce_rem))
+                    has_watches = bool(
+                        timer.watch_pids or timer.watch_paths or timer.watch_done_paths
                     )
+                    sleep_timeout = min(5.0, rem) if has_watches else rem
                 await self._sleep_until_wake(worker_index, timeout=sleep_timeout)
                 continue
 
