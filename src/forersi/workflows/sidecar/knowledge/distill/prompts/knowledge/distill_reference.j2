@@ -22,7 +22,7 @@ Distill durable 9-section knowledge from `--reference` session(s) {{ reference_s
 2. Apply write-time maintenance FIRST inside `{{ draft_knowledge_dir }}/` per the standalone readability, descriptive causal framing, and cleanup contract in your system prompt.
 3. Explain what you verified from primary sources and what you merged, rewrote, added, or removed, then call `{{ tool }}` in this same turn.
 {% if reference_knowledge_dirs or record_claim_lines %}
-Secondary narratives & session cards (unverified claims — inspect ONLY AFTER primary evidence above):
+Secondary narratives & session cards (unverified claims; inspect ONLY AFTER primary evidence above):
 {% if reference_knowledge_dirs %}- Reference `<ref>/knowledge/` trees: {{ reference_knowledge_dirs | human_list(code=true) }}
 {% endif %}{% for line in record_claim_lines %}{{ line }}
 {% endfor %}{% endif %}

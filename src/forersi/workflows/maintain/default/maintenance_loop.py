@@ -451,7 +451,8 @@ async def run_blind_check(
         )
         author_claim_path: Path | None = None
         cleaned_summary = (decision.analysis_summary or "").strip()
-        if cleaned_summary:
+        cleaned_stop_claim = (decision.confirmed_stop_condition or "").strip()
+        if cleaned_summary or cleaned_stop_claim:
             claim_dir = workflow.workflow_runtime_directory / "checker_claims"
             claim_slug = (
                 f"candidate_{candidate.exploration_id}"
@@ -459,20 +460,25 @@ async def run_blind_check(
                 else "finish_signoff"
             )
             author_claim_path = (claim_dir / f"{claim_slug}.md").resolve()
-            claim_body = (
-                f"# Author Unverified Claims ({claim_slug})\n\n"
+            claim_sections = [
+                f"# Author Unverified Claims ({claim_slug})",
+                "",
                 "Inspect the candidate worktree, complete modules, and verification evidence "
-                "BEFORE opening this file.\n\n"
-                f"{cleaned_summary}\n"
+                "BEFORE opening this file.",
+            ]
+            if cleaned_stop_claim:
+                claim_sections.extend(["", f"Claimed stop condition: `{cleaned_stop_claim}`"])
+            if cleaned_summary:
+                claim_sections.extend(["", cleaned_summary])
+            await asyncio.to_thread(
+                write_private_text, author_claim_path, "\n".join(claim_sections) + "\n"
             )
-            await asyncio.to_thread(write_private_text, author_claim_path, claim_body)
         ctx = {
             **_shared_prompt_ctx(workflow, revision, principle_root=audit_base),
             "change_ledger_headline": ledger.format_headline(),
             "candidate": candidate,
             "worktree_path": str(audit_base),
             "is_finish": decision.action == "finish",
-            "confirmed_stop_condition": decision.confirmed_stop_condition,
             "author_claim_path": author_claim_path,
             "tool": MaintenanceCheckDecision.tool_name,
         }

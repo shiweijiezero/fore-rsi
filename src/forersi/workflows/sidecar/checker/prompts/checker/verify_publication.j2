@@ -40,13 +40,13 @@ Call `{{ tool }}` directly (1-2 brief lead-in lines max; do not duplicate the fu
 {% else %}
 ### Step 1: Healthy Expectation & Primary Evidence (Inspect Completely Before Step 2)
 
-- In Turn 1, write 2-3 lines stating what healthy work (or valid falsification) looks like for this candidate and whether stochastic/hardware variance applies, and emit your initial batched read-only tool calls in that same turn.
+- In Turn 1, state your 2-3 line healthy expectation (per your system prompt) alongside your initial batched read-only tool calls.
 
 {{ snapshot_brief }}
 - Exploration map: `{{ exploration_map_path }}`
 {% if concurrent_reviews %}- Concurrent Checker reviews in flight (inspect verdict history right before submitting): {{ concurrent_reviews | join("; ") }}
 {% endif %}{% if eval_workers_dir %}- Experimenter eval scripts/logs: `{{ eval_workers_dir }}`
-{% endif %}{% if private_eval_dir %}- Private holdout dir (Checker/Watchdog only; never disclose raw items/answers in `feedback`): `{{ private_eval_dir }}`
+{% endif %}{% if private_eval_dir %}- Private holdout dir (Checker/Watchdog only): `{{ private_eval_dir }}`
 {% endif %}{% for cand in candidate_entries %}
 
 #### Candidate #{{ cand.exploration_id }}: `{{ cand.name }}`

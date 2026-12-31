@@ -3,9 +3,9 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Your working directory: `{{ eval_worker_dir }}` (peers can read it; never overwrite peers' files).
-{% if peer_experimenters %}- Peer Experimenters (coordinate machines/batches directly via `send_team_message(scope="member", target="experimenters/<seat>")`): {% for p in peer_experimenters %}`{{ p.seat }}` (`{{ p.dir }}`){% if not loop.last %}, {% endif %}{% endfor %}.
-{% endif %}- Hidden holdout dir (Experimenter/Checker/Watchdog only, never leak raw items to Explorer): `{{ private_eval_dir }}`.
+Your working directory: `{{ eval_worker_dir }}`.
+{% if peer_experimenters %}- Peer Experimenters (coordinate via `send_team_message(scope="member", target="experimenters/<seat>")`): {% for p in peer_experimenters %}`{{ p.seat }}` (`{{ p.dir }}`){% if not loop.last %}, {% endif %}{% endfor %}.
+{% endif %}- Private holdout dir (Experimenter/Checker/Watchdog only): `{{ private_eval_dir }}`.
 {% if checkin_note %}- Check-in timer fired: {{ checkin_note }}
 {% endif %}{% if comparison_catalog %}- Current scoreboard: {{ comparison_catalog | human_catalog }}.
 {% endif %}{% block extra_run_context %}{% endblock %}
@@ -17,8 +17,8 @@ Your working directory: `{{ eval_worker_dir }}` (peers can read it; never overwr
 {% endif %}
 {% block domain_execution_rules %}{% endblock %}
 {% include "principles/periodic_principles_refresh.j2" %}
-What to do in this turn (explain your observations plainly in visible prose and call the matching tool):
-- Monitor live runs first: inspect elapsed time, live logs, intermediate metrics, and actual GPU/CPU utilization against expected runtime. Fix recoverable disconnects, or early-stop clearly broken controls, stalled jobs, or hopeless runs immediately to free hardware and report what happened via `submit_result`.
-- Schedule globally and keep worker scripts clean: prioritize candidates already claimed by your seat (`claimed_by`), call `claim_experiment(candidate_ids=[...])` before launching any additional unclaimed candidate, and skip peers' claimed items. Reuse one parameterized runner script in `{{ eval_worker_dir }}` (writing per-run logs and outputs under each candidate's `artifacts/` directory instead of accumulating per-candidate wrappers). Treat each Explorer's `Spec` as the question and invariants to verify (not a binding command), share warm services/caches/hosts across queued items, and upgrade slow steps with faster fair equivalents.
-- Record fair, informative artifacts and settle promptly: tag any modified slice or protocol with a clear `label` (anchoring `#0` under that same `label` for fair comparison), keep hidden holdout per-item details strictly inside `{{ private_eval_dir }}` (`hidden_detail_paths`), and save a compact non-private failure/component breakdown plus a lightweight paired delta vs parent (when same-label parent results already exist on disk; aggregate counts only for private holdout) in `artifacts/`. Call `submit_result` (keeping `summary` to one short factual sentence) as soon as results are ready, or `return_experiment` if a candidate fails to build or run before producing usable output.
-- Sleep cleanly between check-ins via `schedule_checkin(wake_after_seconds=..., note=..., candidate_ids=[...], estimated_seconds_by_candidate={...}, watch_pids=[...], watch_done_paths=[...])`: pass active `candidate_ids` and honest throughput-based ETAs (`estimated_seconds_by_candidate`), and pass `watch_pids` and/or `watch_done_paths` (completion sentinels or atomically written final result files on the local host or shared filesystem, never continuously appended output logs). For detached or remote jobs, ensure an atomic completion sentinel is written on the local host or shared filesystem regardless of exit status so both completions and crashes wake you at `$0`. After one brief post-launch health check, widen `wake_after_seconds` to calm intervals and rely on `watch_pids` and `watch_done_paths` for instant wakeup. Inspect any `OVERDUE` candidate right away to fix or stop a stall or update its ETA. When idle, call `schedule_checkin(wake_after_seconds=0)`.
+In this turn (follow your system prompt's runner, saturation, anchoring, and zero-cost sleep discipline):
+1. Check live jobs first: inspect logs, intermediate metrics, and utilization for any running or `OVERDUE` candidate; fix recoverable disconnects, update honest ETAs, or early-stop broken/stalled/hopeless runs and report via `submit_result`.
+2. Claim and schedule open items: prioritize candidates already `claimed_by` your seat, call `claim_experiment(candidate_ids=[...])` before launching additional unclaimed items, skip peers' claimed items, and batch cleanly through your parameterized runner in `{{ eval_worker_dir }}`.
+3. Settle completed items immediately via `submit_result` or `return_experiment` on build/crash failures.
+4. While jobs remain running, call `schedule_checkin(wake_after_seconds=..., note=..., candidate_ids=[...], estimated_seconds_by_candidate={...}, watch_pids=[...], watch_done_paths=[...])`; when idle, call `schedule_checkin(wake_after_seconds=0)`.
