@@ -83,7 +83,14 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
                 "pre-commit profiling or disproof checks, and update target_profile.md or landmarks."
             ),
             template="explorer/study.j2",
-            exit_tools=frozenset({"complete_study", "submit_experiment", "submit_for_check"}),
+            exit_tools=frozenset(
+                {
+                    "complete_study",
+                    "submit_exploration_item",
+                    "submit_experiment",
+                    "submit_for_check",
+                }
+            ),
             allowed_next=frozenset(
                 {
                     ExplorerStep.STUDY,
@@ -102,7 +109,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
                 "knowledge-1 if useful, then route to SELECT_DIRECTION, WORK, or STUDY."
             ),
             template="explorer/reflect.j2",
-            exit_tools=frozenset({"complete_reflection"}),
+            exit_tools=frozenset({"complete_reflection", "submit_exploration_item"}),
             allowed_next=frozenset(
                 {
                     ExplorerStep.SELECT_DIRECTION,

@@ -227,24 +227,42 @@ def resolve_live_pacing_params(
         if it.experiment_duration_seconds is not None and it.experiment_duration_seconds > 0
     ]
     eval_p50 = float(statistics.median(eval_durations)) if eval_durations else None
+    total_tokens = 0
+    knowledge_share = 0.0
+    with suppress(OSError, ValueError):
+        from forersi.workflow_runtimes.monitoring.budget_pacing import (
+            collect_richer_session_usage,
+            compute_oversight_spend_breakdown,
+        )
+
+        usage_snap = collect_richer_session_usage(target_dir)
+        breakdown = compute_oversight_spend_breakdown(target_dir, usage_snap)
+        total_tokens = breakdown.total_usage.total_tokens
+        knowledge_share = breakdown.knowledge_share_pct / 100.0
     pacing = compute_proportional_pacing(
         time_budget_seconds=effective_budget,
         elapsed_seconds=elapsed_seconds,
+        total_tokens=total_tokens,
+        knowledge_share=knowledge_share,
         eval_duration_p50_seconds=eval_p50,
         explorer_slots=max(1, int(explorer_slots)),
         configured_watchdog_default=int(max(60.0, base_interval_seconds)),
     )
+    kb_dilation = max(1.0, float(pacing.knowledge_overhead_dilation))
     if effective_budget is None:
-        eff_interval = max(60.0, float(base_interval_seconds))
-        eff_retired_cooldown = max(eff_interval, DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS)
+        eff_interval = max(60.0, float(base_interval_seconds)) * kb_dilation
+        eff_retired_cooldown = max(eff_interval, DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS * kb_dilation)
     else:
-        eff_interval = max(
-            120.0,
-            min(float(base_interval_seconds), float(pacing.watchdog_fallback_seconds)),
+        eff_interval = (
+            max(
+                120.0,
+                min(float(base_interval_seconds), float(pacing.watchdog_fallback_seconds)),
+            )
+            * kb_dilation
         )
         eff_retired_cooldown = max(
             eff_interval,
-            min(DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS, eff_interval * 2.0),
+            min(DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS * kb_dilation, eff_interval * 2.0),
         )
     proactive_allowed = bool(allow_proactive_scouting and pacing.proactive_knowledge_scout_allowed)
     return eff_interval, eff_retired_cooldown, proactive_allowed
@@ -314,7 +332,7 @@ def evaluate_live_wake(
         allow_proactive_scouting
         and opening_pioneer_done
         and positive_delta == 0
-        and max(recent_retirements, retired_delta) >= STAGNATION_RETIREMENT_STREAK_THRESHOLD
+        and retired_delta >= STAGNATION_RETIREMENT_STREAK_THRESHOLD
     )
 
     periodic_due = False

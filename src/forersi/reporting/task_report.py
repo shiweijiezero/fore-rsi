@@ -116,6 +116,7 @@ def write_task_report(
     usage: SessionUsageSummary | None = None,
     knowledge_store: KnowledgeStore | None = None,
     write_brief: bool = True,
+    is_live_refresh: bool = False,
 ) -> Path:
     """Render `report.md` directly from SQLite `pool` and dispatch stale charts to `_chart_worker`."""
     directory = pool.directory.parent
@@ -165,7 +166,8 @@ def write_task_report(
                 reference_landmarks=read_reference_landmarks(directory),
                 cache_directory=assets_dir,
                 session_directory=directory,
-                write_svg=True,
+                write_svg=not is_live_refresh,
+                dpi=150 if is_live_refresh else 240,
             )
             if staging is not None and groups
             else ([], True)
@@ -332,6 +334,7 @@ def _render_comparisons(
     cache_directory: Path,
     session_directory: Path,
     write_svg: bool = True,
+    dpi: int = 240,
 ) -> tuple[list[dict[str, object]], bool]:
     """Prepare all comparison rows and batch all stale chart jobs into ONE off-process worker call."""
     stems = comparison_asset_stems(list(groups))
@@ -447,7 +450,7 @@ def _render_comparisons(
                 baseline=baseline,
                 meta=chart_meta,
                 write_svg=write_svg,
-                dpi=240,
+                dpi=dpi,
                 wide_layout=False,
                 viewport_aspect=None,
                 cache_directory=cache_directory,

@@ -344,15 +344,31 @@ def collect_primary_node_coordinates(
         or it.status in ("mature", "reference", "retired")
     ]
     baseline = [it for it in settled if (it.exploration_id or "").strip() == BASELINE_ID]
-    others = [it for it in settled if (it.exploration_id or "").strip() != BASELINE_ID]
+    others = [
+        it
+        for _, it in sorted(
+            enumerate(it for it in settled if (it.exploration_id or "").strip() != BASELINE_ID),
+            key=lambda pair: (
+                pair[1].completed_at_seconds
+                if pair[1].completed_at_seconds is not None
+                else -1.0,
+                pair[0],
+            ),
+        )
+    ]
     if len(others) <= max_recent:
         selected_others = others
     else:
+        disproved_indices = [
+            idx
+            for idx, it in enumerate(others)
+            if any(is_disproved for _, is_disproved in resolve_item_knowledge_refs(it))
+        ]
         positive_quota = max(1, max_recent // 2)
         positive_indices = [
             idx for idx, it in enumerate(others) if it.status in ("mature", "reference")
         ][-positive_quota:]
-        chosen_indices = set(positive_indices)
+        chosen_indices = set(disproved_indices) | set(positive_indices)
         for idx in range(len(others) - 1, -1, -1):
             if len(chosen_indices) >= max_recent:
                 break

@@ -130,9 +130,14 @@ _WORKGROUP_DISPLAY_ORDER = {
     "watchdogs": 45,
 }
 _FAMILY_SLUGS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("agy", "Gemini"): ("gemini-4-neon", "gemini-4-carbon", "gemini-3.1-pro-high"),
-    ("agy", "Gemini Flash"): ("gemini-4-hydrogen", "gemini-4-helium", "gemini-3-flash"),
-    ("agy", "Claude"): ("claude-opus-4-6-thinking", "claude-sonnet-4-6"),
+    ("agy", "Gemini"): (
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-helium",
+        "gemini-3.1-pro",
+    ),
+    ("agy", "Claude"): ("claude-opus-5-5", "claude-sonnet-5-5"),
     ("codex", "Codex"): ("gpt-5.4",),
     ("codex", "Codex Spark"): ("gpt-5.3-codex-spark",),
     ("claude", "Claude Sonnet"): ("claude-sonnet-4-6",),

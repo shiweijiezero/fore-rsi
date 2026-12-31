@@ -795,7 +795,6 @@ async def _maybe_auto_rotate_idle_coordinator(
     coordinator: BaseCoordinatorAgent,
 ) -> None:
     """Losslessly rotate `Coordinator` at the post-2-compaction 55% watermark during 60s operator idle."""
-    await workflow.poll_operator_chat_lifecycle()
     if (
         coordinator.foreground_turn_lock.locked()
         or bool(getattr(coordinator, "operator_rotation_in_flight", False))

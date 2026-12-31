@@ -2145,15 +2145,27 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         reason: str,
     ) -> dict[str, object]:
         """Apply verified measurement invalidation, `mature` demotion, or quota repair."""
-        for raw_id in invalidate_node_ids:
-            eid = raw_id.strip().lstrip("#")
-            if eid and eid != BASELINE_ID:
-                self.experiments.remove_from_queue(eid)
         invalidated, demoted = self._apply_watchdog_pool_mutations(
             invalidate_node_ids=invalidate_node_ids,
             demote_mature_node_ids=demote_mature_node_ids,
             reason=reason,
         )
+        affected_ids = {
+            raw_id.strip().lstrip("#")
+            for raw_id in (*invalidate_node_ids, *demote_mature_node_ids)
+            if raw_id.strip().lstrip("#") and raw_id.strip().lstrip("#") != BASELINE_ID
+        }
+        for eid in affected_ids:
+            self.experiments.remove_from_queue(eid)
+        if invalidated:
+            inv_set = set(invalidated)
+            for slot in self.explorers.slots:
+                if (old_eid := slot.active_item_id) in inv_set:
+                    slot.active_item_id = None
+                    slot.pending_check = None
+                    slot.experiment_return_step = None
+                    slot.feedback = f"Watchdog invalidated node #{old_eid}: {reason}"
+                    slot.state = self.explorers.default_reset_origin()
         updated_quotas = await self.apply_watchdog_role_quotas(
             role_quotas,
             required_role_names=self.required_team_role_names,
@@ -2298,6 +2310,19 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     f"(`submitted={item.submitted_workspace_fingerprint}`, "
                     f"`verified={item.verified_workspace_fingerprint}`). Re-evaluate the current "
                     "checkout first."
+                )
+            if (
+                self.has_team_experimenter()
+                and item.experiment_results
+                and all(
+                    rec.early_stopped
+                    or (bool(rec.checks) and not all(rec.checks.values()))
+                    for rec in item.experiment_results
+                )
+            ):
+                raise WorkflowValidationError(
+                    f"Cannot promote `#{item.exploration_id}` to `mature` when every submitted "
+                    "experiment result is `early_stopped` or has failing checks."
                 )
             if (
                 self.has_team_experimenter()

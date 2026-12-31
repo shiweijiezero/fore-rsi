@@ -535,10 +535,12 @@ def exclusive_file_lock(
             handle = open_lock_file_handle(canonical)
             locked = False
             try:
+                backoff = 0.02
                 while not (locked := try_lock_file_nonblocking(handle)):
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"Timed out waiting for file lock on {canonical}")
-                    time.sleep(0.02)
+                    time.sleep(backoff)
+                    backoff = min(0.25, backoff * 1.5)
             except BaseException:
                 if locked:
                     unlock_file(handle)

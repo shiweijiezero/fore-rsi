@@ -730,16 +730,16 @@ def _render_mature_lines(
         badge_s = f" [{' | '.join(badges)}]" if badges else ""
         m_txt = compact_report_cell(
             format_mature_brief_metrics(eid, item=item, metrics=metrics, is_zh=is_zh),
-            max_chars=profile.mature_metrics_chars,
+            max_chars=min(profile.mature_metrics_chars, 110),
         )
         desc = compact_report_cell(
-            item.checker_conclusion or item.description, max_chars=profile.mature_desc_chars
+            item.checker_conclusion or item.description,
+            max_chars=min(profile.mature_desc_chars, 95),
         )
-        reus = _reusable_clause(item.reusable_contributions, profile.mature_desc_chars, is_zh)
         rec = _rel_record(pool, directory, eid)
         ws = _workspace_hint(pool, directory, item, footprints.get(eid))
         lines.append(
-            f"- `#{eid}` {item.name} ({_parent_clause(item.parent_exploration_ids, is_zh)}){badge_s}: {m_txt}; {desc}{reus} [record: `{rec}`{ws}]"
+            f"- `#{eid}` {item.name} ({_parent_clause(item.parent_exploration_ids, is_zh)}){badge_s}: {m_txt}; {desc} [record: `{rec}`{ws}]"
         )
     lines.append("")
     return lines
@@ -766,16 +766,16 @@ def _render_reference_lines(
         eid = item.exploration_id or ""
         m_txt = compact_report_cell(
             format_mature_brief_metrics(eid, item=item, metrics=metrics, is_zh=is_zh),
-            max_chars=profile.mature_metrics_chars,
+            max_chars=min(profile.mature_metrics_chars, 110),
         )
         desc = compact_report_cell(
-            item.checker_conclusion or item.description, max_chars=profile.mature_desc_chars
+            item.checker_conclusion or item.description,
+            max_chars=min(profile.mature_desc_chars, 95),
         )
-        reus = _reusable_clause(item.reusable_contributions, profile.mature_desc_chars, is_zh)
         rec = _rel_record(pool, directory, eid)
         ws = _workspace_hint(pool, directory, item, footprints.get(eid))
         lines.append(
-            f"- `#{eid}` {item.name} ({_parent_clause(item.parent_exploration_ids, is_zh)}): {m_txt}; {desc}{reus} [record: `{rec}`{ws}]"
+            f"- `#{eid}` {item.name} ({_parent_clause(item.parent_exploration_ids, is_zh)}): {m_txt}; {desc} [record: `{rec}`{ws}]"
         )
     lines.append("")
     return lines
@@ -791,7 +791,24 @@ def _render_active_lines(
     if not active:
         return []
     lines = ["## 在途活跃分支" if is_zh else "## Live In-Flight Branches", ""]
-    shown = active[-profile.active_limit :] if profile.active_limit > 0 else ()
+    if profile.active_limit > 0 and len(active) > profile.active_limit:
+        # Prioritize oldest in-flight experimenting/pending_confirmation/exploring branches over fresh selecting seats.
+        priority = {
+            "pending_confirmation": 0,
+            "experimenting": 1,
+            "queued_for_experiment": 2,
+            "exploring": 3,
+            "approved": 4,
+            "selecting": 5,
+        }
+        prioritized = sorted(
+            enumerate(active),
+            key=lambda pair: (priority.get(pair[1].status, 6), pair[0]),
+        )
+        keep_idx = {idx for idx, _ in prioritized[: profile.active_limit]}
+        shown = tuple(it for idx, it in enumerate(active) if idx in keep_idx)
+    else:
+        shown = tuple(active) if profile.active_limit > 0 else ()
     for item in shown:
         eid = item.exploration_id or ""
         owner = item.explorer_name or item.workgroup_name or "unassigned"
@@ -865,10 +882,12 @@ def _render_settled_lines(
             badge = f" [{'未复核单方退役' if is_zh else 'unverified self-retirement'} | record: `{rec}`{hint}]"
         else:
             badge = f" [record: `{rec}`{hint}]"
-        note = compact_report_cell(_settled_summary(item), max_chars=profile.settled_note_chars)
-        reus = _reusable_clause(item.reusable_contributions, profile.settled_note_chars, is_zh)
+        note = compact_report_cell(
+            _settled_summary(item),
+            max_chars=min(profile.settled_note_chars, 95),
+        )
         lines.append(
-            f"- `#{eid}` {item.name} (`{item.status}`, {_parent_clause(item.parent_exploration_ids, is_zh)}){badge}: {note}{reus}"
+            f"- `#{eid}` {item.name} (`{item.status}`, {_parent_clause(item.parent_exploration_ids, is_zh)}){badge}: {note}"
         )
     lines.append("")
     return lines
@@ -891,6 +910,14 @@ def _format_budget_line(
         else (pool.sample_elapsed_seconds() or 0.0)
     )
     clauses: list[str] = []
+    if b.cost_budget is not None:
+        spent_usd = eff.combined_usage.total.cost_usd if eff.combined_usage.total else 0.0
+        rem_usd = max(0.0, b.cost_budget - spent_usd)
+        clauses.append(
+            f"预算剩余 ${rem_usd:.2f} / ${b.cost_budget:.2f}"
+            if is_zh
+            else f"budget remaining ${rem_usd:.2f} / ${b.cost_budget:.2f}"
+        )
     if b.time_budget is not None:
         rem = max(0, round(b.time_budget - elapsed))
         clauses.append(
@@ -1177,14 +1204,6 @@ def _settled_summary(item: ExplorationItem) -> str:
     if causal:
         return f"{causal} ({exp})" if (exp and exp not in causal and len(exp) <= 96) else causal
     return exp or item.description
-
-
-def _reusable_clause(items: Sequence[str], max_chars: int, is_zh: bool) -> str:
-    cleaned = [x.strip() for x in items if x and x.strip()]
-    if not cleaned:
-        return ""
-    prefix = "可复用: " if is_zh else "reusable: "
-    return f" | {compact_report_cell(prefix + '; '.join(cleaned), max_chars=max(48, max_chars))}"
 
 
 def _parent_clause(parent_ids: Sequence[str], is_zh: bool) -> str:

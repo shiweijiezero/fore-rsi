@@ -5,6 +5,7 @@
 
 import asyncio
 import inspect
+import os
 import random
 import sqlite3
 import time
@@ -233,7 +234,7 @@ class BaseAgent:
     turn_soft_wrapup_ratio: ClassVar[float | None] = None
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
-    INFLIGHT_USAGE_REFRESH_SECONDS: ClassVar[float] = 2.0
+    INFLIGHT_USAGE_REFRESH_SECONDS: ClassVar[float] = 8.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
     CONTEXT_OVERFLOW_RECOVERY_LIMIT: ClassVar[int] = 2
     MIN_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 1.0
@@ -2045,6 +2046,7 @@ class BaseAgent:
                 not watermark_wrapup_steered
                 and not self.agent_runtime.operator_chat_owned
                 and not self.agent_runtime.step_completed
+                and self.agent_runtime.has_live_headless_process()
             ):
                 lifecycle = evaluate_window_lifecycle(
                     compaction_events=self.observed_compaction_events,
@@ -2477,8 +2479,8 @@ class BaseAgent:
         return non_mcp_tools, self.active_workspace_progress_signature()
 
     def active_workspace_progress_signature(self) -> str:
-        """Return a fast fingerprint of the active bound candidate workspace, or `''` when unbound."""
-        from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
+        """Return a fast stat-only signature of the active bound candidate workspace (zero content hashing)."""
+        from forersi.workflow_runtimes.workspaces.provisioning import FINGERPRINT_SKIPPED_DIRS
 
         bound_ids = tuple(nid for nid in self.resolved_active_work_node_ids() if nid)
         if not bound_ids:
@@ -2491,9 +2493,26 @@ class BaseAgent:
             with suppress(OSError, ValueError, FileNotFoundError, sqlite3.Error):
                 item = pool.get(nid)
                 if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                    fp = compute_workspace_fingerprint(Path(item.code_workspace_path))
-                    if fp:
-                        parts.append(f"{nid}:{fp}")
+                    ws_root = Path(item.code_workspace_path)
+                    file_count = 0
+                    total_bytes = 0
+                    max_mtime_ns = 0
+                    for dirpath, dirnames, filenames in os.walk(ws_root, followlinks=False):
+                        dirnames[:] = [
+                            d for d in dirnames if d != ".git" and d not in FINGERPRINT_SKIPPED_DIRS
+                        ]
+                        for fname in filenames:
+                            file_count += 1
+                            with suppress(OSError):
+                                st = os.lstat(os.path.join(dirpath, fname))
+                                total_bytes += st.st_size
+                                if st.st_mtime_ns > max_mtime_ns:
+                                    max_mtime_ns = st.st_mtime_ns
+                            if file_count >= 10_000:
+                                break
+                        if file_count >= 10_000:
+                            break
+                    parts.append(f"{nid}:{file_count}:{total_bytes}:{max_mtime_ns}")
         return "|".join(parts)
 
     async def try_switch_quota_exhausted_account_in_place(self, reason: str) -> bool:

@@ -565,6 +565,7 @@ async def apply_agy_headless_stream_line(
     kind = event.get("event")
     if kind == "init":
         async with runtime.changed:
+            runtime.headless_stop_received = False
             runtime.headless_stop_error = None
             runtime.accept_prompt()
             runtime.changed.notify_all()
@@ -578,7 +579,9 @@ async def apply_agy_headless_stream_line(
         step = event.get("step_update")
         if not isinstance(step, dict):
             return None
-        bind_stream_conversation_id(runtime, step.get("conversation_id"))
+        step_conv_id = step.get("conversation_id")
+        if step_conv_id and step_conv_id != event.get("conversation_id"):
+            bind_stream_conversation_id(runtime, step_conv_id)
         step_type = str(step.get("step_type") or "")
         state = str(step.get("state") or "").upper()
         if step_type in {"tool", "subagent"} or "subagent_info" in step:

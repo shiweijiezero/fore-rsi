@@ -318,6 +318,7 @@ class _PersistentChartWorker:
         ).start()
         self._proc = proc
         self._responses = resp_queue
+        self._cold_start = True
         return proc, resp_queue
 
     def render_job(self, job: Mapping[str, object], *, timeout_seconds: float) -> bool:
@@ -325,6 +326,9 @@ class _PersistentChartWorker:
         with self._lock:
             try:
                 proc, resp_queue = self._ensure_started_locked()
+                effective_timeout = (
+                    max(timeout_seconds, 60.0) if getattr(self, "_cold_start", False) else timeout_seconds
+                )
                 assert proc.stdin is not None
                 proc.stdin.write(line)
                 proc.stdin.flush()
@@ -333,15 +337,16 @@ class _PersistentChartWorker:
                 self._terminate_locked()
                 return False
             try:
-                reply = resp_queue.get(timeout=timeout_seconds)
+                reply = resp_queue.get(timeout=effective_timeout)
             except queue.Empty:
                 logger.warning(
                     "Off-process chart worker timed out after {:.0f}s on job {!r}; restarting worker.",
-                    timeout_seconds,
+                    effective_timeout,
                     job.get("output_png"),
                 )
                 self._terminate_locked()
                 return False
+            self._cold_start = False
             if reply is None:
                 logger.warning("Persistent chart worker exited unexpectedly; restarting on next job.")
                 self._terminate_locked()
@@ -596,12 +601,14 @@ def _pair_digests(
     )
     m_axis_sig = _axis_resource_signature(milestones_axis, meta)
     s_axis_sig = _axis_resource_signature(search_axis, meta)
+    m_q_sec = None if milestones_axis == "step" else q_sec
+    s_q_sec = None if search_axis == "step" else q_sec
     m_dig = hashlib.blake2b(
-        repr(("m", milestones_axis, q_sec, m_axis_sig, base_sig)).encode("utf-8"),
+        repr(("m", milestones_axis, m_q_sec, m_axis_sig, base_sig)).encode("utf-8"),
         digest_size=16,
     ).hexdigest()
     s_dig = hashlib.blake2b(
-        repr(("s", search_axis, q_sec, s_axis_sig, base_sig)).encode("utf-8"),
+        repr(("s", search_axis, s_q_sec, s_axis_sig, base_sig)).encode("utf-8"),
         digest_size=16,
     ).hexdigest()
     return render_meta, m_dig, s_dig

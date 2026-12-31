@@ -2115,20 +2115,44 @@ def _iter_line_tool_calls(lines: Sequence[str]) -> Iterator[tuple[str, object]]:
             entry.get("name"), str
         ):
             yield entry["name"], entry.get("arguments") or entry.get("input")
+        if entry.get("type") == "PLANNER_RESPONSE":
+            for tc in entry.get("tool_calls") or entry.get("toolCalls") or ():
+                if isinstance(tc, dict) and isinstance(tc.get("name"), str):
+                    yield (
+                        tc["name"],
+                        tc.get("arguments") or tc.get("argumentsJson") or tc.get("args"),
+                    )
         for key in ("toolCall", "tool_info", "payload"):
             obj = entry.get(key)
             if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+                if key == "payload":
+                    payload_type = obj.get("type")
+                    if payload_type is not None and payload_type not in (
+                        "function_call",
+                        "custom_tool_call",
+                        "tool_call",
+                    ):
+                        continue
                 yield (
                     obj["name"],
                     obj.get("parameters") or obj.get("arguments") or obj.get("input"),
                 )
+        planner = entry.get("plannerResponse") or entry.get("planner_response")
+        if isinstance(planner, dict):
+            for tc in planner.get("toolCalls") or planner.get("tool_calls") or ():
+                if isinstance(tc, dict) and isinstance(tc.get("name"), str):
+                    yield (
+                        tc["name"],
+                        tc.get("arguments") or tc.get("argumentsJson") or tc.get("args"),
+                    )
         msg = entry.get("message")
         blocks = msg.get("content") if isinstance(msg, dict) else entry.get("content")
         if isinstance(blocks, list):
             for blk in blocks:
                 if (
                     isinstance(blk, dict)
-                    and blk.get("type") in {"tool_use", "toolCall", "function_call"}
+                    and blk.get("type")
+                    in {"tool_use", "server_tool_use", "toolCall", "function_call"}
                     and isinstance(blk.get("name"), str)
                 ):
                     yield blk["name"], blk.get("input") or blk.get("arguments")
@@ -2151,7 +2175,8 @@ def _count_tool_calls_in_text(text: str) -> tuple[int, int]:
     non_mcp = 0
     for name, _ in _iter_line_tool_calls(text.splitlines()):
         total += 1
-        if not name.lower().startswith(("mcp__", "forersi")):
+        lowered = name.lower()
+        if lowered != "call_mcp_tool" and not lowered.startswith(("mcp__", "mcp_frsi_", "forersi")):
             non_mcp += 1
     return total, non_mcp
 

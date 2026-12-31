@@ -196,6 +196,7 @@ async def refresh_account(
         ):
             return cached
         query_failed = False
+        probe_started_at = time()
         try:
             if normalized == "pi":
                 readings = [
@@ -227,6 +228,7 @@ async def refresh_account(
             profile_id=profile_id,
             account_id_key=login_key,
             readings=readings,
+            checked_at=probe_started_at,
         )
     finally:
         await asyncio.shield(asyncio.to_thread(_close_lock, handle, locked))

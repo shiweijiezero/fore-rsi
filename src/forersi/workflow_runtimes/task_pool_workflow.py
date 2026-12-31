@@ -1761,14 +1761,21 @@ class TaskPoolWorkflow(BaseWorkflow):
     async def watch_stop_requests(self) -> None:
         """Watch `<session>/runtime/.stop-request`, external task revisions, coupled budgets, and events."""
         request_file = WorkflowRunner.stop_request_path(self.session_directory)
+        is_attached = getattr(self, "attached_parent", None) is not None
+        poll_interval = 1.0 if is_attached else 0.5
+        last_budget_check_mono = 0.0
         while not self.shutting_down:
             await self._poll_external_task_revision()
             if self.active_event.is_set() and not self.shutting_down:
                 self.drain_external_knowledge_curation_requests()
-                await self.reconcile_live_quota_recovery()
-                self._check_coupled_session_budget_limit()
-                if self._check_operator_pause_after_cost():
-                    return
+                if not is_attached:
+                    await self.reconcile_live_quota_recovery()
+                now_mono = time.monotonic()
+                if (now_mono - last_budget_check_mono) >= 2.0:
+                    last_budget_check_mono = now_mono
+                    self._check_coupled_session_budget_limit()
+                    if self._check_operator_pause_after_cost():
+                        return
             if not self.shutting_down:
                 if self.is_resident_coordinator_enabled():
                     if coordinator_events_path(self.session_directory).is_file():
@@ -1793,7 +1800,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                 reason = "Stopped from UI" if finish_task else "Paused from UI"
                 self.request_operator_stop(reason, finish_task=finish_task)
                 return
-            await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
+            await asyncio.sleep(poll_interval)
 
     def drain_external_knowledge_curation_requests(self) -> bool:
         """Consume cross-process `knowledge_curation_requests.json` once `TaskRevision` #1 is persisted."""
@@ -2162,6 +2169,12 @@ class TaskPoolWorkflow(BaseWorkflow):
                 if self.storage_abandoned or self.task.current_task is None:
                     await self.report_requested.wait()
                     continue
+                # Coalesce rapid multi-worker pool bursts into one report pass.
+                if self.report_outcome is None and self.report_flushed_seq > 0:
+                    await asyncio.sleep(2.5)
+                    if self.shutting_down:
+                        return
+                    self.report_requested.clear()
                 ok = await self.publish_task_report(min_seq=max(1, self.report_dirty_seq))
                 if self.shutting_down:
                     return
@@ -2252,6 +2265,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     usage=usage,
                     knowledge_store=self.knowledge_store,
                     write_brief=False,
+                    is_live_refresh=(effective_outcome is None and not self.shutting_down),
                 )
                 if not skip_baseline_copy:
                     snapshot_external_baseline_workspace(self.session_directory)

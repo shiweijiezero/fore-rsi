@@ -437,7 +437,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         try:
             while not self.closed:
                 async with self.changed:
-                    if self.failure is not None or (not self.has_ready_steers and not self.queue):
+                    has_pending_steer = bool(self.steers) and not self.step_completed
+                    if self.failure is not None or (not has_pending_steer and not self.queue):
                         self.pending_delivery = None
                         self.awaiting_start_deadline = None
                         self.active_turn = None

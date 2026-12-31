@@ -119,8 +119,7 @@ __all__ = [
 ]
 
 _WILD_MODEL_KEY = "*"
-_AGY_GEMINI_PRO_POOL_KEY = "antigravity-gemini-pro/*"
-_AGY_GEMINI_FLASH_POOL_KEY = "antigravity-gemini-flash/*"
+_AGY_GEMINI_POOL_KEY = "antigravity-gemini/*"
 _AGY_3P_POOL_KEY = "antigravity-3p/*"
 _CODEX_STANDARD_POOL_KEY = "codex-standard/*"
 _CODEX_SPARK_POOL_KEY = "codex-spark/*"
@@ -141,7 +140,6 @@ HEAVY_ACTIVE_BURN_SEAT_THRESHOLD = 10.0
 HEAVY_ACTIVE_BURN_REFRESH_SECONDS = 210.0
 _HEAVY_ACTIVE_BURN_JITTER_RANGE: tuple[float, float] = (0.86, 1.14)
 _URGENT_SHORT_IGNITION_SLACK_SECONDS = 21_600.0
-_DESKTOP_SHORT_WINDOW_BUFFER_PERCENT = 20.0
 _DEPLETED_PCT = 0.5
 _ACTIVE_OCCUPANCY_FILENAME = "active_occupancy.json"
 _OCCUPANCY_TTL_SECONDS = 1800.0
@@ -244,7 +242,7 @@ _PI_FAMILY_LABELS = {
     "github-copilot": "Copilot",
 }
 _SHARED_FAMILIES = {
-    "antigravity": frozenset({"Gemini", "Gemini Flash", "Claude"}),
+    "antigravity": frozenset({"Gemini", "Claude"}),
     "codex": frozenset({"Codex", "Codex Spark"}),
     "claude": frozenset({"Claude Sonnet", "Claude Opus", "Claude Haiku"}),
     "pi": frozenset({"Google Ultra", "Codex", "Codex Spark", "DeepSeek", "Moonshot"}),
@@ -253,7 +251,7 @@ _GENERIC_POOL_TOKENS = frozenset(
     {"weekly", "5h", "daily", "session", "all", "claude", "code", "codex", "3p", "gemini"}
 )
 _BUCKET_PROBES = {
-    "antigravity": ("gemini-pro", "gemini-4-hydrogen", "claude-opus-4-6", "gpt-oss-120b"),
+    "antigravity": ("gemini-pro", "claude-opus-4-6", "gpt-oss-120b"),
     "codex": ("gpt-5.4", "gpt-5.3-codex-spark"),
     "claude": ("claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"),
 }
@@ -653,19 +651,11 @@ def resolve_quota_exhaustion_key(
                 reason_tokens & {"3p", "gpt", "o3", "o4"}
             ):
                 return _AGY_3P_POOL_KEY
-            return (
-                _AGY_GEMINI_FLASH_POOL_KEY
-                if (reason_tokens & GEMINI_FLASH_TIER_TOKENS)
-                else _AGY_GEMINI_PRO_POOL_KEY
-            )
+            return _AGY_GEMINI_POOL_KEY
         if _is_agy_third_party(effective):
             return _AGY_3P_POOL_KEY
         if "gemini" in effective or "gemma" in effective:
-            return (
-                _AGY_GEMINI_FLASH_POOL_KEY
-                if (_word_tokens(effective) & GEMINI_FLASH_TIER_TOKENS)
-                else _AGY_GEMINI_PRO_POOL_KEY
-            )
+            return _AGY_GEMINI_POOL_KEY
         return effective
     if normalized == "pi":
         if live.startswith("google/"):
@@ -761,12 +751,14 @@ def classify_harness_model_quota_family(
             return "Google Ultra"
     if normalized == "antigravity" and _is_agy_third_party(effective):
         return "Claude"
-    if effective == _AGY_GEMINI_FLASH_POOL_KEY:
-        return "Gemini Flash"
-    if effective in (_AGY_GEMINI_PRO_POOL_KEY, "antigravity-gemini/*"):
+    if effective == _AGY_GEMINI_POOL_KEY:
         return "Gemini"
-    if "gemini" in tokens or "gemma" in tokens or (not tokens and normalized == "antigravity"):
-        return "Gemini Flash" if (tokens & GEMINI_FLASH_TIER_TOKENS) else "Gemini"
+    if normalized == "antigravity" and (
+        "gemini" in tokens or "gemma" in tokens or not tokens
+    ):
+        return "Gemini"
+    if "gemini" in tokens or "gemma" in tokens:
+        return "Gemini"
     if "claude" in tokens:
         return "Claude"
     if "gpt" in tokens or any(tok.startswith(("o1", "o3", "o4")) for tok in tokens):
@@ -793,14 +785,8 @@ def _pool_key_matches(pool_key: str, model_key: str) -> bool:
         or "gemma" in model_key
         or model_key.startswith(("google/", "google-ai-ultra/"))
     )
-    if pool_key in (_AGY_GEMINI_PRO_POOL_KEY, "antigravity-gemini/*"):
-        return (
-            is_gemini
-            and not (_word_tokens(model_key) & GEMINI_FLASH_TIER_TOKENS)
-            and not _is_agy_third_party(model_key)
-        )
-    if pool_key == _AGY_GEMINI_FLASH_POOL_KEY:
-        return is_gemini and bool(_word_tokens(model_key) & GEMINI_FLASH_TIER_TOKENS)
+    if pool_key == _AGY_GEMINI_POOL_KEY:
+        return is_gemini and not _is_agy_third_party(model_key)
     if pool_key == _AGY_3P_POOL_KEY:
         return _is_agy_third_party(model_key)
     if pool_key == _CODEX_SPARK_POOL_KEY:
@@ -829,7 +815,7 @@ def models_match_quota_key(configured_model: str | None, recorded_key: str) -> b
         return True
     if configured == _WILD_MODEL_KEY:
         return not (
-            recorded in (_AGY_3P_POOL_KEY, _AGY_GEMINI_FLASH_POOL_KEY, _CODEX_SPARK_POOL_KEY)
+            recorded in (_AGY_3P_POOL_KEY, _CODEX_SPARK_POOL_KEY)
             or _is_codex_spark(recorded)
             or (
                 recorded.startswith("claude-")
@@ -1221,7 +1207,7 @@ def earliest_profile_quota_reset(
 ) -> tuple[str, float] | None:
     normalized, cutoff = (
         normalize_budget_harness_key(harness_key),
-        max_exhausted_at if max_exhausted_at is not None else 0.0,
+        max_exhausted_at if max_exhausted_at is not None else time.time(),
     )
     allowed = (
         {pid.strip() for pid in profile_ids if pid and pid.strip()}
@@ -1670,7 +1656,6 @@ def is_profile_quota_healthy(
     profile: SavedAccountProfile,
     *,
     model: str | None = None,
-    respect_desktop_buffer: bool = True,
     home: Path | None = None,
     now: float | None = None,
 ) -> bool:
@@ -1679,7 +1664,6 @@ def is_profile_quota_healthy(
             harness_key,
             profile,
             model=model,
-            respect_desktop_buffer=respect_desktop_buffer,
             home=home,
             now=now,
         )
@@ -1694,12 +1678,11 @@ def evaluate_profile_runway_slack(
     model: str | None = None,
     lease: _LeaseAnchor | None = None,
     active_seat_count: float = 0.0,
-    respect_desktop_buffer: bool = True,
     desktop_identity: tuple[str, str] | None = None,
     home: Path | None = None,
     now: float | None = None,
 ) -> ProfileRunwayAssessment | None:
-    """Evaluate waterfall `min(weekly_reset, membership_expires_at)` slack & Desktop 20% 5h buffer."""
+    """Evaluate waterfall `min(weekly_reset, membership_expires_at)` runway slack for an account profile."""
     normalized, base_now, is_default = (
         normalize_budget_harness_key(harness_key),
         time.time() if now is None else now,
@@ -1774,17 +1757,7 @@ def evaluate_profile_runway_slack(
                 expired_long.append(row.resets_at)
 
     for window in active_pct:
-        floor_pct = (
-            _DESKTOP_SHORT_WINDOW_BUFFER_PERCENT
-            if (
-                respect_desktop_buffer
-                and desktop_active
-                and window.minutes is not None
-                and window.minutes < 1440
-            )
-            else _DEPLETED_PCT
-        )
-        if window.remaining <= floor_pct:
+        if window.remaining <= _DEPLETED_PCT:
             return None
 
     lease_matches = lease is not None and lease.profile_id == profile.profile_id
@@ -1850,12 +1823,7 @@ def evaluate_profile_runway_slack(
             if long_remaining is not None
             else (short_remaining if short_remaining is not None else 1.0)
         )
-        desktop_reserve = (
-            _DESKTOP_SHORT_WINDOW_BUFFER_PERCENT / 100.0
-            if (respect_desktop_buffer and desktop_active)
-            else 0.0
-        )
-        eff_short = max(0.0, (short_remaining or 1.0) - desktop_reserve)
+        eff_short = max(0.0, short_remaining if short_remaining is not None else 1.0)
         if policy.short_to_long_capacity_ratio is not None and (
             long_windows or long_reset is not None
         ):

@@ -333,6 +333,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 # `run_agy_headless_turn_loop` owns `active_turn` and `workflow_turn_active`
                 # until the `agy --print` subprocess exits and unlocks `<conversation_id>.db`.
                 runtime.headless_in_flight_steps.clear()
+                runtime.headless_stop_received = True
                 if (
                     accepted
                     and reason in {"", "NO_TOOL_CALL", "INJECTED_RESPONSE"}

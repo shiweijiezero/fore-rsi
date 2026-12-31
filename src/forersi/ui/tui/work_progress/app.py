@@ -285,7 +285,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.pointer_button_down = self.pointer_dragged = False
         self.pointer_down_at = 0.0
         self.deferred_refresh_after_drag = False
-        self.viewer_active, self.ssh_pty_viewer_active, self.presence_poll_tick = True, False, 0
+        self.viewer_active, self.ssh_pty_viewer_active, self.presence_poll_tick = (
+            not inside_forersi_pane(),
+            False,
+            0,
+        )
 
     @property
     def pool(self) -> ExplorationPool | None:
@@ -2110,7 +2114,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.graph.cancel_active_pan()
         if hasattr(self, "team_graph"):
             self.team_graph.cancel_active_pan()
-        self.set_viewer_active(False)
+        if inside_forersi_pane():
+            self.set_viewer_active(False)
 
     def release_stale_pointer_drag(self) -> None:
         self.pointer_button_down = self.pointer_dragged = False

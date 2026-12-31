@@ -188,6 +188,21 @@ def commit_workspace_snapshot_ref(
         logger.warning("Skipping Git snapshot for {}: {}", resolved, inspection.rejection_reason)
         return None
 
+    # Build the snapshot tree OUTSIDE `acquire_git_worktree_lock(common_dir)` using a private
+    # temporary `GIT_INDEX_FILE` so concurrent Explorers never block each other on NFS scans.
+    pre_tree_sha: str | None = None
+    if head_rev is not None and not is_git_working_tree_dirty(resolved):
+        pre_tree_sha = git_commit_tree_sha(common_dir, head_rev, base_env=base_env)
+    if pre_tree_sha is None:
+        pre_tree_sha = write_temp_index_tree(
+            resolved,
+            head_rev=head_rev,
+            extra_paths=inspection.extra_paths,
+            base_env=base_env,
+        )
+    if not pre_tree_sha:
+        return None
+
     with acquire_git_worktree_lock(common_dir):
         resolved_parent = resolve_git_ref_commit(common_dir, parent_ref) if parent_ref else None
         if resolved_parent is None and head_rev is not None:
@@ -205,20 +220,7 @@ def commit_workspace_snapshot_ref(
             commit_parents.append(head_rev)
 
         try:
-            tree_sha = (
-                git_commit_tree_sha(common_dir, head_rev, base_env=base_env)
-                if head_rev is not None and not is_git_working_tree_dirty(resolved)
-                else None
-            )
-            if tree_sha is None:
-                tree_sha = write_temp_index_tree(
-                    resolved,
-                    head_rev=head_rev,
-                    extra_paths=inspection.extra_paths,
-                    base_env=base_env,
-                )
-            if not tree_sha:
-                return None
+            tree_sha = pre_tree_sha
 
             existing_sha = resolve_git_ref_commit(common_dir, cleaned_ref)
             if (
@@ -516,8 +518,29 @@ def snapshot_git_lineage_nodes(
             session_namespace=session_namespace,
         )
         existing_ref_sha = refs_map.get(item_id)
-        current_fp = compute_workspace_fingerprint(checkout)
         cached_entry = cached_nodes.get(item_id)
+        # Fast-path immutable settled mature/reference nodes whose snapshot ref and verified fingerprint
+        # already match the persisted cache (avoids re-hashing unchanged settled checkouts on NFS).
+        if (
+            item.status in ("mature", "reference")
+            and item.verified_workspace_fingerprint
+            and isinstance(cached_entry, dict)
+            and existing_ref_sha is not None
+            and cached_entry.get("fingerprint") == item.verified_workspace_fingerprint
+            and cached_entry.get("common_dir") == str(common_dir)
+            and cached_entry.get("parent_sha") == parent_sha
+            and cached_entry.get("commit_sha") == existing_ref_sha
+            and cached_entry.get("ref_name") == ref_name
+        ):
+            committed[item_id] = (
+                common_dir,
+                ref_name,
+                existing_ref_sha,
+                parent_ref_name,
+                parent_id_used,
+            )
+            continue
+        current_fp = compute_workspace_fingerprint(checkout)
         if (
             current_fp is not None
             and isinstance(cached_entry, dict)

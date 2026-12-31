@@ -110,11 +110,11 @@ def _is_baseline_settled_lightweight(target_dir: Path) -> bool:
     return False
 
 
-def _default_patrol_interval_seconds(
+def _resolve_watchdog_patrol_pacing(
     workflow: SidecarWatchdogWorkflow,
     target_dir: Path,
-) -> int:
-    """Derive continuous proportional patrol interval from the target session's budget, spend share, and team config."""
+) -> tuple[int, float]:
+    """Derive `(proportional_default_seconds, overhead_dilation)` from budget, spend share, and team config."""
     parent = workflow.attached_parent
     time_budget: float | None = None
     elapsed_seconds = 0.0
@@ -166,10 +166,19 @@ def _default_patrol_interval_seconds(
         configured_watchdog_default=configured_default,
     )
     ceiling = max(MAX_PATROL_INTERVAL_SECONDS, configured_default)
-    return max(
+    default_interval = max(
         MIN_PATROL_INTERVAL_SECONDS,
         min(ceiling, int(pacing.watchdog_fallback_seconds)),
     )
+    return default_interval, max(1.0, float(pacing.overhead_dilation))
+
+
+def _default_patrol_interval_seconds(
+    workflow: SidecarWatchdogWorkflow,
+    target_dir: Path,
+) -> int:
+    """Derive continuous proportional patrol interval from the target session's budget, spend share, and team config."""
+    return _resolve_watchdog_patrol_pacing(workflow, target_dir)[0]
 
 
 async def _wait_for_watchdog_patrol(
@@ -557,16 +566,24 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             )
 
             now_wall = time.time()
-            proportional_default = await asyncio.to_thread(
-                _default_patrol_interval_seconds,
+            proportional_default, overhead_dilation = await asyncio.to_thread(
+                _resolve_watchdog_patrol_pacing,
                 workflow,
                 target_dir,
             )
+            requested_interval = decision.next_check_after_seconds or proportional_default
+            if (
+                decision.next_check_after_seconds is not None
+                and not decision.has_intervention
+                and not is_opening_check
+                and overhead_dilation >= 1.15
+            ):
+                requested_interval = round(requested_interval * overhead_dilation)
             base_interval = max(
                 MIN_PATROL_INTERVAL_SECONDS,
                 min(
                     max(MAX_PATROL_INTERVAL_SECONDS, proportional_default),
-                    decision.next_check_after_seconds or proportional_default,
+                    requested_interval,
                 ),
             )
             ckpt = workflow.checkpoint

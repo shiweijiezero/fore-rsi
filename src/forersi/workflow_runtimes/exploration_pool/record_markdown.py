@@ -405,7 +405,8 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                         for p in rec.artifacts[:3]
                     )
                     bits.append(f"artifacts: {art_txt}")
-                r_lines.append(f"- Result `[{rec.label}]`: {'; '.join(bits) or 'recorded'}")
+                label_tag = f"{rec.label} | early_stopped" if rec.early_stopped else rec.label
+                r_lines.append(f"- Result `[{label_tag}]`: {'; '.join(bits) or 'recorded'}")
             if len(explorer_results) > res_cap:
                 r_lines.append(
                     f"- (+{len(explorer_results) - res_cap} more objective experiment results in `lineage.sqlite3`)"

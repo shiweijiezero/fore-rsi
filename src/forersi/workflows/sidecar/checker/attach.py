@@ -60,6 +60,7 @@ from .workflow import SidecarCheckerWorkflow
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem
     from forersi.workflow_runtimes.subworkflows import SubworkflowResult
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
@@ -293,8 +294,8 @@ class AttachedCheckerSidecar:
         enriched_specs: list[PublicationCandidateSpec] = []
         pool = self.parent.exploration_pool
         try:
+            spec_items: list[tuple[PublicationCandidateSpec, ExplorationItem, bool]] = []
             for spec in specs:
-                verify_ws: Path | None = None
                 item = pool.get(spec.exploration_id)
                 zero_diff = await asyncio.to_thread(
                     is_verified_zero_code_diff_candidate,
@@ -302,39 +303,48 @@ class AttachedCheckerSidecar:
                     item,
                     is_baseline=spec.is_baseline,
                 )
-                if (
-                    not zero_diff
-                    and item.code_workspace_path
-                    and Path(item.code_workspace_path).is_dir()
-                ):
-                    self.verification_seq += 1
-                    verify_ws = await asyncio.to_thread(
-                        provision_verification_workspace,
-                        sub_wf.workspaces_directory,
-                        Path(item.code_workspace_path),
-                        sequence_number=self.verification_seq,
-                        exploration_id=spec.exploration_id,
-                    )
-                    if verify_ws is not None:
-                        provisioned_dirs.append(verify_ws)
-                enriched_specs.append(
-                    replace(
-                        spec,
-                        verification_workspace=verify_ws,
-                        is_zero_code_diff=zero_diff,
-                    )
+                spec_items.append((spec, item, zero_diff))
+
+            async def _run_with_deferred_provision(c: CheckerAgent) -> PublicationCheck:
+                if not enriched_specs:
+                    prepared: list[PublicationCandidateSpec] = []
+                    for spec, item, zero_diff in spec_items:
+                        verify_ws: Path | None = None
+                        if (
+                            not zero_diff
+                            and item.code_workspace_path
+                            and Path(item.code_workspace_path).is_dir()
+                        ):
+                            self.verification_seq += 1
+                            verify_ws = await asyncio.to_thread(
+                                provision_verification_workspace,
+                                sub_wf.workspaces_directory,
+                                Path(item.code_workspace_path),
+                                sequence_number=self.verification_seq,
+                                exploration_id=spec.exploration_id,
+                            )
+                            if verify_ws is not None:
+                                provisioned_dirs.append(verify_ws)
+                        prepared.append(
+                            replace(
+                                spec,
+                                verification_workspace=verify_ws,
+                                is_zero_code_diff=zero_diff,
+                            )
+                        )
+                    enriched_specs[:] = prepared
+                return await c.verify_publication_batch(
+                    enriched_specs,
+                    validate_conclusion_fn=self.validate_conclusion_fn,
                 )
 
             queue_started_clock = self.parent.sample_active_work_clock()
             checker, check, active_review_s, queue_wait_s = await self.execute_with_failover_timed(
                 author=author,
                 queue_started_clock=queue_started_clock,
-                candidate_ids=tuple(s.exploration_id for s in enriched_specs),
-                is_baseline=any(s.is_baseline for s in enriched_specs),
-                run_fn=lambda c: c.verify_publication_batch(
-                    enriched_specs,
-                    validate_conclusion_fn=self.validate_conclusion_fn,
-                ),
+                candidate_ids=tuple(s.exploration_id for s in specs),
+                is_baseline=any(s.is_baseline for s in specs),
+                run_fn=_run_with_deferred_provision,
                 acquired_sink=acquired_sink,
             )
             self.record_review_duration(

@@ -116,9 +116,10 @@ class AttachedKnowledgeLiveSidecar:
         if not cleaned:
             return False
         sub_wf = self.subworkflow
+        note_reason = "watchdog_guidance" if sender.startswith("watchdogs/") else "team_message"
         if sub_wf is not None and not sub_wf.shutting_down:
             await sub_wf.wake_lead_member(
-                "watchdog_guidance",
+                note_reason,
                 cleaned,
                 steer=urgent,
                 sender=sender,
@@ -143,7 +144,10 @@ class AttachedKnowledgeLiveSidecar:
         queued = list(self._pending_watchdog_notes)
         self._pending_watchdog_notes.clear()
         for msg, urgent, sender in queued:
-            await sub_wf.wake_lead_member("watchdog_guidance", msg, steer=urgent, sender=sender)
+            note_reason = (
+                "watchdog_guidance" if sender.startswith("watchdogs/") else "team_message"
+            )
+            await sub_wf.wake_lead_member(note_reason, msg, steer=urgent, sender=sender)
 
     def _is_stopping(self, *, allow_natural_completion: bool = False) -> bool:
         return (

@@ -296,6 +296,21 @@ class ExplorationPool:
                 )
             return cached.model_copy(deep=True).for_viewer(viewer)
 
+    def snapshot_items(
+        self,
+        *,
+        viewer: ResultVisibilityRole = "explorer",
+    ) -> tuple[ExplorationItem, ...]:
+        """Return a zero-copy tuple snapshot of cached items (read-only callers must not mutate)."""
+        with self.cache_lock:
+            try:
+                items = self.refresh_snapshot_cache(require_db=False)
+            except FileNotFoundError:
+                return ()
+            if viewer == "experimenter":
+                return items
+            return tuple(item.for_viewer(viewer) for item in items)
+
     def list(
         self,
         task_revision_number: int | None = None,
@@ -682,9 +697,11 @@ class ExplorationPool:
             )
             database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
 
-            directory = self.item_directory(exploration_id)
-            sync_record_file(directory, item, updated, undo, extra_entry=record_entry)
-            self.append_parent_followups(exploration_id, directory, parents, undo)
+        directory = self.item_directory(exploration_id)
+        with ExitStack() as fs_undo, suppress(OSError):
+            sync_record_file(directory, item, updated, fs_undo, extra_entry=record_entry)
+            self.append_parent_followups(exploration_id, directory, parents, fs_undo)
+            fs_undo.pop_all()
         became_reclaimable = (
             updated.status in SETTLED_EXPLORATION_STATUSES
             and not updated.cleanup_pending
@@ -845,10 +862,15 @@ class ExplorationPool:
             stamped_records.append(record)
             grouped.setdefault(record.candidate_id, []).append(record)
 
-        with self.write_transaction() as (database, undo):
+        pending_record_syncs: builtins.list[tuple[Path, ExplorationItem, ExplorationItem]] = []
+        with self.write_transaction() as (database, _undo):
             now = self.sample_elapsed_seconds()
             for candidate_id, candidate_records in grouped.items():
                 item = self.fetch_item(database, candidate_id)
+                if item.status in ("retired", "rejected"):
+                    raise ValueError(
+                        f"Exploration #{candidate_id} is already {item.status!r} and cannot accept new experiment results."
+                    )
                 updates: dict[str, object] = {
                     "experiment_results": [*item.experiment_results, *candidate_records],
                 }
@@ -911,8 +933,12 @@ class ExplorationPool:
                     context={"from_storage": True},
                 )
                 database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
-                directory = self.item_directory(candidate_id)
-                sync_record_file(directory, item, updated, undo, only_if_exists=True)
+                pending_record_syncs.append((self.item_directory(candidate_id), item, updated))
+
+        for directory, prev_item, next_item in pending_record_syncs:
+            with ExitStack() as fs_undo, suppress(OSError):
+                sync_record_file(directory, prev_item, next_item, fs_undo, only_if_exists=True)
+                fs_undo.pop_all()
 
         return stamped_records
 
@@ -1195,13 +1221,15 @@ class ExplorationPool:
                         "Unverified contributions:\n"
                         + "\n".join(f"- {c}" for c in orig_contributions)
                     )
+        with ExitStack() as fs_undo, suppress(OSError):
             sync_record_file(
                 directory,
                 item,
                 updated,
-                undo,
+                fs_undo,
                 extra_entry="\n\n".join(note_sections),
             )
+            fs_undo.pop_all()
         became_reclaimable = (
             updated.status in SETTLED_EXPLORATION_STATUSES
             and not updated.cleanup_pending
@@ -1245,7 +1273,7 @@ class ExplorationPool:
             if prior_stage_evaluations is not None
             else None
         )
-        with self.write_transaction() as (database, undo):
+        with self.write_transaction() as (database, _undo):
             item = self.fetch_item(database, exploration_id)
             restored = ExplorationItem.model_validate(
                 {
@@ -1305,8 +1333,10 @@ class ExplorationPool:
                 context={"from_storage": True},
             )
             database.execute(UPDATE_EXPLORATION_SQL, row_values(restored))
-            directory = self.item_directory(exploration_id)
-            sync_record_file(directory, item, restored, undo, extra_entry=clean_reason)
+        directory = self.item_directory(exploration_id)
+        with ExitStack() as fs_undo, suppress(OSError):
+            sync_record_file(directory, item, restored, fs_undo, extra_entry=clean_reason)
+            fs_undo.pop_all()
         restored_ws_raw = restored.code_workspace_path
         if restored_ws_raw and status != "retired" and not Path(restored_ws_raw).is_dir():
             patch_path = self.item_directory(exploration_id) / "workspace.patch"
@@ -1582,7 +1612,7 @@ class ExplorationPool:
                 self.active_work_span_counts[exploration_id] = current_count
             self.restore_closed_active_work_spans(exploration_id, previous_intervals)
 
-        with suppress(FileNotFoundError), self.write_transaction() as (database, undo):
+        with suppress(FileNotFoundError), self.write_transaction(notify=False) as (database, undo):
             undo.callback(restore_span_state)
             item = self.fetch_item(database, exploration_id)
             span_start = item.active_work_started_at_seconds
@@ -1610,7 +1640,7 @@ class ExplorationPool:
         *,
         max_seconds: float | None = None,
         earliest_started_at: float | None = None,
-        notify: bool = True,
+        notify: bool = False,
     ) -> float:
         """Claim uncovered 1D active-work seconds on `exploration_id` within `[started_clock, ended_clock]`."""
         if (

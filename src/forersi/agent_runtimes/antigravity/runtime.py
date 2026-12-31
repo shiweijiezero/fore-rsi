@@ -34,6 +34,7 @@ from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
     terminate_ephemeral_tree,
+    wait_for_leader_exit,
 )
 from forersi.agent_runtimes.installation import get_or_install_cli
 from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
@@ -218,6 +219,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job: WindowsProcessJob | None = None
         self.headless_in_flight_steps: set[str] = set()
+        self.headless_stop_received = False
         self.headless_stop_error: str | None = None
         self.headless_awaiting_background = False
         self.headless_steer_preempted = False
@@ -225,6 +227,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.tui_preempt_steer_pending = False
         self.tui_preempt_cancelled = False
         self.active_process_started_wall: float = 0.0
+        self._last_inflight_conv_sync_mono: float = 0.0
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation, authentication, and workspace trust
@@ -1118,7 +1121,11 @@ class AntigravityAgentRuntime(AgentRuntime):
     def has_active_foreground_work(self) -> bool:
         """Return whether native `agy` is running an active invocation or foreground tool call."""
         if self.headless_active:
-            return bool(self.headless_in_flight_steps) or self.native_active_subagents() > 0
+            return (
+                bool(self.headless_in_flight_steps)
+                or self.native_active_subagents() > 0
+                or (self.active_turn and not self.headless_stop_received)
+            )
         sync_agy_status_from_disk(self)
         return (
             self.active_turn
@@ -1151,7 +1158,13 @@ class AntigravityAgentRuntime(AgentRuntime):
                         self.completed_step_cancelled = False
                     self.changed.notify_all()
             if process is not None and process.returncode is None:
-                await terminate_ephemeral_tree(process, job)
+                if process.stdin is not None and not process.stdin.is_closing():
+                    with suppress(OSError, RuntimeError):
+                        process.stdin.close()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(wait_for_leader_exit(process), timeout=1.5)
+                if process.returncode is None:
+                    await terminate_ephemeral_tree(process, job)
             return
 
         sync_agy_status_from_disk(self)
@@ -1308,12 +1321,23 @@ class AntigravityAgentRuntime(AgentRuntime):
         if changed:
             self.conversation_id = normalized
             self.transcript_published = False
+            self._last_inflight_conv_sync_mono = 0.0
             write_private_text(self.id_file, normalized + "\n")
         if changed or not self.transcript_published:
-            self.sync_owned_conversations(in_flight=self.workflow_turn_active or self.active_turn)
-            has_owned_transcript = any(
-                transcript_path.is_relative_to(self.workflow_directory)
-                for transcript_path in self.conversation_files()
+            in_flight = self.workflow_turn_active or self.active_turn
+            now_mono = time.monotonic()
+            if not changed and in_flight and (now_mono - self._last_inflight_conv_sync_mono) < 5.0:
+                return False
+            self._last_inflight_conv_sync_mono = now_mono
+            self.sync_owned_conversations(in_flight=in_flight)
+            resolved_wf = self.workflow_directory.resolve()
+            owned_dir = agy_member_conversations_dir(self.id_file) / normalized
+            has_owned_transcript = (
+                (owned_dir / ".system_generated" / "logs" / "transcript.jsonl").is_file()
+                or any(
+                    transcript_path.resolve().is_relative_to(resolved_wf)
+                    for transcript_path in self.conversation_files()
+                )
             )
             if has_owned_transcript:
                 self.transcript_published = True

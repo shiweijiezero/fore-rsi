@@ -298,70 +298,72 @@ def write_discovered_landmarks(
     landmarks_path = resolve_session_brief_path(
         resolved_session, REFERENCE_LANDMARKS_FILENAME, for_write=True
     )
-    existing_landmarks, existing_superseded, existing_no_benchmarks = (
-        read_discovered_landmarks_state(existing_path)
-    )
+    lock_path = landmarks_path.with_suffix(".lock")
+    with exclusive_file_lock(lock_path, timeout_seconds=15.0):
+        existing_landmarks, existing_superseded, existing_no_benchmarks = (
+            read_discovered_landmarks_state(existing_path)
+        )
 
-    incoming_landmarks: list[ReferenceLandmark] = []
-    for raw_item in discovered:
-        converted = coerce_reference_landmark(raw_item)
-        if converted is not None:
-            incoming_landmarks.append(converted)
+        incoming_landmarks: list[ReferenceLandmark] = []
+        for raw_item in discovered:
+            converted = coerce_reference_landmark(raw_item)
+            if converted is not None:
+                incoming_landmarks.append(converted)
 
-    merged_superseded = set(existing_superseded)
-    for raw_label in superseded_labels:
-        if isinstance(raw_label, str) and (cleaned := raw_label.strip()):
-            merged_superseded.add(cleaned)
+        merged_superseded = set(existing_superseded)
+        for raw_label in superseded_labels:
+            if isinstance(raw_label, str) and (cleaned := raw_label.strip()):
+                merged_superseded.add(cleaned)
 
-    newly_declared_labels = {
-        key_variant
-        for lm in incoming_landmarks
-        for key_variant in (lm.label, f"{lm.condition}/{lm.label}")
-    }
-    merged_superseded.difference_update(newly_declared_labels)
+        newly_declared_labels = {
+            key_variant
+            for lm in incoming_landmarks
+            for key_variant in (lm.label, f"{lm.condition}/{lm.label}")
+        }
+        merged_superseded.difference_update(newly_declared_labels)
 
-    merged_by_key: dict[tuple[str, str, str], ReferenceLandmark] = {}
-    for prior in existing_landmarks:
-        if not is_landmark_superseded(prior, merged_superseded):
-            merged_by_key[(prior.condition, prior.metric, prior.label)] = prior
-    for current in incoming_landmarks:
-        key = (current.condition, current.metric, current.label)
-        prior_match = merged_by_key.get(key)
-        if (
-            prior_match is not None
-            and prior_match.falsified_by_checker
-            and not current.falsified_by_checker
-        ):
-            current = ReferenceLandmark(
-                condition=current.condition,
-                metric=current.metric,
-                label=current.label,
-                value=current.value,
-                unit=current.unit,
-                direction=current.direction,
-                kind=current.kind,
-                source_ref=current.source_ref,
-                reproducible_in_env=current.reproducible_in_env,
-                falsified_by_checker=True,
-                falsified_by_node_id=prior_match.falsified_by_node_id,
-            )
-        merged_by_key[key] = current
+        merged_by_key: dict[tuple[str, str, str], ReferenceLandmark] = {}
+        for prior in existing_landmarks:
+            if not is_landmark_superseded(prior, merged_superseded):
+                merged_by_key[(prior.condition, prior.metric, prior.label)] = prior
+        for current in incoming_landmarks:
+            key = (current.condition, current.metric, current.label)
+            prior_match = merged_by_key.get(key)
+            if (
+                prior_match is not None
+                and prior_match.falsified_by_checker
+                and not current.falsified_by_checker
+            ):
+                current = ReferenceLandmark(
+                    condition=current.condition,
+                    metric=current.metric,
+                    label=current.label,
+                    value=current.value,
+                    unit=current.unit,
+                    direction=current.direction,
+                    kind=current.kind,
+                    source_ref=current.source_ref,
+                    reproducible_in_env=current.reproducible_in_env,
+                    falsified_by_checker=True,
+                    falsified_by_node_id=prior_match.falsified_by_node_id,
+                )
+            merged_by_key[key] = current
 
-    effective_no_benchmarks = (
-        bool(no_external_benchmarks)
-        if no_external_benchmarks is not None
-        else existing_no_benchmarks
-    ) and not bool(merged_by_key)
+        effective_no_benchmarks = (
+            bool(no_external_benchmarks)
+            if no_external_benchmarks is not None
+            else existing_no_benchmarks
+        ) and not bool(merged_by_key)
 
-    payload: dict[str, object] = {
-        "landmarks": [lm.to_dict() for lm in merged_by_key.values()],
-        "superseded_labels": sorted(merged_superseded),
-        "no_external_benchmarks": effective_no_benchmarks,
-    }
-    write_private_text(
-        landmarks_path,
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-    )
+        payload: dict[str, object] = {
+            "landmarks": [lm.to_dict() for lm in merged_by_key.values()],
+            "superseded_labels": sorted(merged_superseded),
+            "no_external_benchmarks": effective_no_benchmarks,
+        }
+        write_private_text(
+            landmarks_path,
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        )
     return landmarks_path
 
 

@@ -58,6 +58,7 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     build_default_boundary_briefing,
     check_boundary_rotation_due,
     finalize_quota_failover_handoff,
+    has_pending_turn1_briefing,
     prepare_quota_failover_successor,
     retire_agent_onto_successor_seat,
 )
@@ -127,7 +128,18 @@ _DIAGNOSTIC_LABEL_PREFIXES: tuple[str, ...] = (
     "smoke",
     "diag",
     "debug",
+    "probe",
+    "screen",
 )
+
+
+def _is_diagnostic_or_early_stop_label(label: str) -> bool:
+    """Return True when `label` names a diagnostic, smoke, fast-screen, or early-stop slice."""
+    lowered = label.strip().lower()
+    if any(lowered.startswith(prefix) for prefix in _DIAGNOSTIC_LABEL_PREFIXES):
+        return True
+    tokens = set(re.split(r"[^a-z0-9]+", lowered))
+    return "early_stop" in lowered or ({"early", "stop"} <= tokens) or ({"early", "stopped"} <= tokens)
 
 
 def _infer_metric_direction(name: str) -> Literal["higher", "lower"]:
@@ -214,9 +226,9 @@ def _check_timer_watch_triggered(timer: _CheckinTimer) -> str | None:
         if init_ino and cur_ino:
             if cur_ino != init_ino:
                 return f"Watched completion sentinel replaced: {path}."
-            if init_size == 0 and cur_size == 0 and cur_mtime_ns > init_mtime_ns:
+            if cur_mtime_ns > init_mtime_ns or cur_size != init_size:
                 return f"Watched completion sentinel updated: {path}."
-        elif cur_mtime_ns > init_mtime_ns:
+        elif cur_mtime_ns > init_mtime_ns or cur_size != init_size:
             return f"Watched completion sentinel updated: {path}."
     for path, initial_mtime in timer.watch_paths:
         current_mtime = _path_mtime_or_none(path)
@@ -546,17 +558,27 @@ class ExperimenterDriver:
         self.notify_queue()
 
     def remove_from_queue(self, exploration_id: str) -> None:
-        """Remove `exploration_id` from the pending queue, clear claims, and wake any waiting Explorer."""
+        """Remove `exploration_id` from the pending queue, clear claims, and wake waiting workers."""
         eid = exploration_id.strip().lstrip("#")
+        removed = False
         if eid in self.fifo_queue:
             self.fifo_queue.remove(eid)
+            removed = True
         self.queued_modes.pop(eid, None)
         self._experiment_started_at_elapsed.pop(eid, None)
         for slot in self._slots.values():
+            had_claim = eid in slot.claimed_ids or eid in slot.turn_claimed_ids
             slot.claimed_ids.discard(eid)
             slot.turn_claimed_ids.discard(eid)
             if slot.explicit_checkin_ids is not None:
                 slot.explicit_checkin_ids.discard(eid)
+            if had_claim and not slot.claimed_ids and not slot.explicit_checkin_ids:
+                logical = _logical_seat_name(slot.seat_name)
+                self._checkin_timers.pop(logical, None)
+                self.workflow.checkpoint.experimenter_checkins.pop(logical, None)
+            removed = removed or had_claim
+        if removed:
+            self._queue_epoch += 1
         if ev := self.item_events.get(eid):
             ev.set()
 
@@ -795,7 +817,17 @@ class ExperimenterDriver:
         now_elapsed = float(self.workflow.task.elapsed_seconds)
         baseline_duration_sec: int | None = None
         if (base_item := by_id.get(BASELINE_ID)) is not None:
-            if (
+            full_base_runs = [
+                round(r.elapsed_seconds)
+                for r in base_item.experiment_results
+                if r.elapsed_seconds is not None
+                and r.elapsed_seconds > 0
+                and not r.early_stopped
+                and not _is_diagnostic_or_early_stop_label(r.label)
+            ]
+            if full_base_runs:
+                baseline_duration_sec = max(full_base_runs)
+            elif (
                 base_item.experiment_duration_seconds is not None
                 and base_item.experiment_duration_seconds > 0
             ):
@@ -830,8 +862,6 @@ class ExperimenterDriver:
             else:
                 est_sec = declared_est
             started_at = self._experiment_started_at_elapsed.get(eid)
-            if started_at is None and item.active_work_started_at_seconds is not None:
-                started_at = float(item.active_work_started_at_seconds)
             elapsed_sec = (
                 max(0, round(now_elapsed - float(started_at))) if started_at is not None else None
             )
@@ -868,8 +898,9 @@ class ExperimenterDriver:
         *,
         experimenter_name: str,
         experimenter_model: str | None = None,
+        keep_queued: bool = False,
     ) -> dict[str, object]:
-        """Persist pure objective `ExperimentResultRecord` via `ExplorationPool` and wake Explorer immediately."""
+        """Persist pure objective `ExperimentResultRecord` via `ExplorationPool` and optionally wake Explorer."""
         cid = record.candidate_id.strip().lstrip("#")
         item = self.workflow.exploration_pool.get(cid, viewer="experimenter")
         (self.workflow.exploration_pool.item_directory(cid) / "artifacts").mkdir(
@@ -971,9 +1002,7 @@ class ExperimenterDriver:
                     cond_meta[tm.condition.strip().lower(), tm.metric] = meta
             merged = {(m.condition, m.metric): m for m in current_item.measurements}
             label_lower = normalized_record.label.strip().lower()
-            is_diagnostic_label = any(
-                label_lower.startswith(prefix) for prefix in _DIAGNOSTIC_LABEL_PREFIXES
-            )
+            is_diagnostic_label = _is_diagnostic_or_early_stop_label(normalized_record.label)
             metric_status: Literal["valid", "reference"] = (
                 "valid"
                 if (
@@ -989,6 +1018,13 @@ class ExperimenterDriver:
                     unit, direction = meta_hit
                 else:
                     unit, direction = ("score", _infer_metric_direction(name))
+                existing_m = merged.get((normalized_record.label, name))
+                if (
+                    existing_m is not None
+                    and existing_m.status == "valid"
+                    and metric_status != "valid"
+                ):
+                    continue
                 merged[normalized_record.label, name] = ExperimentMetricResult(
                     condition=normalized_record.label,
                     metric=name,
@@ -1007,37 +1043,47 @@ class ExperimenterDriver:
                 "experimenter_model": experimenter_model,
                 "measured_at_seconds": elapsed_snapshot,
             }
+            should_update_duration = not (
+                cid == BASELINE_ID and (is_diagnostic_label or normalized_record.early_stopped)
+            )
+            if should_update_duration:
+                if (
+                    normalized_record.elapsed_seconds is not None
+                    and normalized_record.elapsed_seconds >= 0
+                ):
+                    updates["experiment_duration_seconds"] = max(
+                        1, round(normalized_record.elapsed_seconds)
+                    )
+                elif (
+                    started_at := self._experiment_started_at_elapsed.get(cid)
+                ) is not None and elapsed_snapshot >= started_at:
+                    updates["experiment_duration_seconds"] = max(
+                        1, round(elapsed_snapshot - started_at)
+                    )
             if (
-                normalized_record.elapsed_seconds is not None
-                and normalized_record.elapsed_seconds >= 0
+                workspace_fingerprint is not None
+                and all_checks_ok
+                and not normalized_record.early_stopped
             ):
-                updates["experiment_duration_seconds"] = max(
-                    1, round(normalized_record.elapsed_seconds)
-                )
-            elif (
-                started_at := self._experiment_started_at_elapsed.get(cid)
-            ) is not None and elapsed_snapshot >= started_at:
-                updates["experiment_duration_seconds"] = max(
-                    1, round(elapsed_snapshot - started_at)
-                )
-            if workspace_fingerprint is not None:
                 updates["verified_workspace_fingerprint"] = workspace_fingerprint
-            if current_item.status in _ACTIVE_EVAL_STATUSES:
+            if not keep_queued and current_item.status in _ACTIVE_EVAL_STATUSES:
                 updates["status"] = "exploring" if current_item.direction_committed else "selecting"
             return updates
 
         self.workflow.exploration_pool.append_experiment_results(
             normalized_record,
-            transition_to_exploring=True,
+            transition_to_exploring=not keep_queued,
             extra_updates_fn=_merge_in_transaction,
         )
-        self.remove_from_queue(cid)
+        if not keep_queued:
+            self.remove_from_queue(cid)
         self.workflow.request_report_refresh()
         self.workflow.save_checkpoint()
         self.workflow.explorers.wake_all()
         return {
             "candidate_id": cid,
             "label": normalized_record.label,
+            "keep_queued": keep_queued,
             "metrics_recorded": len(normalized_record.metrics),
             "checks_recorded": len(normalized_record.checks),
             "hidden_details_stored": len(cleaned_hidden),
@@ -1058,10 +1104,15 @@ class ExperimenterDriver:
         if item.status not in _ACTIVE_EVAL_STATUSES:
             raise ValueError(f"Candidate `#{eid}` is `{item.status}`, not awaiting evaluation.")
         restore_status = "exploring" if item.direction_committed else "selecting"
+        preserved_result = (
+            "\n\n".join(format_explorer_result_block(r) for r in item.experiment_results)
+            if item.experiment_results
+            else None
+        )
         self.workflow.exploration_pool.update(
             eid,
             status=restore_status,
-            experiment_result=None,
+            experiment_result=preserved_result,
             experiment_summary=cleaned[:240],
             experimenter_name=experimenter_name,
         )
@@ -1143,8 +1194,18 @@ class ExperimenterDriver:
         clean_done_path_objs = tuple(dict.fromkeys(resolved_done_paths))
         clean_done_paths = tuple((p, _path_sentinel_sig_or_none(p)) for p in clean_done_path_objs)
         now_mono = time.monotonic()
+        already_exited_pids: list[int] = []
+        for pid in clean_pids:
+            try:
+                if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                    already_exited_pids.append(pid)
+            except psutil.NoSuchProcess:
+                already_exited_pids.append(pid)
+            except psutil.Error:
+                continue
+        wake_at = now_mono if already_exited_pids else (now_mono + seconds)
         self._checkin_timers[logical_seat] = _CheckinTimer(
-            now_mono + seconds,
+            wake_at,
             cleaned,
             observed_epoch,
             scheduled_at_monotonic=now_mono,
@@ -1192,6 +1253,15 @@ class ExperimenterDriver:
         if clean_done_path_objs:
             result["watch_done_paths"] = [str(p) for p in clean_done_path_objs]
         return result
+
+    def _adaptive_new_queue_debounce_seconds(self) -> float:
+        """Scale new-queue wakeup debounce gently to `#0` eval latency (5s..60s) instead of flat 60s."""
+        with suppress(FileNotFoundError, OSError):
+            base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+            dur = base_item.experiment_duration_seconds
+            if dur is not None and dur > 0:
+                return max(5.0, min(_NEW_QUEUE_DEBOUNCE_SECONDS, float(dur) * 0.25))
+        return 15.0
 
     def has_pending_checkin(self, seat_name: str) -> bool:
         """Return `True` when `seat_name`'s logical seat has an active background check-in timer."""
@@ -1495,6 +1565,7 @@ class ExperimenterDriver:
                 unclaimed_for_timer = [cid for cid in unclaimed_ids if cid not in slot.claimed_ids]
                 has_idle_peer = desired > 1 and self._has_idle_peer_worker(worker_index, desired)
                 new_queue_debounce_rem: float | None = None
+                has_pending_kick = agent is not None and has_pending_turn1_briefing(agent)
                 if timer is None:
                     new_queue = bool(unclaimed_ids) and (
                         suppressed_idle_signature != (tuple(unclaimed_ids), self._queue_epoch)
@@ -1506,9 +1577,8 @@ class ExperimenterDriver:
                         and self._queue_epoch > timer.queue_epoch_at_schedule
                     )
                     if raw_new_queue and slot.claimed_ids:
-                        debounce_rem = (
-                            timer.scheduled_at_monotonic + _NEW_QUEUE_DEBOUNCE_SECONDS
-                        ) - now
+                        debounce_sec = self._adaptive_new_queue_debounce_seconds()
+                        debounce_rem = (timer.scheduled_at_monotonic + debounce_sec) - now
                         if debounce_rem > 0:
                             new_queue = False
                             new_queue_debounce_rem = debounce_rem
@@ -1516,7 +1586,7 @@ class ExperimenterDriver:
                             new_queue = True
                     else:
                         new_queue = raw_new_queue
-                if timer_due or has_inbox or new_queue:
+                if timer_due or has_inbox or new_queue or has_pending_kick:
                     pending_checkin_note = ""
                     fired_checkin = None
                     if timer_due and timer is not None:
@@ -1669,6 +1739,8 @@ class ExperimenterDriver:
                         self.workflow.checkpoint.experimenter_checkins[restore_seat] = fired_note
                 fired_checkin = None
                 if cur_seat not in self._checkin_timers:
+                    if slot.claimed_ids:
+                        self._queue_epoch += 1
                     slot.claimed_ids.clear()
                 else:
                     active_fifo = set(self.fifo_queue)

@@ -453,6 +453,32 @@ def resolve_git_common_dir(checkout: Path) -> Path | None:
     """Return the resolved Git `common_dir` for `checkout`, or `None` if not a Git repository."""
     if not checkout.exists():
         return None
+    dot_git = checkout / ".git"
+    with suppress(OSError):
+        if dot_git.is_dir():
+            return dot_git.resolve()
+        if dot_git.is_file():
+            raw_line = dot_git.read_text(encoding="utf-8", errors="ignore").splitlines()
+            first = raw_line[0].strip() if raw_line else ""
+            if first.startswith("gitdir:"):
+                gitdir_raw = first[len("gitdir:") :].strip()
+                if gitdir_raw:
+                    gitdir_path = Path(gitdir_raw)
+                    if not gitdir_path.is_absolute():
+                        gitdir_path = checkout / gitdir_path
+                    resolved_gitdir = gitdir_path.resolve()
+                    commondir_file = resolved_gitdir / "commondir"
+                    if commondir_file.is_file():
+                        common_raw = commondir_file.read_text(
+                            encoding="utf-8", errors="ignore"
+                        ).strip()
+                        if common_raw:
+                            common_path = Path(common_raw)
+                            if not common_path.is_absolute():
+                                common_path = resolved_gitdir / common_path
+                            return common_path.resolve()
+                    if resolved_gitdir.is_dir():
+                        return resolved_gitdir
     with suppress(OSError, subprocess.SubprocessError):
         proc = run_git(checkout, ["rev-parse", "--git-common-dir"], timeout=10, check=True)
         if raw := proc.stdout.strip():
@@ -543,7 +569,26 @@ def ensure_workspace_git_metadata(
     resolved = workspace.resolve()
     resolved_git = resolved / ".git"
     if resolved_git.exists():
-        return resolve_git_common_dir(resolved) is not None
+        common = resolve_git_common_dir(resolved)
+        if common is not None:
+            admin = read_git_worktree_admin_dir(resolved, common)
+            if admin is None:
+                return True
+            back_ptr = admin / "gitdir"
+            if back_ptr.is_file():
+                with suppress(OSError):
+                    recorded = Path(back_ptr.read_text(encoding="utf-8", errors="replace").strip())
+                    if recorded.resolve() == resolved_git.resolve():
+                        return True
+            # Copied sibling `.git` file pointing at another worktree's admin dir; unlink & repair cleanly.
+            if resolved_git.is_file():
+                with suppress(OSError):
+                    resolved_git.unlink(missing_ok=True)
+        elif resolved_git.is_file():
+            with suppress(OSError):
+                resolved_git.unlink(missing_ok=True)
+        else:
+            return False
 
     anchor_common: Path | None = None
     anchor_head: str | None = None
@@ -571,11 +616,11 @@ def ensure_workspace_git_metadata(
     if anchor_common is None or anchor_head is None:
         return False
 
-    with acquire_git_worktree_lock(anchor_common):
-        if resolved_git.exists():
-            return resolve_git_common_dir(resolved) is not None
-        created_git_pointer = False
-        try:
+    created_git_pointer = False
+    try:
+        with acquire_git_worktree_lock(anchor_common):
+            if resolved_git.exists():
+                return resolve_git_common_dir(resolved) is not None
             with tempfile.TemporaryDirectory(prefix="forersi-git-repair-") as temp_root:
                 temp_wt = Path(temp_root) / (resolved.name or f"wt-{uuid4().hex[:8]}")
                 run_git(anchor_common, ["worktree", "prune"], timeout=15)
@@ -600,27 +645,28 @@ def ensure_workspace_git_metadata(
                     f"{resolved_git.as_posix()}\n",
                     newline="\n",
                 )
-            run_git(resolved, ["reset", "--mixed", "-q", "HEAD"], timeout=30, check=True)
-            if (
-                resolve_git_head(resolved) != anchor_head
-                or resolve_git_common_dir(resolved) != anchor_common
-            ):
-                raise OSError(f"Repaired Git metadata failed verification for {resolved}")
-            logger.info(
-                "Repaired missing .git worktree metadata for {} from {} (HEAD={}).",
-                resolved,
-                anchor_common,
-                anchor_head[:12],
-            )
-            return True
-        except (OSError, subprocess.SubprocessError) as error:
-            if created_git_pointer:
-                with suppress(OSError):
-                    resolved_git.unlink(missing_ok=True)
-            with suppress(OSError, subprocess.SubprocessError):
-                run_git(anchor_common, ["worktree", "prune"], timeout=15)
-            logger.warning("Could not repair missing .git metadata for {}: {}", resolved, error)
-            return False
+        # Rebuild the worktree's private index OUTSIDE the shared `common_dir` lock.
+        run_git(resolved, ["reset", "--mixed", "-q", "HEAD"], timeout=30, check=True)
+        if (
+            resolve_git_head(resolved) != anchor_head
+            or resolve_git_common_dir(resolved) != anchor_common
+        ):
+            raise OSError(f"Repaired Git metadata failed verification for {resolved}")
+        logger.info(
+            "Repaired missing .git worktree metadata for {} from {} (HEAD={}).",
+            resolved,
+            anchor_common,
+            anchor_head[:12],
+        )
+        return True
+    except (OSError, subprocess.SubprocessError) as error:
+        if created_git_pointer:
+            with suppress(OSError):
+                resolved_git.unlink(missing_ok=True)
+        with acquire_git_worktree_lock(anchor_common), suppress(OSError, subprocess.SubprocessError):
+            run_git(anchor_common, ["worktree", "prune"], timeout=15)
+        logger.warning("Could not repair missing .git metadata for {}: {}", resolved, error)
+        return False
 
 
 def frontier_leader_exploration_ids(
@@ -1092,6 +1138,16 @@ def copy_git_dirty_overlay(src: Path, dest: Path) -> None:
             dest_entry.unlink(missing_ok=True)
 
 
+_COW_UNSUPPORTED_DEV_PAIRS: set[tuple[int, int]] = set()
+
+
+def _cow_dev_pair(src: Path, dest_parent: Path) -> tuple[int, int] | None:
+    try:
+        return (src.stat().st_dev, dest_parent.stat().st_dev)
+    except OSError:
+        return None
+
+
 def clone_cow_git_worktree(
     src: Path,
     dest: Path,
@@ -1100,6 +1156,9 @@ def clone_cow_git_worktree(
 ) -> bool:
     """Provision a detached `git worktree` at `dest` via APFS `clonefile` / Linux `reflink` CoW."""
     if not (sys.platform == "darwin" or sys.platform.startswith("linux")):
+        return False
+    dev_pair = _cow_dev_pair(src, dest.parent if dest.parent.exists() else src)
+    if dev_pair is not None and dev_pair in _COW_UNSUPPORTED_DEV_PAIRS:
         return False
     if has_nested_git_marker(src):
         return False
@@ -1134,6 +1193,8 @@ def clone_cow_git_worktree(
         run_git(dest, ["reset", "--mixed", "-q", "HEAD"], timeout=30, check=True)
         return True
     except (OSError, subprocess.SubprocessError):
+        if dev_pair is not None:
+            _COW_UNSUPPORTED_DEV_PAIRS.add(dev_pair)
         remove_provisioned_workspace(dest, src)
         return False
 
@@ -1141,6 +1202,9 @@ def clone_cow_git_worktree(
 def clone_cow_directory(src: Path, dest: Path) -> bool:
     """Clone `src` to `dest` via APFS `cp -cR` or Linux `cp --reflink=always` when supported."""
     if dest.exists() or (src / ".git").exists() or has_nested_git_marker(src):
+        return False
+    dev_pair = _cow_dev_pair(src, dest.parent if dest.parent.exists() else src)
+    if dev_pair is not None and dev_pair in _COW_UNSUPPORTED_DEV_PAIRS:
         return False
     cmd: list[str] | None = None
     if sys.platform == "darwin":
@@ -1159,6 +1223,8 @@ def clone_cow_directory(src: Path, dest: Path) -> bool:
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
     except (OSError, subprocess.SubprocessError):
+        if dev_pair is not None:
+            _COW_UNSUPPORTED_DEV_PAIRS.add(dev_pair)
         remove_directory_tree(dest, ignore_errors=True)
         return False
     sanitize_cow_worktree_tree(src, dest)
@@ -1167,11 +1233,12 @@ def clone_cow_directory(src: Path, dest: Path) -> bool:
 
 def has_nested_git_marker(root: Path) -> bool:
     """Return True if `root` has any `.git` entry below its top-level directory."""
+    skip_dirs = IGNORED_OVERLAY_PARTS | FINGERPRINT_SKIPPED_DIRS
     with suppress(OSError):
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             if Path(dirpath) != root and (".git" in dirnames or ".git" in filenames):
                 return True
-            dirnames[:] = [d for d in dirnames if d not in IGNORED_OVERLAY_PARTS]
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
     return False
 
 

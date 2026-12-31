@@ -381,11 +381,7 @@ class ExplorerAgent(BaseAgent):
             )
         landmarks_count: int | None = None
         if discovered_landmarks is not None or superseded_landmark_labels or no_external_benchmarks:
-            seed_landmarks = (
-                discovered_landmarks
-                if discovered_landmarks is not None
-                else list(read_reference_landmarks(self.workflow.session_directory))
-            )
+            seed_landmarks = discovered_landmarks if discovered_landmarks is not None else ()
             _, landmarks_count = persist_discovered_reference_landmarks(
                 self.workflow.session_directory,
                 seed_landmarks,
@@ -619,6 +615,7 @@ class ExplorerAgent(BaseAgent):
         knowledge_refs: list[str] | None = None,
         experiment_spec: str | None = None,
         supersede_queued_ids: list[str] | None = None,
+        queue_experiment: bool = False,
     ) -> dict[str, object]:
         """Commit direction on `#N` (`selecting` -> `exploring`) and enter `WORK`."""
         self.require_tool_submission("submit_exploration_item")
@@ -814,6 +811,32 @@ class ExplorerAgent(BaseAgent):
         slot.active_item_id = eid
         slot.suggested_direction = None
         slot.feedback = None
+        if (
+            queue_experiment
+            and self.workflow.has_team_experimenter()
+            and ((sub.experiment_spec or "").strip() or sub.target_metrics)
+        ):
+            fp = (
+                compute_workspace_fingerprint(target_ws)
+                if target_ws.is_dir()
+                else None
+            )
+            self.workflow.exploration_pool.update(
+                eid,
+                status="queued_for_experiment",
+                submitted_workspace_fingerprint=fp,
+            )
+            self.workflow.experiments.enqueue_experiment(eid, evaluation_mode="full")
+            slot.experiment_return_step = ExplorerStep.WORK
+            self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
+            self.workflow.explorers.wake_all()
+            return {
+                "exploration_id": eid,
+                "provisioned_from_parent_id": chosen_parent,
+                "code_workspace_path": str(target_ws),
+                "queued_for_experiment": True,
+                "next_step": str(ExplorerStep.AWAIT_EXPERIMENT),
+            }
         self.step_next_state = ExplorerStep.WORK
         self.workflow.explorers.wake_all()
         return {
@@ -1531,15 +1554,16 @@ class ExperimenterAgent(BaseAgent):
         self,
         result: ExperimentResultRecord | None = None,
         results: list[ExperimentResultRecord] | None = None,
+        *,
+        keep_queued: bool = False,
     ) -> dict[str, object]:
-        """Submit one or a batch of pure objective `ExperimentResultRecord` entries and wake Explorers immediately.
+        """Submit one or a batch of pure objective `ExperimentResultRecord` entries.
 
-        Pass either `result={...}` for a single candidate or `results=[{...}, ...]` for a batch.
-        Keep each `summary` to one short factual sentence (longer logs or breakdowns belong in
-        `artifacts`).
-        Use `label` to distinguish protocol slices or faster harnesses (re-running `#0` under the
-        same `label` when needed for fair comparison). Never decides promotion; every submitted
-        candidate wakes its Explorer immediately.
+        Pass `result={...}` for a single candidate or `results=[{...}, ...]` for a batch.
+        Set `keep_queued=True` when reporting an intermediate fast-screen / stage result and
+        immediately continuing a follow-up full evaluation on the same checkout without waking
+        or bouncing back to the Explorer. Default `keep_queued=False` settles the queue entry
+        and wakes the Explorer immediately.
         """
         self.require_tool_submission("submit_result", allow_multiple=True)
         batch: list[ExperimentResultRecord] = []
@@ -1559,12 +1583,13 @@ class ExperimenterAgent(BaseAgent):
                     entry,
                     experimenter_name=self.agent_name,
                     experimenter_model=self.agent_runtime.agent_config.model,
+                    keep_queued=keep_queued,
                 )
             except DOMAIN_TOOL_ERRORS as error:
                 raise ToolError(str(error)) from error
             settled.append(outcome)
         self.made_progress_in_turn = True
-        return {"submitted": len(settled), "results": settled}
+        return {"submitted": len(settled), "keep_queued": keep_queued, "results": settled}
 
     async def schedule_checkin(
         self,

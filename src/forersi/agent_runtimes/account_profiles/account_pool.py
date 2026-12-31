@@ -110,40 +110,6 @@ _SPEC_HARNESS_ALIASES = {
 _POST_IGNITION_GRACE_SECONDS = 30.0
 _EDF_DEADLINE_WAVE_SECONDS = 6 * 3600.0
 _EDF_SOFT_CONCURRENCY_CAP = 20.0
-_SHORT_PRESSURE_THRESHOLD = 0.35
-_PREEMPT_SHORT_HYSTERESIS_FLOOR = 0.45
-_PREEMPT_SHORT_RELIEF_DELTA = 0.30
-
-
-_FALLBACK_SHORT_TO_LONG_CAPACITY_RATIO = 0.25
-
-
-def _is_weekly_capped(item: ProfileRunwayAssessment) -> bool:
-    """Return True when remaining 5h headroom covers 100% of remaining weekly quota or outlives it."""
-    if item.short_remaining_fraction is None or item.long_remaining_fraction is None:
-        return False
-    if (
-        item.short_resets_at is not None
-        and item.long_resets_at is not None
-        and item.short_resets_at >= item.long_resets_at
-    ):
-        return True
-    policy = quota_window_policy_for_harness(item.profile.harness)
-    if policy.short_to_long_capacity_ratio is not None:
-        return item.required_short_resets == 0
-    return (
-        item.short_remaining_fraction * _FALLBACK_SHORT_TO_LONG_CAPACITY_RATIO
-        >= item.long_remaining_fraction
-    )
-
-
-def _is_short_window_pressured(item: ProfileRunwayAssessment) -> bool:
-    """Return True only when a low 5h window (<35%) risks lockout before weekly quota finishes."""
-    return (
-        item.short_remaining_fraction is not None
-        and item.short_remaining_fraction < _SHORT_PRESSURE_THRESHOLD
-        and not _is_weekly_capped(item)
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,7 +453,7 @@ def _rank_candidates(
     home: Path | None,
     now: float,
 ) -> list[ProfileRunwayAssessment]:
-    """Waterfall drain: healthy 5h headroom first, then earliest `min(weekly_reset_at, membership_expires_at)` 6h wave, balancing same-wave weighted load, non-desktop first."""
+    """Waterfall drain: burn each earliest `min(weekly_reset_at, membership_expires_at)` 6h wave until depleted, balancing same-wave weighted load under the per-account soft cap."""
     desktop_identity = (
         _desktop_agy_identity_fingerprint(home=home) if normalized == "antigravity" else ("", "")
     )
@@ -513,31 +479,25 @@ def _rank_candidates(
     count = max(1, len(assessed))
     order_index = {item.profile.profile_id: index for index, item in enumerate(assessed)}
 
-    def low_short_bucket(item: ProfileRunwayAssessment) -> int:
-        return 1 if _is_short_window_pressured(item) else 0
-
     def concurrency_tier(item: ProfileRunwayAssessment) -> int:
         return int(max(0.0, item.active_seat_count) // _EDF_SOFT_CONCURRENCY_CAP)
 
-    # Anchor 6h wave 0 per (desktop, 5h-pressure, concurrency-tier) bucket so pressured or saturated
-    # earlier-deadline accounts never shift wave boundaries for healthy spillover accounts.
-    earliest_by_bucket: dict[tuple[bool, int, int], float] = {}
+    # Anchor 6h wave 0 per concurrency tier so saturated earlier-deadline accounts never shift
+    # wave boundaries for under-cap spillover accounts.
+    earliest_by_tier: dict[int, float] = {}
     for item in assessed:
         if item.effective_deadline_at is not None:
-            bucket = (item.is_desktop_active, low_short_bucket(item), concurrency_tier(item))
-            previous = earliest_by_bucket.get(bucket)
+            tier = concurrency_tier(item)
+            previous = earliest_by_tier.get(tier)
             if previous is None or item.effective_deadline_at < previous:
-                earliest_by_bucket[bucket] = item.effective_deadline_at
+                earliest_by_tier[tier] = item.effective_deadline_at
 
     def sort_key(item: ProfileRunwayAssessment) -> tuple[object, ...]:
-        low_short_pressure = low_short_bucket(item)
         tier = concurrency_tier(item)
         deadline = (
             item.effective_deadline_at if item.effective_deadline_at is not None else float("inf")
         )
-        earliest_deadline = earliest_by_bucket.get(
-            (item.is_desktop_active, low_short_pressure, tier)
-        )
+        earliest_deadline = earliest_by_tier.get(tier)
         deadline_wave: float = (
             float(int(max(0.0, deadline - earliest_deadline) // _EDF_DEADLINE_WAVE_SECONDS))
             if (math.isfinite(deadline) and earliest_deadline is not None)
@@ -546,10 +506,9 @@ def _rank_candidates(
         return (
             item.pi_tier,
             0 if (item.needs_long_ignition or item.needs_urgent_short_ignition) else 1,
-            1 if item.is_desktop_active else 0,
-            low_short_pressure,
             tier,
             deadline_wave,
+            1 if item.is_desktop_active else 0,
             round(item.active_seat_count, 4),
             deadline,
             -(item.long_remaining_fraction or item.short_remaining_fraction or 0.0),
@@ -564,52 +523,27 @@ def _should_preempt_warm_lease(
     current: ProfileRunwayAssessment,
     best: ProfileRunwayAssessment,
 ) -> bool:
-    """Yield a warm lease at turn end for 5h pressure spillover, per-account concurrency overload, a >=6h earlier unsaturated wave, or >=2-seat skew inside the same 6h wave."""
+    """Yield a warm lease at turn end for per-account concurrency overload, a >=6h earlier unsaturated wave, or >=2-seat skew inside the same 6h wave."""
     if best.profile.profile_id == current.profile.profile_id:
         return False
     if best.pi_tier > current.pi_tier:
         return False
-    if best.is_desktop_active and not current.is_desktop_active:
-        return False
-    current_short = current.short_remaining_fraction
-    best_short = best.short_remaining_fraction
-    current_low_short = _is_short_window_pressured(current)
-    best_low_short = _is_short_window_pressured(best)
-    best_healthy_for_preempt = (
-        best_short is None
-        or best_short >= _PREEMPT_SHORT_HYSTERESIS_FLOOR
-        or _is_weekly_capped(best)
-    )
-    if best_low_short and not current_low_short:
-        return False
-    # Spill warm seats off a 5h-pressured account (<35% and weekly > 5h) onto a healthy account
-    # (>=45% with >=30% headroom) even across later deadline waves to avoid 5h cooldown lockout.
-    if (
-        current_low_short
-        and current_short is not None
-        and best_short is not None
-        and best_short >= _PREEMPT_SHORT_HYSTERESIS_FLOOR
-        and (best_short - current_short) >= _PREEMPT_SHORT_RELIEF_DELTA
-    ):
-        return True
     # Spill warm seats off a concurrency-saturated account (>=20 other weighted seats, i.e. >=21
-    # including self) onto a healthy under-cap account (<20 weighted seats); moving yields >=2-seat
+    # including self) onto an under-cap account (<20 weighted seats); moving yields >=2-seat
     # skew relief and lands the target at <=20 so it advances to tier 1 with zero ping-pong.
     if (
         current.active_seat_count >= _EDF_SOFT_CONCURRENCY_CAP
         and best.active_seat_count < _EDF_SOFT_CONCURRENCY_CAP
-        and not best_low_short
-        and best_healthy_for_preempt
     ):
         return True
     if current.effective_deadline_at is None or best.effective_deadline_at is None:
         return False
     delta_deadline = current.effective_deadline_at - best.effective_deadline_at
     if delta_deadline >= _EDF_DEADLINE_WAVE_SECONDS:
-        return best.active_seat_count < _EDF_SOFT_CONCURRENCY_CAP and best_healthy_for_preempt
+        return best.active_seat_count < _EDF_SOFT_CONCURRENCY_CAP
     if delta_deadline <= -_EDF_DEADLINE_WAVE_SECONDS:
         return False
-    if not (current_low_short and best_low_short) and not best_healthy_for_preempt:
+    if best.is_desktop_active and not current.is_desktop_active:
         return False
     # Both counts are computed with `exclude_seat=base_full`, so `>= 1.0` equals a real >=2-seat skew.
     return (current.active_seat_count - best.active_seat_count) >= 1.0
@@ -691,8 +625,7 @@ def _desired_seat_profile(
         return (None, None, False)
 
     # Preserve prompt cache on an active healthy lease unless a clean conversation boundary,
-    # 5h pressure spillover, a >=6h earlier healthy deadline wave, or same-wave load skew
-    # warrants yielding.
+    # concurrency cap overflow, a >=6h earlier deadline wave, or same-wave load skew warrants yielding.
     if (
         not allow_switch
         and lease is not None

@@ -140,9 +140,15 @@ class ExplorerPoolDriver:
             while True:
                 if wf.should_stop_execution() or slot not in self.slots:
                     return False
-                limit = max(
+                base_limit = max(
                     1,
                     wf.effective_exploration_policy().max_concurrent_direction_selections,
+                )
+                # Gently scale the default 2-slot cap with team size (3 on 12 seats) while respecting explicit overrides.
+                limit = (
+                    max(base_limit, (wf.authorized_explorer_slots() + 3) // 4)
+                    if base_limit == 2
+                    else base_limit
                 )
                 if self._direction_selection_inflight < limit:
                     self._direction_selection_inflight += 1
@@ -502,6 +508,10 @@ class ExplorerPoolDriver:
             if concise:
                 meta["name"] = concise[:72].rstrip(" ,;:-") if len(concise) > 72 else concise
 
+        live_status = pool.get(eid).status
+        if live_status in ("retired", "rejected") and (is_mature or is_reference):
+            is_mature, is_reference, is_ret, settled = False, False, True, True
+            raw_out = live_status
         if is_mature:
             pool.update(eid, {**meta, "status": "mature"})
             wf.checkpoint.baseline_settled = wf.checkpoint.baseline_settled or is_base
@@ -519,13 +529,6 @@ class ExplorerPoolDriver:
             meta["status"] = "retired"
             meta["branch_stop_reason"] = verdict.reason.strip()
             pool.update(eid, meta)
-            await asyncio.to_thread(
-                _reclaim.reclaim_retired_workspaces,
-                pool,
-                wf.workspaces_directory,
-                protected_parent_ids=wf.live_protected_workspace_ids(),
-                shared_cache=wf.shared_cache,
-            )
         else:
             revise_updates: dict[str, Any] = {
                 **meta,

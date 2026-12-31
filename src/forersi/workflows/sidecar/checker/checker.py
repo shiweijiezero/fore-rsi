@@ -543,7 +543,8 @@ class CheckerAgent(BaseAgent):
             checker_results = item.results_for_viewer("checker")
             experiment_result_lines: list[str] = []
             for rec in checker_results:
-                parts: list[str] = [f"`[{rec.label}]`"]
+                label_tag = f"{rec.label} | early_stopped" if rec.early_stopped else rec.label
+                parts: list[str] = [f"`[{label_tag}]`"]
                 if rec.metrics:
                     parts.append(
                         "metrics: " + ", ".join(f"{k}={v:g}" for k, v in rec.metrics.items())
@@ -775,7 +776,8 @@ class CheckerAgent(BaseAgent):
                 and active_req.conclusion_validator is not None
             ):
                 try:
-                    active_req.conclusion_validator(
+                    await asyncio.to_thread(
+                        active_req.conclusion_validator,
                         item,
                         verdict.outcome,
                         verdict.reason,

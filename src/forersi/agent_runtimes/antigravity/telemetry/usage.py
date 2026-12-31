@@ -471,14 +471,14 @@ def find_agy_transcript(
     now_mono = time.monotonic()
     with JSONL_CACHE_LOCK:
         cached = _AGY_TRANSCRIPT_PATH_CACHE.get(cache_key)
-        if cached is not None and (now_mono - cached[0]) < 10.0 and cached[1].is_file():
+        if cached is not None and (now_mono - cached[0]) < 120.0 and cached[1].is_file():
             _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(cache_key)
             return cached[1]
         if member_stem is None and resolved_agy is not None:
             stem_less = _AGY_TRANSCRIPT_PATH_CACHE.get((resolved_agy, None, conversation_id))
             if (
                 stem_less is not None
-                and (now_mono - stem_less[0]) < 10.0
+                and (now_mono - stem_less[0]) < 120.0
                 and stem_less[1].is_file()
             ):
                 return stem_less[1]

@@ -1321,6 +1321,7 @@ class BaseWorkflow(ABC):
         usage: SessionUsageSummary | None = None,
         knowledge_store: KnowledgeStore | None = None,
         write_brief: bool = True,
+        is_live_refresh: bool = False,
     ) -> None:
         """Render `<session>/report.md` (and optional `exploration_map.md`) via the default report publisher."""
         from forersi.reporting.task_report import write_task_report
@@ -1332,6 +1333,7 @@ class BaseWorkflow(ABC):
             usage=usage,
             knowledge_store=knowledge_store,
             write_brief=write_brief,
+            is_live_refresh=is_live_refresh,
         )
 
     @classmethod
@@ -2664,11 +2666,12 @@ class BaseWorkflow(ABC):
             or has_flagged_reload
             or has_subworkflow_in_mem_work
         )
+        now_mono = time.monotonic()
+        min_gap = 2.0 if needs_immediate_reconcile else 5.0
+        if (now_mono - self._last_quota_reconcile_mono) < min_gap:
+            return False
+        self._last_quota_reconcile_mono = now_mono
         if not needs_immediate_reconcile:
-            now_mono = time.monotonic()
-            if (now_mono - self._last_quota_reconcile_mono) < 5.0:
-                return False
-            self._last_quota_reconcile_mono = now_mono
             from forersi.agent_runtimes.account_profiles import session_oauth_state_signature
 
             oauth_sig = await asyncio.to_thread(
@@ -2754,14 +2757,18 @@ class BaseWorkflow(ABC):
             return
         self.pending_usage_summary = summary
         now = time.monotonic()
-        if (now - self.last_usage_written_at) < 0.15:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            if loop is not None:
-                if self.pending_usage_handle is None:
-                    self.pending_usage_handle = loop.call_later(0.15, self.flush_pending_usage)
+        if (now - self.last_usage_written_at) < 2.0:
+            loop = getattr(self, "_event_loop", None)
+            if loop is None:
+                with suppress(RuntimeError):
+                    loop = asyncio.get_running_loop()
+            if loop is not None and not loop.is_closed():
+                def _schedule() -> None:
+                    if self.pending_usage_handle is None:
+                        self.pending_usage_handle = loop.call_later(2.0, self.flush_pending_usage)
+
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_schedule)
                 return
         self.flush_pending_usage()
 
@@ -2872,6 +2879,9 @@ class BaseWorkflow(ABC):
     def refresh_from_subworkflow_usage(self) -> None:
         """Fold live nested subworkflow usage deltas into this parent session's summary and budgets."""
         if self.storage_abandoned:
+            return
+        now_mono = time.monotonic()
+        if not self.shutting_down and (now_mono - self.last_usage_written_at) < 5.0:
             return
         with suppress(OSError, ValueError):
             self.ensure_node_usage_loaded()
