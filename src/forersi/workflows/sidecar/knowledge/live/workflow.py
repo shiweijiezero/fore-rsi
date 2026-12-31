@@ -35,7 +35,10 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import compute_proportional_pacing
-from forersi.workflow_runtimes.monitoring.session_snapshot import read_pool_items_safe
+from forersi.workflow_runtimes.monitoring.session_snapshot import (
+    read_pool_items_safe,
+    summarize_external_landmarks,
+)
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -51,6 +54,7 @@ from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
 __all__ = [
     "DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS",
     "DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS",
+    "DEFAULT_TEAM_MESSAGE_DEBOUNCE_SECONDS",
     "MIN_RETIRED_ONLY_BATCH_SIZE",
     "STAGNATION_RETIREMENT_STREAK_THRESHOLD",
     "LiveWakeEvaluation",
@@ -69,6 +73,7 @@ __all__ = [
 
 DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS = 900.0
 DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS = 1800.0
+DEFAULT_TEAM_MESSAGE_DEBOUNCE_SECONDS = 120.0
 MIN_RETIRED_ONLY_BATCH_SIZE = 6
 STAGNATION_RETIREMENT_STREAK_THRESHOLD = 4
 _POSITIVE_SETTLED_STATUSES = ("mature", "reference")
@@ -436,6 +441,34 @@ class SidecarKnowledgeLiveWorkflow(
             self.save_checkpoint()
         return True
 
+    def classify_pending_live_messages(
+        self,
+        *,
+        debounce_seconds: float = DEFAULT_TEAM_MESSAGE_DEBOUNCE_SECONDS,
+        now: float | None = None,
+    ) -> tuple[bool, float | None]:
+        """Return `(message_ready, wait_interval_seconds)` coalescing rapid routine teammate replies.
+
+        Watchdog/Coordinator steers, explicit focus notes, and messages arriving after
+        `debounce_seconds` of quiet wake immediately. Routine teammate messages arriving right
+        after a turn wait up to `debounce_seconds` so bursts of replies coalesce into one turn.
+        """
+        has_urgent = bool(
+            self.checkpoint.pending_feedback or self.checkpoint.pending_focuses
+        ) or any(
+            reason != "team_message_received" for reason in self.checkpoint.pending_wake_reasons
+        )
+        if has_urgent:
+            return True, None
+        if not self.has_pending_lead_wakeup():
+            return False, None
+        if self.checkpoint.last_turn_epoch <= 0.0 or debounce_seconds <= 0.0:
+            return True, None
+        current_epoch = time.time() if now is None else now
+        if (current_epoch - self.checkpoint.last_turn_epoch) >= debounce_seconds:
+            return True, None
+        return False, float(debounce_seconds)
+
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Serve attached parent wakes, or monitor a `--reference` session standalone."""
         self.active_workspace_id = workspace_id
@@ -491,7 +524,11 @@ class SidecarKnowledgeLiveWorkflow(
                 allow_proactive_scouting=eff_proactive,
             )
             baseline_settled = has_settled_baseline(items)
-            has_message = self.has_pending_lead_wakeup() or bool(self.checkpoint.pending_focuses)
+            has_message, _ = self.classify_pending_live_messages(
+                debounce_seconds=min(DEFAULT_TEAM_MESSAGE_DEBOUNCE_SECONDS, eff_interval)
+                if target_live
+                else 0.0,
+            )
             opening_due = not self.checkpoint.opening_pioneer_done and (
                 baseline_settled or not target_live
             )
@@ -581,6 +618,10 @@ class SidecarKnowledgeLiveWorkflow(
             collect_primary_node_coordinates,
             target_session,
         )
+        external_landmark_lines, has_unbeaten_external_landmarks = await asyncio.to_thread(
+            summarize_external_landmarks,
+            target_session,
+        )
         teammates = self.active_teammate_names()
         clean_focuses = [foc for raw in focuses if (foc := normalize_focus_note(raw))]
 
@@ -616,6 +657,8 @@ class SidecarKnowledgeLiveWorkflow(
                 "transcripts_dir": (target_session / "runtime" / "harnesses").resolve(),
                 "primary_node_lines": primary_lines,
                 "record_claim_lines": record_lines,
+                "external_landmark_lines": list(external_landmark_lines),
+                "has_unbeaten_external_landmarks": has_unbeaten_external_landmarks,
                 "active_teammates": teammates,
                 "target_profile_exists": resolve_session_brief_path(
                     target_session, TARGET_PROFILE_FILENAME
