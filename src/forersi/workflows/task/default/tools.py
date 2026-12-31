@@ -541,6 +541,22 @@ class ExplorerAgent(BaseAgent):
             if eid in parents:
                 raise ToolError(f"Exploration `#{eid}` cannot list itself as a parent.")
 
+        old_parents = {
+            p.strip().lstrip("#") for p in item.parent_exploration_ids if p and p.strip()
+        }
+        new_parents = set(parents)
+        if (
+            item.direction_committed
+            and old_parents
+            and not (old_parents & new_parents)
+            and (name is None or description is None)
+        ):
+            raise ToolError(
+                f"Pivoting committed node `#{eid}` from parents {sorted(old_parents)} to "
+                f"disjoint parents {parents} requires passing both updated `name` and "
+                "`description` so `exploration_map.md` never retains stale lineage titles."
+            )
+
         updates: dict[str, Any] = {
             "parent_exploration_ids": parents,
             "provisioned_from_parent_id": chosen_primary,
@@ -588,6 +604,11 @@ class ExplorerAgent(BaseAgent):
             "parent_exploration_ids": list(updated.parent_exploration_ids),
             "provisioned_from_parent_id": updated.provisioned_from_parent_id,
             "code_workspace_path": updated.code_workspace_path,
+            "metadata_only": True,
+            "note": (
+                "Metadata updated only; workspace files were not modified. Re-run "
+                "`submit_experiment` after updating workspace code."
+            ),
         }
 
     async def submit_exploration_item(

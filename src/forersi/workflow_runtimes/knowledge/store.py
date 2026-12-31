@@ -151,8 +151,9 @@ _INLINE_REL_LINK_RE = re.compile(
 )
 _PUBLIC_LOCAL_PATH_LEAK_RE = re.compile(
     r"(?:"
-    r"(?<![A-Za-z0-9_])(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|/private/var/folders/|/var/folders/|/export/[A-Za-z0-9._-]+/)"
+    r"(?<![A-Za-z0-9_])(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|/private/var/folders/|/var/folders/|/export/[A-Za-z0-9._-]+/|/mnt/[A-Za-z0-9._-]+/|/data/[A-Za-z0-9._-]+/|/opt/[A-Za-z0-9._-]+/|/scratch/[A-Za-z0-9._-]+/)"
     r"|(?<![A-Za-z0-9_:])[A-Za-z]:(?:\\|/)(?!/)[A-Za-z0-9._-]+(?:\\|/)"
+    r"|(?<![A-Za-z0-9_.-])outputs/[A-Za-z0-9._-]+/"
     r"|(?<![A-Za-z0-9_.-])local/(?:knowledge|skills)/[a-z0-9_-]+/"
     r"|(?<![A-Za-z0-9_.-])cache/(?:repos|literature)/[A-Za-z0-9._-]+"
     r")"

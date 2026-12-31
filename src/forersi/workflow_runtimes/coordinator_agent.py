@@ -335,7 +335,14 @@ class BaseCoordinatorAgent(BaseAgent):
         cleaned_summary, cleaned_directions = self._prepare_coordinator_settlement(
             "complete_closeout_verification", summary, followup_directions
         )
-        for raw_path in (p.strip() for p in (inspected_primary_paths or ()) if p and p.strip()):
+        cleaned_paths = [p.strip() for p in (inspected_primary_paths or ()) if p and p.strip()]
+        if approved and not cleaned_paths:
+            raise ToolError(
+                "`complete_closeout_verification(approved=True)` requires at least one non-empty "
+                "`inspected_primary_paths` entry naming the primary deliverables or artifacts "
+                "verified on disk."
+            )
+        for raw_path in cleaned_paths:
             resolved = safe_expanduser(raw_path)
             if not resolved.is_absolute():
                 resolved = (self.workflow.session_directory / resolved).resolve()

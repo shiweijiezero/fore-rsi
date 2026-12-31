@@ -975,7 +975,13 @@ class ExperimenterDriver:
                 label_lower.startswith(prefix) for prefix in _DIAGNOSTIC_LABEL_PREFIXES
             )
             metric_status: Literal["valid", "reference"] = (
-                "valid" if (all_checks_ok and not is_diagnostic_label) else "reference"
+                "valid"
+                if (
+                    all_checks_ok
+                    and not is_diagnostic_label
+                    and not normalized_record.early_stopped
+                )
+                else "reference"
             )
             for name, val in normalized_record.metrics.items():
                 meta_hit = cond_meta.get((label_lower, name)) or name_meta.get(name)

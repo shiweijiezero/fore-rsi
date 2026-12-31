@@ -15,6 +15,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from statistics import median
 from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
@@ -1094,6 +1095,44 @@ def _build_candidate_structural_ledger(
     ]
     if retry_parts:
         ledger.append("Same-label retry stats: " + "; ".join(retry_parts[:6]))
+
+    # 4. Settled sibling distribution under the candidate's evaluated label(s)
+    cand_label_metrics: list[tuple[str, str]] = list(
+        dict.fromkeys(
+            (rec.label.strip(), mk)
+            for rec in checker_results
+            if rec.label.strip()
+            for mk in rec.metrics
+        )
+    )
+    if cand_label_metrics:
+        sibling_vals: dict[tuple[str, str], list[float]] = {}
+        wanted_lower = {(lbl.lower(), mk): (lbl, mk) for lbl, mk in cand_label_metrics}
+        for other in pool.list(viewer="checker"):
+            if other.exploration_id == item.exploration_id or other.status not in (
+                "mature",
+                "reference",
+                "retired",
+            ):
+                continue
+            latest_by_label: dict[str, dict[str, float]] = {}
+            for orec in other.results_for_viewer("checker"):
+                olbl = orec.label.strip().lower()
+                if not olbl or orec.early_stopped or (orec.checks and not all(orec.checks.values())):
+                    continue
+                latest_by_label[olbl] = {mk: float(mv) for mk, mv in orec.metrics.items()}
+            for olbl, metrics_map in latest_by_label.items():
+                for mk, mv in metrics_map.items():
+                    if (canon := wanted_lower.get((olbl, mk))) is not None:
+                        sibling_vals.setdefault(canon, []).append(mv)
+        sib_parts = [
+            f"`[{lbl}]` {mk} (n={len(vals)}, min={min(vals):g}, "
+            f"median={median(vals):g}, max={max(vals):g})"
+            for (lbl, mk) in cand_label_metrics
+            if len(vals := sibling_vals.get((lbl, mk), [])) >= 2
+        ]
+        if sib_parts:
+            ledger.append("Settled sibling distribution: " + "; ".join(sib_parts[:6]))
 
     return ledger
 
