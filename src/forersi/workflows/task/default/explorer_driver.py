@@ -785,7 +785,7 @@ class ExplorerPoolDriver:
         agent.dispatched_step_turns += 1
         reanchor = [
             wf.operator_intent_path,
-            *resolve_principle_paths(("eval", "oversight", "code_style")),
+            *resolve_principle_paths(("eval", "oversight", "code_style", "ui_copy")),
         ]
         if wf.reference_landmarks_path.is_file():
             reanchor.insert(1, wf.reference_landmarks_path)
@@ -1216,7 +1216,12 @@ class ExplorerPoolDriver:
             slot.preferred_settings = active[1] if active else fallback
             slot.preferred_profile = (agent.specialty, cfg.skills, cfg.knowledge)
             pending_acct = agent.needs_boundary_seat_account_switch()
-            successor = await self._handoff_slot_seat(slot, agent, reason=reason, planned=True)
+            doc = await asyncio.to_thread(
+                _br.build_default_boundary_briefing, agent, kind="boundary"
+            )
+            successor = await self._handoff_slot_seat(
+                slot, agent, reason=reason, briefing=doc, planned=True
+            )
             if pending_acct:
                 from forersi.agent_runtimes.account_profiles import bind_member_session_oauth_lease
 

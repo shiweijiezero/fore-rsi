@@ -1770,7 +1770,7 @@ class ExperimenterDriver:
         agent.dispatched_step_turns += 1
         reanchor = [
             wf.operator_intent_path,
-            *resolve_principle_paths(("eval", "oversight", "code_style")),
+            *resolve_principle_paths(("eval", "oversight", "code_style", "ui_copy")),
         ]
         if wf.reference_landmarks_path.is_file():
             reanchor.insert(1, wf.reference_landmarks_path)
@@ -1795,7 +1795,7 @@ class ExperimenterDriver:
             compaction_events=agent.observed_compaction_events,
             compaction_reanchor_due=reanchor_due,
             active_workspace=wdir,
-            default_topics=("eval", "oversight", "code_style"),
+            default_topics=("eval", "oversight", "code_style", "ui_copy"),
         )
 
     async def _sleep_until_wake(self, worker_index: int, *, timeout: float | None) -> None:

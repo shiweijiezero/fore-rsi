@@ -143,12 +143,15 @@ class PublicationVerdict(BaseModel):
     )
     outcome: CheckerOutcome = Field(
         description=(
-            "3-tier settlement or revision outcome: `'mature'` (verified trunk win, #0 baseline, "
-            "or trunk-ready speedup/foundation), `'reference'` (preserved settled reference anchor "
-            "with workspace intact: verified reusable kernel/verifier/profiler, clean orthogonal "
-            "sub-module win, or high-value profiling/disproof findings), `'retire'` (confirmed "
-            "failed/broken/dead-end branch whose workspace is reclaimed), or `'revise'` (send back "
-            "to fix defects, strip noisy patches around a salvageable asset, or push further)."
+            "4-tier settlement or revision outcome: `'mature'` (verified trunk win, #0 baseline, "
+            "parity-checked trunk cleanup/refactor, or trunk-ready speedup/foundation), "
+            "`'reference'` (preserved settled reference anchor with workspace intact: verified "
+            "constructive reusable kernel/verifier/profiler, `fix bug` repair, clean orthogonal "
+            "sub-module win, or runnable Gen-1 paradigm foundation — never pure negative-result "
+            "disproof shells), `'retire'` (confirmed failed/broken/dead-end, cosmetic churn, or "
+            "disproof-only branch whose workspace is reclaimed), or `'revise'` (send back to fix "
+            "defects, clean messy wins, strip noisy patches around a salvageable asset, or push "
+            "further)."
         ),
     )
     feedback: RequiredText = Field(
