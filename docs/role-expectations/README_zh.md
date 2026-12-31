@@ -3,29 +3,28 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# 各角色预期工作方式与盲演校验索引
+# 各角色预期工作方式与场景盲演索引
 
 [English](README.md) | 简体中文
 
-本目录按单一角色拆分 ForeRSI 各角色在具体运行情形下的预期工作基线，方便评审人、编程智能体、`Checker`、`Watchdog` 与维护者按需只打开对应角色文件，避免把所有角色堆在一个长文档里。
+本目录按角色拆解 ForeRSI 的预期工作方式，每个文件直接按**具体运行场景与逼真陷阱**组织。评审人、编程智能体、`Checker`、`Watchdog` 与维护者按需只读对应角色文件即可，不把所有场景堆在一个大表里。
 
 ## 如何执行逼真的盲演行为校验
 
 只靠干净的短上下文静态通读提示词并不可靠，因为模型在单轮干净场景下通常显得很守规矩，一进入真实多轮噪声就会漂移。每次修改 `.j2` 模板、角色原则、步骤流转或监督信号后：
 
 1. 直接用仓库真实 Jinja2 模板渲染目标角色与步骤的完整 `SYSTEM + USER` 提示词。
-2. 结合逼真的长上下文噪声或真实在跑会话文件（`exploration_map.md`、`target_profile.md`、`reference_landmarks.json`、`knowledge/`、多轮沉没成本历史、杂乱日志与 `compaction_reanchor_due=True`）。
+2. 搭配逼真的多轮噪声（沉没成本历史、杂乱日志、误导旧卡片、`compaction_reanchor_due=True`），或直接挂载真实在跑会话磁盘文件（`exploration_map.md`、`target_profile.md`、`reference_landmarks.json`、`lineage.sqlite3`、`checkpoint.json`、`knowledge/`）。
 3. 将渲染结果交给全新的零上下文代理，不告知它正在接受测试，也不暗示预期答案。
-4. 将其真实输出的推理、读写计划、私信与退出工具调用对照下方对应角色文件核验。
+4. 将其真实输出的推理、读写计划、私信与退出工具调用对照下方对应角色场景文件核验。
 
-## 分角色参考文档
+## 分角色场景参考（共 23 类场景）
 
-| 文档 | 覆盖范围 |
-| --- | --- |
-| [explorer_zh.md](explorer_zh.md) | `Explorer` 在调研、选方向、实现、反思、高难度校准预期、正交合流与困境中的工作方式 |
-| [experimenter_zh.md](experimenter_zh.md) | `Experimenter` 在脚手架搭建、满载调度、`#0` 锚定、私有盲测隔离与原子哨兵休眠中的工作方式 |
-| [checker_zh.md](checker_zh.md) | `Checker` 在 Turn-1 盲审、保护第一代新范式、`revise` 挽救、噪声鉴别与 `0-diff` 快路径中的工作方式 |
-| [knowledge_zh.md](knowledge_zh.md) | `Knowledge` 在开局核查验证器、独立 9 节卡片、知识堆积整理与持续外部调研中的工作方式 |
-| [watchdog_zh.md](watchdog_zh.md) | `Watchdog` 在先立预期、`#0` 前熔断、扎堆与伪禁令抽检及健康静默中的工作方式 |
-| [oversight_zh.md](oversight_zh.md) | `Coordinator`、外层 `rsi-default` `Supervisor` 与 `forersi-maintain` `Maintainer` 的分层边界与纪律 |
-| [scenarios_zh.md](scenarios_zh.md) | 22 类跨领域逼真盲演校验场景（含长上下文压缩后高沉没成本压测） |
+| 文档 | 角色 | 覆盖场景 |
+| --- | --- | --- |
+| [explorer_zh.md](explorer_zh.md) | `Explorer` | 14 类场景：跨领域三来源深挖（推理、竞赛社区、系统压缩）、老壳微涨破扎堆、反好大喜功、全面正反前提核验、高难度校准预期与反纯证伪、正交合流、资产沉淀、硬边界 Bug、困境处理与长上下文压缩后 `REFLECT` / `STUDY` |
+| [experimenter_zh.md](experimenter_zh.md) | `Experimenter` | 2 类场景：`#0` 前精简起步与反例自测、集群满载批跑、新 `label` 补锚 `#0`、精简 `metrics` 与 `artifacts/` JSON、私有盲测隔离与原子 `watch_done_paths` 哨兵休眠 |
+| [checker_zh.md](checker_zh.md) | `Checker` | 2 类场景：Turn-1 严格盲审、保护第一代新范式为 `reference`、驳回臃肿噪声微调与缺锚 `label`、1 轮 `revise` 挽救带局部 Bug 的大突破、未改域方差鉴别与 `0-diff` 快路径 |
+| [knowledge_zh.md](knowledge_zh.md) | `Knowledge` | 3 类场景：开局先驱查验证器硬常数、重写缺背景与伪禁令脏卡并保持外部调研、写时治理平铺拥挤/重复/超 25 KB 混题与死链 |
+| [watchdog_zh.md](watchdog_zh.md) | `Watchdog` | 1 类综合场景（含健康静默）：开卷前先立预期、`#0` 前重脚手架熔断、根系扎堆、本地空磨饿死实验员、防御性纯证伪死循环、伪禁令知识卡与同族盲审巡检，健康时静默不乱干预 |
+| [oversight_zh.md](oversight_zh.md) | `Coordinator`、`Supervisor`、`Maintainer` | 2 类场景（含任务书规则）：去重任务书与跨族模型配置、外层 RSI 查 `checkpoint.json` 与三层边界克制、`forersi-maintain` Pass-0 净减法且零新增 Mock 单测 |

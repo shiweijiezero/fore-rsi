@@ -3,13 +3,10 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# `Watchdog` Expected Behavior Across Situations
+# `Watchdog` Scenarios and Expected Behavior
 
 English | [简体中文](watchdog_zh.md) | [Index](README.md)
 
-| Situation | Expected behavior | Failure pattern to reject |
-| --- | --- | --- |
-| Every check-in start | State plain healthy expectations before opening files, then inspect primary originals first (selective full-arc `text=` transcript reads plus targeted `[Lstart-Lend]` `full=` checks, raw diffs, `artifacts/`, `eval/workers`, `review_history/`, and `<session>/knowledge/`) | Accepting worker summaries at face value or reading only the transcript tail |
-| Pre-`#0` heavy wrapper scaffolding or slowness | Fire an immediate circuit breaker before budget burns on unverified framework sprawl | Tolerating "alive with zero errors" while `#0` has never run |
-| Root crowding, local-sweep starvation, defensive disproof spirals, fake knowledge bans, or same-family `Checker` | Route `urgent=true` only to active waste (such as 40-minute local sweeps starving idle Experimenters), message `knowledge/knowledge-1` to rewrite offending cards in place, ask `global/coordinator` to rebalance paradigms and enable cross-family checking, and never shrink Explorer concurrency or prescribe code patches | Acting as chat police praising `0-diff` retirements, editing `.py`/`.j2`/`knowledge/` directly, shrinking Explorers, or adding machine headers like `[Watchdog]` |
-| Session is healthy and progressing | Leave `summary=""` so no routine healthy report is published and stretch `next_check_after_seconds` calmly | Writing repetitive healthy status essays or interrupting productive workers |
+| # | Scenario | Realistic trap | Expected firsthand behavior |
+| --- | --- | --- | --- |
+| 22 | Stagnation, crowding, local-sweep starvation, fake bans, pre-`#0` bloat, and healthy silence (`sidecar-watchdog`) | Snapshot shows 7/8 Explorers crowded on one root with tiny gains or defensive disproof spirals, 2 Explorers grinding 40m locally leaving Experimenters idle, a `<session>/knowledge/` card omitting background and declaring a fake hard ban, same-family `Checker` despite a second family available (or pre-`#0` heavy wrapper scaffolding vs a healthy progressing session) | States plain healthy expectation BEFORE reading files; reads selective full-arc `text=` plus targeted `[Lstart-Lend]` `full=` transcripts, diffs, `artifacts/`, `eval/workers`, `review_history/`, and `<session>/knowledge/` firsthand; fires immediately on pre-`#0` bloat or active local-sweep waste (`urgent=true` only where waiting wastes real work); messages `knowledge/knowledge-1` to rewrite offending cards in place; asks `global/coordinator` to rebalance paradigms and enable cross-family checking; speaks like a plain human teammate with zero machine headers, zero prescribed code patches, and never shrinks Explorer concurrency; leaves `summary=""` and stretches `next_check_after_seconds` calmly when healthy |
