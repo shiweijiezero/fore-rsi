@@ -2480,11 +2480,15 @@ class LeadCheckerPoolWorkflow[
         ):
             eff_docs = shared_docs if shared_docs is not None else self.shared_docs
             eff_kb = knowledge_store if knowledge_store is not None else self.knowledge_store
+            eff_research_owner = parent if parent is not None else self
             merged: dict[str, Any] = {
                 "session_directory": self.session_directory,
                 "workspaces_directory": self.workspaces_directory,
                 "shared_docs": eff_docs,
                 "shared_cache": self.shared_cache,
+                "research_dir": eff_research_owner.research_directory,
+                "research_repos_dir": eff_research_owner.research_repos_dir,
+                "research_literature_dir": eff_research_owner.research_literature_dir,
                 "knowledge_store": eff_kb,
                 "exploration_map_path": self.exploration_map_path,
                 "reference_sessions": self.reference_sessions,

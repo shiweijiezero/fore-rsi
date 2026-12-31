@@ -773,9 +773,6 @@ class ExplorerPoolDriver:
         if not wf.checkpoint.network_reachability:
             wf.checkpoint.network_reachability = await asyncio.to_thread(probe_network_reachability)
         items = pool.list()
-        lit, repos = await asyncio.to_thread(
-            _list_recent_cache_entries, wf.shared_cache.literature_dir, wf.shared_cache.repos_dir
-        )
         hdr = {
             "viewer_workgroup": agent.workgroup.workgroup_name,
             "viewer_member": agent.get_full_name(),
@@ -804,8 +801,6 @@ class ExplorerPoolDriver:
                 self.slots, items, viewer_slot_index=slot.slot_index
             ),
             "reference_directories": [str(r.directory.resolve()) for r in wf.reference_sessions],
-            "cached_literature_names": list(lit),
-            "cached_repo_names": list(repos),
             "time_budget_seconds": _ts.resolve_effective_time_budget(wf.session_directory),
             "is_greenfield": wf.is_greenfield_task(),
             "has_baseline": not is_opening_baseline,
@@ -1234,23 +1229,3 @@ class ExplorerPoolDriver:
                     default_model=cfg.model,
                 )
             return True
-
-
-def _list_recent_cache_entries(
-    lit_dir: Path | None, repos_dir: Path | None, *, limit: int = 10
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """List `SharedCache` literature and repos sorted by newest modification time first."""
-
-    def _recent(d: Path | None, *, dirs_only: bool) -> tuple[str, ...]:
-        if not d or not d.is_dir():
-            return ()
-        ranked: list[tuple[float, str]] = []
-        with suppress(OSError):
-            for e in d.iterdir():
-                if not e.name.startswith(".") and (not dirs_only or e.is_dir()):
-                    with suppress(OSError):
-                        ranked.append((e.stat().st_mtime, e.name))
-        ranked.sort(key=lambda pair: (-pair[0], pair[1]))
-        return tuple(name for _, name in ranked[:limit])
-
-    return _recent(lit_dir, dirs_only=False), _recent(repos_dir, dirs_only=True)

@@ -1382,6 +1382,13 @@ class KnowledgeWorkflowBase[
             ),
             "paired_overlay_dir": paired_overlay_dir,
             "shared_docs": self.target_shared_docs(),
+            "research_dir": (target_session / WorkflowConfig.RUNTIME_DIR_NAME / "research").resolve(),
+            "research_repos_dir": (
+                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "research" / "repos"
+            ).resolve(),
+            "research_literature_dir": (
+                target_session / WorkflowConfig.RUNTIME_DIR_NAME / "research" / "literature"
+            ).resolve(),
             "target_profile_path": resolve_session_brief_path(
                 target_session, TARGET_PROFILE_FILENAME
             ),

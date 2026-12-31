@@ -18,7 +18,7 @@ Live wiki turn #{{ curation_turn_number }} (`wake_reason={{ wake_reason | defaul
 {% endfor %}{% endif %}{% if active_teammates %}- Active teammates (1-to-1 `send_team_message(scope="member", target=...)` for real leads or shared pitfalls): {{ active_teammates | human_list(code=true) }}
 {% endif %}
 Primary evidence coordinates (inspect FIRST before reading author summaries):
-- Transcripts: `{{ transcripts_dir }}` | External cache: repos `{{ repos_cache_dir }}`, literature `{{ literature_cache_dir }}`
+- Transcripts: `{{ transcripts_dir }}` | Session research scratch (already-covered map to push beyond): repos `{{ repos_cache_dir }}`, literature `{{ literature_cache_dir }}`
 - Shared context: {% if target_profile_exists | default(false) %}`{{ target_profile_path }}`, {% endif %}`{{ exploration_map_path }}`, `{{ target_session_directory }}/explorations/lineage.sqlite3`
 {% if external_landmark_lines %}- External reference landmarks (`reference_landmarks.json`):
 {% for lm in external_landmark_lines %}  - {{ lm }}

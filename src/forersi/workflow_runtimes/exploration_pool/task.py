@@ -383,7 +383,7 @@ class ReferenceBenchmark(BaseModel):
     )
     source_ref: str = Field(
         default="",
-        description="Optional primary source path, cloned repo directory (e.g. 'cache/repos/...'), or citation.",
+        description="Optional primary source path, cloned repo directory (e.g. 'research/repos/...'), or citation.",
     )
     reproducible_in_env: bool | None = Field(
         default=None,

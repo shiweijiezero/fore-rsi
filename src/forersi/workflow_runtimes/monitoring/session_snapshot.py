@@ -1072,14 +1072,18 @@ class CacheSubdirs(NamedTuple):
 
 
 def resolve_cache_subdirs(session_directory: Path) -> CacheSubdirs:
-    """Resolve `CacheSubdirs(repos_dir, literature_dir)` under the session's shared cache root."""
-    for base in (session_directory / "cache", session_directory.parent / "cache"):
+    """Resolve `CacheSubdirs(repos_dir, literature_dir)` preferring session-scoped `runtime/research`."""
+    for base in (
+        session_directory / "runtime" / "research",
+        session_directory / "cache",
+        session_directory.parent / "cache",
+    ):
         if base.is_dir():
             return CacheSubdirs(
                 repos_dir=(base / "repos").resolve(),
                 literature_dir=(base / "literature").resolve(),
             )
-    default_base = (session_directory / "cache").resolve()
+    default_base = (session_directory / "runtime" / "research").resolve()
     return CacheSubdirs(
         repos_dir=default_base / "repos",
         literature_dir=default_base / "literature",

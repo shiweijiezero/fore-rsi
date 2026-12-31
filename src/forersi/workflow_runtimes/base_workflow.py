@@ -165,17 +165,20 @@ class ReferenceSession:
 
 @dataclass(frozen=True)
 class SharedCache:
-    """Cross-branch and cross-session reusable cache layout (`--cache-dir`).
+    """Cross-branch and cross-session reusable heavy infrastructure cache (`--cache-dir`).
 
-    Owned by `BaseWorkflow.shared_cache` and preserved across `forersi delete` so source
-    repositories, compiler/JIT artifacts, prepared virtual environments, and workflow-scoped
-    caches are reused across branches and future sessions instead of duplicated per run.
+    Owned by `BaseWorkflow.shared_cache` and preserved across `forersi delete` so heavy
+    host-level assets (prepared virtual environments, compiler/JIT caches, model weights,
+    datasets, and workflow-scoped caches) are reused across sessions without redownloading
+    or rebuilding. Ephemeral external papers and cloned reference repos belong in each
+    session's isolated `<session>/runtime/research/{literature,repos}` directory so fresh
+    sessions never inherit cross-project clutter or anchor on stale downloads.
 
     Directory namespaces (created lazily by their consumers):
-        `<root>/repos/`              — shared base Git clones/mirrors backing candidate worktrees & external baselines
-        `<root>/literature/`         — shared unpacked full-text papers (LaTeX/HTML/PDF) and primary specs
         `<root>/envs/`               — reusable native virtual environments and toolchains
         `<root>/workflows/<name>/`   — isolated cross-session cache owned by workflow `<name>`
+        `<root>/repos/`              — optional offline pre-staged repos and legacy worktree bases
+        `<root>/literature/`         — optional offline pre-staged full-text papers and specs
     """
 
     root: Path
@@ -297,6 +300,9 @@ class BaseWorkflow(ABC):
         self.workflow_runtime_directory = (
             self.runtime_directory / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         )
+        self.research_directory = (self.runtime_directory / "research").resolve()
+        self.research_repos_dir = self.research_directory / "repos"
+        self.research_literature_dir = self.research_directory / "literature"
         saved_record = read_session_workflow_record(self.session_directory)
         raw_saved_wd = saved_record.get("working_directory") if saved_record is not None else None
         self.working_directory: Path = (

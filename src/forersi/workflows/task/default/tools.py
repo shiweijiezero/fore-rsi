@@ -399,15 +399,6 @@ class ExplorerAgent(BaseAgent):
             self.workflow.checkpoint.suggested_orthogonal_tracks = int(orthogonal_parallel_tracks)
 
         clean_sources = _normalize_external_refs(primary_sources)
-        if slot.active_item_id is not None and clean_sources:
-            with suppress(FileNotFoundError):
-                cur = self.workflow.exploration_pool.get(slot.active_item_id)
-                merged_refs = list(dict.fromkeys([*cur.external_refs, *clean_sources]))
-                if merged_refs != cur.external_refs:
-                    self.workflow.exploration_pool.update(
-                        slot.active_item_id,
-                        external_refs=merged_refs,
-                    )
 
         slot.feedback = None
         self.step_next_state = ExplorerStep(resolved_next)

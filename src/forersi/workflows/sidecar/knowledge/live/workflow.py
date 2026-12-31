@@ -611,9 +611,9 @@ class SidecarKnowledgeLiveWorkflow(
         )
         clean_net = (network_reachability or "").strip()
         net_state = clean_net or await asyncio.to_thread(probe_network_reachability)
-        effective_cache = (self.attached_parent or self).shared_cache
-        lit_dir = effective_cache.literature_dir.resolve()
-        repos_dir = effective_cache.repos_dir.resolve()
+        effective_owner = self.attached_parent or self
+        lit_dir = effective_owner.research_literature_dir.resolve()
+        repos_dir = effective_owner.research_repos_dir.resolve()
         primary_lines, record_lines = await asyncio.to_thread(
             collect_primary_node_coordinates,
             target_session,

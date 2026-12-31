@@ -112,8 +112,8 @@ class SidecarKnowledgeSurveyWorkflow(
                 "cached_repos": list(self.checkpoint.cached_repos),
                 "cached_literature": list(self.checkpoint.cached_literature),
                 "credibility_plan": self.checkpoint.credibility_plan,
-                "literature_cache_dir": self.shared_cache.literature_dir.resolve(),
-                "repos_cache_dir": self.shared_cache.repos_dir.resolve(),
+                "literature_cache_dir": self.research_literature_dir.resolve(),
+                "repos_cache_dir": self.research_repos_dir.resolve(),
             },
             register_lines=(
                 f"- Screened topics (`{len(self.checkpoint.screened_topics)}`): "
@@ -128,10 +128,10 @@ class SidecarKnowledgeSurveyWorkflow(
         agent: SurveyKnowledgeAgent,
         target_kb_dir: Path,
     ) -> None:
-        """Run Phase 1 (`SURVEY_AND_SCREEN`) pulling multi-source evidence into `SharedCache`."""
+        """Run Phase 1 (`SURVEY_AND_SCREEN`) pulling multi-source evidence into session research."""
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb_dir)
-        lit_dir = self.shared_cache.literature_dir.resolve()
-        repos_dir = self.shared_cache.repos_dir.resolve()
+        lit_dir = self.research_literature_dir.resolve()
+        repos_dir = self.research_repos_dir.resolve()
         screening_lines = [f"- Target knowledge directory: `{target_kb_dir}`"]
         if paired_overlay_dir is not None:
             screening_lines.append(
