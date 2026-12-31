@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import AsyncExitStack, suppress
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -455,42 +455,6 @@ class Workgroup:
             max_messages=BaseAgent.MAX_INBOX_MESSAGES,
         )
 
-    async def start_members(
-        self,
-        workflow: BaseWorkflow,
-        agents: Sequence[type[BaseAgent]],
-        *,
-        workspace_id: str,
-    ) -> None:
-        """Launch `agents` concurrently via `AgentScheduler`, rolling back this batch on failure.
-
-        Startup flow:
-            spawn create_agent task per role --> all ready: keep members in self.agents
-                                             +-> error/cancel: discard_member on started batch --> raise
-        """
-        starts: list[asyncio.Task[BaseAgent]] = []
-        try:
-            async with asyncio.TaskGroup() as startup:
-                for role in agents:
-                    task = startup.create_task(
-                        workflow.agent_scheduler.create_agent(
-                            agent_class=role,
-                            workgroup=self,
-                            workflow=workflow,
-                            workspace_id=workspace_id,
-                            is_entry_agent=False,
-                        )
-                    )
-                    starts.append(task)
-            for task in starts:
-                task.result()
-        except BaseException:
-            async with AsyncExitStack() as cleanup:
-                for task in starts:
-                    if not task.cancelled() and task.exception() is None:
-                        cleanup.push_async_callback(self.discard_member, task.result())
-            raise
-
     def has_active_members(self, roles: Sequence[type[BaseAgent]] = ()) -> bool:
         """Return whether every required role (or existing member) is live and non-dormant."""
         agents_snapshot = tuple(self.agents.values())
@@ -677,40 +641,6 @@ class Workgroups(Mapping[str, Workgroup]):
         )
         self.workgroups_by_name[workgroup_name] = created
         return created
-
-    async def create(
-        self,
-        *,
-        workspace_id: str,
-        workgroup_name: str | None = None,
-        agents: Sequence[type[BaseAgent]] = (),
-        saved_agent_names: Mapping[str, str] | None = None,
-    ) -> Workgroup:
-        """Register a new `Workgroup` (`workgroup-N` by default) and start any requested `agents`."""
-        if workgroup_name is None:
-            while True:
-                self.workgroup_sequence += 1
-                workgroup_name = f"workgroup-{self.workgroup_sequence}"
-                if workgroup_name not in self.workgroups_by_name:
-                    break
-        elif workgroup_name in self.workgroups_by_name:
-            raise ValueError(f"Workgroup {workgroup_name!r} already exists in this workflow.")
-
-        workgroup = Workgroup(
-            workgroup_name,
-            saved_agent_names=saved_agent_names,
-            messages_directory=self._resolve_messages_directory(),
-        )
-        self.workgroups_by_name[workgroup_name] = workgroup
-        if agents:
-            try:
-                await workgroup.start_members(self.workflow, agents, workspace_id=workspace_id)
-            except BaseException:
-                # Keep the group registered if any member failed to close so workflow teardown retries it.
-                if not workgroup.agents:
-                    del self.workgroups_by_name[workgroup_name]
-                raise
-        return workgroup
 
     def snapshot_pending_inboxes(self) -> dict[str, list[InboxNoticeCheckpoint]]:
         """Snapshot unread notices across saved workgroup buffers and live agents for checkpointing."""

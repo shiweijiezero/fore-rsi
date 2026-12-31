@@ -14,7 +14,6 @@ class so concrete workflows only implement their domain tools, prompts, and subf
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import time
 from abc import abstractmethod
@@ -26,7 +25,7 @@ from typing import Any, ClassVar, Literal, cast
 from jinja2 import TemplateError
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
 from forersi.agent_runtimes.authentication import (
@@ -42,9 +41,8 @@ from forersi.agent_runtimes.usage.store import (
     resolve_canonical_member_target,
 )
 from forersi.config import WorkflowConfig
-from forersi.sessions.location import rebase_session_internal_path
 from forersi.utils.paths import write_private_text
-from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
+from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes._run_settlement import (
     drain_tasks_uncancelled,
     run_teardown_sequence,
@@ -98,8 +96,6 @@ from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocs
 from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.monitoring.session_snapshot import write_workflow_telemetry_summary
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.state_graph import StepModelValidator
 from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 from forersi.workflow_runtimes.types import BASELINE_ID, WorkflowState
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint, Workgroup
@@ -117,7 +113,6 @@ __all__ = [
     "CHECKPOINT_FILENAME",
     "LeadCheckerCheckpoint",
     "LeadCheckerPoolWorkflow",
-    "ResumableCycleSession",
     "load_pool_checkpoint",
     "pool_checkpoint_path",
     "save_pool_checkpoint",
@@ -2217,102 +2212,6 @@ class LeadCheckerPoolWorkflow[
         self.save_checkpoint()
         self.notify_operator_interrupt()
 
-    def persist_cycle_step(
-        self,
-        saved_cycle: Mapping[str, object],
-        *,
-        expected_steering_revision: int,
-    ) -> None:
-        """Persist `saved_cycle` into `pending_cycle_state` unless live mid-turn steering invalidated it."""
-        if self.checkpoint.steering_revision == expected_steering_revision:
-            self.checkpoint.pending_cycle_state = dict(saved_cycle)
-        self.save_checkpoint()
-
-    def start_resumable_cycle(
-        self,
-        agent: BaseAgent,
-        *,
-        revision_number: int,
-        cycle_signature: list[object],
-        next_review_number: int,
-        path_key: str = "review_path",
-    ) -> ResumableCycleSession:
-        """Hydrate or initialize `pending_cycle_state` and `WatchdogReports` draft for one lead cycle."""
-        started_steering_revision = int(self.checkpoint.steering_revision)
-        saved_cycle: dict[str, object] = dict(self.checkpoint.pending_cycle_state)
-        if saved_cycle.get("context_signature") != cycle_signature:
-            saved_cycle = {
-                "revision_number": int(revision_number),
-                "context_signature": cycle_signature,
-            }
-            self.checkpoint.pending_cycle_state = dict(saved_cycle)
-
-        saved_path = saved_cycle.get(path_key)
-        saved_number = saved_cycle.get("review_number")
-        if (
-            isinstance(saved_path, str)
-            and saved_path
-            and isinstance(saved_number, int)
-            and saved_number > 0
-        ):
-            review_number = saved_number
-            reports_store = WatchdogReports(self.session_directory)
-            rebased_candidate = Path(
-                rebase_session_internal_path(
-                    saved_path,
-                    self.session_directory,
-                    include_watchdog_reports=True,
-                )
-            )
-            try:
-                is_local_report = rebased_candidate.resolve().is_relative_to(
-                    reports_store.directory.resolve()
-                )
-            except OSError:
-                is_local_report = False
-            if is_local_report and rebased_candidate.name not in set(
-                reports_store.published_names()
-            ):
-                rebased_candidate.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                review_path = rebased_candidate
-            else:
-                review_number = reports_store.next_available_review_number(
-                    agent.agent_name,
-                    review_number,
-                )
-                saved_cycle["review_number"] = review_number
-                review_path = reports_store.start_review(agent.agent_name, review_number)
-            if str(review_path) != saved_path or saved_cycle.get("review_number") != saved_number:
-                saved_cycle[path_key] = str(review_path)
-                self.persist_cycle_step(
-                    saved_cycle,
-                    expected_steering_revision=started_steering_revision,
-                )
-        else:
-            reports_store = WatchdogReports(self.session_directory)
-            review_number = reports_store.next_available_review_number(
-                agent.agent_name,
-                next_review_number,
-            )
-            review_path = reports_store.start_review(
-                agent.agent_name,
-                review_number,
-            )
-            saved_cycle["review_number"] = review_number
-            saved_cycle[path_key] = str(review_path)
-            self.persist_cycle_step(
-                saved_cycle,
-                expected_steering_revision=started_steering_revision,
-            )
-        return ResumableCycleSession(
-            self,
-            agent,
-            saved_cycle=saved_cycle,
-            started_steering_revision=started_steering_revision,
-            review_number=review_number,
-            review_path=review_path,
-        )
-
     async def relay_operator_intent_update(
         self,
         notice: str,
@@ -2923,108 +2822,6 @@ class LeadCheckerPoolWorkflow[
         snapshot = self.snapshot_checkpoint_for_save()
         if snapshot is not None:
             self.flush_checkpoint_snapshot(snapshot)
-
-
-class ResumableCycleSession:
-    """Crash-safe, steering-invalidated multi-step prompt runner for `LeadCheckerPoolWorkflow` roles.
-
-    Flow:
-        `workflow.start_resumable_cycle(...)`
-          --> match or reset `checkpoint.pending_cycle_state` against `cycle_signature`
-          --> restore or allocate `WatchdogReports.start_review(agent_name, review_number)`
-          --> `run_step(...)`:
-                +-- cached dict in `saved_cycle` --> `model_cls.model_validate` (zero LLM spend)
-                +-- otherwise --> prepend `common/user.j2` once -> `agent.ask(...)` -> `persist_cycle_step`
-    """
-
-    def __init__(
-        self,
-        workflow: LeadCheckerPoolWorkflow[Any],
-        agent: BaseAgent,
-        *,
-        saved_cycle: dict[str, object],
-        started_steering_revision: int,
-        review_number: int,
-        review_path: Path,
-    ) -> None:
-        """Bind active `workflow`, lead `agent`, hydrated `saved_cycle`, and `review_path`."""
-        self.workflow = workflow
-        self.agent = agent
-        self.saved_cycle = saved_cycle
-        self.started_steering_revision = started_steering_revision
-        self.review_number = review_number
-        self.review_path = review_path
-        self.header_emitted = False
-
-    async def run_step[ModelT: BaseModel](
-        self,
-        cache_key: str | None,
-        model_cls: type[ModelT],
-        *,
-        template: str,
-        context: Mapping[str, object],
-        step: str,
-        retry_prompt: str,
-        validate: StepModelValidator[ModelT] | None = None,
-        on_restored: Callable[[ModelT], ModelT | None] | None = None,
-        prompt_tail_builder: Callable[[str], str | Awaitable[str]] | None = None,
-    ) -> ModelT:
-        """Restore `cache_key` from `saved_cycle` if valid, or execute `agent.ask` and checkpoint it."""
-        if cache_key is not None:
-            raw_cached = self.saved_cycle.get(cache_key)
-            if isinstance(raw_cached, dict):
-                try:
-                    restored = model_cls.model_validate(raw_cached)
-                    if on_restored is not None:
-                        replaced = on_restored(restored)
-                        if replaced is not None:
-                            restored = replaced
-                    return restored
-                except (ValidationError, ToolError) as error:
-                    logger.warning(
-                        "Evicting stale cached cycle step {} on {}: {}",
-                        cache_key,
-                        self.agent.get_full_name(),
-                        error,
-                    )
-                    self.saved_cycle.pop(cache_key, None)
-                    self.workflow.persist_cycle_step(
-                        self.saved_cycle,
-                        expected_steering_revision=self.started_steering_revision,
-                    )
-        rendered_step = self.workflow.render_role_prompt(template, dict(context))
-        prompt = self.prefix_user_header_once(rendered_step)
-        if prompt_tail_builder is not None:
-            tail_result = prompt_tail_builder(prompt)
-            prompt = await tail_result if inspect.isawaitable(tail_result) else tail_result
-        result = await self.agent.ask(
-            prompt,
-            model_cls,
-            step=step,
-            validate=validate,
-            retry_prompt=retry_prompt,
-        )
-        if cache_key is not None:
-            self.saved_cycle[cache_key] = result.model_dump(mode="json")
-            self.workflow.persist_cycle_step(
-                self.saved_cycle,
-                expected_steering_revision=self.started_steering_revision,
-            )
-        return result
-
-    def prefix_user_header_once(self, rendered_step: str) -> str:
-        """Prepend `common/user.j2` to the first uncached LLM step executed during this wakeup."""
-        if self.header_emitted:
-            return rendered_step
-        self.header_emitted = True
-        user_header = self.workflow.render_role_prompt(
-            "common/user.j2",
-            {
-                "viewer_workgroup": self.agent.workgroup.workgroup_name,
-                "viewer_member": self.agent.get_full_name(),
-            },
-        )
-        return merge_prompts([user_header, rendered_step])
 
 
 def pool_checkpoint_path(session_directory: Path) -> Path:

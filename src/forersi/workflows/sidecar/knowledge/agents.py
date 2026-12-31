@@ -250,6 +250,10 @@ def _find_oversized_knowledge_cards(
         candidate = draft_kb_dir / rel
         if not candidate.is_file():
             continue
+        # Companion Markdown docs inside `<category>/<slug>/` (when `<category>/<slug>.md` exists)
+        # hold long code coordinates or reference extracts and are exempt from the 25 KiB card cap.
+        if candidate.parent != draft_kb_dir and candidate.parent.with_suffix(".md").is_file():
+            continue
         size = candidate.stat().st_size
         if size > max_bytes:
             oversized.append((rel, size))
@@ -1329,6 +1333,7 @@ class KnowledgeWorkflowBase[
                             if self.attached_parent is not None
                             else None
                         ),
+                        exclude_private_eval=True,
                     )
                 )
         target_kb = self.resolve_target_knowledge_dir()

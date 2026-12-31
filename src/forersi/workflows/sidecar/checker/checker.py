@@ -169,9 +169,26 @@ class PublicationVerdict(BaseModel):
             "`exploration_map.md`: briefly summarize what the branch actually changed and how "
             "experiments progressed from firsthand on-disk evidence (full source modules, "
             "start-to-finish raw logs, per-slice/per-domain metrics, `#0` & parent deltas, and "
-            "any `runtime/eval/workers/` or `.private_eval/<session>/` checks), state plainly "
-            "whether the author's original plan expectation held up and why any discrepancy "
-            "occurred, and note any reusable assets worth carrying forward."
+            "aggregate holdout consistency), state plainly whether the author's original plan "
+            "expectation held up and why any discrepancy occurred, and note any reusable assets "
+            "worth carrying forward. Never leak raw hidden holdout items, answers, per-item logs, "
+            "or `.private_eval/` paths into `reason` (it is readable by Explorers)."
+        ),
+    )
+    falsified_landmark_labels: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional external landmark label(s) from `reference_landmarks.json` that this node's "
+            "verified evidence proved miscalibrated, impossible, or incomparable, so the host "
+            "marks them `falsified_by_checker=true`."
+        ),
+    )
+    recalibration_targets: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional ancestor node ID(s) (e.g. `['3', '7']`) whose earlier metrics appear "
+            "harness-bug-inflated based on this `fix bug` verification, waking `Watchdog` "
+            "immediately for recalibration."
         ),
     )
 
@@ -746,6 +763,13 @@ class CheckerAgent(BaseAgent):
         normalized_verdicts: list[PublicationVerdict] = []
         for cid, spec in active_req.specs.items():
             verdict = by_id[cid]
+            for field_name, text_val in (("feedback", verdict.feedback), ("reason", verdict.reason)):
+                lowered_text = text_val.lower()
+                if ".private_eval" in lowered_text or "runtime/private_eval" in lowered_text:
+                    raise ToolError(
+                        f"Candidate #{cid} `{field_name}` must not reference `.private_eval` or "
+                        "private holdout paths (both `feedback` and `reason` are visible to Explorers)."
+                    )
             if spec.is_baseline and verdict.outcome in ("reference", "retire"):
                 raise ToolError(
                     "Baseline #0 cannot settle as 'reference' or 'retire'; use outcome='mature' "

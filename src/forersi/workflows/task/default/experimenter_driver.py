@@ -120,7 +120,53 @@ _LOWER_IS_BETTER_TOKENS: frozenset[str] = frozenset(
         "latency",
         "runtime",
         "cost",
+        "ttft",
+        "tpot",
+        "itl",
+        "e2el",
+        "vram",
+        "rss",
+        "kl",
+        "brier",
+        "perplexity",
+        "ppl",
+        "wer",
+        "cer",
+        "overhead",
+        "bytes",
+        "kb",
+        "mb",
+        "gb",
+        "cnot",
+        "gate",
+        "gates",
     }
+)
+_HIGHER_IS_BETTER_TOKENS: frozenset[str] = frozenset(
+    {
+        "throughput",
+        "tps",
+        "qps",
+        "fps",
+        "acc",
+        "accuracy",
+        "f1",
+        "auc",
+        "r2",
+        "score",
+        "rate",
+        "ratio",
+        "pass",
+        "success",
+        "speedup",
+        "hit",
+        "recall",
+        "precision",
+        "fidelity",
+    }
+)
+_LOWER_COMPOUND_TRIGGERS: frozenset[str] = frozenset(
+    {"ttft", "tpot", "itl", "e2el", "latency", "vram", "rss", "kl", "compile", "cnot", "gate", "brier", "perplexity"}
 )
 _DIAGNOSTIC_LABEL_PREFIXES: tuple[str, ...] = (
     "fast_early_stop",
@@ -148,6 +194,15 @@ def _infer_metric_direction(name: str) -> Literal["higher", "lower"]:
     if not tokens:
         return "higher"
     if tokens[-1] in _LOWER_IS_BETTER_TOKENS or tuple(tokens[-3:]) == ("ms", "per", "step"):
+        return "lower"
+    if tokens[-1] in _HIGHER_IS_BETTER_TOKENS:
+        return "higher"
+    token_set = set(tokens)
+    if token_set & _LOWER_COMPOUND_TRIGGERS:
+        return "lower"
+    if (token_set & {"time", "size", "mem", "memory", "duration", "delay"}) and not (
+        token_set & _HIGHER_IS_BETTER_TOKENS
+    ):
         return "lower"
     return "higher"
 

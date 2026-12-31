@@ -538,6 +538,30 @@ class ExplorerPoolDriver:
             slot.pending_check, slot.feedback = None, feedback
 
         if settled:
+            if verdict.falsified_landmark_labels:
+                from forersi.workflow_runtimes.exploration_pool.task_state import (
+                    mark_landmarks_falsified_by_checker,
+                )
+
+                marked = await asyncio.to_thread(
+                    mark_landmarks_falsified_by_checker,
+                    wf.session_directory,
+                    verdict.falsified_landmark_labels,
+                    node_id=eid,
+                )
+                if marked > 0:
+                    wf.request_report_refresh()
+            if verdict.recalibration_targets:
+                targets_str = ", ".join(
+                    f"#{t.strip().lstrip('#')}"
+                    for t in verdict.recalibration_targets
+                    if t.strip().lstrip("#")
+                )
+                if targets_str:
+                    wf.request_watchdog_review(
+                        reason=f"Checker #{eid} ({raw_out}) flagged recalibration targets: {targets_str}",
+                        urgent=True,
+                    )
             wf.notify_knowledge_curation_progress()
             slot.active_item_id, slot.pending_check, slot.experiment_return_step = None, None, None
             slot.feedback = (

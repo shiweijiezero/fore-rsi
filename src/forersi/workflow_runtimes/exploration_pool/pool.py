@@ -755,9 +755,9 @@ class ExplorationPool:
             "estimated_seconds": None,
             "verified_workspace_fingerprint": None,
             "analysis_summary": None,
-            "causal_notes": "",
         }
         if mode == "retry":
+            changes["causal_notes"] = ""
             # Only wipe measurements when retrying changed code; `mode="advance"` runs an additional
             # condition/stage on the unchanged workspace and must keep earlier conditions visible.
             changes["measurements"] = []

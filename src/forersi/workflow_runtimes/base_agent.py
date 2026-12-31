@@ -418,11 +418,6 @@ class BaseAgent:
         """Return the generation-invariant qualified seat address (e.g. `explorers/explorer-1`)."""
         return resolve_logical_seat_identity(self.workgroup.workgroup_name, self.agent_name)[1]
 
-    @property
-    def seat_generation(self) -> int:
-        """Return the 1-indexed generation counter for this seat (`1`, `2`, `3`, ...)."""
-        return resolve_logical_seat_identity(self.workgroup.workgroup_name, self.agent_name)[2]
-
     def seat_eval_worker_directory(self) -> Path:
         """Return `<session>/runtime/eval/workers/<logical_seat_name>/` invariant across `-2/-3` shifts."""
         return (

@@ -1061,17 +1061,28 @@ class ExplorerAgent(BaseAgent):
         if cleaned_summary:
             updates["analysis_summary"] = cleaned_summary
         if causal_notes.strip():
-            updates["causal_notes"] = causal_notes.strip()
+            clean_causal = causal_notes.strip()
+            if item.causal_notes and clean_causal not in item.causal_notes:
+                updates["causal_notes"] = f"{item.causal_notes}\n\n{clean_causal}"
+            else:
+                updates["causal_notes"] = clean_causal
         if probe_command is not None:
             updates["probe_command"] = probe_command.strip()
         if probe_summary is not None:
             updates["probe_summary"] = probe_summary.strip()
         if external_refs is not None:
-            updates["external_refs"] = _normalize_external_refs(external_refs)
+            updates["external_refs"] = list(
+                dict.fromkeys([*item.external_refs, *_normalize_external_refs(external_refs)])
+            )
         if knowledge_refs is not None:
-            updates["knowledge_refs"] = [
-                " ".join(r.split()) for r in knowledge_refs if str(r).strip()
-            ]
+            updates["knowledge_refs"] = list(
+                dict.fromkeys(
+                    [
+                        *item.knowledge_refs,
+                        *(" ".join(r.split()) for r in knowledge_refs if str(r).strip()),
+                    ]
+                )
+            )
         if clean_reusable is not None:
             updates["reusable_contributions"] = list(clean_reusable)
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
@@ -1213,11 +1224,18 @@ class ExplorerAgent(BaseAgent):
         if mechanism_family is not None:
             updates["mechanism_family"] = " ".join(mechanism_family.split())[:120]
         if external_refs is not None:
-            updates["external_refs"] = _normalize_external_refs(external_refs)
+            updates["external_refs"] = list(
+                dict.fromkeys([*item.external_refs, *_normalize_external_refs(external_refs)])
+            )
         if knowledge_refs is not None:
-            updates["knowledge_refs"] = [
-                " ".join(r.split()) for r in knowledge_refs if str(r).strip()
-            ]
+            updates["knowledge_refs"] = list(
+                dict.fromkeys(
+                    [
+                        *item.knowledge_refs,
+                        *(" ".join(r.split()) for r in knowledge_refs if str(r).strip()),
+                    ]
+                )
+            )
         if reusable_contributions is not None:
             updates["reusable_contributions"] = [
                 " ".join(e.split()) for e in reusable_contributions if str(e).strip()

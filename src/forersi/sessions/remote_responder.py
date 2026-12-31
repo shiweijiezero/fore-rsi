@@ -103,6 +103,7 @@ _EXCLUDED_DIRS = frozenset(
         "ephemeral_subagents",
         "tool_outputs",
         "homes",
+        "key-slots",
         "__pycache__",
         ".git",
         ".pytest_cache",
@@ -122,6 +123,10 @@ _EXCLUDED_FILES = frozenset(
         ".resume-request",
         ".stop-request",
         ".workflow-switch",
+        "account_profiles.json",
+        "api_key",
+        "api_keys.json",
+        "auth.json",
         "coordinator_rotate.request",
         "remote_host_resources.json",
         "transcript_full.jsonl",
@@ -129,6 +134,7 @@ _EXCLUDED_FILES = frozenset(
 )
 _EXCLUDED_SUFFIXES = (
     ".lock",
+    ".mcp-url",
     ".sock",
     ".pid",
     ".pyc",

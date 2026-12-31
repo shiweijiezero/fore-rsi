@@ -1062,7 +1062,11 @@ class BaseWorkflow(ABC):
 
         pool = getattr(self, "exploration_pool", None)
         candidates: list[Path] = [
-            *collect_target_accessible_directories(self.session_directory, pool=pool),
+            *collect_target_accessible_directories(
+                self.session_directory,
+                pool=pool,
+                exclude_private_eval=True,
+            ),
             self.cache_directory.expanduser().resolve(),
         ]
         for reference in self.reference_sessions:
