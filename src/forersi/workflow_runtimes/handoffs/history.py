@@ -272,7 +272,7 @@ def _render_raw_shift_directory_index(
             _format_transcript_pair_ref(
                 path,
                 text_views_dir=text_views_dir,
-                stem_hint=f"{label}_s{shift_num:02d}",
+                stem_hint=qualified_seat,
             )
             for path in paths
         ]
@@ -391,14 +391,22 @@ def build_seat_heritage_handoff_lines(
                 else recent_files[0].parent
             )
         )
-        stem_base = agent.get_full_name() if agent is not None else "shift"
+        stem_base = (
+            agent.logical_seat_full_name
+            if agent is not None
+            else (
+                bundle.lineage_file.stem.removesuffix("_index")
+                if bundle.lineage_file is not None
+                else ""
+            )
+        )
         refs = "; ".join(
             _format_transcript_pair_ref(
                 p,
                 text_views_dir=text_views_dir,
-                stem_hint=f"{stem_base}_{idx}",
+                stem_hint=stem_base,
             )
-            for idx, p in enumerate(recent_files, start=1)
+            for p in recent_files
         )
         file_note = f", {len(recent_files)} file(s)" if len(recent_files) != shown_shifts else ""
         rows.append(
@@ -488,9 +496,9 @@ def build_compaction_heritage_lines(
             _format_transcript_pair_ref(
                 p,
                 text_views_dir=text_views_dir,
-                stem_hint=f"{agent.get_full_name()}_active_{idx}",
+                stem_hint=agent.logical_seat_full_name,
             )
-            for idx, p in enumerate(active_raw[-2:], start=1)
+            for p in active_raw[-2:]
         )
         rows.append(
             "- Transcript of this shift (use `read_file` selectively across the full arc of the "

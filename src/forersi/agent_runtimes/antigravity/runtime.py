@@ -195,6 +195,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.agent_state = "initializing"
         self.pending_input_count = 0
         self.tool_confirmation_pending = False
+        self.status_active_subagents: int | None = None
         self.active_turn = False
         self.pre_invocation_seen = False
         self.idle_since: float | None = None
@@ -345,6 +346,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.agent_state = "initializing"
             self.pending_input_count = 0
             self.tool_confirmation_pending = False
+            self.status_active_subagents = None
             self.active_turn = False
             self.pre_invocation_seen = False
             self.idle_since = None
@@ -787,7 +789,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                         )
                     self.enqueue_prompt(message, "steer", sender)
                     if (
-                        self.headless_process is not None
+                        self.active_turn
+                        and self.headless_process is not None
                         and self.headless_process.returncode is None
                     ):
                         self.headless_awaiting_background = False
@@ -932,6 +935,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.enqueue_prompt(message, mode, sender)
                 if (
                     mode == "steer"
+                    and self.active_turn
                     and self.headless_process is not None
                     and self.headless_process.returncode is None
                     and self.headless_awaiting_background
@@ -949,6 +953,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                     self.headless_runner_task = asyncio.create_task(
                         run_agy_headless_turn_loop(self)
                     )
+                elif mode == "queue" and not self.active_turn:
+                    self.awaiting_turn_start = True
+                    self.awaiting_start_deadline = time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
                 self.changed.notify_all()
             else:
                 if (
@@ -1147,11 +1154,15 @@ class AntigravityAgentRuntime(AgentRuntime):
                     and self.native_active_subagents() == 0
                 ):
                     live_proc = self.headless_process
-                    if live_proc is not None and live_proc.returncode is None:
+                    if self.active_turn and live_proc is not None and live_proc.returncode is None:
                         self.completed_step_cancelled = True
                         process = live_proc
                         job = self.headless_job
-                    elif self.headless_runner_task is None or self.headless_runner_task.done():
+                    elif (
+                        not self.active_turn
+                        or self.headless_runner_task is None
+                        or self.headless_runner_task.done()
+                    ):
                         self.active_turn = False
                         self.workflow_turn_active = False
                         self.headless_awaiting_background = False
@@ -1212,6 +1223,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         async with self.changed:
             self.status_ready = False
             self.mcp_ready = False
+            self.status_active_subagents = None
             self.queue.clear()
             self.pending_delivery = None
             self.awaiting_turn_start = False
@@ -1262,16 +1274,19 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     async def is_healthy(self) -> bool:
         """Return whether the native `agy` terminal pane, headless runner, or dormant state is healthy."""
-        if self.dormant or self.headless_active:
+        if self.dormant:
             return await super().is_healthy()
         self.sync_profile_reload_if_needed()
         if (
             (self.config_restart_pending or self.profile_reload_pending)
+            and not self.turn_active
             and not self.active_turn
             and not self.workflow_turn_active
             and not self.queue
         ):
             return False
+        if self.headless_active:
+            return await super().is_healthy()
         return self.status_ready and self.mcp_ready and await super().is_healthy()
 
     def native_session_id(self) -> str | None:
@@ -1281,10 +1296,20 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
         return self.conversation_id
 
+    def has_live_headless_process(self) -> bool:
+        """Return True while the sticky warm `agy --no-server --input-format stream-json` daemon is alive."""
+        return bool(
+            self.headless_active
+            and self.headless_process is not None
+            and self.headless_process.returncode is None
+        )
+
     def native_active_subagents(self) -> int:
-        """Return the number of active native `agy` subagents tracked in `transcript.jsonl`."""
+        """Return the number of active native `agy` subagents via TUI `statusLine` or transcript fallback."""
         if self.closed or self.dormant:
             return 0
+        if not self.headless_active and self.status_active_subagents is not None:
+            return self.status_active_subagents + self.subagents.pending_step_spawns
         _, active_on_disk, _ = self.subagents.inspect(
             self.conversation_files(),
             id_file=self.id_file,
@@ -1333,11 +1358,10 @@ class AntigravityAgentRuntime(AgentRuntime):
             resolved_wf = self.workflow_directory.resolve()
             owned_dir = agy_member_conversations_dir(self.id_file) / normalized
             has_owned_transcript = (
-                (owned_dir / ".system_generated" / "logs" / "transcript.jsonl").is_file()
-                or any(
-                    transcript_path.resolve().is_relative_to(resolved_wf)
-                    for transcript_path in self.conversation_files()
-                )
+                owned_dir / ".system_generated" / "logs" / "transcript.jsonl"
+            ).is_file() or any(
+                transcript_path.resolve().is_relative_to(resolved_wf)
+                for transcript_path in self.conversation_files()
             )
             if has_owned_transcript:
                 self.transcript_published = True

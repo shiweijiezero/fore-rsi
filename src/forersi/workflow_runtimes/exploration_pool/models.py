@@ -201,7 +201,7 @@ class ExplorationSubmission(BaseModel):
             "whose checkout initializes the candidate workspace. The initial baseline has no parents."
         ),
     )
-    code_workspace_path: RequiredText | None = Field(
+    code_workspace_path: SingleLineText | None = Field(
         default=None,
         description="Absolute path of the source checkout, if one has been prepared.",
     )
@@ -946,8 +946,6 @@ class SessionProgress:
     explorer_slots: tuple[int, int | Literal["unlimited"]] | None = None
     experiment_blocker: str | None = None
     blocked_experiments: frozenset[str] = frozenset()
-
-
 
 
 def exploration_item_directory(

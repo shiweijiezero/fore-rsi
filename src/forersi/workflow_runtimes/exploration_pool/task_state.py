@@ -375,9 +375,7 @@ def mark_landmarks_falsified_by_checker(
     node_id: str,
 ) -> int:
     """Mark matching external landmarks in `reference_landmarks.json` as `falsified_by_checker=True`."""
-    cleaned_labels = {
-        raw.strip().lower() for raw in labels if isinstance(raw, str) and raw.strip()
-    }
+    cleaned_labels = {raw.strip().lower() for raw in labels if isinstance(raw, str) and raw.strip()}
     if not cleaned_labels:
         return 0
     resolved_session = session_directory.expanduser().resolve()

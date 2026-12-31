@@ -88,6 +88,7 @@ class SidecarKnowledgeLiveCheckpoint(KnowledgeCheckpointBase):
     last_positive_settled_count: int | None = None
     last_turn_epoch: float = 0.0
     pending_focuses: list[str] = Field(default_factory=list)
+    seen_disproved_node_ids: list[str] = Field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +104,7 @@ class LiveWakeEvaluation:
     wait_interval_seconds: float | None
     is_stagnation_scouting_turn: bool
     disproof_due: bool = False
+    pending_disproved_node_ids: tuple[str, ...] = ()
 
 
 def normalize_focus_note(raw_focus: str | None) -> str:
@@ -251,7 +253,9 @@ def resolve_live_pacing_params(
     kb_dilation = max(1.0, float(pacing.knowledge_overhead_dilation))
     if effective_budget is None:
         eff_interval = max(60.0, float(base_interval_seconds)) * kb_dilation
-        eff_retired_cooldown = max(eff_interval, DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS * kb_dilation)
+        eff_retired_cooldown = max(
+            eff_interval, DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS * kb_dilation
+        )
     else:
         eff_interval = (
             max(
@@ -281,6 +285,7 @@ def evaluate_live_wake(
     require_interval_for_positive_when_unbounded: bool = True,
     allow_proactive_scouting: bool = True,
     now: float | None = None,
+    seen_disproved_node_ids: Sequence[str] | None = None,
 ) -> LiveWakeEvaluation:
     """Compute positive vs retired-only wake readiness and stagnation-scouting state.
 
@@ -295,12 +300,22 @@ def evaluate_live_wake(
         meaningful batch (`>= max(6, kb_interval or 6)`) and cooldown (`>= retired_cooldown_seconds`).
     """
     settled_ordered = _order_by_settlement_time(_active_session_settled_items(items))
-    newly_settled = settled_ordered[max(0, last_seen_settled_count) :]
-    disproof_due = any(
-        is_disproved
-        for item in newly_settled
-        for _, is_disproved in resolve_item_knowledge_refs(item)
+    if seen_disproved_node_ids is not None:
+        seen_disproved_set = {nid.strip() for nid in seen_disproved_node_ids if nid and nid.strip()}
+        disproof_candidates = [
+            item
+            for item in settled_ordered
+            if (eid := (item.exploration_id or "").strip()) and eid not in seen_disproved_set
+        ]
+    else:
+        disproof_candidates = settled_ordered[max(0, last_seen_settled_count) :]
+    pending_disproved_node_ids = tuple(
+        eid
+        for item in disproof_candidates
+        if (eid := (item.exploration_id or "").strip())
+        and any(is_disproved for _, is_disproved in resolve_item_knowledge_refs(item))
     )
+    disproof_due = bool(pending_disproved_node_ids)
     settled_count = len(settled_ordered)
     positive_settled_count = sum(
         1 for item in settled_ordered if item.status in _POSITIVE_SETTLED_STATUSES
@@ -379,6 +394,7 @@ def evaluate_live_wake(
         wait_interval_seconds=wait_interval_seconds,
         is_stagnation_scouting_turn=is_stagnation_scouting_turn,
         disproof_due=disproof_due,
+        pending_disproved_node_ids=pending_disproved_node_ids,
     )
 
 
@@ -393,12 +409,12 @@ def resolve_live_wake_reason(
     explicit_flush: bool = False,
 ) -> str:
     """Resolve the canonical wake reason label shared by attached and standalone live loops."""
+    if disproof_due:
+        return "disproved_knowledge_card"
     if has_message:
         return "teammate_or_watchdog_message"
     if resumed_draft_due:
         return "resumed_unfinished_draft"
-    if disproof_due:
-        return "disproved_knowledge_card"
     if opening_due:
         return "opening_pioneer_after_baseline"
     if closeout_due:
@@ -483,7 +499,8 @@ class SidecarKnowledgeLiveWorkflow(
         if self.checkpoint.last_turn_epoch <= 0.0 or debounce_seconds <= 0.0:
             return True, None
         current_epoch = time.time() if now is None else now
-        if (current_epoch - self.checkpoint.last_turn_epoch) >= debounce_seconds:
+        delta = current_epoch - self.checkpoint.last_turn_epoch
+        if delta < 0.0 or delta >= debounce_seconds:
             return True, None
         return False, float(debounce_seconds)
 
@@ -540,6 +557,7 @@ class SidecarKnowledgeLiveWorkflow(
                 kb_interval=None,
                 require_interval_for_positive_when_unbounded=True,
                 allow_proactive_scouting=eff_proactive,
+                seen_disproved_node_ids=self.checkpoint.seen_disproved_node_ids,
             )
             baseline_settled = has_settled_baseline(items)
             has_message, _ = self.classify_pending_live_messages(
@@ -578,6 +596,7 @@ class SidecarKnowledgeLiveWorkflow(
                     positive_settled_count=wake_eval.positive_settled_count,
                     is_stagnation_scouting_turn=wake_eval.is_stagnation_scouting_turn,
                     baseline_settled=baseline_settled,
+                    disproved_node_ids=wake_eval.pending_disproved_node_ids,
                 )
                 if not target_live:
                     ran_after_stop = True
@@ -617,6 +636,7 @@ class SidecarKnowledgeLiveWorkflow(
         is_stagnation_scouting_turn: bool = False,
         network_reachability: str | None = None,
         baseline_settled: bool | None = None,
+        disproved_node_ids: Sequence[str] = (),
     ) -> KnowledgeTurnOutcome:
         """Execute one live `knowledge-1` turn inside the private draft workspace and publish atomically."""
         target_session = self.resolve_target_session_dir()
@@ -699,6 +719,11 @@ class SidecarKnowledgeLiveWorkflow(
                     self.checkpoint.pending_wake_reasons.append("team_message_received")
             if baseline_ready:
                 self.checkpoint.opening_pioneer_done = True
+            if wake_reason == "disproved_knowledge_card" and disproved_node_ids:
+                for nid in disproved_node_ids:
+                    cleaned_nid = nid.strip()
+                    if cleaned_nid and cleaned_nid not in self.checkpoint.seen_disproved_node_ids:
+                        self.checkpoint.seen_disproved_node_ids.append(cleaned_nid)
             self.checkpoint.last_seen_settled_count = max(
                 self.checkpoint.last_seen_settled_count,
                 settled_count,

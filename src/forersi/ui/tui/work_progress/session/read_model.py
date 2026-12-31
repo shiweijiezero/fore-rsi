@@ -770,11 +770,19 @@ class SessionReadModel:
             for b in subs
             if b.directory.is_dir() and b.directory != self.session_directory
         )
+        sidecar_state_sigs = tuple(
+            (b.directory, _sw.file_stat_signature(_rt(b.directory) / "agent_states.json"))
+            for b in subs
+            if b.directory.is_dir()
+            and b.directory != self.session_directory
+            and b.name.startswith("sidecar-")
+        )
         asig = (_sw.file_stat_signature(self.activity_path), s_sigs)
         esig = _sw.file_stat_signature(self.elapsed_path)
         comb = (
             asig,
             _sw.file_stat_signature(self.agent_states_path),
+            sidecar_state_sigs,
             _sw.file_stat_signature(self.checkpoint_path),
             esig,
         )
@@ -944,7 +952,10 @@ class SessionReadModel:
         if usage is None and raw_st == WorkflowState.RUNNING.value:
             usage_file = self.session_directory / "runtime" / "usage.json"
             with suppress(OSError):
-                if usage_file.is_file() and (time.time() - usage_file.stat().st_mtime) < 30.0:
+                if (
+                    usage_file.is_file()
+                    and 0.0 <= (time.time() - usage_file.stat().st_mtime) < 30.0
+                ):
                     usage = read_fast_initial_session_usage(
                         self.session_directory, items=self.items
                     )

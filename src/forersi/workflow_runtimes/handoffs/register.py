@@ -604,7 +604,7 @@ def append_working_register_reminder(
 
     header_stale = False
     if reg_file.is_file():
-        expected_step = f"step={active_step}" if active_step else ""
+        expected_step = f"step=`{active_step}`" if active_step else ""
         expected_comp = f"compactions={compaction_events}"
         with suppress(OSError):
             first_lines = "\n".join(

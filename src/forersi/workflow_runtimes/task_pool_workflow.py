@@ -225,6 +225,10 @@ class TaskPoolWorkflow(BaseWorkflow):
         self._watchdog_urgent_reasons: set[str] = set()
         self._workspace_reclaim_dirty = False
         self._workspace_reclaim_task: asyncio.Task[None] | None = None
+        self._applied_task_revision_number: int = (
+            self.task.current_task.revision_number if self.task.current_task is not None else 0
+        )
+        self._external_revision_lock = asyncio.Lock()
         self._event_loop: asyncio.AbstractEventLoop | None = None
         with suppress(RuntimeError):
             self._event_loop = asyncio.get_running_loop()
@@ -658,7 +662,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             self._repair_role_quota(roles_map, role_name, target_quota)
         return roles_map
 
-    def reconcile_watchdog_quota_overrides(
+    def _reconcile_watchdog_quota_overrides_only(
         self,
         revision: TaskRevision,
     ) -> dict[str, int | Literal["unlimited"]]:
@@ -677,6 +681,17 @@ class TaskPoolWorkflow(BaseWorkflow):
         self._watchdog_quota_overrides_loaded = True
         self._persist_watchdog_quota_overrides()
         return surviving
+
+    def reconcile_watchdog_quota_overrides(
+        self,
+        revision: TaskRevision,
+    ) -> dict[str, int | Literal["unlimited"]]:
+        """Retain unchanged-role Watchdog overrides across `revision` and mark `revision` applied."""
+        self._applied_task_revision_number = max(
+            self._applied_task_revision_number,
+            revision.revision_number,
+        )
+        return self._reconcile_watchdog_quota_overrides_only(revision)
 
     def effective_revision_team_roles(
         self,
@@ -927,7 +942,7 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     async def apply_saved_task_quotas(self, revision: TaskRevision) -> None:
         """Restore `AgentScheduler` role quotas and context thresholds from `revision`."""
-        self.reconcile_watchdog_quota_overrides(revision)
+        self._reconcile_watchdog_quota_overrides_only(revision)
         sub = revision.task_submission
         team = sub.agent_team
         if sub.constraints.auto_resume_on_quota_reset is not None:
@@ -946,6 +961,10 @@ class TaskPoolWorkflow(BaseWorkflow):
             elastic_slots=team.elastic_slots,
         ):
             pass
+        self._applied_task_revision_number = max(
+            self._applied_task_revision_number,
+            revision.revision_number,
+        )
 
     async def on_external_task_revision(self, revision: TaskRevision) -> None:
         """Apply externally persisted `TaskRevision` updates (such as live UI budget/model edits)."""
@@ -1461,15 +1480,48 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.publish_agent_states(paused_all=self.standby)
         await sync_workflow_sidebar_panes(self)
 
+    def _prior_applied_task_revision(self, revision: TaskRevision) -> TaskRevision | None:
+        """Return the last applied `TaskRevision` preceding `revision` for diff-aware handlers."""
+        if self._applied_task_revision_number > 0:
+            prior = next(
+                (
+                    cand
+                    for cand in reversed(self.task.task_revisions)
+                    if cand.revision_number == self._applied_task_revision_number
+                    and cand.revision_number < revision.revision_number
+                ),
+                None,
+            )
+            if prior is not None:
+                return prior
+        return next(
+            (
+                cand
+                for cand in reversed(self.task.task_revisions)
+                if cand.revision_number < revision.revision_number
+            ),
+            None,
+        )
+
     async def _poll_external_task_revision(self) -> None:
-        """Consume any newly persisted external `TaskRevision` across both live and `standby` modes."""
-        ext_rev = self.task.reload_external_revisions()
-        if ext_rev is None or self.shutting_down:
+        """Consume any newly persisted or pre-loaded external `TaskRevision` across live and `standby` modes."""
+        if self.shutting_down or self.subworkflow_reparse_task:
             return
-        if self.active_event.is_set():
-            await self.on_external_task_revision(ext_rev)
-        else:
-            await self.on_standby_external_task_revision(ext_rev)
+        async with self._external_revision_lock:
+            if self.shutting_down or self.subworkflow_reparse_task:
+                return
+            ext_rev = self.task.reload_external_revisions()
+            current = ext_rev or self.task.current_task
+            if current is None or current.revision_number <= self._applied_task_revision_number:
+                return
+            if self.active_event.is_set():
+                await self.on_external_task_revision(current)
+            else:
+                await self.on_standby_external_task_revision(current)
+            self._applied_task_revision_number = max(
+                self._applied_task_revision_number,
+                current.revision_number,
+            )
 
     async def activate_from_coordinator(self) -> None:
         """Promote a standby or awaiting-update workflow into live `RUNNING` execution."""

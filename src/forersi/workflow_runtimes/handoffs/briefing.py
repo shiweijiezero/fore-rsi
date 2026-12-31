@@ -289,8 +289,30 @@ def build_agent_compaction_note(
         return ""
     from forersi.workflow_runtimes.handoffs.history import build_compaction_heritage_lines
 
+    compact_tokens: int | None = None
+    rt = getattr(agent, "agent_runtime", None)
+    eff_fn = getattr(rt, "effective_auto_compact_tokens", None)
+    if callable(eff_fn):
+        with suppress(Exception):
+            raw_tokens = eff_fn()
+            if isinstance(raw_tokens, int) and not isinstance(raw_tokens, bool) and raw_tokens > 0:
+                compact_tokens = raw_tokens
+    if compact_tokens is None:
+        cfg = getattr(rt, "agent_config", None) or getattr(agent, "agent_config", None)
+        raw_cfg_tokens = getattr(cfg, "auto_compact_tokens", None)
+        if (
+            isinstance(raw_cfg_tokens, int)
+            and not isinstance(raw_cfg_tokens, bool)
+            and raw_cfg_tokens > 0
+        ):
+            compact_tokens = raw_cfg_tokens
+    limit_label = (
+        f"the {compact_tokens // 1000}K limit"
+        if compact_tokens is not None and compact_tokens >= 1000
+        else "the auto-compact limit"
+    )
     msg = (
-        "Your conversation just compacted at the 512K limit, so earlier messages were condensed "
+        f"Your conversation just compacted at {limit_label}, so earlier messages were condensed "
         "into a lossy summary. Anchor first on the live on-disk files below, then use `read_file` "
         "selectively across the full arc of the filtered text transcript in as many passes as "
         "needed (never read only the tail), and open specific `[Lstart-Lend]` ranges in the "

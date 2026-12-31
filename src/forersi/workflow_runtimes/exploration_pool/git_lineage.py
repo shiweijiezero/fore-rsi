@@ -190,16 +190,19 @@ def commit_workspace_snapshot_ref(
 
     # Build the snapshot tree OUTSIDE `acquire_git_worktree_lock(common_dir)` using a private
     # temporary `GIT_INDEX_FILE` so concurrent Explorers never block each other on NFS scans.
-    pre_tree_sha: str | None = None
-    if head_rev is not None and not is_git_working_tree_dirty(resolved):
-        pre_tree_sha = git_commit_tree_sha(common_dir, head_rev, base_env=base_env)
-    if pre_tree_sha is None:
-        pre_tree_sha = write_temp_index_tree(
-            resolved,
-            head_rev=head_rev,
-            extra_paths=inspection.extra_paths,
-            base_env=base_env,
-        )
+    try:
+        pre_tree_sha: str | None = None
+        if head_rev is not None and not is_git_working_tree_dirty(resolved):
+            pre_tree_sha = git_commit_tree_sha(common_dir, head_rev, base_env=base_env)
+        if pre_tree_sha is None:
+            pre_tree_sha = write_temp_index_tree(
+                resolved,
+                head_rev=head_rev,
+                extra_paths=inspection.extra_paths,
+                base_env=base_env,
+            )
+    except (OSError, subprocess.SubprocessError):
+        return None
     if not pre_tree_sha:
         return None
 
@@ -776,7 +779,7 @@ def snapshot_portable_git_lineage(session_root: Path) -> bool:
                 else True
             )
             return cache_ok and not failed_bundles
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             logger.warning(
                 "Portable Git lineage snapshot failed for {}: {}", resolved_session, error
             )
@@ -897,6 +900,12 @@ def cleanup_deleted_session_git_refs(
                     if not repo_dir.is_dir() or repo_dir.is_symlink():
                         continue
                     common = resolve_git_common_dir(repo_dir)
+                    if (
+                        common is None
+                        and (repo_dir / "HEAD").is_file()
+                        and (repo_dir / "objects").is_dir()
+                    ):
+                        common = repo_dir.resolve()
                     if common is not None and common.is_dir():
                         candidate_commons.add(common.resolve())
 
@@ -1391,7 +1400,7 @@ def delete_session_snapshot_refs(common_dir: Path, *, namespace: str) -> int:
         return 0
     resolved_common = common_dir.resolve()
     query_root = f"{SESSION_SNAPSHOT_REF_PREFIX}{cleaned_ns}"
-    with acquire_git_worktree_lock(resolved_common), suppress(OSError, subprocess.SubprocessError):
+    with suppress(OSError, subprocess.SubprocessError), acquire_git_worktree_lock(resolved_common):
         listed = run_git(
             resolved_common, ["for-each-ref", "--format=%(refname)", query_root], timeout=15
         )
@@ -1527,7 +1536,8 @@ def export_git_snapshot_bundle(
                 temp_path = Path(tmp.name)
             proc = run_git(
                 resolved_common,
-                ["bundle", "create", "--quiet", str(temp_path), *ref_names],
+                ["bundle", "create", "--quiet", str(temp_path), "--stdin"],
+                input_text="".join(f"{ref_name}\n" for ref_name in ref_names),
                 timeout=120,
             )
             if proc.returncode != 0 or not temp_path.is_file() or temp_path.stat().st_size == 0:
@@ -1606,7 +1616,7 @@ def fetch_git_snapshot_bundle_refs(
         return False
     resolved_common = common_dir.resolve()
     resolved_bundle = bundle_path.resolve()
-    with acquire_git_worktree_lock(resolved_common), suppress(OSError, subprocess.SubprocessError):
+    with suppress(OSError, subprocess.SubprocessError), acquire_git_worktree_lock(resolved_common):
         bundle_refs = list_git_bundle_node_refs(resolved_bundle, namespace=cleaned_ns)
         if not bundle_refs:
             return False
@@ -1643,7 +1653,7 @@ def remap_repo_snapshot_namespace(
         new_ref = node_snapshot_ref_name(node_id, namespace=new_namespace)
         commands.append(f"update {new_ref} {sha}")
         commands.append(f"delete {old_ref}")
-    with acquire_git_worktree_lock(common_dir), suppress(OSError, subprocess.SubprocessError):
+    with suppress(OSError, subprocess.SubprocessError), acquire_git_worktree_lock(common_dir):
         return len(old_refs) if update_snapshot_refs(common_dir, commands) else 0
     return 0
 

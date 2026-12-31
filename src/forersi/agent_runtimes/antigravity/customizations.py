@@ -320,7 +320,12 @@ def agy_healthy_family_model_slugs(
             slug for slug in ordered_families if slug.startswith("claude-") and "opus" not in slug
         )
     if "gemini" in clean_family:
-        preferred_gemini = ("gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium")
+        preferred_gemini = (
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-helium",
+        )
         return tuple(
             dict.fromkeys(
                 [

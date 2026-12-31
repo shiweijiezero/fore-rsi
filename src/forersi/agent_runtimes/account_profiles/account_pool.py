@@ -7,9 +7,9 @@ Single state owner for:
   - Cross-session `<state_root>/account_profiles/<harness>/active_occupancy.json` with locked
     per-seat sync, dead-PID / real `workflow.json` (`state`) & `agent_states.json` pruning, and
     immediate slot release on member retirement (`#71/#94`).
-  - Waterfall drain scheduling by `min(weekly_reset_at, membership_expires_at)`, O(1) Desktop 20%
-    5h buffer check, control-seat weight (`0.25`), fresh-conversation waterfall yielding, and
-    unified `quota_exhausted` lease state preserving conversation context.
+  - Waterfall drain scheduling by `min(weekly_reset_at, membership_expires_at)`, O(1) Desktop
+    active-account tie-break, control-seat weight (`0.25`), fresh-conversation waterfall yielding,
+    and unified `quota_exhausted` lease state preserving conversation context.
   - Session OAuth pool configuration (`account_profiles.json`), CLI spec parsing, and dual-layer
     RSI coupled session discovery (`outer` <-> managed `inner` sessions).
 """
@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict
 
 from forersi.agent_runtimes.isolation import PAYG_API_KEY_ENV_VARS
 from forersi.config import WorkflowConfig
@@ -40,17 +40,18 @@ from .profile_store import (
     SIGNED_OUT_PROFILE_ID,
     SavedAccountProfile,
     _desktop_agy_identity_fingerprint,
+    _quota_state_path,
     active_account_profile_id,
     active_account_profile_stamp,
     list_account_profiles,
     read_stat_cached_json,
+    state_root_for_home,
 )
 from .quota_ledger import (
     ProfileRunwayAssessment,
     _active_occupancy_path,
     _normalize_quota_model_key,
     _occupancy_entry_is_live,
-    _quota_snapshot_path,
     _read_live_occupancy_entries,
     evaluate_profile_runway_slack,
     is_profile_quota_healthy,
@@ -60,7 +61,6 @@ from .quota_ledger import (
 from .session_keys import (
     SESSION_API_KEYS_FILENAME,
     SESSION_OAUTH_PROFILES_FILENAME,
-    SESSION_SINGLE_API_KEY_FILENAME,
     _candidate_session_harness_dirs,
     _deterministic_member_slot_index,
     _resolve_owning_pool_session_dir,
@@ -139,19 +139,6 @@ class _SeatProfileLease(BaseModel):
     anchor_short_reset_at: int | None = None
     post_long_reset_turn_at: float | None = None
     last_turn_at: float | None = None
-
-    @model_validator(mode="before")
-    @classmethod
-    def _normalize_legacy_fields(cls, value: object) -> object:
-        if not isinstance(value, Mapping):
-            return value
-        data = dict(value)
-        raw_state = str(data.get("lease_state") or data.get("standby_state") or "active")
-        data["lease_state"] = (
-            "quota_exhausted" if raw_state in ("quota_exhausted", "quota_standby") else "active"
-        )
-        data.setdefault("model_key", "*")
-        return data
 
 
 @dataclass(frozen=True, slots=True)
@@ -482,22 +469,22 @@ def _rank_candidates(
     def concurrency_tier(item: ProfileRunwayAssessment) -> int:
         return int(max(0.0, item.active_seat_count) // _EDF_SOFT_CONCURRENCY_CAP)
 
-    # Anchor 6h wave 0 per concurrency tier so saturated earlier-deadline accounts never shift
-    # wave boundaries for under-cap spillover accounts.
-    earliest_by_tier: dict[int, float] = {}
+    # Anchor 6h wave 0 per (pi_tier, concurrency_tier) so saturated or lower-priority accounts never
+    # shift wave boundaries for under-cap accounts in another tier.
+    earliest_by_tier: dict[tuple[int, int], float] = {}
     for item in assessed:
         if item.effective_deadline_at is not None:
-            tier = concurrency_tier(item)
-            previous = earliest_by_tier.get(tier)
+            tier_key = (item.pi_tier, concurrency_tier(item))
+            previous = earliest_by_tier.get(tier_key)
             if previous is None or item.effective_deadline_at < previous:
-                earliest_by_tier[tier] = item.effective_deadline_at
+                earliest_by_tier[tier_key] = item.effective_deadline_at
 
     def sort_key(item: ProfileRunwayAssessment) -> tuple[object, ...]:
         tier = concurrency_tier(item)
         deadline = (
             item.effective_deadline_at if item.effective_deadline_at is not None else float("inf")
         )
-        earliest_deadline = earliest_by_tier.get(tier)
+        earliest_deadline = earliest_by_tier.get((item.pi_tier, tier))
         deadline_wave: float = (
             float(int(max(0.0, deadline - earliest_deadline) // _EDF_DEADLINE_WAVE_SECONDS))
             if (math.isfinite(deadline) and earliest_deadline is not None)
@@ -536,13 +523,16 @@ def _should_preempt_warm_lease(
         and best.active_seat_count < _EDF_SOFT_CONCURRENCY_CAP
     ):
         return True
-    if current.effective_deadline_at is None or best.effective_deadline_at is None:
-        return False
-    delta_deadline = current.effective_deadline_at - best.effective_deadline_at
-    if delta_deadline >= _EDF_DEADLINE_WAVE_SECONDS:
+    if current.effective_deadline_at is None and best.effective_deadline_at is not None:
         return best.active_seat_count < _EDF_SOFT_CONCURRENCY_CAP
-    if delta_deadline <= -_EDF_DEADLINE_WAVE_SECONDS:
+    if current.effective_deadline_at is not None and best.effective_deadline_at is None:
         return False
+    if current.effective_deadline_at is not None and best.effective_deadline_at is not None:
+        delta_deadline = current.effective_deadline_at - best.effective_deadline_at
+        if delta_deadline >= _EDF_DEADLINE_WAVE_SECONDS:
+            return best.active_seat_count < _EDF_SOFT_CONCURRENCY_CAP
+        if delta_deadline <= -_EDF_DEADLINE_WAVE_SECONDS:
+            return False
     if best.is_desktop_active and not current.is_desktop_active:
         return False
     # Both counts are computed with `exclude_seat=base_full`, so `>= 1.0` equals a real >=2-seat skew.
@@ -596,6 +586,9 @@ def _desired_seat_profile(
         and lease.lease_state != "quota_exhausted"
         and lease.profile_id in by_id
         and lease.profile_id not in excluded
+        and is_profile_quota_healthy(
+            normalized, by_id[lease.profile_id], model=default_model, home=home, now=now
+        )
     ):
         return (by_id[lease.profile_id], None, False)
 
@@ -717,18 +710,33 @@ def session_oauth_state_signature(
     session_directory: Path, *, include_host_profiles: bool = True, home: Path | None = None
 ) -> tuple[object, ...]:
     signature: list[object] = [os.environ.get(var) for var in PAYG_API_KEY_ENV_VARS]
+    quota_snaps_by_harness: dict[str, list[tuple[str, tuple[int, int, int]]]] = {}
+    if include_host_profiles:
+        quota_dir = state_root_for_home(home) / "subscription_quota"
+        with suppress(OSError), os.scandir(quota_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if not name.endswith(".json"):
+                    continue
+                harness_prefix = name[:-5].split("--", 1)[0]
+                if harness_prefix in _HARNESS_ORDER:
+                    with suppress(OSError):
+                        st = entry.stat()
+                        quota_snaps_by_harness.setdefault(harness_prefix, []).append(
+                            (name, (st.st_ino, st.st_mtime_ns, st.st_size))
+                        )
     for harness in _HARNESS_ORDER:
         harness_dir = _session_harness_dir(harness, session_directory)
         for filename in (
             _SESSION_OAUTH_PROFILES_FILENAME,
             SESSION_API_KEYS_FILENAME,
-            SESSION_SINGLE_API_KEY_FILENAME,
         ):
             signature.append(_fast_stat(harness_dir / filename))
         if include_host_profiles:
             signature.append(active_account_profile_stamp(harness, home=home))
             signature.append(_fast_stat(_active_occupancy_path(harness, home=home)))
-            signature.append(_fast_stat(_quota_snapshot_path(harness, home=home)))
+            signature.append(_fast_stat(_quota_state_path(harness, home=home)))
+            signature.append(tuple(sorted(quota_snaps_by_harness.get(harness, ()))))
     return tuple(signature)
 
 
@@ -790,17 +798,35 @@ def _commit_seat_profile_lease(
             old_profile=old_profile,
             new_profile=chosen,
         )
-    leases[base_full_seat] = _SeatProfileLease(
+    existing = leases.get(base_full_seat)
+    same_active_lease = bool(
+        existing is not None
+        and existing.profile_id == chosen.profile_id
+        and existing.lease_state == "active"
+    )
+    updated_lease = _SeatProfileLease(
         profile_id=chosen.profile_id,
         model_key=model_key,
-        pinned_at=now,
+        pinned_at=existing.pinned_at if same_active_lease else now,
         fingerprint=chosen.fingerprint,
         organization_id=chosen.organization_id,
         lease_state="active",
-        anchor_long_reset_at=assessment.long_resets_at if assessment else None,
-        anchor_short_reset_at=assessment.short_resets_at if assessment else None,
+        anchor_long_reset_at=(
+            assessment.long_resets_at
+            if (assessment is not None and assessment.long_resets_at is not None)
+            else (existing.anchor_long_reset_at if same_active_lease else None)
+        ),
+        anchor_short_reset_at=(
+            assessment.short_resets_at
+            if (assessment is not None and assessment.short_resets_at is not None)
+            else (existing.anchor_short_reset_at if same_active_lease else None)
+        ),
+        post_long_reset_turn_at=existing.post_long_reset_turn_at if same_active_lease else None,
+        last_turn_at=existing.last_turn_at if same_active_lease else None,
     )
-    _write_leases(payload, leases)
+    if existing != updated_lease:
+        leases[base_full_seat] = updated_lease
+        _write_leases(payload, leases)
     _sync_seat_occupancy(
         normalized,
         session_dir=workflow_directory,
@@ -1006,11 +1032,22 @@ def reconcile_seat_oauth_lease_after_turn(
             return desired.profile_id
 
         if current_profile is not None:
-            post_turn = (
-                now
-                if (current_assessment and current_assessment.crossed_long_reset_at is not None)
-                else (existing.post_long_reset_turn_at if existing else None)
+            existing_post_turn = (
+                existing.post_long_reset_turn_at
+                if (existing is not None and existing.profile_id == current_profile.profile_id)
+                else None
             )
+            if current_assessment and current_assessment.crossed_long_reset_at is not None:
+                post_turn = (
+                    existing_post_turn
+                    if (
+                        existing_post_turn is not None
+                        and existing_post_turn >= current_assessment.crossed_long_reset_at
+                    )
+                    else now
+                )
+            else:
+                post_turn = existing_post_turn
             leases[base_full] = _SeatProfileLease(
                 profile_id=current_profile.profile_id,
                 model_key=model_key,
@@ -1020,12 +1057,18 @@ def reconcile_seat_oauth_lease_after_turn(
                 lease_state="active" if current_assessment is not None else "quota_exhausted",
                 anchor_long_reset_at=(
                     current_assessment.long_resets_at
-                    if current_assessment
+                    if (
+                        current_assessment is not None
+                        and current_assessment.long_resets_at is not None
+                    )
                     else (existing.anchor_long_reset_at if existing else None)
                 ),
                 anchor_short_reset_at=(
                     current_assessment.short_resets_at
-                    if current_assessment
+                    if (
+                        current_assessment is not None
+                        and current_assessment.short_resets_at is not None
+                    )
                     else (existing.anchor_short_reset_at if existing else None)
                 ),
                 post_long_reset_turn_at=post_turn,
@@ -1652,11 +1695,7 @@ def _locate_pool_payloads(
             Mapping,
         )
     ]
-    enabled_docs = [
-        (idx, doc)
-        for idx, doc in enumerate(docs)
-        if "enabled_profiles" in doc
-    ]
+    enabled_docs = [(idx, doc) for idx, doc in enumerate(docs) if "enabled_profiles" in doc]
     if enabled_docs:
         raw_policy = max(
             enabled_docs,

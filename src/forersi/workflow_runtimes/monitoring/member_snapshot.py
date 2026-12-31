@@ -424,7 +424,9 @@ def build_saved_member_state_entry(
         if prior_entries is not None
         else _read_preserved_member_entry(workflow.runtime_directory, workgroup, agent_name)
     )
-    preserved_acct = _preserved_member_account(prior_entry) if state in ("retired", "failed") else None
+    preserved_acct = (
+        _preserved_member_account(prior_entry) if state in ("retired", "failed") else None
+    )
     if preserved_acct is not None:
         acct_profile, acct_label = preserved_acct
     else:

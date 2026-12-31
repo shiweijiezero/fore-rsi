@@ -41,7 +41,7 @@ __all__ = [
 class InboxNoticeCheckpoint(BaseModel):
     """Unread workflow, Watchdog, Supervisor, or 1-to-1 peer notice persisted across resume."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     sender: str = "workflow"
     message: str
@@ -69,6 +69,7 @@ class Workgroup:
         self.agents: dict[str, BaseAgent] = {}
         self.retired_records: dict[str, tuple[Path, ...]] = {}
         self.saved_inboxes: dict[str, list[InboxMessage]] = {}
+        self._lifecycle_lock = asyncio.Lock()
 
     def member[AgentT: BaseAgent](self, role: type[AgentT]) -> AgentT:
         """Return the active member of `role` in a workgroup with one instance per role."""
@@ -470,43 +471,55 @@ class Workgroup:
             not agent.state.is_terminal for agent in agents_snapshot
         )
 
+    _CLOSE_MEMBERS_LOCK_TIMEOUT_SECONDS = 5.0
+
     async def reactivate_members(self, workflow: BaseWorkflow) -> bool:
         """Reactivate dormant `RETIRED` or quota-recovered `is_paused_like` members in place."""
-        await self.discard_failed_members(
-            external_slot_ownership=workflow.owns_workgroup_member_names_externally(
-                self.workgroup_name
+        async with self._lifecycle_lock:
+            await self._discard_failed_members_unlocked(
+                external_slot_ownership=workflow.owns_workgroup_member_names_externally(
+                    self.workgroup_name
+                )
             )
-        )
-        for agent in tuple(self.agents.values()):
-            if agent.agent_runtime.closed:
-                await self.discard_member(agent)
-                continue
-            if (
-                agent.state == AgentState.RETIRED
-                and not await workflow.agent_scheduler.reactivate_agent(agent)
-            ):
-                await self.discard_member(agent)
-            elif agent.state.is_paused_like and not workflow.standby:
-                cfg = agent.agent_runtime.agent_config
-                if not workflow.agent_scheduler.is_pair_exhausted(
-                    canonical_harness_name(cfg.harness),
-                    cfg.model,
+            for agent in tuple(self.agents.values()):
+                if agent.agent_runtime.closed:
+                    await self._discard_member_unlocked(agent)
+                    continue
+                if (
+                    agent.state == AgentState.RETIRED
+                    and not await workflow.agent_scheduler.reactivate_agent(agent)
                 ):
-                    await agent.set_state(agent.idle_state)
-        return self.has_active_members()
+                    await self._discard_member_unlocked(agent)
+                elif agent.state.is_paused_like and not workflow.standby:
+                    cfg = agent.agent_runtime.agent_config
+                    if not workflow.agent_scheduler.is_pair_exhausted(
+                        canonical_harness_name(cfg.harness),
+                        cfg.model,
+                    ):
+                        await agent.set_state(agent.idle_state)
+            return self.has_active_members()
 
     async def close_members(self, *, retire: bool = True) -> None:
         """Close all active members concurrently, recording retired history only when `retire=True`."""
-        members = tuple(self.agents.values())
-        if not members:
-            return
-        results = await asyncio.gather(
-            *(self.discard_member(agent, record_retired=retire) for agent in members),
-            return_exceptions=True,
-        )
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
+        acquired = False
+        with suppress(TimeoutError):
+            async with asyncio.timeout(self._CLOSE_MEMBERS_LOCK_TIMEOUT_SECONDS):
+                await self._lifecycle_lock.acquire()
+                acquired = True
+        try:
+            members = tuple(self.agents.values())
+            if not members:
+                return
+            results = await asyncio.gather(
+                *(self._discard_member_unlocked(agent, record_retired=retire) for agent in members),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+        finally:
+            if acquired:
+                self._lifecycle_lock.release()
 
     async def discard_member(
         self,
@@ -516,6 +529,23 @@ class Workgroup:
         record_retired: bool = True,
     ) -> None:
         """Close `agent`, optionally archive its retired transcript paths, and remove it from `self.agents`."""
+        async with self._lifecycle_lock:
+            await self._discard_member_unlocked(
+                agent,
+                forget_saved_name=forget_saved_name,
+                record_retired=record_retired,
+            )
+
+    async def _discard_member_unlocked(
+        self,
+        agent: BaseAgent,
+        *,
+        forget_saved_name: bool = False,
+        record_retired: bool = True,
+    ) -> None:
+        """Internal unlocked member teardown guarded by identity checks on `self.agents`."""
+        if self.agents.get(agent.agent_name) is not agent:
+            return
         if forget_saved_name:
             if self.saved_agent_names.get(agent.role_name) == agent.agent_name:
                 self.saved_agent_names.pop(agent.role_name, None)
@@ -525,6 +555,7 @@ class Workgroup:
         try:
             await agent.close(retire=record_retired)
         finally:
+            still_owner = self.agents.get(agent.agent_name) is agent
             if unread := agent.take_inbox():
                 self.stash_saved_inbox(agent.agent_name, unread, prepend=True)
             if record_retired:
@@ -533,14 +564,16 @@ class Workgroup:
                 self.retired_records[key] = tuple(
                     dict.fromkeys((*self.retired_records.get(key, ()), *current_files))
                 )
-                await asyncio.to_thread(
-                    release_member_session_oauth_lease,
-                    agent.agent_runtime.harness_name,
-                    agent.base_workflow.session_directory,
-                    self.workgroup_name,
-                    agent.agent_name,
-                )
-            self.agents.pop(agent.agent_name, None)
+                if still_owner:
+                    await asyncio.to_thread(
+                        release_member_session_oauth_lease,
+                        agent.agent_runtime.harness_name,
+                        agent.base_workflow.session_directory,
+                        self.workgroup_name,
+                        agent.agent_name,
+                    )
+            if self.agents.get(agent.agent_name) is agent:
+                self.agents.pop(agent.agent_name, None)
 
     async def discard_failed_members(
         self,
@@ -548,6 +581,17 @@ class Workgroup:
         external_slot_ownership: bool = False,
     ) -> list[BaseAgent]:
         """Close and remove any `FAILED` members, assigning seat-preserving successor names."""
+        async with self._lifecycle_lock:
+            return await self._discard_failed_members_unlocked(
+                external_slot_ownership=external_slot_ownership,
+            )
+
+    async def _discard_failed_members_unlocked(
+        self,
+        *,
+        external_slot_ownership: bool = False,
+    ) -> list[BaseAgent]:
+        """Internal unlocked scan and teardown for `FAILED` members."""
         failed = [
             agent for agent in tuple(self.agents.values()) if agent.state == AgentState.FAILED
         ]
@@ -562,7 +606,7 @@ class Workgroup:
             if self.saved_agent_names.get(agent.role_name) == agent.agent_name:
                 successor_by_role[agent.role_name] = next_name
         results = await asyncio.gather(
-            *(self.discard_member(agent, forget_saved_name=True) for agent in failed),
+            *(self._discard_member_unlocked(agent, forget_saved_name=True) for agent in failed),
             return_exceptions=True,
         )
         for next_name in successor_members:

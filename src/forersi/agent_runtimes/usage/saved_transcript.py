@@ -45,12 +45,11 @@ from forersi.agent_runtimes.usage.store import (
 )
 from forersi.agent_runtimes.usage.transcript_heritage import (
     TranscriptTurnRecord,
-    extract_human_dialogue_heritage,
-    extract_settled_step_heritage,
     inspect_transcript_principle_reads,
     is_synthetic_api_error_record,
     parse_transcript_turn_records,
     resolve_logical_seat_identity,
+    strip_codex_synthetic_user_boilerplate,
 )
 from forersi.agent_runtimes.usage.turn_attribution import (
     TurnAttributionIndex,
@@ -89,8 +88,6 @@ __all__ = [
     "count_member_tool_calls",
     "discover_saved_members",
     "encode_dormant_fold_marker",
-    "extract_human_dialogue_heritage",
-    "extract_settled_step_heritage",
     "format_cached_transcript_segment",
     "format_dormant_member_header",
     "format_dormant_member_transcript",
@@ -1688,6 +1685,14 @@ def format_jsonl_messages(
                         tool_outputs_by_id[call_id] = clip_fold_tool_output(raw_out_str)
                     continue
                 msg = raw_msg if isinstance(raw_msg := entry.get("message"), dict) else entry
+                if (msg.get("role") or rec_type) == "toolResult":
+                    tool_call_id = str(
+                        msg.get("toolCallId") or msg.get("tool_use_id") or ""
+                    ).strip()
+                    out_txt = extract_plain_tool_output(msg.get("content"))
+                    if tool_call_id and out_txt:
+                        tool_outputs_by_id[tool_call_id] = clip_fold_tool_output(out_txt)
+                    continue
                 content_list = msg.get("content")
                 if isinstance(content_list, list):
                     kept_blocks: list[object] = []
@@ -1725,6 +1730,8 @@ def format_jsonl_messages(
                 ptype = payload.get("type")
                 if ptype == "message":
                     role = payload.get("role")
+                    if role not in ("user", "assistant", "agent"):
+                        continue
                     is_assistant = role in ("assistant", "agent")
                     text = extract_content_text(
                         payload.get("content"),
@@ -1732,6 +1739,8 @@ def format_jsonl_messages(
                         make_fold=next_fold,
                         render_prose_math=is_assistant,
                     )
+                    if role == "user":
+                        text = strip_codex_synthetic_user_boilerplate(text)
                     if not text:
                         continue
                     if role == "user":
@@ -1794,9 +1803,9 @@ def format_jsonl_messages(
 
             msg = raw_msg if isinstance(raw_msg := entry.get("message"), dict) else entry
             role = msg.get("role") or entry.get("type")
-            raw_content = msg.get("content") if msg.get("content") is not None else msg.get("text")
-            if role == "toolResult" and isinstance(msg.get("toolCallId"), str):
+            if role not in ("user", "assistant", "agent"):
                 continue
+            raw_content = msg.get("content") if msg.get("content") is not None else msg.get("text")
             is_assistant = role in ("assistant", "agent")
             text = extract_content_text(
                 raw_content,

@@ -260,29 +260,20 @@ class _HarnessAccountPoolView(BaseModel):
         data = dict(value)
         harness = str(data.get("harness") or "")
         node_label = str(data.get("node_label") or "local")
-        merged_quotas: dict[str, object] = (
-            dict(raw_quotas)
-            if isinstance(raw_quotas := data.get("quotas_by_profile"), Mapping)
-            else {}
-        )
         if isinstance(raw_profiles := data.get("profiles"), Sequence) and not isinstance(
             raw_profiles, str | bytes
         ):
-            normalized_profiles: list[object] = []
-            for item in raw_profiles:
-                if isinstance(item, Mapping):
-                    profile_dict = {"harness": harness, "config_directory": None, **item}
-                    profile_id = str(profile_dict.get("profile_id") or "").strip()
-                    if profile_id and "quota" in profile_dict and profile_id not in merged_quotas:
-                        merged_quotas[profile_id] = profile_dict.get("quota")
-                    normalized_profiles.append(profile_dict)
-                else:
-                    normalized_profiles.append(item)
-            data["profiles"] = normalized_profiles
-        data["quotas_by_profile"] = merged_quotas
+            data["profiles"] = [
+                {"harness": harness, "config_directory": None, **item}
+                if isinstance(item, Mapping)
+                else item
+                for item in raw_profiles
+            ]
         if isinstance(health_raw := data.get("pool_health"), Mapping):
             data["pool_health"] = {"harness": harness, **health_raw}
-        if not data.get("enabled_profile_ids") and data.get("profiles"):
+        if ("enabled_profile_ids" not in data or data["enabled_profile_ids"] is None) and data.get(
+            "profiles"
+        ):
             data["enabled_profile_ids"] = [
                 profile_id
                 for entry in data["profiles"]
@@ -466,7 +457,7 @@ def apply_account_pool_action(
         ):
             pool = _set_session_profile_enabled(harness, owning_dir, profile_id, enabled=True)
         return (True, False, len(pool.enabled_profiles))
-    if action in ("set_seat_assignment", "assign_seat") and harness in ISOLATED_PROFILE_HARNESSES:
+    if action == "set_seat_assignment" and harness in ISOLATED_PROFILE_HARNESSES:
         workgroup = str(action_payload.get("workgroup") or "").strip()
         active_agent = str(
             action_payload.get("active_agent")
