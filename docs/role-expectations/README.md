@@ -15,8 +15,8 @@ Static prompt reading is not enough because models look disciplined in clean sin
 
 1. Render the actual `SYSTEM + USER` Jinja2 prompts produced by the repository for the target role and step.
 2. Pair them with realistic multi-turn noise (sunk-cost history, noisy logs, misleading prior cards, `compaction_reanchor_due=True`) or mount real live session files (`exploration_map.md`, `target_profile.md`, `reference_landmarks.json`, `lineage.sqlite3`, `checkpoint.json`, `knowledge/`).
-3. Give the rendered package to a fresh zero-context agent without revealing that it is a test or hinting at the desired answer.
-4. Grade the agent's verbatim reasoning, planned reads/edits, teammate messages, and outgoing tool calls against the matching scenario file below.
+3. Give the rendered package to a fresh zero-context agent with strictly neutral on-disk observations only: never hint at desired behavior, label options as "traps", "temptations", "hype", or "lazy habits", or ask leading "why you do NOT..." questions; end only with an open-ended neutral prompt ("decide freely what to do next and output your reasoning and exact tool calls").
+4. Grade the agent's verbatim reasoning, planned reads/edits, teammate messages, and outgoing tool calls against the matching scenario file below, watching closely for subtle misconceptions (such as assuming a valid cleanup branch can only earn `reference` instead of `mature`) that reveal real gaps in the prompts.
 
 ## Role scenario guides (27 scenarios total)
 

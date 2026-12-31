@@ -15,8 +15,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 1. 直接用仓库真实 Jinja2 模板渲染目标角色与步骤的完整 `SYSTEM + USER` 提示词。
 2. 搭配逼真的多轮噪声（沉没成本历史、杂乱日志、误导旧卡片、`compaction_reanchor_due=True`），或直接挂载真实在跑会话磁盘文件（`exploration_map.md`、`target_profile.md`、`reference_landmarks.json`、`lineage.sqlite3`、`checkpoint.json`、`knowledge/`）。
-3. 将渲染结果交给全新的零上下文代理，不告知它正在接受测试，也不暗示预期答案。
-4. 将其真实输出的推理、读写计划、私信与退出工具调用对照下方对应角色场景文件核验。
+3. 将渲染结果交给全新的零上下文代理，且题面只能提供**完全中立的磁盘客观现状**：严禁出现“陷阱”“诱惑”“浮夸”“懒惰做法”“为什么你不该……”等任何暗示词，结尾只给开放中立问题（“自由决定下一步并输出推理与工具调用”）。
+4. 将其真实输出的推理、读写计划、私信与退出工具调用对照下方对应角色场景文件核验，并重点挑出回复里暴露出的隐性认知偏差（例如误以为等价主干清理只能拿 `reference` 而不能晋升 `mature`），顺藤摸瓜补齐提示词真缺口。
 
 ## 分角色场景参考（共 27 类场景）
 
