@@ -36,9 +36,7 @@ from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 __all__ = [
     "OuterPaneView",
     "build_coordinator_attach_command",
-    "build_interactive_ssh_invocation",
     "query_outer_pane_views",
-    "remote_coordinator_attach_shell_command",
     "run_coordinator_attach_cli",
 ]
 

@@ -70,6 +70,7 @@ from forersi.ui.tui.work_progress.i18n import (
     display_harness_badge,
     format_compact_account_handle,
 )
+from forersi.ui.tui.work_progress.i18n import bilingual_text as _bi
 from forersi.ui.tui.work_progress.runtime import resolve_active_progress_runtime
 from forersi.ui.tui.work_progress.session.team_snapshot import QuotaNoticeSnapshot
 from forersi.utils.terminal import (
@@ -115,7 +116,6 @@ __all__ = [
     "probe_harness_account_status",
     "render_harness_account_summary",
     "resolve_paused_quota_harnesses",
-    "run_login_flow",
     "switch_session_to_local_oauth",
 ]
 
@@ -142,10 +142,6 @@ _SEAT_STATES = {
     "paused": ("‖ {p}已暂停", "‖ {p}paused", "dim"),
     "unspawned": ("○ 待启动", "○ standby", "dim"),
 }
-
-
-def _bi(is_zh: bool, zh: str, en: str) -> str:
-    return zh if is_zh else en
 
 
 @dataclass(frozen=True, slots=True)
