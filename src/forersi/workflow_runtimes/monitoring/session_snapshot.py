@@ -567,10 +567,16 @@ def _top_level_root_id(
 
 def _format_lineage_summary(nodes: Sequence[NodeSnapshot]) -> str:
     """Render a compact single-line root-lineage concentration summary for non-baseline nodes."""
-    non_baseline = [n for n in nodes if n.exploration_id != BASELINE_ID]
+    non_baseline = [
+        n
+        for n in nodes
+        if n.exploration_id != BASELINE_ID
+        and n.status != "rejected"
+        and not (n.status == "selecting" and not n.parent_ids)
+    ]
     if not non_baseline:
         return ""
-    parent_map = {n.exploration_id: n.parent_ids for n in nodes}
+    parent_map = {n.exploration_id: n.parent_ids for n in nodes if n.status != "rejected"}
     roots_by_id = {
         n.exploration_id: _top_level_root_id(n.exploration_id, parent_map) for n in non_baseline
     }
@@ -608,18 +614,20 @@ def _format_lineage_summary(nodes: Sequence[NodeSnapshot]) -> str:
 
 
 def _format_model_families_summary(members: Sequence[MemberSnapshot]) -> str:
-    """Render active Explorer vs Checker model families so Watchdog spots same-family fallback immediately."""
+    """Render active builder vs Checker model families so Watchdog spots same-family fallback immediately."""
     live = [m for m in members if m.state != "retired"]
-    explorers = [m for m in live if m.role == "Explorer"]
+    builder_roles = ("Explorer", "Supervisor", "Maintainer")
+    builders = [m for m in live if m.role in builder_roles]
     checkers = [m for m in live if m.role == "Checker"]
-    if not explorers or not checkers:
+    if not builders or not checkers:
         return ""
     from forersi.workflow_runtimes.agent_scheduler import infer_model_family
 
-    explorer_fams = sorted(
+    builder_label = "/".join(dict.fromkeys(m.role for m in builders))
+    builder_fams = sorted(
         {
             fam
-            for m in explorers
+            for m in builders
             if (fam := infer_model_family(m.harness, m.model)) and fam != "unknown"
         }
     )
@@ -630,12 +638,12 @@ def _format_model_families_summary(members: Sequence[MemberSnapshot]) -> str:
             if (fam := infer_model_family(m.harness, m.model)) and fam != "unknown"
         }
     )
-    if not explorer_fams or not checker_fams:
+    if not builder_fams or not checker_fams:
         return ""
-    overlap = sorted(set(explorer_fams) & set(checker_fams))
+    overlap = sorted(set(builder_fams) & set(checker_fams))
     status = f"same-family overlap: {', '.join(overlap)}" if overlap else "cross-family"
     return (
-        f"Model families: Explorer={','.join(explorer_fams)}, "
+        f"Model families: {builder_label}={','.join(builder_fams)}, "
         f"Checker={','.join(checker_fams)} ({status})."
     )
 

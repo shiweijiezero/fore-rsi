@@ -12,7 +12,7 @@ Run a zero-context blind review on session `{{ target_session_directory }}`. {{ 
 {% if all_zero_code_diff | default(false) %}
 ### Fast-Path Blind Verification (Host-Verified 0-Diff Candidate{% if candidate_entries | length > 1 %}s{% endif %})
 
-Host diff verification confirmed zero code changes against the declared base snapshot (or an unpopulated workspace). Complete a concise 1-turn check without reading untouched repo modules or `private_eval_dir`: inspect `artifacts/`, recorded `ExperimentResultRecord` entries, and the author claim/record files directly, confirm no hidden reusable asset was overlooked, and settle via `{{ tool }}` (`retire` for dead ends/empty shells, `reference` only for genuine high-value profiling/disproof findings, or `revise` if follow-up is needed).
+Host diff verification confirmed zero code changes against the declared base snapshot (or an unpopulated workspace). Complete a concise fast-path check without reading untouched repo modules or `private_eval_dir`: inspect `artifacts/`, recorded `ExperimentResultRecord` entries, and the author claim/record files directly, confirm no hidden reusable asset was overlooked, and settle via `{{ tool }}` (`retire` for dead ends/empty shells, `reference` only for genuine high-value profiling/disproof findings, or `revise` if follow-up is needed).
 
 {{ snapshot_brief }}
 - Exploration map: `{{ exploration_map_path }}`
@@ -53,7 +53,7 @@ Call `{{ tool }}` directly (1-2 brief lead-in lines max; do not duplicate the fu
 - Scope: {{ cand.review_kind_label }}{% if cand.is_zero_code_diff %} (host-verified `0-diff`; inspect `artifacts/` and claims directly){% endif %}
 - {% if cand.is_isolated_checkout %}Isolated read-only checkout{% else %}Read-only checkout (put temp probes in OS temp dir){% endif %}: `{{ cand.checkout_path }}`
 {% if cand.parent_coordinates %}- Parent & `#0` coordinates: {{ cand.parent_coordinates | join("; ") }}
-{% endif %}{% if cand.structural_ledger %}- Structural & expectation ledger:
+{% endif %}{% if cand.structural_ledger %}- Structural ledger:
 {% for line in cand.structural_ledger %}  - {{ line }}
 {% endfor %}{% endif %}{% if cand.changed_files_summary %}- Incremental diff vs parent ({{ cand.changed_files_summary }}):
 {% for row in cand.changed_file_coordinates %}  - {{ row }}

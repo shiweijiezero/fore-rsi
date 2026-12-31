@@ -1523,7 +1523,8 @@ class ExperimenterAgent(BaseAgent):
         """Submit one or a batch of pure objective `ExperimentResultRecord` entries and wake Explorers immediately.
 
         Pass either `result={...}` for a single candidate or `results=[{...}, ...]` for a batch.
-        Keep each `summary` concise (`<= 200` chars; longer logs or breakdowns belong in `artifacts`).
+        Keep each `summary` to one short factual sentence (longer logs or breakdowns belong in
+        `artifacts`).
         Use `label` to distinguish protocol slices or faster harnesses (re-running `#0` under the
         same `label` when needed for fair comparison). Never decides promotion; every submitted
         candidate wakes its Explorer immediately.

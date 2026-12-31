@@ -821,9 +821,17 @@ def _format_default_role_skeleton_summary(workflow: TaskPoolWorkflow) -> str | N
     """Format a compact 1-line summary of the 0-token default role skeleton for Coordinator intake."""
     available_roles = {*workflow.agent_roles, *workflow.companion_role_names}
     if workflow.workflow_name == "rsi-default":
-        role_quotas: tuple[tuple[str, int], ...] = (("Supervisor", 1), ("Checker", 1))
+        quotas: list[tuple[str, int]] = [("Supervisor", 1), ("Checker", 1)]
+        if "Watchdog" in available_roles:
+            quotas.append(("Watchdog", 1))
+        role_quotas: tuple[tuple[str, int], ...] = tuple(quotas)
+    elif workflow.workflow_name == "forersi-maintain":
+        quotas = [("Maintainer", 1), ("Checker", 1)]
+        if "Watchdog" in available_roles:
+            quotas.append(("Watchdog", 1))
+        role_quotas = tuple(quotas)
     elif "Explorer" in available_roles and "Checker" in available_roles:
-        quotas: list[tuple[str, int]] = [("Explorer", 1)]
+        quotas = [("Explorer", 1)]
         if "Experimenter" in available_roles:
             quotas.append(("Experimenter", 1))
         quotas.append(("Checker", 1))
@@ -1198,6 +1206,29 @@ async def commit_coordinator_task_submission(
                     "constraints": task_submission.constraints.model_copy(update=carried_cadence)
                 }
             )
+        # Preserve already-configured sidecar roles omitted from revision >= 2 edits
+        # (explicit `quota=0` or `[]` entries remain authoritative and disable the sidecar).
+        preserved_sidecars = {
+            role_name: [alloc.model_copy() for alloc in prior_allocs]
+            for role_name, prior_allocs in prior_task.task_submission.agent_team.roles.items()
+            if role_name in workflow.companion_role_names
+            and role_name not in task_submission.agent_team.roles
+            and prior_allocs
+        }
+        if preserved_sidecars:
+            task_submission = task_submission.model_copy(
+                update={
+                    "agent_team": task_submission.agent_team.model_copy(
+                        update={
+                            "roles": {
+                                **task_submission.agent_team.roles,
+                                **preserved_sidecars,
+                            }
+                        }
+                    )
+                }
+            )
+            effective_roles = {**effective_roles, **preserved_sidecars}
 
     disk_auto_resume = (
         await asyncio.to_thread(quota_auto_resume_preference, workflow.session_directory)

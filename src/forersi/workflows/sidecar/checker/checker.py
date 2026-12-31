@@ -961,15 +961,6 @@ def is_verified_zero_code_diff_candidate(
     return False
 
 
-_DIAGNOSTIC_ANCHOR_PREFIXES: tuple[str, ...] = (
-    "fast_early_stop",
-    "early_stop",
-    "smoke",
-    "diag",
-    "debug",
-)
-
-
 def _attempt_sort_key(path: Path) -> tuple[int, str]:
     stem = path.stem
     tail = stem.rsplit("attempt-", 1)[-1]
@@ -985,7 +976,7 @@ def _build_candidate_structural_ledger(
     diff_coords: dict[str, object],
     is_baseline: bool,
 ) -> list[str]:
-    """Assemble compact factual LOC, target-vs-achieved, baseline-anchor, and retry-variance lines."""
+    """Assemble compact factual LOC, baseline-anchor, and retry-variance lines for Step 1."""
     ledger: list[str] = []
     base_item: ExplorationItem | None = None
     if not is_baseline:
@@ -1043,30 +1034,8 @@ def _build_candidate_structural_ledger(
             )
             ledger.append(f"Code footprint: {tot_l}L total{delta_s}{mod_s}")
 
-    # 2. Declared target vs achieved measurement
+    # 2. Missing #0 baseline anchor note (strictly objective; author expectations live in Step 2)
     checker_results = item.results_for_viewer("checker")
-    achieved_by_key: dict[tuple[str, str], float] = {}
-    for m in item.measurements:
-        if m.value is not None:
-            achieved_by_key[m.condition.strip().lower(), m.metric.strip().lower()] = float(m.value)
-    for rec in checker_results:
-        lbl_low = rec.label.strip().lower()
-        for k, v in rec.metrics.items():
-            achieved_by_key[lbl_low, k.strip().lower()] = float(v)
-    target_parts: list[str] = []
-    for tm in item.target_metrics:
-        if tm.expected_value is None:
-            continue
-        val = achieved_by_key.get((tm.condition.strip().lower(), tm.metric.strip().lower()))
-        u_s = f" {tm.unit}" if tm.unit else ""
-        ach_s = f"{val:g}{u_s}" if val is not None else "not measured"
-        target_parts.append(
-            f"`{tm.condition} / {tm.metric}` expected {tm.expected_value:g}{u_s} -> achieved {ach_s}"
-        )
-    if target_parts:
-        ledger.append("Declared target vs achieved: " + "; ".join(target_parts[:6]))
-
-    # 3. Missing #0 baseline anchor warning
     if not is_baseline and base_item is not None:
         base_labels = {
             r.label.strip().lower() for r in base_item.results_for_viewer("checker") if r.label
@@ -1081,12 +1050,7 @@ def _build_candidate_structural_ledger(
                 ]
             )
         )
-        missing_base = [
-            lbl
-            for lbl in cand_labels
-            if lbl.lower() not in base_labels
-            and not any(lbl.lower().startswith(p) for p in _DIAGNOSTIC_ANCHOR_PREFIXES)
-        ]
+        missing_base = [lbl for lbl in cand_labels if lbl.lower() not in base_labels]
         if missing_base:
             ledger.append(
                 "Missing `#0` anchor: eval label(s) "
@@ -1094,7 +1058,7 @@ def _build_candidate_structural_ledger(
                 + " have no `#0` baseline run on disk"
             )
 
-    # 4. Same-label retry variance stats (archived attempt-*.json + current results)
+    # 3. Same-label retry variance stats (archived attempt-*.json + current results)
     series_vals: dict[tuple[str, str], list[float]] = {}
     if item_dir.is_dir():
         for arch in sorted(
@@ -1291,6 +1255,29 @@ def _write_candidate_author_claim_file(
         "## Author Claim Summary",
         spec.author_claim_headline.strip() or "(none supplied)",
     ]
+    if item.target_metrics:
+        achieved_by_key: dict[tuple[str, str], float] = {}
+        for m in item.measurements:
+            if m.value is not None:
+                achieved_by_key[m.condition.strip().lower(), m.metric.strip().lower()] = float(
+                    m.value
+                )
+        for rec in item.results_for_viewer("checker"):
+            lbl_low = rec.label.strip().lower()
+            for k, v in rec.metrics.items():
+                achieved_by_key[lbl_low, k.strip().lower()] = float(v)
+        target_rows: list[str] = []
+        for tm in item.target_metrics:
+            if tm.expected_value is None:
+                continue
+            val = achieved_by_key.get((tm.condition.strip().lower(), tm.metric.strip().lower()))
+            u_s = f" {tm.unit}" if tm.unit else ""
+            ach_s = f"{val:g}{u_s}" if val is not None else "not measured"
+            target_rows.append(
+                f"- `{tm.condition} / {tm.metric}`: expected {tm.expected_value:g}{u_s}, achieved {ach_s}"
+            )
+        if target_rows:
+            sections.extend(["", "## Declared Target vs Achieved", *target_rows])
     if item.causal_notes.strip():
         sections.extend(["", "## Author Causal Notes", item.causal_notes.strip()])
     write_private_text(claim_path, "\n".join(sections).rstrip() + "\n")
