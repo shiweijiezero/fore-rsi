@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -983,6 +984,7 @@ class ExplorerAgent(BaseAgent):
             exploration_id=eid,
             summary=cleaned_summary,
             reusable_contributions=clean_reusable,
+            submission_token=uuid4().hex[:16],
         )
         slot.feedback = None
         self.step_next_state = ExplorerStep.BLIND_CHECK

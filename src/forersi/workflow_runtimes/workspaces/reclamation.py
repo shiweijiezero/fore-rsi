@@ -1168,6 +1168,7 @@ def execute_reclaim_targets(
                 existing_meta is not None
                 and (
                     existing_meta.is_clean_checkout
+                    or existing_meta.is_unpopulated_workspace
                     or extract_archived_patch_diff(member_patch) is not None
                 )
                 and (
