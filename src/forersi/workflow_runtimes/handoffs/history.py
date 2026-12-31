@@ -464,7 +464,12 @@ def build_seat_heritage_handoff_lines(
     return tuple(rows)
 
 
-def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
+def build_compaction_heritage_lines(
+    agent: BaseAgent,
+    *,
+    omit_inlined_intent: bool = False,
+    omit_inlined_register: bool = False,
+) -> tuple[str, ...]:
     """Emit complete raw transcript slices and core on-disk paths after same-window `512K` compaction."""
     if agent.role_name == "Checker":
         return ()
@@ -493,14 +498,15 @@ def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
             "`read_file` specific `[Lstart-Lend]` ranges in the complete `full=` file only for "
             f"tool calls, outputs, or state you care about): {refs}"
         )
-    from forersi.workflow_runtimes.knowledge.shared_docs import (
-        OPERATOR_INTENT_FILENAME,
-        resolve_session_brief_path,
-    )
+    if not omit_inlined_intent:
+        from forersi.workflow_runtimes.knowledge.shared_docs import (
+            OPERATOR_INTENT_FILENAME,
+            resolve_session_brief_path,
+        )
 
-    intent_file = resolve_session_brief_path(intent_dir, OPERATOR_INTENT_FILENAME)
-    if intent_file.is_file():
-        rows.append(f"- Operator intent: `{intent_file}`")
+        intent_file = resolve_session_brief_path(intent_dir, OPERATOR_INTENT_FILENAME)
+        if intent_file.is_file():
+            rows.append(f"- Operator intent: `{intent_file}`")
     map_file = _resolve_session_map_path(intent_dir) or _resolve_session_map_path(session_dir)
     if map_file is not None:
         rows.append(f"- Exploration map: `{map_file}`")
@@ -510,9 +516,10 @@ def build_compaction_heritage_lines(agent: BaseAgent) -> tuple[str, ...]:
             "- Active worktree / seat workspace directory on disk: "
             + ", ".join(f"`{ws}`" for ws in active_workspaces)
         )
-    reg_file = agent.persistent_register_path()
-    if reg_file is not None and reg_file.is_file():
-        rows.append(f"- Seat working register: `{reg_file}`")
+    if not omit_inlined_register:
+        reg_file = agent.persistent_register_path()
+        if reg_file is not None and reg_file.is_file():
+            rows.append(f"- Seat working register: `{reg_file}`")
     index_file = lineage_heritage_path(session_dir, wg_name, agent.agent_name)
     if index_file.is_file():
         rows.append(f"- Earlier shifts raw directory index: `{index_file}`")

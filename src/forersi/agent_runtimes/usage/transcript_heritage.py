@@ -31,6 +31,8 @@ from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.utils.paths import write_private_text
 
 __all__ = [
+    "FORERSI_INJECTED_END",
+    "FORERSI_INJECTED_START",
     "TranscriptTurnRecord",
     "extract_human_dialogue_heritage",
     "extract_settled_step_heritage",
@@ -44,8 +46,16 @@ __all__ = [
     "resolve_heritage_transcript_paths",
     "resolve_logical_seat_identity",
     "strip_injected_prompt_wrappers",
+    "wrap_injected_prompt_block",
 ]
 
+FORERSI_INJECTED_START = "<!-- forersi:injected:start -->"
+FORERSI_INJECTED_END = "<!-- forersi:injected:end -->"
+_INJECTED_HTML_BLOCK_RE = re.compile(
+    rf"{re.escape(FORERSI_INJECTED_START)}.*?{re.escape(FORERSI_INJECTED_END)}",
+    flags=re.DOTALL,
+)
+_FOCUS_PREFIX_RE = re.compile(r"^\[Focus:[^\]]*\]\s*")
 SYSTEM_REMINDER_BLOCK_RE = re.compile(
     r"<system-reminder>.*?</system-reminder>",
     flags=re.DOTALL | re.IGNORECASE,
@@ -57,15 +67,19 @@ CLAUDE_LOCAL_COMMAND_TAG_RE = re.compile(
 )
 _INJECTED_TURN1_OR_COMPACTION_PREFIXES = (
     "Clean-boundary conversation rotation (",
+    "Clean-boundary shift handoff (",
     "Context overflow reset:",
     "Fresh restart after a mid-turn reset (",
     "Your earlier conversation context was just compacted.",
+    "Your conversation just compacted at the 512K limit",
 )
 _INJECTED_HANDOFF_END_MARKERS = (
     "Turn-1 mandatory reread (`operator_intent.md` + session reference files on disk):",
     "Re-read `operator_intent.md` and raw primary files directly in full from the paths given in your step prompt before acting.",
     "Mandatory post-compaction re-anchor rule:",
     "Session reference files on disk (open as needed):",
+    "Reference files on disk:",
+    "- Earlier shifts raw directory index:",
 )
 _INJECTED_PROMPT_TAIL_MARKERS = (
     "\n# Live Working Register",
@@ -221,12 +235,27 @@ class TranscriptTurnRecord:
     end_line: int = 0
 
 
+def wrap_injected_prompt_block(block: str) -> str:
+    """Wrap a runtime-injected prompt block in canonical delimiters for lossless transcript stripping."""
+    cleaned = block.strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith(FORERSI_INJECTED_START) and cleaned.endswith(FORERSI_INJECTED_END):
+        return cleaned
+    return f"{FORERSI_INJECTED_START}\n{cleaned}\n{FORERSI_INJECTED_END}"
+
+
 def strip_injected_prompt_wrappers(raw_text: str) -> str:
-    """Remove `<USER_REQUEST>`, `<system-reminder>`, Turn-1 handoff headers, and tail registers."""
+    """Remove `<USER_REQUEST>`, `<system-reminder>`, canonical injected blocks, and legacy wrappers."""
     unwrapped = extract_user_request(raw_text)
     without_reminders = SYSTEM_REMINDER_BLOCK_RE.sub("", unwrapped)
-    cleaned = CLAUDE_LOCAL_COMMAND_TAG_RE.sub("", without_reminders).strip()
-    while cleaned.startswith(_INJECTED_TURN1_OR_COMPACTION_PREFIXES):
+    without_tags = CLAUDE_LOCAL_COMMAND_TAG_RE.sub("", without_reminders)
+    cleaned = _INJECTED_HTML_BLOCK_RE.sub("", without_tags).strip()
+    while True:
+        probe = _FOCUS_PREFIX_RE.sub("", cleaned, count=1)
+        if not probe.startswith(_INJECTED_TURN1_OR_COMPACTION_PREFIXES):
+            break
+        cleaned = probe
         cut_after = -1
         for marker in _INJECTED_HANDOFF_END_MARKERS:
             pos = cleaned.find(marker)
@@ -288,15 +317,7 @@ def extract_human_dialogue_heritage(
         turns.extend(parse_transcript_turn_records(path))
 
     def _clean_human_prompt(raw: str) -> str:
-        cleaned = raw.strip()
-        for marker in (
-            "\n# Live Working Register",
-            "\n# Active Task Requirements",
-            "\n# Task Requirements Update",
-        ):
-            if marker in cleaned:
-                cleaned = cleaned.split(marker, 1)[0].strip()
-        return cleaned
+        return strip_injected_prompt_wrappers(raw)
 
     human_turns = [
         turn

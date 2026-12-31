@@ -277,7 +277,13 @@ def render_turn1_briefing_markdown(
     return combined
 
 
-def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int | None = None) -> str:
+def build_agent_compaction_note(
+    agent: BaseAgent,
+    *,
+    max_bytes: int | None = None,
+    omit_inlined_intent: bool = False,
+    omit_inlined_register: bool = False,
+) -> str:
     """Build a natural-language tail reminder to selectively re-ground via filtered text + raw transcript."""
     if agent.role_name == "Checker":
         return ""
@@ -290,7 +296,11 @@ def build_agent_compaction_note(agent: BaseAgent, *, max_bytes: int | None = Non
         "needed (never read only the tail), and open specific `[Lstart-Lend]` ranges in the "
         "complete raw transcript only for tool calls, outputs, or state you care about:"
     )
-    rows = build_compaction_heritage_lines(agent)
+    rows = build_compaction_heritage_lines(
+        agent,
+        omit_inlined_intent=omit_inlined_intent,
+        omit_inlined_register=omit_inlined_register,
+    )
     blocks = [_format_focus_headline(agent, msg)]
     if rows:
         blocks.append("\n".join(rows))

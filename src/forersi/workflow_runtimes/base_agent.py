@@ -748,11 +748,13 @@ class BaseAgent:
         is_fresh_turn1: bool = False,
     ) -> str:
         """Assemble `message` with on-disk anchor context; same-window compaction notes append at tail."""
+        from forersi.agent_runtimes.usage.transcript_heritage import wrap_injected_prompt_block
+
         composed = message
         if intent_context_block and intent_context_block not in composed:
-            composed = f"{intent_context_block}\n\n{composed}"
+            composed = f"{wrap_injected_prompt_block(intent_context_block)}\n\n{composed}"
         if pending_handoff:
-            composed = f"{pending_handoff}\n\n{composed}"
+            composed = f"{wrap_injected_prompt_block(pending_handoff)}\n\n{composed}"
 
         is_reanchor_or_handoff = bool(pending_handoff is not None or reanchor_triggered)
         is_anchor_turn = bool(is_fresh_turn1 or is_reanchor_or_handoff)
@@ -763,7 +765,7 @@ class BaseAgent:
                     with suppress(OSError, UnicodeDecodeError):
                         reg_text = coord_reg.read_text(encoding="utf-8", errors="replace").strip()
                         if reg_text and reg_text not in composed:
-                            composed = f"{composed.rstrip()}\n\n{reg_text}"
+                            composed = f"{composed.rstrip()}\n\n{wrap_injected_prompt_block(reg_text)}"
             elif self.workflow_config.WORKING_REGISTER_HEADING not in composed:
                 composed = append_working_register_reminder(
                     composed,
@@ -775,9 +777,13 @@ class BaseAgent:
                     compaction_reanchor_due=bool(reanchor_triggered),
                 )
         if not pending_handoff and reanchor_triggered:
-            reanchor_note = build_agent_compaction_note(self).strip()
+            reanchor_note = build_agent_compaction_note(
+                self,
+                omit_inlined_intent=bool(intent_context_block),
+                omit_inlined_register=(self.workflow_config.WORKING_REGISTER_HEADING in composed),
+            ).strip()
             if reanchor_note and reanchor_note not in composed:
-                composed = f"{composed.rstrip()}\n\n{reanchor_note}"
+                composed = f"{composed.rstrip()}\n\n{wrap_injected_prompt_block(reanchor_note)}"
         return composed
 
     def pending_inbox(self) -> list[InboxMessage]:
@@ -2015,20 +2021,26 @@ class BaseAgent:
                 and not self.agent_runtime.step_completed
             ):
                 last_inflight_compaction_count = self.observed_compaction_events
-                if not self.agent_runtime.operator_chat_owned:
+                if (
+                    not self.agent_runtime.operator_chat_owned
+                    and self.agent_runtime.has_live_headless_process()
+                ):
                     reanchor_notice = (
                         await asyncio.to_thread(build_agent_compaction_note, self)
                     ).strip()
                     if reanchor_notice:
+                        from forersi.agent_runtimes.usage.transcript_heritage import (
+                            wrap_injected_prompt_block,
+                        )
+
                         with suppress(*TURN_RUNTIME_EXCEPTIONS):
                             await self.agent_runtime.send_message(
-                                reanchor_notice,
+                                wrap_injected_prompt_block(reanchor_notice),
                                 mode="steer",
                                 sender="workflow",
                             )
-                        # Keep `compaction_detected_since_last_step` armed so if the model was
-                        # already settling its exit tool when the mid-turn steer landed, the next
-                        # normal turn tail still delivers the full primary-record re-read reminder.
+                            self.consume_compaction_notice()
+                            self.last_reanchored_compaction_events = self.observed_compaction_events
             if (
                 not watermark_wrapup_steered
                 and not self.agent_runtime.operator_chat_owned

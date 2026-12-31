@@ -44,14 +44,6 @@ __all__ = [
 
 TURN_SENDERS_DIRNAME = "turn_senders"
 _ENTRY_MEMBERS_FILENAME = ".entry_members"
-_WORKING_REGISTER_SPLIT_TOKEN = f"\n{WorkflowConfig.WORKING_REGISTER_HEADING}"
-_HANDOFF_HEADLINE_PREFIXES: tuple[str, ...] = (
-    "Clean-boundary conversation rotation (",
-    "Fresh restart after a mid-turn reset (",
-    "Context overflow recovery (",
-    "Context compaction recovery",
-    "Your earlier conversation context was just compacted",
-)
 _TURN_1_VERIFICATION_MARKER = "Turn-1 disk reality check:"
 _MAX_CACHED_ATTRIBUTION_INDICES = 256
 _ATTRIBUTION_CACHE_LOCK = threading.Lock()
@@ -114,8 +106,10 @@ def turn_prompt_fingerprint(raw_text: str) -> str:
 
 
 def extract_turn_step_body(raw_text: str) -> str:
-    """Strip trailing working-register reminders and prepended handoff/intent blocks from `raw_text`."""
-    body = raw_text.split(_WORKING_REGISTER_SPLIT_TOKEN, 1)[0].strip()
+    """Strip canonical injected blocks, trailing working registers, and legacy handoff headers."""
+    from forersi.agent_runtimes.usage.transcript_heritage import strip_injected_prompt_wrappers
+
+    body = strip_injected_prompt_wrappers(raw_text)
     if not body:
         return ""
 
@@ -125,12 +119,6 @@ def extract_turn_step_body(raw_text: str) -> str:
         split_parts = after_marker.split("\n\n", 1)
         if len(split_parts) == 2 and split_parts[1].strip():
             body = split_parts[1].strip()
-
-    while body.startswith(_HANDOFF_HEADLINE_PREFIXES):
-        parts = body.split("\n\n", 1)
-        if len(parts) < 2 or not parts[1].strip():
-            break
-        body = parts[1].strip()
 
     return body
 

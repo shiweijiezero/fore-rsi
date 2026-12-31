@@ -781,11 +781,10 @@ class ExplorerPoolDriver:
         reanchor_due, compaction_due = agent.reanchor_due, agent.compaction_reanchor_due
         agent.dispatched_step_turns += 1
         reanchor = [
-            wf.operator_intent_path,
-            *resolve_principle_paths(("eval", "oversight", "code_style", "ui_copy")),
+            *resolve_principle_paths(("eval", "oversight", "code_style")),
         ]
         if wf.reference_landmarks_path.is_file():
-            reanchor.insert(1, wf.reference_landmarks_path)
+            reanchor.insert(0, wf.reference_landmarks_path)
         active = next((i for i in items if i.exploration_id == slot.active_item_id), None)
         is_opening_baseline = (not wf.has_baseline_item()) or (
             slot.active_item_id == BASELINE_ID
