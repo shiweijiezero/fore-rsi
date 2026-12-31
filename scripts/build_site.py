@@ -181,6 +181,15 @@ PAGE_SPECS: tuple[PageSpec, ...] = (
         "docs/code-review_zh.md",
     ),
     PageSpec(
+        "role-expectations",
+        "Contributing",
+        "开发与贡献",
+        "Role Expectations & Blind Checks",
+        "各角色预期与盲演参考",
+        "docs/role-expectations.md",
+        "docs/role-expectations_zh.md",
+    ),
+    PageSpec(
         "ci-cd",
         "Contributing",
         "开发与贡献",
