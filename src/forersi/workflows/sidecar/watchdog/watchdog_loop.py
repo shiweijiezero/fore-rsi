@@ -980,11 +980,22 @@ async def _deliver_watchdog_message_on_workflow(
                 and await parent.coordinator.preempt_and_steer(plain_text, sender=sender)
             ):
                 return True
+            effective_key = coalesce_key or "watchdog_message"
             parent.coordinator.deliver_inbox_message(
                 plain_text,
                 sender=sender,
-                coalesce_key=coalesce_key,
+                coalesce_key=effective_key,
             )
+            if (
+                parent.coordinator.state != AgentState.RUNNING
+                and parent.is_resident_coordinator_enabled()
+            ):
+                parent.emit_coordinator_event(
+                    kind="escalation_request",
+                    source=sender,
+                    coalesce_key=effective_key,
+                    summary=plain_text,
+                )
             return True
         parent.notify_intent_ambiguity(plain_text, source=sender)
         return True
