@@ -381,6 +381,7 @@ class AttachedKnowledgeLiveSidecar:
                 explorer_slots=explorer_slots,
                 allow_proactive_scouting=allow_proactive_scouting,
             )
+            baseline_settled = has_settled_baseline(items)
             wake_eval = evaluate_live_wake(
                 items,
                 last_seen_settled_count=sub_wf.checkpoint.last_seen_settled_count,
@@ -390,7 +391,7 @@ class AttachedKnowledgeLiveSidecar:
                 interval_seconds=eff_interval,
                 retired_cooldown_seconds=eff_retired_cooldown,
                 kb_interval=kb_interval,
-                require_interval_for_positive_when_unbounded=False,
+                require_interval_for_positive_when_unbounded=True,
                 allow_proactive_scouting=eff_proactive,
             )
             has_new_settled = wake_eval.settled_delta > 0
@@ -401,7 +402,7 @@ class AttachedKnowledgeLiveSidecar:
                 periodic_enabled
                 and allow_proactive_scouting
                 and not sub_wf.checkpoint.opening_pioneer_done
-                and has_settled_baseline(items)
+                and baseline_settled
             )
             periodic_due = wake_eval.periodic_due
             resumed_draft_due = sub_wf.has_unfinished_draft()
@@ -451,6 +452,7 @@ class AttachedKnowledgeLiveSidecar:
                 positive_settled_count=wake_eval.positive_settled_count,
                 is_stagnation_scouting_turn=wake_eval.is_stagnation_scouting_turn,
                 network_reachability=net_state,
+                baseline_settled=baseline_settled,
             )
             # Re-wake immediately if a teammate or Watchdog messaged mid-turn.
             if sub_wf.has_pending_lead_wakeup() or sub_wf.checkpoint.pending_focuses:

@@ -19,7 +19,7 @@ Distill durable 9-section knowledge from `--reference` session(s) {{ reference_s
 {% if primary_node_lines %}{% for line in primary_node_lines %}  {{ line }}
 {% endfor %}{% endif %}
 1. Inspect primary workspace modules, patches, raw `artifacts/`, transcripts, and cached repos/papers FIRST alongside `{{ operator_intent_path }}`, `{{ draft_index_path }}`, and relevant `<category>/index.md` files in `{{ draft_knowledge_dir }}/`.
-2. Apply write-time maintenance FIRST inside `{{ draft_knowledge_dir }}/` per your system prompt (coherent in-place merge/rewrite, single-topic sibling splits, overwrite `code_refs.md`, remove obsolete or disproved cards and fix relative links, and scope failure boundaries as conditioned hypotheses).
+2. Apply write-time maintenance FIRST inside `{{ draft_knowledge_dir }}/` per your system prompt: keep every card readable on its own for someone with no session context (explain what task and metric with unit/direction it addresses upfront in Section 1 `Background and Motivation`, how the approach works, and under what premises it succeeds or fails rather than issuing bans or declaring directions closed; define terms on first use and use mechanism names rather than bare `#N` node IDs as prose subjects), merge or rewrite coherently in place, split multi-mechanism cards into focused siblings, overwrite `code_refs.md`, and remove obsolete or disproved cards while fixing relative links.
 3. Explain what you verified from primary sources and what you merged, rewrote, added, or removed, then call `{{ tool }}` in this same turn.
 {% if reference_knowledge_dirs or record_claim_lines %}
 Secondary narratives & session cards (unverified claims — inspect ONLY AFTER primary evidence above):

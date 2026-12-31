@@ -21,6 +21,7 @@ from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
+    SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationPool,
 )
@@ -34,6 +35,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import compute_proportional_pacing
+from forersi.workflow_runtimes.monitoring.session_snapshot import read_pool_items_safe
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -106,10 +108,15 @@ def normalize_focus_note(raw_focus: str | None) -> str:
 
 
 def has_settled_baseline(items: Sequence[ExplorationItem]) -> bool:
-    """Return `True` once `#0` baseline has produced measured results or settled."""
+    """Return `True` once `#0` baseline has settled, recorded experiment results, or valid/reference measurements."""
     for item in items:
         if (item.exploration_id or "").strip() == BASELINE_ID and (
-            item.status in _ALL_SETTLED_STATUSES or bool(item.measurements)
+            item.status in SETTLED_EXPLORATION_STATUSES
+            or bool(item.experiment_results)
+            or any(
+                m.status in ("valid", "reference") and m.value is not None
+                for m in item.measurements
+            )
         ):
             return True
     return False
@@ -248,7 +255,7 @@ def evaluate_live_wake(
     interval_seconds: float = DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS,
     retired_cooldown_seconds: float | None = None,
     kb_interval: int | None = None,
-    require_interval_for_positive_when_unbounded: bool = False,
+    require_interval_for_positive_when_unbounded: bool = True,
     allow_proactive_scouting: bool = True,
     now: float | None = None,
 ) -> LiveWakeEvaluation:
@@ -257,8 +264,10 @@ def evaluate_live_wake(
     Called by both `AttachedKnowledgeLiveSidecar.maybe_curate` and standalone
     `SidecarKnowledgeLiveWorkflow.run_lead_subflow` so attached and standalone modes share one
     cadence policy:
-      - Positive progress (`mature` / `reference`): wake on `positive_delta >= kb_interval` (or any
-        positive node when `kb_interval is None` in attached mode) or once `interval_seconds` elapses.
+      - Positive progress (`mature` / `reference`): wake on `positive_delta >= kb_interval` when
+        a positive batch threshold `kb_interval > 0` is configured, or once `interval_seconds`
+        elapses (batching unbounded single settlements when `kb_interval is None` instead of
+        waking on every individual node).
       - Retired-only progress (`positive_delta == 0` and `settled_delta > 0`): require both a
         meaningful batch (`>= max(6, kb_interval or 6)`) and cooldown (`>= retired_cooldown_seconds`).
     """
@@ -481,9 +490,10 @@ class SidecarKnowledgeLiveWorkflow(
                 require_interval_for_positive_when_unbounded=True,
                 allow_proactive_scouting=eff_proactive,
             )
+            baseline_settled = has_settled_baseline(items)
             has_message = self.has_pending_lead_wakeup() or bool(self.checkpoint.pending_focuses)
             opening_due = not self.checkpoint.opening_pioneer_done and (
-                has_settled_baseline(items) or not target_live
+                baseline_settled or not target_live
             )
             periodic_due = (
                 wake_eval.periodic_due
@@ -512,6 +522,7 @@ class SidecarKnowledgeLiveWorkflow(
                     settled_count=wake_eval.settled_count,
                     positive_settled_count=wake_eval.positive_settled_count,
                     is_stagnation_scouting_turn=wake_eval.is_stagnation_scouting_turn,
+                    baseline_settled=baseline_settled,
                 )
                 if not target_live:
                     ran_after_stop = True
@@ -527,6 +538,7 @@ class SidecarKnowledgeLiveWorkflow(
                     settled_count=wake_eval.settled_count,
                     positive_settled_count=wake_eval.positive_settled_count,
                     is_stagnation_scouting_turn=False,
+                    baseline_settled=baseline_settled,
                 )
                 return
             with suppress(TimeoutError):
@@ -549,9 +561,17 @@ class SidecarKnowledgeLiveWorkflow(
         positive_settled_count: int = 0,
         is_stagnation_scouting_turn: bool = False,
         network_reachability: str | None = None,
+        baseline_settled: bool | None = None,
     ) -> KnowledgeTurnOutcome:
         """Execute one live `knowledge-1` turn inside the private draft workspace and publish atomically."""
         target_session = self.resolve_target_session_dir()
+        baseline_ready = (
+            baseline_settled
+            if baseline_settled is not None
+            else await asyncio.to_thread(
+                lambda: has_settled_baseline(read_pool_items_safe(target_session))
+            )
+        )
         clean_net = (network_reachability or "").strip()
         net_state = clean_net or await asyncio.to_thread(probe_network_reachability)
         effective_cache = (self.attached_parent or self).shared_cache
@@ -616,7 +636,8 @@ class SidecarKnowledgeLiveWorkflow(
                 lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
                 if agent.inbox or (lead_group is not None and lead_group.saved_inboxes):
                     self.checkpoint.pending_wake_reasons.append("team_message_received")
-            self.checkpoint.opening_pioneer_done = True
+            if baseline_ready:
+                self.checkpoint.opening_pioneer_done = True
             self.checkpoint.last_seen_settled_count = max(
                 self.checkpoint.last_seen_settled_count,
                 settled_count,

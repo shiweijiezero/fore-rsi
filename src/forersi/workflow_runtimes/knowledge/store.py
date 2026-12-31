@@ -91,7 +91,7 @@ LOCAL_OVERLAY_SNAPSHOT_PREFIX = "@local/"
 _TEMPLATES_DIR = (Path(__file__).resolve().parent / "templates").resolve()
 
 KNOWLEDGE_SECTIONS_EN: tuple[str, ...] = (
-    "Motivation",
+    "Background and Motivation",
     "Applicability",
     "Principles and Analysis",
     "Method and Implementation",
@@ -102,7 +102,7 @@ KNOWLEDGE_SECTIONS_EN: tuple[str, ...] = (
     "References",
 )
 KNOWLEDGE_SECTIONS_ZH: tuple[str, ...] = (
-    "动机",
+    "背景与动机",
     "适用场景",
     "原理与分析",
     "方法与实现",
