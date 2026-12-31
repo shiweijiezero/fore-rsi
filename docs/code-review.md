@@ -73,7 +73,7 @@ Once Pass 0 holds, inspect the change in four separate passes, setting aside ear
 
 ## Realistic blind behavioral checks for prompt and workflow edits
 
-When editing `.j2` templates, role principles, step routing, or oversight signals, verify the rendered prompts against realistic zero-context blind role-play (including multi-turn sunk-cost noise and post-compaction re-anchoring) using the standalone per-role reference baseline and 22 cross-domain check scenarios in [docs/role-expectations.md](role-expectations.md).
+When editing `.j2` templates, role principles, step routing, or oversight signals, verify the rendered prompts against realistic zero-context blind role-play (including multi-turn sunk-cost noise and post-compaction re-anchoring) using the per-role guides and 22 cross-domain check scenarios in [docs/role-expectations/](role-expectations/README.md).
 
 ## Pull request workflow
 

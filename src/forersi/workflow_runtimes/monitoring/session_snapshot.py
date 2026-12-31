@@ -512,9 +512,16 @@ def summarize_external_landmarks(
             if prev is None or (val > prev if meas.direction == "higher" else val < prev):
                 best_by_key[key] = val
 
-    entries: list[str] = []
+    kind_priority = {
+        "leaderboard_target": 0,
+        "paper_sota": 1,
+        "oss_floor": 2,
+        "theoretical_bound": 3,
+        "official_reference": 4,
+    }
+    scored_entries: list[tuple[tuple[int, int, int], str]] = []
     has_unbeaten = False
-    for lm in active_landmarks:
+    for idx, lm in enumerate(active_landmarks):
         axis = (
             f"{lm.condition}/{lm.metric}"
             if lm.condition and lm.metric
@@ -525,6 +532,7 @@ def summarize_external_landmarks(
         matched_keys = [
             key for key in best_by_key if lm in match_active_landmarks_for_key(key, (lm,))
         ]
+        kp = kind_priority.get(lm.kind, 3)
         if matched_keys:
             direction = lm.direction or matched_keys[0][3]
             best_val = (
@@ -535,16 +543,23 @@ def summarize_external_landmarks(
             beaten = (best_val >= lm.value) if direction == "higher" else (best_val <= lm.value)
             if not beaten:
                 has_unbeaten = True
-            entries.append(
-                f"{lm.label}={lm.value:g}{unit_suffix} ({axis}{dir_part}, {lm.kind}; "
-                f"best={best_val:g}, {'beaten' if beaten else 'unbeaten'})"
+            scored_entries.append(
+                (
+                    (1 if beaten else 0, kp, idx),
+                    f"{lm.label}={lm.value:g}{unit_suffix} ({axis}{dir_part}, {lm.kind}; "
+                    f"best={best_val:g}, {'beaten' if beaten else 'unbeaten'})",
+                )
             )
         else:
             has_unbeaten = True
-            entries.append(
-                f"{lm.label}={lm.value:g}{unit_suffix} ({axis}{dir_part}, {lm.kind}; unmatched)"
+            scored_entries.append(
+                (
+                    (0, kp, idx),
+                    f"{lm.label}={lm.value:g}{unit_suffix} ({axis}{dir_part}, {lm.kind}; unmatched)",
+                )
             )
-    return tuple(entries), has_unbeaten
+    scored_entries.sort(key=lambda pair: pair[0])
+    return tuple(text for _, text in scored_entries), has_unbeaten
 
 
 def _top_level_root_id(

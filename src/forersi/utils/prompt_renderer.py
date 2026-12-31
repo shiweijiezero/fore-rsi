@@ -689,7 +689,7 @@ def format_human_catalog_summary(value: object) -> str:
                 lm_parts.append(f"{lbl} (`{cond} / {met}`={val_v}{u_s}{dir_s}{kind_s})")
             if lm_parts:
                 summaries.append(
-                    f"External landmarks (unmatched split/metric): {'; '.join(lm_parts)}"
+                    f"External landmarks (unmatched condition/metric): {'; '.join(lm_parts)}"
                 )
             continue
         cond = entry.get("condition", "default")
@@ -699,27 +699,42 @@ def format_human_catalog_summary(value: object) -> str:
         direction = entry.get("direction", "higher")
         base_v = entry.get("baseline_value")
         best_v = entry.get("best_value")
-        best_id = entry.get("best_item_id", "?")
+        raw_best_source = entry.get("best_source") or entry.get("best_item_id")
+        if raw_best_source:
+            src_s = str(raw_best_source).strip()
+            best_source_label = src_s if src_s.startswith("#") else f"#{src_s}"
+        else:
+            best_source_label = "#?"
         if base_v is not None:
             base_clause = f"#0 baseline {base_v}{unit_s}"
         elif entry.get("baseline_settled"):
             base_clause = "not measured on #0"
         else:
             base_clause = "pending #0"
-        best_clause = f"current best {best_v}{unit_s} on #{best_id}"
+        best_clause = f"current best {best_v}{unit_s} on {best_source_label}"
         extras: list[str] = []
         floor = entry.get("strongest_floor")
         if isinstance(floor, Mapping):
             fl_label = floor.get("label", "external floor")
             fl_val = floor.get("value")
-            fl_gap = entry.get("best_vs_floor_pct")
+            fl_cmp = entry.get("best_vs_floor")
+            fl_gap = (
+                fl_cmp.get("relative_vs_anchor_pct")
+                if isinstance(fl_cmp, Mapping)
+                else entry.get("best_vs_floor_pct")
+            )
             gap_s = f" ({fl_gap:+.1f}% vs floor)" if isinstance(fl_gap, (int, float)) else ""
             extras.append(f"external floor {fl_label}={fl_val}{unit_s}{gap_s}")
         target = entry.get("strongest_target")
         if isinstance(target, Mapping):
             tg_label = target.get("label", "target")
             tg_val = target.get("value")
-            tg_gap = entry.get("best_vs_target_pct")
+            tg_cmp = entry.get("best_vs_target")
+            tg_gap = (
+                tg_cmp.get("relative_vs_anchor_pct")
+                if isinstance(tg_cmp, Mapping)
+                else entry.get("best_vs_target_pct")
+            )
             gap_s = f" ({tg_gap:+.1f}% vs target)" if isinstance(tg_gap, (int, float)) else ""
             extras.append(f"target {tg_label}={tg_val}{unit_s}{gap_s}")
         tail = f"; {', '.join(extras)}" if extras else ""

@@ -71,7 +71,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## 提示词与工作流改动的逼真盲演行为校验
 
-修改 `.j2` 提示词、角色原则、步骤流转或监督信号时，对照独立的各角色情形化预期基线与 22 类跨领域逼真盲演场景（含长上下文沉没成本噪声与压缩后重锚定）进行零上下文验证，见 [docs/role-expectations_zh.md](role-expectations_zh.md)。
+修改 `.j2` 提示词、角色原则、步骤流转或监督信号时，对照按角色拆分的预期工作基线与 22 类跨领域逼真盲演场景（含长上下文沉没成本噪声与压缩后重锚定）进行零上下文验证，见 [docs/role-expectations/](role-expectations/README_zh.md)。
 
 ## Pull Request 流程
 
