@@ -1105,8 +1105,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         mature_conds.add(m.condition)
 
         ranked: list[tuple[tuple[int, int, int], dict[str, object]]] = []
+        unmatched_rows: list[dict[str, object]] = []
         mature_seen: dict[str, int] = {}
         for idx, entry in enumerate(catalog_rows):
+            if "unmatched_external_landmarks" in entry:
+                unmatched_rows.append(dict(entry))
+                continue
             best_val = entry.get("best_value")
             best_src = entry.get("best_source")
             if best_val is None:
@@ -1183,8 +1187,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         "exploration_map_path": str(self.exploration_map_path),
                     }
                 )
+                catalog.extend(unmatched_rows)
                 return catalog
-        return [r for _, r in ranked]
+        return [r for _, r in ranked] + unmatched_rows
 
     def active_workflow_source(self) -> str:
         """Return active workflow spec governing newly created nodes."""

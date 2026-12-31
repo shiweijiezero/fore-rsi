@@ -38,7 +38,11 @@ from forersi.workflow_runtimes.coordinator_agent import (
     TaskSubmissionInput,
     operator_intent_file_path,
 )
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+from forersi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    ExplorationPool,
+    collect_workspace_code_footprint,
+)
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.lead_checker_workflow import (
     steer_lead_member_tool,
@@ -523,6 +527,14 @@ class CheckerAgent(BaseAgent):
                 extra_feedback=spec.previous_checker_feedback,
             )
             diff_coords = collect_candidate_diff_coordinates(pool, item, checkout)
+            structural_ledger = _build_candidate_structural_ledger(
+                pool,
+                item,
+                item_dir,
+                checkout,
+                diff_coords=diff_coords,
+                is_baseline=spec.is_baseline,
+            )
             artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
             checker_results = item.results_for_viewer("checker")
             experiment_result_lines: list[str] = []
@@ -567,6 +579,7 @@ class CheckerAgent(BaseAgent):
                     "baseline_changed_file_coordinates": diff_coords[
                         "baseline_changed_file_coordinates"
                     ],
+                    "structural_ledger": structural_ledger,
                     "experiment_result_lines": experiment_result_lines,
                     "artifacts_dir": artifacts_dir,
                     "artifacts_inventory_text": (
@@ -659,6 +672,7 @@ class CheckerAgent(BaseAgent):
                     local_operator_intent_path=local_intent_path,
                     steering_feedback=steering_feedback,
                 )
+
                 def _checker_retry_prompt() -> str:
                     _, non_mcp_reads = count_member_tool_breakdown(
                         self.base_workflow.session_directory,
@@ -822,10 +836,10 @@ def is_verified_zero_code_diff_candidate(
     *,
     is_baseline: bool = False,
 ) -> bool:
-    """Return `True` only when host evidence unambiguously confirms zero code diff vs primary parent.
+    """Return `True` when host evidence unambiguously confirms zero code diff vs any declared base snapshot.
 
-    Never returns `True` for `#0` baseline or populated multi-parent merges. Falls back to `False`
-    (full blind review) whenever parent resolution, fingerprints, or host diffs are ambiguous.
+    Never returns `True` for `#0` baseline. Falls back to `False` (full blind review) whenever
+    base resolution, fingerprints, or host diffs are ambiguous.
     """
     eid = (item.exploration_id or "").strip()
     if is_baseline or eid == BASELINE_ID:
@@ -838,6 +852,8 @@ def is_verified_zero_code_diff_candidate(
             if raw_pid and (clean_pid := raw_pid.strip().lstrip("#"))
         )
     )
+    prov_pid = (item.provisioned_from_parent_id or "").strip().lstrip("#")
+    anchor_ids = tuple(dict.fromkeys((*unique_parents, *((prov_pid,) if prov_pid else ()))))
     raw_ws = (item.code_workspace_path or "").strip()
     if not raw_ws:
         return False
@@ -850,22 +866,15 @@ def is_verified_zero_code_diff_candidate(
                 meta = read_archived_patch_metadata(patch_path)
                 if meta.is_unpopulated_workspace:
                     return True
-                if meta.is_clean_checkout and len(unique_parents) <= 1:
-                    primary_pid = (
-                        unique_parents[0]
-                        if unique_parents
-                        else (item.provisioned_from_parent_id or "").strip().lstrip("#")
-                    )
-                    if primary_pid:
+                if meta.is_clean_checkout and anchor_ids:
+                    for aid in anchor_ids:
                         with suppress(FileNotFoundError, KeyError):
-                            return pool.get(primary_pid).status == "mature"
+                            if pool.get(aid).status in ("mature", "reference"):
+                                return True
         return False
 
     if not is_populated_checkout_directory(ws_path):
         return True
-
-    if len(unique_parents) > 1:
-        return False
 
     if not (ws_path / ".git").exists() and not list_non_ignored_workspace_files(
         ws_path,
@@ -875,13 +884,10 @@ def is_verified_zero_code_diff_candidate(
     ):
         return True
 
-    primary_parent_id = (
-        unique_parents[0]
-        if unique_parents
-        else (item.provisioned_from_parent_id or "").strip().lstrip("#")
-    )
-    if not primary_parent_id:
-        # Independent root: detect clean untouched import commit (0 tracked/untracked deltas).
+    cand_fp = compute_workspace_fingerprint(ws_path)
+    if not anchor_ids:
+        # Independent root: detect clean untouched import commit (0 tracked/untracked deltas)
+        # or exact fingerprint parity with `#0`.
         if (ws_path / ".git").exists():
             try:
                 rev_cnt = subprocess.run(
@@ -893,50 +899,236 @@ def is_verified_zero_code_diff_candidate(
                 )
                 if rev_cnt.returncode == 0 and rev_cnt.stdout.strip() == "1":
                     git_deltas = collect_git_ref_file_deltas(ws_path, diff_ref="HEAD")
-                    if git_deltas is not None and len(git_deltas[0]) == 0 and len(git_deltas[1]) == 0:
+                    if (
+                        git_deltas is not None
+                        and len(git_deltas[0]) == 0
+                        and len(git_deltas[1]) == 0
+                    ):
                         return True
             except (OSError, subprocess.SubprocessError):
                 pass
-        return False
-    try:
-        parent_item = pool.get(primary_parent_id)
-    except (FileNotFoundError, KeyError):
-        return False
-    if parent_item.status != "mature":
+        with suppress(FileNotFoundError, KeyError):
+            base_item = pool.get(BASELINE_ID)
+            base_ws = (
+                Path(base_item.code_workspace_path)
+                if base_item.code_workspace_path
+                and is_populated_checkout_directory(base_item.code_workspace_path)
+                else None
+            )
+            base_fp = (
+                base_item.verified_workspace_fingerprint
+                or (compute_workspace_fingerprint(base_ws) if base_ws is not None else None)
+                or base_item.submitted_workspace_fingerprint
+            )
+            if cand_fp is not None and base_fp is not None and cand_fp == base_fp:
+                return True
         return False
 
-    parent_ws = (
-        Path(parent_item.code_workspace_path)
-        if parent_item.code_workspace_path
-        and is_populated_checkout_directory(parent_item.code_workspace_path)
-        else None
-    )
-    parent_fp = (
-        parent_item.verified_workspace_fingerprint
-        or (compute_workspace_fingerprint(parent_ws) if parent_ws is not None else None)
-        or parent_item.submitted_workspace_fingerprint
-    )
-    cand_fp = compute_workspace_fingerprint(ws_path)
-    if cand_fp is not None and parent_fp is not None and cand_fp == parent_fp:
-        return True
-
-    clean_parent_commit = resolve_clean_parent_git_commit(
-        ws_path,
-        baseline_workspace_path=parent_ws,
-        baseline_fingerprint=parent_fp,
-    )
-    if clean_parent_commit is not None:
-        git_deltas = collect_git_ref_file_deltas(ws_path, diff_ref=clean_parent_commit)
-        if git_deltas is None:
-            return False
-        tracked, untracked = git_deltas
-        return len(tracked) == 0 and len(untracked) == 0
-
-    if parent_ws is not None and not same_directory(parent_ws, ws_path):
-        modified, deleted_files, created = collect_workspace_tree_file_deltas(parent_ws, ws_path)
-        return len(modified) == 0 and len(deleted_files) == 0 and len(created) == 0
+    for anchor_id in anchor_ids:
+        try:
+            parent_item = pool.get(anchor_id)
+        except (FileNotFoundError, KeyError):
+            continue
+        parent_ws = (
+            Path(parent_item.code_workspace_path)
+            if parent_item.code_workspace_path
+            and is_populated_checkout_directory(parent_item.code_workspace_path)
+            else None
+        )
+        parent_fp = (
+            parent_item.verified_workspace_fingerprint
+            or (compute_workspace_fingerprint(parent_ws) if parent_ws is not None else None)
+            or parent_item.submitted_workspace_fingerprint
+        )
+        if cand_fp is not None and parent_fp is not None and cand_fp == parent_fp:
+            return True
+        clean_parent_commit = resolve_clean_parent_git_commit(
+            ws_path,
+            baseline_workspace_path=parent_ws,
+            baseline_fingerprint=parent_fp,
+        )
+        if clean_parent_commit is not None:
+            git_deltas = collect_git_ref_file_deltas(ws_path, diff_ref=clean_parent_commit)
+            if git_deltas is not None and len(git_deltas[0]) == 0 and len(git_deltas[1]) == 0:
+                return True
+        elif parent_ws is not None and not same_directory(parent_ws, ws_path):
+            modified, deleted_files, created = collect_workspace_tree_file_deltas(
+                parent_ws, ws_path
+            )
+            if len(modified) == 0 and len(deleted_files) == 0 and len(created) == 0:
+                return True
 
     return False
+
+
+_DIAGNOSTIC_ANCHOR_PREFIXES: tuple[str, ...] = (
+    "fast_early_stop",
+    "early_stop",
+    "smoke",
+    "diag",
+    "debug",
+)
+
+
+def _attempt_sort_key(path: Path) -> tuple[int, str]:
+    stem = path.stem
+    tail = stem.rsplit("attempt-", 1)[-1]
+    return (int(tail) if tail.isdigit() else 10**9, path.name)
+
+
+def _build_candidate_structural_ledger(
+    pool: ExplorationPool,
+    item: ExplorationItem,
+    item_dir: Path,
+    checkout: Path,
+    *,
+    diff_coords: dict[str, object],
+    is_baseline: bool,
+) -> list[str]:
+    """Assemble compact factual LOC, target-vs-achieved, baseline-anchor, and retry-variance lines."""
+    ledger: list[str] = []
+    base_item: ExplorationItem | None = None
+    if not is_baseline:
+        with suppress(FileNotFoundError, KeyError):
+            base_item = pool.get(BASELINE_ID, viewer="checker")
+
+    # 1. Cumulative #0 -> #N net LOC and largest modified file LOC
+    if checkout.is_dir() and is_populated_checkout_directory(checkout):
+        base_lines: int | None = None
+        if base_item is not None and base_item.code_workspace_path:
+            base_ws = Path(base_item.code_workspace_path)
+            if base_ws.is_dir() and is_populated_checkout_directory(base_ws):
+                base_fp = collect_workspace_code_footprint(
+                    base_ws,
+                    workspace_fingerprint=(
+                        base_item.verified_workspace_fingerprint
+                        or base_item.submitted_workspace_fingerprint
+                    ),
+                )
+                raw_bt = base_fp.get("total_lines")
+                if isinstance(raw_bt, int):
+                    base_lines = raw_bt
+        fp = collect_workspace_code_footprint(checkout, baseline_total_lines=base_lines)
+        tot_l = fp.get("total_lines")
+        delta_l = fp.get("delta_vs_baseline_lines")
+        largest_mod: tuple[int, str] | None = None
+        raw_changed = diff_coords.get("changed_file_coordinates")
+        if isinstance(raw_changed, Sequence):
+            for row in raw_changed:
+                if not isinstance(row, str) or "`" not in row:
+                    continue
+                parts = row.split("`")
+                if len(parts) < 2 or not (rel := parts[1].strip()):
+                    continue
+                target_f = checkout / rel
+                if target_f.is_file():
+                    with suppress(OSError, UnicodeError):
+                        ln_cnt = sum(1 for _ in target_f.open("rb"))
+                        if largest_mod is None or ln_cnt > largest_mod[0]:
+                            largest_mod = (ln_cnt, rel)
+        if largest_mod is None:
+            raw_top = fp.get("top_largest_files")
+            if isinstance(raw_top, list) and raw_top and isinstance(raw_top[0], tuple):
+                largest_mod = (int(raw_top[0][1]), str(raw_top[0][0]))
+        if isinstance(tot_l, int) and tot_l > 0:
+            delta_s = (
+                f" ({'+' if delta_l >= 0 else ''}{delta_l}L vs `#0`)"
+                if isinstance(delta_l, int)
+                else ""
+            )
+            mod_s = (
+                f"; largest modified file: `{largest_mod[1]}` ({largest_mod[0]}L)"
+                if largest_mod is not None
+                else ""
+            )
+            ledger.append(f"Code footprint: {tot_l}L total{delta_s}{mod_s}")
+
+    # 2. Declared target vs achieved measurement
+    checker_results = item.results_for_viewer("checker")
+    achieved_by_key: dict[tuple[str, str], float] = {}
+    for m in item.measurements:
+        if m.value is not None:
+            achieved_by_key[m.condition.strip().lower(), m.metric.strip().lower()] = float(m.value)
+    for rec in checker_results:
+        lbl_low = rec.label.strip().lower()
+        for k, v in rec.metrics.items():
+            achieved_by_key[lbl_low, k.strip().lower()] = float(v)
+    target_parts: list[str] = []
+    for tm in item.target_metrics:
+        if tm.expected_value is None:
+            continue
+        val = achieved_by_key.get((tm.condition.strip().lower(), tm.metric.strip().lower()))
+        u_s = f" {tm.unit}" if tm.unit else ""
+        ach_s = f"{val:g}{u_s}" if val is not None else "not measured"
+        target_parts.append(
+            f"`{tm.condition} / {tm.metric}` expected {tm.expected_value:g}{u_s} -> achieved {ach_s}"
+        )
+    if target_parts:
+        ledger.append("Declared target vs achieved: " + "; ".join(target_parts[:6]))
+
+    # 3. Missing #0 baseline anchor warning
+    if not is_baseline and base_item is not None:
+        base_labels = {
+            r.label.strip().lower() for r in base_item.results_for_viewer("checker") if r.label
+        } | {m.condition.strip().lower() for m in base_item.measurements if m.condition}
+        cand_labels = list(
+            dict.fromkeys(
+                [r.label.strip() for r in checker_results if r.label and r.label.strip()]
+                + [
+                    m.condition.strip()
+                    for m in item.measurements
+                    if m.condition and m.condition.strip()
+                ]
+            )
+        )
+        missing_base = [
+            lbl
+            for lbl in cand_labels
+            if lbl.lower() not in base_labels
+            and not any(lbl.lower().startswith(p) for p in _DIAGNOSTIC_ANCHOR_PREFIXES)
+        ]
+        if missing_base:
+            ledger.append(
+                "Missing `#0` anchor: eval label(s) "
+                + ", ".join(f"`{lbl}`" for lbl in missing_base[:6])
+                + " have no `#0` baseline run on disk"
+            )
+
+    # 4. Same-label retry variance stats (archived attempt-*.json + current results)
+    series_vals: dict[tuple[str, str], list[float]] = {}
+    if item_dir.is_dir():
+        for arch in sorted(
+            item_dir.glob("experiment_results.attempt-*.json"), key=_attempt_sort_key
+        ):
+            with suppress(OSError, ValueError):
+                raw_rows = json.loads(arch.read_text(encoding="utf-8", errors="replace"))
+                if not isinstance(raw_rows, list):
+                    continue
+                for raw_rec in raw_rows:
+                    if not isinstance(raw_rec, dict):
+                        continue
+                    lbl = str(raw_rec.get("label") or "").strip()
+                    raw_m = raw_rec.get("metrics")
+                    if not lbl or not isinstance(raw_m, dict):
+                        continue
+                    for mk, mv in raw_m.items():
+                        if isinstance(mv, int | float) and not isinstance(mv, bool):
+                            series_vals.setdefault((lbl, str(mk)), []).append(float(mv))
+    for rec in checker_results:
+        lbl = rec.label.strip()
+        if not lbl:
+            continue
+        for mk, mv in rec.metrics.items():
+            series_vals.setdefault((lbl, mk), []).append(float(mv))
+    retry_parts = [
+        f"`[{lbl}]` {mk} (runs={len(vals)}, {min(vals):g}..{max(vals):g}, latest={vals[-1]:g})"
+        for (lbl, mk), vals in series_vals.items()
+        if len(vals) >= 2
+    ]
+    if retry_parts:
+        ledger.append("Same-label retry stats: " + "; ".join(retry_parts[:6]))
+
+    return ledger
 
 
 def _safe_node_token(exploration_id: str) -> str:

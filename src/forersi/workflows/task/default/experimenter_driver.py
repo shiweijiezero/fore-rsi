@@ -793,18 +793,42 @@ class ExperimenterDriver:
         ]
         entries: list[dict[str, object]] = []
         now_elapsed = float(self.workflow.task.elapsed_seconds)
+        baseline_duration_sec: int | None = None
+        if (base_item := by_id.get(BASELINE_ID)) is not None:
+            if (
+                base_item.experiment_duration_seconds is not None
+                and base_item.experiment_duration_seconds > 0
+            ):
+                baseline_duration_sec = int(base_item.experiment_duration_seconds)
+            else:
+                base_runs = [
+                    round(r.elapsed_seconds)
+                    for r in base_item.experiment_results
+                    if r.elapsed_seconds is not None and r.elapsed_seconds > 0
+                ]
+                if base_runs:
+                    baseline_duration_sec = max(base_runs)
         for eid in ordered:
             item = by_id[eid]
             item_dir = self.workflow.exploration_pool.item_directory(eid).resolve()
-            est_sec = (
-                int(item.estimated_seconds)
-                if item.estimated_seconds is not None
-                else (
-                    int(item.expected_duration_seconds)
-                    if item.expected_duration_seconds is not None
-                    else None
+            declared_est = (
+                int(item.expected_duration_seconds)
+                if (
+                    item.expected_duration_seconds is not None
+                    and item.expected_duration_seconds > 0
                 )
+                else None
             )
+            if item.estimated_seconds is not None:
+                est_sec: int | None = int(item.estimated_seconds)
+            elif eid != BASELINE_ID and baseline_duration_sec is not None:
+                est_sec = (
+                    max(baseline_duration_sec, declared_est)
+                    if declared_est is not None
+                    else baseline_duration_sec
+                )
+            else:
+                est_sec = declared_est
             started_at = self._experiment_started_at_elapsed.get(eid)
             if started_at is None and item.active_work_started_at_seconds is not None:
                 started_at = float(item.active_work_started_at_seconds)

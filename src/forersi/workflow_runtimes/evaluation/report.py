@@ -125,7 +125,10 @@ class ExperimentResultRecord(BaseModel):
     )
     summary: str = Field(
         default="",
-        description="Objective factual observation, including early-stop reason if stopped early.",
+        description=(
+            "Concise factual observation (<= 200 chars; put longer detail in `artifacts`), "
+            "including early-stop reason if stopped early."
+        ),
     )
     elapsed_seconds: NonNegativeSeconds | None = Field(
         default=None,

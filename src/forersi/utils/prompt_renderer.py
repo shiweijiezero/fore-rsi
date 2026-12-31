@@ -669,6 +669,29 @@ def format_human_catalog_summary(value: object) -> str:
             ).strip()
             summaries.append(f"+{omitted_n} diagnostic series in `{brief_path}`")
             continue
+        if isinstance(
+            raw_unmatched := entry.get("unmatched_external_landmarks"), Sequence
+        ) and not isinstance(raw_unmatched, str | bytes):
+            lm_parts: list[str] = []
+            for lm in raw_unmatched:
+                if not isinstance(lm, Mapping):
+                    continue
+                lbl = str(lm.get("label") or "external").strip()
+                cond = str(lm.get("condition") or "default").strip() or "default"
+                met = str(lm.get("metric") or "metric").strip() or "metric"
+                val_v = lm.get("value")
+                u = str(lm.get("unit") or "").strip()
+                u_s = f" {u}" if u else ""
+                direction = str(lm.get("direction") or "").strip()
+                dir_s = f", {direction} is better" if direction else ""
+                kind = str(lm.get("kind") or "").strip()
+                kind_s = f", {kind}" if kind else ""
+                lm_parts.append(f"{lbl} (`{cond} / {met}`={val_v}{u_s}{dir_s}{kind_s})")
+            if lm_parts:
+                summaries.append(
+                    f"External landmarks (unmatched split/metric): {'; '.join(lm_parts)}"
+                )
+            continue
         cond = entry.get("condition", "default")
         metric = entry.get("metric", "metric")
         unit = str(entry.get("unit") or "").strip()
