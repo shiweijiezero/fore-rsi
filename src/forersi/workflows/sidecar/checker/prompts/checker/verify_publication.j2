@@ -12,7 +12,7 @@ Run a zero-context blind review on session `{{ target_session_directory }}`. {{ 
 {% if all_zero_code_diff | default(false) %}
 ### Fast-Path Blind Verification (Host-Verified 0-Diff Candidate{% if candidate_entries | length > 1 %}s{% endif %})
 
-Host diff verification confirmed zero code changes against the declared base snapshot (or an unpopulated workspace). Complete a concise fast-path check without reading untouched repo modules or `private_eval_dir`: inspect `artifacts/`, recorded `ExperimentResultRecord` entries, and the author claim/record files directly, confirm no hidden reusable asset was overlooked, and settle via `{{ tool }}` (`retire` for dead ends/empty shells, `reference` only for genuine high-value profiling/disproof findings, or `revise` if follow-up is needed).
+Host diff verification confirmed zero code changes against the declared base snapshot (or an unpopulated workspace). Complete a concise fast-path check without reading untouched repo modules or `private_eval_dir`: inspect `artifacts/`, recorded `ExperimentResultRecord` entries, and the author claim/record files directly, confirm no hidden reusable asset was overlooked, and settle via `{{ tool }}` (`retire` for dead ends, disproof-only runs, and empty shells, `reference` only for genuine reusable profiling tooling/data assets, or `revise` if follow-up is needed).
 
 {{ snapshot_brief }}
 - Exploration map: `{{ exploration_map_path }}`
