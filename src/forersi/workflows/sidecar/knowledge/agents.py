@@ -414,7 +414,6 @@ def collect_primary_node_coordinates(
         for label, rel in (
             ("patch", "workspace.patch"),
             ("artifacts", "artifacts"),
-            ("report", "experiment_report.json"),
         ):
             p = item_dir / rel
             if p.exists():
