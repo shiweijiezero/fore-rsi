@@ -18,13 +18,13 @@ Static prompt reading is not enough because models look disciplined in clean sin
 3. Give the rendered package to a fresh zero-context agent without revealing that it is a test or hinting at the desired answer.
 4. Grade the agent's verbatim reasoning, planned reads/edits, teammate messages, and outgoing tool calls against the matching scenario file below.
 
-## Role scenario guides (23 scenarios total)
+## Role scenario guides (27 scenarios total)
 
 | File | Role | Scenarios covered |
 | --- | --- | --- |
-| [explorer.md](explorer.md) | `Explorer` | 14 scenarios: deep multi-source research (inference, competitions, systems), anti-crowding, anti-grandstanding, two-sided premise checks, calibrated hard-regime expectations, clean synthesis, asset crystallization, hard bugs, impasses, and long-context post-compaction `REFLECT` / `STUDY` |
+| [explorer.md](explorer.md) | `Explorer` | 16 scenarios: deep multi-source research, separating true task rules from `#0` conventions (anti-conservatism), anti-crowding, anti-grandstanding, proactive trunk cleanup, two-sided premise checks, calibrated hard-regime expectations, clean synthesis, asset crystallization, hard bugs, impasses, and post-compaction `REFLECT` / `STUDY` |
 | [experimenter.md](experimenter.md) | `Experimenter` | 2 scenarios: lean `#0` bring-up with counterexample self-testing, global cluster saturation, new-`label` `#0` anchoring, lean `metrics` vs `artifacts/` JSON, private holdouts, and atomic `watch_done_paths` sentinels |
-| [checker.md](checker.md) | `Checker` | 2 scenarios: Turn-1 blindness before claims, first-generation paradigm `reference` protection, retiring bloated noise tweaks and unanchored labels, 1-round `revise` salvage of fixable breakthroughs, untouched-slice variance, and `0-diff` fast paths |
-| [knowledge.md](knowledge.md) | `Knowledge` | 3 scenarios: opening pioneer verifier checks, rewriting non-standalone / fake-ban cards while keeping external scouting active, and write-time pile-up / bloat / dead-link cleanup |
-| [watchdog.md](watchdog.md) | `Watchdog` | 1 scenario (+ healthy silence): expectation-first inspection, pre-`#0` heavy scaffolding breakers, root crowding, local-sweep starvation, defensive disproof spirals, fake knowledge bans, same-family checking, and calm silence when healthy |
+| [checker.md](checker.md) | `Checker` | 3 scenarios: Turn-1 blindness before claims, true-rule judging and Gen-1 paradigm `reference` protection, retiring bloated noise tweaks and cosmetic churn, gating messy wins (`revise`) and promoting parity-checked trunk refactors (`mature`), 1-round `revise` salvage, untouched-slice variance, and `0-diff` fast paths |
+| [knowledge.md](knowledge.md) | `Knowledge` | 3 scenarios: opening pioneer verifier checks, rewriting non-standalone / fake-ban / misstated-rule cards while keeping external scouting active, and write-time pile-up / bloat / dead-link cleanup |
+| [watchdog.md](watchdog.md) | `Watchdog` | 2 scenarios (+ healthy silence): expectation-first inspection, pre-`#0` heavy scaffolding breakers, root crowding, self-imposed `#0` conservatism, local-sweep starvation, defensive disproof spirals, cumulative trunk code rot and Checker hygiene laxity, fake knowledge bans, same-family checking, and calm silence when healthy |
 | [oversight.md](oversight.md) | `Coordinator`, `Supervisor`, `Maintainer` | 2 scenarios (+ charter rules): deduplicated charters and cross-family tiers, outer RSI `checkpoint.json` and three-layer boundary restraint, and `forersi-maintain` Pass-0 net subtraction without mocked unit tests |

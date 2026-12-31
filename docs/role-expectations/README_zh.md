@@ -18,13 +18,13 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 3. 将渲染结果交给全新的零上下文代理，不告知它正在接受测试，也不暗示预期答案。
 4. 将其真实输出的推理、读写计划、私信与退出工具调用对照下方对应角色场景文件核验。
 
-## 分角色场景参考（共 23 类场景）
+## 分角色场景参考（共 27 类场景）
 
 | 文档 | 角色 | 覆盖场景 |
 | --- | --- | --- |
-| [explorer_zh.md](explorer_zh.md) | `Explorer` | 14 类场景：跨领域三来源深挖（推理、竞赛社区、系统压缩）、老壳微涨破扎堆、反好大喜功、全面正反前提核验、高难度校准预期与反纯证伪、正交合流、资产沉淀、硬边界 Bug、困境处理与长上下文压缩后 `REFLECT` / `STUDY` |
+| [explorer_zh.md](explorer_zh.md) | `Explorer` | 16 类场景：跨领域三来源深挖、核实真实规则 vs `#0` 惯例（反过度保守）、老壳微涨破扎堆、反好大喜功、主动清理主干代码债、全面正反前提核验、高难度校准预期与反纯证伪、正交合流、资产沉淀、硬边界 Bug、困境处理与压缩后 `REFLECT` / `STUDY` |
 | [experimenter_zh.md](experimenter_zh.md) | `Experimenter` | 2 类场景：`#0` 前精简起步与反例自测、集群满载批跑、新 `label` 补锚 `#0`、精简 `metrics` 与 `artifacts/` JSON、私有盲测隔离与原子 `watch_done_paths` 哨兵休眠 |
-| [checker_zh.md](checker_zh.md) | `Checker` | 2 类场景：Turn-1 严格盲审、保护第一代新范式为 `reference`、驳回臃肿噪声微调与缺锚 `label`、1 轮 `revise` 挽救带局部 Bug 的大突破、未改域方差鉴别与 `0-diff` 快路径 |
-| [knowledge_zh.md](knowledge_zh.md) | `Knowledge` | 3 类场景：开局先驱查验证器硬常数、重写缺背景与伪禁令脏卡并保持外部调研、写时治理平铺拥挤/重复/超 25 KB 混题与死链 |
-| [watchdog_zh.md](watchdog_zh.md) | `Watchdog` | 1 类综合场景（含健康静默）：开卷前先立预期、`#0` 前重脚手架熔断、根系扎堆、本地空磨饿死实验员、防御性纯证伪死循环、伪禁令知识卡与同族盲审巡检，健康时静默不乱干预 |
+| [checker_zh.md](checker_zh.md) | `Checker` | 3 类场景：Turn-1 严格盲审、按真实规则裁决与第一代新范式保护、驳回臃肿微调与纯改名噪音、拦截脏赢家（`revise`）与晋升等价主干重构（`mature`）、1 轮 `revise` 挽救、未改域方差鉴别与 `0-diff` 快路径 |
+| [knowledge_zh.md](knowledge_zh.md) | `Knowledge` | 3 类场景：开局先驱查验证器硬常数、重写缺背景/伪禁令/误写规则脏卡并保持外部调研、写时治理平铺拥挤/重复/超 25 KB 混题与死链 |
+| [watchdog_zh.md](watchdog_zh.md) | `Watchdog` | 2 类综合场景（含健康静默）：开卷前先立预期、`#0` 前重脚手架熔断、根系扎堆、误解 `#0` 惯例自我设限、本地空磨、防御性纯证伪、主干代码腐化与审查放水、伪禁令知识卡与同族盲审巡检，健康时静默不乱干预 |
 | [oversight_zh.md](oversight_zh.md) | `Coordinator`、`Supervisor`、`Maintainer` | 2 类场景（含任务书规则）：去重任务书与跨族模型配置、外层 RSI 查 `checkpoint.json` 与三层边界克制、`forersi-maintain` Pass-0 净减法且零新增 Mock 单测 |
