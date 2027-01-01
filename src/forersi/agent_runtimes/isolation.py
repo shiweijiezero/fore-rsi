@@ -158,14 +158,7 @@ _HARNESS_OWN_BASE_URL_VARS: dict[str, frozenset[str]] = {
     "pi": frozenset(BASE_URL_OVERRIDE_ENV_VARS),
 }
 _VALID_ENV_MODES: frozenset[str] = frozenset({"oauth", "default", "quota_probe", "api_key"})
-_PROXY_ENV_VARS: tuple[str, ...] = (
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-)
+_PROXY_ENV_VARS_LOWER: frozenset[str] = frozenset({"http_proxy", "https_proxy", "all_proxy"})
 _LOOPBACK_NO_PROXY_ENTRIES: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 _PLURAL_TO_SINGULAR_KEY_ENV: dict[str, str] = {
     "GEMINI_API_KEYS": "GEMINI_API_KEY",
@@ -327,14 +320,28 @@ def _normalize_harness(harness: str) -> str:
 def loopback_no_proxy_overrides(
     base_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Return `NO_PROXY`/`no_proxy` overrides bypassing configured proxies for loopback hosts."""
+    """Return `NO_PROXY` overrides bypassing configured proxies for loopback hosts.
+
+    Matches proxy and `no_proxy` keys case-insensitively (e.g. `Http_Proxy`/`No_Proxy` on Windows),
+    and returns a single canonical `{"NO_PROXY": value}` key on Windows (`os.name == "nt"`) to avoid
+    duplicate-cased keys in child process environment dicts.
+    """
     source_env = os.environ if base_env is None else base_env
-    if not any((source_env.get(var) or "").strip() for var in _PROXY_ENV_VARS):
+    if not any(
+        key.lower() in _PROXY_ENV_VARS_LOWER and (val or "").strip()
+        for key, val in source_env.items()
+    ):
         return {}
     merged: list[str] = []
     seen_lower: set[str] = set()
-    for key in ("NO_PROXY", "no_proxy"):
-        raw = source_env.get(key) or ""
+    no_proxy_values: list[str] = []
+    for canonical in ("NO_PROXY", "no_proxy"):
+        if canonical in source_env:
+            no_proxy_values.append(source_env[canonical] or "")
+    for key, val in source_env.items():
+        if key not in ("NO_PROXY", "no_proxy") and key.lower() == "no_proxy":
+            no_proxy_values.append(val or "")
+    for raw in no_proxy_values:
         for token in raw.split(","):
             cleaned = token.strip()
             if cleaned and cleaned.lower() not in seen_lower:
@@ -345,6 +352,8 @@ def loopback_no_proxy_overrides(
             seen_lower.add(host.lower())
             merged.append(host)
     value = ",".join(merged)
+    if os.name == "nt":
+        return {"NO_PROXY": value}
     return {"NO_PROXY": value, "no_proxy": value}
 
 
@@ -396,7 +405,13 @@ def build_isolated_harness_env(
             if key.startswith(("ANTIGRAVITY_", "FORERSI_AGY_")):
                 env.pop(key, None)
 
-    env.update(loopback_no_proxy_overrides(env))
+    no_proxy_updates = loopback_no_proxy_overrides(env)
+    if no_proxy_updates:
+        if os.name == "nt":
+            for key in tuple(env):
+                if key != "NO_PROXY" and key.lower() == "no_proxy":
+                    env.pop(key, None)
+        env.update(no_proxy_updates)
 
     if clean_mode != "api_key":
         return env
@@ -781,11 +796,14 @@ def stage_isolated_agy_home(
     isolated_gemini = _ensure_private_real_dir(isolated_home / ".gemini")
 
     source_gemini = resolved_source / ".gemini"
-    target_cli_dir = (cli_dir or (source_gemini / "antigravity-cli")).expanduser()
-    target_cli_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    link_directory(
-        isolated_gemini / "antigravity-cli", target_cli_dir.resolve(), replace_stale=True
-    )
+    if signed_out and cli_dir is None:
+        _ensure_private_real_dir(isolated_gemini / "antigravity-cli")
+    else:
+        target_cli_dir = (cli_dir or (source_gemini / "antigravity-cli")).expanduser()
+        target_cli_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        link_directory(
+            isolated_gemini / "antigravity-cli", target_cli_dir.resolve(), replace_stale=True
+        )
     gemini_skip = (
         _AGY_ISOLATED_GEMINI_SKIP_NAMES
         if isolate_host_config

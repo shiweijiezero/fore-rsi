@@ -341,23 +341,189 @@ def _replace_path(source: Path, destination: Path) -> None:
             time.sleep(retry_delay)
 
 
-def _send_windows_named_pipe(socket_path: str, payload: bytes) -> bool:
-    """Send one newline-delimited JSON-RPC frame to `forersi-terminal`'s Windows named pipe."""
+def _send_windows_named_pipe(
+    socket_path: str,
+    payload: bytes,
+    *,
+    timeout_seconds: float = 0.3,
+) -> bool:
+    """Send one newline-delimited JSON-RPC frame to `forersi-terminal`'s Windows named pipe.
+
+    Uses Win32 overlapped byte-mode I/O (`CreateFileW` + `WaitNamedPipeW` + `WriteFile`/`ReadFile`)
+    so it stays compatible with Rust `interprocess` `pipe_mode::Bytes` (unlike `CallNamedPipeW`)
+    and enforces a bounded total deadline matching POSIX's 300ms socket timeout.
+    """
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
+
+    generic_read_write = 0x80000000 | 0x40000000
+    open_existing = 3
+    file_flag_overlapped = 0x40000000
+    invalid_handle = ctypes.c_void_p(-1).value
+    error_broken_pipe = 109
+    error_pipe_busy = 231
+    error_io_pending = 997
+    wait_object_0 = 0
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    kernel32.WaitNamedPipeW.restype = wintypes.BOOL
+    kernel32.CreateEventW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.BOOL,
+        wintypes.BOOL,
+        wintypes.LPCWSTR,
+    ]
+    kernel32.CreateEventW.restype = wintypes.HANDLE
+    kernel32.ResetEvent.argtypes = [wintypes.HANDLE]
+    kernel32.ResetEvent.restype = wintypes.BOOL
+    kernel32.WriteFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(_Overlapped),
+    ]
+    kernel32.WriteFile.restype = wintypes.BOOL
+    kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(_Overlapped),
+    ]
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.GetOverlappedResult.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_Overlapped),
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.BOOL,
+    ]
+    kernel32.GetOverlappedResult.restype = wintypes.BOOL
+    kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Overlapped)]
+    kernel32.CancelIoEx.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
     pipe_path = (
         socket_path if socket_path.startswith("\\\\.\\pipe\\") else f"\\\\.\\pipe\\{socket_path}"
     )
-    for retry_delay in (0.05, 0.1, 0.15, None):
-        try:
-            with open(pipe_path, "r+b", buffering=0) as pipe:
-                pipe.write(payload)
-                pipe.read(4096)
-                return True
-        except OSError as error:
-            if getattr(error, "winerror", None) == 231 and retry_delay is not None:
-                time.sleep(retry_delay)
-                continue
+    deadline = time.monotonic() + max(0.05, timeout_seconds)
+    handle = invalid_handle
+    while True:
+        handle = kernel32.CreateFileW(
+            pipe_path,
+            generic_read_write,
+            0,
+            None,
+            open_existing,
+            file_flag_overlapped,
+            None,
+        )
+        if handle != invalid_handle:
+            break
+        if ctypes.get_last_error() != error_pipe_busy:
             return False
-    return False
+        rem_ms = int((deadline - time.monotonic()) * 1000)
+        if rem_ms <= 0 or not kernel32.WaitNamedPipeW(pipe_path, rem_ms):
+            return False
+
+    event = kernel32.CreateEventW(None, True, False, None)
+    if not event:
+        kernel32.CloseHandle(handle)
+        return False
+
+    try:
+        view = memoryview(payload)
+        sent = 0
+        while sent < len(payload):
+            rem_ms = int((deadline - time.monotonic()) * 1000)
+            if rem_ms <= 0:
+                return False
+            kernel32.ResetEvent(event)
+            overlapped = _Overlapped(hEvent=event)
+            chunk = bytes(view[sent:])
+            written = wintypes.DWORD(0)
+            if not kernel32.WriteFile(
+                handle,
+                chunk,
+                len(chunk),
+                ctypes.byref(written),
+                ctypes.byref(overlapped),
+            ):
+                err = ctypes.get_last_error()
+                if err != error_io_pending:
+                    return False
+                if kernel32.WaitForSingleObject(event, rem_ms) != wait_object_0:
+                    kernel32.CancelIoEx(handle, ctypes.byref(overlapped))
+                    kernel32.GetOverlappedResult(
+                        handle, ctypes.byref(overlapped), ctypes.byref(written), True
+                    )
+                    return False
+                if not kernel32.GetOverlappedResult(
+                    handle, ctypes.byref(overlapped), ctypes.byref(written), False
+                ):
+                    return False
+            if written.value <= 0:
+                return False
+            sent += int(written.value)
+
+        rem_ms = int((deadline - time.monotonic()) * 1000)
+        if rem_ms <= 0:
+            return False
+        kernel32.ResetEvent(event)
+        overlapped = _Overlapped(hEvent=event)
+        reply_buf = ctypes.create_string_buffer(4096)
+        read_count = wintypes.DWORD(0)
+        if not kernel32.ReadFile(
+            handle,
+            reply_buf,
+            len(reply_buf),
+            ctypes.byref(read_count),
+            ctypes.byref(overlapped),
+        ):
+            err = ctypes.get_last_error()
+            if err == error_broken_pipe:
+                return True
+            if err != error_io_pending:
+                return False
+            if kernel32.WaitForSingleObject(event, rem_ms) != wait_object_0:
+                kernel32.CancelIoEx(handle, ctypes.byref(overlapped))
+                kernel32.GetOverlappedResult(
+                    handle, ctypes.byref(overlapped), ctypes.byref(read_count), True
+                )
+                return False
+            if not kernel32.GetOverlappedResult(
+                handle, ctypes.byref(overlapped), ctypes.byref(read_count), False
+            ):
+                return ctypes.get_last_error() == error_broken_pipe
+        return read_count.value > 0
+    finally:
+        kernel32.CloseHandle(event)
+        kernel32.CloseHandle(handle)
 
 
 def report_herdr_session(conversation_id: str, transcript_path: str) -> bool:

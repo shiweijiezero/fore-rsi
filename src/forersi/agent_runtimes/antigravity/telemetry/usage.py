@@ -130,6 +130,49 @@ class AgySubagentCursor:
                 include_child_mtime=include_child_mtime,
             )
 
+    def clear_pending_spawns(self) -> None:
+        """Reset in-flight pre-tool subagent spawn reservations under `self._lock`."""
+        with self._lock:
+            self.pending_step_spawns = 0
+
+    def pending_spawn_count(self) -> int:
+        """Return the current in-flight subagent spawn reservation count under `self._lock`."""
+        with self._lock:
+            return self.pending_step_spawns
+
+    def active_count_with_pending(
+        self,
+        conversation_files: Sequence[Path],
+        *,
+        id_file: Path,
+    ) -> int:
+        """Inspect transcript and return `active_on_disk + pending_step_spawns` under one lock."""
+        with self._lock:
+            _, active_on_disk, _ = self._inspect_locked(
+                conversation_files,
+                id_file=id_file,
+                include_child_mtime=False,
+            )
+            return active_on_disk + self.pending_step_spawns
+
+    def try_reserve_spawn(
+        self,
+        *,
+        active_on_disk: int,
+        ephemeral_active: int,
+        max_subagents: int,
+    ) -> tuple[bool, int]:
+        """Atomically refresh step anchor, check `max_subagents`, and reserve one spawn slot."""
+        with self._lock:
+            if self.latest_planner_step_index != self.pending_step_anchor:
+                self.pending_step_spawns = 0
+                self.pending_step_anchor = self.latest_planner_step_index
+            active_total = active_on_disk + self.pending_step_spawns + ephemeral_active
+            if active_total >= max_subagents:
+                return (False, active_total)
+            self.pending_step_spawns += 1
+            return (True, active_total)
+
     def _inspect_locked(
         self,
         conversation_files: Sequence[Path],

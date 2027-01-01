@@ -199,13 +199,19 @@ async def run_agy_ephemeral_subagent(
                 api_key=filtered_env.get("GEMINI_API_KEY"),
                 api_key_env="GEMINI_API_KEY",
             )
+            # Keep `agy` on file-backed token storage so macOS never falls back to system Keychain OAuth.
+            env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "true"
         else:
             env = build_isolated_harness_env("antigravity", mode="oauth", base_env=filtered_env)
             if adc_enabled:
                 env["AGY_ADC_AUTH"] = filtered_env["AGY_ADC_AUTH"]
         source_home = resolve_env_home(env) or host_home
         try:
-            isolated_home = stage_isolated_agy_home(source_home, home_tmp_dir)
+            isolated_home = stage_isolated_agy_home(
+                source_home,
+                home_tmp_dir,
+                signed_out=use_gemini_key,
+            )
             scope_root = (context_scope_root or cwd).expanduser().resolve()
             env["FORERSI_HOST_HOME"] = str(host_home)
             env[CONTEXT_SCOPE_ROOT_ENV] = str(scope_root)

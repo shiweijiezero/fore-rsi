@@ -228,7 +228,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 runtime.headless_process = None
                 runtime.headless_job = None
                 runtime.headless_in_flight_steps.clear()
-                runtime.subagents.pending_step_spawns = 0
+                runtime.subagents.clear_pending_spawns()
                 if not cleanup_cancelled:
                     try:
                         await asyncio.to_thread(runtime.sync_owned_conversations)
@@ -341,7 +341,7 @@ async def stop_agy_headless_turn(runtime: AntigravityAgentRuntime) -> None:
         runtime.headless_in_flight_steps.clear()
         runtime.headless_steer_preempted = False
         runtime.headless_stop_error = None
-        runtime.subagents.pending_step_spawns = 0
+        runtime.subagents.clear_pending_spawns()
         if runtime.headless_active:
             runtime.queue.clear()
             runtime.awaiting_turn_start = False
@@ -563,7 +563,7 @@ async def _handle_headless_turn_result_stdin(
         runtime.awaiting_turn_start = False
         runtime.awaiting_start_deadline = None
         runtime.headless_in_flight_steps.clear()
-        runtime.subagents.pending_step_spawns = 0
+        runtime.subagents.clear_pending_spawns()
         if not runtime.queue and not runtime.has_ready_steers:
             runtime.workflow_turn_active = False
         runtime.changed.notify_all()
@@ -852,6 +852,7 @@ async def bind_stream_conversation_id(runtime: AntigravityAgentRuntime, raw_id: 
         in_flight=in_flight,
     )
     runtime.apply_conversation_sync_result(
+        normalized_id,
         id_changed=id_changed,
         has_owned_transcript=has_owned,
     )

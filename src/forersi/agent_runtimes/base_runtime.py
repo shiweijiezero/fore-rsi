@@ -470,9 +470,6 @@ class AgentRuntime(ABC):
         Called by `AgentScheduler.create_agent` once a role/model slot is granted. Serialized by
         `self.lifecycle`; refuses to run after `close()`.
         """
-        if self.closed:
-            raise RuntimeError("This runtime was closed and cannot start again.")
-        await self._scrub_cross_org_thinking_if_credential_changed()
         async with self.lifecycle:
             if self.closed:
                 raise RuntimeError("This runtime was closed and cannot start again.")
@@ -547,6 +544,9 @@ class AgentRuntime(ABC):
         if headless_only or dormant or not self.is_entry_pane:
             try:
                 await self._prepare_member_oauth_lease_and_quotas()
+                await self._scrub_cross_org_thinking_if_credential_changed(
+                    prior_stamp=self.launched_profile_stamp
+                )
                 await self.tool_mcp_host.publish(
                     self.tool_mcp,
                     address_file=self.mcp_address_file(),
@@ -583,6 +583,9 @@ class AgentRuntime(ABC):
         try:
             # Step 2: Expose this member's MCP tools on loopback and write its `.mcp-url` file.
             await self._prepare_member_oauth_lease_and_quotas()
+            await self._scrub_cross_org_thinking_if_credential_changed(
+                prior_stamp=self.launched_profile_stamp
+            )
             await self.tool_mcp_host.publish(
                 self.tool_mcp,
                 address_file=self.mcp_address_file(),
@@ -704,11 +707,6 @@ class AgentRuntime(ABC):
 
     async def ensure_turn_ready(self) -> None:
         """Wake a dormant member and hold a headless or PTY permit before dispatching a prompt."""
-        if self.closed:
-            raise RuntimeError("This runtime was closed and cannot execute a turn.")
-        await self._scrub_cross_org_thinking_if_credential_changed(
-            prior_stamp=self.launched_profile_stamp
-        )
         manager = get_pane_activation_manager(self.terminal_session_name)
         async with self.lifecycle:
             if self.closed:
@@ -737,6 +735,9 @@ class AgentRuntime(ABC):
                 if self.workspace_id is None:
                     raise RuntimeError("Start the runtime before dispatching a workflow turn.")
                 await self._prepare_member_oauth_lease_and_quotas()
+                await self._scrub_cross_org_thinking_if_credential_changed(
+                    prior_stamp=self.launched_profile_stamp
+                )
                 if not self.is_entry_pane:
                     await manager.acquire_headless_turn_permit(self)
                     try:
@@ -787,6 +788,9 @@ class AgentRuntime(ABC):
         try:
             await asyncio.to_thread(self._ensure_agent_working_directory_exists)
             await self._prepare_member_oauth_lease_and_quotas()
+            await self._scrub_cross_org_thinking_if_credential_changed(
+                prior_stamp=self.launched_profile_stamp
+            )
             await self.ensure_playwright_mcp_url()
             await self.open_conversation()
             command = self.build_launch_command(
@@ -867,9 +871,6 @@ class AgentRuntime(ABC):
                 if self.profile_reload_pending and not self.turn_active:
                     await self.reconnect(initial_state=self.current_pane_state)
             return
-        await self._scrub_cross_org_thinking_if_credential_changed(
-            prior_stamp=self.launched_profile_stamp
-        )
         async with self.lifecycle:
             if self.closed or self.workspace_id is None or self.has_live_pane_process():
                 return
@@ -1575,13 +1576,6 @@ class AgentRuntime(ABC):
             self.agent_name,
             default_model=self.agent_config.model,
         )
-        if normalized in ("claude", "pi"):
-            bound_stamp = self.current_credential_stamp()
-            await asyncio.to_thread(
-                write_private_text,
-                self._credential_identity_path(),
-                f"{bound_stamp[0]}\t{bound_stamp[3]}\n",
-            )
 
     def resolve_member_oauth_profile_id(self, *, allow_preempt: bool = True) -> str:
         """Resolve this member seat's sticky isolated OAuth `profile_id` in `<0.05ms` read-only."""
@@ -1673,7 +1667,13 @@ class AgentRuntime(ABC):
         prior_stamp: tuple[str, int, int, str] | None,
         current_stamp: tuple[str, int, int, str],
     ) -> int:
-        """Scrub `claude`/`pi` thinking signatures on `(profile_id, cred_tag)` change and persist it."""
+        """Scrub `claude`/`pi` thinking signatures on `(profile_id, cred_tag)` change and persist it.
+
+        Must be called while holding `self.lifecycle` with no live CLI process running. Handles
+        in-process credential changes, cross-process resumes, and legacy pre-upgrade conversations
+        lacking `.cred-identity`; only advances `.cred-identity` when scrubbing completes without
+        read/write errors so failed scrubs retry on the next lifecycle boundary.
+        """
         normalized = normalize_budget_harness_key(self.harness_name)
         if normalized not in ("claude", "pi"):
             return 0
@@ -1692,20 +1692,27 @@ class AgentRuntime(ABC):
         persisted_changed = (
             persisted_identity is not None and persisted_identity != current_identity
         )
+        legacy_untracked = persisted_identity is None and self.has_saved_conversation()
         scrubbed = 0
-        if in_memory_changed or persisted_changed:
-            scrubbed = sanitize_cross_org_thinking_signatures(
-                normalized,
-                self.workflow_directory,
-                self.workgroup_name,
-                self.agent_name,
-                force=True,
-            )
-        if (
-            in_memory_changed
-            or persisted_changed
-            or (persisted_identity is None and self.has_saved_conversation())
-        ):
+        if in_memory_changed or persisted_changed or legacy_untracked:
+            try:
+                scrubbed = sanitize_cross_org_thinking_signatures(
+                    normalized,
+                    self.workflow_directory,
+                    self.workgroup_name,
+                    self.agent_name,
+                    force=True,
+                    raise_on_error=True,
+                )
+            except (OSError, UnicodeError) as error:
+                logger.warning(
+                    "Cross-org thinking scrub incomplete for {}/{}; retaining previous credential marker: {}",
+                    self.workgroup_name,
+                    self.agent_name,
+                    error,
+                )
+                return 0
+        if in_memory_changed or persisted_changed or persisted_identity is None:
             with suppress(OSError):
                 write_private_text(marker_path, f"{current_identity[0]}\t{current_identity[1]}\n")
         return scrubbed
@@ -1715,7 +1722,7 @@ class AgentRuntime(ABC):
         *,
         prior_stamp: tuple[str, int, int, str] | None = None,
     ) -> int:
-        """Offload `claude`/`pi` cross-org thinking scrubbing via `asyncio.to_thread` outside locks."""
+        """Offload `claude`/`pi` cross-org thinking scrubbing via `asyncio.to_thread` (caller holds `lifecycle`)."""
         if normalize_budget_harness_key(self.harness_name) not in ("claude", "pi"):
             return 0
         current_stamp = self.current_credential_stamp()
@@ -1727,16 +1734,10 @@ class AgentRuntime(ABC):
 
     def acknowledge_profile_reload(self) -> None:
         """Clear pending config/profile reload flags after starting or reconnecting onto active credentials."""
-        current_stamp = self.current_credential_stamp()
-        self.launched_profile_stamp = current_stamp
+        self.launched_profile_stamp = self.current_credential_stamp()
         self._launched_session_key_entry = self.resolve_member_api_key_entry()
         self.config_restart_pending = False
         self.profile_reload_pending = False
-        if normalize_budget_harness_key(self.harness_name) in ("claude", "pi"):
-            marker_path = self._credential_identity_path()
-            if not marker_path.is_file():
-                with suppress(OSError):
-                    write_private_text(marker_path, f"{current_stamp[0]}\t{current_stamp[3]}\n")
 
     async def try_reload_mid_turn_credentials(self) -> bool:
         """Reload member credentials without pausing when profile/keys changed or one pool key hit cap."""
@@ -1779,24 +1780,30 @@ class AgentRuntime(ABC):
                         return False
                     if self.headless_active and not self.dormant:
                         await self.suspend_to_dormant_pane()
-                await self._scrub_cross_org_thinking_if_credential_changed(prior_stamp=prior_stamp)
-                await asyncio.to_thread(
-                    self.prepare_dormant_identity,
-                    system_prompt=self.effective_system_prompt(),
-                )
-                self.acknowledge_profile_reload()
-                return True
+                    await self._scrub_cross_org_thinking_if_credential_changed(
+                        prior_stamp=prior_stamp
+                    )
+                    await asyncio.to_thread(
+                        self.prepare_dormant_identity,
+                        system_prompt=self.effective_system_prompt(),
+                    )
+                    self.acknowledge_profile_reload()
+                    return True
             self.config_restart_pending = True
             self.profile_reload_pending = True
-            await self._scrub_cross_org_thinking_if_credential_changed(prior_stamp=prior_stamp)
             return await self.reconnect(initial_state=self.current_pane_state)
-        await self._scrub_cross_org_thinking_if_credential_changed(prior_stamp=prior_stamp)
-        await asyncio.to_thread(
-            self.prepare_dormant_identity,
-            system_prompt=self.effective_system_prompt(),
-        )
-        self.acknowledge_profile_reload()
-        return True
+        async with self.lifecycle:
+            if self.closed:
+                return False
+            if not self.dormant:
+                await self.suspend_to_dormant_pane()
+            await self._scrub_cross_org_thinking_if_credential_changed(prior_stamp=prior_stamp)
+            await asyncio.to_thread(
+                self.prepare_dormant_identity,
+                system_prompt=self.effective_system_prompt(),
+            )
+            self.acknowledge_profile_reload()
+            return True
 
     def effective_working_directory(self) -> Path:
         """Return the directory passed as process `cwd` for panes and headless background turns."""
@@ -1831,11 +1838,6 @@ class AgentRuntime(ABC):
             lifecycle --> closed? raise --> no workspace or retryable prompt/session? return False
                       --> [message_lock] release_runtime(fast=True) --> open_runtime(...) --> True
         """
-        if self.closed:
-            raise RuntimeError("This runtime was closed and cannot reconnect.")
-        await self._scrub_cross_org_thinking_if_credential_changed(
-            prior_stamp=self.launched_profile_stamp
-        )
         async with self.lifecycle:
             if self.closed:
                 raise RuntimeError("This runtime was closed and cannot reconnect.")
@@ -1846,6 +1848,7 @@ class AgentRuntime(ABC):
                 and not self.has_saved_conversation()
             ):
                 return False
+            prior_stamp = self.launched_profile_stamp
             was_dormant = self.dormant
             target_dormant = (not self.is_entry_pane) or was_dormant
             if self.pane_id is not None:
@@ -1857,6 +1860,9 @@ class AgentRuntime(ABC):
                 async with self.preempt_lock, self.message_lock:
                     await self.suspend_to_dormant_pane()
                 if target_dormant:
+                    await self._scrub_cross_org_thinking_if_credential_changed(
+                        prior_stamp=prior_stamp
+                    )
                     await asyncio.to_thread(
                         self.prepare_dormant_identity,
                         system_prompt=self.effective_system_prompt(),

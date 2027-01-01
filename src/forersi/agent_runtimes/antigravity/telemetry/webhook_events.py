@@ -190,7 +190,10 @@ def _apply_agy_status_snapshot_in_memory(
         runtime.awaiting_turn_start = False
         runtime.awaiting_start_deadline = None
         runtime.awaiting_background_tasks = False
-        runtime.subagents.pending_step_spawns = 0
+        runtime.background_wait_deadline = None
+        runtime.background_wait_started_wall = 0.0
+        runtime.background_wait_started_mono = 0.0
+        runtime.subagents.clear_pending_spawns()
         runtime.active_turn = False
         runtime.workflow_turn_active = False
         plan.full_sync = True
@@ -204,6 +207,8 @@ def _run_status_disk_plan_sync(
     plan: _StatusDiskPlan,
 ) -> bool:
     """Execute deferred `.cost.json`, `.id`, and `sync_owned_conversations()` disk I/O."""
+    if runtime.closed:
+        return False
     if plan.cost_usd is not None:
         runtime.record_status_cost(plan.cost_usd)
     has_owned = False
@@ -214,7 +219,7 @@ def _run_status_disk_plan_sync(
             write_id_file=id_changed,
             in_flight=(False if plan.full_sync else in_flight),
         )
-    elif plan.full_sync:
+    elif plan.full_sync and not runtime.closed:
         runtime.sync_owned_conversations()
     return has_owned
 
@@ -226,9 +231,17 @@ def _finish_status_disk_notifications(
     has_owned_transcript: bool,
 ) -> None:
     """Commit `transcript_published` and fire UI callback once on the event loop."""
-    id_changed = plan.conv_sync[1] if plan.conv_sync is not None else False
-    if has_owned_transcript:
-        runtime.transcript_published = True
+    if runtime.closed:
+        return
+    id_changed = False
+    if plan.conv_sync is not None:
+        normalized_id, planned_change, _ = plan.conv_sync
+        if runtime.conversation_id == normalized_id:
+            id_changed = planned_change
+            if has_owned_transcript:
+                runtime.transcript_published = True
+        else:
+            has_owned_transcript = False
     if (
         plan.notify_ui or id_changed or has_owned_transcript
     ) and runtime.on_model_selection_changed is not None:
@@ -285,7 +298,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
 
         if event_name == "PreInvocation":
             runtime.acknowledge_turn_start()
-            runtime.subagents.pending_step_spawns = 0
+            runtime.subagents.clear_pending_spawns()
             runtime.record_stream_activity(assistant_output=False)
             if runtime.headless_active:
                 injected: list[dict[str, object]] = []
@@ -377,7 +390,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 )
                 and reason == "USER_CANCELED"
             )
-            runtime.subagents.pending_step_spawns = 0
+            runtime.subagents.clear_pending_spawns()
             runtime.record_stream_activity(assistant_output=True)
             if runtime.headless_active:
                 # Stage: `Stop` marks the end of the foreground model invocation (any remaining
@@ -470,16 +483,17 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
         active_on_disk = await asyncio.to_thread(_inspect_active_subagents_on_disk, runtime)
         notify_allowed = False
         async with runtime.changed:
-            if runtime.subagents.latest_planner_step_index != runtime.subagents.pending_step_anchor:
-                runtime.subagents.pending_step_spawns = 0
-                runtime.subagents.pending_step_anchor = runtime.subagents.latest_planner_step_index
             ephemeral_active = (
                 runtime.ephemeral_subagent_count()
                 if runtime.ephemeral_subagent_count is not None
                 else 0
             )
-            active_total = active_on_disk + runtime.subagents.pending_step_spawns + ephemeral_active
-            if active_total >= max_subagents_limit:
+            allowed, active_total = runtime.subagents.try_reserve_spawn(
+                active_on_disk=active_on_disk,
+                ephemeral_active=ephemeral_active,
+                max_subagents=max_subagents_limit,
+            )
+            if not allowed:
                 response_payload = {
                     "decision": "deny",
                     "reason": (
@@ -489,7 +503,6 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                     ),
                 }
             else:
-                runtime.subagents.pending_step_spawns += 1
                 notify_allowed = True
                 response_payload = {"decision": "allow"}
         if notify_allowed and runtime.on_model_selection_changed is not None:

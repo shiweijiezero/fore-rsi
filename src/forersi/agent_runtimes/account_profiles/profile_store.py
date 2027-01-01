@@ -1650,7 +1650,13 @@ def apply_harness_profile_environment(
             env.pop(key, None)
         else:
             env[key] = value
-    env.update(loopback_no_proxy_overrides(env))
+    no_proxy_updates = loopback_no_proxy_overrides(env)
+    if no_proxy_updates:
+        if os.name == "nt":
+            for key in tuple(env):
+                if key != "NO_PROXY" and key.lower() == "no_proxy":
+                    env.pop(key, None)
+        env.update(no_proxy_updates)
     return env
 
 
