@@ -11,6 +11,7 @@ use crate::client::shell::ClientShellEndpointError;
 
 const ENDPOINT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_RETIRED_REQUESTS_PER_ENDPOINT: usize = 128;
+const MAX_ENDPOINT_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 struct QueuedCommand {
     generation: u64,
@@ -224,6 +225,29 @@ impl EndpointCommands {
             || response_request_id != in_flight.request_id
         {
             return Ok(None);
+        }
+        if in_flight.response.len().saturating_add(data.len()) > MAX_ENDPOINT_RESPONSE_BYTES {
+            let in_flight = lane.in_flight.take().expect("checked in-flight command");
+            if !final_chunk {
+                lane.retire((
+                    in_flight.generation,
+                    in_flight.boot_id.clone(),
+                    in_flight.request_id.clone(),
+                ));
+            }
+            return Ok(Some(EndpointCommandResult {
+                endpoint_id: endpoint_id.clone(),
+                generation: in_flight.generation,
+                boot_id: in_flight.boot_id,
+                request_id: in_flight.request_id,
+                result: Err(ClientShellEndpointError {
+                    code: Some("response_too_large".into()),
+                    message: format!(
+                        "endpoint response exceeded {} byte limit",
+                        MAX_ENDPOINT_RESPONSE_BYTES
+                    ),
+                }),
+            }));
         }
         in_flight.response.extend(data);
         if !final_chunk {

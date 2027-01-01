@@ -29,7 +29,14 @@ pub struct ApiRequestMessage {
     pub response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
 }
 
-pub type ApiRequestSender = mpsc::UnboundedSender<ApiRequestMessage>;
+pub(crate) const API_REQUEST_CHANNEL_CAPACITY: usize = 256;
+
+pub type ApiRequestSender = mpsc::Sender<ApiRequestMessage>;
+pub type ApiRequestReceiver = mpsc::Receiver<ApiRequestMessage>;
+
+pub(crate) fn api_request_channel() -> (ApiRequestSender, ApiRequestReceiver) {
+    mpsc::channel(API_REQUEST_CHANNEL_CAPACITY)
+}
 
 pub fn socket_path() -> PathBuf {
     crate::session::active_api_socket_path()

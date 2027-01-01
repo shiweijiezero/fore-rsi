@@ -16,7 +16,7 @@ const LIGHT: RgbColor = RgbColor {
 };
 
 fn app() -> App {
-    let (_, api_rx) = mpsc::unbounded_channel();
+    let (_, api_rx) = crate::api::api_request_channel();
     App::new(
         &crate::config::Config::default(),
         crate::app::AppPolicy::TEST,

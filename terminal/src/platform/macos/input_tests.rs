@@ -64,7 +64,7 @@ fn read_line(slave: &mut std::fs::File) -> Vec<u8> {
 }
 
 fn app_with_actor(handle: crate::pty::actor::PtyIoActorHandle) -> (App, String, TerminalId) {
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
     let mut app = App::new(
         &crate::config::Config::default(),
         AppPolicy::TEST,

@@ -197,7 +197,7 @@ mod tests {
     use crate::app::{AppPolicy, AppState};
 
     fn test_app() -> App {
-        let (_, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_, api_rx) = crate::api::api_request_channel();
         App::new(
             &crate::config::Config::default(),
             AppPolicy::TEST,

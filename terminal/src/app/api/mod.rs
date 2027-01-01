@@ -1251,7 +1251,7 @@ mod tests {
         previous_focus: crate::layout::PaneId,
         previous_zoomed: bool,
     ) -> App {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -1278,7 +1278,7 @@ mod tests {
 
     #[tokio::test]
     async fn manifest_activation_event_resets_matching_agent_detection_runtime() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -1317,7 +1317,7 @@ mod tests {
 
     #[tokio::test]
     async fn server_reload_agent_manifests_resets_detection_runtimes() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -1377,7 +1377,7 @@ mod tests {
 
     #[tokio::test]
     async fn server_agent_manifests_reports_status_without_resetting_runtimes() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -1420,7 +1420,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_explain_evaluates_with_server_manifest_cache() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -1465,7 +1465,7 @@ mod tests {
 
     #[tokio::test]
     async fn pane_process_info_returns_response_for_existing_pane() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -1499,7 +1499,7 @@ mod tests {
 
     #[test]
     fn client_window_title_api_reports_no_foreground_client_in_app_mode() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -1535,7 +1535,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn herdr_toast_context_uses_live_root_runtime_cwd_label() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -1628,7 +1628,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn delayed_herdr_toast_context_uses_live_root_runtime_cwd_label() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -1754,7 +1754,7 @@ mod tests {
     #[test]
     fn pane_exit_emits_layout_updated_when_tab_survives() {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -1794,7 +1794,7 @@ mod tests {
     fn idle_agent_exit_emits_release_event_without_a_state_change() {
         for agent_name in [None, Some("reviewer")] {
             let event_hub = crate::api::EventHub::default();
-            let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_api_tx, api_rx) = crate::api::api_request_channel();
             let mut app = App::new(
                 &crate::config::Config::default(),
                 crate::app::AppPolicy::TEST,
@@ -1844,7 +1844,7 @@ mod tests {
     #[test]
     fn process_exit_releases_a_newer_hook_owned_agent() {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -1897,7 +1897,7 @@ mod tests {
     #[test]
     fn overlay_exit_layout_updated_uses_restored_zoom_state() {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -1986,7 +1986,7 @@ mod tests {
 
     #[tokio::test]
     async fn pane_died_respawns_shell_and_clears_restored_agent_session() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -2040,7 +2040,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_powershell_exit_after_agent_process_exit_respawns_shell() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -2074,7 +2074,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_powershell_exit_without_recent_agent_process_exit_closes_pane() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -2097,7 +2097,7 @@ mod tests {
 
     #[test]
     fn terminal_delivery_does_not_refresh_existing_targeted_toast() {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,

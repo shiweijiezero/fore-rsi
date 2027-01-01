@@ -971,6 +971,7 @@ pub(crate) fn handle_client_handshake(
             }
             _ => {}
         }
+        return Ok(());
     }
 
     // Enter read loop — read client messages and forward to main loop.

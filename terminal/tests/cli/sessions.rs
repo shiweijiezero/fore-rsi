@@ -10,11 +10,11 @@ fn named_sessions_use_separate_servers_and_workspace_state() {
     let beta = spawn_named_server(&config_home, &runtime_dir, "beta");
 
     wait_for_socket(
-        &named_session_socket(&config_home, "alpha"),
+        &named_session_socket(&config_home, &runtime_dir, "alpha"),
         Duration::from_secs(5),
     );
     wait_for_socket(
-        &named_session_socket(&config_home, "beta"),
+        &named_session_socket(&config_home, &runtime_dir, "beta"),
         Duration::from_secs(5),
     );
 
@@ -76,7 +76,7 @@ fn named_sessions_use_separate_servers_and_workspace_state() {
         &config_home,
         &runtime_dir,
         &["--session", "beta", "workspace", "list"],
-        Some(&named_session_socket(&config_home, "alpha")),
+        Some(&named_session_socket(&config_home, &runtime_dir, "alpha")),
     );
     assert!(
         beta_via_explicit_session.status.success(),
@@ -129,10 +129,12 @@ fn named_sessions_use_separate_servers_and_workspace_state() {
     assert_eq!(default_session["running"], false);
     assert_eq!(alpha_session["running"], true);
     assert_eq!(beta_session["running"], true);
-    assert!(alpha_session["socket_path"]
-        .as_str()
-        .unwrap()
-        .ends_with("/sessions/alpha/herdr.sock"));
+    assert_eq!(
+        alpha_session["socket_path"].as_str().unwrap(),
+        named_session_socket(&config_home, &runtime_dir, "alpha")
+            .to_string_lossy()
+            .as_ref()
+    );
     assert!(beta_session["session_dir"]
         .as_str()
         .unwrap()
@@ -222,7 +224,7 @@ fn dead_server_cli_reports_one_session_aware_json_line() {
     fs::create_dir_all(&runtime_dir).unwrap();
     register_runtime_dir(&runtime_dir);
 
-    let named_socket = named_session_socket(&config_home, "foo");
+    let named_socket = named_session_socket(&config_home, &runtime_dir, "foo");
     let missing = run_named_cli(
         &config_home,
         &runtime_dir,

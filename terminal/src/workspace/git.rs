@@ -45,8 +45,7 @@ pub fn derive_label_from_cwd(cwd: &Path) -> String {
 }
 
 pub fn fallback_label_from_cwd(cwd: &Path) -> String {
-    if let Ok(home) = std::env::var("HOME") {
-        let home = Path::new(&home);
+    if let Some(home) = crate::config::user_home_dir() {
         if cwd == home {
             return "~".to_string();
         }

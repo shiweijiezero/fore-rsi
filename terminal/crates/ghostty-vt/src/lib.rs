@@ -562,16 +562,18 @@ unsafe extern "C" fn write_pty_trampoline(
     if userdata.is_null() || (data.is_null() && len != 0) {
         return;
     }
-    let state = unsafe { &mut *(userdata.cast::<TerminalCallbackState>()) };
-    let Some(callback) = state.write_pty.as_mut() else {
-        return;
-    };
-    let bytes = if len == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(data, len) }
-    };
-    callback(bytes);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let state = unsafe { &mut *(userdata.cast::<TerminalCallbackState>()) };
+        let Some(callback) = state.write_pty.as_mut() else {
+            return;
+        };
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(data, len) }
+        };
+        callback(bytes);
+    }));
 }
 
 unsafe extern "C" fn clipboard_write_trampoline(
@@ -674,24 +676,26 @@ unsafe extern "C" fn pwd_changed_trampoline(terminal: ffi::GhosttyTerminal, user
     if terminal.is_null() || userdata.is_null() {
         return;
     }
-    let mut pwd = ffi::GhosttyString::default();
-    let result = unsafe {
-        ffi::ghostty_terminal_get(
-            terminal,
-            ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_PWD,
-            (&mut pwd as *mut ffi::GhosttyString).cast(),
-        )
-    };
-    if result != ffi::GhosttyResult_GHOSTTY_SUCCESS || (pwd.ptr.is_null() && pwd.len != 0) {
-        return;
-    }
-    let bytes = if pwd.len == 0 {
-        Vec::new()
-    } else {
-        unsafe { slice::from_raw_parts(pwd.ptr, pwd.len) }.to_vec()
-    };
-    let state = unsafe { &mut *(userdata.cast::<TerminalCallbackState>()) };
-    state.pwd_changes.push(bytes);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut pwd = ffi::GhosttyString::default();
+        let result = unsafe {
+            ffi::ghostty_terminal_get(
+                terminal,
+                ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_PWD,
+                (&mut pwd as *mut ffi::GhosttyString).cast(),
+            )
+        };
+        if result != ffi::GhosttyResult_GHOSTTY_SUCCESS || (pwd.ptr.is_null() && pwd.len != 0) {
+            return;
+        }
+        let bytes = if pwd.len == 0 {
+            Vec::new()
+        } else {
+            unsafe { slice::from_raw_parts(pwd.ptr, pwd.len) }.to_vec()
+        };
+        let state = unsafe { &mut *(userdata.cast::<TerminalCallbackState>()) };
+        state.pwd_changes.push(bytes);
+    }));
 }
 
 fn install_png_decoder_once() {
@@ -713,6 +717,9 @@ mod native_source_tests;
 #[cfg(test)]
 mod png_forward_tests;
 
+const MAX_PNG_DIMENSION: u32 = 16_384;
+const MAX_PNG_PIXELS: usize = 16_777_216;
+
 unsafe extern "C" fn decode_png_trampoline(
     _userdata: *mut c_void,
     allocator: *const ffi::GhosttyAllocator,
@@ -723,26 +730,29 @@ unsafe extern "C" fn decode_png_trampoline(
     if data.is_null() || out.is_null() {
         return false;
     }
-    let bytes = unsafe { slice::from_raw_parts(data, data_len) };
-    #[cfg(test)]
-    PNG_DECODE_CALLS.with(|calls| calls.set(calls.get() + 1));
-    let Some(rgba) = decode_png_rgba(bytes) else {
-        return false;
-    };
-    let ptr = unsafe { ffi::ghostty_alloc(allocator, rgba.data.len()) };
-    if ptr.is_null() {
-        return false;
-    }
-    unsafe {
-        ptr::copy_nonoverlapping(rgba.data.as_ptr(), ptr, rgba.data.len());
-        *out = ffi::GhosttySysImage {
-            width: rgba.width,
-            height: rgba.height,
-            data: ptr,
-            data_len: rgba.data.len(),
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bytes = unsafe { slice::from_raw_parts(data, data_len) };
+        #[cfg(test)]
+        PNG_DECODE_CALLS.with(|calls| calls.set(calls.get() + 1));
+        let Some(rgba) = decode_png_rgba(bytes) else {
+            return false;
         };
-    }
-    true
+        let ptr = unsafe { ffi::ghostty_alloc(allocator, rgba.data.len()) };
+        if ptr.is_null() {
+            return false;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(rgba.data.as_ptr(), ptr, rgba.data.len());
+            *out = ffi::GhosttySysImage {
+                width: rgba.width,
+                height: rgba.height,
+                data: ptr,
+                data_len: rgba.data.len(),
+            };
+        }
+        true
+    }))
+    .unwrap_or(false)
 }
 
 struct DecodedPng {
@@ -751,35 +761,55 @@ struct DecodedPng {
     data: Vec<u8>,
 }
 
+fn checked_png_rgba_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION {
+        return None;
+    }
+    let pixels = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    if pixels > MAX_PNG_PIXELS {
+        return None;
+    }
+    pixels.checked_mul(4)
+}
+
 fn decode_png_rgba(bytes: &[u8]) -> Option<DecodedPng> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()];
+    let header = reader.info();
+    let max_rgba_bytes = checked_png_rgba_len(header.width, header.height)?;
+    let output_buf_size = reader.output_buffer_size();
+    if output_buf_size == 0 || output_buf_size > max_rgba_bytes {
+        return None;
+    }
+    let mut buf = vec![0; output_buf_size];
     let info = reader.next_frame(&mut buf).ok()?;
     let frame = &buf[..info.buffer_size()];
     if info.bit_depth != png::BitDepth::Eight {
         return None;
     }
+    let rgba_bytes = checked_png_rgba_len(info.width, info.height)?;
 
     let data = match info.color_type {
         png::ColorType::Rgba => frame.to_vec(),
         png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
+            let mut out = Vec::with_capacity(rgba_bytes);
             for &[r, g, b] in frame.as_chunks::<3>().0 {
                 out.extend_from_slice(&[r, g, b, 255]);
             }
             out
         }
         png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
+            let mut out = Vec::with_capacity(rgba_bytes);
             for gray in frame {
                 out.extend_from_slice(&[*gray, *gray, *gray, 255]);
             }
             out
         }
         png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
+            let mut out = Vec::with_capacity(rgba_bytes);
             for &[g, a] in frame.as_chunks::<2>().0 {
                 out.extend_from_slice(&[g, g, g, a]);
             }

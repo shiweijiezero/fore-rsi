@@ -491,7 +491,7 @@ impl RotatingFileState {
             if !source.exists() {
                 continue;
             }
-            fs::rename(source, target)?;
+            crate::platform::replace_file(&source, &target)?;
         }
 
         self.current_size = 0;

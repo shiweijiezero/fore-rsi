@@ -459,6 +459,9 @@ impl HeadlessServer {
         let mut needs_full_render = true;
         let mut needs_graphics_render = false;
         let mut last_socket_ownership_check = Instant::now();
+        let mut api_rx_open = true;
+        let mut event_rx_open = true;
+        let mut server_event_rx_open = true;
 
         loop {
             crate::ui::render_prof::event("loop.tick");
@@ -682,17 +685,26 @@ impl HeadlessServer {
                 let listener_async_fd: Option<&()> = None;
 
                 tokio::select! {
-                    maybe_api = self.app.api_rx.recv() => match maybe_api {
+                    maybe_api = self.app.api_rx.recv(), if api_rx_open => match maybe_api {
                         Some(msg) => LoopEvent::Api(Box::new(msg)),
-                        None => LoopEvent::Timer,
+                        None => {
+                            api_rx_open = false;
+                            LoopEvent::Timer
+                        }
                     },
-                    maybe_ev = self.app.event_rx.recv() => match maybe_ev {
+                    maybe_ev = self.app.event_rx.recv(), if event_rx_open => match maybe_ev {
                         Some(ev) => LoopEvent::Internal(ev),
-                        None => LoopEvent::Timer,
+                        None => {
+                            event_rx_open = false;
+                            LoopEvent::Timer
+                        }
                     },
-                    maybe_server_ev = self.server_event_rx.recv() => match maybe_server_ev {
+                    maybe_server_ev = self.server_event_rx.recv(), if server_event_rx_open => match maybe_server_ev {
                         Some(ev) => LoopEvent::ServerEvent(ev),
-                        None => LoopEvent::Timer,
+                        None => {
+                            server_event_rx_open = false;
+                            LoopEvent::Timer
+                        }
                     },
                     _ = wait_client_listener_readable(listener_async_fd) => LoopEvent::Timer,
                     _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,

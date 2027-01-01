@@ -304,33 +304,44 @@ pub(crate) fn replace_file(
     source: &std::path::Path,
     destination: &std::path::Path,
 ) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION},
+        Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH},
     };
 
-    let source = source
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let destination = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let moved = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if moved == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
+    const RETRY_BACKOFF_MS: [u64; 7] = [5, 10, 20, 40, 80, 120, 160];
+
+    let source = extended_length_path(source)?;
+    let destination = extended_length_path(destination)?;
+    for delay_ms in RETRY_BACKOFF_MS
+        .into_iter()
+        .map(Some)
+        .chain(std::iter::once(None))
+    {
+        let moved = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let retryable = matches!(
+            err.raw_os_error().map(|code| code as u32),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        );
+        let Some(delay_ms) = delay_ms else {
+            return Err(err);
+        };
+        if !retryable {
+            return Err(err);
+        }
+        std::thread::sleep(Duration::from_millis(delay_ms));
     }
+    unreachable!("retry loop returns on success or final attempt")
 }
 
 pub(crate) fn create_config_temporary(
@@ -2327,6 +2338,7 @@ fn read_process_command_line(process: HANDLE) -> Option<String> {
 
     // `required` is already at least a UNICODE_STRING sized buffer.
     let mut buffer = vec![0_u8; required as usize];
+    let mut succeeded = false;
     for _ in 0..2 {
         // SAFETY: `buffer` is `required` bytes and both pointers are valid for
         // the call; the kernel writes the length back into `required`.
@@ -2353,12 +2365,17 @@ fn read_process_command_line(process: HANDLE) -> Option<String> {
         if status < 0 {
             return None;
         }
+        succeeded = true;
         break;
     }
 
+    if !succeeded || buffer.len() < size_of::<UNICODE_STRING>() {
+        return None;
+    }
+
     // SAFETY: on success the kernel wrote a UNICODE_STRING followed by its
-    // UTF-16 contents into `buffer`. A `Vec<u8>` only guarantees byte
-    // alignment, so read the header unaligned.
+    // UTF-16 contents into `buffer`, and we verified `buffer.len() >= size_of::<UNICODE_STRING>()`.
+    // A `Vec<u8>` only guarantees byte alignment, so read the header unaligned.
     let unicode = unsafe { buffer.as_ptr().cast::<UNICODE_STRING>().read_unaligned() };
     let length = usize::from(unicode.Length);
     // A short command line leaves `Length` inside the header itself; guard
@@ -2367,10 +2384,11 @@ fn read_process_command_line(process: HANDLE) -> Option<String> {
         return None;
     }
     let string_offset = size_of::<UNICODE_STRING>();
-    if string_offset + length > buffer.len() {
+    let string_end = string_offset.checked_add(length)?;
+    if string_end > buffer.len() {
         return None;
     }
-    let units = buffer[string_offset..string_offset + length]
+    let units = buffer[string_offset..string_end]
         .chunks_exact(2)
         .map(|unit| u16::from_ne_bytes([unit[0], unit[1]]))
         .collect::<Vec<_>>();
@@ -2414,7 +2432,13 @@ fn command_line_to_argv(command_line: &str) -> Option<Vec<String>> {
         .collect();
     let mut argc = 0;
     let argv_ptr = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut argc) };
-    if argv_ptr.is_null() || argc <= 0 {
+    if argv_ptr.is_null() {
+        return None;
+    }
+    if argc <= 0 {
+        unsafe {
+            LocalFree(argv_ptr.cast());
+        }
         return None;
     }
 

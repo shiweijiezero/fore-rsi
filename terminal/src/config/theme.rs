@@ -162,7 +162,7 @@ pub fn parse_color(s: &str) -> ratatui::style::Color {
     }
 
     if let Some(hex) = s.strip_prefix('#') {
-        if hex.len() == 6 {
+        if hex.is_ascii() && hex.len() == 6 {
             if let (Ok(r), Ok(g), Ok(b)) = (
                 u8::from_str_radix(&hex[0..2], 16),
                 u8::from_str_radix(&hex[2..4], 16),
@@ -170,7 +170,7 @@ pub fn parse_color(s: &str) -> ratatui::style::Color {
             ) {
                 return Color::Rgb(r, g, b);
             }
-        } else if hex.len() == 3 {
+        } else if hex.is_ascii() && hex.len() == 3 {
             let chars: Vec<u8> = hex
                 .chars()
                 .filter_map(|c| u8::from_str_radix(&c.to_string(), 16).ok())
