@@ -3714,12 +3714,12 @@ class BaseWorkflow(ABC):
         runner.workflow.enclosing_parent_workflow = self
         if configure_workflow is not None:
             configure_workflow(runner.workflow)
+        shared_exhaustion_ledger = None
         if (
             attached_parent := runner.workflow._attached_parent()
         ) is not None and attached_parent is not runner.workflow:
-            runner.workflow.agent_scheduler.attach_exhaustion_ledger(
-                attached_parent.agent_scheduler.exhaustion_ledger
-            )
+            shared_exhaustion_ledger = attached_parent.agent_scheduler.exhaustion_ledger
+            runner.workflow.agent_scheduler.attach_exhaustion_ledger(shared_exhaustion_ledger)
         await _abort_if_parent_stopping()
         runner.workflow.parent_usage_listener = self.refresh_from_subworkflow_usage
         runner.workflow.parent_auth_listener = self.set_harness_auth_required
@@ -3757,6 +3757,8 @@ class BaseWorkflow(ABC):
             if not swallow:
                 raise
         finally:
+            if shared_exhaustion_ledger is not None:
+                shared_exhaustion_ledger.unbind_scheduler(runner.workflow.agent_scheduler)
             self.active_subworkflows.pop(sub_name, None)
             runner.workflow.enclosing_parent_workflow = None
             if self.storage_abandoned:

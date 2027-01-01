@@ -340,9 +340,12 @@ class ExperimenterDriver:
         if not (eid := exploration_id.strip().lstrip("#")):
             return
         self._signal_item_event(eid)
-        if self.workflow.authorized_experimenter_slots() == 0:
+        desired = self.workflow.authorized_experimenter_slots()
+        if desired == 0:
             self.drain_queue_when_zero_experimenter_quota()
             return
+        if self.workflow.agent_scheduler.is_role_elastic(ExperimenterAgent):
+            self.ensure_worker_capacity(desired)
         self.notify_queue()
 
     def enqueue_experiment(
@@ -968,20 +971,29 @@ class ExperimenterDriver:
                 logical_seat = _logical_seat_name(seat_name)
 
                 if worker_index >= desired and state != ExperimenterStep.STUDY_ENVIRONMENT:
-                    await self._release_seat_claims_and_timer(logical_seat)
-                    if desired == 0:
-                        await asyncio.to_thread(self.drain_queue_when_zero_experimenter_quota)
-                    if agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(
-                        agent
-                    ):
-                        async with slot.lock:
-                            if await self._retire_worker_if_over_quota(
-                                worker_index, agent, preserve_seat=False
-                            ):
-                                agent = None
-                    slot.wake_event.clear()
-                    await self._sleep_until_wake(worker_index, timeout=None)
-                    continue
+                    with self._state_lock:
+                        has_active_work = bool(
+                            slot.turn_active or logical_seat in self._checkin_timers
+                        )
+                    should_park = desired == 0 or (
+                        state == ExperimenterStep.AWAIT_QUEUE and not has_active_work
+                    )
+                    if should_park:
+                        await self._release_seat_claims_and_timer(logical_seat)
+                        if desired == 0:
+                            await asyncio.to_thread(self.drain_queue_when_zero_experimenter_quota)
+                        state = ExperimenterStep.AWAIT_QUEUE
+                        if agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(
+                            agent
+                        ):
+                            async with slot.lock:
+                                if await self._retire_worker_if_over_quota(
+                                    worker_index, agent, preserve_seat=False
+                                ):
+                                    agent = None
+                        slot.wake_event.clear()
+                        await self._sleep_until_wake(worker_index, timeout=None)
+                        continue
 
                 if state == ExperimenterStep.STUDY_ENVIRONMENT:
                     if self.env_ready or self.study_in_progress:
@@ -1127,6 +1139,10 @@ class ExperimenterDriver:
                         self.workflow.publish_agent_states()
                     sleep_timeout: float | None = None
                     if timer is not None:
+                        if unclaimed and self.workflow.agent_scheduler.is_role_elastic(
+                            ExperimenterAgent
+                        ):
+                            self.ensure_worker_capacity(self.workflow.authorized_experimenter_slots())
                         has_watches = bool(timer.watch_pids or timer.watch_done_paths)
                         if timer.wake_at_monotonic is not None:
                             rem = max(0.5, timer.wake_at_monotonic - now)

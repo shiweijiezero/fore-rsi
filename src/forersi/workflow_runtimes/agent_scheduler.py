@@ -48,6 +48,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentTurnError,
     classify_turn_error,
 )
+from forersi.workflow_runtimes.knowledge.resolver import parse_knowledge_slice_spec
 from forersi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:
@@ -218,6 +219,7 @@ class AgentScheduler:
             name: () for name in self.companion_role_names
         }
         self._companion_donor_settings: tuple[tuple[ModelSettings, bool], ...] = ()
+        self._cached_model_efforts: dict[ModelPair, frozenset[str] | None] = {}
         self.default_harness: CanonicalHarness = canonical_harness_name(default_harness)
         self.entry_roles: set[type[BaseAgent]] = {
             r for r in self.role_classes.values() if r.role_name == "Coordinator"
@@ -306,6 +308,24 @@ class AgentScheduler:
 
     def role_quotas_snapshot(self, role: type[BaseAgent]) -> dict[ModelSettings, Quota]:
         return {s: spec.quota for s, spec in tuple(self._slots.get(role, {}).items())}
+
+    def active_role_quotas_snapshot(
+        self,
+    ) -> tuple[tuple[type[BaseAgent], dict[ModelSettings, Quota]], ...]:
+        """Return an immutable snapshot of active `{ModelSettings: Quota}` tables across all roles."""
+        return tuple(
+            (role, {s: spec.quota for s, spec in tuple(rs.items())})
+            for role, rs in tuple(self._slots.items())
+        )
+
+    def declared_role_quotas_snapshot(
+        self,
+    ) -> dict[type[BaseAgent], dict[ModelSettings, Quota]]:
+        """Return a snapshot of declared `{ModelSettings: Quota}` tables across all roles."""
+        return {
+            role: {s: spec.quota for s, spec in tuple(rs.items())}
+            for role, rs in tuple(self._declared_slots.items())
+        }
 
     def has_healthy_role_quota(self, role: type[BaseAgent]) -> bool:
         return any(
@@ -746,6 +766,8 @@ class AgentScheduler:
                         self.active_agents.pop(agent, None)
                         if workgroup.agents.get(agent_name) is agent:
                             workgroup.agents.pop(agent_name, None)
+                        if unread := agent.take_inbox():
+                            workgroup.stash_saved_inbox(agent_name, unread, prepend=True)
                     workgroup.restore_saved_role_name(
                         agent_class.role_name,
                         agent_name,
@@ -821,7 +843,7 @@ class AgentScheduler:
                 available = ", ".join(sorted({*self.role_classes, *self.companion_role_names}))
                 raise ValueError(f"Unknown agent role {role_name!r}. Available roles: {available}.")
 
-        updated, updated_companions, companion_donors = await asyncio.to_thread(
+        updated, updated_companions, companion_donors, supported_efforts = await asyncio.to_thread(
             self._build_updated_slot_tables, role_allocations, elastic_slots
         )
 
@@ -838,6 +860,7 @@ class AgentScheduler:
             companions_changed = self.companion_allocations != updated_companions
             self.companion_allocations = updated_companions
             self._companion_donor_settings = companion_donors
+            self._cached_model_efforts.update(supported_efforts)
             cfg_models, cfg_harnesses = self.exhaustion_ledger.all_configured_targets()
             ledger_pruned = self.exhaustion_ledger.prune_unconfigured(cfg_models, cfg_harnesses)
             prior_slots = self._slots
@@ -976,16 +999,20 @@ class AgentScheduler:
         """Probe tracked exhausted models off-loop, then clear recovered pairs and re-project `_slots`."""
         if not self.has_depleted_quota_shift:
             return False
-        tracked = self.exhaustion_ledger.quota_tracked_pairs_snapshot()
+        tracked_seq = self.exhaustion_ledger.quota_tracked_pairs_with_seq()
         recovered = (
-            await asyncio.to_thread(probe_recovered_pairs, tracked, self.session_directory)
-            if tracked
+            await asyncio.to_thread(
+                probe_recovered_pairs, tuple(tracked_seq), self.session_directory
+            )
+            if tracked_seq
             else []
         )
         async with self.scheduler_condition:
             cleared = False
             for pair in recovered:
-                cleared |= self.exhaustion_ledger.clear_model(pair)
+                cleared |= self.exhaustion_ledger.clear_model(
+                    pair, expected_seq=tracked_seq.get(pair)
+                )
             mutated = self.transfer_depleted_role_quotas()
             self._projected_ledger_version = self.exhaustion_ledger.version
             changed = cleared or mutated
@@ -1403,11 +1430,15 @@ class AgentScheduler:
         dict[type[BaseAgent], dict[ModelSettings, _SlotSpec]],
         dict[str, tuple[AgentAllocation, ...]],
         tuple[tuple[ModelSettings, bool], ...],
+        dict[ModelPair, frozenset[str] | None],
     ]:
+        from forersi.agent_runtimes.antigravity.customizations import agy_model_supported_efforts
+
         updated_roles: dict[type[BaseAgent], dict[ModelSettings, _SlotSpec]] = {}
         updated_comps = {
             name: tuple(role_allocations.get(name, ())) for name in self.companion_role_names
         }
+        supported_efforts: dict[ModelPair, frozenset[str] | None] = {}
         comp_donors: list[tuple[ModelSettings, bool]] = []
         for allocs in updated_comps.values():
             for alloc in allocs:
@@ -1417,7 +1448,12 @@ class AgentScheduler:
                 eff = alloc.effort or default_effort_for_harness_model(
                     nh, alloc.model, session_directory=self.session_directory
                 )
+                if nh == "antigravity" and alloc.model:
+                    supported_efforts.setdefault(
+                        (nh, alloc.model), agy_model_supported_efforts(alloc.model)
+                    )
                 comp_donors.append(((nh, alloc.model, eff), alloc.quota != 0))
+        available_kbs_lower = {item.lower() for item in self.available_session_knowledge_names}
         for name, role in self.role_classes.items():
             if name not in role_allocations and role in self.entry_roles:
                 updated_roles[role] = dict(self._declared_slots.get(role) or self._slots[role])
@@ -1429,7 +1465,52 @@ class AgentScheduler:
             merged_prof: dict[ModelSettings, list[RoleAllocationProfile]] = {}
             for alloc in role_allocations.get(name, ()):
                 skills = tuple(dict.fromkeys(s.strip() for s in alloc.skills if s and s.strip()))
+                if skills:
+                    if not self.available_session_skill_names:
+                        raise ValueError(
+                            f"Role {name!r} allocation requested skills {list(skills)}, "
+                            "but no session skills are mounted (pass --skill or leave skills empty)."
+                        )
+                    unknown_skills = [
+                        s for s in skills if s not in self.available_session_skill_names
+                    ]
+                    if unknown_skills:
+                        raise ValueError(
+                            f"Unknown skill(s) {unknown_skills} in role {name!r} allocation; "
+                            f"available session skills: {sorted(self.available_session_skill_names)}."
+                        )
                 kbs = tuple(dict.fromkeys(k.strip() for k in alloc.knowledge if k and k.strip()))
+                if kbs:
+                    if not available_kbs_lower:
+                        raise ValueError(
+                            f"Role {name!r} allocation requested knowledge {list(kbs)}, "
+                            "but no session knowledge packages are mounted (pass --knowledge, "
+                            "extra_knowledge, or leave knowledge empty)."
+                        )
+                    unknown_kbs: list[str] = []
+                    for kb in kbs:
+                        pkg_tok, sub_tok = parse_knowledge_slice_spec(kb)
+                        if (
+                            pkg_tok not in self.available_session_knowledge_names
+                            and pkg_tok.lower() not in available_kbs_lower
+                        ):
+                            unknown_kbs.append(kb)
+                            continue
+                        if sub_tok is not None:
+                            avail_cats = self.available_session_knowledge_categories.get(
+                                pkg_tok.lower(), frozenset()
+                            )
+                            if sub_tok not in avail_cats:
+                                raise ValueError(
+                                    f"Unknown knowledge subtopic {kb!r} in role {name!r} allocation; "
+                                    f"available categories under {pkg_tok!r}: {sorted(avail_cats)}."
+                                )
+                    if unknown_kbs:
+                        raise ValueError(
+                            f"Unknown knowledge package(s) {unknown_kbs} in role {name!r} allocation; "
+                            "available session knowledge: "
+                            f"{sorted(self.available_session_knowledge_names)}."
+                        )
                 is_el = (
                     bool(alloc.elastic_slots)
                     if alloc.elastic_slots is not None
@@ -1445,6 +1526,10 @@ class AgentScheduler:
                 eff = alloc.effort or default_effort_for_harness_model(
                     nh, alloc.model, session_directory=self.session_directory
                 )
+                if nh == "antigravity" and alloc.model:
+                    supported_efforts.setdefault(
+                        (nh, alloc.model), agy_model_supported_efforts(alloc.model)
+                    )
                 key: ModelSettings = (nh, alloc.model, eff)
                 pq = merged_q.get(key, 0)
                 merged_q[key] = (
@@ -1496,7 +1581,7 @@ class AgentScheduler:
                     )
                 }
             )
-        return updated_roles, updated_comps, tuple(comp_donors)
+        return updated_roles, updated_comps, tuple(comp_donors), supported_efforts
 
     def _schedule_condition_wakeup(self) -> None:
         try:
@@ -1593,9 +1678,8 @@ class AgentScheduler:
             cands = same or list(healthy)
         return next((c for c in cands if role_slots[c].quota != 0), cands[0])
 
-    @staticmethod
     def _preserve_transfer_effort(
-        moved_effort: ReasoningEffort | None, fallback: ModelSettings
+        self, moved_effort: ReasoningEffort | None, fallback: ModelSettings
     ) -> ReasoningEffort | None:
         fb_h, fb_m, fb_eff = fallback
         if moved_effort is None or (fb_eff is None and fb_h == "antigravity"):
@@ -1607,12 +1691,9 @@ class AgentScheduler:
         supported = set(HARNESS_SUPPORTED_EFFORTS.get(fb_h, ()))
         if fb_h == "antigravity":
             supported.discard("xhigh")
-            if fb_m:
-                from forersi.agent_runtimes.antigravity.customizations import (
-                    agy_model_supported_efforts,
-                )
-
-                if not (model_sup := agy_model_supported_efforts(fb_m)):
+            if fb_m and (fb_h, fb_m) in self._cached_model_efforts:
+                model_sup = self._cached_model_efforts[(fb_h, fb_m)]
+                if not model_sup:
                     return fb_eff
                 supported &= set(model_sup)
         eligible = [

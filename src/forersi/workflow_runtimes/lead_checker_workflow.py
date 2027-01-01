@@ -561,7 +561,13 @@ class LeadCheckerPoolWorkflow[
         active_donors = [
             alloc for allocs in normalized.values() for alloc in allocs if alloc.quota != 0
         ]
-        if not checker_allocations and lead_allocations:
+        lead_explicitly_disabled = (
+            self.attached_parent is not None and lead_role in roles and not lead_allocations
+        )
+        checker_explicitly_disabled = (
+            self.attached_parent is not None and checker_role in roles and not checker_allocations
+        )
+        if not checker_allocations and lead_allocations and not checker_explicitly_disabled:
             lead_fam = alloc_family(lead_allocations[0])
             chosen = next(
                 (a for a in active_donors if alloc_family(a) != lead_fam),
@@ -602,7 +608,7 @@ class LeadCheckerPoolWorkflow[
                     ),
                     *[a.model_copy(update={"quota": 0}) for a in checker_allocations],
                 ]
-        elif not lead_allocations and checker_allocations:
+        elif not lead_allocations and checker_allocations and not lead_explicitly_disabled:
             checker_fam = alloc_family(checker_allocations[0])
             chosen = next(
                 (a for a in active_donors if alloc_family(a) != checker_fam),
@@ -614,6 +620,12 @@ class LeadCheckerPoolWorkflow[
                 )
             ]
         elif not lead_allocations and not checker_allocations:
+            if self.attached_parent is not None and (
+                lead_explicitly_disabled
+                or checker_explicitly_disabled
+                or not any(a.quota != 0 for allocs in roles.values() for a in allocs)
+            ):
+                return normalized
             donor = active_donors[0] if active_donors else None
             if donor is not None:
                 fallback = donor.model_copy(

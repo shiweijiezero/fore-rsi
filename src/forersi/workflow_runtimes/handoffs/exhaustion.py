@@ -116,6 +116,8 @@ class ExhaustionLedger:
         self._models_by_owner: dict[int, dict[ModelPair, ModelExhaustionEntry]] = {}
         self._harnesses_by_owner: dict[int, dict[CanonicalHarness, str]] = {}
         self._schedulers: weakref.WeakSet[AgentScheduler] = weakref.WeakSet()
+        self._mark_seq: int = 0
+        self._pair_mark_seq: dict[ModelPair, int] = {}
         self.version: int = 0
 
     def bind_scheduler(self, scheduler: AgentScheduler) -> None:
@@ -191,6 +193,12 @@ class ExhaustionLedger:
     def quota_tracked_pairs_snapshot(self) -> tuple[ModelPair, ...]:
         return tuple(p for p, e in self._merged_models().items() if e.quota_tracked)
 
+    def quota_tracked_pairs_with_seq(self) -> dict[ModelPair, int]:
+        """Return `{pair: mark_seq}` snapshot for TOCTOU-safe off-loop recovery reconciliation."""
+        return {
+            pair: self._pair_mark_seq.get(pair, 0) for pair in self.quota_tracked_pairs_snapshot()
+        }
+
     def reason_for(self, harness: CanonicalHarness, model: str | None) -> str:
         if (entry := self._merged_models().get((harness, model))) is not None and entry.reason:
             return entry.reason
@@ -209,6 +217,8 @@ class ExhaustionLedger:
         quota_tracked: bool = False,
         overwrite_reason: bool = True,
     ) -> bool:
+        self._mark_seq += 1
+        self._pair_mark_seq[pair] = self._mark_seq
         local = self._models_by_owner.setdefault(_LOCAL_OWNER_ID, {})
         prior = local.get(pair)
         cleaned = reason.strip()
@@ -223,7 +233,9 @@ class ExhaustionLedger:
         self.version += 1
         return True
 
-    def clear_model(self, pair: ModelPair) -> bool:
+    def clear_model(self, pair: ModelPair, *, expected_seq: int | None = None) -> bool:
+        if expected_seq is not None and self._pair_mark_seq.get(pair, 0) != expected_seq:
+            return False
         removed = False
         for owner_id in tuple(self._models_by_owner):
             bucket = self._models_by_owner[owner_id]
@@ -232,6 +244,7 @@ class ExhaustionLedger:
                 if not bucket:
                     self._models_by_owner.pop(owner_id, None)
         if removed:
+            self._pair_mark_seq.pop(pair, None)
             self.version += 1
         return removed
 
@@ -290,6 +303,10 @@ class ExhaustionLedger:
             if not bucket_h:
                 self._harnesses_by_owner.pop(owner_id, None)
         if mutated:
+            live_models = set(self._merged_models())
+            for stale_pair in tuple(self._pair_mark_seq):
+                if stale_pair not in live_models:
+                    self._pair_mark_seq.pop(stale_pair, None)
             self.version += 1
         return mutated
 
@@ -305,6 +322,9 @@ class ExhaustionLedger:
             return False
         if src_models:
             self._models_by_owner[source_id] = dict(src_models)
+            for pair in src_models:
+                self._mark_seq += 1
+                self._pair_mark_seq[pair] = self._mark_seq
         else:
             self._models_by_owner.pop(source_id, None)
         if src_harnesses:

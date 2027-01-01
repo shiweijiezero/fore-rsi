@@ -922,8 +922,8 @@ def build_quota_notices_snapshot(scheduler: AgentScheduler) -> list[dict[str, ob
             ]
         )
     )
-    slots_snap = tuple(scheduler._slots.items())
-    declared_snap = dict(scheduler._declared_slots)
+    slots_snap = scheduler.active_role_quotas_snapshot()
+    declared_snap = scheduler.declared_role_quotas_snapshot()
     companions_snap = tuple(scheduler.companion_allocations.values())
     notices: list[dict[str, object]] = []
     for hk in affected_harnesses:
@@ -938,16 +938,16 @@ def build_quota_notices_snapshot(scheduler: AgentScheduler) -> list[dict[str, ob
                 continue
             declared_rs = declared_snap.get(role) or rs
             uses_exhausted_hk = any(
-                spec.quota != 0 and s[0] == hk and (hk_whole or (s[0], s[1]) in exhausted_set)
-                for s, spec in tuple(declared_rs.items())
+                quota != 0 and s[0] == hk and (hk_whole or (s[0], s[1]) in exhausted_set)
+                for s, quota in tuple(declared_rs.items())
             )
             if not uses_exhausted_hk:
                 continue
             affected_role_count += 1
             healthy_for_role = [
                 _format_fallback_slot(s[0], s[1])
-                for s, spec in tuple(rs.items())
-                if spec.quota != 0 and not scheduler.is_pair_exhausted(s[0], s[1])
+                for s, quota in tuple(rs.items())
+                if quota != 0 and not scheduler.is_pair_exhausted(s[0], s[1])
             ]
             if not healthy_for_role:
                 any_affected_role_starved = True
