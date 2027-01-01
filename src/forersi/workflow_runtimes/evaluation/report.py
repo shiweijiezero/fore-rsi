@@ -22,6 +22,7 @@ from pydantic import (
     ConfigDict,
     Field,
     FiniteFloat,
+    JsonValue,
     PositiveInt,
     ValidationInfo,
     WithJsonSchema,
@@ -37,6 +38,7 @@ __all__ = [
     "PRIVILEGED_RESULT_ROLES",
     "ExecutionMode",
     "ExperimentMetricResult",
+    "ExperimentResultKind",
     "ExperimentResultRecord",
     "MetricTarget",
     "ParentMetricValue",
@@ -50,6 +52,7 @@ __all__ = [
 ]
 
 type ExecutionMode = Literal["hot_reload", "warm_reuse", "cold_start"]
+type ExperimentResultKind = Literal["canonical", "diagnostic", "early_stopped"]
 type ResultVisibilityRole = Literal["explorer", "experimenter", "checker", "watchdog"]
 type NonNegativeSeconds = Annotated[FiniteFloat, Field(ge=0)]
 
@@ -66,17 +69,35 @@ _ORDERED_METRICS_JSON_SCHEMA: dict[str, object] = {
         "properties": {
             "name": {"type": "string", "minLength": 1},
             "value": {"type": "number"},
+            "direction": {
+                "type": "string",
+                "enum": ["higher", "lower"],
+                "description": "Whether higher or lower values are better for this metric.",
+            },
+            "unit": {
+                "type": "string",
+                "description": "Optional unit label (for example 'tok/s', 'ms', '%', or 'score').",
+            },
         },
-        "required": ["name", "value"],
+        "required": ["name", "value", "direction"],
         "additionalProperties": False,
     },
     "default": [],
     "description": (
         "Optional primary named scalar metrics ordered from most important to least important "
-        "(for example [{'name': 'overall_score', 'value': 32.78}, ...]); keep secondary "
+        "(for example [{'name': 'overall_score', 'value': 32.78, 'direction': 'higher'}, "
+        "{'name': 'fid', 'value': 12.4, 'direction': 'lower', 'unit': 'fid'}]); keep secondary "
         "low-level diagnostics in `artifacts`."
     ),
 }
+
+
+def _trim_result_record_validation_schema(schema: dict[str, JsonValue]) -> None:
+    """Keep the MCP tool schema concise: `direction`/`unit` live inside `metrics` entries."""
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        props.pop("metric_directions", None)
+        props.pop("metric_units", None)
 
 
 class ExperimentResultRecord(BaseModel):
@@ -94,7 +115,12 @@ class ExperimentResultRecord(BaseModel):
         while preserving `metrics`, `checks`, `artifacts`, `summary`, and `elapsed_seconds`.
     """
 
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+        frozen=True,
+        json_schema_extra=_trim_result_record_validation_schema,
+    )
 
     candidate_id: RequiredText = Field(
         description="Target exploration node ID (for example `'0'` or `'12'`)."
@@ -102,8 +128,16 @@ class ExperimentResultRecord(BaseModel):
     label: SingleLineText = Field(
         description=(
             "Free-form run label identifying the suite, slice, hardware, or ablation "
-            "(for example `'fast'`, `'dev_150'`, `'blind_90'`, `'cuda_fp8'`, or `'ablation_1'`)."
+            "(for example `'fast_path_e2e'`, `'dev_150'`, `'blind_90'`, `'cuda_fp8'`, or `'ablation_1'`)."
         )
+    )
+    kind: ExperimentResultKind = Field(
+        default="canonical",
+        description=(
+            "Explicit result category: `'canonical'` for full protocol runs eligible for `mature`, "
+            "`'diagnostic'` for fast screens/probes/smoke/ablation slices (recorded as `reference`), "
+            "or `'early_stopped'` for runs stopped early before completion (recorded as `reference`)."
+        ),
     )
     metrics: Annotated[
         dict[SingleLineText, FiniteFloat],
@@ -111,9 +145,18 @@ class ExperimentResultRecord(BaseModel):
     ] = Field(
         default_factory=dict,
         description=(
-            "Optional primary named scalar metrics ordered from most important to least important; "
-            "keep secondary low-level diagnostics in `artifacts`."
+            "Optional primary named scalar metrics ordered from most important to least important, "
+            "each declaring `direction` (`'higher'` or `'lower'`) and optional `unit`; keep "
+            "secondary low-level diagnostics in `artifacts`."
         ),
+    )
+    metric_directions: dict[SingleLineText, Literal["higher", "lower"]] = Field(
+        default_factory=dict,
+        description="Per-metric optimization directions extracted from structured `metrics` entries.",
+    )
+    metric_units: dict[SingleLineText, SingleLineText] = Field(
+        default_factory=dict,
+        description="Optional per-metric unit labels extracted from structured `metrics` entries.",
     )
     checks: dict[SingleLineText, bool] = Field(
         default_factory=dict,
@@ -137,8 +180,8 @@ class ExperimentResultRecord(BaseModel):
     early_stopped: bool = Field(
         default=False,
         description=(
-            "Set `True` whenever this run was stopped early or aborted before completing the full "
-            "evaluation protocol so partial metrics record as `reference` rather than canonical `valid`."
+            "Synchronized boolean flag (`True` iff `kind == 'early_stopped'`). Prefer passing "
+            "`kind='early_stopped'` explicitly."
         ),
     )
     hidden_detail_paths: list[RequiredText] = Field(
@@ -157,17 +200,66 @@ class ExperimentResultRecord(BaseModel):
         description="ISO-8601 UTC timestamp recorded when this result was persisted.",
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_kind_and_metrics(cls, value: object, info: ValidationInfo) -> object:
+        if not isinstance(value, Mapping):
+            return value
+        payload = dict(value)
+        from_storage = isinstance(info.context, Mapping) and bool(info.context.get("from_storage"))
+
+        # Reconcile `kind` and `early_stopped` so illegal combinations are unrepresentable.
+        has_kind = "kind" in payload and payload["kind"] is not None
+        raw_early = payload.get("early_stopped")
+        if has_kind:
+            kind_val = payload["kind"]
+            if kind_val == "early_stopped":
+                if raw_early is False and not from_storage:
+                    raise ValueError("`kind='early_stopped'` contradicts `early_stopped=False`.")
+                payload["early_stopped"] = True
+            elif kind_val in ("canonical", "diagnostic"):
+                if raw_early is True:
+                    if from_storage:
+                        payload["kind"] = "early_stopped"
+                    else:
+                        raise ValueError(
+                            "Pass `kind='early_stopped'` for early-stopped runs "
+                            f"(cannot combine `kind={kind_val!r}` with `early_stopped=True`)."
+                        )
+                else:
+                    payload.setdefault("early_stopped", False)
+        elif raw_early is True:
+            payload["kind"] = "early_stopped"
+        else:
+            payload["kind"] = "canonical"
+            payload.setdefault("early_stopped", False)
+
+        # Normalize ordered structured `metrics` list into `metrics`, `metric_directions`, and `metric_units`.
+        raw_metrics = payload.get("metrics")
+        if isinstance(raw_metrics, list):
+            ordered, directions, units = _coerce_ordered_metrics(
+                raw_metrics,
+                require_direction=not from_storage,
+            )
+            payload["metrics"] = ordered
+            if directions:
+                existing_dirs = payload.get("metric_directions")
+                merged_dirs = dict(existing_dirs) if isinstance(existing_dirs, Mapping) else {}
+                merged_dirs.update(directions)
+                payload["metric_directions"] = merged_dirs
+            if units:
+                existing_units = payload.get("metric_units")
+                merged_units = dict(existing_units) if isinstance(existing_units, Mapping) else {}
+                merged_units.update(units)
+                payload["metric_units"] = merged_units
+        return payload
+
     @field_validator("candidate_id", mode="before")
     @classmethod
     def _normalize_candidate_id(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip().lstrip("#")
         return value
-
-    @field_validator("metrics", mode="before")
-    @classmethod
-    def _normalize_metrics(cls, value: object) -> object:
-        return _coerce_ordered_metrics(value)
 
     @field_validator("summary")
     @classmethod
@@ -348,7 +440,7 @@ def format_explorer_result_block(record: ExperimentResultRecord) -> str:
     safe = record.for_viewer("explorer")
     all_checks_ok = all(safe.checks.values()) if safe.checks else True
     fallback_msg = "Evaluation completed." if all_checks_ok else "Evaluation checks failed."
-    tag = f"[{safe.label} | early_stopped]" if safe.early_stopped else f"[{safe.label}]"
+    tag = f"[{safe.label}]" if safe.kind == "canonical" else f"[{safe.label} | {safe.kind}]"
     lines = [f"{tag} {safe.summary.strip() or fallback_msg}"]
     if safe.metrics:
         lines.append("- Metrics: " + ", ".join(f"{k}={v:g}" for k, v in safe.metrics.items()))
@@ -443,30 +535,53 @@ def _is_private_eval_path(
     return False
 
 
-def _coerce_ordered_metrics(value: object) -> object:
-    """Convert ordered `[{'name', 'value'}]` or `[[name, value]]` arrays into an ordered `dict`."""
-    if isinstance(value, Mapping):
-        return value
-    if not isinstance(value, list):
-        return value
+def _coerce_ordered_metrics(
+    entries: list[object],
+    *,
+    require_direction: bool,
+) -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
+    """Extract ordered `metrics`, `metric_directions`, and optional `metric_units` from a structured list."""
     ordered: dict[str, object] = {}
-    for index, entry in enumerate(value):
+    directions: dict[str, object] = {}
+    units: dict[str, object] = {}
+    for index, entry in enumerate(entries):
         if isinstance(entry, Mapping):
-            extra_keys = set(entry) - {"name", "value"}
+            extra_keys = set(entry) - {"name", "value", "direction", "unit"}
             if extra_keys:
                 raise ValueError(
                     f"metrics[{index}] has unexpected keys: {', '.join(sorted(map(str, extra_keys)))}"
                 )
             if "name" not in entry or "value" not in entry:
-                raise ValueError(f"metrics[{index}] must provide both 'name' and 'value'")
+                raise ValueError(f"metrics[{index}] must provide 'name', 'value', and 'direction'")
             name, metric_val = entry["name"], entry["value"]
+            raw_direction = entry.get("direction")
+            raw_unit = entry.get("unit")
         elif isinstance(entry, list | tuple) and len(entry) == 2:
             name, metric_val = entry
+            raw_direction = None
+            raw_unit = None
         else:
-            raise ValueError(f"metrics[{index}] must be an object {{'name': str, 'value': number}}")
+            raise ValueError(
+                f"metrics[{index}] must be an object "
+                "{'name': str, 'value': number, 'direction': 'higher'|'lower', 'unit'?: str}"
+            )
         if not isinstance(name, str):
             raise ValueError(f"metrics[{index}].name must be a string, got {type(name).__name__}")
-        if name in ordered:
-            raise ValueError(f"Duplicate metric name {name!r} in metrics")
-        ordered[name] = metric_val
-    return ordered
+        clean_name = name.strip()
+        if clean_name in ordered:
+            raise ValueError(f"Duplicate metric name {clean_name!r} in metrics")
+        ordered[clean_name] = metric_val
+        if raw_direction is not None:
+            directions[clean_name] = raw_direction
+        elif require_direction:
+            raise ValueError(
+                f"metrics[{index}] ({clean_name!r}) must declare explicit 'direction' ('higher' or 'lower')"
+            )
+        if raw_unit is not None:
+            if not isinstance(raw_unit, str):
+                raise ValueError(
+                    f"metrics[{index}].unit must be a string or null, got {type(raw_unit).__name__}"
+                )
+            if clean_unit := raw_unit.strip():
+                units[clean_name] = clean_unit
+    return ordered, directions, units

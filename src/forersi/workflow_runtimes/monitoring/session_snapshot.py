@@ -383,7 +383,8 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
             for exp_rec in it.experiment_results:
                 rec_status = (
                     "reference"
-                    if exp_rec.early_stopped or any(v is False for v in exp_rec.checks.values())
+                    if exp_rec.kind != "canonical"
+                    or any(v is False for v in exp_rec.checks.values())
                     else "valid"
                 )
                 for mk, mv in exp_rec.metrics.items():

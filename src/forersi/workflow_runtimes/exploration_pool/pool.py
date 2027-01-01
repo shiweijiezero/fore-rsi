@@ -741,6 +741,18 @@ class ExplorationPool:
             )
 
             updated = candidate.model_copy(update=timing_patches) if timing_patches else candidate
+            if updated.status not in ("queued_for_experiment", "experimenting") and (
+                updated.experiment_claimed_by is not None
+                or updated.experiment_requested_label is not None
+                or updated.experiment_started_at_elapsed is not None
+            ):
+                updated = updated.model_copy(
+                    update={
+                        "experiment_claimed_by": None,
+                        "experiment_requested_label": None,
+                        "experiment_started_at_elapsed": None,
+                    }
+                )
             parents = self.resolve_validated_parent_entries(
                 database,
                 exploration_id=exploration_id,
@@ -1015,7 +1027,7 @@ class ExplorationPool:
                         (
                             rec.elapsed_seconds
                             for rec in reversed(candidate_records)
-                            if rec.elapsed_seconds is not None and not rec.early_stopped
+                            if rec.elapsed_seconds is not None and rec.kind == "canonical"
                         ),
                         None,
                     )
@@ -1152,6 +1164,18 @@ class ExplorationPool:
                     },
                     context={"from_storage": True},
                 )
+                if updated.status not in ("queued_for_experiment", "experimenting") and (
+                    updated.experiment_claimed_by is not None
+                    or updated.experiment_requested_label is not None
+                    or updated.experiment_started_at_elapsed is not None
+                ):
+                    updated = updated.model_copy(
+                        update={
+                            "experiment_claimed_by": None,
+                            "experiment_requested_label": None,
+                            "experiment_started_at_elapsed": None,
+                        }
+                    )
                 database.execute(
                     UPDATE_EXPLORATION_SQL,
                     row_values(updated, session_directory=self.workspace),
@@ -1166,6 +1190,180 @@ class ExplorationPool:
             )
 
         return stamped_records
+
+    def enqueue_experiment_item(
+        self,
+        exploration_id: str,
+        *,
+        requested_label: str = "full",
+        min_run_seq: int = 0,
+    ) -> ExplorationItem:
+        """Atomically enqueue `exploration_id` in SQLite, clearing any stale claim and advancing `experiment_run_seq`."""
+        eid = exploration_id.strip().lstrip("#")
+        label = (requested_label or "full").strip() or "full"
+        with self.write_transaction() as (database, _undo):
+            item = self.fetch_item(database, eid)
+            if (
+                item.status == "queued_for_experiment"
+                and item.experiment_claimed_by is None
+                and item.experiment_requested_label == label
+                and item.experiment_run_seq > 0
+                and item.experiment_run_seq >= min_run_seq
+            ):
+                return item
+            next_seq = max(item.experiment_run_seq, max(0, int(min_run_seq))) + 1
+            updated = item.model_copy(
+                update={
+                    "status": "queued_for_experiment",
+                    "experiment_claimed_by": None,
+                    "experiment_requested_label": label,
+                    "experiment_run_seq": next_seq,
+                    "experiment_started_at_elapsed": None,
+                }
+            )
+            database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
+        self._sync_node_record_file(eid, fallback_before=item, only_if_exists=True)
+        return updated
+
+    def claim_experiments(
+        self,
+        seat_name: str,
+        candidate_ids: Sequence[str],
+        *,
+        started_at_elapsed: float | None = None,
+    ) -> tuple[builtins.list[ExplorationItem], dict[str, str], builtins.list[str]]:
+        """Atomically claim queued candidates for `seat_name` in one `BEGIN IMMEDIATE` transaction.
+
+        Returns `(claimed_items, already_claimed_by, not_queued)`.
+        """
+        owner = seat_name.strip()
+        if not owner:
+            raise ValueError("`seat_name` must be non-empty.")
+        ordered_ids = list(
+            dict.fromkeys(clean for raw in candidate_ids if (clean := str(raw).strip().lstrip("#")))
+        )
+        if not ordered_ids:
+            return [], {}, []
+        now_elapsed = (
+            round(max(0.0, float(started_at_elapsed)), 3)
+            if started_at_elapsed is not None
+            else (
+                round(sampled, 3)
+                if (sampled := self.sample_elapsed_seconds()) is not None
+                else None
+            )
+        )
+        claimed: builtins.list[ExplorationItem] = []
+        already_claimed_by: dict[str, str] = {}
+        not_queued: builtins.list[str] = []
+        with self.write_transaction() as (database, _undo):
+            for cid in ordered_ids:
+                cursor = database.execute(
+                    """UPDATE explorations
+                       SET status = 'experimenting',
+                           experiment_claimed_by = ?,
+                           experimenter_name = ?,
+                           experiment_run_seq = CASE
+                               WHEN experiment_run_seq > 0 THEN experiment_run_seq
+                               ELSE 1
+                           END,
+                           experiment_started_at_elapsed = COALESCE(
+                               experiment_started_at_elapsed, ?
+                           )
+                       WHERE exploration_id = ?
+                         AND status IN ('queued_for_experiment', 'experimenting')
+                         AND (experiment_claimed_by IS NULL OR experiment_claimed_by = ?)""",
+                    (owner, owner, now_elapsed, cid, owner),
+                )
+                if cursor.rowcount == 1:
+                    claimed.append(self.fetch_item(database, cid))
+                    continue
+                row = database.execute(
+                    "SELECT status, experiment_claimed_by FROM explorations WHERE exploration_id = ?",
+                    (cid,),
+                ).fetchone()
+                if row is None or row["status"] not in ("queued_for_experiment", "experimenting"):
+                    not_queued.append(cid)
+                else:
+                    existing_owner = str(row["experiment_claimed_by"] or "").strip()
+                    if existing_owner:
+                        already_claimed_by[cid] = existing_owner
+                    else:
+                        not_queued.append(cid)
+        for claimed_item in claimed:
+            if claimed_item.exploration_id:
+                self._sync_node_record_file(
+                    claimed_item.exploration_id,
+                    fallback_before=claimed_item,
+                    only_if_exists=True,
+                )
+        return claimed, already_claimed_by, not_queued
+
+    def release_experiment_claims(
+        self,
+        *,
+        seat_name: str | None = None,
+        candidate_ids: Sequence[str] | None = None,
+    ) -> builtins.list[str]:
+        """Atomically release SQLite experiment claims for `seat_name` and/or `candidate_ids`."""
+        clean_seat = seat_name.strip() if seat_name else None
+        clean_ids = (
+            list(
+                dict.fromkeys(
+                    clean for raw in candidate_ids if (clean := str(raw).strip().lstrip("#"))
+                )
+            )
+            if candidate_ids is not None
+            else None
+        )
+        if clean_seat is None and not clean_ids:
+            return []
+        if clean_ids is not None and not clean_ids:
+            return []
+        released: builtins.list[str] = []
+        with self.write_transaction() as (database, _undo):
+            conditions: builtins.list[str] = []
+            params: builtins.list[object] = []
+            if clean_seat is not None:
+                conditions.append("experiment_claimed_by = ?")
+                params.append(clean_seat)
+            if clean_ids is not None:
+                placeholders = ", ".join("?" for _ in clean_ids)
+                conditions.append(f"exploration_id IN ({placeholders})")
+                params.extend(clean_ids)
+            where_sql = " AND ".join(conditions)
+            rows = database.execute(
+                f"SELECT exploration_id, status, experiment_claimed_by FROM explorations WHERE {where_sql}",
+                params,
+            ).fetchall()
+            for row in rows:
+                eid = str(row["exploration_id"])
+                status = str(row["status"])
+                had_claim = row["experiment_claimed_by"] is not None or status == "experimenting"
+                if not had_claim:
+                    continue
+                if status in ("queued_for_experiment", "experimenting"):
+                    database.execute(
+                        """UPDATE explorations
+                           SET status = 'queued_for_experiment',
+                               experiment_claimed_by = NULL,
+                               experiment_started_at_elapsed = NULL
+                           WHERE exploration_id = ?""",
+                        (eid,),
+                    )
+                else:
+                    database.execute(
+                        """UPDATE explorations
+                           SET experiment_claimed_by = NULL,
+                               experiment_requested_label = NULL,
+                               experiment_started_at_elapsed = NULL
+                           WHERE exploration_id = ?""",
+                        (eid,),
+                    )
+                released.append(eid)
+        for eid in released:
+            self._sync_node_record_file(eid, only_if_exists=True)
+        return released
 
     def remove_unsettled_baseline(self, *, allow_settled_bootstrap: bool = False) -> bool:
         """Delete an isolated `#0` row when zero derived nodes exist so bootstrap or a new team can recreate `#0`."""
@@ -1271,7 +1469,7 @@ class ExplorationPool:
             has_remaining_active_valid = any(m.status == "valid" for m in new_measurements) or (
                 not new_measurements
                 and any(
-                    not r.early_stopped and (not r.checks or all(r.checks.values()))
+                    r.kind == "canonical" and (not r.checks or all(r.checks.values()))
                     for r in remaining_results
                 )
             )
@@ -1426,6 +1624,18 @@ class ExplorationPool:
                 undo=undo,
             )
             updated = candidate.model_copy(update=timing_patches) if timing_patches else candidate
+            if updated.status not in ("queued_for_experiment", "experimenting") and (
+                updated.experiment_claimed_by is not None
+                or updated.experiment_requested_label is not None
+                or updated.experiment_started_at_elapsed is not None
+            ):
+                updated = updated.model_copy(
+                    update={
+                        "experiment_claimed_by": None,
+                        "experiment_requested_label": None,
+                        "experiment_started_at_elapsed": None,
+                    }
+                )
             database.execute(
                 UPDATE_EXPLORATION_SQL,
                 row_values(updated, session_directory=self.workspace),

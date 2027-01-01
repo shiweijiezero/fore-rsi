@@ -98,7 +98,6 @@ from .checkpoint import (
 )
 from .experimenter_driver import (
     ExperimenterDriver,
-    _is_diagnostic_or_early_stop_label,
     cleanup_eval_workers_on_stop,
     clear_eval_cleanup_marker,
     grant_eval_cleanup_trust,
@@ -604,7 +603,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             reason=f"Workflow finalized ({task_stop.cause}): {reason}",
             retire=False,
         )
-        self.experiments.fifo_queue.clear()
+        self.experiments.clear_pending_timers()
         worker_reason = redact_worker_budget_figures(reason)
         for item in self.exploration_pool.list():
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
@@ -1285,14 +1284,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 ),
                 "experimenter_env_ready": self.experiments.env_ready,
                 "experimenter_pool_agents": self.experiments.snapshot_agent_names(),
-                "experimenter_checkins": self.experiments.snapshot_checkins(),
-                "experimenter_claims": self.experiments.snapshot_claims(),
-                "experiment_started_at_elapsed": (
-                    self.experiments.snapshot_experiment_started_at_elapsed()
-                ),
                 "explorer_pool_agents": self.explorers.snapshot_agent_names(),
-                "queued_experiments": self.experiments.snapshot_queue(),
-                "queued_run_dirs": self.experiments.snapshot_queued_run_dirs(),
                 "explorer_active_steps": self.explorers.snapshot_active_steps(),
                 "experiment_return_steps": self.explorers.snapshot_experiment_return_steps(),
                 "pending_checks": self.explorers.snapshot_pending_checks(),
@@ -2056,27 +2048,25 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 )
             if has_results:
                 if all(
-                    rec.early_stopped or any(v is False for v in rec.checks.values())
+                    rec.kind != "canonical" or any(v is False for v in rec.checks.values())
                     for rec in item.experiment_results
                 ):
                     raise WorkflowValidationError(
-                        f"Cannot promote `#{item.exploration_id}` to `mature` when every submitted "
-                        "experiment result is `early_stopped` or has failing checks."
+                        f"Cannot promote `#{item.exploration_id}` to `mature` without a passing "
+                        "`kind='canonical'` experiment result (diagnostic, early-stopped, or "
+                        "failing runs settle as `reference` or `revise`)."
                     )
+                canonical_labels = {
+                    rec.label for rec in item.experiment_results if rec.kind == "canonical"
+                }
                 latest_by_canonical_label: dict[str, Any] = {}
                 for rec in item.experiment_results:
-                    if not _is_diagnostic_or_early_stop_label(rec.label):
+                    if rec.label in canonical_labels and rec.kind != "diagnostic":
                         latest_by_canonical_label[rec.label] = rec
-                if not latest_by_canonical_label:
-                    raise WorkflowValidationError(
-                        f"Cannot promote `#{item.exploration_id}` to `mature` with only "
-                        "diagnostic/fast-screen/early-stop experiment results; settle as `reference` "
-                        "or send back with `revise` for a passing canonical `full` evaluation."
-                    )
                 failed_canonical = [
                     label
                     for label, rec in latest_by_canonical_label.items()
-                    if rec.early_stopped or any(v is False for v in rec.checks.values())
+                    if rec.kind != "canonical" or any(v is False for v in rec.checks.values())
                 ]
                 if failed_canonical:
                     labels_text = ", ".join(f"`{lbl}`" for lbl in failed_canonical)

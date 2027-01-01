@@ -216,6 +216,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                res = await client.call_tool('submit_result', {'result': {\n"
         "                    'candidate_id': eid,\n"
         "                    'label': 'profile',\n"
+        "                    'kind': 'diagnostic',\n"
         "                    'checks': {'profile_ok': True},\n"
         "                    'artifacts': [str(prof_path)],\n"
         "                    'summary': 'Captured c16 epilogue HBM share (42%).',\n"
@@ -228,7 +229,8 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            res = await client.call_tool('submit_result', {'result': {\n"
         "                'candidate_id': eid,\n"
         "                'label': 'c16',\n"
-        "                'metrics': {'throughput': val},\n"
+        "                'kind': 'canonical',\n"
+        "                'metrics': [{'name': 'throughput', 'value': val, 'direction': 'higher', 'unit': 'tok/s'}],\n"
         "                'checks': {'fp16_parity': True},\n"
         "                'artifacts': [str(eval_path)],\n"
         "                'summary': f'Measured {val} tok/s on c16.',\n"
@@ -1096,9 +1098,12 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
 
         write_private_text(wf.target_profile_path, "# Target Profile\n")
         wf.save_checkpoint()
-        assert "experimenter_checkins" in json.loads(
+        ckpt_json = json.loads(
             (sess_dir / "runtime" / "workflow" / "checkpoint.json").read_text(encoding="utf-8")
         )
+        assert {"experimenter_env_ready", "experimenter_pool_agents"}.issubset(ckpt_json)
+        assert "queued_experiments" not in ckpt_json
+        assert "experimenter_claims" not in ckpt_json
         assert {"explorer_slots", "queued_experiment_ids", "control_pools"}.issubset(
             wf.team_graph_metadata()
         )

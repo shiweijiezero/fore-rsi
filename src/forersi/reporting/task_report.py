@@ -409,7 +409,7 @@ def summarize_session_yield(
         1
         for it in item_list
         for rec in it.experiment_results
-        if rec.early_stopped or any(not ok for ok in rec.checks.values())
+        if rec.kind == "early_stopped" or any(not ok for ok in rec.checks.values())
     )
 
     best_gain: float | None = None
@@ -1088,11 +1088,7 @@ def _experiment_outcome(item: ExplorationItem, is_zh: bool, paused: bool) -> str
     if item.experiment_results:
         parts: list[str] = []
         for rec in item.experiment_results[-3:]:
-            tag = (
-                f"{rec.label}|{'提前停止' if is_zh else 'early_stopped'}"
-                if rec.early_stopped
-                else rec.label
-            )
+            tag = rec.label if rec.kind == "canonical" else f"{rec.label}|{rec.kind}"
             detail_bits: list[str] = []
             if rec.checks:
                 passed = sum(1 for ok in rec.checks.values() if ok)
@@ -1123,8 +1119,12 @@ def _experiment_outcome(item: ExplorationItem, is_zh: bool, paused: bool) -> str
             elif not detail_bits:
                 detail_bits.append(
                     ("提前停止" if is_zh else "early stopped")
-                    if rec.early_stopped
-                    else ("已完成" if is_zh else "completed")
+                    if rec.kind == "early_stopped"
+                    else (
+                        ("诊断切片" if is_zh else "diagnostic")
+                        if rec.kind == "diagnostic"
+                        else ("已完成" if is_zh else "completed")
+                    )
                 )
             parts.append(f"[{tag}] {'; '.join(detail_bits)}")
         return ("; ".join(parts)) + suf

@@ -115,7 +115,7 @@ def rank_mature_frontier_nodes(
         """Rank non-scalar `mature` milestones by clean verified check coverage then newer settled ID."""
         latest_checks: dict[tuple[str, str], bool] = {}
         for rec in it.experiment_results:
-            if rec.early_stopped:
+            if rec.kind != "canonical":
                 continue
             lbl = rec.label.strip().lower()
             for check_name, passed in rec.checks.items():

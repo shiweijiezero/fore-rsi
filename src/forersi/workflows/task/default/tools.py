@@ -1797,9 +1797,8 @@ class ExperimenterAgent(BaseAgent):
         driver = self.workflow.experiments
         worker_path = driver.worker_dir(self.agent_name)
         checkin_note = driver.checkin_note(self.agent_name)
-        queued_txt = (
-            ", ".join(f"`#{cid}`" for cid in driver.fifo_queue) if driver.fifo_queue else "none"
-        )
+        queued_ids = driver.queued_candidate_ids()
+        queued_txt = ", ".join(f"`#{cid}`" for cid in queued_ids) if queued_ids else "none"
         lines = [
             f"- Experimenter `{self.agent_name}` working directory: `{worker_path}` "
             f"(queued candidates: {queued_txt})",
@@ -1870,6 +1869,9 @@ class ExperimenterAgent(BaseAgent):
         """Submit one or a batch of pure objective `ExperimentResultRecord` entries.
 
         Pass `result={...}` for a single candidate or `results=[{...}, ...]` for a batch.
+        Declare `kind` (`"canonical"`, `"diagnostic"`, or `"early_stopped"`) explicitly on each
+        record, and declare `direction` (`"higher"` or `"lower"`, plus optional `unit`) on each
+        metric entry inside `metrics`.
         Set `keep_queued=True` when reporting an intermediate fast-screen / stage result and
         immediately continuing a follow-up full evaluation on the same checkout without waking
         or bouncing back to the Explorer; the response includes `next_run_directory` for the
@@ -1906,30 +1908,33 @@ class ExperimenterAgent(BaseAgent):
         self,
         wake_after_seconds: float,
         note: str = "",
-        candidate_ids: list[str] | None = None,
         estimated_seconds_by_candidate: dict[str, int] | None = None,
         watch_pids: list[int] | None = None,
-        watch_paths: list[str] | None = None,
         watch_done_paths: list[str] | None = None,
     ) -> dict[str, object]:
-        """Schedule a `$0` check-in (`<= 0` sleeps until work arrives) with optional `watch_pids`/`watch_done_paths` completion wakeups.
+        """Stateless `$0` sleep primitive (`<= 0` when idle) waking on enqueue, PID exit, done-path, inbox, or timer.
 
         Pass `estimated_seconds_by_candidate` as each candidate's **total** expected wall-clock
         duration in seconds from experiment start (elapsed + remaining, never remaining time
         alone), used for neutral elapsed-vs-estimate display.
         """
         self.require_tool_submission("schedule_checkin")
-        result = self.workflow.experiments.schedule_checkin(
+        try:
+            result = await asyncio.to_thread(
+                self.workflow.experiments.schedule_checkin,
+                self.agent_name,
+                wake_after_seconds=wake_after_seconds,
+                note=note,
+                estimated_seconds_by_candidate=estimated_seconds_by_candidate,
+                watch_pids=watch_pids,
+                watch_done_paths=watch_done_paths,
+            )
+        except DOMAIN_TOOL_ERRORS as error:
+            raise ToolError(str(error)) from error
+        for cid in await asyncio.to_thread(
+            self.workflow.experiments.claimed_candidate_ids_for_seat,
             self.agent_name,
-            wake_after_seconds=wake_after_seconds,
-            note=note,
-            candidate_ids=candidate_ids,
-            estimated_seconds_by_candidate=estimated_seconds_by_candidate,
-            watch_pids=watch_pids,
-            watch_paths=watch_paths,
-            watch_done_paths=watch_done_paths,
-        )
-        for cid in self.workflow.experiments.claimed_candidate_ids_for_seat(self.agent_name):
+        ):
             self._record_turn_candidate_id(cid)
         return result
 

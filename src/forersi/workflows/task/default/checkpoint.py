@@ -3,10 +3,10 @@
 
 """Minimal durable checkpointing and seat identity recovery for `TaskDefaultWorkflow`.
 
-Active node ownership and lifecycle status live solely in `explorations/lineage.sqlite3`;
-`checkpoint.json` persists only seat name counters/identities, active Explorer steps,
-queued evaluation labels and run directories, inboxes, retired transcript pointers, and
-closeout coordination flags. Tolerates retired fields from older releases via `extra="ignore"`.
+Active node ownership, lifecycle status, and the experiment queue/claims live solely in
+`explorations/lineage.sqlite3`; `checkpoint.json` persists only seat name counters/identities,
+active Explorer steps, inboxes, retired transcript pointers, and closeout coordination flags.
+Tolerates retired fields from older releases via `extra="ignore"`.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.agent_runtimes.usage.store import (
     decode_member_entry,
@@ -81,11 +81,6 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     experimenter_env_ready: bool = False
     explorer_pool_agents: list[str] = Field(default_factory=list)
     experimenter_pool_agents: list[str] = Field(default_factory=list)
-    experimenter_checkins: dict[str, str] = Field(default_factory=dict)
-    experimenter_claims: dict[str, list[str]] = Field(default_factory=dict)
-    experiment_started_at_elapsed: dict[str, float] = Field(default_factory=dict)
-    queued_experiments: list[tuple[str, EvaluationMode]] = Field(default_factory=list)
-    queued_run_dirs: dict[str, str] = Field(default_factory=dict)
     explorer_active_steps: dict[str, str] = Field(default_factory=dict)
     experiment_return_steps: dict[str, str] = Field(default_factory=dict)
     pending_checks: dict[str, PendingCheckCheckpoint] = Field(default_factory=dict)
@@ -95,26 +90,6 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     pending_stop_condition: str | None = None
     pending_stop_evidence: str | None = None
     coordinator_settled_event_ids: list[str] = Field(default_factory=list)
-
-    @field_validator("queued_experiments", mode="before")
-    @classmethod
-    def _normalize_queued_experiments(cls, value: object) -> object:
-        if not isinstance(value, list):
-            return value
-        normalized: list[object] = []
-        for entry in value:
-            if isinstance(entry, str):
-                cleaned = entry.strip()
-                if cleaned:
-                    normalized.append((cleaned, "full"))
-            elif isinstance(entry, (list, tuple)) and len(entry) == 2:
-                eid = str(entry[0]).strip()
-                raw_mode = str(entry[1]).strip() if entry[1] is not None else ""
-                if eid:
-                    normalized.append((eid, raw_mode or "full"))
-            else:
-                normalized.append(entry)
-        return normalized
 
 
 def checkpoint_file_path(session_directory: Path) -> Path:

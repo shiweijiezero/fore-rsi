@@ -122,6 +122,10 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("checker_model", "TEXT"),
     ("experimenter_name", "TEXT"),
     ("experimenter_model", "TEXT"),
+    ("experiment_claimed_by", "TEXT"),
+    ("experiment_requested_label", "TEXT"),
+    ("experiment_run_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("experiment_started_at_elapsed", "REAL"),
     ("workflow_source", "TEXT"),
     ("external_refs", "TEXT NOT NULL DEFAULT '[]'"),
     ("knowledge_refs", "TEXT NOT NULL DEFAULT '[]'"),
@@ -160,6 +164,10 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "expected_outcome": "TEXT NOT NULL DEFAULT ''",
     "direction_committed": "INTEGER NOT NULL DEFAULT 1",
     "checker_conclusion": "TEXT",
+    "experiment_claimed_by": "TEXT",
+    "experiment_requested_label": "TEXT",
+    "experiment_run_seq": "INTEGER NOT NULL DEFAULT 0",
+    "experiment_started_at_elapsed": "REAL",
 }
 
 RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
@@ -459,6 +467,10 @@ def row_values(
         "checker_model": item.checker_model,
         "experimenter_name": item.experimenter_name,
         "experimenter_model": item.experimenter_model,
+        "experiment_claimed_by": item.experiment_claimed_by,
+        "experiment_requested_label": item.experiment_requested_label,
+        "experiment_run_seq": item.experiment_run_seq,
+        "experiment_started_at_elapsed": item.experiment_started_at_elapsed,
         "workflow_source": stored_workflow_source,
         "external_refs": json.dumps(item.external_refs, ensure_ascii=False),
         "knowledge_refs": json.dumps(item.knowledge_refs, ensure_ascii=False),
@@ -520,7 +532,7 @@ def item_from_row(
             fields["expected_duration_seconds"] = ival if ival > 0 else None
         except (TypeError, ValueError):
             fields["expected_duration_seconds"] = None
-    for sec_key in ("startup_load_seconds", "active_eval_seconds"):
+    for sec_key in ("startup_load_seconds", "active_eval_seconds", "experiment_started_at_elapsed"):
         raw_sec = fields.get(sec_key)
         if raw_sec is not None:
             try:
@@ -528,6 +540,14 @@ def item_from_row(
                 fields[sec_key] = fval if fval >= 0.0 else None
             except (TypeError, ValueError):
                 fields[sec_key] = None
+    raw_run_seq = fields.get("experiment_run_seq")
+    if raw_run_seq is None:
+        fields["experiment_run_seq"] = 0
+    else:
+        try:
+            fields["experiment_run_seq"] = max(0, int(raw_run_seq))
+        except (TypeError, ValueError):
+            fields["experiment_run_seq"] = 0
     if session_directory is not None and isinstance(fields.get("code_workspace_path"), str):
         raw_exploration_id = fields.get("exploration_id")
         fields["code_workspace_path"] = rebase_workspace_path_string(

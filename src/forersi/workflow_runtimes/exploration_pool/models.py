@@ -457,6 +457,24 @@ class ExplorationItem(ExplorationSubmission):
     checker_model: SingleLineText | None = None
     experimenter_name: SingleLineText | None = None
     experimenter_model: SingleLineText | None = None
+    experiment_claimed_by: SingleLineText | None = Field(
+        default=None,
+        description="Logical seat name of the Experimenter currently owning this queued or running evaluation.",
+    )
+    experiment_requested_label: SingleLineText | None = Field(
+        default=None,
+        description="Requested evaluation label/mode supplied when enqueuing this candidate.",
+    )
+    experiment_run_seq: int = Field(
+        default=0,
+        ge=0,
+        description="Monotonic per-node run counter determining `artifacts/run-NN` subdirectories.",
+    )
+    experiment_started_at_elapsed: FiniteFloat | None = Field(
+        default=None,
+        ge=0,
+        description="Active session elapsed seconds when an Experimenter claimed this evaluation.",
+    )
     workflow_source: SingleLineText | None = None
     submitted_workspace_fingerprint: SingleLineText | None = Field(
         default=None,
@@ -510,9 +528,9 @@ class ExplorationItem(ExplorationSubmission):
         return self.model_copy(update={"experiment_results": projected})
 
     def has_clean_experiment_result(self) -> bool:
-        """Return True when at least one non-early-stopped result passed all checks."""
+        """Return True when at least one canonical result passed all checks."""
         return any(
-            not rec.early_stopped and (not rec.checks or all(rec.checks.values()))
+            rec.kind == "canonical" and (not rec.checks or all(rec.checks.values()))
             for rec in self.experiment_results
         )
 
