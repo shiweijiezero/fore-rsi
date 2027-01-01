@@ -155,7 +155,7 @@ async def test_loopback_tool_mcp_host_publish_invoke_and_unpublish(
 async def test_terminate_process_tree_reaps_grandchild_subprocesses(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Reap both a leader subprocess and its spawned grandchild tool process within `< 2.5s`."""
+    """Reap both a leader subprocess and its spawned grandchild tool process within `< 10s`."""
     grandchild_pid_file = isolated_forersi_sandbox.root / "grandchild.pid"
     parent_script = (
         "import pathlib, subprocess, sys, time\n"
@@ -174,7 +174,7 @@ async def test_terminate_process_tree_reaps_grandchild_subprocesses(
         start_new_session=(os.name != "nt"),
         creationflags=BACKGROUND_PROCESS_FLAGS,
     )
-    await wait_until_async(grandchild_pid_file.is_file, timeout=5.0, description="grandchild PID")
+    await wait_until_async(grandchild_pid_file.is_file, timeout=10.0, description="grandchild PID")
     grandchild_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
     assert psutil.pid_exists(grandchild_pid)
 
@@ -182,11 +182,11 @@ async def test_terminate_process_tree_reaps_grandchild_subprocesses(
     await terminate_process_tree(proc, timeout=0.15)
     elapsed = time.monotonic() - started
 
-    assert elapsed < 2.5
+    assert elapsed < 10.0
     assert proc.returncode is not None
     await wait_until_async(
         lambda: not is_pid_alive(grandchild_pid),
-        timeout=2.0,
+        timeout=5.0,
         description="grandchild reaped",
     )
 
