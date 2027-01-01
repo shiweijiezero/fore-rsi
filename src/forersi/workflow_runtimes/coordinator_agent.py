@@ -1259,15 +1259,20 @@ async def commit_coordinator_task_submission(
     def _normalize_roles_mount_specs(
         roles_map: Mapping[str, Sequence[AgentAllocation]],
     ) -> dict[str, list[AgentAllocation]]:
-        skill_by_key: dict[str, str] = {}
+        skill_by_slug: dict[str, str] = {}
+        skill_slugs_by_name: dict[str, list[str]] = {}
         skill_by_source: dict[Path, str] = {}
         for snap_skill in workflow.session_skills:
-            skill_by_key[snap_skill.slug] = snap_skill.slug
-            skill_by_key.setdefault(snap_skill.name, snap_skill.slug)
+            skill_by_slug[snap_skill.slug] = snap_skill.slug
+            if snap_skill.name:
+                skill_slugs_by_name.setdefault(snap_skill.name, []).append(snap_skill.slug)
             if snap_skill.source_directory:
                 skill_by_source[Path(snap_skill.source_directory).expanduser().resolve()] = (
                     snap_skill.slug
                 )
+        skill_by_unique_name = {
+            name: slugs[0] for name, slugs in skill_slugs_by_name.items() if len(slugs) == 1
+        }
         kb_by_lower: dict[str, str] = {}
         kb_by_source: dict[Path, str] = {}
         for snap_kb in workflow.session_knowledge:
@@ -1285,8 +1290,11 @@ async def commit_coordinator_task_submission(
                     cleaned = raw_skill.strip()
                     if not cleaned:
                         continue
-                    if cleaned in skill_by_key:
-                        norm_skills.append(skill_by_key[cleaned])
+                    if cleaned in skill_by_slug:
+                        norm_skills.append(skill_by_slug[cleaned])
+                        continue
+                    if cleaned in skill_by_unique_name:
+                        norm_skills.append(skill_by_unique_name[cleaned])
                         continue
                     resolved_skills = resolve_skill_specs(
                         (cleaned,),

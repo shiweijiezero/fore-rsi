@@ -469,8 +469,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             self._pause_cost_triggered = True
             return
         for hk, reason in self.task.exhausted_harness_budgets().items():
-            if hk not in self.agent_scheduler.exhausted_harnesses:
-                self.subflow_tasks.create_task(self.handle_harness_budget_exhausted(hk, reason))
+            self._schedule_harness_budget_exhausted(hk, reason)
 
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
         """Enforce single combined outer + inner budgets and private `--pause-after-cost`."""

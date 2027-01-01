@@ -1551,6 +1551,7 @@ class AgentScheduler:
                         alloc.model,
                     )
                     for alloc in comp_allocs
+                    if alloc.quota != 0
                 )
                 for comp_allocs in self.companion_allocations.values()
                 if any(alloc.quota != 0 for alloc in comp_allocs)

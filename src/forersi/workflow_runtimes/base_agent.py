@@ -466,12 +466,20 @@ class BaseAgent:
         )
         if not requested:
             return all_skills
-        requested_set = set(requested)
-        return tuple(
-            skill
-            for skill in all_skills
-            if skill.slug in requested_set or skill.name in requested_set
-        )
+        by_slug = {skill.slug: skill for skill in all_skills}
+        by_name: dict[str, list[SnapshottedSkill]] = {}
+        for skill in all_skills:
+            if skill.name:
+                by_name.setdefault(skill.name, []).append(skill)
+        matched_slugs: set[str] = set()
+        for token in requested:
+            if token in by_slug:
+                matched_slugs.add(token)
+                continue
+            name_matches = by_name.get(token, ())
+            if len(name_matches) == 1:
+                matched_slugs.add(name_matches[0].slug)
+        return tuple(skill for skill in all_skills if skill.slug in matched_slugs)
 
     def mounted_skill_directories(self) -> tuple[Path, ...]:
         """Return physical `<session>/runtime/skills/skills/<slug>` directories mounted onto this member."""
