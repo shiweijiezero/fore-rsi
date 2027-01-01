@@ -94,7 +94,11 @@ fn print_full_status(json: bool) -> std::io::Result<i32> {
     println!("  version: {}", crate::build_info::version());
     println!(
         "  channel: {}",
-        crate::config::Config::load().config.update.channel.as_str()
+        if crate::build_info::is_preview() {
+            "preview"
+        } else {
+            "stable"
+        }
     );
     println!("  protocol: {}", crate::protocol::PROTOCOL_VERSION);
     println!(
@@ -127,7 +131,11 @@ fn print_client_status(json: bool) -> std::io::Result<()> {
     println!("version: {}", crate::build_info::version());
     println!(
         "channel: {}",
-        crate::config::Config::load().config.update.channel.as_str()
+        if crate::build_info::is_preview() {
+            "preview"
+        } else {
+            "stable"
+        }
     );
     println!("protocol: {}", crate::protocol::PROTOCOL_VERSION);
     println!(

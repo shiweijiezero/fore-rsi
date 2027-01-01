@@ -806,6 +806,7 @@ pub(crate) struct ClientShellState {
     pub(super) fore_rsi_language_is_zh: bool,
     pub(super) saw_fore_rsi_agents: bool,
     pub(super) fore_rsi_sidebar: render::sidebar_fore_rsi::ForeRsiSidebarState,
+    pub(super) last_sent_client_capabilities: Option<crate::api::types::ClientCapabilities>,
 }
 
 #[derive(Clone, Copy)]
@@ -952,7 +953,38 @@ impl ClientShellState {
             fore_rsi_language_is_zh,
             saw_fore_rsi_agents: false,
             fore_rsi_sidebar: render::sidebar_fore_rsi::ForeRsiSidebarState::default(),
+            last_sent_client_capabilities: None,
         }
+    }
+
+    /// Compute the client shell's current live capabilities (`kitty_active`, `ssh_session`,
+    /// `light_theme`, `cell_size_px`) for reporting over the endpoint control channel.
+    pub(crate) fn current_client_capabilities(&self) -> crate::api::types::ClientCapabilities {
+        let cell_size_px = (self.graphics_cell_size.width_px >= 4
+            && self.graphics_cell_size.height_px >= 8)
+            .then_some([
+                self.graphics_cell_size.width_px,
+                self.graphics_cell_size.height_px,
+            ]);
+        crate::api::types::ClientCapabilities {
+            kitty_active: self.kitty_brand_logo_active(),
+            ssh_session: crate::client::host::terminal_setup::is_ssh_session(),
+            light_theme: Some(self.sidebar_is_light()),
+            cell_size_px,
+        }
+    }
+
+    /// Return a `ClientCapabilities` update when any live frontend capability changed since the
+    /// last reported state.
+    pub(crate) fn take_pending_client_capabilities(
+        &mut self,
+    ) -> Option<crate::api::types::ClientCapabilities> {
+        let current = self.current_client_capabilities();
+        if self.last_sent_client_capabilities.as_ref() == Some(&current) {
+            return None;
+        }
+        self.last_sent_client_capabilities = Some(current.clone());
+        Some(current)
     }
 
     /// Return whether `Ctrl+C` requires a second press before stopping a ForeRSI session.
@@ -1682,19 +1714,6 @@ impl ClientShellState {
             repaint = true;
         }
         if self.config.fore_rsi {
-            if render::sidebar_fore_rsi::expire_optimistic_deadlines(
-                &mut self.fore_rsi_sidebar,
-                now,
-            ) {
-                repaint = true;
-            }
-            if render::sidebar_fore_rsi::charts_overlay_changed_on_disk(
-                &self.fore_rsi_sidebar,
-                self.snapshot.as_deref(),
-                self.kitty_brand_logo_active(),
-            ) {
-                repaint = true;
-            }
             let is_zh = render::sidebar_fore_rsi::ui_language_is_chinese();
             if self.fore_rsi_language_is_zh != is_zh {
                 self.fore_rsi_language_is_zh = is_zh;
@@ -1706,16 +1725,10 @@ impl ClientShellState {
 
     pub(crate) fn timer_delay(&self, now: std::time::Instant) -> std::time::Duration {
         let default = std::time::Duration::from_millis(100);
-        let sidebar_deadline = if self.config.fore_rsi {
-            render::sidebar_fore_rsi::next_optimistic_deadline(&self.fore_rsi_sidebar)
-        } else {
-            None
-        };
         self.selection_autoscroll_deadline
             .into_iter()
             .chain(self.selection_repaint_deadline)
             .chain(self.fore_rsi_stop_armed_until)
-            .chain(sidebar_deadline)
             .min()
             .map(|deadline| deadline.saturating_duration_since(now).min(default))
             .unwrap_or(default)

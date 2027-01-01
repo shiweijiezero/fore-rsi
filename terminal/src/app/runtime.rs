@@ -174,7 +174,7 @@ mod tests {
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
             None,
-            tokio::sync::mpsc::unbounded_channel().1,
+            crate::api::api_request_channel().1,
             crate::api::EventHub::default(),
         );
         let ws = Workspace::test_new("test");

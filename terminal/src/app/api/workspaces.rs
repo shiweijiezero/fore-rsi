@@ -390,7 +390,7 @@ mod tests {
         use super::super::test_support::{exiting_test_command, shutdown_test_runtimes};
         use crate::config::ShellModeConfig;
 
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,
@@ -470,7 +470,7 @@ mod tests {
         use super::super::test_support::{exiting_test_command, shutdown_test_runtimes};
         use crate::config::ShellModeConfig;
 
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,
@@ -564,7 +564,7 @@ mod tests {
     #[test]
     fn workspace_metadata_tokens_patch_clear_and_emit_snapshot() {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,
@@ -622,7 +622,7 @@ mod tests {
     #[test]
     fn workspace_token_ttl_expires_through_runtime_and_emits_update() {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,
@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn api_workspace_move_reorders_workspaces() {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,
@@ -708,7 +708,7 @@ mod tests {
     #[test]
     fn api_workspace_move_block_reorders_atomically() {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,
@@ -767,7 +767,7 @@ mod tests {
     #[test]
     fn api_workspace_move_noop_does_not_emit_event() {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,

@@ -76,11 +76,10 @@ fn wait_for_socket(path: &Path, timeout: Duration) {
 }
 
 fn spawn_server(config: &Path, runtime: &Path, api: &Path) -> SpawnedHerdr {
-    let app_config_dir = config.join(support::app_dir_name());
-    fs::create_dir_all(&app_config_dir).unwrap();
+    fs::create_dir_all(config.join("forersi")).unwrap();
     fs::create_dir_all(runtime).unwrap();
     register_runtime_dir(runtime);
-    fs::write(app_config_dir.join("config.toml"), "onboarding = false\n").unwrap();
+    fs::write(config.join("forersi/config.toml"), "onboarding = false\n").unwrap();
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,

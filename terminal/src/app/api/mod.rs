@@ -653,13 +653,6 @@ impl App {
                     result: ResponseResult::Ok {},
                 }
             }
-            Method::ServerLiveHandoff(_) => {
-                return responses::encode_error(
-                    request.id,
-                    "unsupported_in_app_mode",
-                    "live handoff is only supported by the headless server",
-                );
-            }
             Method::ServerReloadConfig(_) => {
                 let report = self.reload_config();
                 SuccessResponse {

@@ -105,15 +105,47 @@ pub(super) fn spawn_herdr_with_pane_history(
 }
 
 pub(super) fn app_dir_name() -> &'static str {
-    crate::support::app_dir_name()
+    "forersi"
 }
 
-pub(super) fn named_session_socket(config_home: &Path, session: &str) -> PathBuf {
-    config_home
+pub(super) fn named_session_socket(
+    config_home: &Path,
+    runtime_dir: &Path,
+    session: &str,
+) -> PathBuf {
+    use sha2::{Digest, Sha256};
+
+    let natural_dir = config_home
         .join(app_dir_name())
         .join("sessions")
-        .join(session)
-        .join("herdr.sock")
+        .join(session);
+    let raw = natural_dir.as_os_str().as_encoded_bytes();
+    let trimmed = if raw.len() > 1 {
+        let mut end = raw.len();
+        while end > 1 && raw[end - 1] == b'/' {
+            end -= 1;
+        }
+        &raw[..end]
+    } else {
+        raw
+    };
+    let digest = Sha256::digest(trimmed);
+    let mut tag = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut tag, "{byte:02x}");
+    }
+    let filename = format!("{tag}.sock");
+    let candidate_root = runtime_dir.join("frsi");
+    let root = if runtime_dir.is_dir()
+        && candidate_root.as_os_str().as_encoded_bytes().len() + 1 + 28 <= 96
+    {
+        candidate_root
+    } else {
+        let euid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/frsi-{euid}"))
+    };
+    root.join(filename)
 }
 
 pub(super) fn spawn_named_server(
@@ -511,7 +543,6 @@ pub(super) fn write_fake_pong(
                 "version": version,
                 "protocol": protocol,
                 "capabilities": {
-                    "live_handoff": true,
                     "detached_server_daemon": true
                 }
             }

@@ -99,11 +99,14 @@ fn spawn_server_with_path(
     api_socket_path: &Path,
     path_override: Option<&Path>,
 ) -> SpawnedHerdr {
-    let app_config_dir = config_home.join(support::app_dir_name());
-    fs::create_dir_all(&app_config_dir).unwrap();
+    fs::create_dir_all(config_home.join("forersi")).unwrap();
     fs::create_dir_all(runtime_dir).unwrap();
     register_runtime_dir(runtime_dir);
-    fs::write(app_config_dir.join("config.toml"), "onboarding = false\n").unwrap();
+    fs::write(
+        config_home.join("forersi/config.toml"),
+        "onboarding = false\n",
+    )
+    .unwrap();
 
     let pair = native_pty_system()
         .openpty(PtySize {

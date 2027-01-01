@@ -119,7 +119,6 @@ fn server_command() -> Command {
             Command::new("start")
                 .about("Start or reuse a background server without opening a terminal"),
         )
-        .subcommand(super::server::live_handoff_command())
         .subcommand(Command::new("stop").about("Stop the running server"))
         .subcommand(Command::new("reload-config").about("Reload config in the running server"))
         .subcommand(
@@ -291,12 +290,6 @@ mod tests {
         cmd.get_arguments()
             .find(|arg| arg.get_long() == Some(option))
             .unwrap_or_else(|| panic!("missing --{option}"))
-    }
-
-    fn argument<'a>(cmd: &'a Command, id: &str) -> &'a Arg {
-        cmd.get_arguments()
-            .find(|arg| arg.get_id() == id)
-            .unwrap_or_else(|| panic!("missing argument {id}"))
     }
 
     fn collect_subcommand_paths(

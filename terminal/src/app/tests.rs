@@ -6,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::sync::Mutex;
 
 fn test_app() -> App {
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
     let mut app = App::new(
         &Config::default(),
         crate::app::AppPolicy::TEST,
@@ -187,18 +187,27 @@ fn internal_event_drain_limits_work_per_tick() {
         .clone();
     for i in 0..=APP_EVENT_DRAIN_LIMIT {
         app.event_tx
-            .try_send(AppEvent::TerminalCwdReported {
+            .try_send(AppEvent::HookStateReported {
                 pane_id,
-                cwd: std::path::PathBuf::from(format!("/tmp/drain-{i}")),
+                source: "test".into(),
+                agent_label: "codex".into(),
+                state: AgentState::Working,
+                message: Some(format!("checked-{i}")),
+                seq: None,
+                session_ref: None,
             })
             .unwrap();
     }
 
     assert!(app.drain_internal_events());
 
+    let expected = format!("checked-{}", APP_EVENT_DRAIN_LIMIT - 1);
     assert_eq!(
-        app.state.terminals.get(&terminal_id).unwrap().cwd,
-        std::path::PathBuf::from(format!("/tmp/drain-{}", APP_EVENT_DRAIN_LIMIT - 1))
+        app.state.terminals[&terminal_id]
+            .hook_authority
+            .as_ref()
+            .and_then(|h| h.message.as_deref()),
+        Some(expected.as_str())
     );
     assert!(app.event_rx.try_recv().is_ok());
 }
@@ -206,7 +215,7 @@ fn internal_event_drain_limits_work_per_tick() {
 #[test]
 fn api_request_drains_all_pending_internal_events_before_reading_state() {
     let mut app = test_app();
-    app.state.workspaces = vec![crate::workspace::Workspace::test_new("drain-api")];
+    app.state.workspaces = vec![crate::workspace::Workspace::test_new("drain")];
     app.state.ensure_test_terminals();
     let pane_id = app.state.workspaces[0].tabs[0].root_pane;
     let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
@@ -214,9 +223,14 @@ fn api_request_drains_all_pending_internal_events_before_reading_state() {
         .clone();
     for i in 0..=APP_EVENT_DRAIN_LIMIT {
         app.event_tx
-            .try_send(AppEvent::TerminalCwdReported {
+            .try_send(AppEvent::HookStateReported {
                 pane_id,
-                cwd: std::path::PathBuf::from(format!("/tmp/drain-{i}")),
+                source: "test".into(),
+                agent_label: "codex".into(),
+                state: AgentState::Working,
+                message: Some(format!("checked-{i}")),
+                seq: None,
+                session_ref: None,
             })
             .unwrap();
     }
@@ -228,9 +242,13 @@ fn api_request_drains_all_pending_internal_events_before_reading_state() {
     let response: serde_json::Value = serde_json::from_str(&response).unwrap();
 
     assert_eq!(response["result"]["type"], "ok");
+    let expected = format!("checked-{APP_EVENT_DRAIN_LIMIT}");
     assert_eq!(
-        app.state.terminals.get(&terminal_id).unwrap().cwd,
-        std::path::PathBuf::from(format!("/tmp/drain-{APP_EVENT_DRAIN_LIMIT}"))
+        app.state.terminals[&terminal_id]
+            .hook_authority
+            .as_ref()
+            .and_then(|h| h.message.as_deref()),
+        Some(expected.as_str())
     );
     assert!(app.event_rx.try_recv().is_err());
 }
@@ -239,7 +257,7 @@ fn api_request_drains_all_pending_internal_events_before_reading_state() {
 fn startup_uses_configured_agent_panel_sort() {
     let mut config = Config::default();
     config.ui.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
 
     let app = App::new(
         &config,
@@ -267,7 +285,7 @@ fn theme_auto_switch_is_opt_in_and_preserves_manual_default() {
         }),
         ..Default::default()
     });
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
 
     let app = App::new(
         &config,
@@ -287,7 +305,7 @@ fn theme_auto_switch_uses_sibling_map_and_explicit_appearance() {
     let mut config = Config::default();
     config.theme.name = Some("tokyo-night".to_string());
     config.theme.auto_switch = Some(true);
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
     let mut app = App::new(
         &config,
         crate::app::AppPolicy::TEST,
@@ -315,7 +333,7 @@ fn theme_auto_switch_applies_custom_overrides_after_active_base() {
         accent: Some("#010203".to_string()),
         ..Default::default()
     });
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
     let mut app = App::new(
         &config,
         crate::app::AppPolicy::TEST,
@@ -356,7 +374,7 @@ fn theme_auto_switch_layers_active_mode_overrides_last() {
         }),
         ..Default::default()
     });
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
     let mut app = App::new(
         &config,
         crate::app::AppPolicy::TEST,
@@ -1937,7 +1955,7 @@ async fn full_internal_event_queue_eventually_applies_working_to_idle_transition
         app.event_tx
             .try_send(AppEvent::TerminalCwdReported {
                 pane_id,
-                cwd: std::path::PathBuf::from(format!("/tmp/fill-{i}")),
+                cwd: std::path::PathBuf::from(format!("/tmp/cap-{i}")),
             })
             .unwrap();
     }

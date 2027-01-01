@@ -10,8 +10,6 @@ mod reporting;
 mod tests;
 mod topology;
 
-pub(crate) use content::strip_ansi_codes;
-
 use super::responses::{encode_error, encode_success};
 use crate::api::types::{
     EventData, EventEnvelope, EventKind, PaneCurrentParams, PaneEnsureParams, PaneGraphicsOverlay,

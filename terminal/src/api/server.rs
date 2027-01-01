@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,27 @@ const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INITIAL_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const REQUEST_READ_CHUNK_BYTES: usize = 64 * 1024;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const MAX_CONCURRENT_API_CONNECTIONS: usize = 128;
+const DISPATCH_RETRY_POLL: Duration = Duration::from_millis(2);
+
+struct ActiveConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+fn try_acquire_connection_slot(
+    active_connections: &Arc<AtomicUsize>,
+    limit: usize,
+) -> Option<ActiveConnectionGuard> {
+    active_connections
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < limit).then_some(count + 1)
+        })
+        .ok()
+        .map(|_| ActiveConnectionGuard(Arc::clone(active_connections)))
+}
 
 pub struct ServerHandle {
     _thread: std::thread::JoinHandle<()>,
@@ -75,7 +96,6 @@ pub(crate) fn start_server_with_stop_control(
 
 fn default_capabilities() -> Option<ServerCapabilities> {
     Some(ServerCapabilities {
-        live_handoff: crate::platform::capabilities().live_handoff,
         detached_server_daemon: crate::platform::current_process_is_detached_server_daemon(),
         endpoint_protocol_generation: Some(crate::protocol::endpoint::ENDPOINT_PROTOCOL_GENERATION),
         surface_interest: true,
@@ -99,18 +119,30 @@ fn start_server_inner(
 
     let running = Arc::new(AtomicBool::new(true));
     let listener_running = Arc::clone(&running);
+    let active_connections = Arc::new(AtomicUsize::new(0));
     let spawned = crate::thread_spawn::spawn_named("herdr-api-accept", move || {
         run_accept_loop(
             listener.incoming(),
             &listener_running,
             ACCEPT_ERROR_BACKOFF,
             |stream| {
+                let Some(connection_guard) = try_acquire_connection_slot(
+                    &active_connections,
+                    MAX_CONCURRENT_API_CONNECTIONS,
+                ) else {
+                    warn!(
+                        limit = MAX_CONCURRENT_API_CONNECTIONS,
+                        "api connection limit reached; dropping connection"
+                    );
+                    return;
+                };
                 let api_tx = api_tx.clone();
                 let event_hub = event_hub.clone();
                 let capabilities = capabilities.clone();
                 let server_stop = server_stop.clone();
                 let connection_running = Arc::clone(&listener_running);
                 spawn_connection_handler(move || {
+                    let _connection_guard = connection_guard;
                     if let Err(err) = handle_connection_with_stop(
                         stream,
                         &api_tx,
@@ -442,7 +474,6 @@ fn handle_connection_with_stop(
             }
             method_body => {
                 let is_server_stop = matches!(method_body, Method::ServerStop(_));
-                let (response_write_tx, response_write_rx) = std::sync::mpsc::channel();
                 let stop_caller = is_server_stop
                     .then(|| crate::platform::local_stream_peer_description(&stream))
                     .flatten();
@@ -455,10 +486,8 @@ fn handle_connection_with_stop(
                     capabilities.clone(),
                     server_stop,
                     stop_caller,
-                    Some(response_write_rx),
                 );
                 let result = write_text_line_allow_disconnect(&mut stream, &response);
-                let _ = response_write_tx.send(());
                 match &result {
                     Ok(()) => crate::logging::api_request_completed(
                         &request_id,
@@ -518,7 +547,6 @@ fn handle_request(
     capabilities: Option<ServerCapabilities>,
     server_stop: Option<&ServerStop>,
     stop_caller: Option<String>,
-    response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
 ) -> String {
     if matches!(&request.method, Method::Ping(_)) {
         return serde_json::to_string(&SuccessResponse {
@@ -562,7 +590,7 @@ fn handle_request(
         );
     }
 
-    dispatch_to_app(request, api_tx, None, response_write_complete, None)
+    dispatch_to_app(request, api_tx, None, None)
 }
 
 pub(crate) fn api_method_name(method: &Method) -> &'static str {
@@ -703,7 +731,7 @@ mod windows_tests {
     ) -> (Receiver<std::io::Result<()>>, std::thread::JoinHandle<()>) {
         let (done_tx, done_rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (api_tx, _api_rx) = crate::api::api_request_channel();
             let result = handle_connection(
                 server,
                 &api_tx,
@@ -960,7 +988,7 @@ pub(super) fn dispatch_to_app_with_timeout(
     api_tx: &ApiRequestSender,
     timeout: Option<Duration>,
 ) -> String {
-    dispatch_to_app(request, api_tx, timeout, None, None)
+    dispatch_to_app(request, api_tx, timeout, None)
 }
 
 pub(super) fn dispatch_to_app_with_caller_timeout(
@@ -972,7 +1000,6 @@ pub(super) fn dispatch_to_app_with_caller_timeout(
         request,
         api_tx,
         timeout,
-        None,
         Some(("timeout", "timed out waiting for agent status")),
     )
 }
@@ -981,37 +1008,65 @@ fn dispatch_to_app(
     request: Request,
     api_tx: &ApiRequestSender,
     timeout: Option<Duration>,
-    response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
     timeout_response: Option<(&str, &str)>,
 ) -> String {
     let request_id = request.id.clone();
     let (respond_to, response_rx) = std::sync::mpsc::channel();
-    if let Err(err) = api_tx.send(ApiRequestMessage {
+    let enqueue_deadline = Instant::now() + timeout.unwrap_or(APP_RESPONSE_TIMEOUT);
+    let mut pending_message = Some(ApiRequestMessage {
         request,
         respond_to,
-        response_write_complete,
-    }) {
-        return error_response_json(
-            request_id,
-            "server_unavailable",
-            format!("failed to dispatch request: {err}"),
-        );
+    });
+    loop {
+        let msg = pending_message.take().expect("pending api message");
+        match api_tx.try_send(msg) {
+            Ok(()) => break,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                return error_response_json(
+                    request_id,
+                    "server_unavailable",
+                    "failed to dispatch request: channel closed".to_string(),
+                );
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
+                let now = Instant::now();
+                if now >= enqueue_deadline {
+                    if let Some((code, message)) = timeout_response {
+                        return error_response_json(request_id, code, message.to_string());
+                    }
+                    return error_response_json(
+                        request_id,
+                        "server_busy",
+                        "api request queue is full".to_string(),
+                    );
+                }
+                pending_message = Some(msg);
+                std::thread::sleep(
+                    DISPATCH_RETRY_POLL.min(enqueue_deadline.saturating_duration_since(now)),
+                );
+            }
+        }
     }
 
     let response = match timeout {
-        Some(timeout) => response_rx.recv_timeout(timeout).map_err(|err| match err {
-            std::sync::mpsc::RecvTimeoutError::Timeout => std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "timed out waiting for app response after {} ms",
-                    timeout.as_millis()
-                ),
-            ),
-            std::sync::mpsc::RecvTimeoutError::Disconnected => std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "app response channel closed",
-            ),
-        }),
+        Some(timeout) => {
+            let remaining = enqueue_deadline.saturating_duration_since(Instant::now());
+            response_rx
+                .recv_timeout(remaining)
+                .map_err(|err| match err {
+                    std::sync::mpsc::RecvTimeoutError::Timeout => std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out waiting for app response after {} ms",
+                            timeout.as_millis()
+                        ),
+                    ),
+                    std::sync::mpsc::RecvTimeoutError::Disconnected => std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "app response channel closed",
+                    ),
+                })
+        }
         None => response_rx
             .recv()
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::BrokenPipe, err)),
@@ -1037,7 +1092,7 @@ fn dispatch_to_app(
 #[cfg(test)]
 #[test]
 fn caller_timeout_dispatch_uses_timeout_error() {
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = crate::api::api_request_channel();
     let response = dispatch_to_app_with_caller_timeout(
         Request {
             id: "prompt-timeout".into(),
@@ -1078,7 +1133,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::sync::Mutex;
-    use tokio::sync::mpsc;
 
     fn env_lock() -> &'static Mutex<()> {
         crate::config::test_config_env_lock()
@@ -1116,6 +1170,7 @@ mod tests {
             created: false,
             dormant: false,
             dormant_text_loaded: false,
+            dormant_buffer_state: None,
             pane_id: pane_id.into(),
             terminal_id: "term_1".into(),
             workspace_id: "ws_1".into(),
@@ -1143,7 +1198,7 @@ mod tests {
     fn spawn_pane_get_responder(
         agent_status: crate::api::types::AgentStatus,
     ) -> (ApiRequestSender, std::thread::JoinHandle<()>) {
-        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::api_request_channel();
         let responder = std::thread::spawn(move || {
             while let Some(msg) = api_rx.blocking_recv() {
                 match msg.request.method {
@@ -1181,7 +1236,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("herdr.sock");
         std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, &path);
-        let (api_tx, _api_rx) = mpsc::unbounded_channel();
+        let (api_tx, _api_rx) = crate::api::api_request_channel();
 
         crate::thread_spawn::test_hook::fail_next_spawns(1);
         let result = start_server_inner(api_tx, EventHub::default(), None, None);
@@ -1204,40 +1259,45 @@ mod tests {
     }
 
     #[test]
-    fn socket_path_defaults_to_config_dir_even_when_xdg_runtime_dir_is_set() {
+    fn socket_path_uses_host_local_runtime_or_tmp_root() {
         let _guard = env_lock().lock().unwrap();
         let config_home = PathBuf::from(format!("/tmp/hs-def-{}", std::process::id()));
         let runtime_dir = PathBuf::from(format!("/tmp/hs-rt-{}", std::process::id()));
+        let _ = fs::create_dir_all(&runtime_dir);
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
         std::env::remove_var(crate::session::SESSION_ENV_VAR);
         crate::session::clear_explicit_session_for_test();
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
         std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir);
 
-        let expected = config_home
-            .join(crate::config::app_dir_name())
-            .join("herdr.sock");
-        assert_eq!(socket_path(), expected);
+        let path = socket_path();
+        assert_eq!(path, crate::session::api_socket_path_for(None));
+        assert!(path.starts_with(runtime_dir.join("frsi")));
+        assert!(!path.starts_with(&config_home));
 
         std::env::remove_var("XDG_CONFIG_HOME");
         std::env::remove_var("XDG_RUNTIME_DIR");
+        let _ = fs::remove_dir_all(&runtime_dir);
     }
 
     #[test]
-    fn socket_path_uses_named_session_dir() {
+    fn socket_path_isolates_named_sessions_under_local_socket_root() {
         let _guard = env_lock().lock().unwrap();
         let config_home = PathBuf::from(format!("/tmp/hs-named-{}", std::process::id()));
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
         crate::session::clear_explicit_session_for_test();
-        std::env::set_var(crate::session::SESSION_ENV_VAR, "work");
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
+        std::env::remove_var(crate::session::SESSION_ENV_VAR);
+        let default_path = socket_path();
+        std::env::set_var(crate::session::SESSION_ENV_VAR, "work");
+        let named_path = socket_path();
 
-        let expected = config_home
-            .join(crate::config::app_dir_name())
-            .join("sessions")
-            .join("work")
-            .join("herdr.sock");
-        assert_eq!(socket_path(), expected);
+        assert_eq!(
+            named_path,
+            crate::session::api_socket_path_for(Some("work"))
+        );
+        assert_ne!(named_path, default_path);
+        assert!(!named_path.starts_with(&config_home));
 
         std::env::remove_var(crate::session::SESSION_ENV_VAR);
         std::env::remove_var("XDG_CONFIG_HOME");
@@ -1282,7 +1342,7 @@ mod tests {
             "pane.graphics.stream",
         ] {
             let (mut client, server, _path) = local_stream_pair("removed-pane-graphics");
-            let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+            let (api_tx, mut api_rx) = crate::api::api_request_channel();
             writeln!(
                 client,
                 "{{\"id\":\"removed\",\"method\":\"{method}\",\"params\":{{}}}}"
@@ -1314,7 +1374,7 @@ mod tests {
     #[test]
     fn unrelated_unknown_method_retains_standard_invalid_request_response() {
         let (mut client, server, _path) = local_stream_pair("unknown-api-request");
-        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::api_request_channel();
         client
             .write_all(b"{\"id\":\"unknown\",\"method\":\"nope\",\"params\":{}}\n")
             .unwrap();
@@ -1339,7 +1399,7 @@ mod tests {
     #[test]
     fn ordinary_api_request_still_uses_normal_connection_path() {
         let (mut client, server, _path) = local_stream_pair("ordinary-api-request");
-        let (api_tx, _api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, _api_rx) = crate::api::api_request_channel();
         client
             .write_all(b"{\"id\":\"ordinary\",\"method\":\"ping\",\"params\":{}}\n")
             .unwrap();
@@ -1362,7 +1422,7 @@ mod tests {
 
     #[test]
     fn ping_request_returns_pong() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = crate::api::api_request_channel();
         let response = handle_request(
             Request {
                 id: "req_1".into(),
@@ -1370,7 +1430,6 @@ mod tests {
             },
             &tx,
             Some(ServerCapabilities {
-                live_handoff: true,
                 detached_server_daemon: true,
                 endpoint_protocol_generation: Some(
                     crate::protocol::endpoint::ENDPOINT_PROTOCOL_GENERATION,
@@ -1378,7 +1437,6 @@ mod tests {
                 surface_interest: true,
                 health_check: true,
             }),
-            None,
             None,
             None,
         );
@@ -1390,7 +1448,7 @@ mod tests {
 
     #[test]
     fn server_stop_control_bypasses_app_channel() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::api::api_request_channel();
         let stop = ServerStop::default();
         let response = handle_request(
             Request {
@@ -1401,7 +1459,6 @@ mod tests {
             None,
             Some(&stop),
             Some("pid 42 (herdr)".into()),
-            None,
         );
 
         let response: serde_json::Value = serde_json::from_str(&response).unwrap();
@@ -1424,7 +1481,6 @@ mod tests {
             None,
             Some(&stop),
             None,
-            None,
         );
         let rejected: serde_json::Value = serde_json::from_str(&rejected).unwrap();
         assert_eq!(rejected["error"]["code"], "server_unavailable");
@@ -1433,16 +1489,15 @@ mod tests {
 
     #[test]
     fn request_dispatches_to_app_channel() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::api::api_request_channel();
         let request = Request {
             id: "req_2".into(),
             method: Method::WorkspaceList(crate::api::types::EmptyParams::default()),
         };
 
         let request_for_thread = request.clone();
-        let thread = std::thread::spawn(move || {
-            handle_request(request_for_thread, &tx, None, None, None, None)
-        });
+        let thread =
+            std::thread::spawn(move || handle_request(request_for_thread, &tx, None, None, None));
 
         let msg = rx.blocking_recv().unwrap();
         assert_eq!(msg.request.id, "req_2");
@@ -1459,45 +1514,6 @@ mod tests {
         let response = thread.join().unwrap();
         let parsed: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(parsed.id, "req_2");
-    }
-
-    #[test]
-    fn dispatched_request_reports_response_write_completion() {
-        let (api_tx, mut api_rx) = mpsc::unbounded_channel();
-        let (mut client, server, _path) = local_stream_pair("write-ack");
-        client
-            .write_all(br#"{"id":"req_write","method":"workspace.list","params":{}}"#)
-            .unwrap();
-        client.write_all(b"\n").unwrap();
-        client.flush().unwrap();
-
-        let running = Arc::new(AtomicBool::new(true));
-        let server_running = Arc::clone(&running);
-        let event_hub = EventHub::default();
-        let server_thread = std::thread::spawn(move || {
-            handle_connection(server, &api_tx, &event_hub, &server_running, None)
-        });
-
-        let msg = api_rx.blocking_recv().unwrap();
-        let response_write_complete = msg
-            .response_write_complete
-            .expect("socket-dispatched requests include write completion");
-        msg.respond_to
-            .send(
-                serde_json::to_string(&SuccessResponse {
-                    id: msg.request.id,
-                    result: ResponseResult::Ok {},
-                })
-                .unwrap(),
-            )
-            .unwrap();
-
-        response_write_complete
-            .recv_timeout(Duration::from_secs(1))
-            .expect("response write completion");
-        let response: SuccessResponse = serde_json::from_str(&read_line(&mut client)).unwrap();
-        assert_eq!(response.id, "req_write");
-        server_thread.join().unwrap().unwrap();
     }
 
     #[test]
@@ -1556,7 +1572,7 @@ mod tests {
     fn events_wait_agent_status_returns_not_found_when_pane_closes() {
         let event_hub = EventHub::default();
         let responder_event_hub = event_hub.clone();
-        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::api_request_channel();
         let responder = std::thread::spawn(move || {
             let mut pane_get_count = 0;
             while let Some(msg) = api_rx.blocking_recv() {
@@ -1612,7 +1628,7 @@ mod tests {
 
     #[test]
     fn wait_for_output_stops_when_client_disconnects() {
-        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::api_request_channel();
         let (first_read_tx, first_read_rx) = std::sync::mpsc::channel();
         let responder = std::thread::spawn(move || {
             let mut notified = false;
@@ -1690,7 +1706,7 @@ mod tests {
             (r#"["not-an-object"]"#, ""),
         ];
         for (request, expected_id) in cases {
-            let (api_tx, mut api_rx) = mpsc::unbounded_channel();
+            let (api_tx, mut api_rx) = crate::api::api_request_channel();
             let (mut client, server, path) = local_stream_pair("invalid-request-id");
             writeln!(client, "{request}").unwrap();
             let running = Arc::new(AtomicBool::new(true));
@@ -1714,7 +1730,7 @@ mod tests {
 
     #[test]
     fn subscription_setup_errors_preserve_request_id_and_reject_entire_stream() {
-        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, mut api_rx) = crate::api::api_request_channel();
         let event_hub = EventHub::default();
         let responder_event_hub = event_hub.clone();
         let responder = std::thread::spawn(move || {
@@ -1763,7 +1779,7 @@ mod tests {
 
     #[test]
     fn subscriptions_stop_when_client_disconnects() {
-        let (api_tx, _api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, _api_rx) = crate::api::api_request_channel();
         let (mut client, server, _path) = local_stream_pair("api-sub-disconnect");
         client
             .write_all(
@@ -1796,7 +1812,7 @@ mod tests {
 
     #[test]
     fn subscriptions_stop_when_server_shuts_down() {
-        let (api_tx, _api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (api_tx, _api_rx) = crate::api::api_request_channel();
         let (mut client, server, _path) = local_stream_pair("api-sub-shutdown");
         client
             .write_all(

@@ -617,6 +617,7 @@ mod tests {
     fn palette_replies_are_forwarded_as_one_input_batch() {
         let (tx, mut rx) = mpsc::channel(4);
         let mut pending = Vec::new();
+        let mut late_probe_deadline = None;
         assert!(send_unix_input_chunks(
             vec![
                 b"\x1b]4;0;rgb:1111/2222/3333\x1b\\".to_vec(),
@@ -626,6 +627,7 @@ mod tests {
             &mut pending,
             false,
             None,
+            &mut late_probe_deadline,
         ));
         assert!(rx.try_recv().is_err());
 
