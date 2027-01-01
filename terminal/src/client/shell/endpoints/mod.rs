@@ -32,6 +32,7 @@ pub(crate) enum ClientEndpointFocusTarget {
     Workspace(String),
     Pane(String),
     #[cfg(windows)]
+    #[allow(dead_code)]
     Notification {
         pane_id: String,
         boot_id: String,
