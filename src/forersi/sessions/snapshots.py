@@ -19,6 +19,7 @@ from forersi.sessions.location import (
     current_host_name,
 )
 from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
     safe_expanduser,
     write_private_bytes,
     write_private_text,

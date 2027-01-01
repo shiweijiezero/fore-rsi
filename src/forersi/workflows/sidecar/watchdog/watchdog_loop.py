@@ -101,8 +101,6 @@ def _classify_watchdog_action(decision: WatchdogDecision) -> WatchdogActionKind:
         return "pause_session"
     if decision.invalidate_nodes or decision.restore_node_ids:
         return "repair_pool"
-    if decision.restart_seats:
-        return "restart_seat"
     if any(msg.urgent for msg in decision.messages):
         return "urgent_message"
     if decision.messages:
@@ -128,10 +126,7 @@ def _extract_decision_targets(decision: WatchdogDecision) -> tuple[list[str], li
         if nid and nid not in nodes:
             nodes.append(nid)
     seats: list[str] = []
-    for target in (
-        *(r.target for r in decision.restart_seats),
-        *(m.target for m in decision.messages),
-    ):
+    for target in (m.target for m in decision.messages):
         short = target.rsplit("/", 1)[-1].strip()
         if short and short not in seats:
             seats.append(short)
