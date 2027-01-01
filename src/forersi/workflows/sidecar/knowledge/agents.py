@@ -1381,8 +1381,9 @@ class KnowledgeWorkflowBase[
         interpreted_intent: str | None = None,
         expanded_checks: list[str] | None = None,
     ) -> None:
-        """Persist `steer_knowledge` intent, preempt-and-steer an active `knowledge-1` turn, or queue once."""
+        """Persist `steer_knowledge` intent, preempt an active `knowledge-1` turn, or queue once."""
         from forersi.workflow_runtimes.base_agent import AgentState
+        from forersi.workflow_runtimes.handoffs.turn_errors import TURN_RUNTIME_EXCEPTIONS
 
         cleaned = note.strip()
         merged_msg = format_operator_steering_directive(
@@ -1394,11 +1395,15 @@ class KnowledgeWorkflowBase[
         lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         leads = lead_group.members_of_role(self.lead_role_cls) if lead_group is not None else []
         if merged_msg and leads and leads[0].state == AgentState.RUNNING:
-            steered_in_place = await leads[0].preempt_and_steer(
-                merged_msg,
-                sender=self.coordinator,
-                queue_if_idle=False,
-            )
+            try:
+                steered_in_place = await leads[0].preempt_and_steer(
+                    merged_msg,
+                    sender=self.coordinator,
+                    queue_if_idle=False,
+                    preempt_background_wait=True,
+                )
+            except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
+                logger.warning("Could not steer {} in place: {}", leads[0].get_full_name(), error)
         async with self._steering_lock:
             self.checkpoint.steering_revision += 1
             await asyncio.to_thread(

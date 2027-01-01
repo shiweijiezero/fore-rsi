@@ -61,9 +61,11 @@ export function register(on) {
     modelTimer = undefined;
     return next(e);
   });
-  // Add the member's role alongside the launcher's own instructions, including on native forks.
+  // Add the member's role alongside the launcher's own instructions, including on native forks,
+  // without injecting the parent role's full instructions into native subagents.
   on('prompt.compose', async ($, e, next) => {
     const result = await next(e);
+    if (e && (e.agentId || e.isSubagent)) return result;
     if (roleFile) {
       try { roleInstructions = await $.fs.read(roleFile); } catch {}
     }

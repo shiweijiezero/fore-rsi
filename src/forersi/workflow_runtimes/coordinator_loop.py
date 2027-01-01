@@ -56,13 +56,23 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     TARGET_PROFILE_FILENAME,
     resolve_session_brief_path,
 )
+from forersi.workflow_runtimes.mailbox import (
+    CONTROL_CHANNEL_COORDINATOR,
+    SessionMailbox,
+    mailbox_db_path,
+)
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     compute_oversight_spend_breakdown,
     format_oversight_split_clause,
     resolve_effective_session_budget_and_usage,
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import build_session_overview
-from forersi.workflow_runtimes.state_graph import ExpectedToolCalls, StateGraph, StepSpec
+from forersi.workflow_runtimes.state_graph import (
+    ExpectedToolCalls,
+    StateGraph,
+    StepSpec,
+    format_direct_speaker_note,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.coordinator_agent import BaseCoordinatorAgent
@@ -259,6 +269,32 @@ def _coordinator_events_lock_path(session_directory: Path) -> Path:
     return coordinator_events_path(session_directory).with_suffix(".lock")
 
 
+def _absorb_legacy_coordinator_jsonl_into_mailbox(session_directory: Path) -> None:
+    """Import any legacy or remote-SSH `coordinator_events.jsonl` rows into `mailbox.sqlite3`."""
+    queue_file = coordinator_events_path(session_directory)
+    if not queue_file.is_file():
+        return
+    with exclusive_file_lock(_coordinator_events_lock_path(session_directory)):
+        if not queue_file.is_file():
+            return
+        legacy_events = _read_pending_coordinator_events(session_directory)
+        if legacy_events:
+            mb = SessionMailbox(session_directory)
+            try:
+                for ev in legacy_events:
+                    mb.enqueue_command(
+                        CONTROL_CHANNEL_COORDINATOR,
+                        ev.kind,
+                        source=ev.source,
+                        payload=ev.model_dump(mode="json"),
+                        coalesce_key=(f"{ev.kind}:{ev.coalesce_key}" if ev.coalesce_key else None),
+                    )
+            finally:
+                mb.close()
+        with suppress(OSError):
+            queue_file.unlink(missing_ok=True)
+
+
 def enqueue_coordinator_event(
     session_directory: Path,
     *,
@@ -270,7 +306,7 @@ def enqueue_coordinator_event(
     relay_to_team: bool = True,
     metadata: Mapping[str, Any] | None = None,
 ) -> Path | None:
-    """Append or coalesce one durable `CoordinatorEvent` into `coordinator_events.jsonl`."""
+    """Atomically enqueue or coalesce one `CoordinatorEvent` into `mailbox.sqlite3`."""
     cleaned_summary = summary.strip()
     if not cleaned_summary:
         return None
@@ -284,14 +320,18 @@ def enqueue_coordinator_event(
         relay_to_team=relay_to_team,
         metadata=dict(metadata) if metadata else {},
     )
-    with exclusive_file_lock(_coordinator_events_lock_path(session_directory)):
-        existing = _read_pending_coordinator_events(session_directory)
-        if effective_key:
-            existing = [
-                ev for ev in existing if not (ev.kind == kind and ev.coalesce_key == effective_key)
-            ]
-        existing.append(new_event)
-        return _write_coordinator_events_atomic(session_directory, existing)
+    mb = SessionMailbox(session_directory)
+    try:
+        mb.enqueue_command(
+            CONTROL_CHANNEL_COORDINATOR,
+            kind,
+            source=new_event.source,
+            payload=new_event.model_dump(mode="json"),
+            coalesce_key=f"{kind}:{effective_key}" if effective_key else None,
+        )
+        return mb.db_path
+    finally:
+        mb.close()
 
 
 def peek_coordinator_events(
@@ -300,33 +340,51 @@ def peek_coordinator_events(
     kind: CoordinatorEventKind | None = None,
     coalesce_all_of_kind: bool = True,
 ) -> list[CoordinatorEvent]:
-    """Non-destructively read pending `CoordinatorEvent` rows (optionally filtered by `kind`)."""
-    existing = _read_pending_coordinator_events(session_directory)
-    if not existing or kind is None:
-        return existing
-    matched = [ev for ev in existing if ev.kind == kind]
-    if not matched or coalesce_all_of_kind:
-        return matched
-    return matched[:1]
+    """Non-destructively read pending `CoordinatorEvent` rows from `mailbox.sqlite3`."""
+    _absorb_legacy_coordinator_jsonl_into_mailbox(session_directory)
+    if not mailbox_db_path(session_directory).is_file():
+        return []
+    mb = SessionMailbox(session_directory, read_only=True)
+    try:
+        cmds = mb.peek_commands(
+            CONTROL_CHANNEL_COORDINATOR,
+            kinds=(kind,) if kind is not None else None,
+        )
+    finally:
+        mb.close()
+    events: list[CoordinatorEvent] = []
+    for cmd in cmds:
+        with suppress(Exception):
+            events.append(CoordinatorEvent.model_validate(cmd.payload))
+    if not events or kind is None or coalesce_all_of_kind:
+        return events
+    return events[:1]
 
 
 def ack_coordinator_events(
     session_directory: Path,
     event_ids: Collection[str],
 ) -> int:
-    """Atomically remove acknowledged `event_ids` under `coordinator_events.lock`, unlinking when empty."""
+    """Atomically acknowledge `event_ids` in `mailbox.sqlite3`."""
     ack_set = {eid.strip() for eid in event_ids if eid and eid.strip()}
-    if not ack_set or not coordinator_events_path(session_directory).is_file():
+    if not ack_set:
         return 0
-    with exclusive_file_lock(_coordinator_events_lock_path(session_directory)):
-        existing = _read_pending_coordinator_events(session_directory)
-        if not existing:
+    _absorb_legacy_coordinator_jsonl_into_mailbox(session_directory)
+    if not mailbox_db_path(session_directory).is_file():
+        return 0
+    mb = SessionMailbox(session_directory)
+    try:
+        cmds = mb.peek_commands(CONTROL_CHANNEL_COORDINATOR)
+        matched_ids = [
+            cmd.command_id
+            for cmd in cmds
+            if str(cmd.payload.get("event_id") or "").strip() in ack_set
+        ]
+        if not matched_ids:
             return 0
-        remaining = [ev for ev in existing if ev.event_id not in ack_set]
-        removed = len(existing) - len(remaining)
-        if removed > 0:
-            _write_coordinator_events_atomic(session_directory, remaining)
-        return removed
+        return mb.ack_commands(command_ids=matched_ids)
+    finally:
+        mb.close()
 
 
 def clear_coordinator_events(
@@ -334,20 +392,18 @@ def clear_coordinator_events(
     *,
     kind: CoordinatorEventKind | None = None,
 ) -> None:
-    """Remove queued `CoordinatorEvent` rows (all or matching `kind`) under `coordinator_events.lock`."""
-    queue_file = coordinator_events_path(session_directory)
-    if kind is not None and not queue_file.is_file():
+    """Clear queued `CoordinatorEvent` rows (all or matching `kind`) from `mailbox.sqlite3`."""
+    _absorb_legacy_coordinator_jsonl_into_mailbox(session_directory)
+    if not mailbox_db_path(session_directory).is_file():
         return
-    with exclusive_file_lock(_coordinator_events_lock_path(session_directory)):
-        if kind is None:
-            queue_file.unlink(missing_ok=True)
-            return
-        existing = _read_pending_coordinator_events(session_directory)
-        if not existing:
-            return
-        remaining = [ev for ev in existing if ev.kind != kind]
-        if len(remaining) != len(existing):
-            _write_coordinator_events_atomic(session_directory, remaining)
+    mb = SessionMailbox(session_directory)
+    try:
+        mb.clear_commands(
+            CONTROL_CHANNEL_COORDINATOR,
+            kinds=(kind,) if kind is not None else None,
+        )
+    finally:
+        mb.close()
 
 
 async def drain_coordinator_notices(
@@ -355,8 +411,6 @@ async def drain_coordinator_notices(
     coordinator: BaseCoordinatorAgent,
 ) -> list[CoordinatorEvent]:
     """Peek, deliver, relay, checkpoint, and acknowledge pending `intent_notice` events."""
-    if not coordinator_events_path(workflow.session_directory).is_file():
-        return []
     pending = await asyncio.to_thread(
         peek_coordinator_events,
         workflow.session_directory,
@@ -373,18 +427,23 @@ async def drain_coordinator_notices(
             workflow.session_directory,
             already_settled,
         )
+    resident_enabled = workflow.is_resident_coordinator_enabled()
     delivered: list[CoordinatorEvent] = []
     for ev in pending:
         if ev.event_id in settled_ids:
             continue
         if workflow.shutting_down or workflow.stop_requested.is_set():
             break
-        coordinator.deliver_inbox_message(
-            ev.summary,
-            sender=ev.source,
-            coalesce_key=ev.coalesce_key or None,
-        )
-        if ev.relay_to_team:
+        # Only enqueue into Coordinator's inbox when Resident Coordinator will consume it;
+        # for interactive non-resident Coordinator panes, avoid black-holing human TUI intent
+        # inside Coordinator.inbox and relay directly to active team workers / sidecars.
+        if resident_enabled:
+            coordinator.deliver_inbox_message(
+                ev.summary,
+                sender=ev.source,
+                coalesce_key=ev.coalesce_key or None,
+            )
+        if ev.relay_to_team or not resident_enabled:
             await workflow.relay_operator_intent_update(
                 ev.summary,
                 sender=ev.source,
@@ -895,15 +954,18 @@ async def run_resident_coordinator_loop(
             idle_since_monotonic=idle_since_monotonic,
         )
 
-        # 3. Zero-token sleep until in-process wake, stop signal, or cross-process file poll.
+        # 3. Zero-token sleep until in-process wake, cross-process mailbox signal, or stop.
         workflow.coordinator_wake_event.clear()
+        coord_ch_event = workflow.wake_bus.channel_event(CONTROL_CHANNEL_COORDINATOR)
+        coord_ch_event.clear()
         if await asyncio.to_thread(peek_coordinator_events, workflow.session_directory):
             continue
         wake_task = asyncio.create_task(workflow.coordinator_wake_event.wait())
+        bus_task = asyncio.create_task(coord_ch_event.wait())
         stop_task = asyncio.create_task(workflow.stop_requested.wait())
         task_stop_task = asyncio.create_task(workflow.task.wait_for_stop())
         _, pending = await asyncio.wait(
-            {wake_task, stop_task, task_stop_task},
+            {wake_task, bus_task, stop_task, task_stop_task},
             timeout=_EVENT_POLL_INTERVAL_SECONDS,
             return_when=asyncio.FIRST_COMPLETED,
         )
@@ -938,11 +1000,8 @@ async def _dispatch_coordinator_event_turn(
     candidate_id = latest_event.candidate_id or workflow.pending_closeout_candidate_id()
     candidate_context = workflow.build_coordinator_candidate_context(candidate_id)
 
-    distinct_sources = {ev.source.rsplit("/", 1)[-1].strip().lower() for ev in events if ev.source}
-    primary_summary = (
-        "\n\n".join(f"{ev.source.rsplit('/', 1)[-1]}: {ev.summary}" for ev in events)
-        if len(distinct_sources) > 1
-        else "\n\n".join(ev.summary for ev in events)
+    primary_summary = "\n\n".join(
+        format_direct_speaker_note(ev.source, ev.summary) for ev in events if ev.summary.strip()
     )
     context = {
         "step": step.value,

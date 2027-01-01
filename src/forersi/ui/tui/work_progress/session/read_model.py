@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import sqlite3
 import time
 from collections.abc import Mapping, Sequence
@@ -67,12 +66,17 @@ from forersi.workflow_runtimes.handoffs.roster import read_saved_role_quota_caps
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     SharedDocEntry,
     SharedDocs,
+    SharedVisibilityScope,
     resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.knowledge.store import (
     KnowledgeEntry,
     KnowledgeStore,
     discover_effective_session_knowledge_roots,
+)
+from forersi.workflow_runtimes.mailbox import (
+    mailbox_db_path,
+    open_readonly_mailbox,
 )
 from forersi.workflow_runtimes.monitoring.activity_log import (
     ACTIVITY_LOG_FILENAME,
@@ -554,12 +558,7 @@ class SessionReadModel:
             self._kb_entries_cache = tuple(self.knowledge_store.list_all())
             self._kb_entries_sig = kb_comb_sig
         knowledge_entries = self._kb_entries_cache
-
-        sd_sig = _messages_tree_sig(self.shared_docs.messages_directory)
-        if sd_sig != self._shared_docs_sig:
-            self._shared_docs_cache = tuple(self.shared_docs.list_entries())
-            self._shared_docs_sig = sd_sig
-        shared_entries = self._shared_docs_cache
+        shared_entries = _list_session_shared_entries(session_dir, self.shared_docs)
 
         timing_ctx = self._poll_timing(tick_bag, agent_states, checkpoint, subworkflows)
         workflow_name, supports_charts, workflow_state, stop_reason = _parse_wf(
@@ -1702,28 +1701,46 @@ def _dir_mtime_sig(directory: Path) -> int | None:
         return None
 
 
-def _messages_tree_sig(messages_dir: Path) -> tuple[tuple[str, int, int], ...] | None:
-    """Fast stat signature of `runtime/messages/` avoiding `os.walk` + `resolve()` when unchanged."""
-    try:
-        root_st = messages_dir.stat()
-    except OSError:
-        return None
-    out: list[tuple[str, int, int]] = [("", root_st.st_mtime_ns, root_st.st_size)]
-    with suppress(OSError):
-        for entry in sorted(os.scandir(messages_dir), key=lambda e: e.name):
-            if entry.name.startswith(".") or entry.name == "__pycache__":
-                continue
-            with suppress(OSError):
-                st = entry.stat()
-                out.append((entry.name, st.st_mtime_ns, st.st_size))
-                if entry.is_dir():
-                    for sub in sorted(os.scandir(entry.path), key=lambda e: e.name):
-                        if sub.name.startswith("."):
-                            continue
-                        with suppress(OSError):
-                            sst = sub.stat()
-                            out.append((f"{entry.name}/{sub.name}", sst.st_mtime_ns, sst.st_size))
-    return tuple(out)
+def _list_session_shared_entries(
+    session_directory: Path,
+    shared_docs: SharedDocs,
+) -> tuple[SharedDocEntry, ...]:
+    """Read team message channels from `mailbox.sqlite3` with read-only fallback to legacy `SharedDocs`."""
+    mb = open_readonly_mailbox(session_directory)
+    if mb is not None:
+        channels = ()
+        try:
+            channels = tuple(mb.list_channels())
+        except (sqlite3.Error, OSError):
+            channels = ()
+        finally:
+            mb.close()
+        if channels:
+            db_path = mailbox_db_path(session_directory)
+            entries: list[SharedDocEntry] = []
+            for ch in channels:
+                scope_val: SharedVisibilityScope = (
+                    ch.scope if ch.scope in ("global", "workgroup", "member") else "member"
+                )
+                entries.append(
+                    SharedDocEntry(
+                        key=ch.channel_key,
+                        title=ch.audience,
+                        summary=ch.latest_summary,
+                        group=ch.group,
+                        badge=f"{ch.message_count} msgs",
+                        path=db_path,
+                        root=db_path.parent,
+                        is_markdown=True,
+                        scope=scope_val,
+                        audience=ch.audience,
+                        is_message_channel=True,
+                        message_count=ch.message_count,
+                        latest_timestamp=ch.latest_timestamp,
+                    )
+                )
+            return tuple(entries)
+    return tuple(shared_docs.list_entries())
 
 
 def _goal_from_md(text: str) -> str:

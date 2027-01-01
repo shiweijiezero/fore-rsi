@@ -43,7 +43,7 @@ __all__ = [
     "write_headless_stdin",
 ]
 
-DEFAULT_EPHEMERAL_TIMEOUT_SECONDS = 900
+DEFAULT_EPHEMERAL_TIMEOUT_SECONDS = 300
 HEADLESS_DRAIN_TIMEOUT_SECONDS = 2.5
 
 
@@ -66,6 +66,7 @@ class EphemeralSubagentResult:
     is_priced: bool = True
     cache_write_1h_tokens: int = 0
     peak_input_tokens: int | None = None
+    error_message: str | None = None
 
 
 class EphemeralSubagentError(ToolError):
@@ -189,6 +190,7 @@ def merge_ephemeral_results(
         is_priced=combined_is_priced,
         cache_write_1h_tokens=prior.cache_write_1h_tokens + current.cache_write_1h_tokens,
         peak_input_tokens=merged_peak,
+        error_message=current.error_message,
     )
 
 

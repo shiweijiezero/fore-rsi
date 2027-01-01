@@ -41,6 +41,7 @@ from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
     DeliveryMode,
     MessageDeliveryMode,
+    append_preempt_process_recovery_notice,
     resolve_ephemeral_subagent_auth,
 )
 from forersi.agent_runtimes.codex.app_server import (
@@ -173,6 +174,7 @@ class CodexAgentRuntime(AgentRuntime):
         self.abort_in_progress = False
         self.abort_done_event = asyncio.Event()
         self.abort_done_event.set()
+        self.preempt_restart_event: asyncio.Event | None = None
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation and interactive authentication
@@ -475,9 +477,11 @@ class CodexAgentRuntime(AgentRuntime):
 
     def subagent_settings(self) -> list[str]:
         """Return native Codex `-c` overrides enforcing `self.agent_config.max_subagents`."""
-        limit = self.agent_config.max_subagents
-        if limit is None:
-            return []
+        limit = (
+            self.agent_config.max_subagents
+            if self.agent_config.max_subagents is not None
+            else AgentConfig.DEFAULT_MAX_SUBAGENTS
+        )
         if limit <= 0:
             return [
                 "-c",
@@ -734,7 +738,36 @@ class CodexAgentRuntime(AgentRuntime):
                     or not self.turn_active
                 ):
                     raise RuntimeError("Codex member has no active workflow turn to preempt.")
-                await server.preempt_and_steer_turn(message)
+                try:
+                    await server.preempt_and_steer_turn(message)
+                    return
+                except CodexAppServerError as error:
+                    if not (
+                        self.headless_active
+                        and "turn/interrupt did not settle" in str(error).lower()
+                    ):
+                        raise
+                # Fallback for wedged foreground tools that ignored `turn/interrupt`: restart
+                # `app_server` on the same saved Codex thread with recovery notice under `message_lock`.
+                restart_gate = asyncio.Event()
+                self.preempt_restart_event = restart_gate
+                try:
+                    async with self.message_lock:
+                        await self.close_app_server()
+                        if self.closed or not self.headless_active:
+                            raise RuntimeError("Codex member closed during preemption.")
+                        await self.open_headless_turn()
+                        reopened = self.app_server
+                        if reopened is None or self.closed:
+                            raise RuntimeError(
+                                "Codex app-server failed to restart during preemption."
+                            )
+                        recovery_message = append_preempt_process_recovery_notice(message)
+                        async with reopened.register_input() as client_id:
+                            await reopened.submit_message(client_id, recovery_message, "start")
+                finally:
+                    self.preempt_restart_event = None
+                    restart_gate.set()
             return
         mode: MessageDeliveryMode = "queue" if delivery is DeliveryMode.QUEUE else "steer"
         if self.dormant and mode == "steer":
@@ -835,24 +868,38 @@ class CodexAgentRuntime(AgentRuntime):
         """Wait until `self.app_server` observes completion of all registered workflow inputs."""
         if self.abort_in_progress:
             await self.abort_done_event.wait()
-        server = self.app_server
-        if server is None:
-            raise RuntimeError("Submit a Codex message before waiting for settle.")
-        try:
-            await server.wait_for_settle()
-        except CodexAppServerError as error:
-            if _is_encrypted_content_rejection(error):
-                await asyncio.shield(self._sanitize_active_thread_after_encrypted_content_error())
-            raise
-        finally:
-            if self.abort_in_progress:
-                await self.abort_done_event.wait()
-            with suppress(OSError):
-                await asyncio.to_thread(self.snapshot_active_thread)
-            if self.headless_active and (
-                server.connection is None or server.mcp_startup_error is not None
-            ):
-                await self.recover_idle_server(server)
+        while True:
+            if self.preempt_restart_event is not None:
+                await self.preempt_restart_event.wait()
+            server = self.app_server
+            if server is None:
+                raise RuntimeError("Submit a Codex message before waiting for settle.")
+            try:
+                await server.wait_for_settle()
+                if self.preempt_restart_event is not None:
+                    await self.preempt_restart_event.wait()
+                    continue
+                break
+            except CodexAppServerError as error:
+                if self.preempt_restart_event is not None:
+                    await self.preempt_restart_event.wait()
+                    continue
+                if _is_encrypted_content_rejection(error):
+                    await asyncio.shield(
+                        self._sanitize_active_thread_after_encrypted_content_error()
+                    )
+                raise
+            finally:
+                if self.abort_in_progress:
+                    await self.abort_done_event.wait()
+                with suppress(OSError):
+                    await asyncio.to_thread(self.snapshot_active_thread)
+                if (
+                    self.preempt_restart_event is None
+                    and self.headless_active
+                    and (server.connection is None or server.mcp_startup_error is not None)
+                ):
+                    await self.recover_idle_server(server)
 
     def is_operator_turn_busy(self) -> bool:
         """Return whether Codex is executing a workflow turn or an interactive manual operator turn."""
@@ -1339,13 +1386,30 @@ class CodexAgentRuntime(AgentRuntime):
         parsed = parse_codex_ephemeral_jsonl(stdout, fallback_model=model, fallback_text=last_msg)
         if timed_out:
             return replace(parsed, timed_out=True)
-        if code != 0 and not parsed.output:
-            detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
+        if parsed.error_message or code != 0:
+            detail = (
+                parsed.error_message or (stderr or stdout).strip()[-1200:] or f"exit status {code}"
+            )
             raise EphemeralSubagentError(
                 f"Ephemeral `codex exec` failed: {detail}",
                 partial_result=parsed,
             )
         return parsed
+
+
+def _read_codex_toml_config(codex_home: Path, cwd: Path) -> dict[str, object]:
+    """Read merged Codex `config.toml` via stdlib `tomllib` in <1ms without spawning `app-server`."""
+    merged: dict[str, object] = {}
+    for candidate in (codex_home / "config.toml", cwd / ".codex" / "config.toml"):
+        if not candidate.is_file():
+            continue
+        try:
+            parsed = tomllib.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue
+        if isinstance(parsed, dict):
+            merged.update(parsed)
+    return merged
 
 
 def _codex_project_doc_isolation_args(cwd: Path, scope_root: Path) -> tuple[str, ...]:
@@ -1439,11 +1503,12 @@ def parse_codex_ephemeral_jsonl(
     fallback_model: str | None = None,
     fallback_text: str = "",
 ) -> EphemeralSubagentResult:
-    """Extract final assistant text and normalized per-turn token/cost counts from `codex exec --json` stdout."""
+    """Extract final assistant text, error state, and normalized per-turn usage from `codex exec --json`."""
     import math
 
     detected_model = fallback_model
     messages: list[str] = []
+    last_error: str | None = None
     input_tokens = 0
     cache_read_tokens = 0
     cache_write_tokens = 0
@@ -1475,6 +1540,14 @@ def parse_codex_ephemeral_jsonl(
             detected_model = raw_model
         if event_type == "turn.started":
             _reset_turn_counters()
+        elif event_type in ("error", "turn.failed"):
+            err_field = event.get("error")
+            if isinstance(err_field, dict) and isinstance(err_field.get("message"), str):
+                detail = str(err_field["message"]).strip()
+            else:
+                detail = str(event.get("message") or err_field or f"Codex {event_type}").strip()
+            if detail:
+                last_error = detail
         elif event_type == "item.completed" and isinstance(item := event.get("item"), dict):
             item_type = str(item.get("type") or "")
             if item_type in ("agent_message", "message"):
@@ -1557,6 +1630,10 @@ def parse_codex_ephemeral_jsonl(
                 and isinstance(last_usage := info.get("last_token_usage"), dict)
             ):
                 turn_peak_prompt = max(turn_peak_prompt, int_field(last_usage, "input_tokens"))
+            elif payload_type == "error":
+                err_msg = str(payload.get("message") or payload.get("error") or "").strip()
+                if err_msg:
+                    last_error = err_msg
 
     final_text = fallback_text.strip() or (
         "\n\n".join(message for message in messages if message) if messages else ""
@@ -1573,6 +1650,7 @@ def parse_codex_ephemeral_jsonl(
         accumulated_cost_usd=accumulated_cost_usd if has_priced_turn else None,
         is_priced=all_turns_priced,
         peak_input_tokens=overall_peak_input if overall_peak_input > 0 else None,
+        error_message=last_error,
     )
 
 

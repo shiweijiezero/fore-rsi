@@ -148,6 +148,16 @@ def _enter_stage(workflow: RsiDefaultWorkflow, current: RsiStep, target: RsiStep
     return target
 
 
+def _merge_feedback(*parts: str | None) -> str | None:
+    """Concatenate distinct non-empty steering/rollback feedback blocks without dropping any."""
+    merged: list[str] = []
+    for raw in parts:
+        cleaned = (raw or "").strip()
+        if cleaned and cleaned not in merged:
+            merged.append(cleaned)
+    return "\n\n".join(merged) if merged else None
+
+
 async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: str) -> bool:
     """Drive `RSI_STATE_GRAPH` with 0-token bootstrap/attach, pause-safe sleep timers, and auto-rollback."""
     bootstrap_mode = await _bootstrap_inner_zero_token(workflow)
@@ -155,6 +165,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         workflow.checkpoint.pending_wake_reasons
         or workflow.checkpoint.pending_feedback
         or workflow.checkpoint.pending_closeout_due
+        or workflow.has_pending_lead_wakeup()
     )
     resumed_inner_elapsed = await asyncio.to_thread(
         _read_inner_elapsed_seconds, _resolve_active_inner_dir(workflow)
@@ -201,7 +212,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             return True
         queued_fb, workflow.checkpoint.pending_feedback = workflow.checkpoint.pending_feedback, None
         wake_reasons = _drain_wake_reasons(workflow, ("coordinator_closeout_rejected",))
-        feedback = queued_fb or resumed_fb
+        feedback = _merge_feedback(feedback, queued_fb, resumed_fb)
         state = RsiStep.SUPERVISE
         workflow.save_checkpoint()
 
@@ -214,10 +225,11 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             if workflow.has_pending_lead_wakeup():
                 workflow.operator_interrupt.clear()
                 wake_reasons = _drain_wake_reasons(workflow, ("operator_steering",))
-                feedback, workflow.checkpoint.pending_feedback = (
+                pending_fb, workflow.checkpoint.pending_feedback = (
                     workflow.checkpoint.pending_feedback,
                     None,
                 )
+                feedback = _merge_feedback(feedback, pending_fb)
             else:
                 (
                     wake_reasons,
@@ -233,10 +245,11 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     or workflow.task.should_stop
                 ):
                     return False
-                feedback, workflow.checkpoint.pending_feedback = (
-                    rollback_note or workflow.checkpoint.pending_feedback,
+                pending_fb, workflow.checkpoint.pending_feedback = (
+                    workflow.checkpoint.pending_feedback,
                     None,
                 )
+                feedback = _merge_feedback(feedback, rollback_note, pending_fb)
             workflow.checkpoint.sleep_started_elapsed_seconds = None
             state = _enter_stage(workflow, state, RsiStep.SUPERVISE)
             continue
@@ -591,7 +604,7 @@ async def _apply_decision(
             return (
                 False,
                 _enter_stage(workflow, RsiStep.BLIND_CHECK, RsiStep.SUPERVISE),
-                queued_fb or close_fb,
+                _merge_feedback(queued_fb, close_fb),
                 rej_reasons,
             )
         await workflow.rotate_lead_if_needed(supervisor)
@@ -724,9 +737,9 @@ async def _run_blind_checker(
     prior_checker_feedback_path = prior_fb_candidate if prior_fb_candidate.is_file() else None
 
     async def invoke(checker: CheckerAgent) -> WorkflowCheckDecision:
-        checker.clear_pending_inbox()
+        checker.clear_pending_inbox(preserve_oversight=True)
         await checker.reset_conversation()
-        checker.clear_pending_inbox()
+        checker.clear_pending_inbox(preserve_oversight=True)
         checker.active_candidate_id = cid or BASELINE_ID
         workflow.publish_agent_states()
         try:

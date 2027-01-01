@@ -250,6 +250,9 @@ class ProgressDetails(Vertical):
             OrderedDict()
         )
         self.file_errors: OrderedDict[Path, str] = OrderedDict()
+        self.mailbox_channel_cache: OrderedDict[str, tuple[tuple[int, str], RenderableType]] = (
+            OrderedDict()
+        )
         self.workspace_progress_cache: OrderedDict[
             Path, tuple[float, LiveWorkspaceProgress | None]
         ] = OrderedDict()
@@ -661,7 +664,8 @@ class ProgressDetails(Vertical):
         if entry.key in self.toggled_shared_keys:
             return entry.key in self.expanded_shared_keys
         return entry.key in self.expanded_shared_keys or (
-            entry.key == "runtime/messages/global.md" and entry.message_count > 0
+            entry.key in ("mailbox:global", "runtime/messages/global.md")
+            and entry.message_count > 0
         )
 
     def render_shared_view(self) -> RenderableType:
@@ -719,7 +723,11 @@ class ProgressDetails(Vertical):
                 )
                 if exp:
                     fb = tr("Loading file…")
-                    body = self.render_disclosed_message_channel(e.path, fallback=fb)
+                    if e.key.startswith("mailbox:"):
+                        cached_mb = self.mailbox_channel_cache.get(e.key)
+                        body = cached_mb[1] if cached_mb is not None else Text(fb, style="dim")
+                    else:
+                        body = self.render_disclosed_message_channel(e.path, fallback=fb)
                     parts.append(DisclosureBody(body, max_width=PROSE_MAX_WIDTH))
                 elif e.summary:
                     lead = summarize_lead_text(
@@ -975,12 +983,69 @@ class ProgressDetails(Vertical):
             popped = self.file_cache.pop(path, None) is not None
             return (popped or err != prev_err, err)
 
+    async def _cache_mailbox_channel(self, entry: SharedDocEntry) -> bool:
+        """Load and format one `mailbox.sqlite3` channel off-thread when its count/timestamp changed."""
+        sig = (entry.message_count, entry.latest_timestamp)
+        prev = self.mailbox_channel_cache.get(entry.key)
+        if prev is not None and prev[0] == sig:
+            self.mailbox_channel_cache.move_to_end(entry.key)
+            return False
+        session_dir = self.app.session_directory
+        language = self.app.language
+        tr = self.app.tr
+
+        def _load() -> str:
+            import sqlite3
+            from datetime import UTC, datetime
+
+            from forersi.workflow_runtimes.mailbox import open_readonly_mailbox
+
+            mb = open_readonly_mailbox(session_dir)
+            if mb is None:
+                return ""
+            try:
+                rows = mb.read_channel_messages(entry.audience, scope=entry.scope, limit=200)
+            except (sqlite3.Error, OSError):
+                return ""
+            finally:
+                mb.close()
+            if not rows:
+                return ""
+            blocks: list[str] = []
+            for msg in rows:
+                try:
+                    stamp = datetime.fromtimestamp(msg.updated_at, tz=UTC).strftime("%m-%d %H:%M")
+                except (OSError, OverflowError, ValueError):
+                    stamp = ""
+                hd = (
+                    f"#### {_msg_endpoint(msg.sender, language, tr)} → "
+                    f"{_msg_endpoint(msg.recipient, language, tr)}   {stamp}"
+                )
+                body_txt = msg.body.strip()
+                blocks.append(f"{hd}\n\n{body_txt}" if body_txt else hd)
+            return "\n\n---\n\n".join(blocks)
+
+        rendered_md = await asyncio.to_thread(_load)
+        rend: RenderableType = (
+            self.cached_markdown(rendered_md)
+            if rendered_md
+            else Text(self.app.tr("No messages in message space yet"), style="dim")
+        )
+        self.mailbox_channel_cache[entry.key] = (sig, rend)
+        self.mailbox_channel_cache.move_to_end(entry.key)
+        while len(self.mailbox_channel_cache) > _MAX_FILE_CACHE:
+            self.mailbox_channel_cache.popitem(last=False)
+        return True
+
     async def refresh_file(self) -> None:
         if self.tab == "shared-tab":
             updated = False
             for e in self.app.shared_entries:
                 if self.is_shared_entry_expanded(e):
-                    updated = (await self.cache_markdown_file(e.path, e.root))[0] or updated
+                    if e.key.startswith("mailbox:"):
+                        updated = (await self._cache_mailbox_channel(e)) or updated
+                    else:
+                        updated = (await self.cache_markdown_file(e.path, e.root))[0] or updated
             if updated and self.tab == "shared-tab":
                 self.show_selection()
         elif self.tab == "knowledge-tab":

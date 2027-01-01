@@ -22,7 +22,7 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
-from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.handoffs.roster import (
     MAX_ON_DEMAND_PARALLEL_CHECKERS,
@@ -108,7 +108,6 @@ class AttachedCheckerSidecar:
         self._spot_check_retry_after: dict[str, float] = {}
         self._spot_check_fault_streaks: dict[str, int] = {}
         self._spot_check_wake = asyncio.Event()
-        self._pending_watchdog_notes: list[tuple[str, bool, str]] = []
         self.closing = False
         self._closing_event = asyncio.Event()
 
@@ -134,7 +133,9 @@ class AttachedCheckerSidecar:
         urgent: bool = False,
         sender: str = "watchdogs/watchdog-1",
     ) -> bool:
-        """Deliver a Watchdog note immediately if running, or buffer until `sidecar-checker` starts."""
+        """Deliver a Watchdog note immediately if running, or persist to `mailbox.sqlite3` until start."""
+        from forersi.workflow_runtimes.mailbox import MessageDelivery
+
         cleaned = message.strip()
         if not cleaned:
             return False
@@ -147,23 +148,14 @@ class AttachedCheckerSidecar:
                 sender=sender,
             )
             return True
-        for idx, (existing_msg, existing_urgent, existing_sender) in enumerate(
-            self._pending_watchdog_notes
-        ):
-            if existing_msg == cleaned and existing_sender == sender:
-                if urgent and not existing_urgent:
-                    self._pending_watchdog_notes[idx] = (cleaned, True, sender)
-                return True
-        self._pending_watchdog_notes.append((cleaned, urgent, sender))
+        self.parent.mailbox.enqueue_message(
+            "checkers/checker-1",
+            sender=sender,
+            body=cleaned,
+            recipient="checkers/checker-1",
+            delivery=(MessageDelivery.PREEMPT_STEER if urgent else MessageDelivery.NEXT_STEP),
+        )
         return True
-
-    async def _flush_pending_watchdog_notes(self, sub_wf: SidecarCheckerWorkflow) -> None:
-        if not self._pending_watchdog_notes:
-            return
-        queued = list(self._pending_watchdog_notes)
-        self._pending_watchdog_notes.clear()
-        for msg, urgent, sender in queued:
-            await sub_wf.wake_lead_member("watchdog_guidance", msg, steer=urgent, sender=sender)
 
     def _is_stopping(self, *, allow_natural_completion: bool = False) -> bool:
         return (
@@ -657,6 +649,7 @@ class AttachedCheckerSidecar:
                     verdict.message,
                     sender=checker_name,
                     steer=verdict.urgent,
+                    preempt=verdict.urgent,
                 )
             return False
         if verdict.action == "retire_node":
@@ -668,6 +661,7 @@ class AttachedCheckerSidecar:
                         f"Spot-check flagged critical defect on #0: {verdict.reason}",
                         sender=checker_name,
                         steer=True,
+                        preempt=True,
                     )
                 return False
             retire_fn = getattr(self.parent, "retire_active_node", None)
@@ -720,14 +714,61 @@ class AttachedCheckerSidecar:
                         f"Node #{exploration_id} was retired by independent Checker spot-check: "
                         f"{verdict.reason}. Move on to a fresh direction."
                     )
-                    target_agent = self._resolve_active_explorer_for_node(exploration_id)
-                    if target_agent is not None and not target_agent.agent_runtime.closed:
-                        await self.parent.deliver_agent_notice(
-                            target_agent,
-                            notice,
-                            sender=checker_name,
-                            steer=True,
-                        )
+                    explorers = getattr(self.parent, "explorers", None)
+                    matched_slots = [
+                        slot
+                        for slot in tuple(getattr(explorers, "slots", ()) or ())
+                        if getattr(slot, "active_item_id", None) == exploration_id
+                    ]
+                    if matched_slots and explorers is not None:
+                        for slot in matched_slots:
+                            slot_agent = getattr(slot, "agent", None)
+                            mid_turn = (
+                                slot_agent is not None
+                                and not slot_agent.agent_runtime.closed
+                                and (
+                                    slot_agent.state == AgentState.RUNNING
+                                    or slot_agent.foreground_turn_lock.locked()
+                                    or bool(getattr(slot_agent.agent_runtime, "turn_active", False))
+                                )
+                            )
+                            if mid_turn:
+                                await self.parent.deliver_agent_notice(
+                                    slot_agent,
+                                    notice,
+                                    sender=checker_name,
+                                    steer=True,
+                                    preempt=True,
+                                )
+                            else:
+                                lock_fn = getattr(explorers, "_slot_lock", None)
+                                release_fn = getattr(
+                                    explorers, "_release_slot_if_active_item_settled", None
+                                )
+                                if callable(lock_fn) and callable(release_fn):
+                                    async with lock_fn(slot.slot_index):
+                                        release_fn(slot, default_feedback=notice)
+                                elif callable(release_fn):
+                                    release_fn(slot, default_feedback=notice)
+                                if slot_agent is not None and not slot_agent.agent_runtime.closed:
+                                    await self.parent.deliver_agent_notice(
+                                        slot_agent,
+                                        notice,
+                                        sender=checker_name,
+                                        steer=False,
+                                    )
+                        if callable(wake_fn := getattr(explorers, "wake_all", None)):
+                            wake_fn()
+                    else:
+                        target_agent = self._resolve_active_explorer_for_node(exploration_id)
+                        if target_agent is not None and not target_agent.agent_runtime.closed:
+                            await self.parent.deliver_agent_notice(
+                                target_agent,
+                                notice,
+                                sender=checker_name,
+                                steer=True,
+                                preempt=True,
+                            )
                     self.parent.notify_knowledge_curation_progress()
                     self.parent.request_report_refresh()
             return retired
@@ -840,7 +881,6 @@ class AttachedCheckerSidecar:
             ):
                 if sync_parent:
                     await self.sync_with_parent(revision)
-                await self._flush_pending_watchdog_notes(self.subworkflow)
                 return self.subworkflow
 
             submission = build_checker_sidecar_submission(self.parent, revision)
@@ -892,7 +932,6 @@ class AttachedCheckerSidecar:
             )
             self.synced_prompts_dirs = prompts_dirs
             await self.sync_with_parent(revision)
-            await self._flush_pending_watchdog_notes(started_subworkflow)
             return started_subworkflow
 
     async def sync_with_parent(self, revision: TaskRevision | None = None) -> None:

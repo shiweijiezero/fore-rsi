@@ -167,9 +167,13 @@ class PiAgentRuntime(AgentRuntime):
         self.aborted_in_flight = False
         self.remote_compacting = False
         self.remote_idle = True
+        self._in_flight_subagent_tool_ids: set[str] = set()
         self.tool_mcp.custom_route("/model", methods=["POST"])(self.on_model_event)
         self.session_directory = self.get_agent_file_path("").resolve()
         self._active_session_file: Path | None = None
+        self.subagent_session_directory = (
+            self.harness_directory / "subagents" / self.session_directory.name
+        ).resolve()
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation and interactive authentication
@@ -415,6 +419,9 @@ class PiAgentRuntime(AgentRuntime):
             "--forersi-auto-compact-tokens",
             str(self.agent_config.auto_compact_tokens),
         ]
+        if self.agent_config.max_subagents != 0:
+            subagent_extension = stage_runtime_asset(integrations / "subagent_ext.ts", "pi")
+            launch_arguments.extend(["--extension", str(subagent_extension)])
         member_profile_id = self.resolve_member_oauth_profile_id()
         effective_env = apply_harness_profile_environment(
             "pi",
@@ -784,7 +791,7 @@ class PiAgentRuntime(AgentRuntime):
             write_private_text(instructions, prompt)
         if (
             self.launched_skill_directories != self.skill_directories
-            or (self.launched_max_subagents == 0) != (self.agent_config.max_subagents == 0)
+            or self.launched_max_subagents != self.agent_config.max_subagents
             or (self.headless_active and self.launched_system_prompt != prompt)
         ):
             self.config_restart_pending = True
@@ -793,7 +800,12 @@ class PiAgentRuntime(AgentRuntime):
             self.config_restart_pending = True
 
     def launch_environment(self) -> dict[str, str | None]:
-        """Expose `PI_CODING_AGENT_DIR`, session key overrides, context scope, and entry flag."""
+        """Expose `PI_CODING_AGENT_DIR`, session key overrides, context scope, subagent config, and entry flag."""
+        max_subagents = (
+            self.agent_config.max_subagents
+            if self.agent_config.max_subagents is not None
+            else AgentConfig.DEFAULT_MAX_SUBAGENTS
+        )
         return {
             **harness_launch_environment_overrides(
                 "pi",
@@ -803,7 +815,16 @@ class PiAgentRuntime(AgentRuntime):
             CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
             "FORERSI_PI_INTERACTIVE_ENTRY": "1" if self.is_entry_pane else "0",
             "FORERSI_PLAYWRIGHT_MCP_URL": self.playwright_mcp_url,
+            "FORERSI_MAX_SUBAGENTS": str(max_subagents),
+            "FORERSI_PI_SUBAGENT_SESSION_DIR": (
+                str(self.subagent_session_directory) if max_subagents > 0 else None
+            ),
+            "FORERSI_SUBAGENT_READ_ONLY": "1" if self.subagent_read_only else None,
         }
+
+    def native_active_subagents(self) -> int:
+        """Return the number of native Pi subagent tool calls currently in flight via RPC."""
+        return len(self._in_flight_subagent_tool_ids)
 
     def has_active_foreground_work(self) -> bool:
         """Return whether Pi is actively running a foreground tool or context compaction."""
@@ -1310,6 +1331,7 @@ class PiAgentRuntime(AgentRuntime):
         self._completed_step_abort = False
         self._preempt_abort = False
         self._in_flight_tool_ids.clear()
+        self._in_flight_subagent_tool_ids.clear()
         self.remote_compacting = False
         self.remote_idle = True
 
@@ -1437,6 +1459,8 @@ class PiAgentRuntime(AgentRuntime):
         if kind == "tool_execution_start":
             tool_id = str(frame.get("toolCallId") or f"tool-{len(self._in_flight_tool_ids)}")
             self._in_flight_tool_ids.add(tool_id)
+            if str(frame.get("toolName") or "").strip().lower() == "subagent":
+                self._in_flight_subagent_tool_ids.add(tool_id)
             self.record_stream_activity(assistant_output=False)
             return
 
@@ -1444,8 +1468,15 @@ class PiAgentRuntime(AgentRuntime):
             tool_id = str(frame.get("toolCallId") or "")
             if tool_id:
                 self._in_flight_tool_ids.discard(tool_id)
+                self._in_flight_subagent_tool_ids.discard(tool_id)
             elif self._in_flight_tool_ids:
                 self._in_flight_tool_ids.pop()
+            if (
+                not tool_id
+                and str(frame.get("toolName") or "").strip().lower() == "subagent"
+                and self._in_flight_subagent_tool_ids
+            ):
+                self._in_flight_subagent_tool_ids.pop()
             self.record_stream_activity(assistant_output=False)
             return
 
@@ -1474,6 +1505,7 @@ class PiAgentRuntime(AgentRuntime):
         if kind == "agent_settled":
             self.remote_compacting = False
             self._in_flight_tool_ids.clear()
+            self._in_flight_subagent_tool_ids.clear()
             self.remote_idle = True
             was_completed_step = self._completed_step_abort
             was_preempt = self._preempt_abort
@@ -1625,6 +1657,7 @@ class PiAgentRuntime(AgentRuntime):
         model: str | None = None,
         timeout_seconds: float | None = None,
         context_scope_root: Path | None = None,
+        session_dir: Path | None = None,
     ) -> str | None:
         """Query offline `pi --mode rpc` `get_state` for the authoritative `provider/id` model."""
         _, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
@@ -1635,6 +1668,7 @@ class PiAgentRuntime(AgentRuntime):
             prompt="resolve_ephemeral_model",
             model=model,
             profile_id=None,
+            session_dir=session_dir,
         )
         environment = build_isolated_harness_env(
             "pi",
@@ -1832,7 +1866,7 @@ class PiAgentRuntime(AgentRuntime):
             return parsed
         if timed_out:
             return replace(parsed, timed_out=True)
-        if accumulator.last_error or (code != 0 and not parsed.output):
+        if accumulator.last_error or code != 0:
             detail = (
                 accumulator.last_error
                 or (stderr or stdout).strip()[-1200:]

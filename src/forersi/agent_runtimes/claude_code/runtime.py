@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import math
 import os
 import subprocess
 import sys
@@ -17,7 +18,6 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, ClassVar
 from uuid import UUID, uuid4
 
-from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 
@@ -67,10 +67,12 @@ from forersi.agent_runtimes.claude_code.record_file import (
     snapshot_claude_member_transcript,
     snapshot_claude_portable_storage,
 )
+from forersi.agent_runtimes.claude_code.usage import extract_claude_cache_write_tokens
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
     EphemeralSubagentResult,
+    iter_jsonl_dicts,
     run_headless_cli,
     spawn_headless_tree,
     stop_headless_runner,
@@ -90,7 +92,7 @@ from forersi.agent_runtimes.tools.tool_mcp import (
     AgentTool,
     ToolMcpHost,
 )
-from forersi.agent_runtimes.usage.pricing import float_field, int_field
+from forersi.agent_runtimes.usage.pricing import estimate_call_cost, float_field, int_field
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import append_unique_lines, stage_runtime_asset, write_private_text
 
@@ -335,11 +337,23 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         disallowed_tools = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"]
         if self.agent_config.max_subagents == 0:
             disallowed_tools.extend(["Task", "Agent"])
+        allowed_mcp_tools = tuple(
+            dict.fromkeys(
+                (
+                    *(f"mcp__forersi__{tool.__name__}" for tool in self.tools),
+                    *(
+                        ("mcp__forersi__delegate_subagent",)
+                        if self.agent_config.max_subagents != 0
+                        else ()
+                    ),
+                )
+            )
+        )
         permission_flags = role_tool_permission_flags(
             "claude",
             writable=True,
             allow_skills=skill_plugin_dir is not None,
-            extra_allowed=tuple(f"mcp__forersi__{tool.__name__}" for tool in self.tools),
+            extra_allowed=allowed_mcp_tools,
             extra_disallowed=disallowed_tools,
         )
         self.launched_max_subagents = self.agent_config.max_subagents
@@ -391,6 +405,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS: ClassVar[float] = 15.0
     HEADLESS_INTERRUPT_TIMEOUT_SECONDS: ClassVar[float] = 2.5
     HEADLESS_STREAM_POLL_INTERVAL_SECONDS: ClassVar[float] = 30.0
+    HEADLESS_IDLE_STALL_TIMEOUT_SECONDS: ClassVar[float] = 900.0
+    HEADLESS_TOOL_STALL_TIMEOUT_SECONDS: ClassVar[float] = 1_800.0
     HEADLESS_LEADER_EXIT_TIMEOUT_SECONDS: ClassVar[float] = 3.0
     HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS: ClassVar[float] = 2.0
     HEADLESS_PROCESS_WAIT_TIMEOUT_SECONDS: ClassVar[float] = 2.0
@@ -509,6 +525,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     stdout_mode=asyncio.subprocess.PIPE,
                     stderr_mode=asyncio.subprocess.PIPE,
                 )
+                merged_steer_ids: set[int] = set()
                 async with self.changed:
                     self.headless_process = process
                     self.headless_job = job
@@ -516,26 +533,18 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         self.headless_preempt_requested = False
                         if self.steers:
                             if dispatched_mode == "queue":
+                                merged_steer_ids = {id(entry) for entry in self.steers}
                                 steered_notes = "\n\n".join(
                                     entry["message"]
                                     for entry in self.steers
                                     if entry.get("message")
                                 )
-                                self.clear_steers()
                                 if steered_notes:
                                     prompt = f"{prompt}\n\n{steered_notes}"
-                            elif len(self.steers) > 1:
-                                first_sender = self.steers[0]["sender"]
-                                merged_steer = "\n\n".join(
-                                    entry["message"]
-                                    for entry in self.steers
-                                    if entry.get("message")
-                                )
-                                self.steers.clear()
-                                self.steers.append(
-                                    {"sender": first_sender, "message": merged_steer}
-                                )
-                                prompt = merged_steer
+                            else:
+                                self.coalesce_steers_for_preempt()
+                                if self.steers:
+                                    prompt = str(self.steers[0].get("message") or prompt)
                     self.changed.notify_all()
                 assert process.stdout is not None and process.stderr is not None
                 stderr_task = asyncio.create_task(process.stderr.read())
@@ -552,6 +561,17 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             _format_claude_stream_user_input(prompt),
                             timeout=self.HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS,
                         )
+                        if merged_steer_ids:
+                            async with self.changed:
+                                # Remove ONLY the exact merged entries by object identity so
+                                # newly arrived identical steers are never dropped.
+                                remaining_after_merge = [
+                                    entry
+                                    for entry in self.steers
+                                    if id(entry) not in merged_steer_ids
+                                ]
+                                self.steers.clear()
+                                self.steers.extend(remaining_after_merge)
                     except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
                         _close_headless_stdin(process)
                     (
@@ -826,9 +846,68 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     break
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self.changed.wait(), timeout=remaining)
+            # Re-verify under `self.changed` right before tree kill in case the turn just settled.
+            if (
+                self.headless_process is not process
+                or process.returncode is not None
+                or self._headless_turn_result_seq != target_result_seq
+                or (target_turn_id is not None and self.workflow_turn != target_turn_id)
+            ):
+                return
         if annotate_tree_kill:
             await self._attach_recovery_notice_to_pending_steers()
         await terminate_ephemeral_tree(process, job)
+
+    async def _flush_headless_advisory_steers(
+        self,
+        process: asyncio.subprocess.Process,
+    ) -> tuple[bool, bool]:
+        """Write queued non-preempt mid-turn `STEER_ADVISORY` lines onto `process.stdin`.
+
+        Returns `(flushed_any, stdin_broken)`. When writing to stdin fails, closes stdin and sets
+        `stdin_broken=True` so the caller never busy-loops against a broken pipe while preserving
+        the undelivered steer in `self.steers`.
+        """
+        flushed = False
+        while True:
+            advisory_text: str | None = None
+            async with self.changed:
+                if (
+                    self.closed
+                    or self.headless_process is not process
+                    or process.returncode is not None
+                    or process.stdin is None
+                    or process.stdin.is_closing()
+                    or self.headless_preempt_requested
+                    or not self.has_ready_steers
+                    or self.next_steer_is_preempt()
+                ):
+                    break
+                if self.pending_delivery is None:
+                    advisory_text = self.begin_prompt("steer")
+                else:
+                    break
+            if advisory_text is None:
+                break
+            try:
+                await self._write_headless_line(
+                    process,
+                    _format_claude_stream_user_input(advisory_text),
+                    timeout=self.HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS,
+                )
+                async with self.changed:
+                    if self.pending_delivery == "steer":
+                        self.accept_prompt()
+                        self.changed.notify_all()
+                flushed = True
+            except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
+                _close_headless_stdin(process)
+                async with self.changed:
+                    if self.pending_delivery == "steer":
+                        self.pending_delivery = None
+                    self.changed.notify_all()
+                return flushed, True
+        return flushed, False
 
     async def _stream_headless_daemon(
         self,
@@ -840,8 +919,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     ) -> tuple[bool, str, MessageDeliveryMode, str | None]:
         """Read NDJSON turns from a persistent `claude` daemon, parking at 0 CPU between turns.
 
-        Returns `(turn_in_flight, active_prompt, active_mode, result_error)`. When `turn_in_flight`
-        is `False`, the daemon exited cleanly while parked or after settling its final turn.
+        Concurrently wakes on `self.changed` to flush mid-turn non-preempt `STEER_ADVISORY` lines
+        onto `process.stdin` without waiting for turn end.
         """
         stdout = process.stdout
         assert stdout is not None
@@ -849,21 +928,114 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         active_mode: MessageDeliveryMode = initial_mode
         result_error: str | None = None
         buffer = bytearray()
+        last_activity_mono = time.monotonic()
+        last_stdout_mono = last_activity_mono
+        stdin_broken = False
 
-        while True:
-            try:
-                chunk = await asyncio.wait_for(
-                    stdout.read(16384),
-                    timeout=self.HEADLESS_STREAM_POLL_INTERVAL_SECONDS,
+        async def _wait_for_advisory_steer() -> None:
+            async with self.changed:
+                # Wake ONLY when the daemon is live, stdin is open, and a non-preempt advisory
+                # steer is ready. Never return immediately on closed/exited process (which would
+                # spin 100% CPU while stdout drains or stalls).
+                await self.changed.wait_for(
+                    lambda: (
+                        not self.closed
+                        and self.headless_process is process
+                        and process.returncode is None
+                        and process.stdin is not None
+                        and not process.stdin.is_closing()
+                        and not self.headless_preempt_requested
+                        and self.pending_delivery is None
+                        and self.has_ready_steers
+                        and not self.next_steer_is_preempt()
+                    )
                 )
-            except TimeoutError:
-                if process.returncode is not None:
+
+        read_task: asyncio.Task[bytes] | None = None
+        last_activity_mono = time.monotonic()
+        last_stdout_mono = last_activity_mono
+        try:
+            while True:
+                if not stdin_broken:
+                    flushed, stdin_broken = await self._flush_headless_advisory_steers(process)
+                    if flushed:
+                        last_activity_mono = time.monotonic()
+                if read_task is None:
+                    read_task = asyncio.create_task(stdout.read(16384))
+                can_watch_steer = (
+                    not stdin_broken
+                    and not self.closed
+                    and self.headless_process is process
+                    and process.returncode is None
+                    and process.stdin is not None
+                    and not process.stdin.is_closing()
+                )
+                steer_task = (
+                    asyncio.create_task(_wait_for_advisory_steer()) if can_watch_steer else None
+                )
+                wait_set: set[asyncio.Task[object]] = (
+                    {read_task, steer_task} if steer_task is not None else {read_task}
+                )
+                try:
+                    done, _ = await asyncio.wait(
+                        wait_set,
+                        timeout=self.HEADLESS_STREAM_POLL_INTERVAL_SECONDS,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if steer_task is not None:
+                        if not steer_task.done():
+                            steer_task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await steer_task
+                if read_task not in done:
+                    if steer_task is not None and steer_task in done:
+                        flushed, stdin_broken = await self._flush_headless_advisory_steers(process)
+                        if flushed:
+                            last_activity_mono = time.monotonic()
+                        continue
+                    now = time.monotonic()
+                    if self.headless_in_flight_tool_ids or self.headless_subagent_tool_ids:
+                        tool_silent = now - last_stdout_mono
+                        if tool_silent >= self.HEADLESS_TOOL_STALL_TIMEOUT_SECONDS:
+                            raise TimeoutError(
+                                f"Claude Code headless turn stalled with silent in-flight "
+                                f"tool/subagent for {tool_silent:.0f}s."
+                            ) from None
+                        last_activity_mono = now
+                        continue
+                    idle_elapsed = now - last_activity_mono
+                    if idle_elapsed >= self.HEADLESS_IDLE_STALL_TIMEOUT_SECONDS:
+                        raise TimeoutError(
+                            f"Claude Code headless turn stalled with no stream or tool "
+                            f"activity for {idle_elapsed:.0f}s."
+                        ) from None
+                    continue
+                chunk = read_task.result()
+                read_task = None
+                if not chunk:
+                    if buffer:
+                        tail_line = buffer.decode("utf-8", errors="replace")
+                        saw_result, stream_error = await self._apply_headless_raw_line(tail_line)
+                        if stream_error:
+                            result_error = stream_error
+                        if saw_result:
+                            await self._settle_headless_daemon_result(
+                                profile=profile,
+                                active_prompt=active_prompt,
+                                active_mode=active_mode,
+                                result_error=result_error,
+                            )
+                            return False, active_prompt, active_mode, None
                     return True, active_prompt, active_mode, result_error
-                continue
-            if not chunk:
-                if buffer:
-                    tail_line = buffer.decode("utf-8", errors="replace")
-                    saw_result, stream_error = await self._apply_headless_raw_line(tail_line)
+                now = time.monotonic()
+                last_activity_mono = now
+                last_stdout_mono = now
+                buffer.extend(chunk)
+                while (nl := buffer.find(b"\n")) != -1:
+                    raw_line = bytes(buffer[:nl]).decode("utf-8", errors="replace")
+                    del buffer[: nl + 1]
+                    saw_result, stream_error = await self._apply_headless_raw_line(raw_line)
                     if stream_error:
                         result_error = stream_error
                     if saw_result:
@@ -873,27 +1045,19 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             active_mode=active_mode,
                             result_error=result_error,
                         )
-                        return False, active_prompt, active_mode, None
-                return True, active_prompt, active_mode, result_error
-            buffer.extend(chunk)
-            while (nl := buffer.find(b"\n")) != -1:
-                raw_line = bytes(buffer[:nl]).decode("utf-8", errors="replace")
-                del buffer[: nl + 1]
-                saw_result, stream_error = await self._apply_headless_raw_line(raw_line)
-                if stream_error:
-                    result_error = stream_error
-                if saw_result:
-                    await self._settle_headless_daemon_result(
-                        profile=profile,
-                        active_prompt=active_prompt,
-                        active_mode=active_mode,
-                        result_error=result_error,
-                    )
-                    result_error = None
-                    next_turn = await self._park_and_dispatch_next_headless_turn(process)
-                    if next_turn is None:
-                        return False, active_prompt, active_mode, None
-                    active_prompt, active_mode = next_turn
+                        result_error = None
+                        next_turn = await self._park_and_dispatch_next_headless_turn(process)
+                        if next_turn is None:
+                            return False, active_prompt, active_mode, None
+                        active_prompt, active_mode = next_turn
+                        woke_mono = time.monotonic()
+                        last_activity_mono = woke_mono
+                        last_stdout_mono = woke_mono
+        finally:
+            if read_task is not None and not read_task.done():
+                read_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await read_task
 
     async def _settle_headless_daemon_result(
         self,
@@ -1354,7 +1518,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     raise RuntimeError(
                         "Claude Code member has no active headless workflow turn to preempt."
                     )
-                self.enqueue_prompt(message, "steer", sender)
+                self.enqueue_prompt(message, "steer", sender, preempt=True)
+                self.coalesce_steers_for_preempt()
                 if self.active_turn is not None:
                     self.headless_preempt_requested = True
                     if (
@@ -1460,6 +1625,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     def launch_environment(self) -> dict[str, str | None]:
         """Return pane environment variables configuring MCP routing, timeout, and key isolation."""
+        effective_max_subagents = (
+            self.agent_config.max_subagents
+            if self.agent_config.max_subagents is not None
+            else AgentConfig.DEFAULT_MAX_SUBAGENTS
+        )
         environment: dict[str, str | None] = {
             **harness_launch_environment_overrides(
                 "claude",
@@ -1470,9 +1640,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "FORERSI_PYTHON": sys.executable,
             "MCP_TOOL_TIMEOUT": str(LOOPBACK_MCP_TIMEOUT_SECONDS * 1000),
             **(
-                {"CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": str(self.agent_config.max_subagents)}
-                if self.agent_config.max_subagents is not None
-                and self.agent_config.max_subagents > 0
+                {"CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": str(effective_max_subagents)}
+                if effective_max_subagents > 0
                 else {}
             ),
         }
@@ -1783,11 +1952,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 return False
             return (
                 self.complete_step_requested
-                or (
-                    self.workflow_turn is not None
-                    and self.has_ready_steers
-                    and self.has_preempt_steer()
-                )
+                or (self.workflow_turn is not None and self.has_ready_steers)
                 or (self.active_turn is None and (self.has_ready_steers or bool(self.queue)))
             )
 
@@ -1821,9 +1986,17 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             else:
                                 wire_mode = "queue"
                                 text = self.begin_prompt("queue")
-                            self.awaiting_start_deadline = (
-                                time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
-                            )
+                            # Non-preempt mid-turn `mode="steer"` appends to the active turn without
+                            # triggering a new `event="start"` callback from `register.js`: accept
+                            # immediately and NEVER arm the 30s `awaiting_start_deadline` (which
+                            # would falsely kill healthy long-running tool turns).
+                            if wire_mode == "steer" and self.active_turn is not None:
+                                self.accept_prompt()
+                                self.awaiting_start_deadline = None
+                            else:
+                                self.awaiting_start_deadline = (
+                                    time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
+                                )
                             self.changed.notify_all()
                             line = json.dumps({"mode": wire_mode, "text": text}) + "\n"
                     yield line.encode()
@@ -2057,7 +2230,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         profile_id: str | None = None,
         session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
-        """Execute `claude -p --output-format json --no-session-persistence`."""
+        """Execute `claude -p --output-format stream-json --verbose --no-session-persistence`."""
         resolved_cwd = cwd.resolve()
         scope_root = (context_scope_root or resolved_cwd).expanduser().resolve()
         key_entry, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
@@ -2139,7 +2312,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 str(executable),
                 "-p",
                 "--output-format",
-                "json",
+                "stream-json",
+                "--verbose",
                 "--no-session-persistence",
                 *(("--bare",) if use_bare else ()),
                 *(("--max-budget-usd", f"{max_cost_usd:.6f}") if max_cost_usd is not None else ()),
@@ -2169,27 +2343,15 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 timeout_seconds=timeout_seconds,
             )
         effective_fallback = selected_model or model
-        if timed_out:
-            try:
-                parsed = parse_claude_ephemeral_json(stdout, fallback_model=effective_fallback)
-            except EphemeralSubagentError as error:
-                parsed = error.partial_result or EphemeralSubagentResult(
-                    harness="claude",
-                    model=effective_fallback,
-                    output=(stdout or stderr).strip(),
-                )
-            except ToolError:
-                parsed = EphemeralSubagentResult(
-                    harness="claude",
-                    model=effective_fallback,
-                    output=(stdout or stderr).strip(),
-                )
-            return replace(parsed, timed_out=True)
         parsed = parse_claude_ephemeral_json(stdout, fallback_model=effective_fallback)
         if parsed.budget_exceeded:
             return parsed
-        if code != 0 and not parsed.output:
-            detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
+        if timed_out:
+            return replace(parsed, timed_out=True)
+        if parsed.error_message or code != 0:
+            detail = (
+                parsed.error_message or (stderr or stdout).strip()[-1200:] or f"exit status {code}"
+            )
             raise EphemeralSubagentError(
                 f"Ephemeral `claude -p` failed: {detail}",
                 partial_result=parsed,
@@ -2197,65 +2359,173 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         return parsed
 
 
+def _valid_claude_model_name(raw: object) -> str | None:
+    """Return a non-empty real Claude model name, filtering synthetic `<...>` placeholders."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or (cleaned.startswith("<") and cleaned.endswith(">")):
+        return None
+    return cleaned
+
+
 def parse_claude_ephemeral_json(
     stdout: str,
     *,
     fallback_model: str | None = None,
 ) -> EphemeralSubagentResult:
-    """Extract final result text, model, tokens, and USD cost from `claude -p --output-format json`."""
-    import math
-
-    from forersi.agent_runtimes.claude_code.usage import extract_claude_cache_write_tokens
-    from forersi.agent_runtimes.usage.pricing import estimate_call_cost
-
+    """Extract text, model, deduplicated per-`message.id` tokens, cost, and error from Claude JSON/stream-json."""
     raw_text = stdout.strip()
-    parsed: dict[str, object] | None = None
-    for candidate in (raw_text, *(reversed(raw_text.splitlines()))):
-        stripped = candidate.strip()
-        if not stripped.startswith("{"):
-            continue
-        try:
-            loaded = json.loads(stripped)
-        except ValueError:
-            continue
-        if isinstance(loaded, dict):
-            parsed = loaded
-            break
-    if parsed is None:
+    events = list(iter_jsonl_dicts(raw_text))
+    if not events and raw_text.startswith("{"):
+        with suppress(ValueError):
+            loaded = json.loads(raw_text)
+            if isinstance(loaded, dict):
+                events = [loaded]
+    if not events:
         return EphemeralSubagentResult(harness="claude", model=fallback_model, output=raw_text)
 
     detected_model = fallback_model
-    model_usage = parsed.get("modelUsage") if isinstance(parsed.get("modelUsage"), dict) else None
-    if model_usage:
-        first_model = next(iter(model_usage))
-        if isinstance(first_model, str) and first_model:
-            detected_model = first_model
-    elif isinstance(parsed.get("model"), str) and parsed["model"]:
-        detected_model = str(parsed["model"])
+    # Deduplicate streaming assistant updates by `message.id` (taking per-field max so trailing
+    # zero frames never overwrite earlier non-zero counts on timeout/crash).
+    usage_by_msg_id: dict[str, tuple[int, int, int, int, int]] = {}
+    assistant_texts: list[str] = []
+    result_event: dict[str, object] | None = None
+    last_error: str | None = None
 
-    usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
-    assert isinstance(usage, dict)
-    raw_cost = (
-        float_field(parsed, "total_cost_usd")
-        if isinstance(parsed.get("total_cost_usd"), (int, float))
-        else None
+    for idx, event in enumerate(events):
+        event_type = event.get("type")
+        if event_type == "system":
+            if valid_model := _valid_claude_model_name(event.get("model")):
+                detected_model = valid_model
+        elif event_type == "assistant" and isinstance(msg := event.get("message"), dict):
+            if valid_model := _valid_claude_model_name(msg.get("model")):
+                detected_model = valid_model
+            msg_id = str(msg.get("id") or event.get("uuid") or f"assistant-{idx}")
+            if isinstance(msg_usage := msg.get("usage"), dict):
+                prior = usage_by_msg_id.get(msg_id, (0, 0, 0, 0, 0))
+                msg_cw, msg_cw_1h = extract_claude_cache_write_tokens(msg_usage)
+                usage_by_msg_id[msg_id] = (
+                    max(prior[0], max(0, int_field(msg_usage, "input_tokens"))),
+                    max(prior[1], max(0, int_field(msg_usage, "cache_read_input_tokens"))),
+                    max(prior[2], msg_cw),
+                    max(prior[3], msg_cw_1h),
+                    max(prior[4], max(0, int_field(msg_usage, "output_tokens"))),
+                )
+            content = msg.get("content")
+            if isinstance(content, list):
+                chunks = [
+                    str(part.get("text") or "").strip()
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                ]
+                joined = "\n".join(c for c in chunks if c)
+                if joined:
+                    assistant_texts.append(joined)
+            if event.get("is_error") is True or bool(event.get("error")):
+                err_obj = event.get("error")
+                if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+                    last_error = str(err_obj["message"]).strip()
+                else:
+                    last_error = (
+                        str(
+                            event.get("message") if isinstance(event.get("message"), str) else ""
+                        ).strip()
+                        or str(err_obj or "Claude assistant error").strip()
+                    )
+        elif event_type == "result" or ("result" in event and "is_error" in event):
+            result_event = event
+        elif event_type == "error" or event.get("is_error") is True or bool(event.get("error")):
+            err_obj = event.get("error")
+            if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+                last_error = str(err_obj["message"]).strip()
+            else:
+                last_error = str(
+                    event.get("message") or event.get("result") or err_obj or "Claude stream error"
+                ).strip()
+
+    stream_in = sum(row[0] for row in usage_by_msg_id.values())
+    stream_cr = sum(row[1] for row in usage_by_msg_id.values())
+    stream_cw = sum(row[2] for row in usage_by_msg_id.values())
+    stream_cw_1h = sum(row[3] for row in usage_by_msg_id.values())
+    stream_out = sum(row[4] for row in usage_by_msg_id.values())
+
+    provider_cost: float | None = None
+    result_text = assistant_texts[-1] if assistant_texts else ""
+    final_in, final_cr, final_cw, final_cw_1h, final_out = (
+        stream_in,
+        stream_cr,
+        stream_cw,
+        stream_cw_1h,
+        stream_out,
     )
-    provider_cost = raw_cost if raw_cost and raw_cost > 0.0 else None
-    input_tokens = max(0, int_field(usage, "input_tokens"))
-    cache_read_tokens = max(0, int_field(usage, "cache_read_input_tokens"))
-    cache_write_tokens, cache_write_1h_tokens = extract_claude_cache_write_tokens(usage)
-    output_tokens = max(0, int_field(usage, "output_tokens"))
-    num_turns = max(1, int_field(parsed, "num_turns", 1))
-    total_input = input_tokens + cache_read_tokens + cache_write_tokens
+    model_usage: dict[str, object] | None = None
+    num_turns = max(1, len(usage_by_msg_id))
+    budget_exceeded = False
+
+    if result_event is not None:
+        if isinstance(raw_mu := result_event.get("modelUsage"), dict) and raw_mu:
+            model_usage = raw_mu
+            for candidate_model in model_usage:
+                if valid_model := _valid_claude_model_name(candidate_model):
+                    detected_model = valid_model
+                    break
+        elif valid_model := _valid_claude_model_name(result_event.get("model")):
+            detected_model = valid_model
+
+        if isinstance(res_usage := result_event.get("usage"), dict):
+            res_in = max(0, int_field(res_usage, "input_tokens"))
+            res_cr = max(0, int_field(res_usage, "cache_read_input_tokens"))
+            res_cw, res_cw_1h = extract_claude_cache_write_tokens(res_usage)
+            res_out = max(0, int_field(res_usage, "output_tokens"))
+            if (res_in + res_cr + res_cw + res_out) >= (
+                stream_in + stream_cr + stream_cw + stream_out
+            ):
+                final_in, final_cr, final_cw, final_cw_1h, final_out = (
+                    res_in,
+                    res_cr,
+                    res_cw,
+                    res_cw_1h,
+                    res_out,
+                )
+
+        if isinstance(result_event.get("total_cost_usd"), (int, float)):
+            candidate_cost = float_field(result_event, "total_cost_usd")
+            if candidate_cost > 0.0:
+                provider_cost = candidate_cost
+        num_turns = max(1, int_field(result_event, "num_turns", num_turns))
+
+        res_str = str(result_event.get("result") or "").strip()
+        if res_str:
+            result_text = res_str
+        subtype = str(result_event.get("subtype") or "").strip()
+        budget_exceeded = subtype.lower() == "error_max_budget_usd"
+        if not budget_exceeded and (
+            result_event.get("is_error") is True or subtype.startswith("error")
+        ):
+            raw_errors = result_event.get("errors")
+            errors_joined = (
+                "; ".join(str(item).strip() for item in raw_errors if str(item).strip())
+                if isinstance(raw_errors, list)
+                else ""
+            )
+            last_error = (
+                errors_joined
+                or res_str
+                or str(result_event.get("error") or "").strip()
+                or subtype
+                or "Claude returned an error result"
+            )
+
+    total_input = final_in + final_cr + final_cw
     peak_input = (
         math.ceil(total_input / num_turns)
         if (num_turns > 1 and total_input > 0)
         else (total_input if total_input > 0 else None)
     )
-
     accumulated_cost: float | None = None
     is_priced = True
-    if provider_cost is None and (total_input + output_tokens) > 0:
+    if provider_cost is None and (total_input + final_out) > 0:
         if model_usage:
             cost_sum = 0.0
             all_priced = True
@@ -2276,8 +2546,8 @@ def parse_claude_ephemeral_json(
                     cost_sum += m_cost
                     continue
                 m_cw_1h = (
-                    round(cache_write_1h_tokens * (m_cw / cache_write_tokens))
-                    if (cache_write_tokens > 0 and cache_write_1h_tokens > 0)
+                    round(final_cw_1h * (m_cw / final_cw))
+                    if (final_cw > 0 and final_cw_1h > 0)
                     else 0
                 )
                 m_peak = math.ceil(m_total_in / num_turns) if num_turns > 1 else m_total_in
@@ -2299,43 +2569,33 @@ def parse_claude_ephemeral_json(
         if accumulated_cost is None:
             est_c, est_ok = estimate_call_cost(
                 detected_model,
-                input_tokens=input_tokens,
-                cache_read_tokens=cache_read_tokens,
-                cache_write_tokens=cache_write_tokens,
-                cache_write_1h_tokens=cache_write_1h_tokens,
-                output_tokens=output_tokens,
+                input_tokens=final_in,
+                cache_read_tokens=final_cr,
+                cache_write_tokens=final_cw,
+                cache_write_1h_tokens=final_cw_1h,
+                output_tokens=final_out,
                 peak_input_tokens=peak_input,
             )
             accumulated_cost = est_c
             is_priced = est_ok
 
-    result_text = str(parsed.get("result") or "").strip()
-    subtype = str(parsed.get("subtype") or "").strip().lower()
-    budget_exceeded = subtype == "error_max_budget_usd"
-    result = EphemeralSubagentResult(
+    return EphemeralSubagentResult(
         harness="claude",
         model=detected_model,
         output=result_text,
-        input_tokens=input_tokens,
-        cache_read_tokens=cache_read_tokens,
-        cache_write_tokens=cache_write_tokens,
-        cache_write_1h_tokens=cache_write_1h_tokens,
-        output_tokens=output_tokens,
+        input_tokens=final_in,
+        cache_read_tokens=final_cr,
+        cache_write_tokens=final_cw,
+        cache_write_1h_tokens=final_cw_1h,
+        output_tokens=final_out,
         provider_cost_usd=provider_cost,
         completed_rounds=num_turns,
         budget_exceeded=budget_exceeded,
         accumulated_cost_usd=accumulated_cost,
         is_priced=is_priced,
         peak_input_tokens=peak_input,
+        error_message=last_error,
     )
-    if budget_exceeded:
-        return result
-    if parsed.get("is_error") is True:
-        raise EphemeralSubagentError(
-            f"Ephemeral `claude -p` returned an error: {parsed.get('result') or raw_text}",
-            partial_result=result,
-        )
-    return result
 
 
 def _format_claude_stream_user_input(prompt: str) -> str:

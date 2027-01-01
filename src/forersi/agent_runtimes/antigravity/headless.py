@@ -128,6 +128,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 stdout_mode=asyncio.subprocess.PIPE,
                 stderr_mode=asyncio.subprocess.PIPE,
             )
+            merged_steer_ids: set[int] = set()
             async with runtime.changed:
                 runtime.headless_process = process
                 runtime.headless_job = job
@@ -135,26 +136,22 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     runtime.headless_steer_preempted = False
                     if runtime.steers:
                         if dispatched_mode == "queue":
+                            merged_steer_ids = {id(entry) for entry in runtime.steers}
                             steered_notes = "\n\n".join(
                                 entry["message"] for entry in runtime.steers if entry.get("message")
                             )
-                            runtime.clear_steers()
                             if steered_notes:
                                 prompt = f"{prompt}\n\n{steered_notes}"
                                 stdin_payload = format_agy_stream_user_input(
                                     sanitize_composer_prompt(prompt)
                                 )
-                        elif len(runtime.steers) > 1:
-                            first_sender = runtime.steers[0]["sender"]
-                            merged_steer = "\n\n".join(
-                                entry["message"] for entry in runtime.steers if entry.get("message")
-                            )
-                            runtime.steers.clear()
-                            runtime.steers.append({"sender": first_sender, "message": merged_steer})
-                            prompt = merged_steer
-                            stdin_payload = format_agy_stream_user_input(
-                                sanitize_composer_prompt(prompt)
-                            )
+                        else:
+                            runtime.coalesce_steers_for_preempt()
+                            if runtime.steers:
+                                prompt = str(runtime.steers[0].get("message") or prompt)
+                                stdin_payload = format_agy_stream_user_input(
+                                    sanitize_composer_prompt(prompt)
+                                )
                 runtime.changed.notify_all()
             assert process.stdout is not None and process.stderr is not None
             stderr_task = asyncio.create_task(process.stderr.read())
@@ -169,6 +166,15 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             try:
                 try:
                     await _write_headless_stream_line(process, stdin_payload)
+                    if merged_steer_ids:
+                        async with runtime.changed:
+                            remaining_steers = [
+                                entry
+                                for entry in runtime.steers
+                                if id(entry) not in merged_steer_ids
+                            ]
+                            runtime.steers.clear()
+                            runtime.steers.extend(remaining_steers)
                 except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
                     _close_headless_stdin(process)
                 outcome = await consume_agy_headless_stdout(
@@ -510,20 +516,11 @@ async def _handle_headless_turn_result_stdin(
     merged_steer = ""
     async with runtime.changed:
         if runtime.has_ready_steers:
-            raw_entries = [
-                {
-                    "sender": str(entry.get("sender") or "workflow"),
-                    "message": str(entry.get("message") or ""),
-                }
-                for entry in runtime.steers
-            ]
-            merged_steer = "\n\n".join(
-                text for entry in raw_entries if (text := str(entry.get("message") or "").strip())
-            )
+            if runtime.coalesce_steers_for_preempt() or runtime.steers:
+                merged_steer = str(runtime.steers[0].get("message") or "").strip()
+            else:
+                merged_steer = ""
             if merged_steer:
-                first_sender = str(raw_entries[0].get("sender") or "workflow")
-                runtime.steers.clear()
-                runtime.steers.append({"sender": first_sender, "message": merged_steer})
                 runtime.begin_prompt("steer")
                 runtime.awaiting_turn_start = True
                 runtime.awaiting_start_deadline = (
@@ -594,6 +591,8 @@ async def _handle_headless_turn_result_stdin(
                 return _ParkWakeResult(continued=False, exited_from_park=True)
             if runtime.queue or runtime.has_ready_steers:
                 next_mode = "queue" if runtime.queue else "steer"
+                if next_mode == "steer":
+                    runtime.coalesce_steers_for_preempt()
                 next_prompt = runtime.begin_prompt(next_mode)
                 runtime.active_turn = True
                 runtime.workflow_turn_active = True

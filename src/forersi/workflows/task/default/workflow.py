@@ -1357,17 +1357,54 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         *,
         sender: str = "coordinator",
     ) -> list[str]:
-        """Wake idle pools and `Watchdog` after an `operator_intent.md` update without preempting active turns."""
-        _ = sender
+        """Propagate `operator_intent.md` updates with `OPERATOR` priority to workers and Watchdog."""
+        from forersi.workflow_runtimes.mailbox import MessagePriority, classify_message_priority
+
         cleaned = notice.strip()
         if not cleaned or self.shutting_down:
             return []
+        delivered: list[str] = []
+        prio = classify_message_priority(sender)
+        if prio == MessagePriority.OPERATOR:
+            for slot in tuple(self.explorers.slots):
+                if slot.agent is not None and not slot.agent.agent_runtime.closed:
+                    full_name = slot.agent.get_full_name()
+                    slot.agent.add_to_inbox(
+                        cleaned,
+                        sender=sender,
+                        coalesce_key="operator_intent_update",
+                        recipient=full_name,
+                        priority=MessagePriority.OPERATOR,
+                    )
+                    delivered.append(full_name)
+                elif slot.saved_agent_name:
+                    full_name = f"{EXPLORERS_WORKGROUP_NAME}/{slot.saved_agent_name}"
+                    self.mailbox.enqueue_message(
+                        full_name,
+                        sender=sender,
+                        body=cleaned,
+                        recipient=full_name,
+                        priority=MessagePriority.OPERATOR,
+                        coalesce_key="operator_intent_update",
+                    )
+                    delivered.append(full_name)
+            for seat_name in self.experiments.active_slot_agent_names():
+                full_name = f"{EXPERIMENTERS_WORKGROUP_NAME}/{seat_name}"
+                self.mailbox.enqueue_message(
+                    full_name,
+                    sender=sender,
+                    body=cleaned,
+                    recipient=full_name,
+                    priority=MessagePriority.OPERATOR,
+                    coalesce_key="operator_intent_update",
+                )
+                delivered.append(full_name)
         if self.watchdog_sidecar_running:
             self.request_watchdog_review("operator_intent_updated")
         self.explorers.wake_all()
         self.experiments.notify_queue()
         self.save_checkpoint()
-        return []
+        return delivered
 
     def notify_operator_direction_queued(
         self,
@@ -1585,7 +1622,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
         members_by_full = {m.get_full_name(): m for m in eligible_members}
         live_canonical = tuple(members_by_full)
-        root_wf = self.team_root_workflow()
         for raw_target, text in steers.items():
             target = raw_target.strip().strip("\"'`").strip()
             matched_full = resolve_canonical_member_target(target, live_canonical)
@@ -1595,21 +1631,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 if preempt:
                     await member.preempt_and_steer(text, sender=sender)
                     delivered.append(full_name)
-                else:
-                    root_wf.shared_docs.append_message(
-                        sender=sender,
-                        scope="member",
-                        audience=full_name,
-                        message=text,
-                    )
-                    if await self.deliver_agent_notice(
-                        member,
-                        text,
-                        sender=sender,
-                        steer=False,
-                        recipient=full_name,
-                    ):
-                        delivered.append(full_name)
+                elif await self.deliver_agent_notice(
+                    member,
+                    text,
+                    sender=sender,
+                    steer=False,
+                    recipient=full_name,
+                ):
+                    delivered.append(full_name)
                 if member.role_name == ExplorerAgent.role_name:
                     woke_explorer = True
                 elif member.role_name == ExperimenterAgent.role_name:
@@ -1624,12 +1653,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 )
                 slot.saved_agent_name = saved_short
                 full_name = f"{EXPLORERS_WORKGROUP_NAME}/{saved_short}"
-                root_wf.shared_docs.append_message(
-                    sender=sender,
-                    scope="member",
-                    audience=full_name,
-                    message=text,
-                )
                 exp_group = self.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
                 exp_group.stash_saved_inbox(
                     saved_short,
@@ -1650,12 +1673,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         experimenter_short,
                     )
                 full_name = f"{EXPERIMENTERS_WORKGROUP_NAME}/{experimenter_short}"
-                root_wf.shared_docs.append_message(
-                    sender=sender,
-                    scope="member",
-                    audience=full_name,
-                    message=text,
-                )
                 exp_group = self.workgroups.ensure(EXPERIMENTERS_WORKGROUP_NAME)
                 exp_group.stash_saved_inbox(
                     experimenter_short,

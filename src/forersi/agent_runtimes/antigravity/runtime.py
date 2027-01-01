@@ -1453,8 +1453,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                 steering = self.workflow_turn_active
                 preempt_esc = False
                 if steering:
-                    preempt_esc = self.next_steer_is_preempt()
+                    preempt_esc = self.has_preempt_steer()
                     if preempt_esc:
+                        self.coalesce_steers_for_preempt()
                         self.tui_preempt_cancelled = True
                     raw_message = claim("steer")
 
@@ -1512,14 +1513,18 @@ class AntigravityAgentRuntime(AgentRuntime):
             if steering:
                 async with self.changed:
                     self.accept_prompt()
-                    # Keep `tui_preempt_cancelled` armed until the steered prompt's `PreInvocation`
-                    # or matching `Stop(USER_CANCELED)` arrives so a late Esc cancellation never
-                    # latches a false USER_CANCELED failure.
-                    self.awaiting_turn_start = self.workflow_turn_active and not self.active_turn
+                    # Arm `awaiting_turn_start` + 30s start deadline ONLY when `Esc` preempted the
+                    # active turn or no turn is currently active; non-preempt mid-turn advisory
+                    # steers do not emit a fresh `PreInvocation` and must not 30s-kill healthy turns.
+                    self.awaiting_turn_start = self.workflow_turn_active and (
+                        preempt_esc or not self.active_turn
+                    )
                     if self.awaiting_turn_start:
                         self.awaiting_start_deadline = (
                             time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
                         )
+                    else:
+                        self.awaiting_start_deadline = None
                     self.changed.notify_all()
 
     def acknowledge_turn_start(self) -> None:
@@ -1658,6 +1663,12 @@ class AntigravityAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `agy --print --output-format json` and clean up transient host conversations."""
+        from forersi.agent_runtimes.account_profiles import (
+            CredentialMode,
+            infer_enclosing_session_dir,
+            is_agy_adc_auth_enabled,
+        )
+
         model_args = resolve_agy_model_args(model, effort)
         resolved_model = (
             model_args[model_args.index("--model") + 1] if "--model" in model_args else model
@@ -1667,7 +1678,20 @@ class AntigravityAgentRuntime(AgentRuntime):
             model=resolved_model,
             auto_compact_tokens=auto_compact_tokens,
         )
-        if os.environ.get("AGY_ADC_AUTH", "").strip().lower() != "true":
+        inferred_session = (
+            session_dir
+            if session_dir is not None
+            else infer_enclosing_session_dir((context_scope_root, cwd))
+        )
+        session_auth_mode = describe_session_auth(
+            "antigravity",
+            inferred_session,
+            default_model=resolved_model,
+        ).mode
+        # Session-level API key / OAuth policy always takes precedence over ambient `AGY_ADC_AUTH`.
+        if session_auth_mode != CredentialMode.DEFAULT or not is_agy_adc_auth_enabled(environment):
+            if session_auth_mode == CredentialMode.API_KEY:
+                environment.pop("AGY_ADC_AUTH", None)
             _, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
                 "antigravity",
                 cwd=cwd,

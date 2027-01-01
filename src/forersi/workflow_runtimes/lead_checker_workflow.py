@@ -2151,18 +2151,23 @@ class LeadCheckerPoolWorkflow[
         """Wake the lead loop immediately after operator steering or task revision updates."""
         self.operator_interrupt.set()
 
+    def _lead_logical_seat(self) -> str:
+        default_short = f"{self.lead_role_cls.role_name.lower()}-1"
+        saved_name = getattr(self.checkpoint, self.lead_checkpoint_field, None) or default_short
+        return f"{self.lead_workgroup_name}/{saved_name}"
+
     def has_pending_lead_wakeup(self, lead_member: BaseAgent | None = None) -> bool:
-        """Return whether persisted wake reasons, steering feedback, or unread lead mail await a turn."""
+        """Return whether persisted wake reasons, steering feedback, or unread mailbox mail await a turn."""
         if self.checkpoint.pending_wake_reasons or self.checkpoint.pending_feedback:
             return True
-        if lead_member is not None and lead_member.inbox:
+        if lead_member is not None and lead_member.has_pending_inbox():
+            return True
+        if self.mailbox.has_pending(self._lead_logical_seat()):
             return True
         lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         if lead_group is None:
             return False
-        if lead_group.saved_inboxes:
-            return True
-        return any(bool(m.inbox) for m in lead_group.members_of_role(self.lead_role_cls))
+        return any(m.has_pending_inbox() for m in lead_group.members_of_role(self.lead_role_cls))
 
     def notify_team_message_received(
         self,
@@ -2183,8 +2188,8 @@ class LeadCheckerPoolWorkflow[
             return
         lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         leads = lead_group.members_of_role(self.lead_role_cls) if lead_group is not None else []
-        has_queued_mail = bool(lead_group is not None and lead_group.saved_inboxes) or any(
-            bool(member.inbox) for member in leads
+        has_queued_mail = self.mailbox.has_pending(self._lead_logical_seat()) or any(
+            member.has_pending_inbox() for member in leads
         )
         if not has_queued_mail and leads and all(m.state == AgentState.RUNNING for m in leads):
             return
@@ -2199,9 +2204,13 @@ class LeadCheckerPoolWorkflow[
         message: str | None = None,
         *,
         steer: bool = False,
+        preempt: bool | None = None,
         sender: BaseAgent | str | None = None,
     ) -> None:
-        """Deliver or buffer `message` for `lead_role_cls` and signal `operator_interrupt`."""
+        """Deliver or durably queue `message` for `lead_role_cls` and signal `operator_interrupt`."""
+        from forersi.workflow_runtimes.mailbox import MessageDelivery
+
+        eff_preempt = bool(steer if preempt is None else preempt)
         lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         leads = lead_group.members_of_role(self.lead_role_cls) if lead_group is not None else []
         if message:
@@ -2215,13 +2224,30 @@ class LeadCheckerPoolWorkflow[
                     message,
                     sender=sender if sender is not None else self.coordinator,
                     steer=steer,
+                    preempt=eff_preempt,
                 )
-                if delivered and steer and was_running and len(lead.inbox) == inbox_before:
+                if (
+                    delivered
+                    and (steer or eff_preempt)
+                    and was_running
+                    and len(lead.inbox) == inbox_before
+                ):
                     return
             if not delivered:
-                previous_feedback = self.checkpoint.pending_feedback
-                self.checkpoint.pending_feedback = (
-                    f"{previous_feedback}\n\n{message}" if previous_feedback else message
+                seat = self._lead_logical_seat()
+                sender_label = BaseAgent.sender_label(
+                    sender if sender is not None else self.coordinator
+                )
+                self.mailbox.enqueue_message(
+                    seat,
+                    sender=sender_label,
+                    body=message,
+                    recipient=seat,
+                    delivery=(
+                        MessageDelivery.PREEMPT_STEER
+                        if (steer or eff_preempt)
+                        else MessageDelivery.NEXT_STEP
+                    ),
                 )
         if wake_reason not in self.checkpoint.pending_wake_reasons:
             self.checkpoint.pending_wake_reasons.append(wake_reason)

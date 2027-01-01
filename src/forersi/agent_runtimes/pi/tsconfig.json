@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["context_window.ts", "login.ts", "tool_mcp.ts"]
+  "include": ["context_window.ts", "login.ts", "subagent_ext.ts", "tool_mcp.ts"]
 }

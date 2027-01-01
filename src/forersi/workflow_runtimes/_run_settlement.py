@@ -25,6 +25,7 @@ import json
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Iterable
+from contextlib import suppress
 from dataclasses import dataclass
 from subprocess import CalledProcessError
 from typing import TYPE_CHECKING, Any, Literal
@@ -365,6 +366,25 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
             logger.warning("Skipping initial member tool-call refresh: {}", exc)
 
+    if not workflow.storage_abandoned and workflow._attached_parent() is None:
+        with suppress(OSError, sqlite3.Error):
+            workflow.mailbox.ensure_initialized()
+            workflow.mailbox.recover_inflight()
+            workflow.mailbox.recover_claimed_commands()
+            workflow.mailbox.import_legacy_control_files_once()
+
+    mailbox_watcher_stop = asyncio.Event()
+    mailbox_watcher_task: asyncio.Task[None] | None = None
+    if not workflow.storage_abandoned and workflow._attached_parent() is None:
+        from forersi.workflow_runtimes.mailbox import CrossProcessMailboxWatcher
+
+        mailbox_watcher_task = asyncio.create_task(
+            CrossProcessMailboxWatcher(
+                workflow.session_directory,
+                mailbox=workflow.mailbox,
+            ).run_forever(mailbox_watcher_stop)
+        )
+
     unlatched_error: BaseException | None = None
     post_latch_error: BaseException | None = None
     try:
@@ -515,6 +535,11 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
 
         teardown_task = asyncio.create_task(_complete_run_teardown())
         await drain_tasks_uncancelled((teardown_task,), cancel=False)
+        mailbox_watcher_stop.set()
+        if mailbox_watcher_task is not None:
+            await drain_tasks_uncancelled((mailbox_watcher_task,), cancel=True)
+        if workflow._attached_parent() is None:
+            workflow._local_mailbox.close()
         if teardown_task.done() and not teardown_task.cancelled():
             teardown_exc = teardown_task.exception()
             if teardown_exc is not None and not isinstance(teardown_exc, asyncio.CancelledError):

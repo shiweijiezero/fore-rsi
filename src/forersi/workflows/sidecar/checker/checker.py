@@ -474,13 +474,13 @@ class CheckerAgent(BaseAgent):
 
     async def _prepare_fresh_blind_conversation(self) -> None:
         """Archive any prior transcript and guarantee a brand-new zero-history conversation."""
-        self.clear_pending_inbox()
+        self.clear_pending_inbox(preserve_oversight=True)
         prior_id = str(self.agent_runtime.native_session_id() or "")
         await self.reset_conversation()
         current_id = str(self.agent_runtime.native_session_id() or "")
         if (prior_id and current_id == prior_id) or self.observed_call_count != 0:
             await self.reset_conversation()
-        self.clear_pending_inbox()
+        self.clear_pending_inbox(preserve_oversight=True)
 
     def build_publication_verification_prompt(
         self,

@@ -41,7 +41,12 @@ from forersi.config import (
     WorkflowConfig,
     user_pricing_path,
 )
-from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, safe_expanduser, write_private_text
+from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
+    exclusive_file_lock,
+    safe_expanduser,
+    write_private_text,
+)
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
@@ -1612,92 +1617,104 @@ def record_operator_intent(
     interpreted_intent: str | None = None,
     expanded_checks: Sequence[str] | None = None,
 ) -> Path | None:
-    """Write or update `<session>/operator_intent.md` in place without stacking multi-revision essays."""
+    """Write or update `<session>/operator_intent.md` atomically under a cross-process file lock."""
     cleaned = note.strip()
     if not cleaned:
         return None
     existing_path = operator_intent_file_path(session_directory)
     target = resolve_session_brief_path(session_directory, OPERATOR_INTENT_FILENAME)
     target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
-    header = (
-        "# Task Requirements & Verification Notes\n\n"
-        "Single-truth active task charter and durable user directives across sibling surfaces "
-        "(historical `submit_task` revisions are archived under `runtime/task/revision_*.json`). "
-        "`Coordinator`, `Supervisor`, `Watchdog`, and blind `Checker` keep every requirement "
-        "verified against primary on-disk evidence."
+    lock_path = (
+        session_directory.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "operator_intent.lock"
     )
-    existing = ""
-    if existing_path.is_file():
-        with suppress(OSError):
-            existing = existing_path.read_text(encoding="utf-8")
-    preamble, existing_blocks = split_operator_intent_document(existing)
-    if not preamble:
-        preamble = header
-
-    clean_source = source.strip()
-    clean_intent = (interpreted_intent or "").strip()
-    clean_checks = [
-        item.strip() for item in (expanded_checks or ()) if isinstance(item, str) and item.strip()
-    ]
-    sections: list[str] = [f"### User request\n\n{cleaned}"]
-    if clean_intent:
-        sections.append(f"### Underlying goal & context\n\n{clean_intent}")
-    if clean_checks:
-        bullets = "\n".join(f"- {chk}" for chk in clean_checks)
-        sections.append(f"### Expanded checks\n\n{bullets}")
-    if not clean_intent or not clean_checks:
-        sections.append(
-            "### Follow-up checks\n\n"
-            "- Carry this requirement across affected sibling surfaces and lifecycle states, and "
-            "verify against primary on-disk evidence."
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with exclusive_file_lock(lock_path):
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
+        header = (
+            "# Task Requirements & Verification Notes\n\n"
+            "Single-truth active task charter and durable user directives across sibling surfaces "
+            "(historical `submit_task` revisions are archived under `runtime/task/revision_*.json`). "
+            "`Coordinator`, `Supervisor`, `Watchdog`, and blind `Checker` keep every requirement "
+            "verified against primary on-disk evidence."
         )
-    joined_sections = "\n\n".join(sections).strip()
-    normalized_body = " ".join(joined_sections.split())
-    new_block = f"## [{stamp}] {clean_source}\n\n{joined_sections}"
+        existing = ""
+        if existing_path.is_file():
+            with suppress(OSError):
+                existing = existing_path.read_text(encoding="utf-8")
+        preamble, existing_blocks = split_operator_intent_document(existing)
+        if not preamble:
+            preamble = header
 
-    is_charter_revision = is_task_charter_intent_source(clean_source)
-    is_single_slot = clean_source in _SINGLE_SLOT_INTENT_SOURCES
-    if not is_charter_revision and any(
-        " ".join(prev_body.split()) == normalized_body for _, _, prev_body in existing_blocks
-    ):
-        return target
+        clean_source = source.strip()
+        clean_intent = (interpreted_intent or "").strip()
+        clean_checks = [
+            item.strip()
+            for item in (expanded_checks or ())
+            if isinstance(item, str) and item.strip()
+        ]
+        sections: list[str] = [f"### User request\n\n{cleaned}"]
+        if clean_intent:
+            sections.append(f"### Underlying goal & context\n\n{clean_intent}")
+        if clean_checks:
+            bullets = "\n".join(f"- {chk}" for chk in clean_checks)
+            sections.append(f"### Expanded checks\n\n{bullets}")
+        if not clean_intent or not clean_checks:
+            sections.append(
+                "### Follow-up checks\n\n"
+                "- Carry this requirement across affected sibling surfaces and lifecycle states, and "
+                "verify against primary on-disk evidence."
+            )
+        joined_sections = "\n\n".join(sections).strip()
+        normalized_body = " ".join(joined_sections.split())
+        new_block = f"## [{stamp}] {clean_source}\n\n{joined_sections}"
 
-    kept_blocks: list[str] = []
-    replaced = False
-    for full_block, prev_source, prev_body in existing_blocks:
-        if is_charter_revision and is_task_charter_intent_source(prev_source):
-            if not replaced:
-                kept_blocks.append(new_block)
-                replaced = True
-            continue
-        if is_charter_revision and prev_source in (
-            "User direction request (`Coordinator`)",
-            "Task requirement clarification",
+        is_charter_revision = is_task_charter_intent_source(clean_source)
+        is_single_slot = clean_source in _SINGLE_SLOT_INTENT_SOURCES
+        if not is_charter_revision and any(
+            " ".join(prev_body.split()) == normalized_body for _, _, prev_body in existing_blocks
         ):
-            prior_req = _extract_block_user_request_text(prev_body)
-            if prior_req and prior_req in normalized_body:
+            return target
+
+        kept_blocks: list[str] = []
+        replaced = False
+        for full_block, prev_source, prev_body in existing_blocks:
+            if is_charter_revision and is_task_charter_intent_source(prev_source):
+                if not replaced:
+                    kept_blocks.append(new_block)
+                    replaced = True
                 continue
-        if is_single_slot and prev_source == clean_source:
-            if not replaced:
-                kept_blocks.append(new_block)
-                replaced = True
-            continue
-        kept_blocks.append(full_block)
-    if not replaced:
-        kept_blocks.append(new_block)
+            if is_charter_revision and prev_source in (
+                "User direction request (`Coordinator`)",
+                "Task requirement clarification",
+            ):
+                prior_req = _extract_block_user_request_text(prev_body)
+                if prior_req and prior_req in normalized_body:
+                    continue
+            if is_single_slot and prev_source == clean_source:
+                if not replaced:
+                    kept_blocks.append(new_block)
+                    replaced = True
+                continue
+            kept_blocks.append(full_block)
+        if not replaced:
+            kept_blocks.append(new_block)
 
-    if len(kept_blocks) == len(existing_blocks) and all(
-        " ".join(new_blk.split("\n", 1)[-1].split()) == " ".join(old_body.split())
-        and new_blk.split("\n", 1)[0].partition("] ")[2].strip() == old_source
-        for new_blk, (_, old_source, old_body) in zip(kept_blocks, existing_blocks, strict=False)
-    ):
+        if len(kept_blocks) == len(existing_blocks) and all(
+            " ".join(new_blk.split("\n", 1)[-1].split()) == " ".join(old_body.split())
+            and new_blk.split("\n", 1)[0].partition("] ")[2].strip() == old_source
+            for new_blk, (_, old_source, old_body) in zip(
+                kept_blocks, existing_blocks, strict=False
+            )
+        ):
+            return target
+
+        rendered = "\n\n".join([preamble, *kept_blocks]).rstrip() + "\n"
+        write_private_text(target, rendered)
+        bump_operator_intent_revision(session_directory)
         return target
-
-    rendered = "\n\n".join([preamble, *kept_blocks]).rstrip() + "\n"
-    write_private_text(target, rendered)
-    bump_operator_intent_revision(session_directory)
-    return target
 
 
 async def resume_pool_workflow(workflow: TaskPoolWorkflow) -> TaskRevision:

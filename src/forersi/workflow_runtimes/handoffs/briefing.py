@@ -324,8 +324,14 @@ async def retire_agent_onto_successor_seat(
         wg.saved_member_names.append(successor_name)
 
     if is_non_blind:
-        if moved_inbox := wg.saved_inboxes.pop(prior_short, None):
-            wg.stash_saved_inbox(successor_name, moved_inbox, prepend=True)
+        from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage
+
+        await asyncio.to_thread(
+            persist_rotation_seat_heritage,
+            agent,
+            predecessor_member=prior_full,
+            target_agent_name=successor_name,
+        )
         write_pending_turn1_briefing(
             runtime_dir,
             successor_full,
@@ -465,8 +471,14 @@ async def finalize_quota_failover_handoff(
     if not (prior_short and successor_short and successor_short != prior_short):
         return
     workgroup = agent.workgroup
-    if moved_inbox := workgroup.saved_inboxes.pop(prior_short, None):
-        workgroup.stash_saved_inbox(successor_short, moved_inbox, prepend=True)
+    from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage
+
+    await asyncio.to_thread(
+        persist_rotation_seat_heritage,
+        agent,
+        predecessor_member=prior_full,
+        target_agent_name=successor_short,
+    )
     active_node_ids = tuple(nid for nid in agent.resolved_active_work_node_ids() if nid)
     active_workspaces = tuple(str(p) for p in collect_agent_active_workspace_paths(agent))
     worker_dir = (

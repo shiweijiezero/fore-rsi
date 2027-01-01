@@ -291,6 +291,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
     disk_plan = _StatusDiskPlan()
     needs_subagent_limit_check = False
     max_subagents_limit = 0
+    requested_subagent_spawns = 1
 
     async with runtime.changed:
         disk_plan.conv_sync = runtime.register_conversation_id(payload.get("conversationId"))
@@ -340,10 +341,14 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 )
             ):
                 response_payload = {"decision": "allow"}
-            elif (
-                tool_name in {"invoke_subagent", "browser_subagent"}
-                and (max_sub := runtime.agent_config.max_subagents) is not None
-            ):
+            elif tool_name in {"invoke_subagent", "browser_subagent", "define_subagent", "swarm"}:
+                from forersi.config import AgentConfig
+
+                max_sub = (
+                    runtime.agent_config.max_subagents
+                    if runtime.agent_config.max_subagents is not None
+                    else AgentConfig.DEFAULT_MAX_SUBAGENTS
+                )
                 if max_sub <= 0:
                     response_payload = {
                         "decision": "deny",
@@ -352,9 +357,48 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                             "complete the work directly in this session."
                         ),
                     }
+                elif tool_name == "define_subagent":
+                    response_payload = {"decision": "allow"}
                 else:
-                    needs_subagent_limit_check = True
-                    max_subagents_limit = max_sub
+                    requested_spawns = 1
+                    skip_limit_check = False
+                    if tool_name == "swarm":
+                        raw_args = (
+                            tool_call.get("arguments")
+                            if isinstance(tool_call, dict) and "arguments" in tool_call
+                            else (tool_call.get("args") if isinstance(tool_call, dict) else None)
+                        )
+                        parsed_args: dict[str, object] | None = None
+                        if isinstance(raw_args, dict):
+                            parsed_args = raw_args
+                        elif isinstance(raw_args, str) and raw_args.strip().startswith("{"):
+                            try:
+                                loaded_args = json.loads(raw_args)
+                                if isinstance(loaded_args, dict):
+                                    parsed_args = loaded_args
+                            except ValueError:
+                                parsed_args = None
+                        if parsed_args is not None:
+                            action = str(parsed_args.get("action") or "").strip().lower()
+                            if action and action != "add":
+                                skip_limit_check = True
+                            else:
+                                raw_tasks = parsed_args.get("tasks")
+                                raw_n = parsed_args.get("n")
+                                if isinstance(raw_tasks, list) and raw_tasks:
+                                    requested_spawns = len(raw_tasks)
+                                elif (
+                                    isinstance(raw_n, int)
+                                    and not isinstance(raw_n, bool)
+                                    and raw_n > 0
+                                ):
+                                    requested_spawns = raw_n
+                    if skip_limit_check:
+                        response_payload = {"decision": "allow"}
+                    else:
+                        needs_subagent_limit_check = True
+                        max_subagents_limit = max_sub
+                        requested_subagent_spawns = requested_spawns
             elif runtime.workflow_turn_active and tool_name in {
                 "ask_question",
                 "ask_permission",
@@ -482,6 +526,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 active_on_disk=active_on_disk,
                 ephemeral_active=ephemeral_active,
                 max_subagents=max_subagents_limit,
+                requested_spawns=requested_subagent_spawns,
             )
             if not allowed:
                 response_payload = {
