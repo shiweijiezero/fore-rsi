@@ -127,14 +127,6 @@ pub(crate) fn should_query_host_terminal_palette() -> bool {
     true
 }
 
-pub(crate) fn scrollback_editor_argv(path: &Path) -> std::io::Result<Vec<String>> {
-    let quoted_path = shell_quote(&path.display().to_string());
-    let command = format!(
-        r#"scrollback_file={quoted_path}; eval "${{EDITOR:-vi}} \"\$scrollback_file\""; status=$?; rm -f "$scrollback_file"; exit $status"#
-    );
-    Ok(vec!["/bin/sh".to_string(), "-c".to_string(), command])
-}
-
 pub(crate) fn interactive_shell_command(argv: &[String], shell_name: &str) -> Option<String> {
     super::interactive_unix_shell_command(argv, shell_name, shell_quote)
 }
@@ -1388,16 +1380,5 @@ printf '%s\n' "$@" > "$HERDR_NOTIFY_ARGS"
             args,
             "-e\non run argv\n-e\ndisplay notification (item 2 of argv) with title (item 1 of argv)\n-e\nend run\ntitle\nbody\n"
         );
-    }
-
-    #[test]
-    fn scrollback_editor_argv_preserves_unix_editor_shell_semantics() {
-        let path = std::path::Path::new("/tmp/herdr scrollback.txt");
-        let argv = scrollback_editor_argv(path).unwrap();
-
-        assert_eq!(argv[0], "/bin/sh");
-        assert_eq!(argv[1], "-c");
-        assert!(argv[2].contains("EDITOR:-vi"));
-        assert!(argv[2].contains("/tmp/herdr scrollback.txt"));
     }
 }

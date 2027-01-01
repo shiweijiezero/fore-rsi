@@ -528,22 +528,6 @@ async fn api_copy_search_rejects_stale_content_revision() {
 }
 
 #[tokio::test]
-async fn api_edit_scrollback_rejects_a_pane_that_is_no_longer_focused() {
-    let (mut app, public_pane_id, _pane_id) = app_with_scrollback_runtime();
-    app.state.active = None;
-
-    let response = app.handle_pane_edit_scrollback(
-        "req".into(),
-        PaneTarget {
-            pane_id: public_pane_id,
-        },
-    );
-
-    assert_eq!(metadata_error_code(&response), "stale_pane_target");
-    assert!(app.overlay_panes.is_empty());
-}
-
-#[tokio::test]
 async fn api_pane_read_reports_when_older_rows_are_omitted() {
     let (mut app, public_pane_id, _pane_id) = app_with_scrollback_runtime();
 

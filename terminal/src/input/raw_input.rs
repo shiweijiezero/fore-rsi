@@ -858,16 +858,17 @@ impl RawInputByteFramer {
                 let Some(terminator_len) =
                     control_string_terminator_for_family(&self.buffer, family)
                 else {
-                    self.discarded_tail_bytes = self
-                        .discarded_tail_bytes
-                        .saturating_add(self.buffer.len().saturating_sub(1));
-                    let keep_esc = self.buffer.last() == Some(&ESC);
-                    self.buffer.clear();
-                    if self.discarded_tail_bytes > MAX_DISCARD_CONTROL_STRING_BYTES {
-                        self.discard_until = None;
-                        self.discarded_tail_bytes = 0;
-                    } else if keep_esc {
-                        self.buffer.push(ESC);
+                    if self.buffer.len() > MAX_DISCARDED_CONTROL_TAIL_BYTES {
+                        let keep_esc = usize::from(self.buffer.last() == Some(&ESC));
+                        let drain_len = self.buffer.len().saturating_sub(keep_esc);
+                        self.discarded_tail_bytes =
+                            self.discarded_tail_bytes.saturating_add(drain_len);
+                        self.buffer.drain(..drain_len);
+                        if self.discarded_tail_bytes > MAX_DISCARD_CONTROL_STRING_BYTES {
+                            self.discard_until = None;
+                            self.discarded_tail_bytes = 0;
+                            self.buffer.clear();
+                        }
                     }
                     break;
                 };

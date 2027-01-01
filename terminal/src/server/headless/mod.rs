@@ -608,12 +608,8 @@ impl HeadlessServer {
                     needs_full_render = true;
                     crate::ui::render_prof::event("full_render_cause.generic_dirty");
                 }
-                let (sidebar_title_changed, outer_title_synced) =
+                let outer_title_synced =
                     self.sync_terminal_title_sources(&render_request.terminal_title_sources);
-                if sidebar_title_changed {
-                    needs_full_render = true;
-                    crate::ui::render_prof::event("full_render_cause.terminal_title_sidebar");
-                }
                 if needs_full_render && !outer_title_synced {
                     self.sync_window_title();
                 }
@@ -1733,12 +1729,8 @@ impl HeadlessServer {
     }
 
     /// Pulls only titles reported dirty by the PTY parser. A focused pane title
-    /// is forwarded as an independent client side effect; only sidebar title
-    /// tokens require a UI render.
-    fn sync_terminal_title_sources(
-        &mut self,
-        sources: &HashSet<crate::layout::PaneId>,
-    ) -> (bool, bool) {
+    /// is forwarded as an independent client side effect.
+    fn sync_terminal_title_sources(&mut self, sources: &HashSet<crate::layout::PaneId>) -> bool {
         let focused_source = self
             .foreground_window_title_target()
             .or_else(|| self.default_shell_target())
@@ -1752,15 +1744,12 @@ impl HeadlessServer {
             })
             .map(|tab| tab.layout.focused())
             .is_some_and(|pane_id| sources.contains(&pane_id));
-        let changes = self.app.sync_terminal_titles(sources);
+        let _ = self.app.sync_terminal_titles(sources);
         let outer_title_synced = focused_source && self.app.window_title_uses_terminal_title();
         if outer_title_synced {
             self.sync_window_title();
         }
-        (
-            self.app.terminal_title_sidebar_changed(&changes),
-            outer_title_synced,
-        )
+        outer_title_synced
     }
 
     fn foreground_window_title_target(&self) -> Option<crate::ui::TabSurfaceTarget> {

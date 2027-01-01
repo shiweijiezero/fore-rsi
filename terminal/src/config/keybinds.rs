@@ -152,18 +152,6 @@ pub struct ActionKeybinds {
 }
 
 impl ActionKeybinds {
-    pub(crate) fn from_labels(labels: &[String]) -> Result<Self, String> {
-        let mut bindings = Vec::new();
-        for label in labels {
-            match parse_binding_string(label) {
-                Some(ParsedBinding::Single(binding)) => bindings.push(binding),
-                Some(ParsedBinding::Range(range)) => bindings.extend(range),
-                None => return Err(format!("invalid endpoint command binding: {label}")),
-            }
-        }
-        Ok(Self { bindings })
-    }
-
     #[cfg(test)]
     pub fn prefix(label: &str) -> Self {
         let raw = if label.starts_with("prefix+") {
@@ -315,7 +303,6 @@ pub struct Keybinds {
     pub switch_workspace: Vec<IndexedKeybind>,
     pub close_tab: ActionKeybinds,
     pub rename_pane: ActionKeybinds,
-    pub edit_scrollback: ActionKeybinds,
     pub clear_pane: ActionKeybinds,
     pub copy_mode: ActionKeybinds,
     pub focus_pane_left: ActionKeybinds,
@@ -494,7 +481,6 @@ impl Config {
             switch_workspace: Vec::new(),
             close_tab: empty_action!(),
             rename_pane: empty_action!(),
-            edit_scrollback: empty_action!(),
             clear_pane: empty_action!(),
             copy_mode: empty_action!(),
             focus_pane_left: empty_action!(),
@@ -638,7 +624,6 @@ impl Config {
             );
             apply_action!(keybinds.close_tab, close_tab, source);
             apply_action!(keybinds.rename_pane, rename_pane, source);
-            apply_action!(keybinds.edit_scrollback, edit_scrollback, source);
             apply_action!(keybinds.clear_pane, clear_pane, source);
             apply_action!(keybinds.copy_mode, copy_mode, source);
             apply_action!(keybinds.focus_pane_left, focus_pane_left, source);

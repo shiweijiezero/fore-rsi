@@ -16,6 +16,7 @@ use ratatui::{
 
 use super::scrollbar::{render_pane_scrollbar, should_show_scrollbar};
 #[cfg(test)]
+#[cfg(test)]
 use super::text::display_width;
 use super::text::truncate_end;
 use super::widgets::panel_contrast_fg;
@@ -77,8 +78,6 @@ pub(crate) enum NewPanePlacement {
         direction: Direction,
         ratio: f32,
     },
-    /// A pane split off and immediately zoomed over its tab.
-    ZoomedOverlay,
     /// An existing pane in workspace `ws_idx` getting a new terminal.
     Existing { ws_idx: usize, pane: PaneId },
 }
@@ -118,7 +117,6 @@ pub(crate) fn new_pane_terminal_size(
                 Some(laid_out(panes, index))
             })
             .unwrap_or_else(alone),
-        NewPanePlacement::ZoomedOverlay => pane_inner_rect(area, zoomed_pane_borders(app, true)),
         NewPanePlacement::Split {
             ws_idx,
             target,

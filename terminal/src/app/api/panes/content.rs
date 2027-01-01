@@ -571,30 +571,6 @@ impl App {
         }
     }
 
-    pub(in crate::app::api) fn handle_pane_edit_scrollback(
-        &mut self,
-        id: String,
-        target: PaneTarget,
-    ) -> String {
-        let Some((ws_idx, pane_id)) = self.parse_pane_id(&target.pane_id) else {
-            return pane_not_found(id, &target.pane_id);
-        };
-        let is_focused = self.state.active == Some(ws_idx)
-            && self
-                .state
-                .workspaces
-                .get(ws_idx)
-                .and_then(crate::workspace::Workspace::focused_pane_id)
-                == Some(pane_id);
-        if !is_focused {
-            return encode_error(id, "stale_pane_target", "pane is no longer focused");
-        }
-        match self.open_focused_scrollback_in_editor() {
-            Ok(()) => encode_success(id, ResponseResult::Ok {}),
-            Err(err) => encode_error(id, "scrollback_editor_failed", err.to_string()),
-        }
-    }
-
     pub(in crate::app::api) fn handle_pane_send_text(
         &mut self,
         id: String,

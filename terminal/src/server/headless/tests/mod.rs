@@ -475,10 +475,7 @@ async fn focused_terminal_title_syncs_without_requesting_a_sidebar_render() {
         .terminal_runtimes
         .insert(terminal_id.clone(), runtime);
 
-    assert_eq!(
-        server.sync_terminal_title_sources(&HashSet::from([pane_id])),
-        (false, true)
-    );
+    assert!(server.sync_terminal_title_sources(&HashSet::from([pane_id])));
     assert_eq!(
         next_window_title(&control_rx),
         Some(Some("building".to_string()))
@@ -490,10 +487,7 @@ async fn focused_terminal_title_syncs_without_requesting_a_sidebar_render() {
         .get(&terminal_id)
         .expect("runtime")
         .test_process_pty_bytes("\x1b]0;⠙ building\x07".as_bytes());
-    assert_eq!(
-        server.sync_terminal_title_sources(&HashSet::from([pane_id])),
-        (false, true)
-    );
+    assert!(server.sync_terminal_title_sources(&HashSet::from([pane_id])));
     assert!(no_window_title(&control_rx));
 
     shutdown_test_runtimes(&mut server);
@@ -669,20 +663,12 @@ async fn promoted_client_window_title_uses_its_own_view() {
         .app
         .terminal_runtimes
         .insert(survivor_terminal, runtime);
-    assert!(
-        server
-            .sync_terminal_title_sources(&HashSet::from([survivor_pane]))
-            .1
-    );
+    assert!(server.sync_terminal_title_sources(&HashSet::from([survivor_pane])));
     assert_eq!(
         next_window_title(&survivor_control),
         Some(Some("survivor/survivor-tab/client-pane/UPDATED OSC".into()))
     );
-    assert!(
-        !server
-            .sync_terminal_title_sources(&HashSet::from([disconnected_pane]))
-            .1
-    );
+    assert!(!server.sync_terminal_title_sources(&HashSet::from([disconnected_pane])));
     assert!(no_window_title(&survivor_control));
 
     shutdown_test_runtimes(&mut server);

@@ -508,16 +508,13 @@ impl RotatingFileState {
 
     fn rotate_files(&mut self) -> io::Result<()> {
         if self.retained_files == 0 {
-            // Truncate in place instead of unlinking so sibling processes do not
-            // leak orphan inodes on Unix or fail with sharing violations on Windows.
-            if let Some(file) = self.file.as_ref() {
-                file.set_len(0)?;
-            } else {
-                match OpenOptions::new().write(true).open(&self.path) {
-                    Ok(file) => file.set_len(0)?,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err),
-                }
+            // Truncate in place via a separate write handle instead of unlinking or
+            // calling `set_len(0)` on the `.append(true)` handle (Windows strips
+            // `FILE_WRITE_DATA` from append-only handles, causing `PermissionDenied`).
+            match OpenOptions::new().write(true).open(&self.path) {
+                Ok(file) => file.set_len(0)?,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
             }
             self.current_size = 0;
             return Ok(());

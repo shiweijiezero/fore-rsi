@@ -247,7 +247,6 @@ impl HeadlessServer {
             method,
             Method::PaneClose(_)
                 | Method::PaneRemove(_)
-                | Method::PaneEditScrollback(_)
                 | Method::PaneMove(_)
                 | Method::PaneSplit(_)
                 | Method::TabClose(_)
@@ -269,7 +268,6 @@ impl HeadlessServer {
                 | Method::PaneRemove(_)
                 | Method::PaneCopyMotion(_)
                 | Method::PaneCopySearch(_)
-                | Method::PaneEditScrollback(_)
                 | Method::PaneFocus(_)
                 | Method::PaneFocusDirection(_)
                 | Method::PaneInputSet(_)
@@ -318,7 +316,6 @@ impl HeadlessServer {
                 | Method::LayoutSetSplitRatio(_)
                 | Method::PaneClose(_)
                 | Method::PaneRemove(_)
-                | Method::PaneEditScrollback(_)
                 | Method::PaneFocus(_)
                 | Method::PaneFocusDirection(_)
                 | Method::PaneResize(_)

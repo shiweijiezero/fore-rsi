@@ -10,9 +10,7 @@ use super::{
     clipped_placement, collect_visible_placements, encode_graphics_output, HostCellSize,
     HostGraphicsCache, HostPlacement, HostSourceKey, ImageSignature,
 };
-use crate::ghostty::{
-    KittyImageDescriptor, KittyImageFormat, KittyImagePlacement, KittyPlacementRenderInfo,
-};
+use crate::ghostty::{KittyImageFormat, KittyImagePlacement, KittyPlacementRenderInfo};
 use crate::layout::PaneId;
 use crate::protocol::{
     SurfaceGraphicsAsset, SurfaceGraphicsAssetKey, SurfaceGraphicsFormat, SurfaceGraphicsPlacement,
@@ -915,24 +913,6 @@ fn image_signature_from_asset(key: &SurfaceGraphicsAssetKey) -> ImageSignature {
         format_code: format_code(key.format),
         data_len: usize::try_from(key.data_len).unwrap_or(usize::MAX),
         data_fingerprint: key.data_fingerprint,
-    }
-}
-
-fn asset_key_from_descriptor(
-    source: SurfaceGraphicsSource,
-    descriptor: KittyImageDescriptor,
-) -> SurfaceGraphicsAssetKey {
-    SurfaceGraphicsAssetKey {
-        source,
-        image_width: descriptor.image_width,
-        image_height: descriptor.image_height,
-        format: match descriptor.format {
-            KittyImageFormat::Rgb => SurfaceGraphicsFormat::Rgb,
-            KittyImageFormat::Rgba => SurfaceGraphicsFormat::Rgba,
-            KittyImageFormat::Png => SurfaceGraphicsFormat::Png,
-        },
-        data_len: descriptor.data_len as u64,
-        data_fingerprint: descriptor.data_fingerprint,
     }
 }
 

@@ -11,7 +11,7 @@ mod tabs;
 mod workspaces;
 
 use self::helpers::pane_agent_status;
-use super::{App, Mode, OverlayPaneState, ToastKind};
+use super::{App, ToastKind};
 use crate::events::AppEvent;
 
 const API_NOTIFICATION_RATE_LIMIT: Duration = Duration::from_secs(1);
@@ -93,7 +93,6 @@ impl App {
             if self.runtime_exit_action(*pane_id) == RuntimeExitAction::RespawnShell
                 && self.respawn_shell_for_launch_pane(*pane_id, true)
             {
-                self.overlay_panes.remove(pane_id);
                 self.render_dirty.request_generic();
                 self.render_notify.notify_one();
                 return Vec::new();
@@ -108,35 +107,11 @@ impl App {
             } if (exit_reason.requires_session_checkpoint()
                 || (*exit_reason == crate::platform::ChildExitReason::Exited
                     && (self.server_hangup_probe)()))
-                && self.find_pane(*pane_id).is_some() && !self.overlay_panes.contains_key(pane_id)
+                && self.find_pane(*pane_id).is_some()
         );
         if checkpointed_pane_exit {
             self.checkpoint_session_before_pane_exit();
         }
-
-        let overlay_state = if let AppEvent::PaneDied { pane_id, .. } = &ev {
-            self.overlay_panes.remove(pane_id).map(|overlay| {
-                let was_overlay_active =
-                    self.state
-                        .is_active_pane(overlay.ws_idx, overlay.tab_idx, *pane_id);
-                let tab_before_exit = self
-                    .state
-                    .workspaces
-                    .get(overlay.ws_idx)
-                    .and_then(|ws| ws.tabs.get(overlay.tab_idx));
-                let was_overlay_focused_in_tab =
-                    tab_before_exit.is_some_and(|tab| tab.layout.focused() == *pane_id);
-                let tab_zoomed_before_exit = tab_before_exit.map(|tab| tab.zoomed);
-                (
-                    overlay,
-                    was_overlay_active,
-                    was_overlay_focused_in_tab,
-                    tab_zoomed_before_exit,
-                )
-            })
-        } else {
-            None
-        };
 
         if let AppEvent::PaneDied { pane_id, .. } = &ev {
             if let Some((ws_idx, _)) = self.find_pane(*pane_id) {
@@ -198,20 +173,6 @@ impl App {
             self.emit_pane_state_update(update);
         }
         self.sync_agent_metadata_deadline();
-        if let Some((
-            overlay,
-            was_overlay_active,
-            was_overlay_focused_in_tab,
-            tab_zoomed_before_exit,
-        )) = overlay_state
-        {
-            self.restore_overlay_after_exit(
-                overlay,
-                was_overlay_active,
-                was_overlay_focused_in_tab,
-                tab_zoomed_before_exit,
-            );
-        }
         if let Some((ws_idx, tab_idx)) = pane_exit_layout_target {
             self.emit_layout_updated_event(ws_idx, tab_idx);
         }
@@ -288,45 +249,6 @@ impl App {
                     runtime.set_self_reported_agent_active(terminal.self_reported_agent_active());
                 }
             }
-        }
-    }
-
-    fn restore_overlay_after_exit(
-        &mut self,
-        overlay: OverlayPaneState,
-        was_overlay_active: bool,
-        was_overlay_focused_in_tab: bool,
-        tab_zoomed_before_exit: Option<bool>,
-    ) {
-        for temp_file in &overlay.temp_files {
-            let _ = std::fs::remove_file(temp_file);
-        }
-
-        let Some(ws) = self.state.workspaces.get_mut(overlay.ws_idx) else {
-            return;
-        };
-        if overlay.tab_idx >= ws.tabs.len() {
-            return;
-        }
-
-        if !was_overlay_focused_in_tab {
-            if let Some(tab_zoomed_before_exit) = tab_zoomed_before_exit {
-                ws.tabs[overlay.tab_idx].zoomed = tab_zoomed_before_exit;
-            }
-            return;
-        }
-
-        if was_overlay_active {
-            ws.active_tab = overlay.tab_idx;
-        }
-        let tab = &mut ws.tabs[overlay.tab_idx];
-        if tab.panes.contains_key(&overlay.previous_focus) {
-            tab.layout.focus_pane(overlay.previous_focus);
-        }
-        tab.zoomed = overlay.previous_zoomed;
-
-        if was_overlay_active && self.state.active == Some(overlay.ws_idx) {
-            self.state.mode = Mode::Terminal;
         }
     }
 
@@ -864,9 +786,6 @@ impl App {
             Method::PaneResize(params) => return self.handle_pane_resize(request.id, params),
             Method::PaneScroll(params) => return self.handle_pane_scroll(request.id, params),
             Method::PaneClear(target) => return self.handle_pane_clear(request.id, target),
-            Method::PaneEditScrollback(target) => {
-                return self.handle_pane_edit_scrollback(request.id, target);
-            }
             Method::PaneSelectionRead(params) => {
                 return self.handle_pane_selection_read(request.id, params);
             }
@@ -1117,6 +1036,7 @@ pub(super) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Mode;
     use crate::detect::{Agent, AgentState};
 
     #[cfg(unix)]
@@ -1127,37 +1047,6 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "git init failed for {}", path.display());
-    }
-
-    fn app_with_overlay(
-        workspace: crate::workspace::Workspace,
-        overlay_pane: crate::layout::PaneId,
-        previous_focus: crate::layout::PaneId,
-        previous_zoomed: bool,
-    ) -> App {
-        let (_api_tx, api_rx) = crate::api::api_request_channel();
-        let mut app = App::new(
-            &crate::config::Config::default(),
-            crate::app::AppPolicy::TEST,
-            None,
-            api_rx,
-            crate::api::EventHub::default(),
-        );
-        app.state.workspaces = vec![workspace];
-        app.state.ensure_test_terminals();
-        app.state.active = Some(0);
-        app.state.mode = Mode::Terminal;
-        app.overlay_panes.insert(
-            overlay_pane,
-            OverlayPaneState {
-                ws_idx: 0,
-                tab_idx: 0,
-                previous_focus,
-                previous_zoomed,
-                temp_files: Vec::new(),
-            },
-        );
-        app
     }
 
     #[tokio::test]
@@ -1575,28 +1464,6 @@ mod tests {
     }
 
     #[test]
-    fn overlay_exit_preserves_focus_changed_before_exit() {
-        let mut workspace = crate::workspace::Workspace::test_new("overlay");
-        let previous_focus = workspace.tabs[0].root_pane;
-        let overlay_pane = workspace.test_split(ratatui::layout::Direction::Horizontal);
-        workspace.tabs[0].zoomed = true;
-        let new_tab = workspace.test_add_tab(Some("new"));
-        workspace.switch_tab(new_tab);
-        let mut app = app_with_overlay(workspace, overlay_pane, previous_focus, true);
-
-        app.handle_internal_event(AppEvent::PaneDied {
-            pane_id: overlay_pane,
-            exit_reason: crate::platform::ChildExitReason::Exited,
-        });
-
-        let overlay_tab = &app.state.workspaces[0].tabs[0];
-        assert_eq!(app.state.workspaces[0].active_tab, new_tab);
-        assert_eq!(overlay_tab.layout.focused(), previous_focus);
-        assert!(overlay_tab.zoomed);
-        assert!(app.overlay_panes.is_empty());
-    }
-
-    #[test]
     fn pane_exit_emits_layout_updated_when_tab_survives() {
         let event_hub = crate::api::EventHub::default();
         let (_api_tx, api_rx) = crate::api::api_request_channel();
@@ -1737,96 +1604,6 @@ mod tests {
             event.data,
             crate::api::types::EventData::PaneAgentDetected { released: true, .. }
         )));
-    }
-
-    #[test]
-    fn overlay_exit_layout_updated_uses_restored_zoom_state() {
-        let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = crate::api::api_request_channel();
-        let mut app = App::new(
-            &crate::config::Config::default(),
-            crate::app::AppPolicy::TEST,
-            None,
-            api_rx,
-            event_hub.clone(),
-        );
-        let mut workspace = crate::workspace::Workspace::test_new("overlay-layout");
-        let previous_focus = workspace.tabs[0].root_pane;
-        let overlay_pane = workspace.test_split(ratatui::layout::Direction::Horizontal);
-        workspace.tabs[0].layout.focus_pane(previous_focus);
-        workspace.tabs[0].zoomed = true;
-        app.state.workspaces = vec![workspace];
-        app.state.ensure_test_terminals();
-        app.state.active = Some(0);
-        app.state.mode = Mode::Terminal;
-        let tab_id = app.public_tab_id(0, 0).unwrap();
-        app.overlay_panes.insert(
-            overlay_pane,
-            OverlayPaneState {
-                ws_idx: 0,
-                tab_idx: 0,
-                previous_focus,
-                previous_zoomed: false,
-                temp_files: Vec::new(),
-            },
-        );
-
-        app.handle_internal_event(AppEvent::PaneDied {
-            pane_id: overlay_pane,
-            exit_reason: crate::platform::ChildExitReason::Exited,
-        });
-
-        let events = event_hub.events_after(0);
-        let layout_updated = events
-            .iter()
-            .rposition(|(_, event)| event.event == crate::api::types::EventKind::LayoutUpdated)
-            .expect("layout.updated should be emitted");
-        assert!(matches!(
-            &events[layout_updated].1.data,
-            crate::api::types::EventData::LayoutUpdated { layout }
-                if layout.tab_id == tab_id && layout.zoomed
-        ));
-    }
-
-    #[test]
-    fn overlay_exit_preserves_same_tab_focus_changed_before_exit() {
-        let mut workspace = crate::workspace::Workspace::test_new("overlay");
-        let previous_focus = workspace.tabs[0].root_pane;
-        let overlay_pane = workspace.test_split(ratatui::layout::Direction::Horizontal);
-        workspace.tabs[0].layout.focus_pane(previous_focus);
-        workspace.tabs[0].zoomed = true;
-        let mut app = app_with_overlay(workspace, overlay_pane, previous_focus, false);
-
-        app.handle_internal_event(AppEvent::PaneDied {
-            pane_id: overlay_pane,
-            exit_reason: crate::platform::ChildExitReason::Exited,
-        });
-
-        let tab = &app.state.workspaces[0].tabs[0];
-        assert_eq!(app.state.workspaces[0].active_tab, 0);
-        assert_eq!(tab.layout.focused(), previous_focus);
-        assert!(tab.zoomed);
-        assert!(app.overlay_panes.is_empty());
-    }
-
-    #[test]
-    fn overlay_exit_restores_previous_focus_when_overlay_still_focused() {
-        let mut workspace = crate::workspace::Workspace::test_new("overlay");
-        let previous_focus = workspace.tabs[0].root_pane;
-        let overlay_pane = workspace.test_split(ratatui::layout::Direction::Horizontal);
-        workspace.tabs[0].zoomed = true;
-        let mut app = app_with_overlay(workspace, overlay_pane, previous_focus, false);
-
-        app.handle_internal_event(AppEvent::PaneDied {
-            pane_id: overlay_pane,
-            exit_reason: crate::platform::ChildExitReason::Exited,
-        });
-
-        let tab = &app.state.workspaces[0].tabs[0];
-        assert_eq!(app.state.workspaces[0].active_tab, 0);
-        assert_eq!(tab.layout.focused(), previous_focus);
-        assert!(!tab.zoomed);
-        assert!(app.overlay_panes.is_empty());
     }
 
     #[tokio::test]

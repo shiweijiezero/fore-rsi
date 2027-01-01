@@ -589,38 +589,6 @@ impl Workspace {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn split_pane_argv_command(
-        &mut self,
-        pane_id: PaneId,
-        direction: Direction,
-        rows: u16,
-        cols: u16,
-        cwd: Option<PathBuf>,
-        argv: &[String],
-        extra_env: Vec<(String, String)>,
-        scrollback_limit_bytes: usize,
-        host_terminal_theme: crate::host_term::theme::TerminalTheme,
-        host_terminal_appearance: Option<crate::host_term::theme::HostAppearance>,
-        focus_new_pane: bool,
-    ) -> Option<std::io::Result<(usize, crate::workspace::tab::NewPane)>> {
-        self.split_pane_with_runtime(
-            pane_id,
-            direction,
-            None,
-            rows,
-            cols,
-            cwd,
-            scrollback_limit_bytes,
-            host_terminal_theme,
-            host_terminal_appearance,
-            crate::pane::PaneShellConfig::new("", crate::config::ShellModeConfig::NonLogin),
-            extra_env,
-            focus_new_pane,
-            Some(argv),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn split_pane_argv_command_with_ratio(
         &mut self,
         pane_id: PaneId,

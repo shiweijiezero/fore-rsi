@@ -46,16 +46,6 @@ pub(crate) const APP_EVENT_DRAIN_LIMIT: usize = 64;
 const PENDING_AGENT_RESUME_THEME_WAIT: Duration = Duration::from_millis(750);
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_secs(5);
 
-/// Saved focus, zoom, and temporary-file state for an active overlay pane.
-#[derive(Debug, Clone)]
-pub(crate) struct OverlayPaneState {
-    ws_idx: usize,
-    tab_idx: usize,
-    previous_focus: crate::layout::PaneId,
-    previous_zoomed: bool,
-    temp_files: Vec<std::path::PathBuf>,
-}
-
 /// Startup and persistence policy controlling workspace creation, snapshot restore, and background checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AppPolicy {
@@ -121,7 +111,6 @@ pub struct App {
     pub render_notify: Arc<Notify>,
     pub(crate) render_dirty: Arc<crate::ui::render_signal::RenderSignal>,
     pub(crate) full_redraw_pending: bool,
-    pub(crate) overlay_panes: HashMap<crate::layout::PaneId, OverlayPaneState>,
     pub(crate) config_reloaded_from_disk: bool,
     client_shell_keybindings_profile: Option<String>,
 }
@@ -343,12 +332,15 @@ impl App {
             render_notify,
             render_dirty,
             full_redraw_pending: false,
-            overlay_panes: HashMap::new(),
             config_reloaded_from_disk: false,
             client_shell_keybindings_profile,
         };
         app.configure_window_title(&config.ui.window_title);
         Ok(app)
+    }
+
+    pub(crate) fn client_shell_keybindings_profile(&self) -> Option<&str> {
+        self.client_shell_keybindings_profile.as_deref()
     }
 
     pub(crate) fn ensure_default_workspace(&mut self) -> bool {

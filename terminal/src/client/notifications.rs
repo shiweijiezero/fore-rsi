@@ -101,36 +101,3 @@ pub(super) fn sound_from_notify_message(message: &str) -> Option<crate::host_ter
         _ => None,
     }
 }
-
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn native_delivery_keeps_client_responsive_and_preserves_replacement_order() {
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        queue_system_notification(move || {
-            let _ = started.send(());
-            wait.recv_timeout(std::time::Duration::from_secs(5))
-                .map_err(io::Error::other)?;
-            Ok(true)
-        })
-        .expect("queued first notification");
-        ready.await.expect("notification worker started");
-        let (finished, mut second) = tokio::sync::oneshot::channel();
-        queue_system_notification(move || {
-            let _ = finished.send(());
-            Ok(true)
-        })
-        .expect("queued replacement");
-        tokio::task::yield_now().await;
-        assert_eq!(
-            second.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        );
-        // This send must run while native delivery is still waiting.
-        release.send(()).expect("client loop remained responsive");
-        second.await.expect("replacement delivered after original");
-    }
-}

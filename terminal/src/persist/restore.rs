@@ -1120,17 +1120,17 @@ mod tests {
     #[test]
     fn restore_rehydrates_agent_session_metadata() {
         let session = super::super::snapshot::PaneAgentSessionSnapshot {
-            source: "herdr:hermes".into(),
-            agent: "hermes".into(),
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
             kind: crate::agent_meta::resume::AgentSessionRefKind::Id,
-            value: "hermes-session".into(),
+            value: "claude-session".into(),
         };
 
         let preserved = restored_terminal_agent_session(Some(&session), false)
             .expect("restore should preserve metadata");
-        assert_eq!(preserved.source, "herdr:hermes");
-        assert_eq!(preserved.agent, "hermes");
-        assert_eq!(preserved.session_ref.value, "hermes-session");
+        assert_eq!(preserved.source, "herdr:claude");
+        assert_eq!(preserved.agent, "claude");
+        assert_eq!(preserved.session_ref.value, "claude-session");
     }
 
     #[test]
@@ -1170,8 +1170,8 @@ mod tests {
             failed.cwd = missing.clone();
             failed.label = Some("keep my pane".into());
             failed.agent_session = Some(super::super::snapshot::PaneAgentSessionSnapshot {
-                source: "herdr:opencode".into(),
-                agent: "opencode".into(),
+                source: "herdr:codex".into(),
+                agent: "codex".into(),
                 kind: crate::agent_meta::resume::AgentSessionRefKind::Id,
                 value: "keep-my-session".into(),
             });
@@ -1256,12 +1256,12 @@ mod tests {
                             cwd,
                             label: Some("reviewer".into()),
                             agent_name: Some("reviewer".into()),
-                            managed_agent_kind: Some("opencode".into()),
+                            managed_agent_kind: Some("codex".into()),
                             agent_session: Some(super::super::snapshot::PaneAgentSessionSnapshot {
-                                source: "herdr:opencode".into(),
-                                agent: "opencode".into(),
+                                source: "herdr:codex".into(),
+                                agent: "codex".into(),
                                 kind: crate::agent_meta::resume::AgentSessionRefKind::Id,
-                                value: "opencode-session".into(),
+                                value: "codex-session".into(),
                             }),
                             agent_resume: None,
                             launch_argv: None,
@@ -1311,9 +1311,9 @@ mod tests {
             .persisted_agent_session
             .as_ref()
             .expect("persisted agent session should survive restore");
-        assert_eq!(session.source, "herdr:opencode");
-        assert_eq!(session.agent, "opencode");
-        assert_eq!(session.session_ref.value, "opencode-session");
+        assert_eq!(session.source, "herdr:codex");
+        assert_eq!(session.agent, "codex");
+        assert_eq!(session.session_ref.value, "codex-session");
     }
 
     #[tokio::test]

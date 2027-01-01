@@ -289,13 +289,24 @@ mod tests {
                     save_history_to_path(path, Some(&history_snapshot("new history")))
                 }
             };
+            let has_leftover_tmp = |target: &Path| {
+                std::fs::read_dir(target.parent().unwrap())
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| name.ends_with(".tmp"))
+                    })
+            };
             assert!(save().is_err());
             assert_eq!(std::fs::read(path).unwrap(), original);
-            assert!(!path.with_extension("json.tmp").exists());
+            assert!(!has_leftover_tmp(path));
 
             drop(locked);
             save().unwrap();
-            assert!(!path.with_extension("json.tmp").exists());
+            assert!(!has_leftover_tmp(path));
         }
 
         assert_eq!(
