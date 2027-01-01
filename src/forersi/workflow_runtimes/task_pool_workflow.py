@@ -226,12 +226,10 @@ class TaskPoolWorkflow(BaseWorkflow):
         self._map_report_requested = asyncio.Event()
         self.report_lock = asyncio.Lock()
         self.exploration_map_lock = asyncio.Lock()
-        self.report_publisher_active = False
         self.report_dirty_seq = 0
         self.map_flushed_seq = 0
         self.report_flushed_seq = 0
         self._last_chart_settlement_sig: _SettledChartSignature | None = None
-        self.last_published_kb_sig: tuple[tuple[str, int, int], ...] = ()
         self.cached_standby_targets: (
             tuple[tuple[CanonicalHarness, str | None, str | None], ...] | None
         ) = None
@@ -2423,26 +2421,20 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     async def publish_task_reports(self) -> None:
         """Run decoupled lightweight map/usage and settlement-gated `report.md` publishers concurrently."""
-        self.report_publisher_active = True
-        try:
-            await asyncio.gather(
-                self._run_coalesced_publisher(
-                    self._map_report_requested,
-                    debounce_seconds=0.35,
-                    get_flushed_seq=lambda: self.map_flushed_seq,
-                    publish_once=lambda seq: self.refresh_exploration_map(min_seq=seq),
-                ),
-                self._run_coalesced_publisher(
-                    self.report_requested,
-                    debounce_seconds=2.5,
-                    get_flushed_seq=lambda: self.report_flushed_seq,
-                    publish_once=lambda seq: self.publish_task_report(
-                        min_seq=seq, refresh_map=False
-                    ),
-                ),
-            )
-        finally:
-            self.report_publisher_active = False
+        await asyncio.gather(
+            self._run_coalesced_publisher(
+                self._map_report_requested,
+                debounce_seconds=0.35,
+                get_flushed_seq=lambda: self.map_flushed_seq,
+                publish_once=lambda seq: self.refresh_exploration_map(min_seq=seq),
+            ),
+            self._run_coalesced_publisher(
+                self.report_requested,
+                debounce_seconds=2.5,
+                get_flushed_seq=lambda: self.report_flushed_seq,
+                publish_once=lambda seq: self.publish_task_report(min_seq=seq, refresh_map=False),
+            ),
+        )
 
     async def publish_task_report(
         self,
@@ -2492,7 +2484,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     else bool(settled_sig)
                 )
                 should_render_charts = is_terminal_boundary or settlement_changed
-                self.render_session_report(
+                charts_ok = self.render_session_report(
                     self.exploration_pool,
                     revision.task_submission.goal,
                     outcome=effective_outcome,
@@ -2501,7 +2493,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     write_brief=False,
                     render_charts=should_render_charts,
                 )
-                return usage, settled_sig, should_render_charts
+                return usage, settled_sig, should_render_charts and charts_ok
 
             captured_seq = max(1, self.report_dirty_seq)
             publication = asyncio.create_task(asyncio.to_thread(_render_report))
@@ -2524,7 +2516,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 if effective_outcome is None and not self.shutting_down:
                     self.schedule_portable_harness_snapshot()
                 self.report_flushed_seq = max(self.report_flushed_seq, captured_seq)
-                self.last_published_kb_sig = self.knowledge_store.combined_signature()
                 return True
 
     @classmethod

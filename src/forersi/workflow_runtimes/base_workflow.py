@@ -1535,11 +1535,11 @@ class BaseWorkflow(ABC):
         knowledge_store: KnowledgeStore | None = None,
         write_brief: bool = True,
         render_charts: bool = True,
-    ) -> None:
-        """Render `<session>/report.md` (and optional `exploration_map.md`) via the default report publisher."""
-        from forersi.reporting.task_report import write_task_report
+    ) -> bool:
+        """Render `<session>/report.md` (and optional `exploration_map.md`), returning `charts_ok`."""
+        from forersi.reporting.task_report import _write_task_report_with_status
 
-        write_task_report(
+        _, charts_ok = _write_task_report_with_status(
             pool,
             goal,
             outcome=outcome,
@@ -1548,6 +1548,7 @@ class BaseWorkflow(ABC):
             write_brief=write_brief,
             render_charts=render_charts,
         )
+        return charts_ok
 
     @classmethod
     def render_session_exploration_map(

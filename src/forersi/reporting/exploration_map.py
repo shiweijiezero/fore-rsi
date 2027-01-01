@@ -105,10 +105,20 @@ MAX_MAP_SYNTHESIS_ATTEMPTS = 12
 MAX_MAP_KNOWLEDGE_ENTRIES = 12
 
 _MAX_GOAL_CHARS = 800
+_MAX_NODE_NAME_CHARS = 64
 _MAX_NODE_DESC_CHARS = 95
 _MAX_NODE_METRICS_CHARS = 110
 _MAX_ACTIVE_DESC_CHARS = 140
 _MAX_SETTLED_NOTE_CHARS = 95
+
+_ACTIVE_STATUS_PRIORITY: Mapping[str, int] = {
+    "pending_confirmation": 0,
+    "experimenting": 1,
+    "queued_for_experiment": 2,
+    "exploring": 3,
+    "approved": 4,
+    "selecting": 5,
+}
 
 
 def write_exploration_map(
@@ -433,26 +443,62 @@ def _render_causal_table(
             if eid != BASELINE_ID and it.status in ("mature", "reference"):
                 root_id = resolved_root_map.get(eid) or eid
                 latest_settled_by_root[root_id] = eid
-        pinned = {
+
+        keep: set[str] = set()
+
+        def _add_until(candidates: Sequence[str], cap: int) -> None:
+            for cid in candidates:
+                if len(keep) >= cap:
+                    break
+                if cid:
+                    keep.add(cid)
+
+        _add_until(
+            [it.exploration_id for it in ordered if it.exploration_id == BASELINE_ID],
+            limit,
+        )
+        _add_until(
+            [
+                it.exploration_id
+                for it in ordered
+                if it.exploration_id is not None
+                and (it.exploration_id in leader_ids or it.exploration_id in metrics.pareto_ids)
+            ],
+            limit,
+        )
+        settled_root_tips = [
+            eid for eid in reversed(list(latest_settled_by_root.values())) if eid not in keep
+        ]
+        active_prioritized = [
             it.exploration_id
-            for it in ordered
-            if it.exploration_id == BASELINE_ID
-            or it.exploration_id in leader_ids
-            or it.exploration_id in metrics.pareto_ids
-            or it.exploration_id in latest_settled_by_root.values()
-            or it.status in ACTIVE_EXPLORATION_STATUSES
-        }
-        keep = set(pinned)
-        for it in reversed(ordered):
-            if len(keep) >= limit:
-                break
-            if it.exploration_id not in keep and it.status in ("mature", "reference"):
-                keep.add(it.exploration_id)
-        for it in reversed(ordered):
-            if len(keep) >= limit:
-                break
-            keep.add(it.exploration_id)
-        shown = [it for it in ordered if it.exploration_id in keep]
+            for _, it in sorted(
+                (
+                    (idx, it)
+                    for idx, it in enumerate(ordered)
+                    if it.exploration_id is not None and it.status in ACTIVE_EXPLORATION_STATUSES
+                ),
+                key=lambda pair: (_ACTIVE_STATUS_PRIORITY.get(pair[1].status, 6), pair[0]),
+            )
+            if it.exploration_id is not None
+        ]
+        # Reserve room for settled root tips so bursts of active branches never crowd out settled roots.
+        reserve_for_roots = min(len(settled_root_tips), max(0, limit - len(keep)) // 2)
+        _add_until(active_prioritized, max(len(keep), limit - reserve_for_roots))
+        _add_until(settled_root_tips, limit)
+        _add_until(
+            [
+                it.exploration_id
+                for it in reversed(ordered)
+                if it.exploration_id is not None and it.status in ("mature", "reference")
+            ],
+            limit,
+        )
+        _add_until(active_prioritized, limit)
+        _add_until(
+            [it.exploration_id for it in reversed(ordered) if it.exploration_id is not None],
+            limit,
+        )
+        shown = [it for it in ordered if it.exploration_id in keep][:limit]
     else:
         shown = ordered
 
@@ -696,7 +742,7 @@ def _render_hot_index(
     resolved_unabs = unabs if unabs is not None else find_unabsorbed_adoptable_nodes(items)
     if resolved_unabs.has_any:
         bits = [
-            f"{lbl}: {', '.join(f'`#{it.exploration_id}` ({it.name})' for it in group[:4])}"
+            f"{lbl}: {', '.join(f'`#{it.exploration_id}` ({compact_report_cell(it.name, max_chars=_MAX_NODE_NAME_CHARS)})' for it in group[:4])}"
             for lbl, group in (
                 (
                     "待合流垫脚石" if is_zh else "stepping stones",
@@ -942,10 +988,11 @@ def _render_mature_lines(
             badges.append(eff)
         badge_s = f" [{' | '.join(badges)}]" if badges else ""
         body = _format_node_summary_body(eid, item=item, metrics=metrics, is_zh=is_zh)
+        name = compact_report_cell(item.name, max_chars=_MAX_NODE_NAME_CHARS)
         rec = _rel_record(pool, directory, eid)
         ws = workspace_hints.get(eid, "")
         lines.append(
-            f"- `#{eid}` {item.name} ({_parent_clause(item.parent_exploration_ids, is_zh)}){badge_s}: {body} [record: `{rec}`{ws}]"
+            f"- `#{eid}` {name} ({_parent_clause(item.parent_exploration_ids, is_zh)}){badge_s}: {body} [record: `{rec}`{ws}]"
         )
     if total_count > len(shown):
         om = total_count - len(shown)
@@ -986,10 +1033,11 @@ def _render_reference_lines(
     for item in shown:
         eid = item.exploration_id or ""
         body = _format_node_summary_body(eid, item=item, metrics=metrics, is_zh=is_zh)
+        name = compact_report_cell(item.name, max_chars=_MAX_NODE_NAME_CHARS)
         rec = _rel_record(pool, directory, eid)
         ws = workspace_hints.get(eid, "")
         lines.append(
-            f"- `#{eid}` {item.name} ({_parent_clause(item.parent_exploration_ids, is_zh)}): {body} [record: `{rec}`{ws}]"
+            f"- `#{eid}` {name} ({_parent_clause(item.parent_exploration_ids, is_zh)}): {body} [record: `{rec}`{ws}]"
         )
     if total_count > len(shown):
         om = total_count - len(shown)
@@ -1016,17 +1064,9 @@ def _render_active_lines(
     lines = ["## 在途活跃分支" if is_zh else "## Live In-Flight Branches", ""]
     if len(active) > MAX_MAP_ACTIVE_ITEMS:
         # Prioritize oldest in-flight experimenting/pending_confirmation/exploring branches over fresh selecting seats.
-        priority = {
-            "pending_confirmation": 0,
-            "experimenting": 1,
-            "queued_for_experiment": 2,
-            "exploring": 3,
-            "approved": 4,
-            "selecting": 5,
-        }
         prioritized = sorted(
             enumerate(active),
-            key=lambda pair: (priority.get(pair[1].status, 6), pair[0]),
+            key=lambda pair: (_ACTIVE_STATUS_PRIORITY.get(pair[1].status, 6), pair[0]),
         )
         keep_idx = {idx for idx, _ in prioritized[:MAX_MAP_ACTIVE_ITEMS]}
         shown = tuple(it for idx, it in enumerate(active) if idx in keep_idx)
@@ -1034,6 +1074,7 @@ def _render_active_lines(
         shown = tuple(active)
     for item in shown:
         eid = item.exploration_id or ""
+        name = compact_report_cell(item.name, max_chars=_MAX_NODE_NAME_CHARS)
         owner = item.explorer_name or item.workgroup_name or ("未分配" if is_zh else "unassigned")
         note = ""
         if item.prior_stage_evaluations and eid in active_populated_ids:
@@ -1051,7 +1092,7 @@ def _render_active_lines(
                 note = f" [{f'阶段{st.stage}' if is_zh else f'stage {st.stage}'}: {vals}]"
         spot_tag = (" (抽检中)" if is_zh else " (spot-checking)") if eid in spot_check_ids else ""
         lines.append(
-            f"- `#{eid}` {item.name} (`{item.status}`{spot_tag}, {owner}, {_parent_clause(item.parent_exploration_ids, is_zh)}){note}: {compact_report_cell(item.description, max_chars=_MAX_ACTIVE_DESC_CHARS)}"
+            f"- `#{eid}` {name} (`{item.status}`{spot_tag}, {owner}, {_parent_clause(item.parent_exploration_ids, is_zh)}){note}: {compact_report_cell(item.description, max_chars=_MAX_ACTIVE_DESC_CHARS)}"
         )
     if len(active) > len(shown):
         om = len(active) - len(shown)
@@ -1103,8 +1144,9 @@ def _render_settled_lines(
         else:
             badge = f" [record: `{rec}`{hint}]"
         note = compact_report_cell(_settled_summary(item), max_chars=_MAX_SETTLED_NOTE_CHARS)
+        name = compact_report_cell(item.name, max_chars=_MAX_NODE_NAME_CHARS)
         lines.append(
-            f"- `#{eid}` {item.name} (`{item.status}`, {_parent_clause(item.parent_exploration_ids, is_zh)}){badge}: {note}"
+            f"- `#{eid}` {name} (`{item.status}`, {_parent_clause(item.parent_exploration_ids, is_zh)}){badge}: {note}"
         )
     if total_count > len(shown):
         om = total_count - len(shown)
@@ -1235,7 +1277,8 @@ def _render_synthesis_lines(
     )
     if unabs_mature:
         tags = ", ".join(
-            f"`#{it.exploration_id}` ({it.name})" for it in unabs_mature[:MAX_MAP_UNMERGED_LEAVES]
+            f"`#{it.exploration_id}` ({compact_report_cell(it.name, max_chars=_MAX_NODE_NAME_CHARS)})"
+            for it in unabs_mature[:MAX_MAP_UNMERGED_LEAVES]
         )
         out.append(
             f"- 尚未并入 `#{lead_id}` 的垫脚石或正交成熟分支：{tags}。"
@@ -1244,7 +1287,8 @@ def _render_synthesis_lines(
         )
     elif len(unmerged) >= 2:
         tags = ", ".join(
-            f"`#{it.exploration_id}` ({it.name})" for it in unmerged[-MAX_MAP_UNMERGED_LEAVES:]
+            f"`#{it.exploration_id}` ({compact_report_cell(it.name, max_chars=_MAX_NODE_NAME_CHARS)})"
+            for it in unmerged[-MAX_MAP_UNMERGED_LEAVES:]
         )
         out.append(
             f"- 尚未合流的独立成熟分支：{tags}。"

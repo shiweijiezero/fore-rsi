@@ -119,6 +119,29 @@ def write_task_report(
     render_charts: bool = True,
 ) -> Path:
     """Render `report.md` from SQLite `pool`, dispatching 240 DPI charts only when `render_charts` is set."""
+    report_path, _ = _write_task_report_with_status(
+        pool,
+        goal,
+        outcome=outcome,
+        usage=usage,
+        knowledge_store=knowledge_store,
+        write_brief=write_brief,
+        render_charts=render_charts,
+    )
+    return report_path
+
+
+def _write_task_report_with_status(
+    pool: ExplorationPool,
+    goal: str,
+    *,
+    outcome: str | None = None,
+    usage: SessionUsageSummary | None = None,
+    knowledge_store: KnowledgeStore | None = None,
+    write_brief: bool = True,
+    render_charts: bool = True,
+) -> tuple[Path, bool]:
+    """Render `report.md` and return `(report_path, charts_ok)` so hosts only advance watermarks on success."""
     directory = pool.directory.parent
     report_path = directory / "report.md"
     items = pool.list()
@@ -264,7 +287,7 @@ def write_task_report(
                     and existing.name not in active_files
                 ):
                     existing.unlink(missing_ok=True)
-    return report_path
+    return report_path, charts_ok
 
 
 def comparison_asset_stems(keys: Sequence[ComparisonKey]) -> dict[ComparisonKey, str]:
