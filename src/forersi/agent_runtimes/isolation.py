@@ -329,6 +329,8 @@ def cwd_has_repo_local_skills(cwd: Path) -> bool:
         if directory == git_root or not directory.is_relative_to(git_root):
             break
     return False
+
+
 def _normalize_harness(harness: str) -> str:
     """Normalize a harness name (`'agy'` -> `'antigravity'`) without reverse runtime imports."""
     lowered = harness.strip().lower()

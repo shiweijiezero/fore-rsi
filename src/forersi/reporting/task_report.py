@@ -60,7 +60,6 @@ from . import (
     CatalogMetricEntry,
     ComparisonKey,
     Observation,
-    collect_disproved_knowledge_cards,
     compact_report_cell,
     comparable_groups,
     comparison_baseline,

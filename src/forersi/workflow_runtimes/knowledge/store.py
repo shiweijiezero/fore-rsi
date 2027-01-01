@@ -2002,8 +2002,6 @@ def cleanup_knowledge_bytecode_artifacts(root: Path) -> int:
     return removed
 
 
-
-
 def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
     """Return snapshotted `<session>/runtime/knowledge/<slug>/` package roots on disk."""
     runtime_kb_root = session_directory.expanduser().resolve() / "runtime" / KNOWLEDGE_DIR_NAME

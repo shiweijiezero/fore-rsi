@@ -447,9 +447,7 @@ def snapshot_session_skills(
 
     merged_by_slug: dict[str, SnapshottedSkill] = {}
     slug_by_source: dict[str, str] = {}
-    slug_by_name: dict[str, str] = {}
     existing_slugs: set[str] = set()
-    stale_duplicate_dirs: list[Path] = []
     for item in existing:
         merged_by_slug[item.slug] = item
         existing_slugs.add(item.slug)

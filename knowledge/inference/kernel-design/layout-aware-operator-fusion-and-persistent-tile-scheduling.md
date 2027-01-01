@@ -72,7 +72,7 @@ Combining partial $K$-dimension tiles via unstructured floating-point `atomicAdd
 
 ## Related Work
 
-- Measure whether a kernel is memory-bound or compute-bound before fusing using [roofline-and-amdahl-bottleneck-decomposition](../../general/research-and-learning/roofline-and-amdahl-bottleneck-decomposition.md).
+- Measure whether a kernel is memory-bound or compute-bound before fusing using `general/research-and-learning/roofline-and-amdahl-bottleneck-decomposition.md` (in the `general` package).
 - Apply tile-aligned kernel design to MoE experts in [fused-grouped-gemm-and-online-expert-load-balancing](../moe-execution/fused-grouped-gemm-and-online-expert-load-balancing.md).
 
 ## References

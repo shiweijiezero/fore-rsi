@@ -24,7 +24,6 @@ from ..agents import (
 )
 from ..common import (
     collect_reference_evidence_lines,
-    ensure_rotated_knowledge_lead,
     update_knowledge_checkpoint,
 )
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR

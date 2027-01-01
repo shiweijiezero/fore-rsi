@@ -30,6 +30,7 @@ __all__ = [
 class SidecarKnowledgeSurveyCheckpoint(KnowledgeCheckpointBase):
     """Durable checkpoint persisted at `<session>/runtime/workflow/checkpoint.json`."""
 
+
 class SidecarKnowledgeSurveyWorkflow(
     KnowledgeWorkflowBase[SidecarKnowledgeSurveyCheckpoint, KnowledgeAgent]
 ):

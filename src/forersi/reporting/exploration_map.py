@@ -55,7 +55,6 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
 from . import (
     BASELINE_ID,
     CatalogMetricEntry,
-    collect_disproved_knowledge_cards,
     compact_report_cell,
     compute_ancestors_map,
     extract_unmatched_catalog_landmarks,

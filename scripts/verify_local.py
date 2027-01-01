@@ -1411,7 +1411,6 @@ def run_remote_verification(
                 slug=slug,
                 skip_wheel_e2e=skip_wheel_e2e,
                 include_terminal_hooks=include_terminal_hooks,
-                include_knowledge_probes=include_knowledge_probes,
                 remote_cargo_jobs=remote_cargo_jobs,
             )
             encoded_payload = base64.b64encode(remote_script.encode("utf-8")).decode("ascii")

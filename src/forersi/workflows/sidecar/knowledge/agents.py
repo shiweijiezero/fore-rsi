@@ -9,13 +9,13 @@ import asyncio
 import json
 import os
 import re
-import shutil
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal
 
+from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -25,6 +25,7 @@ from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import (
     prune_covered_directories,
     remove_directory_tree,
+    write_private_text,
 )
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
@@ -52,6 +53,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
 )
+from forersi.workflow_runtimes.knowledge.research_corpus import research_manifest_path
 from forersi.workflow_runtimes.knowledge.resolver import (
     KnowledgeOutputScope,
     SnapshottedKnowledge,
@@ -63,7 +65,6 @@ from forersi.workflow_runtimes.knowledge.search import (
     resolve_knowledge_search_session_dir,
     sync_knowledge_search_index,
 )
-from forersi.workflow_runtimes.knowledge.research_corpus import research_manifest_path
 from forersi.workflow_runtimes.knowledge.session_briefs import (
     TARGET_PROFILE_FILENAME,
     resolve_session_brief_path,
@@ -109,6 +110,7 @@ from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 
 KNOWLEDGE_WORKGROUP_NAME = "knowledge"
+LOCAL_OVERLAY_SNAPSHOT_PREFIX = "__local_overlay__/"
 KNOWLEDGE_OUTPUT_ENV_VAR = "FORERSI_KNOWLEDGE_OUTPUT"
 DEFAULT_META_KNOWLEDGE_PACKAGE = "general"
 DEFAULT_META_KNOWLEDGE_SUBTOPIC = "research-and-learning"
@@ -1026,8 +1028,7 @@ class KnowledgeWorkflowBase[
     async def after_run_teardown(self) -> None:
         """Write a concise user-facing `<session>/report.md` for standalone batch curation runs."""
         if (
-            not self.standby
-            and not self.storage_abandoned
+            not self.storage_abandoned
             and getattr(self, "attached_parent", None) is None
             and self._batch_curation_report_state is not None
         ):
@@ -1725,9 +1726,16 @@ class KnowledgeWorkflowBase[
         """Snapshot pre-run file bytes so final-review rejections roll back modified cards cleanly."""
         if not target_kb_dir.is_dir():
             return {}
-        _ = paired_overlay_dir
-        raw = snapshot_knowledge_files(target_kb_dir)
-        return {rel: data for rel, data in raw.items() if not _is_auto_index_rel(rel)}
+        out: dict[str, bytes] = {
+            rel: data
+            for rel, data in snapshot_knowledge_files(target_kb_dir).items()
+            if not _is_auto_index_rel(rel)
+        }
+        if paired_overlay_dir is not None and paired_overlay_dir.is_dir():
+            for rel, data in snapshot_knowledge_files(paired_overlay_dir).items():
+                if not _is_auto_index_rel(rel):
+                    out[f"{LOCAL_OVERLAY_SNAPSHOT_PREFIX}{rel}"] = data
+        return out
 
     @staticmethod
     def _normalize_rejected_card_rels(
@@ -2028,14 +2036,17 @@ class KnowledgeWorkflowBase[
         batch_removed: set[str] = set()
 
         def _record_diff(diff: KnowledgeTurnDiff) -> None:
-            live_stats = (
-                stat_knowledge_files(target_kb_dir, overlay_root=paired_overlay_dir)
-                if target_kb_dir.is_dir()
-                else {}
+            live_stats: set[str] = (
+                set(stat_knowledge_files(target_kb_dir)) if target_kb_dir.is_dir() else set()
             )
+            if paired_overlay_dir is not None and paired_overlay_dir.is_dir():
+                live_stats.update(
+                    f"{LOCAL_OVERLAY_SNAPSHOT_PREFIX}{rel}"
+                    for rel in stat_knowledge_files(paired_overlay_dir)
+                )
             all_known_paths = (
                 set(pre_run_bytes)
-                | set(live_stats)
+                | live_stats
                 | set(diff.added)
                 | set(diff.modified)
                 | set(diff.removed)

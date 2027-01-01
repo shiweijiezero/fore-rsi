@@ -79,7 +79,7 @@ Pointer-offset bugs in radix caches or paged KV appends often leave cold prefill
 
 ## Related Work
 
-- Pair KL parity checks with hardware Roofline attribution in [roofline-and-amdahl-bottleneck-decomposition](../../general/research-and-learning/roofline-and-amdahl-bottleneck-decomposition.md).
+- Pair KL parity checks with hardware Roofline attribution in `general/research-and-learning/roofline-and-amdahl-bottleneck-decomposition.md` (in the `general` package).
 - Apply KL verification to quantization schemes in [outlier-rotation-and-hessian-aware-block-quantization](../quantization/outlier-rotation-and-hessian-aware-block-quantization.md) and speculative decoding in [expected-speedup-adaptive-draft-trees-and-fused-rejection](../speculative-decoding/expected-speedup-adaptive-draft-trees-and-fused-rejection.md).
 
 ## References

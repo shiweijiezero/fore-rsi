@@ -899,7 +899,11 @@ class ProgressDetails(Vertical):
             if prev_sig is not None and sig == prev_sig:
                 return ("unchanged", sig, "", None)
             eff = root
-            if eff is None and resolve_root_parent_depth > 0 and len(path.parents) >= resolve_root_parent_depth:
+            if (
+                eff is None
+                and resolve_root_parent_depth > 0
+                and len(path.parents) >= resolve_root_parent_depth
+            ):
                 eff = path.parents[resolve_root_parent_depth - 1].resolve()
             if allow_binary:
                 raw, is_bin = read_companion_preview(path, eff)
