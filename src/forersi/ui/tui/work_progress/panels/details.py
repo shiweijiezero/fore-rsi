@@ -253,7 +253,7 @@ class ProgressDetails(Vertical):
         self.file_cache: OrderedDict[Path, tuple[int, int, str, RenderableType | None]] = (
             OrderedDict()
         )
-        self.file_errors: dict[Path, str] = {}
+        self.file_errors: OrderedDict[Path, str] = OrderedDict()
         self.workspace_progress_cache: OrderedDict[
             Path, tuple[float, LiveWorkspaceProgress | None]
         ] = OrderedDict()
@@ -1279,6 +1279,9 @@ class ProgressDetails(Vertical):
             err = str(exc)
             prev_err = self.file_errors.get(path, "")
             self.file_errors[path] = err
+            self.file_errors.move_to_end(path)
+            while len(self.file_errors) > _MAX_FILE_CACHE:
+                self.file_errors.popitem(last=False)
             popped = self.file_cache.pop(path, None) is not None
             return (popped or err != prev_err, err)
 

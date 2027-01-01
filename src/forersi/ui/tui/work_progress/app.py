@@ -542,14 +542,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             }
             return self.tr(fam_map[self.sidecar_projection.family])
         if self.show_live_progress and not self.items:
+            if not self.task_goal and not self.has_task_report:
+                return self.tr("Waiting for task submission…")
             if (slots := self.team_snapshot.explorer_slots) is not None:
                 if slots[1] == 0:
                     return self.tr(
                         "New explorations are paused." if slots[0] else "Exploration is paused."
                     )
                 return self.tr("Waiting for baseline #0 to be registered…")
-            if not self.task_goal and not self.has_task_report:
-                return self.tr("Waiting for task submission…")
         return self.tr("No explorations to display")
 
     def current_pause_diagnostic(self) -> PauseDiagnostic | None:
@@ -748,6 +748,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if hasattr(self, "charts_view"):
                 self.charts_view.reset_for_session()
             self.details.file_cache.clear()
+            self.details.file_errors.clear()
             self.details.workspace_progress_cache.clear()
             self.details.pane_signatures.clear()
             self.details.pane_render_history.clear()

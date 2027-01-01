@@ -1036,7 +1036,10 @@ class SidecarGraphPollCache:
             if it.exploration_id is not None and it.status == "queued_for_experiment"
         ]
 
-        latest = nodes[-1].review_number if nodes else (_strict_int(ckpt.get("review_number")) or 0)
+        latest = max(
+            nodes[-1].review_number if nodes else 0,
+            _strict_int(ckpt.get("review_number")) or 0,
+        )
         clean_streak = max(0, _strict_int(ckpt.get("consecutive_clean_patrols")) or 0)
         next_check_s = _strict_int(ckpt.get("next_check_after_seconds"))
         pending_ivs = [x for x in _list(ckpt, "pending_interventions") if isinstance(x, Mapping)]

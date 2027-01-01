@@ -1094,14 +1094,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if it.exploration_id and it.explorer_name
         }
         desired = self.explorers.desired_active_slots() if self.task.current_task else 0
-        max_auth = self.authorized_explorer_slots() if self.task.current_task else 0
         active_explorers = sum(
             1
             for s in self.explorers.slots
             if s.agent is not None and s.agent.state == AgentState.RUNNING
         )
         meta: dict[str, object] = {
-            "explorer_slots": [active_explorers, max_auth],
             "pending_explorer_slots": max(0, desired - len(self.explorers.slots)),
             "queued_experiment_ids": queued_ids,
             "pending_conclusion_ids": pending_conclusions,
@@ -1109,6 +1107,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "authored_workgroups": [EXPLORERS_WORKGROUP_NAME],
             "control_pools": ["watchdogs", "checkers", "knowledge"],
         }
+        if self.task.current_task is not None:
+            meta["explorer_slots"] = [active_explorers, self.authorized_explorer_slots()]
         if pending_reviews:
             meta["pool_queues"] = {"checkers": pending_reviews}
         return meta

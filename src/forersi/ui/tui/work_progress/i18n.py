@@ -1524,6 +1524,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Starts once baseline #0 is registered": "基线 #0 登记通过后启动",
     "Parsing task…": "解析任务需求…",
     "Handling escalation…": "处理巡查上报…",
+    "Reviewing checkpoint…": "复核阶段状态…",
     "Verifying closeout…": "核验任务收口…",
     "Confirming resume plan…": "确认恢复方案…",
     "Preparing eval environment…": "准备评测环境…",
