@@ -326,6 +326,7 @@ def upsert_subworkflow_binding(
         if not replaced:
             existing.append(binding)
         from forersi.sessions.location import to_session_relative_path
+
         serialized = {
             "subworkflows": [
                 {
@@ -366,6 +367,7 @@ def remove_subworkflow_binding(session_directory: Path, name: str) -> None:
                 record_file.unlink(missing_ok=True)
             return
         from forersi.sessions.location import to_session_relative_path
+
         serialized = {
             "subworkflows": [
                 {
@@ -1266,8 +1268,7 @@ async def delegate_subagent(
         )
     if caller.agent_scheduler.is_pair_exhausted(canonical, clean_model):
         reason = (
-            caller.agent_scheduler.exhausted_reasons.get((canonical, clean_model))
-            or caller.agent_scheduler.exhausted_harnesses.get(canonical)
+            caller.agent_scheduler.exhaustion_ledger.reason_for(canonical, clean_model)
             or "quota exhausted"
         )
         raise ToolError(

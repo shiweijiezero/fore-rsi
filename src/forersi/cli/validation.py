@@ -123,7 +123,7 @@ def validate_config(config: Config) -> None:
         try:
             leaf_session_name = expanded_session.resolve().name
         except (OSError, ValueError) as error:
-            _usage_error(f"Invalid --session path {config.session!r}: {error}")
+            raise CliUsageError(f"Invalid --session path {config.session!r}: {error}") from error
         if not leaf_session_name:
             raise CliUsageError(f"Invalid --session path: {config.session!r}.")
         is_explicit_session_path = (

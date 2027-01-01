@@ -11,7 +11,7 @@ from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Seque
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
 from pydantic import BaseModel, Field, NonNegativeInt
@@ -20,6 +20,11 @@ from forersi.agent_runtimes import canonical_harness_name, find_saved_member_har
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
+    failover_member_oauth_profile,
+    is_burst_rate_limit_fault,
+    is_non_oauth_auth_mode,
+    parse_burst_retry_delay_seconds,
+    record_profile_burst_cooldown,
     release_member_session_oauth_lease,
 )
 from forersi.agent_runtimes.authentication import (
@@ -89,67 +94,39 @@ _CLOSE_CLEANUP_TIMEOUT_SECONDS = 15.0
 
 
 class AgentAllocation(BaseModel):
-    """Declared backend harness, model, reasoning effort, subagent cap, and concurrency quota for one role."""
+    """Backend harness, model, effort, subagent cap, and concurrency quota for one role."""
 
     harness: AgentHarness | None = Field(
         default=None,
-        description=(
-            "Optional native agent CLI backend ('pi', 'codex', 'claude', or 'agy'). "
-            "Omit or use null when no role-specific backend was requested so the role inherits "
-            "the session's default --harness."
-        ),
+        description="CLI backend ('pi', 'codex', 'claude', 'agy'); null inherits --harness.",
     )
     model: RequiredText | None = Field(
         default=None,
-        description=(
-            "Optional model slug for this role allocation. Omit or use null to use the "
-            "backend CLI's native default model."
-        ),
+        description="Model slug; null uses the backend default.",
     )
     effort: ReasoningEffort | None = Field(
         default=None,
-        description=(
-            "Optional reasoning effort level for this role allocation. Omit or use null to "
-            "inherit the session's --effort or backend default ('high' for Antigravity, "
-            "'medium' for other backends) unless the user explicitly requested a different tier."
-        ),
+        description="Reasoning effort tier; null inherits session/backend default.",
     )
     quota: NonNegativeInt | Literal["unlimited"]
     max_subagents: NonNegativeInt | None = Field(
         default=None,
         description=(
             "Optional maximum number of concurrent subagents each member of this allocation may run "
-            "(defaults to 5 when omitted or null; 0 disables subagents)."
-        ),
-    )
-    elastic_slots: Annotated[bool, Field(strict=True)] | None = Field(
-        default=None,
-        description=(
-            "Optional per-role override enabling (`true`) or disabling (`false`) elastic `2 * quota` "
-            "slot expansion while members of this role passively await downstream work."
+            "(defaults to 10 when omitted or null; 0 disables subagents)."
         ),
     )
     specialty: str = Field(
         default="",
-        description=(
-            "Optional specialization focus for members of this slot allocation (for example a "
-            "specific bottleneck or diagnostic subsystem); leave empty for general slots."
-        ),
+        description="Optional subsystem focus for this slot allocation.",
     )
     skills: tuple[str, ...] = Field(
         default=(),
-        description=(
-            "Optional subset of session skill slugs or names mounted specifically onto members "
-            "of this allocation; leave empty to mount all session skills."
-        ),
+        description="Optional skill slug subset for this allocation (empty mounts all).",
     )
     knowledge: tuple[str, ...] = Field(
         default=(),
-        description=(
-            "Optional subset of session or discoverable knowledge package names or "
-            "`<package>/<category>` subtopic slices mounted onto members of this allocation "
-            "(alongside `<session>/knowledge/`); leave empty to mount all session knowledge."
-        ),
+        description="Optional `<pkg>` or `<pkg>/<category>` knowledge slice subset (empty mounts all).",
     )
 
 
@@ -308,6 +285,45 @@ class AgentScheduler:
 
     def role_quotas_snapshot(self, role: type[BaseAgent]) -> dict[ModelSettings, Quota]:
         return {s: spec.quota for s, spec in tuple(self._slots.get(role, {}).items())}
+
+    def configured_model_families(self) -> frozenset[str]:
+        """Return the set of distinct model families configured across active slots and companions."""
+        families: set[str] = set()
+        has_concrete_pi_family = False
+
+        def _record(harness: str, model: str | None) -> None:
+            nonlocal has_concrete_pi_family
+            fam = infer_model_family(harness, model)
+            if canonical_harness_name(harness) == "pi" and fam != "pi":
+                has_concrete_pi_family = True
+            families.add(fam)
+
+        for role_slots in tuple(self._slots.values()):
+            for (harness, model, _), spec in tuple(role_slots.items()):
+                if spec.quota == 0:
+                    continue
+                _record(harness, model)
+        for allocs in tuple(self.companion_allocations.values()):
+            for alloc in allocs:
+                if alloc.quota == 0:
+                    continue
+                harness = (
+                    canonical_harness_name(alloc.harness)
+                    if alloc.harness is not None
+                    else self.default_harness
+                )
+                _record(harness, alloc.model)
+        for member in tuple(self.active_agents):
+            cfg = member.agent_runtime.agent_config
+            active_model = member.agent_runtime.active_model_identifier()
+            _record(cfg.harness, active_model)
+        if has_concrete_pi_family:
+            families.discard("pi")
+        return frozenset(families)
+
+    def has_multiple_model_families(self) -> bool:
+        """Return `True` when this session configures 2+ distinct model families."""
+        return len(self.configured_model_families()) >= 2
 
     def active_role_quotas_snapshot(
         self,
@@ -766,8 +782,7 @@ class AgentScheduler:
                         self.active_agents.pop(agent, None)
                         if workgroup.agents.get(agent_name) is agent:
                             workgroup.agents.pop(agent_name, None)
-                        if unread := agent.take_inbox():
-                            workgroup.stash_saved_inbox(agent_name, unread, prepend=True)
+                        agent.release_inflight_mailbox_claims()
                     workgroup.restore_saved_role_name(
                         agent_class.role_name,
                         agent_name,
@@ -883,6 +898,15 @@ class AgentScheduler:
                         member.agent_runtime.refresh_agent_config()
                         if cap_changed:
                             members_to_notify.append(member)
+            synced_workflows: set[int] = set()
+            for member in tuple(self.active_agents):
+                member.sync_delegate_subagent_tool()
+                wf = member.base_workflow
+                if id(wf) not in synced_workflows:
+                    synced_workflows.add(id(wf))
+                    sync_all = getattr(wf, "sync_delegate_subagent_tools", None)
+                    if callable(sync_all):
+                        sync_all()
             if self._slots != prior_slots or companions_changed or ledger_pruned or context_changed:
                 self.notify_quota_state_changed()
 
@@ -1031,11 +1055,26 @@ class AgentScheduler:
             changed = newly or mutated
             if changed:
                 self.notify_quota_state_changed()
-            has_fb = all(
+            slot_roles_ok = all(
                 self.has_healthy_role_quota(role)
                 for role, rs in self._slots.items()
                 if role not in self.entry_roles and any(spec.quota != 0 for spec in rs.values())
             )
+            companions_ok = all(
+                any(
+                    not self.is_pair_exhausted(
+                        canonical_harness_name(alloc.harness)
+                        if alloc.harness is not None
+                        else self.default_harness,
+                        alloc.model,
+                    )
+                    for alloc in comp_allocs
+                    if alloc.quota != 0
+                )
+                for comp_allocs in self.companion_allocations.values()
+                if any(alloc.quota != 0 for alloc in comp_allocs)
+            )
+            has_fb = slot_roles_ok and companions_ok
         if changed:
             self._notify_shared_ledger_siblings()
         return has_fb
@@ -1376,6 +1415,54 @@ class AgentScheduler:
                         and transient_fails + 1 < retry_limit
                     ):
                         transient_fails += 1
+                        detail_text = str(error)
+                        if is_burst_rate_limit_fault(detail_text):
+                            burst_harness = canonical_harness_name(
+                                agent.agent_runtime.agent_config.harness
+                            )
+                            burst_auth = agent.agent_runtime.session_auth_mode()
+                            if (
+                                burst_harness in ISOLATED_PROFILE_HARNESSES
+                                and not is_non_oauth_auth_mode(burst_auth, burst_harness)
+                            ):
+                                burst_launched = agent.agent_runtime.launched_profile_stamp
+                                burst_profile = (
+                                    burst_launched[0]
+                                    if (
+                                        burst_launched is not None
+                                        and burst_launched[0]
+                                        and burst_launched[0] != SIGNED_OUT_PROFILE_ID
+                                    )
+                                    else agent.agent_runtime.resolve_member_oauth_profile_id()
+                                )
+                                if burst_profile != SIGNED_OUT_PROFILE_ID:
+                                    burst_model = (
+                                        agent.agent_runtime.model_selection()[0]
+                                        or agent.agent_runtime.agent_config.model
+                                    )
+                                    await asyncio.to_thread(
+                                        record_profile_burst_cooldown,
+                                        burst_harness,
+                                        burst_profile,
+                                        model=burst_model,
+                                        reason=detail_text,
+                                        retry_after_seconds=parse_burst_retry_delay_seconds(
+                                            detail_text
+                                        ),
+                                    )
+                                    backup = await asyncio.to_thread(
+                                        failover_member_oauth_profile,
+                                        burst_harness,
+                                        self.session_directory
+                                        or agent.agent_runtime.workflow_directory,
+                                        agent.workgroup.workgroup_name,
+                                        agent.agent_name,
+                                        exhausted_profile_id=burst_profile,
+                                        model=burst_model,
+                                    )
+                                    if backup is not None:
+                                        agent.agent_runtime.sync_profile_reload_if_needed()
+                                        continue
                         delay = min(
                             45.0, max(1.0, retry_delay) * (2 ** (transient_fails - 1))
                         ) * random.uniform(0.80, 1.25)
@@ -1408,8 +1495,7 @@ class AgentScheduler:
                         prior_role_saved=prior_role_saved,
                         wrote_role_saved_name=wrote_saved,
                     )
-                if unread := agent.take_inbox():
-                    workgroup.stash_saved_inbox(agent_name, unread, prepend=True)
+                agent.release_inflight_mailbox_claims()
                 target_state = AgentState.QUOTA_EXHAUSTED if quota_err else AgentState.FAILED
                 try:
                     await self._close_runtime_uncancelled(agent)
@@ -1466,13 +1552,19 @@ class AgentScheduler:
             for alloc in role_allocations.get(name, ()):
                 skills = tuple(dict.fromkeys(s.strip() for s in alloc.skills if s and s.strip()))
                 if skills:
-                    if not self.available_session_skill_names:
+                    available_skills_lower = {
+                        item.lower() for item in self.available_session_skill_names
+                    }
+                    if not available_skills_lower:
                         raise ValueError(
                             f"Role {name!r} allocation requested skills {list(skills)}, "
                             "but no session skills are mounted (pass --skill or leave skills empty)."
                         )
                     unknown_skills = [
-                        s for s in skills if s not in self.available_session_skill_names
+                        s
+                        for s in skills
+                        if s not in self.available_session_skill_names
+                        and s.lower() not in available_skills_lower
                     ]
                     if unknown_skills:
                         raise ValueError(
@@ -1512,13 +1604,9 @@ class AgentScheduler:
                             f"{sorted(self.available_session_knowledge_names)}."
                         )
                 is_el = (
-                    bool(alloc.elastic_slots)
-                    if alloc.elastic_slots is not None
-                    else (
-                        bool(elastic_slots)
-                        if elastic_slots is not None
-                        else bool(self.default_elastic_slots)
-                    )
+                    bool(elastic_slots)
+                    if elastic_slots is not None
+                    else bool(self.default_elastic_slots)
                 )
                 nh = (
                     canonical_harness_name(alloc.harness) if alloc.harness else self.default_harness

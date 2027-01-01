@@ -71,6 +71,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 )
 from forersi.workflow_runtimes.handoffs.briefing import write_pending_turn1_briefing
 from forersi.workflow_runtimes.handoffs.turn_errors import (
+    TURN_RUNTIME_EXCEPTIONS,
     AgentStepSubmissionError,
     extract_quota_errors,
     first_recoverable_fault,
@@ -94,7 +95,6 @@ from forersi.workflow_runtimes.workgroup import Workgroup
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
-OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
 _MAX_COORDINATOR_DECISION_LOG_ENTRIES = 64
 _MAX_ROTATION_HANDOFF_ATTEMPTS = 3
 
@@ -196,7 +196,6 @@ class BaseCoordinatorAgent(BaseAgent):
             if workflow.config.task is None
             and workflow.task.current_task is None
             and not workflow.resume
-            and not workflow.standby
             else ""
         )
         self.update_system_prompt(
@@ -514,6 +513,7 @@ class BaseCoordinatorAgent(BaseAgent):
             "user prompts, recent visible dialogue, and live ledgers), and call "
             "`rotate_coordinator_session` once they agree."
         )
+
     def request_operator_confirmed_rotation(self, *, from_ui: bool = False) -> dict[str, object]:
         """Arm an operator-confirmed lossless Coordinator refresh for execution on turn settle."""
         _ = from_ui
@@ -632,13 +632,13 @@ class BaseCoordinatorAgent(BaseAgent):
                         role=self.role_name,
                         planned=True,
                     )
+
                 reset_ok = await self.reset_conversation(
                     allow_operator_chat_reset=True,
                     before_rebind=_write_handoff_briefing,
                 )
                 if not reset_ok:
                     return False
-
 
                 handoff_prompt = (
                     "Your Coordinator conversation was refreshed. Follow your Turn-1 handoff "
@@ -1878,22 +1878,6 @@ def coordinator_transcript_paths(session_directory: Path) -> list[str]:
     return paths
 
 
-def bump_operator_intent_revision(session_directory: Path) -> int:
-    """Increment and persist `<session>/runtime/.operator-intent-revision.json` under a cross-process lock."""
-    from forersi.utils.paths import exclusive_file_lock
-
-    state_path = (
-        WorkflowRunner.runtime_directory(session_directory) / OPERATOR_INTENT_STATE_FILENAME
-    )
-    state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock_path = state_path.with_name(f".{OPERATOR_INTENT_STATE_FILENAME}.lock")
-    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
-        next_revision = read_operator_intent_revision(session_directory) + 1
-        write_private_text(
-            state_path,
-            json.dumps({"revision": next_revision}, allow_nan=False) + "\n",
-        )
-    return next_revision
 _TASK_CHARTER_INTENT_SOURCE_PREFIXES: tuple[str, ...] = (
     "Task requirements (revision #",
     "Active task requirements (revision #",

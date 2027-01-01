@@ -23,8 +23,7 @@ import shutil
 import subprocess
 import sys
 import types
-import weakref
-from collections.abc import Collection, Generator
+from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime

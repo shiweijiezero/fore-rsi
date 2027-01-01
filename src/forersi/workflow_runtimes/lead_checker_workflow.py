@@ -2637,7 +2637,6 @@ class LeadCheckerPoolWorkflow[
         """Apply externally persisted `TaskRevision` updates (such as live UI budget/model edits)."""
         prior_revision = self._prior_applied_task_revision(revision)
         await self.notify_task_revision_updated(revision, previous=prior_revision)
-        await self.sync_external_auto_resume_preference()
         self.request_report_refresh()
 
     async def retire_active_candidates(self, reason: str) -> None:

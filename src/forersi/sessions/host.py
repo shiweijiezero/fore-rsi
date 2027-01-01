@@ -323,6 +323,8 @@ async def resume_existing_workflow(
                             session.get("harness") or config.workflow.harness_or_default
                         ),
                     )
+            from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS
+
             applied_live = (
                 frozenset({"--account-profile", "--budget", "--timeout", "--pause-after-cost"})
                 if activate
@@ -1025,6 +1027,7 @@ def validate_saved_session_budget_limits(config: Config, session_dir: Path) -> N
         raise CliUsageError(
             f"--timeout ({config.timeout:g}s) must exceed active runtime ({used_elapsed:.1f}s)."
         )
+
 
 def _apply_saved_session_budget_and_pause_state(config: Config, session_dir: Path) -> None:
     """Validate and apply `--budget`, `--timeout`, and `--pause-after-cost` via shared `sessions.controls`."""

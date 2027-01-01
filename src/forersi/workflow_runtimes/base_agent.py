@@ -3601,12 +3601,13 @@ class BaseAgent:
             if (
                 heritage_persisted
                 or not preserve_heritage
-                or self.pending_kick is not None
                 or self.role_name == "Checker"
                 or self.base_workflow.storage_abandoned
             ):
                 return
             heritage_persisted = True
+            from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage
+
             try:
                 await asyncio.to_thread(
                     persist_rotation_seat_heritage,

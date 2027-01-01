@@ -475,7 +475,7 @@ class Workgroup:
                     coalesce_key=clean_key,
                 )
             else:
-                item: dict[str, object] = {
+                item: InboxMessage = {
                     "sender": str(entry["sender"]),
                     "message": str(entry["message"]),
                 }

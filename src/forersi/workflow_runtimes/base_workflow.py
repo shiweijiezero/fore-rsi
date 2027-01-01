@@ -786,10 +786,7 @@ class BaseWorkflow(ABC):
                     if id(member) not in seen:
                         seen.add(id(member))
                         members.append(member)
-        for member in (
-            *tuple(self.agent_scheduler.active_agents),
-            *tuple(self.agent_scheduler.dormant_agents),
-        ):
+        for member in tuple(self.agent_scheduler.active_agents):
             if id(member) not in seen:
                 seen.add(id(member))
                 members.append(member)
@@ -1392,10 +1389,7 @@ class BaseWorkflow(ABC):
     def sync_delegate_subagent_tools(self) -> None:
         """Synchronize `delegate_subagent` mounting across this workflow's members and attached sidecars."""
         seen: set[BaseAgent] = set()
-        for member in (
-            *tuple(self.agent_scheduler.active_agents),
-            *tuple(self.agent_scheduler.dormant_agents),
-        ):
+        for member in tuple(self.agent_scheduler.active_agents):
             seen.add(member)
             member.sync_delegate_subagent_tool()
         for workgroup in tuple(self.workgroups.values()):
@@ -2408,9 +2402,7 @@ class BaseWorkflow(ABC):
         def _is_dispatchable_live_member(member: BaseAgent) -> bool:
             if member.agent_runtime.closed or member.state == AgentState.FAILED:
                 return False
-            return (
-                member.state != AgentState.RETIRED or member in self.agent_scheduler.dormant_agents
-            )
+            return member.state != AgentState.RETIRED
 
         searchable_groups = iter_searchable_groups()
         target_pair: tuple[BaseWorkflow, BaseAgent] | None = None

@@ -1142,7 +1142,9 @@ class ExperimenterDriver:
                         if unclaimed and self.workflow.agent_scheduler.is_role_elastic(
                             ExperimenterAgent
                         ):
-                            self.ensure_worker_capacity(self.workflow.authorized_experimenter_slots())
+                            self.ensure_worker_capacity(
+                                self.workflow.authorized_experimenter_slots()
+                            )
                         has_watches = bool(timer.watch_pids or timer.watch_done_paths)
                         if timer.wake_at_monotonic is not None:
                             rem = max(0.5, timer.wake_at_monotonic - now)

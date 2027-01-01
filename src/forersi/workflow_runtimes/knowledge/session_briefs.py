@@ -5,20 +5,29 @@
 
 from __future__ import annotations
 
+import json
 import re
+from contextlib import suppress
 from pathlib import Path
+
+from forersi.config import WorkflowConfig
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 
 __all__ = [
     "OPERATOR_INTENT_FILENAME",
+    "OPERATOR_INTENT_STATE_FILENAME",
     "REFERENCE_LANDMARKS_FILENAME",
     "TARGET_PROFILE_FILENAME",
     "UPSTREAM_ISSUES_FILENAME",
+    "bump_operator_intent_revision",
     "extract_operator_intent_headings",
+    "read_operator_intent_revision",
     "resolve_session_brief_path",
     "split_operator_intent_document",
 ]
 
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
+OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
 TARGET_PROFILE_FILENAME = "target_profile.md"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 UPSTREAM_ISSUES_FILENAME = "upstream_issues.md"
@@ -71,3 +80,39 @@ def split_operator_intent_document(raw_text: str) -> tuple[str, list[tuple[str, 
 
 def _is_operator_intent_entry_heading(line: str) -> bool:
     return bool(_OPERATOR_INTENT_HEADING_RE.match(line.strip()))
+
+
+def read_operator_intent_revision(session_directory: Path) -> int:
+    """Return the persisted monotonic write counter for runtime `record_operator_intent` updates."""
+    state_path = (
+        session_directory.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / OPERATOR_INTENT_STATE_FILENAME
+    )
+    if not state_path.is_file():
+        return 0
+    with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            raw_revision = payload.get("revision")
+            if isinstance(raw_revision, int) and not isinstance(raw_revision, bool):
+                return max(0, raw_revision)
+    return 0
+
+
+def bump_operator_intent_revision(session_directory: Path) -> int:
+    """Increment and persist `<session>/runtime/.operator-intent-revision.json` under a cross-process lock."""
+    state_path = (
+        session_directory.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / OPERATOR_INTENT_STATE_FILENAME
+    )
+    state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = state_path.with_name(f".{OPERATOR_INTENT_STATE_FILENAME}.lock")
+    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+        next_revision = read_operator_intent_revision(session_directory) + 1
+        write_private_text(
+            state_path,
+            json.dumps({"revision": next_revision}, allow_nan=False) + "\n",
+        )
+    return next_revision

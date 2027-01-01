@@ -166,6 +166,8 @@ class Config:
 
 def _normalize_comma_list(entries: Sequence[str]) -> tuple[str, ...]:
     """Split comma-separated CLI list values while preserving existing paths containing commas."""
+    from forersi.utils.paths import safe_expanduser
+
     normalized: list[str] = []
     for entry in entries:
         parts = (

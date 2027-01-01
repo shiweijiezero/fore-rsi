@@ -73,8 +73,10 @@ def verify_workflow_contracts(
                 reference_workflow_specs=reference_workflow_specs,
             )
     finally:
-        if workflow_cls is not None:
-            loader.evict_dynamic_workflow_package(workflow_cls, force=True)
+        if workflow_cls is not None and workflow_cls.__module__.startswith(
+            loader.DYNAMIC_WORKFLOW_PACKAGE_PREFIX
+        ):
+            loader._remove_package_from_sys_modules(workflow_cls.__module__.split(".", 1)[0])
         sys.dont_write_bytecode = prior_no_bytecode
 
 
@@ -621,7 +623,6 @@ def _verify_loaded_workflow(
                     graph,
                     non_coord_tools,
                     prompt_env=prompt_env,
-                    check_orphan_submits=False,
                 )
                 violations.extend(graph_issues)
                 if graph_exits and not any(

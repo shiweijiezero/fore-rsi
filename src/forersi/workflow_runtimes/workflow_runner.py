@@ -2141,6 +2141,8 @@ class WorkflowRunner:
         defer_portable_snapshot: bool = False,
     ) -> None:
         """Atomically write `runtime/workflow.json` with immutable `paused_at` + monotonic `pause_seq`."""
+        from forersi.workflow_runtimes.exploration_pool.task import Task
+
         workflow_config = self.workflow.config
         task_store = getattr(self.workflow, "task", None)
         if isinstance(task_store, Task):

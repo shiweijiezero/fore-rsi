@@ -37,17 +37,13 @@ class CoordinatorRefreshModal(ModalScreen[bool]):
         self.cancel_label = cancel_label
 
     def compose(self) -> ComposeResult:
-        def _bracketed(label: str) -> str:
-            cleaned = label.strip()
-            return (
-                cleaned if (cleaned.startswith("[") and cleaned.endswith("]")) else f"[{cleaned}]"
-            )
-
         with Vertical(id="coord-refresh-dialog"):
             yield Static(self.title_text, id="coord-refresh-title")
             yield Static(self.body_text, id="coord-refresh-body")
             with Horizontal(id="coord-refresh-actions"):
-                yield Button(Text(cancel_text), id="coord-refresh-cancel", compact=True)
+                yield Button(
+                    Text(self.cancel_label.strip()), id="coord-refresh-cancel", compact=True
+                )
                 yield Button(
                     Text(self.confirm_label.strip()), id="coord-refresh-confirm", compact=True
                 )
