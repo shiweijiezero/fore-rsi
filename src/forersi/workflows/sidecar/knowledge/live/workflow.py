@@ -289,6 +289,7 @@ class SidecarKnowledgeLiveWorkflow(
             or self.checkpoint.pending_focuses
             or self.checkpoint.pending_wake_reasons
             or self.has_pending_lead_wakeup()
+            or self.mailbox.peek_pending(f"{self.lead_workgroup_name}/knowledge-1")
         )
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
@@ -474,14 +475,13 @@ class SidecarKnowledgeLiveWorkflow(
             self.checkpoint.pending_wake_reasons = [
                 r for r in self.checkpoint.pending_wake_reasons if r not in consumed_wake_reasons
             ]
-            # Keep wakeup armed if a teammate/Watchdog message arrived in inbox mid-turn.
+            # Keep wakeup armed if a teammate/Watchdog message arrived in mailbox mid-turn.
             if (
                 self.has_pending_lead_wakeup(live_agent)
                 and "team_message_received" not in self.checkpoint.pending_wake_reasons
+                and live_agent.has_pending_inbox()
             ):
-                lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-                if live_agent.inbox or (lead_group is not None and lead_group.saved_inboxes):
-                    self.checkpoint.pending_wake_reasons.append("team_message_received")
+                self.checkpoint.pending_wake_reasons.append("team_message_received")
             if baseline_ready:
                 self.checkpoint.opening_pioneer_done = True
             self.checkpoint.last_seen_settled_count = max(

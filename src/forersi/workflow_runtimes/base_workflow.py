@@ -103,6 +103,13 @@ from forersi.workflow_runtimes.knowledge.skills import (
     session_skills_root,
     snapshot_session_skills,
 )
+from forersi.workflow_runtimes.mailbox import (
+    CONTROL_CHANNEL_SESSION,
+    MessageDelivery,
+    SeatWakeBus,
+    SessionMailbox,
+    canonicalize_logical_seat,
+)
 from forersi.workflow_runtimes.monitoring.activity_log import ActivityRecord, append_activity_record
 from forersi.workflow_runtimes.monitoring.member_snapshot import (
     list_workflow_team_members,
@@ -126,7 +133,6 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool.task import Task, TaskSubmission
     from forersi.workflow_runtimes.handoffs.turn_errors import AgentQuotaExhaustedError
     from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
-    from forersi.workflow_runtimes.state_graph import InboxMessage
     from forersi.workflow_runtimes.subworkflows import SubworkflowResult
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
 
@@ -342,6 +348,7 @@ class BaseWorkflow(ABC):
         )
         self.shared_cache = SharedCache(self.cache_directory)
         self.shared_docs = SharedDocs(self.session_directory)
+        self._local_mailbox = SessionMailbox(self.session_directory)
         self.reference_sessions: tuple[ReferenceSession, ...] = ()
         self.session_skills_root: Path = session_skills_root(self.session_directory)
         self.session_skills: tuple[SnapshottedSkill, ...] = ()
@@ -1239,8 +1246,23 @@ class BaseWorkflow(ABC):
             seen.add(id(root))
         return root
 
+    @property
+    def mailbox(self) -> SessionMailbox:
+        """Return the single-owner SQLite WAL mailbox shared by this team session."""
+        if self._attached_parent() is not None:
+            return self.team_root_workflow()._local_mailbox
+        return self._local_mailbox
+
+    @property
+    def wake_bus(self) -> SeatWakeBus:
+        """Return the per-session `SeatWakeBus` paired with `self.mailbox`."""
+        return self.mailbox.wake_bus
+
     def iter_team_workflows(self) -> tuple[BaseWorkflow, ...]:
-        """Return `(root, *attached_subworkflows)` participating in shared team roster and messaging."""
+        """Return `(root, *attached_sidecars)` participating in shared team roster and messaging.
+
+        Independent non-sidecar subworkflows keep isolated team boundaries and are excluded.
+        """
         root = self.team_root_workflow()
         ordered: list[BaseWorkflow] = [root]
         queue: list[BaseWorkflow] = [root]
@@ -1249,6 +1271,8 @@ class BaseWorkflow(ABC):
             current = queue.pop(0)
             for child in tuple(current.active_subworkflows.values()):
                 if child.shutting_down or child.storage_abandoned or id(child) in seen:
+                    continue
+                if child._attached_parent() is not current:
                     continue
                 seen.add(id(child))
                 ordered.append(child)
@@ -2088,20 +2112,48 @@ class BaseWorkflow(ABC):
         *,
         sender: BaseAgent | str | None = None,
         steer: bool = False,
+        preempt: bool = False,
         coalesce_key: str | None = None,
         recipient: str | None = None,
     ) -> bool:
-        """Queue `message` into `agent`'s inbox by default, or preempt and steer mid-turn when `steer=True`."""
-        from forersi.workflow_runtimes.base_agent import AgentState
+        """Deliver `message` durably via `mailbox.sqlite3` with optional mid-turn steer or hard preempt."""
+        from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+        from forersi.workflow_runtimes.handoffs.turn_errors import TURN_RUNTIME_EXCEPTIONS
+        from forersi.workflow_runtimes.state_graph import format_direct_speaker_note
 
-        cleaned = message.strip()
-        if (
-            steer
-            and cleaned
-            and agent.state == AgentState.RUNNING
-            and await agent.preempt_and_steer(cleaned, sender=sender, queue_if_idle=False)
-        ):
-            return True
+        sender_label = BaseAgent.sender_label(sender)
+        if preempt and agent.state == AgentState.RUNNING:
+            if await agent.preempt_and_steer(
+                message,
+                sender=sender,
+                queue_if_idle=False,
+                preempt_background_wait=True,
+                coalesce_key=coalesce_key,
+                recipient=recipient,
+            ):
+                return True
+        elif steer and agent.state == AgentState.RUNNING:
+            steered_msg = format_direct_speaker_note(sender_label, message)
+            claim_token, _ = self.mailbox.claim_message_immediately(
+                agent.logical_seat_full_name,
+                sender=sender_label,
+                body=message,
+                recipient=recipient or agent.get_full_name(),
+                delivery=MessageDelivery.PREEMPT_STEER,
+                coalesce_key=coalesce_key,
+            )
+            try:
+                async with asyncio.timeout(5.0):
+                    if await agent.send_message(steered_msg, mode="steer", sender=sender):
+                        self.mailbox.ack_messages(claim_token=claim_token)
+                        return True
+            except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
+                logger.warning(
+                    "Could not steer {} immediately; queued notice for next turn: {}",
+                    agent.get_full_name(),
+                    error,
+                )
+            self.mailbox.delete_claimed_messages(claim_token)
         can_queue = (
             agent.state != AgentState.FAILED
             and not agent.agent_runtime.closed
@@ -2113,8 +2165,12 @@ class BaseWorkflow(ABC):
                 sender=sender,
                 coalesce_key=coalesce_key,
                 recipient=recipient,
+                delivery=(
+                    MessageDelivery.PREEMPT_STEER
+                    if (preempt or steer)
+                    else MessageDelivery.NEXT_STEP
+                ),
             )
-            self.save_checkpoint()
             return True
         return False
 
@@ -2228,6 +2284,14 @@ class BaseWorkflow(ABC):
             raise ValueError(
                 "Pass `target='<workgroup>/<agent>'` (or unambiguous `'<agent>'`) when scope='member'."
             )
+
+        def _is_dispatchable_live_member(member: BaseAgent) -> bool:
+            if member.agent_runtime.closed or member.state == AgentState.FAILED:
+                return False
+            return (
+                member.state != AgentState.RETIRED or member in self.agent_scheduler.dormant_agents
+            )
+
         searchable_groups = iter_searchable_groups()
         target_pair: tuple[BaseWorkflow, BaseAgent] | None = None
         saved_target: tuple[BaseWorkflow, Workgroup, str] | None = None
@@ -2238,7 +2302,7 @@ class BaseWorkflow(ABC):
                 if matched_group.workgroup_name != wg_clean:
                     continue
                 found_agent = matched_group.agents.get(ag_clean)
-                if found_agent is not None:
+                if found_agent is not None and _is_dispatchable_live_member(found_agent):
                     target_pair = (owner_wf, found_agent)
                     break
                 if ag_clean in owner_wf.saved_workgroup_member_names(matched_group.workgroup_name):
@@ -2249,7 +2313,7 @@ class BaseWorkflow(ABC):
                 (owner_wf, member)
                 for owner_wf, candidate_group in searchable_groups
                 for member in tuple(candidate_group.agents.values())
-                if member.agent_name == raw_member
+                if member.agent_name == raw_member and _is_dispatchable_live_member(member)
             ]
             if len(matches) > 1:
                 options = [m.get_full_name() for _, m in matches]
@@ -2273,7 +2337,8 @@ class BaseWorkflow(ABC):
             saved_roster: dict[str, tuple[BaseWorkflow, Workgroup, str]] = {}
             for owner_wf, candidate_group in searchable_groups:
                 for member in tuple(candidate_group.agents.values()):
-                    live_roster[member.get_full_name()] = (owner_wf, member)
+                    if _is_dispatchable_live_member(member):
+                        live_roster[member.get_full_name()] = (owner_wf, member)
                 for saved_name in owner_wf.saved_workgroup_member_names(
                     candidate_group.workgroup_name
                 ):
@@ -2303,14 +2368,6 @@ class BaseWorkflow(ABC):
                 raise ValueError("The user-facing entry pane does not accept peer team messages.")
             effective_urgent = bool(urgent) and is_orchestration_or_oversight(sender)
             resolved_audience = target_agent.get_full_name()
-            logical_audience = target_agent.logical_seat_full_name
-            channel_path = await asyncio.to_thread(
-                root_wf.shared_docs.append_message,
-                sender=sender_id,
-                scope="member",
-                audience=logical_audience,
-                message=clean_msg,
-            )
             coord_coalesce_key = (
                 coordinator_message_coalesce_key() if target_is_resident_coordinator else None
             )
@@ -2322,12 +2379,21 @@ class BaseWorkflow(ABC):
                         clean_msg,
                         sender=sender,
                         queue_if_idle=False,
+                        preempt_background_wait=True,
                     )
                 )
                 if not steered:
                     emit_resident_coordinator_escalation(
                         target_wf,
                         coalesce_key=coord_coalesce_key or f"team_message:{sender_id}",
+                    )
+                    await asyncio.to_thread(
+                        root_wf.mailbox.enqueue_message,
+                        target_agent.logical_seat_full_name,
+                        sender=sender_id,
+                        body=clean_msg,
+                        recipient=resolved_audience,
+                        audit_only=True,
                     )
                 delivered_to.append(resolved_audience)
                 target_wf.notify_team_message_received(
@@ -2340,6 +2406,7 @@ class BaseWorkflow(ABC):
                 clean_msg,
                 sender=sender,
                 steer=effective_urgent,
+                preempt=effective_urgent,
                 coalesce_key=None,
                 recipient=resolved_audience,
             ):
@@ -2353,7 +2420,7 @@ class BaseWorkflow(ABC):
                 "scope": scope,
                 "audience": resolved_audience,
                 "delivered_to": delivered_to,
-                "channel_path": str(channel_path),
+                "channel_path": str(root_wf.mailbox.db_path),
             }
 
         if saved_target is not None:
@@ -2373,35 +2440,33 @@ class BaseWorkflow(ABC):
             if resolved_audience == sender_id:
                 raise ValueError("Cannot send a direct message to yourself.")
             effective_urgent_saved = bool(urgent) and is_orchestration_or_oversight(sender)
-            from forersi.agent_runtimes.usage.transcript_heritage import (
-                resolve_logical_seat_identity,
-            )
-
-            _, logical_saved_audience, _ = resolve_logical_seat_identity(
-                saved_workgroup.workgroup_name,
-                saved_name,
-            )
-            channel_path = await asyncio.to_thread(
-                root_wf.shared_docs.append_message,
-                sender=sender_id,
-                scope="member",
-                audience=logical_saved_audience,
-                message=clean_msg,
-            )
             saved_coord_key = coordinator_message_coalesce_key() if is_saved_coordinator else None
             if is_saved_coordinator:
                 emit_resident_coordinator_escalation(
                     saved_wf,
                     coalesce_key=saved_coord_key or f"team_message:{sender_id}",
                 )
+                await asyncio.to_thread(
+                    root_wf.mailbox.enqueue_message,
+                    canonicalize_logical_seat(resolved_audience),
+                    sender=sender_id,
+                    body=clean_msg,
+                    recipient=resolved_audience,
+                    audit_only=True,
+                )
             else:
-                saved_notice: InboxMessage = {
-                    "sender": sender_id,
-                    "message": clean_msg,
-                    "recipient": resolved_audience,
-                }
-                saved_workgroup.stash_saved_inbox(saved_name, [saved_notice])
-                await saved_wf.save_checkpoint_async()
+                await asyncio.to_thread(
+                    root_wf.mailbox.enqueue_message,
+                    canonicalize_logical_seat(resolved_audience),
+                    sender=sender_id,
+                    body=clean_msg,
+                    recipient=resolved_audience,
+                    delivery=(
+                        MessageDelivery.PREEMPT_STEER
+                        if effective_urgent_saved
+                        else MessageDelivery.NEXT_STEP
+                    ),
+                )
             delivered_to.append(resolved_audience)
             saved_wf.notify_team_message_received(
                 direct=True,
@@ -2412,7 +2477,7 @@ class BaseWorkflow(ABC):
                 "scope": scope,
                 "audience": resolved_audience,
                 "delivered_to": delivered_to,
-                "channel_path": str(channel_path),
+                "channel_path": str(root_wf.mailbox.db_path),
             }
 
         # Buffer direct messages addressed to `knowledge/knowledge-1` even before `#0` settles and
@@ -2430,13 +2495,6 @@ class BaseWorkflow(ABC):
             if callable(enqueue_fn) and kb_enabled:
                 resolved_audience = "knowledge/knowledge-1"
                 effective_urgent_kb = bool(urgent) and is_orchestration_or_oversight(sender)
-                channel_path = await asyncio.to_thread(
-                    root_wf.shared_docs.append_message,
-                    sender=sender_id,
-                    scope="member",
-                    audience=resolved_audience,
-                    message=clean_msg,
-                )
                 enqueued = enqueue_fn(clean_msg, urgent=effective_urgent_kb, sender=sender_id)
                 if inspect.isawaitable(enqueued):
                     await enqueued
@@ -2445,7 +2503,44 @@ class BaseWorkflow(ABC):
                     "scope": scope,
                     "audience": resolved_audience,
                     "delivered_to": delivered_to,
-                    "channel_path": str(channel_path),
+                    "channel_path": str(root_wf.mailbox.db_path),
+                }
+
+        # Dual-layer inner session routing: when an inner Experimenter/Explorer messages
+        # `watchdogs/watchdog-1` while supervised by an outer RSI session, deliver cleanly into
+        # the outer session's `mailbox.sqlite3` instead of raising `ToolError`.
+        if norm_member in ("watchdogs/watchdog-1", "watchdogs/watchdog", "watchdog-1", "watchdog"):
+            from forersi.workflow_runtimes.monitoring.budget_pacing import (
+                read_parent_outer_session_dir,
+            )
+
+            outer_dir = read_parent_outer_session_dir(root_wf.session_directory)
+            if outer_dir is not None and outer_dir.is_dir():
+                resolved_audience = "watchdogs/watchdog-1"
+                effective_urgent_wd = bool(urgent) and is_orchestration_or_oversight(sender)
+                outer_mb = SessionMailbox(outer_dir)
+                try:
+                    await asyncio.to_thread(
+                        outer_mb.enqueue_message,
+                        resolved_audience,
+                        sender=f"{root_wf.session_directory.name}/{sender_id}",
+                        body=clean_msg,
+                        recipient=resolved_audience,
+                        delivery=(
+                            MessageDelivery.PREEMPT_STEER
+                            if effective_urgent_wd
+                            else MessageDelivery.NEXT_STEP
+                        ),
+                    )
+                    channel_db = str(outer_mb.db_path)
+                finally:
+                    outer_mb.close()
+                delivered_to.append(resolved_audience)
+                return {
+                    "scope": scope,
+                    "audience": resolved_audience,
+                    "delivered_to": delivered_to,
+                    "channel_path": channel_db,
                 }
 
         known_members = [

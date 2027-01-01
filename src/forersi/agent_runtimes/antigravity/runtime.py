@@ -1455,6 +1455,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 if steering:
                     preempt_esc = self.next_steer_is_preempt()
                     if preempt_esc:
+                        self.coalesce_steers_for_preempt()
                         self.tui_preempt_cancelled = True
                     raw_message = claim("steer")
 
@@ -1512,10 +1513,10 @@ class AntigravityAgentRuntime(AgentRuntime):
             if steering:
                 async with self.changed:
                     self.accept_prompt()
-                    # Keep `tui_preempt_cancelled` armed until the steered prompt's `PreInvocation`
-                    # or matching `Stop(USER_CANCELED)` arrives so a late Esc cancellation never
-                    # latches a false USER_CANCELED failure.
-                    self.awaiting_turn_start = self.workflow_turn_active and not self.active_turn
+                    # Keep `awaiting_turn_start` armed whenever the workflow turn is still active
+                    # (including while `active_turn` is transitioning from the preempted turn) so a
+                    # subsequent prompt cannot race before `PreInvocation` confirms the steered turn.
+                    self.awaiting_turn_start = self.workflow_turn_active
                     if self.awaiting_turn_start:
                         self.awaiting_start_deadline = (
                             time.monotonic() + self.START_ACK_TIMEOUT_SECONDS

@@ -568,6 +568,8 @@ class CodexAppServer:
                     raise CodexAppServerError(
                         "Codex turn/interrupt did not settle within 5s before steered turn start."
                     ) from error
+            async with self.settled:
+                self.turn_failure = None
             response = await self.request(
                 "turn/start",
                 {

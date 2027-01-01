@@ -899,6 +899,18 @@ def read_inner_previous_workflow_dir(inner_dir: Path) -> Path | None:
     return None
 
 
+def _is_inner_session_host_alive(rec: Mapping[str, object] | None) -> bool:
+    """Return `True` if `rec` indicates a live RUNNING host process (not just stale state text)."""
+    if not isinstance(rec, Mapping):
+        return False
+    state = str(rec.get("state") or "").strip().lower()
+    if state != WorkflowState.RUNNING.value:
+        return False
+    return bool(
+        WorkflowRunner.has_valid_process_identity(rec.get("pid"), rec.get("process_created_at"))
+    )
+
+
 async def pause_inner_session(
     inner_dir: Path,
     *,
@@ -909,9 +921,8 @@ async def pause_inner_session(
     """Request cooperative clean-boundary pause over `herdr.sock` without killing experiments."""
     _ = clear_request_on_timeout
     from forersi.utils.terminal import send_forersi_command
-
     rec = WorkflowRunner.read_workflow_session(inner_dir)
-    if not rec or str(rec.get("state") or "").strip().lower() != WorkflowState.RUNNING.value:
+    if not _is_inner_session_host_alive(rec):
         return True
     cmd = "silent_pause" if silent else "pause"
     await send_forersi_command(inner_dir.name, cmd, session_dir=inner_dir)
@@ -919,10 +930,7 @@ async def pause_inner_session(
     next_resend_at = monotonic() + 1.5
     while monotonic() < deadline:
         cur = WorkflowRunner.read_workflow_session(inner_dir)
-        if (
-            cur is None
-            or str(cur.get("state") or "").strip().lower() != WorkflowState.RUNNING.value
-        ):
+        if not _is_inner_session_host_alive(cur):
             return True
         now = monotonic()
         if not cur.get("stopping_mode") and now >= next_resend_at:
@@ -1085,11 +1093,23 @@ async def reload_inner_session_with_workflow(
         await asyncio.to_thread(write_rec, "active", elapsed_seconds=initial_elapsed)
         return True, ""
     if not await pause_inner_session(inner_dir):
-        return (
-            False,
-            "Timed out waiting for inner session to pause at clean step boundary "
-            "(check inner session status before retrying).",
-        )
+        # Guard against race where inner paused right at the deadline and transitioned to STOPPED cleanly.
+        post_timeout_rec = await asyncio.to_thread(WorkflowRunner.read_workflow_session, inner_dir)
+        if _is_inner_session_host_alive(post_timeout_rec):
+            return (
+                False,
+                "Timed out waiting for inner session to pause at clean step boundary "
+                "(check inner session status before retrying).",
+            )
+    # Clear stale routine (`PEER`) inbox chatter from the prior workflow version while preserving
+    # `OVERSIGHT`/`WATCHDOG`/`OPERATOR` directives across the version switch.
+    from forersi.workflow_runtimes.mailbox import MessagePriority, SessionMailbox
+
+    inner_mb = SessionMailbox(inner_dir)
+    try:
+        await asyncio.to_thread(inner_mb.clear_pending, None, max_priority=MessagePriority.PEER)
+    finally:
+        inner_mb.close()
     # Read fresh post-pause elapsed telemetry after the inner host has flushed its final clock/usage.
     elapsed = await read_elapsed_seconds()
     with suppress(OSError):
@@ -1118,6 +1138,11 @@ async def reload_inner_session_with_workflow(
     if ok:
         await asyncio.to_thread(write_rec, "active", elapsed_seconds=elapsed)
         return True, ""
+    # Ensure no late-starting orphan from the failed candidate launch stays alive before rollback.
+    if _is_inner_session_host_alive(
+        await asyncio.to_thread(WorkflowRunner.read_workflow_session, inner_dir)
+    ):
+        await pause_inner_session(inner_dir, timeout_seconds=15.0)
     rb_ok = False
     rb_err = "No previous workflow directory available for rollback."
     if prev and prev.is_dir():

@@ -134,7 +134,9 @@ class AttachedCheckerSidecar:
         urgent: bool = False,
         sender: str = "watchdogs/watchdog-1",
     ) -> bool:
-        """Deliver a Watchdog note immediately if running, or buffer until `sidecar-checker` starts."""
+        """Deliver a Watchdog note immediately if running, or persist to `mailbox.sqlite3` until start."""
+        from forersi.workflow_runtimes.mailbox import MessageDelivery
+
         cleaned = message.strip()
         if not cleaned:
             return False
@@ -147,17 +149,17 @@ class AttachedCheckerSidecar:
                 sender=sender,
             )
             return True
-        for idx, (existing_msg, existing_urgent, existing_sender) in enumerate(
-            self._pending_watchdog_notes
-        ):
-            if existing_msg == cleaned and existing_sender == sender:
-                if urgent and not existing_urgent:
-                    self._pending_watchdog_notes[idx] = (cleaned, True, sender)
-                return True
-        self._pending_watchdog_notes.append((cleaned, urgent, sender))
+        self.parent.mailbox.enqueue_message(
+            "checkers/checker-1",
+            sender=sender,
+            body=cleaned,
+            recipient="checkers/checker-1",
+            delivery=(MessageDelivery.PREEMPT_STEER if urgent else MessageDelivery.NEXT_STEP),
+        )
         return True
 
     async def _flush_pending_watchdog_notes(self, sub_wf: SidecarCheckerWorkflow) -> None:
+        """Migrate any legacy buffered notes; durable notes already reside in `mailbox.sqlite3`."""
         if not self._pending_watchdog_notes:
             return
         queued = list(self._pending_watchdog_notes)
@@ -657,6 +659,7 @@ class AttachedCheckerSidecar:
                     verdict.message,
                     sender=checker_name,
                     steer=verdict.urgent,
+                    preempt=verdict.urgent,
                 )
             return False
         if verdict.action == "retire_node":
@@ -668,6 +671,7 @@ class AttachedCheckerSidecar:
                         f"Spot-check flagged critical defect on #0: {verdict.reason}",
                         sender=checker_name,
                         steer=True,
+                        preempt=True,
                     )
                 return False
             retire_fn = getattr(self.parent, "retire_active_node", None)
@@ -720,14 +724,61 @@ class AttachedCheckerSidecar:
                         f"Node #{exploration_id} was retired by independent Checker spot-check: "
                         f"{verdict.reason}. Move on to a fresh direction."
                     )
-                    target_agent = self._resolve_active_explorer_for_node(exploration_id)
-                    if target_agent is not None and not target_agent.agent_runtime.closed:
-                        await self.parent.deliver_agent_notice(
-                            target_agent,
-                            notice,
-                            sender=checker_name,
-                            steer=True,
-                        )
+                    explorers = getattr(self.parent, "explorers", None)
+                    matched_slots = [
+                        slot
+                        for slot in tuple(getattr(explorers, "slots", ()) or ())
+                        if getattr(slot, "active_item_id", None) == exploration_id
+                    ]
+                    if matched_slots and explorers is not None:
+                        for slot in matched_slots:
+                            slot_agent = getattr(slot, "agent", None)
+                            mid_turn = (
+                                slot_agent is not None
+                                and not slot_agent.agent_runtime.closed
+                                and (
+                                    slot_agent.state == AgentState.RUNNING
+                                    or slot_agent.foreground_turn_lock.locked()
+                                    or bool(getattr(slot_agent.agent_runtime, "turn_active", False))
+                                )
+                            )
+                            if mid_turn:
+                                await self.parent.deliver_agent_notice(
+                                    slot_agent,
+                                    notice,
+                                    sender=checker_name,
+                                    steer=True,
+                                    preempt=True,
+                                )
+                            else:
+                                lock_fn = getattr(explorers, "_slot_lock", None)
+                                release_fn = getattr(
+                                    explorers, "_release_slot_if_active_item_settled", None
+                                )
+                                if callable(lock_fn) and callable(release_fn):
+                                    async with lock_fn(slot.slot_index):
+                                        release_fn(slot, default_feedback=notice)
+                                elif callable(release_fn):
+                                    release_fn(slot, default_feedback=notice)
+                                if slot_agent is not None and not slot_agent.agent_runtime.closed:
+                                    await self.parent.deliver_agent_notice(
+                                        slot_agent,
+                                        notice,
+                                        sender=checker_name,
+                                        steer=False,
+                                    )
+                        if callable(wake_fn := getattr(explorers, "wake_all", None)):
+                            wake_fn()
+                    else:
+                        target_agent = self._resolve_active_explorer_for_node(exploration_id)
+                        if target_agent is not None and not target_agent.agent_runtime.closed:
+                            await self.parent.deliver_agent_notice(
+                                target_agent,
+                                notice,
+                                sender=checker_name,
+                                steer=True,
+                                preempt=True,
+                            )
                     self.parent.notify_knowledge_curation_progress()
                     self.parent.request_report_refresh()
             return retired

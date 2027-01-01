@@ -1364,21 +1364,30 @@ async def delegate_subagent(
 
     try:
         async with caller.acquire_subagent_slot():
-            result = await runtime_class.run_ephemeral_subagent_with_failover(
-                executable,
-                prompt=prompt,
-                cwd=cwd,
-                model=clean_model,
-                effort=effective_effort,
-                timeout_seconds=float(timeout_seconds),
-                extra_directories=accessible_dirs,
-                skill_directories=caller.mounted_skill_directories(),
-                max_cost_usd=ephemeral_max_cost_usd,
-                auto_compact_tokens=caller.agent_runtime.agent_config.auto_compact_tokens,
-                context_scope_root=scope_root,
-                read_only=not caller.writable,
-                session_dir=session_root,
+            subagent_task = asyncio.create_task(
+                runtime_class.run_ephemeral_subagent_with_failover(
+                    executable,
+                    prompt=prompt,
+                    cwd=cwd,
+                    model=clean_model,
+                    effort=effective_effort,
+                    timeout_seconds=float(timeout_seconds),
+                    extra_directories=accessible_dirs,
+                    skill_directories=caller.mounted_skill_directories(),
+                    max_cost_usd=ephemeral_max_cost_usd,
+                    auto_compact_tokens=caller.agent_runtime.agent_config.auto_compact_tokens,
+                    context_scope_root=scope_root,
+                    read_only=not caller.writable,
+                    session_dir=session_root,
+                )
             )
+            caller.register_subagent_task(subagent_task)
+            try:
+                result = await subagent_task
+            except asyncio.CancelledError as cancelled_error:
+                raise ToolError(
+                    "Ephemeral subagent was cancelled because the parent agent turn was preempted or aborted."
+                ) from cancelled_error
     except ToolError as error:
         if isinstance(error, EphemeralSubagentError) and error.partial_result is not None:
             record_ephemeral_subagent_usage(caller, error.partial_result)

@@ -35,6 +35,11 @@ from pydantic_core import PydanticUndefined
 
 from forersi.agent_runtimes import AgentTool
 from forersi.agent_runtimes.base_runtime import InboxMessage as RuntimeInboxMessage
+from forersi.workflow_runtimes.knowledge.shared_docs import SharedVisibilityScope
+from forersi.workflow_runtimes.mailbox import (
+    MessagePriority,
+    classify_message_priority,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -262,9 +267,13 @@ def discover_workflow_state_graphs(
 class InboxMessage(RuntimeInboxMessage):
     """Workflow notice queued for native delivery on an agent's next turn."""
 
-    coalesce_key: NotRequired[str]
+    coalesce_key: NotRequired[str | None]
     recipient: NotRequired[str]
     urgent: NotRequired[bool]
+    priority: NotRequired[int]
+    delivery: NotRequired[str]
+    claim_token: NotRequired[str | None]
+    message_id: NotRequired[int]
 
 
 @dataclass(frozen=True)
@@ -356,10 +365,15 @@ def coalesce_inbox_messages(
     if len(coalesced) <= max_messages:
         return coalesced
 
-    # Preserve tiered priority on cap: tier 2 (Watchdog) > tier 1 (other oversight/operator) >
-    # tier 0 (routine workflow/system/peer notices), keeping newest messages per tier in order.
+    # Preserve explicit tiered priority on cap: OPERATOR > WATCHDOG > OVERSIGHT > PEER,
+    # keeping newest messages per tier in chronological order.
     kept_indices: list[int] = []
-    for tier in (2, 1, 0):
+    for tier in (
+        int(MessagePriority.OPERATOR),
+        int(MessagePriority.WATCHDOG),
+        int(MessagePriority.OVERSIGHT),
+        int(MessagePriority.PEER),
+    ):
         remaining_slots = max_messages - len(kept_indices)
         if remaining_slots <= 0:
             break
@@ -372,9 +386,9 @@ def coalesce_inbox_messages(
     return [coalesced[idx] for idx in kept_indices]
 
 
-_DIRECT_SYSTEM_SENDERS = frozenset({"", "workflow", "operator", "system", "host"})
+_DIRECT_SYSTEM_SENDERS = frozenset({"", "workflow", "system", "host"})
 _WATCHDOG_ROLE_PREFIXES = ("watchdog", "auditor")
-_OTHER_OVERSIGHT_ROLE_PREFIXES = ("coordinator", "supervisor", "checker")
+_OTHER_OVERSIGHT_ROLE_PREFIXES = ("coordinator", "supervisor", "checker", "maintainer")
 _DIRECT_OVERSIGHT_ROLE_PREFIXES = (*_WATCHDOG_ROLE_PREFIXES, *_OTHER_OVERSIGHT_ROLE_PREFIXES)
 _MACHINE_SHELL_PREFIX_RE = re.compile(
     r"^(?:"
@@ -387,32 +401,65 @@ _MACHINE_SHELL_PREFIX_RE = re.compile(
 
 
 def inbox_message_priority(entry: InboxMessage) -> int:
-    """Classify inbox priority tier (`2`: Watchdog, `1`: other oversight/operator, `0`: routine)."""
-    raw = str(entry.get("sender") or "").strip().lower()
+    """Classify explicit inbox priority (`OPERATOR=40 > WATCHDOG=30 > OVERSIGHT=20 > PEER=10`)."""
+    raw_explicit = entry.get("priority")
+    if isinstance(raw_explicit, int) and raw_explicit in (
+        int(MessagePriority.PEER),
+        int(MessagePriority.OVERSIGHT),
+        int(MessagePriority.WATCHDOG),
+        int(MessagePriority.OPERATOR),
+    ):
+        return raw_explicit
+    return int(
+        classify_message_priority(
+            str(entry.get("sender") or ""),
+            coalesce_key=str(entry.get("coalesce_key") or "").strip() or None,
+        )
+    )
+
+
+def _human_sender_label(sender: str) -> str:
+    """Return a clean human speaker label (`Operator`, `Watchdog`, `Coordinator`, or short seat name)."""
+    raw = (sender or "").strip()
+    low = raw.lower()
     short = raw.rsplit("/", 1)[-1].strip()
-    key = str(entry.get("coalesce_key") or "").strip().lower()
+    short_low = short.lower()
+    if short_low in _DIRECT_SYSTEM_SENDERS:
+        return ""
     if (
-        key.startswith("watchdog")
-        or raw.startswith("sidecar-watchdog")
-        or any(short == p or short.startswith(f"{p}-") for p in _WATCHDOG_ROLE_PREFIXES)
+        short_low in ("operator", "user", "human")
+        or low.startswith(("operator", "user note"))
+        or "operator intent" in low
     ):
-        return 2
+        return "Operator"
+    if low.startswith("sidecar-watchdog") or any(
+        short_low == p or short_low.startswith(f"{p}-") for p in _WATCHDOG_ROLE_PREFIXES
+    ):
+        return "Watchdog"
+    if short_low == "coordinator" or short_low.startswith("coordinator-"):
+        return "Coordinator"
+    if short_low == "supervisor" or short_low.startswith("supervisor-"):
+        return "Supervisor"
     if (
-        short == "operator"
-        or raw.startswith("sidecar-checker")
-        or any(short == p or short.startswith(f"{p}-") for p in _OTHER_OVERSIGHT_ROLE_PREFIXES)
+        low.startswith("sidecar-checker")
+        or short_low == "checker"
+        or short_low.startswith("checker-")
     ):
-        return 1
-    return 0
+        return "Checker"
+    if short_low == "maintainer" or short_low.startswith("maintainer-"):
+        return "Maintainer"
+    return short
 
 
 def is_direct_oversight_sender(sender: str) -> bool:
-    """Return `True` when `sender` should omit speaker prefixes in rendered direct-speech notes."""
+    """Return `True` when `sender` is an operator, oversight, or system authority."""
     raw = sender.strip().lower()
     short = raw.rsplit("/", 1)[-1].strip()
-    if short in _DIRECT_SYSTEM_SENDERS:
+    if short in _DIRECT_SYSTEM_SENDERS or short in ("operator", "user", "human"):
         return True
-    if raw.startswith(("sidecar-watchdog", "sidecar-checker")):
+    if raw.startswith(("operator", "user note", "sidecar-watchdog", "sidecar-checker")):
+        return True
+    if "operator intent" in raw:
         return True
     return any(
         short == prefix or short.startswith(f"{prefix}-")
@@ -427,8 +474,9 @@ def strip_self_speaker_prefix(sender: str, message: str) -> str:
         return ""
     raw_sender = sender.strip()
     short_name = raw_sender.rsplit("/", 1)[-1].strip()
+    human_label = _human_sender_label(raw_sender)
     candidates = sorted(
-        {cand for cand in (raw_sender, short_name) if cand},
+        {cand for cand in (raw_sender, short_name, human_label) if cand},
         key=len,
         reverse=True,
     )
@@ -460,19 +508,27 @@ def format_direct_speaker_note(
     sender: str,
     message: str,
     *,
-    multi_speaker: bool = False,
+    multi_speaker: bool = True,
 ) -> str:
-    """Render `message` as natural direct human speech without machine shells or path prefixes."""
+    """Render `message` as natural direct human speech with clear sender attribution.
+
+    - In inbox rendering (`multi_speaker=True`, the default), every non-system speaker (peers,
+      Watchdog, Coordinator, Operator, Checker, Supervisor) is attributed clearly so single-peer
+      and mixed peer+Watchdog batches never erase sender identity.
+    - In direct single-turn oversight preemption (`multi_speaker=False`), oversight authorities
+      speak directly without a mechanical prefix while peers still keep their short seat label.
+    """
     cleaned = strip_self_speaker_prefix(sender, message)
     if not cleaned:
         return ""
-    raw_sender = sender.strip()
-    short_name = raw_sender.rsplit("/", 1)[-1].strip()
-    if not multi_speaker or is_direct_oversight_sender(raw_sender) or not short_name:
+    if not multi_speaker and is_direct_oversight_sender(sender):
         return cleaned
-    if re.match(rf"(?i)^{re.escape(short_name)}\s*[:：]", cleaned):
+    label = _human_sender_label(sender)
+    if not label:
         return cleaned
-    return f"{short_name}: {cleaned}"
+    if re.match(rf"(?i)^{re.escape(label)}\s*[:：]", cleaned):
+        return cleaned
+    return f"{label}: {cleaned}"
 
 
 def format_bounded_inbox_notes(
@@ -480,12 +536,11 @@ def format_bounded_inbox_notes(
     *,
     max_bytes: int,
 ) -> str:
-    """Render `pending` inbox messages as direct human notes within `max_bytes`, preserving Watchdog first."""
+    """Render `pending` inbox messages as attributed human notes within `max_bytes`."""
     public_entries = [
         (
             str(entry["sender"]).strip() or "workflow",
             str(entry["message"]).strip(),
-            is_direct_oversight_sender(str(entry.get("sender") or "")),
             inbox_message_priority(entry),
         )
         for entry in pending
@@ -494,20 +549,10 @@ def format_bounded_inbox_notes(
     if not public_entries:
         return ""
 
-    def render_entries(items: Sequence[tuple[str, str, bool, int]]) -> str:
+    def render_entries(items: Sequence[tuple[str, str, int]]) -> str:
         rows: list[str] = []
-        distinct_peers = {
-            sender.rsplit("/", 1)[-1].strip().lower()
-            for sender, _, omit_prefix, _ in items
-            if sender.strip() and not omit_prefix
-        }
-        multi_speaker = len(distinct_peers) > 1
-        for sender, msg, _, _ in items:
-            formatted = format_direct_speaker_note(
-                sender,
-                msg,
-                multi_speaker=multi_speaker,
-            )
+        for sender, msg, _ in items:
+            formatted = format_direct_speaker_note(sender, msg)
             if formatted:
                 rows.append(formatted)
         return "\n\n".join(rows)
@@ -516,8 +561,7 @@ def format_bounded_inbox_notes(
     if len(full_text.encode("utf-8")) <= max_bytes:
         return full_text
 
-    # Independent high-priority channel: pack Watchdog (tier 2) first, then other oversight/operator
-    # (tier 1), then routine workflow/system/peer notes (tier 0), preserving chronological order.
+    # Pack OPERATOR > WATCHDOG > OVERSIGHT > PEER first, preserving chronological order.
     def render_with_omission(indices: Sequence[int]) -> str:
         body = render_entries([public_entries[i] for i in indices])
         omitted_n = len(public_entries) - len(indices)
@@ -527,8 +571,13 @@ def format_bounded_inbox_notes(
         return body
 
     kept_indices: list[int] = []
-    for tier in (2, 1, 0):
-        tier_indices = [idx for idx, (_, _, _, prio) in enumerate(public_entries) if prio == tier]
+    for tier in (
+        int(MessagePriority.OPERATOR),
+        int(MessagePriority.WATCHDOG),
+        int(MessagePriority.OVERSIGHT),
+        int(MessagePriority.PEER),
+    ):
+        tier_indices = [idx for idx, (_, _, prio) in enumerate(public_entries) if prio == tier]
         for idx in reversed(tier_indices):
             trial = sorted([idx, *kept_indices])
             if len(render_with_omission(trial).encode("utf-8")) <= max_bytes:
@@ -537,9 +586,9 @@ def format_bounded_inbox_notes(
     if kept_indices:
         return render_with_omission(kept_indices)
 
-    highest_tier = max(prio for _, _, _, prio in public_entries)
-    priority_entry = next(entry for entry in reversed(public_entries) if entry[3] == highest_tier)
-    newest_sender, newest_msg, newest_omit, newest_prio = priority_entry
+    highest_tier = max(prio for _, _, prio in public_entries)
+    priority_entry = next(entry for entry in reversed(public_entries) if entry[2] == highest_tier)
+    newest_sender, newest_msg, newest_prio = priority_entry
     omitted_others = max(0, len(public_entries) - 1)
     omitted_prefix = (
         f"(+{omitted_others} earlier inbox message(s) omitted)\n\n" if omitted_others > 0 else ""
@@ -547,9 +596,7 @@ def format_bounded_inbox_notes(
 
     def render_clipped(prefix_len: int) -> str:
         clipped_msg = newest_msg[:prefix_len].rstrip() + "..."
-        return omitted_prefix + render_entries(
-            [(newest_sender, clipped_msg, newest_omit, newest_prio)]
-        )
+        return omitted_prefix + render_entries([(newest_sender, clipped_msg, newest_prio)])
 
     lo, hi = 0, len(newest_msg)
     best = render_clipped(0)

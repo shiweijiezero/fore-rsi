@@ -42,6 +42,10 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     is_conversation_local_turn_fault,
     isolate_local_worker_fault,
 )
+from forersi.workflow_runtimes.mailbox import (
+    CONTROL_CHANNEL_WATCHDOG_INNER,
+    SessionMailbox,
+)
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     SessionSnapshot,
     capture_session_snapshot,
@@ -51,7 +55,10 @@ from forersi.workflow_runtimes.monitoring.session_snapshot import (
 )
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.standards import resolve_principle_paths
-from forersi.workflow_runtimes.state_graph import format_direct_speaker_note
+from forersi.workflow_runtimes.state_graph import (
+    format_direct_speaker_note,
+    strip_self_speaker_prefix,
+)
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -664,7 +671,7 @@ async def _apply_watchdog_decision(
 
     # 1. Direct natural human messages to any seat (independent high-priority Watchdog channel).
     for idx, msg_entry in enumerate(decision.messages, start=1):
-        plain_text = format_direct_speaker_note(watchdog.get_full_name(), msg_entry.message)
+        plain_text = strip_self_speaker_prefix(watchdog.get_full_name(), msg_entry.message)
         delivered = await _deliver_watchdog_message(
             workflow,
             target=msg_entry.target,
@@ -925,7 +932,7 @@ async def _deliver_watchdog_message_on_workflow(
     coalesce_key: str,
 ) -> bool:
     """Deliver a shell-free Watchdog message onto `parent` (live, dormant, or unstarted sidecar)."""
-    plain_text = format_direct_speaker_note(sender, message)
+    plain_text = strip_self_speaker_prefix(sender, message)
     if not plain_text:
         return False
     short = target.rsplit("/", 1)[-1].strip().lower()
@@ -1101,25 +1108,47 @@ def _target_belongs_to_inner_session(inner_dir: Path, target: str) -> bool:
 
 
 def _enqueue_cross_process_watchdog_action(inner_dir: Path, payload: dict[str, object]) -> None:
-    """Atomically append one structured Watchdog action row to `<inner>/runtime/workflow/watchdog_inbox.jsonl`."""
-    inbox_path = (
-        inner_dir
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / _WATCHDOG_INBOX_FILENAME
-    )
-    inbox_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    """Atomically enqueue one structured Watchdog action into `<inner>/runtime/mailbox.sqlite3`."""
     row = {"timestamp_utc": datetime.now(UTC).isoformat(), **payload}
-    encoded = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
-    fd = os.open(inbox_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    kind = str(payload.get("action") or "message").strip().lower() or "message"
+    sender = str(payload.get("sender") or "watchdogs/watchdog-1").strip()
+    mb = SessionMailbox(inner_dir)
     try:
-        os.write(fd, encoded)
+        mb.enqueue_command(
+            CONTROL_CHANNEL_WATCHDOG_INNER,
+            kind,
+            source=sender,
+            payload=row,
+        )
     finally:
-        os.close(fd)
+        mb.close()
 
 
 async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
-    """Atomically claim and execute messages, kicks, pool repairs, restores, and quotas from outer `Watchdog`."""
+    """Atomically claim and execute outer `Watchdog` actions from `mailbox.sqlite3` (plus legacy JSONL)."""
+    total_delivered = 0
+    # 1. Drain unified SQLite WAL `control_commands` channel in strict FIFO order.
+    claim_token, commands = parent.mailbox.claim_commands(
+        CONTROL_CHANNEL_WATCHDOG_INNER,
+        limit=64,
+    )
+    if commands:
+        processed_ids: list[int] = []
+        try:
+            for idx, cmd in enumerate(commands, start=1):
+                if await _execute_cross_process_watchdog_action(parent, cmd.payload, idx=idx):
+                    total_delivered += 1
+                processed_ids.append(cmd.command_id)
+        except BaseException:
+            if processed_ids:
+                parent.mailbox.ack_commands(command_ids=processed_ids)
+            unprocessed_ids = [c.command_id for c in commands if c.command_id not in processed_ids]
+            if unprocessed_ids:
+                parent.mailbox.nack_commands(command_ids=unprocessed_ids)
+            raise
+        parent.mailbox.ack_commands(claim_token=claim_token)
+
+    # 2. Backward-compatibility fallback for any legacy `watchdog_inbox.jsonl` written pre-upgrade.
     inbox_path = (
         parent.session_directory
         / WorkflowConfig.RUNTIME_DIR_NAME
@@ -1129,7 +1158,6 @@ async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
     processing_prefix = f"{_WATCHDOG_INBOX_FILENAME}.processing."
     candidate_files: list[Path] = []
 
-    # Recover orphaned `.processing.<pid>.<ns>` files left behind by crashed processes.
     if inbox_path.parent.is_dir():
         now_s = time.time()
         with suppress(OSError):
@@ -1170,10 +1198,6 @@ async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
         except OSError as exc:
             logger.warning("Failed to claim cross-process watchdog inbox {}: {}", inbox_path, exc)
 
-    if not candidate_files:
-        return 0
-
-    total_delivered = 0
     for processing_path in candidate_files:
         total_delivered += await _drain_claimed_watchdog_inbox_file(
             parent,

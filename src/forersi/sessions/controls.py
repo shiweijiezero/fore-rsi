@@ -229,14 +229,34 @@ async def terminate_root_session(
 
 
 async def request_coordinator_rotation(session_directory: Path, agent_name: str) -> bool:
-    """Request an in-place Coordinator conversation refresh over `herdr.sock`."""
+    """Request an in-place Coordinator conversation refresh over `herdr.sock` (falling back to mailbox)."""
     term_session = active_terminal_session_name(session_directory.name)
-    return await send_forersi_command(
+    if await send_forersi_command(
         term_session,
         "rotate_coordinator",
         target=agent_name,
         session_dir=session_directory,
-    )
+    ):
+        return True
+    write_coordinator_rotate_request(session_directory, agent_name)
+    return True
+
+
+def write_coordinator_rotate_request(session_directory: Path, agent_name: str) -> None:
+    """Enqueue a one-shot Coordinator conversation refresh command in `mailbox.sqlite3`."""
+    from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_SESSION, SessionMailbox
+
+    mb = SessionMailbox(session_directory)
+    try:
+        mb.enqueue_command(
+            CONTROL_CHANNEL_SESSION,
+            "coordinator_rotate",
+            source="operator",
+            payload={"agent_name": agent_name},
+            coalesce_key="coordinator_rotate",
+        )
+    finally:
+        mb.close()
 
 
 def sync_task_store_usage(task_store: Task, usage: SessionUsageSummary) -> None:

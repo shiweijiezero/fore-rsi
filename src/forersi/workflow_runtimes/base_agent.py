@@ -101,6 +101,11 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     OPERATOR_INTENT_FILENAME,
     resolve_session_brief_path,
 )
+from forersi.workflow_runtimes.mailbox import (
+    MessageDelivery,
+    MessagePriority,
+    SessionMailbox,
+)
 from forersi.workflow_runtimes.monitoring.active_work import TurnActiveWorkTracker
 from forersi.workflow_runtimes.state_graph import (
     ExpectedToolCalls,
@@ -280,17 +285,20 @@ class BaseAgent:
         self.delivered_operator_intent_rev: int = -1
         self.last_dispatched_operator_intent_rev: int = -1
         self.last_unexpected_tool_error: str | None = None
-        self.inbox: list[InboxMessage] = workgroup.pop_saved_inbox(
+        # Migrate any legacy in-memory workgroup inbox buffer into `mailbox.sqlite3`.
+        workgroup.pop_saved_inbox(
             agent_name,
             role_prefix=self.role_name.lower(),
             extra_reserved_names=workflow.saved_workgroup_member_names(workgroup.workgroup_name),
         )
+        self._active_mailbox_claim_tokens: list[str] = []
         self.last_dispatched_inbox: list[InboxMessage] = []
         self.step_tool_calls: StepToolCalls | None = None
         self.foreground_turn_lock = asyncio.Lock()
         self.preempt_lock = asyncio.Lock()
         self.turn_attempt_generation: int = 0
-        self._pending_preempt_steer: tuple[int, str, str] | None = None
+        self._pending_preempt_steers: list[tuple[int, str, str, str | None]] = []
+        self._active_subagent_tasks: set[asyncio.Task[Any]] = set()
         self._last_attempt_dispatched: bool = False
         self.post_submission_quota_error: AgentQuotaExhaustedError | None = None
         self.registered_step_models: dict[type[BaseModel], str] = {}
@@ -746,15 +754,99 @@ class BaseAgent:
         """Return optional live role state bullets included in this agent's rotation handoff card."""
         return ()
 
+    @property
+    def mailbox(self) -> SessionMailbox:
+        """Return the owning team `SessionMailbox` (`<root>/runtime/mailbox.sqlite3`)."""
+        return self.base_workflow.mailbox
+
+    @property
+    def inbox(self) -> list[InboxMessage]:
+        """Return live `PENDING` messages for this agent's generation-invariant `logical_seat`."""
+        return [
+            cast("InboxMessage", msg.to_inbox_entry())
+            for msg in self.mailbox.peek_pending(self.logical_seat_full_name)
+        ]
+
+    @inbox.setter
+    def inbox(self, entries: Sequence[InboxMessage]) -> None:
+        """Replace `PENDING` mailbox entries for this seat (compatibility bridge for legacy callers)."""
+        self.mailbox.clear_pending(self.logical_seat_full_name)
+        for entry in entries:
+            body = str(entry.get("message") or "").strip()
+            if not body:
+                continue
+            raw_key = entry.get("coalesce_key")
+            clean_key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
+            raw_rec = entry.get("recipient")
+            clean_rec = (
+                raw_rec.strip()
+                if isinstance(raw_rec, str) and raw_rec.strip()
+                else self.get_full_name()
+            )
+            self.mailbox.enqueue_message(
+                self.logical_seat_full_name,
+                sender=str(entry.get("sender") or "workflow"),
+                body=body,
+                recipient=clean_rec,
+                coalesce_key=clean_key,
+                notify=False,
+            )
+
+    def has_pending_inbox(self, *, min_priority: MessagePriority | None = None) -> bool:
+        """Return `True` when this seat has pending durable messages in `mailbox.sqlite3`."""
+        return self.mailbox.has_pending(self.logical_seat_full_name, min_priority=min_priority)
+
+    def register_subagent_task(self, task: asyncio.Task[Any]) -> None:
+        """Track an active `delegate_subagent` task so hard preemption/timeout cancels it cleanly."""
+        self._active_subagent_tasks.add(task)
+        task.add_done_callback(self._active_subagent_tasks.discard)
+
+    def cancel_active_subagent_tasks(self, *, reason: str = "") -> int:
+        """Cancel all in-flight `delegate_subagent` child tasks owned by this agent."""
+        cancelled = 0
+        for task in tuple(self._active_subagent_tasks):
+            if not task.done():
+                task.cancel()
+                cancelled += 1
+        if cancelled > 0 and reason:
+            logger.info(
+                "Cancelled {} in-flight delegate_subagent task(s) for {} ({})",
+                cancelled,
+                self.get_full_name(),
+                reason,
+            )
+        return cancelled
+
     def resolve_operator_intent_session_dir(self) -> Path:
         """Resolve the authoritative session directory owning `operator_intent.md` for this role."""
+        own_dir = self.base_workflow.session_directory.expanduser().resolve()
+        if self.base_workflow._attached_parent() is None:
+            from forersi.workflow_runtimes.knowledge.shared_docs import (
+                OPERATOR_INTENT_FILENAME,
+                resolve_session_brief_path,
+            )
+
+            own_intent = resolve_session_brief_path(own_dir, OPERATOR_INTENT_FILENAME)
+            if own_intent.is_file():
+                return own_dir
+            target_fn = getattr(self.base_workflow, "resolve_target_session_dir", None)
+            if callable(target_fn):
+                with suppress(OSError, ValueError, RuntimeError):
+                    candidate = target_fn()
+                    if isinstance(candidate, Path) and candidate.is_dir():
+                        cand_intent = resolve_session_brief_path(
+                            candidate.resolve(), OPERATOR_INTENT_FILENAME
+                        )
+                        if cand_intent.is_file():
+                            return candidate.resolve()
+            return own_dir
         target_fn = getattr(self.base_workflow, "resolve_target_session_dir", None)
         if callable(target_fn):
             with suppress(OSError, ValueError, RuntimeError):
                 candidate = target_fn()
                 if isinstance(candidate, Path) and candidate.is_dir():
                     return candidate.resolve()
-        return self.base_workflow.session_directory.expanduser().resolve()
+        return own_dir
 
     def compose_operator_intent_and_reanchor(
         self,
@@ -803,8 +895,12 @@ class BaseAgent:
             {"sender": str(entry["sender"]), "message": str(entry["message"])}
             for entry in self.agent_runtime.steers
         ]
+        queued = [
+            cast("InboxMessage", msg.to_inbox_entry())
+            for msg in self.mailbox.peek_pending(self.logical_seat_full_name)
+        ]
         return coalesce_inbox_messages(
-            [*pending, *steers, *self.inbox],
+            [*pending, *steers, *queued],
             max_messages=self.MAX_INBOX_MESSAGES,
         )
 
@@ -1231,9 +1327,11 @@ class BaseAgent:
                 await self.set_state(target_idle)
             state.sent_this_attempt = False
             return True
+        matching_preempts = [
+            entry for entry in self._pending_preempt_steers if entry[0] == state.active_generation
+        ]
         if (
-            self._pending_preempt_steer is not None
-            and self._pending_preempt_steer[0] == state.active_generation
+            matching_preempts
             and not self.agent_runtime.closed
             and not is_closed_runtime_turn_race(
                 error,
@@ -1245,8 +1343,11 @@ class BaseAgent:
             and not SESSION_AUTH_EXPIRED_RE.search(str(error))
             and not self.base_workflow.shutting_down
         ):
-            _, steer_sender, steer_text = self._pending_preempt_steer
-            self._pending_preempt_steer = None
+            self._pending_preempt_steers = [
+                entry
+                for entry in self._pending_preempt_steers
+                if entry[0] != state.active_generation
+            ]
             typed_preempt, _ = classify_turn_error(
                 self.get_full_name(),
                 error,
@@ -1267,11 +1368,14 @@ class BaseAgent:
                         await self.agent_runtime.reconnect(initial_state=self.idle_state.value)
                 if self.state in (AgentState.RUNNING, AgentState.FAILED):
                     await self.set_state(self.idle_state)
-                steer_continuation = format_direct_speaker_note(
-                    steer_sender,
-                    steer_text,
-                    multi_speaker=False,
-                )
+                steer_parts = [
+                    format_direct_speaker_note(steer_sender, steer_text)
+                    for _, steer_sender, steer_text, _ in matching_preempts
+                ]
+                steer_continuation = "\n\n".join(part for part in steer_parts if part)
+                for _, _, _, preempt_token in matching_preempts:
+                    if preempt_token and preempt_token not in self._active_mailbox_claim_tokens:
+                        self._active_mailbox_claim_tokens.append(preempt_token)
                 has_saved_after = self.agent_runtime.has_saved_conversation()
                 accepted_before_preempt = has_saved_after and (
                     state.prompt_accepted
@@ -1457,11 +1561,19 @@ class BaseAgent:
                 if stamp != prior_stamp:
                     state.turn_started_epoch = time.time()
             await self.wait_for_settle(timeout_seconds=turn_timeout_seconds)
-        if (
-            self._pending_preempt_steer is not None
-            and self._pending_preempt_steer[0] == state.active_generation
-        ):
-            self._pending_preempt_steer = None
+        if self._pending_preempt_steers:
+            settled_preempt_tokens: list[str] = []
+            remaining_preempts: list[tuple[int, str, str, str | None]] = []
+            for gen, p_sender, p_text, p_token in self._pending_preempt_steers:
+                if gen == state.active_generation:
+                    if p_token:
+                        settled_preempt_tokens.append(p_token)
+                else:
+                    remaining_preempts.append((gen, p_sender, p_text, p_token))
+            self._pending_preempt_steers = remaining_preempts
+            for token in settled_preempt_tokens:
+                self.mailbox.ack_messages(claim_token=token)
+        self._ack_active_mailbox_claims()
         state.dispatched_inbox_for_overflow.clear()
         self.model_verified = True
         self.post_submission_quota_error = None
@@ -1747,10 +1859,7 @@ class BaseAgent:
                 if turn_permit_acquired:
                     self._release_aborted_turn_permit()
             if pending:
-                self.inbox = coalesce_inbox_messages(
-                    [*pending, *self.inbox],
-                    max_messages=self.MAX_INBOX_MESSAGES,
-                )
+                self._nack_active_mailbox_claims()
             raise
 
         if mode == "queue" and self.state.can_start_queued_turn:
@@ -2038,18 +2147,16 @@ class BaseAgent:
                         self.agent_runtime.steers.clear()
                         self.agent_runtime.steers.extend(remaining_steers)
                 if timed_out and self.agent_runtime.steers:
-                    rescued_steers: list[InboxMessage] = [
-                        {
-                            "sender": str(entry["sender"]),
-                            "message": str(entry["message"]),
-                        }
-                        for entry in self.agent_runtime.steers
-                    ]
+                    rescued_steers = list(self.agent_runtime.steers)
                     self.agent_runtime.steers.clear()
-                    self.inbox = coalesce_inbox_messages(
-                        [*rescued_steers, *self.inbox],
-                        max_messages=self.MAX_INBOX_MESSAGES,
-                    )
+                    for entry in rescued_steers:
+                        self.mailbox.enqueue_message(
+                            self.logical_seat_full_name,
+                            sender=str(entry.get("sender") or "workflow"),
+                            body=str(entry.get("message") or ""),
+                            recipient=self.get_full_name(),
+                            notify=False,
+                        )
                 try:
                     if timed_out:
                         await self._abort_timed_out_turn(
@@ -2068,6 +2175,7 @@ class BaseAgent:
         step_label: str = "unscoped",
     ) -> None:
         """Terminate a hung runtime process tree out-of-band, preserve heritage, and rebind entry pane."""
+        self.cancel_active_subagent_tasks(reason="turn wall-clock timeout")
         logger.warning(
             "{} exceeded unattended turn timeout ({:.0f}s); killing runtime process tree and archiving transcript",
             self.get_full_name(),
@@ -2136,13 +2244,15 @@ class BaseAgent:
         sender: "BaseAgent | str | None" = None,
         queue_if_idle: bool = True,
         preempt_background_wait: bool = True,
+        coalesce_key: str | None = None,
+        recipient: str | None = None,
     ) -> bool:
         """Interrupt an active healthy turn out-of-band to inject an urgent factual update.
 
         Never acquires `self.foreground_turn_lock`. Preserves the active session/thread ID so the
-        suspended `wait_for_settle()` continues seamlessly until the steered turn completes. If the
-        agent is currently idle, already finished its step, or settles its turn in a race with
-        preemption, buffers `message` in `self.inbox` (when `queue_if_idle=True`) and returns `False`.
+        suspended `wait_for_settle()` continues seamlessly until the steered turn completes. Uses
+        two-phase `mailbox.sqlite3` claims (`IN_FLIGHT -> ACKED` on settle, `NACK -> PENDING` on
+        fallback/error) so zero urgent steers are ever lost or duplicated.
         """
         cleaned = message.strip()
         if not cleaned:
@@ -2165,8 +2275,16 @@ class BaseAgent:
                 or not self.agent_runtime.turn_active
             ):
                 if queue_if_idle:
-                    self.add_to_inbox(cleaned, sender=sender_label)
+                    self.add_to_inbox(
+                        cleaned,
+                        sender=sender_label,
+                        coalesce_key=coalesce_key,
+                        recipient=recipient,
+                        delivery=MessageDelivery.PREEMPT_STEER,
+                    )
                 return False
+            if preempt_background_wait:
+                self.cancel_active_subagent_tasks(reason="hard preempt_and_steer")
             notice = format_direct_speaker_note(sender_label, cleaned, multi_speaker=False)
             if not self.base_workflow.storage_abandoned:
                 await asyncio.to_thread(
@@ -2178,7 +2296,16 @@ class BaseAgent:
                     sender_label,
                     step_text=cleaned,
                 )
-            self._pending_preempt_steer = (self.turn_attempt_generation, sender_label, cleaned)
+            claim_token, _ = self.mailbox.claim_message_immediately(
+                self.logical_seat_full_name,
+                sender=sender_label,
+                body=cleaned,
+                recipient=recipient or self.get_full_name(),
+                delivery=MessageDelivery.PREEMPT_STEER,
+                coalesce_key=coalesce_key,
+            )
+            preempt_record = (self.turn_attempt_generation, sender_label, cleaned, claim_token)
+            self._pending_preempt_steers.append(preempt_record)
             steered = False
             steer_error: BaseException | None = None
             try:
@@ -2196,11 +2323,8 @@ class BaseAgent:
                 )
             if steered:
                 return True
-            if (
-                self._pending_preempt_steer is not None
-                and self._pending_preempt_steer[0] == self.turn_attempt_generation
-            ):
-                self._pending_preempt_steer = None
+            with suppress(ValueError):
+                self._pending_preempt_steers.remove(preempt_record)
             if steer_error is not None:
                 logger.warning(
                     "Could not preempt and steer {} immediately; queued notice for next turn: {}",
@@ -2221,7 +2345,10 @@ class BaseAgent:
                 )
             )
             if can_queue and queue_if_idle:
-                self.add_to_inbox(cleaned, sender=sender_label)
+                self.mailbox.nack_messages(claim_token=claim_token)
+                self.on_inbox_message(sender=sender if isinstance(sender, BaseAgent) else None)
+            else:
+                self.mailbox.delete_claimed_messages(claim_token)
             return False
 
     async def recover_after_turn_error(
@@ -2855,14 +2982,26 @@ class BaseAgent:
         return False
 
     def restore_overflow_inbox(self, dispatched_inbox_for_overflow: list[InboxMessage]) -> None:
-        """Re-queue inbox notices consumed by an overflowed turn before rotating the conversation."""
-        if dispatched_inbox_for_overflow or self.last_dispatched_inbox:
-            self.inbox = coalesce_inbox_messages(
-                [*dispatched_inbox_for_overflow, *self.last_dispatched_inbox, *self.inbox],
-                max_messages=self.MAX_INBOX_MESSAGES,
-            )
+        """Return `IN_FLIGHT` mailbox notices consumed by an overflowed/failed turn back to `PENDING`."""
+        self._nack_active_mailbox_claims()
+        if dispatched_inbox_for_overflow:
+            for entry in dispatched_inbox_for_overflow:
+                if not entry.get("claim_token"):
+                    self.mailbox.enqueue_message(
+                        self.logical_seat_full_name,
+                        sender=str(entry.get("sender") or "workflow"),
+                        body=str(entry.get("message") or ""),
+                        recipient=str(entry.get("recipient") or self.get_full_name()),
+                        coalesce_key=(
+                            str(entry["coalesce_key"]).strip()
+                            if isinstance(entry.get("coalesce_key"), str)
+                            and str(entry["coalesce_key"]).strip()
+                            else None
+                        ),
+                        notify=False,
+                    )
             dispatched_inbox_for_overflow.clear()
-            self.last_dispatched_inbox.clear()
+        self.last_dispatched_inbox.clear()
         self.last_dispatched_compaction_reanchor = False
 
     def finalize_foreground_turn(
@@ -3617,6 +3756,7 @@ class BaseAgent:
 
     async def close(self, *, retire: bool = True) -> None:
         """Retire, yield, or pause the agent, close its native runtime, and release its scheduler slot."""
+        self.cancel_active_subagent_tasks(reason="agent close")
         if self.step_tool_calls is not None and self.step_tool_calls.outcome is None:
             self.step_tool_calls.outcome = "interrupted"
         self.step_tool_calls = None
@@ -3671,6 +3811,22 @@ class BaseAgent:
     # Inbox mutations and step tool-call observation
     # ------------------------------------------------------------------
 
+    def _ack_active_mailbox_claims(self) -> None:
+        if not self._active_mailbox_claim_tokens:
+            return
+        tokens = list(self._active_mailbox_claim_tokens)
+        self._active_mailbox_claim_tokens.clear()
+        for token in tokens:
+            self.mailbox.ack_messages(claim_token=token)
+
+    def _nack_active_mailbox_claims(self) -> None:
+        if not self._active_mailbox_claim_tokens:
+            return
+        tokens = list(self._active_mailbox_claim_tokens)
+        self._active_mailbox_claim_tokens.clear()
+        for token in tokens:
+            self.mailbox.nack_messages(claim_token=token)
+
     def add_to_inbox(
         self,
         message: str,
@@ -3678,37 +3834,48 @@ class BaseAgent:
         sender: "BaseAgent | str | None" = None,
         coalesce_key: str | None = None,
         recipient: str | None = None,
+        delivery: MessageDelivery = MessageDelivery.NEXT_STEP,
+        priority: MessagePriority | None = None,
     ) -> None:
-        """Append or coalesce a notice via `coalesce_inbox_messages`, preserving oversight priority."""
+        """Durably enqueue or coalesce a notice in `mailbox.sqlite3` for this agent's logical seat."""
         sender_label = self.sender_label(sender)
         clean_key = (
             coalesce_key.strip() if isinstance(coalesce_key, str) and coalesce_key.strip() else None
         )
         clean_recipient = (
-            recipient.strip() if isinstance(recipient, str) and recipient.strip() else None
+            recipient.strip()
+            if isinstance(recipient, str) and recipient.strip()
+            else self.get_full_name()
         )
-        entry: InboxMessage = {"sender": sender_label, "message": message}
-        if clean_key is not None:
-            entry["coalesce_key"] = clean_key
-        if clean_recipient is not None:
-            entry["recipient"] = clean_recipient
-        self.inbox = coalesce_inbox_messages(
-            [*self.inbox, entry],
-            max_messages=self.MAX_INBOX_MESSAGES,
+        self.mailbox.enqueue_message(
+            self.logical_seat_full_name,
+            sender=sender_label,
+            body=message,
+            recipient=clean_recipient,
+            priority=priority,
+            delivery=delivery,
+            coalesce_key=clean_key,
         )
         self.on_inbox_message(sender=sender if isinstance(sender, BaseAgent) else None)
 
     def on_inbox_message(self, *, sender: "BaseAgent | None") -> None:
-        """Hook invoked whenever a workflow or escalation notice is queued in `self.inbox`."""
+        """Hook invoked whenever a workflow or escalation notice is queued in `mailbox.sqlite3`."""
 
-    def clear_pending_inbox(self) -> None:
-        """Discard the same unread notices that a checkpoint would save."""
+    def clear_pending_inbox(self, *, preserve_oversight: bool = False) -> None:
+        """Discard unread notices (optionally preserving `WATCHDOG`/`OPERATOR` directives)."""
         self.last_dispatched_inbox.clear()
         self.agent_runtime.clear_steers()
-        self.inbox.clear()
+        self._ack_active_mailbox_claims()
+        if preserve_oversight:
+            self.mailbox.clear_pending(
+                self.logical_seat_full_name,
+                max_priority=MessagePriority.PEER,
+            )
+        else:
+            self.mailbox.clear_pending(self.logical_seat_full_name)
 
     def collect_undelivered_messages(self, *, turn_settled: bool = False) -> None:
-        """Move unresolved notices back to the inbox and clear pending handoff on clean settlement."""
+        """Commit `ACK` on accepted turns or `NACK` unaccepted `IN_FLIGHT` rows back to `PENDING`."""
         if self.agent_runtime.has_pending_prompt:
             return
         accepted = self.agent_runtime.last_prompt_accepted
@@ -3717,6 +3884,9 @@ class BaseAgent:
         if turn_settled:
             if accepted:
                 self._commit_delivered_operator_intent()
+                self._ack_active_mailbox_claims()
+            else:
+                self._nack_active_mailbox_claims()
             self.last_dispatched_operator_intent_rev = -1
             if accepted and self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
@@ -3725,16 +3895,35 @@ class BaseAgent:
                 )
             self.last_dispatched_handoff = False
         elif not accepted:
+            self._nack_active_mailbox_claims()
             self.last_dispatched_operator_intent_rev = -1
+        else:
+            self._ack_active_mailbox_claims()
         self.last_dispatched_compaction_reanchor = False
-        pending = self.pending_inbox()
-        self.clear_pending_inbox()
-        self.inbox = pending
+        if self.agent_runtime.steers:
+            rescued = list(self.agent_runtime.steers)
+            self.agent_runtime.clear_steers()
+            for entry in rescued:
+                body = str(entry.get("message") or "").strip()
+                if body:
+                    self.mailbox.enqueue_message(
+                        self.logical_seat_full_name,
+                        sender=str(entry.get("sender") or "workflow"),
+                        body=body,
+                        recipient=self.get_full_name(),
+                        notify=False,
+                    )
+        self.last_dispatched_inbox.clear()
 
     def take_inbox(self) -> list[InboxMessage]:
-        """Atomically drain and return all currently queued inbox notices."""
-        pending, self.inbox = self.inbox, []
-        return pending
+        """Atomically claim `PENDING -> IN_FLIGHT` notices from `mailbox.sqlite3`."""
+        claim_token, claimed = self.mailbox.claim_pending(
+            self.logical_seat_full_name,
+            max_messages=self.MAX_INBOX_MESSAGES,
+        )
+        if claimed:
+            self._active_mailbox_claim_tokens.append(claim_token)
+        return [cast("InboxMessage", msg.to_inbox_entry()) for msg in claimed]
 
     def tool_submission_status(
         self,

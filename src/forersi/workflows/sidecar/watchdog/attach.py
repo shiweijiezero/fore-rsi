@@ -23,6 +23,7 @@ from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
+from forersi.workflow_runtimes.mailbox import CONTROL_CHANNEL_WATCHDOG_INNER
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     is_outer_supervising_session,
     read_parent_outer_session_dir,
@@ -34,6 +35,8 @@ from forersi.workflow_runtimes.subworkflows import (
     stop_attached_subworkflow_task,
     subworkflows_directory,
 )
+from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 from .tools import WatchdogAgent
 from .watchdog_loop import consume_cross_process_watchdog_inbox
@@ -143,7 +146,11 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             build_watchdog_sidecar_submission(parent, revision) if revision is not None else None
         )
         if submission is None:
-            if _is_supervised_by_outer_watchdog(parent):
+            wd_ch_event = parent.wake_bus.channel_event(CONTROL_CHANNEL_WATCHDOG_INNER)
+            wd_ch_event.clear()
+            if _is_supervised_by_outer_watchdog(parent) or parent.mailbox.peek_commands(
+                CONTROL_CHANNEL_WATCHDOG_INNER
+            ):
                 try:
                     await consume_cross_process_watchdog_inbox(parent)
                 except (OSError, sqlite3.Error, ValueError, RuntimeError) as inbox_err:
@@ -152,25 +159,16 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                         parent.session_directory,
                         inbox_err,
                     )
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(
-                        parent.wait_for_first_signal(
-                            parent.agent_scheduler.quota_changed.wait(),
-                            parent.stop_requested.wait(),
-                            parent.task.wait_for_stop(),
-                        ),
-                        timeout=_OUTER_WATCHDOG_INBOX_POLL_SECONDS,
-                    )
-            else:
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(
-                        parent.wait_for_first_signal(
-                            parent.agent_scheduler.quota_changed.wait(),
-                            parent.stop_requested.wait(),
-                            parent.task.wait_for_stop(),
-                        ),
-                        timeout=_OUTER_SUPERVISION_RECHECK_SECONDS,
-                    )
+            with suppress(TimeoutError):
+                await asyncio.wait_for(
+                    parent.wait_for_first_signal(
+                        wd_ch_event.wait(),
+                        parent.agent_scheduler.quota_changed.wait(),
+                        parent.stop_requested.wait(),
+                        parent.task.wait_for_stop(),
+                    ),
+                    timeout=_OUTER_WATCHDOG_INBOX_POLL_SECONDS,
+                )
             continue
 
         active_prompts_fn = getattr(parent, "active_prompts_dirs", None)
@@ -205,6 +203,7 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             / WorkflowConfig.RUNTIME_DIR_NAME
             / WorkflowConfig.SESSION_RECORD_NAME
         )
+        quota_event_before_run = parent.agent_scheduler.quota_changed
         mark_running = getattr(parent, "mark_watchdog_sidecar_running", None)
         if callable(mark_running):
             mark_running(running=True)
@@ -271,6 +270,12 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                 if not is_attached_parent_stopping(parent):
                     if _is_supervised_by_outer_watchdog(parent):
                         continue
+                    # Preserve any `quota_changed` pulse that fired while the sidecar was running.
+                    if (
+                        quota_event_before_run.is_set()
+                        or parent.agent_scheduler.quota_changed is not quota_event_before_run
+                    ):
+                        continue
                     with suppress(TimeoutError):
                         await asyncio.wait_for(
                             parent.wait_for_first_signal(
@@ -302,9 +307,18 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
 
 
 def _is_supervised_by_outer_watchdog(parent: TaskPoolWorkflow) -> bool:
-    """Return `True` when an enclosing Layer-2 `rsi-default` session owns a unified Watchdog."""
+    """Return `True` only when an enclosing Layer-2 `rsi-default` session is LIVE and owns Watchdog."""
     outer_dir = read_parent_outer_session_dir(parent.session_directory)
     if outer_dir is None or outer_dir.resolve() == parent.session_directory.resolve():
+        return False
+    outer_rec = WorkflowRunner.read_workflow_session(outer_dir)
+    if not isinstance(outer_rec, dict):
+        return False
+    if str(outer_rec.get("state") or "").strip().lower() != WorkflowState.RUNNING.value:
+        return False
+    if not WorkflowRunner.has_valid_process_identity(
+        outer_rec.get("pid"), outer_rec.get("process_created_at")
+    ):
         return False
     return (outer_dir / "subworkflows" / ATTACHED_WATCHDOG_SIDECAR_NAME).is_dir() or (
         is_outer_supervising_session(outer_dir, SessionUsageSummary())

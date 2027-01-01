@@ -52,9 +52,9 @@ from forersi.workflow_runtimes.coordinator_agent import (
 from forersi.workflow_runtimes.coordinator_loop import (
     CoordinatorEventKind,
     clear_coordinator_events,
-    coordinator_events_path,
     drain_coordinator_notices,
     enqueue_coordinator_event,
+    peek_coordinator_events,
 )
 from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
@@ -193,6 +193,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.was_activated = False
         self.awaiting_operator_update = False
         self.stop_requested = asyncio.Event()
+        self._event_loop: asyncio.AbstractEventLoop | None = None
         self.operator_pause_reason: str | None = None
         self._silent_operator_pause: bool = False
         self.can_clear_task_stop = False
@@ -1374,7 +1375,18 @@ class TaskPoolWorkflow(BaseWorkflow):
         _ = finish_task
 
     def trigger_silent_operator_pause(self) -> None:
-        """Pause execution cleanly for an operator-only spend gate without exposing any reason to agents or reports."""
+        """Pause execution cleanly for an operator-only spend gate (thread-safe onto event loop)."""
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if (
+            running_loop is None
+            and self._event_loop is not None
+            and not self._event_loop.is_closed()
+        ):
+            self._event_loop.call_soon_threadsafe(self.trigger_silent_operator_pause)
+            return
         if self._run_settlement.is_latched or self._silent_operator_pause:
             return
         self._silent_operator_pause = True
@@ -1395,13 +1407,13 @@ class TaskPoolWorkflow(BaseWorkflow):
         self._wake_report_publishers()
         self.after_operator_stop(finish_task=False)
 
-    def _check_operator_pause_after_cost(
+    def _should_trigger_operator_pause_after_cost(
         self,
         *,
         own_usage: SessionUsageSummary | None = None,
         combined_cost_usd: float | None = None,
     ) -> bool:
-        """Enforce operator-only segmented pause state silently without touching logs or agent state."""
+        """Pure sync check (safe inside `asyncio.to_thread`) for operator-only spend pause threshold."""
         if self.shutting_down or self._silent_operator_pause or self.subworkflow_reparse_task:
             return False
         resolved_self = self.session_directory.resolve()
@@ -1421,7 +1433,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         if owner_dir is None or (state := read_operator_pause_state(owner_dir)) is None:
             return False
         if state.triggered:
-            self.trigger_silent_operator_pause()
             return True
 
         if combined_cost_usd is not None:
@@ -1445,6 +1456,20 @@ class TaskPoolWorkflow(BaseWorkflow):
             return False
 
         check_and_latch_operator_pause_state(owner_dir, current_cost_usd=observed_cost)
+        return True
+
+    def _check_operator_pause_after_cost(
+        self,
+        *,
+        own_usage: SessionUsageSummary | None = None,
+        combined_cost_usd: float | None = None,
+    ) -> bool:
+        """Enforce operator-only segmented pause state silently on the event loop."""
+        if not self._should_trigger_operator_pause_after_cost(
+            own_usage=own_usage,
+            combined_cost_usd=combined_cost_usd,
+        ):
+            return False
         self.trigger_silent_operator_pause()
         return True
 
@@ -1646,6 +1671,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         is_attached = getattr(self, "attached_parent", None) is not None
         poll_interval = 1.0 if is_attached else 0.5
         last_budget_check_mono = 0.0
+        self._event_loop = asyncio.get_running_loop()
         while not self.shutting_down:
             await self._poll_external_task_revision()
             if self.active_event.is_set() and not self.shutting_down:
@@ -1662,13 +1688,14 @@ class TaskPoolWorkflow(BaseWorkflow):
                     )
                     self._check_coupled_session_budget_limit(effective=eff)
                     if await asyncio.to_thread(
-                        self._check_operator_pause_after_cost,
+                        self._should_trigger_operator_pause_after_cost,
                         combined_cost_usd=eff.combined_usage.total.cost_usd,
                     ):
+                        self.trigger_silent_operator_pause()
                         return
             if not self.shutting_down:
                 if self.is_resident_coordinator_enabled():
-                    if coordinator_events_path(self.session_directory).is_file():
+                    if await asyncio.to_thread(peek_coordinator_events, self.session_directory):
                         self.coordinator_wake_event.set()
                 else:
                     await self.drain_coordinator_events_if_non_resident()

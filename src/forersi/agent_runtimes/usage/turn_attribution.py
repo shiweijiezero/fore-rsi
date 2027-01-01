@@ -109,10 +109,14 @@ def turn_prompt_fingerprint(raw_text: str) -> str:
 
 
 def extract_turn_step_body(raw_text: str) -> str:
-    """Strip harness-native user wrappers so dispatched prompts match saved transcripts cleanly."""
+    """Strip harness-native user wrappers and preempt recovery suffix so transcripts match cleanly."""
+    from forersi.agent_runtimes.base_runtime import PREEMPT_PROCESS_RECOVERY_NOTICE
     from forersi.agent_runtimes.usage.transcript_heritage import strip_harness_user_boilerplate
 
-    return strip_harness_user_boilerplate(raw_text)
+    stripped = strip_harness_user_boilerplate(raw_text)
+    if PREEMPT_PROCESS_RECOVERY_NOTICE in stripped:
+        stripped = stripped.replace(PREEMPT_PROCESS_RECOVERY_NOTICE, "").strip()
+    return stripped
 
 
 def init_turn_senders_ledger(

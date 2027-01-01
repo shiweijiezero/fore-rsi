@@ -105,30 +105,34 @@ class AttachedKnowledgeLiveSidecar:
         urgent: bool = False,
         sender: str = "watchdogs/watchdog-1",
     ) -> bool:
-        """Deliver a Watchdog/teammate note immediately or buffer until startup; returns `False` if disabled."""
+        """Deliver a Watchdog/teammate note immediately if running, or persist to `mailbox.sqlite3`."""
+        from forersi.workflow_runtimes.mailbox import MessageDelivery
         cleaned = message.strip()
         if not cleaned or not self.is_enabled():
             return False
         sub_wf = self.subworkflow
-        note_reason = "watchdog_guidance" if sender.startswith("watchdogs/") else "team_message"
+        note_reason = (
+            "watchdog_guidance"
+            if sender.startswith("watchdogs/") or urgent
+            else "team_message_received"
+        )
         if sub_wf is not None and not sub_wf.shutting_down:
             await sub_wf.wake_lead_member(
                 note_reason,
                 cleaned,
                 steer=urgent,
+                preempt=urgent,
                 sender=sender,
             )
             self.wake_event.set()
             return True
-        for idx, (existing_msg, existing_urgent, existing_sender) in enumerate(
-            self._pending_watchdog_notes
-        ):
-            if existing_msg == cleaned and existing_sender == sender:
-                if urgent and not existing_urgent:
-                    self._pending_watchdog_notes[idx] = (cleaned, True, sender)
-                self.wake_event.set()
-                return True
-        self._pending_watchdog_notes.append((cleaned, urgent, sender))
+        self.parent.mailbox.enqueue_message(
+            "knowledge/knowledge-1",
+            sender=sender,
+            body=cleaned,
+            recipient="knowledge/knowledge-1",
+            delivery=(MessageDelivery.PREEMPT_STEER if urgent else MessageDelivery.NEXT_STEP),
+        )
         self.wake_event.set()
         return True
 
@@ -138,8 +142,18 @@ class AttachedKnowledgeLiveSidecar:
         queued = list(self._pending_watchdog_notes)
         self._pending_watchdog_notes.clear()
         for msg, urgent, sender in queued:
-            note_reason = "watchdog_guidance" if sender.startswith("watchdogs/") else "team_message"
-            await sub_wf.wake_lead_member(note_reason, msg, steer=urgent, sender=sender)
+            note_reason = (
+                "watchdog_guidance"
+                if sender.startswith("watchdogs/") or urgent
+                else "team_message_received"
+            )
+            await sub_wf.wake_lead_member(
+                note_reason,
+                msg,
+                steer=urgent,
+                preempt=urgent,
+                sender=sender,
+            )
 
     def _is_stopping(self, *, allow_natural_completion: bool = False) -> bool:
         return (

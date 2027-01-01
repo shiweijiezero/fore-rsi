@@ -120,6 +120,7 @@ class SidecarCheckerWorkflow(
         self._steering_lock = asyncio.Lock()
         self._verdict_commit_lock = asyncio.Lock()
         self._pool_condition = asyncio.Condition()
+        self._pool_wakeup_tasks: set[asyncio.Task[None]] = set()
         self._busy_checkers: set[CheckerAgent] = set()
         self._checker_last_dispatched_at: dict[str, float] = {}
         self._checker_dispatch_counts: dict[str, int] = {}
@@ -555,6 +556,29 @@ class SidecarCheckerWorkflow(
         async with self._pool_condition:
             self._pool_condition.notify_all()
 
+    def _schedule_pool_wakeup(self) -> None:
+        """Schedule an async `_pool_condition.notify_all()` from synchronous stop/interrupt hooks."""
+        with suppress(RuntimeError):
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(self.notify_checker_pool_waiters())
+            self._pool_wakeup_tasks.add(task)
+            task.add_done_callback(self._pool_wakeup_tasks.discard)
+
+    def notify_operator_interrupt(self) -> None:
+        """Wake standalone/attached Checker waiters and `_pool_condition` on stop or steering."""
+        super().notify_operator_interrupt()
+        self._schedule_pool_wakeup()
+
+    def after_operator_stop(self, *, finish_task: bool) -> None:
+        """Ensure any `acquire_checker_seat` waiter unblocks immediately on operator stop."""
+        super().after_operator_stop(finish_task=finish_task)
+        self._schedule_pool_wakeup()
+
+    async def close_workflow(self) -> None:
+        """Wake any blocked `_pool_condition` waiters before closing the sidecar."""
+        await self.notify_checker_pool_waiters()
+        await super().close_workflow()
+
     async def retire_over_quota_idle_checkers(self, *, sync_tools: bool = False) -> bool:
         """Retire over-quota idle/unspawned `CheckerAgent` seats without touching leased checkers."""
         if self.workgroups.workgroups_by_name.get(self.checker_workgroup_name) is None:
@@ -855,7 +879,11 @@ class SidecarCheckerWorkflow(
                 holder: list[CheckerAgent] = constructed_holder,
             ) -> None:
                 holder.append(member)
-                _record_seat_claim(member)
+                # Keep `member` marked busy under `_pool_condition` via scheduled lock-safe claim
+                # so no sibling waiter can lease it before `finally:` commits `_busy_checkers`.
+                self._busy_checkers.add(member)
+                if priority == "spot_check":
+                    self._spot_check_checkers.add(member)
 
             spawned: CheckerAgent | None = None
             try:
@@ -876,6 +904,7 @@ class SidecarCheckerWorkflow(
                         async with self._pool_condition:
                             for stale_member in constructed_holder:
                                 self._busy_checkers.discard(stale_member)
+                                self._spot_check_checkers.discard(stale_member)
                             constructed_holder.clear()
                         if await self.failover_exhausted_agent(
                             quota_error,
@@ -887,13 +916,14 @@ class SidecarCheckerWorkflow(
                 async with self._pool_condition:
                     for stale_member in constructed_holder:
                         self._busy_checkers.discard(stale_member)
+                        self._spot_check_checkers.discard(stale_member)
                     self._pool_condition.notify_all()
                 raise
             finally:
                 async with self._pool_condition:
                     self._spawning_checkers = max(0, self._spawning_checkers - 1)
                     if spawned is not None:
-                        self._busy_checkers.add(spawned)
+                        _record_seat_claim(spawned)
                         self.checkpoint.checker_name = spawned.agent_name
                     self._pool_condition.notify_all()
                 if spawned is not None and self.attached_parent is not None:
@@ -974,9 +1004,11 @@ class SidecarCheckerWorkflow(
         message: str | None = None,
         *,
         steer: bool = False,
+        preempt: bool | None = None,
         sender: BaseAgent | str | None = None,
     ) -> None:
         """Stage shared `Checker` notices under `_steering_lock` and steer all running `Checker` slots."""
+        eff_preempt = bool(steer if preempt is None else preempt)
         async with self._steering_lock:
             if message:
                 cleaned_msg = message.strip()
@@ -985,12 +1017,13 @@ class SidecarCheckerWorkflow(
                     checker_group.members_of_role(CheckerAgent) if checker_group is not None else []
                 )
                 effective_sender = sender if sender is not None else self.coordinator
-                if steer:
+                if steer or eff_preempt:
                     for member in checkers:
                         if member.state == AgentState.RUNNING and await member.preempt_and_steer(
                             cleaned_msg,
                             sender=effective_sender,
                             queue_if_idle=False,
+                            preempt_background_wait=eff_preempt,
                         ):
                             self._preempted_in_turn.setdefault(member.agent_name, []).append(
                                 cleaned_msg
@@ -1067,15 +1100,16 @@ class SidecarCheckerWorkflow(
                 if cleaned_pending and cleaned_pending not in durable_directives:
                     feedback_parts.append(cleaned_pending)
             drained_inbox = False
-            # Drain ONLY this `checker`'s own inbox so parallel sibling Checkers never steal
+            # Drain ONLY this `checker`'s own mailbox so parallel sibling Checkers never steal
             # targeted Watchdog messages intended for another seat.
-            for entry in checker.pending_inbox():
+            pending_entries = checker.pending_inbox()
+            for entry in pending_entries:
                 msg = str(entry.get("message") or "").strip()
                 if msg and msg not in feedback_parts and msg not in durable_directives:
                     feedback_parts.append(msg)
                 drained_inbox = True
-            if checker.inbox:
-                checker.inbox.clear()
+            if pending_entries:
+                checker.clear_pending_inbox(preserve_oversight=False)
                 drained_inbox = True
             transient_feedback = "\n\n".join(feedback_parts) if feedback_parts else None
             needs_save = drained_inbox

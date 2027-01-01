@@ -21,15 +21,19 @@ from forersi.agent_runtimes.usage.store import (
     split_member_reference,
 )
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.mailbox import (
+    MessageDelivery,
+    canonicalize_logical_seat,
+)
 from forersi.workflow_runtimes.state_graph import (
     InboxMessage,
-    coalesce_inbox_messages,
     is_direct_oversight_sender,
     strip_self_speaker_prefix,
 )
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.mailbox import SessionMailbox
 
 __all__ = [
     "InboxNoticeCheckpoint",
@@ -59,16 +63,27 @@ class Workgroup:
         *,
         saved_agent_names: Mapping[str, str] | None = None,
         saved_member_names: Sequence[str] = (),
+        messages_directory: Path | None = None,
+        workflow: BaseWorkflow | None = None,
     ) -> None:
-        """Bind `workgroup_name` and optional saved resume member names."""
+        """Bind `workgroup_name`, optional saved resume member names, and owning `workflow`."""
         self.workgroup_name = workgroup_name
         self.saved_agent_names: dict[str, str] = dict(saved_agent_names or {})
         self.saved_member_names: list[str] = list(dict.fromkeys(saved_member_names))
+        self.messages_directory: Path | None = messages_directory
+        self._workflow: BaseWorkflow | None = workflow
         self.agents: dict[str, BaseAgent] = {}
         self.retired_records: dict[str, tuple[Path, ...]] = {}
         self.saved_inboxes: dict[str, list[InboxMessage]] = {}
         self._lifecycle_lock = asyncio.Lock()
         self._closing_agents: set[int] = set()
+
+    def _mailbox(self) -> SessionMailbox | None:
+        if self._workflow is not None:
+            return self._workflow.mailbox
+        for member in tuple(self.agents.values()):
+            return member.mailbox
+        return None
 
     def member[AgentT: BaseAgent](self, role: type[AgentT]) -> AgentT:
         """Return the active member of `role` in a workgroup with one instance per role."""
@@ -269,6 +284,12 @@ class Workgroup:
             recipient=raw_recipient if isinstance(raw_recipient, str) else None,
         )
 
+    def _logical_seat_for(self, agent_name: str) -> str:
+        return canonicalize_logical_seat(
+            agent_name,
+            default_workgroup=self.workgroup_name,
+        )
+
     def has_saved_inbox_for(
         self,
         agent_name: str,
@@ -276,15 +297,13 @@ class Workgroup:
         role_prefix: str | None = None,
         extra_reserved_names: Sequence[str] = (),
     ) -> bool:
-        """Return whether `saved_inboxes` holds at least one eligible unread notice for `agent_name`."""
-        return bool(
-            self._collect_saved_inbox(
-                agent_name,
-                role_prefix=role_prefix,
-                extra_reserved_names=extra_reserved_names,
-                consume=False,
-            )
-        )
+        """Return whether `mailbox.sqlite3` holds at least one pending message for `agent_name`'s seat."""
+        _ = role_prefix, extra_reserved_names
+        seat = self._logical_seat_for(agent_name)
+        mb = self._mailbox()
+        if mb is not None and mb.has_pending(seat):
+            return True
+        return bool(self.saved_inboxes.get(agent_name))
 
     def pop_saved_inbox(
         self,
@@ -293,13 +312,12 @@ class Workgroup:
         role_prefix: str | None = None,
         extra_reserved_names: Sequence[str] = (),
     ) -> list[InboxMessage]:
-        """Pop unread inbox notices for `agent_name`, falling back to retired same-role failover buffers."""
-        return self._collect_saved_inbox(
-            agent_name,
-            role_prefix=role_prefix,
-            extra_reserved_names=extra_reserved_names,
-            consume=True,
-        )
+        """Migrate any legacy `saved_inboxes` buffer into `mailbox.sqlite3` and return empty list."""
+        _ = role_prefix, extra_reserved_names
+        legacy = self.saved_inboxes.pop(agent_name, None)
+        if legacy:
+            self.stash_saved_inbox(agent_name, legacy)
+        return []
 
     def drain_saved_inbox_into(
         self,
@@ -308,119 +326,13 @@ class Workgroup:
         role_prefix: str | None = None,
         extra_reserved_names: Sequence[str] = (),
     ) -> int:
-        """Drain eligible `saved_inboxes` notices for live `agent` into `agent.inbox` in place."""
-        queued = self.pop_saved_inbox(
-            agent.agent_name,
-            role_prefix=role_prefix or agent.role_name.lower(),
-            extra_reserved_names=extra_reserved_names,
-        )
-        if not queued:
-            return 0
-        agent.inbox = coalesce_inbox_messages(
-            [*agent.inbox, *queued],
-            max_messages=BaseAgent.MAX_INBOX_MESSAGES,
-        )
-        return len(queued)
-
-    def _collect_saved_inbox(
-        self,
-        agent_name: str,
-        *,
-        role_prefix: str | None = None,
-        extra_reserved_names: Sequence[str] = (),
-        consume: bool,
-    ) -> list[InboxMessage]:
-        """Inspect (`consume=False`) or pop (`consume=True`) unread notices for `agent_name`."""
-        direct = (
-            self.saved_inboxes.pop(agent_name, None)
-            if consume
-            else self.saved_inboxes.get(agent_name)
-        )
-        if direct:
-            kept = [m for m in direct if self._should_keep_saved_notice(agent_name, m)]
-            if kept:
-                return kept
-        if not role_prefix or not self.saved_inboxes:
-            return []
-        if not (agent_name == role_prefix or agent_name.startswith(f"{role_prefix}-")):
-            return []
-        reserved_names = {
-            *self.agents.keys(),
-            *self.saved_member_names,
-            *self.saved_agent_names.values(),
-            *extra_reserved_names,
-        }
-        reserved_seats = {
-            (prefix, seat_num)
-            for name in reserved_names
-            for prefix, seat_num, _ in (parse_member_seat_and_generation(name),)
-            if prefix and seat_num >= 1
-        }
-        _, target_seat, _ = parse_member_seat_and_generation(agent_name)
-        matching_candidates = sorted(
-            (
-                (cand_seat >= 1 and target_seat >= 1 and cand_seat != target_seat, cand_name)
-                for cand_name in tuple(self.saved_inboxes)
-                if cand_name != agent_name and cand_name not in reserved_names
-                for cand_prefix, cand_seat, _ in (parse_member_seat_and_generation(cand_name),)
-                if cand_prefix == role_prefix
-                and not (
-                    cand_seat >= 1
-                    and target_seat >= 1
-                    and cand_seat != target_seat
-                    and (cand_prefix, cand_seat) in reserved_seats
-                )
-            ),
-            key=lambda pair: pair[0],
-        )
-
-        for cross_seat, candidate_name in matching_candidates:
-            orphaned = self.saved_inboxes.get(candidate_name)
-            if not orphaned:
-                if consume:
-                    self.saved_inboxes.pop(candidate_name, None)
-                continue
-            if not cross_seat:
-                if consume:
-                    self.saved_inboxes.pop(candidate_name, None)
-                eligible = [
-                    item for item in orphaned if self._should_keep_saved_notice(agent_name, item)
-                ]
-                if eligible:
-                    return eligible
-                continue
-
-            cand_retired = f"{self.workgroup_name}/{candidate_name}" in self.retired_records
-            eligible = []
-            retained: list[InboxMessage] = []
-            for item in orphaned:
-                has_coalesce = bool(str(item.get("coalesce_key") or "").strip())
-                raw_recipient = str(item.get("recipient") or "").strip()
-                if raw_recipient and not has_coalesce:
-                    rec_wg, sep, rec_member = raw_recipient.partition("/")
-                    if not _seat_matches_member_identity(
-                        workgroup_name=self.workgroup_name,
-                        agent_name=agent_name,
-                        candidate_workgroup=rec_wg.strip() if sep else None,
-                        candidate_member=rec_member.strip() if sep else raw_recipient,
-                    ):
-                        if not cand_retired:
-                            retained.append(item)
-                        continue
-                if has_coalesce or is_direct_oversight_sender(
-                    str(item.get("sender") or "workflow")
-                ):
-                    eligible.append(item)
-                elif not cand_retired:
-                    retained.append(item)
-            if consume:
-                if retained:
-                    self.saved_inboxes[candidate_name] = retained
-                else:
-                    self.saved_inboxes.pop(candidate_name, None)
-            if eligible:
-                return eligible
-        return []
+        """Migrate any legacy buffer into `mailbox.sqlite3` and report pending count for `agent`."""
+        _ = role_prefix, extra_reserved_names
+        legacy = self.saved_inboxes.pop(agent.agent_name, None)
+        if legacy:
+            self.stash_saved_inbox(agent.agent_name, legacy)
+        mb = self._mailbox() or agent.mailbox
+        return len(mb.peek_pending(agent.logical_seat_full_name))
 
     def stash_saved_inbox(
         self,
@@ -429,32 +341,37 @@ class Workgroup:
         *,
         prepend: bool = False,
     ) -> None:
-        """Preserve and coalesce unread inbox notices for `agent_name` across replacement or resume."""
-        cleaned: list[InboxMessage] = []
+        """Durably enqueue unread inbox notices into `mailbox.sqlite3` under `agent_name`'s logical seat."""
+        _ = prepend
+        seat = self._logical_seat_for(agent_name)
+        mb = self._mailbox()
         for entry in messages:
             if not self._should_keep_saved_notice(agent_name, entry):
                 continue
-            item: InboxMessage = {
-                "sender": str(entry["sender"]),
-                "message": str(entry["message"]),
-            }
             raw_key = entry.get("coalesce_key")
-            if isinstance(raw_key, str) and raw_key.strip():
-                item["coalesce_key"] = raw_key.strip()
+            clean_key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
             raw_recipient = entry.get("recipient")
-            if isinstance(raw_recipient, str) and raw_recipient.strip():
-                item["recipient"] = raw_recipient.strip()
-            if entry.get("urgent"):
-                item["urgent"] = True
-            cleaned.append(item)
-        if not cleaned:
-            return
-        existing = self.saved_inboxes.get(agent_name, [])
-        combined = [*cleaned, *existing] if prepend else [*existing, *cleaned]
-        self.saved_inboxes[agent_name] = coalesce_inbox_messages(
-            combined,
-            max_messages=BaseAgent.MAX_INBOX_MESSAGES,
-        )
+            clean_recipient = (
+                raw_recipient.strip()
+                if isinstance(raw_recipient, str) and raw_recipient.strip()
+                else f"{self.workgroup_name}/{agent_name}"
+            )
+            delivery = (
+                MessageDelivery.PREEMPT_STEER if entry.get("urgent") else MessageDelivery.NEXT_STEP
+            )
+            if mb is not None:
+                mb.enqueue_message(
+                    seat,
+                    sender=str(entry["sender"]),
+                    body=str(entry["message"]),
+                    recipient=clean_recipient,
+                    delivery=delivery,
+                    coalesce_key=clean_key,
+                )
+            else:
+                self.saved_inboxes.setdefault(agent_name, []).append(
+                    {"sender": str(entry["sender"]), "message": str(entry["message"])}
+                )
 
     def has_active_members(self, roles: Sequence[type[BaseAgent]] = ()) -> bool:
         """Return whether every required role (or existing member) is live and non-dormant."""
@@ -632,7 +549,11 @@ class Workgroups(Mapping[str, Workgroup]):
         """Create the workflow's `global` workgroup before any agents launch."""
         self.workflow = workflow
         self.workgroup_sequence = 0
-        self.global_workgroup = Workgroup(workflow.config.GLOBAL_WORKGROUP_NAME)
+        self.global_workgroup = Workgroup(
+            workflow.config.GLOBAL_WORKGROUP_NAME,
+            messages_directory=self._resolve_messages_directory(),
+            workflow=workflow,
+        )
         self.workgroups_by_name = {self.global_workgroup.workgroup_name: self.global_workgroup}
 
     def __getitem__(self, workgroup_name: str) -> Workgroup:
@@ -671,61 +592,21 @@ class Workgroups(Mapping[str, Workgroup]):
             workgroup_name,
             saved_agent_names=saved_agent_names,
             saved_member_names=saved_member_names,
+            messages_directory=self._resolve_messages_directory(),
+            workflow=self.workflow,
         )
         self.workgroups_by_name[workgroup_name] = created
         return created
 
     def snapshot_pending_inboxes(self) -> dict[str, list[InboxNoticeCheckpoint]]:
-        """Snapshot unread notices across saved workgroup buffers and live agents for checkpointing."""
-        combined_by_member: dict[str, list[InboxMessage]] = {}
-        for group in tuple(self.values()):
-            for agent_name, saved_entries in tuple(group.saved_inboxes.items()):
-                valid_saved = [entry for entry in saved_entries if entry.get("message")]
-                if valid_saved:
-                    key = f"{group.workgroup_name}/{agent_name}"
-                    combined_by_member.setdefault(key, []).extend(valid_saved)
-            for agent_name, agent in tuple(group.agents.items()):
-                valid_live = [entry for entry in agent.pending_inbox() if entry.get("message")]
-                if valid_live:
-                    key = f"{group.workgroup_name}/{agent_name}"
-                    combined_by_member.setdefault(key, []).extend(valid_live)
-
-        snapshots: dict[str, list[InboxNoticeCheckpoint]] = {}
-        for key, raw_entries in combined_by_member.items():
-            coalesced = coalesce_inbox_messages(
-                raw_entries,
-                max_messages=BaseAgent.MAX_INBOX_MESSAGES,
-            )
-            items = [
-                InboxNoticeCheckpoint(
-                    sender=str(entry["sender"]),
-                    message=str(entry["message"]),
-                    coalesce_key=(
-                        str(entry["coalesce_key"]).strip()
-                        if isinstance(entry.get("coalesce_key"), str)
-                        and str(entry["coalesce_key"]).strip()
-                        else None
-                    ),
-                    recipient=(
-                        str(entry["recipient"]).strip()
-                        if isinstance(entry.get("recipient"), str)
-                        and str(entry["recipient"]).strip()
-                        else None
-                    ),
-                    urgent=bool(entry.get("urgent")),
-                )
-                for entry in coalesced
-                if entry.get("message")
-            ]
-            if items:
-                snapshots[key] = items
-        return snapshots
+        """Return empty dict because unread notices persist transactionally in `mailbox.sqlite3`."""
+        return {}
 
     def restore_pending_inboxes(
         self,
         pending_inboxes: Mapping[str, Sequence[InboxNoticeCheckpoint]],
     ) -> None:
-        """Restore checkpointed unread agent notices into their owning `Workgroup.saved_inboxes`."""
+        """Migrate legacy checkpointed unread notices into `mailbox.sqlite3` on resume."""
         for full_name, notices in pending_inboxes.items():
             group_name, sep, member_name = full_name.partition("/")
             if not sep or not group_name or not member_name or not notices:
@@ -761,7 +642,8 @@ class Workgroups(Mapping[str, Workgroup]):
         return snapshots
 
     def clear_pending_inboxes(self) -> None:
-        """Clear saved and live unread agent inbox buffers when a workflow concludes."""
+        """Clear saved and live unread inbox entries in `mailbox.sqlite3` when a workflow concludes."""
+        self.workflow.mailbox.clear_pending()
         for group in tuple(self.values()):
             group.saved_inboxes.clear()
             for agent in tuple(group.agents.values()):
