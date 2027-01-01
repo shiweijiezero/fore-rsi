@@ -427,9 +427,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             raw_decl_path = resolve_target_task_declaration_path(target_dir) or (
                 target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "revision_1.json"
             )
-            standards = [
-                str(p) for p in resolve_principle_paths(("oversight", "eval", "code_style"))
-            ]
+            standards = [str(p) for p in resolve_principle_paths(("code_style",))]
             review_body = workflow.render_role_prompt(
                 "watchdog/review.j2",
                 {

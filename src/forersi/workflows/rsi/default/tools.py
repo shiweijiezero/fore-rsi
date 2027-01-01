@@ -102,7 +102,7 @@ if TYPE_CHECKING:
     from .workflow import RsiDefaultWorkflow
 
 type SupervisionAction = Literal["observe", "retire_candidate", "promote_candidate", "finish"]
-type RsiRejectionKind = Literal["none", "premise_or_bloat", "local_defect"]
+type RsiRejectionKind = Literal["premise_or_bloat", "local_defect"]
 
 __all__ = [
     "CheckerAgent",
@@ -426,7 +426,6 @@ class SupervisorAgent(BaseAgent):
         *,
         candidate_id: str | None = None,
         inner_task_file: str | None = None,
-        inner_task_submission: TaskSubmissionInput = None,
         submission_file: SubmissionFileInput = None,
     ) -> dict[str, object]:
         """Pre-stage `<inner>` with `parent_outer_session.json`, delegated budgets, and single-Watchdog defaults."""
@@ -436,7 +435,6 @@ class SupervisorAgent(BaseAgent):
             target_inner_session,
             candidate_id=candidate_id or self.active_candidate_id,
             inner_task_file=inner_task_file,
-            inner_task_submission=inner_task_submission,
             submission_file=submission_file,
             fallback_cfg=cfg,
         )
@@ -741,7 +739,7 @@ def validate_workflow_check(
         raise ToolError(
             "When `approved=False`, set `rejection_kind` to `'premise_or_bloat'` (auto-rolls back "
             "the inner workflow and retires the candidate) or `'local_defect'` (keeps the candidate "
-            "live for rework); `'none'` or omitting `rejection_kind` is not allowed."
+            "live for rework)."
         )
     if decision.approved and audit_candidate_dir and audit_candidate_dir.is_dir():
         validate_candidate_workflow_directory(
@@ -1207,7 +1205,6 @@ async def stage_managed_inner_session_files(
     *,
     candidate_id: str | None = None,
     inner_task_file: str | None = None,
-    inner_task_submission: TaskSubmissionInput = None,
     submission_file: SubmissionFileInput = None,
     fallback_cfg: AgentConfig | None = None,
     register_managed: bool = True,
@@ -1230,9 +1227,7 @@ async def stage_managed_inner_session_files(
         )
         if not explicit_task.is_file():
             raise ToolError(f"`inner_task_file` does not exist: {explicit_task}")
-    has_explicit_submission = inner_task_submission is not None or bool(
-        submission_file and submission_file.strip()
-    )
+    has_explicit_submission = bool(submission_file and submission_file.strip())
     if (
         explicit_task is not None
         and not has_explicit_submission
@@ -1240,9 +1235,9 @@ async def stage_managed_inner_session_files(
     ):
         raise ToolError(
             "`inner_task_file` cannot be staged alongside `staged_inner_roles` without "
-            "`inner_task_submission` or `submission_file`: pre-staged `inner_roles` would "
-            "either be dropped or overwrite `inner_task_file`. Pass `inner_task_submission` "
-            "or `submission_file` alongside `inner_task_file`, or omit `inner_task_file`."
+            "`submission_file`: pre-staged `inner_roles` would either be dropped or overwrite "
+            "`inner_task_file`. Pass `submission_file` alongside `inner_task_file`, or omit "
+            "`inner_task_file`."
         )
     inner_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     pointer = write_parent_outer_session_pointer(inner_dir, workflow.session_directory)
@@ -1260,7 +1255,7 @@ async def stage_managed_inner_session_files(
     base_sub: TaskSubmission | None = None
     if has_explicit_submission:
         base_sub = resolve_coordinator_task_submission(
-            inner_task_submission, submission_file, session_directory=workflow.session_directory
+            None, submission_file, session_directory=workflow.session_directory
         )
     elif explicit_task is None:
         outer_sub = outer_rev.task_submission
@@ -1392,9 +1387,7 @@ def supervisor_principle_file_paths() -> tuple[Path, ...]:
         ),
         None,
     )
-    return resolve_principle_paths(
-        ("oversight", "eval", "code_style", "code_review"), repository_root=repo_root
-    )
+    return resolve_principle_paths(("code_style", "code_review"), repository_root=repo_root)
 
 
 async def validate_non_recursive_inner_session(

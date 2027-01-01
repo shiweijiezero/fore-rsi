@@ -188,10 +188,16 @@ EXPERIMENTER_STATE_GRAPH: StateGraph[ExperimenterStep] = StateGraph(
     (
         StepSpec(
             state=ExperimenterStep.STUDY_ENVIRONMENT,
-            purpose="Prepare runtime/eval/workers/<seat>/, check machines and dependencies, and unblock #0.",
+            purpose=(
+                "Prepare runtime/eval/workers/<seat>/, check machines and dependencies, "
+                "and optionally run and submit baseline #0 in the same turn once ready."
+            ),
             template="experimenter/study_framework.j2",
-            exit_tools=frozenset({"complete_environment_study"}),
+            exit_tools=frozenset(
+                {"complete_environment_study", "submit_result", "schedule_checkin"}
+            ),
             allowed_next=frozenset({ExperimenterStep.AWAIT_QUEUE}),
+            allow_multiple=True,
         ),
         StepSpec(
             state=ExperimenterStep.AWAIT_QUEUE,

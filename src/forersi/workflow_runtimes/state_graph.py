@@ -60,6 +60,7 @@ __all__ = [
     "format_direct_speaker_note",
     "inbox_message_priority",
     "is_direct_oversight_sender",
+    "send_direct_team_message",
     "send_team_message",
     "step_model_tool_name",
     "strip_self_speaker_prefix",
@@ -686,6 +687,27 @@ def build_step_submission_tool(agent: BaseAgent, model_cls: type[BaseModel]) -> 
     return submit_step_model
 
 
+async def send_direct_team_message(
+    target: str,
+    message: str,
+    *,
+    caller: BaseAgent,
+) -> dict[str, object]:
+    """Send a 1-to-1 message to `target` (`<workgroup>/<member>`), queued for their next step."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    try:
+        return await caller.base_workflow.send_team_message(
+            sender=caller,
+            scope="member",
+            message=message,
+            target=target,
+            urgent=False,
+        )
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+
+
 async def send_team_message(
     message: str,
     target: str | None = None,
@@ -694,12 +716,7 @@ async def send_team_message(
     *,
     caller: BaseAgent,
 ) -> dict[str, object]:
-    """Send a direct 1-to-1 `scope="member"` note when a teammate needs concrete coordination.
-
-    Peer notes queue cleanly into the recipient's inbox for the next step boundary without
-    interrupting active tool execution; oversight roles keep `urgent=False` by default and reserve
-    `urgent=True` strictly for emergencies (cheating, infinite loops, or runaway resource waste).
-    """
+    """Send a scoped team message (`scope='member'` queues cleanly; `urgent=True` preempts in emergencies)."""
     from mcp.server.mcpserver.exceptions import ToolError
 
     try:

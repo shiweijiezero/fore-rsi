@@ -37,12 +37,9 @@ type PrincipleTopic = Literal[
 
 WHEEL_TOPIC_FILENAMES: dict[PrincipleTopic, str] = {
     "core": "core_principles.j2",
-    "eval": "eval_and_velocity.md",
-    "oversight": "oversight_and_hygiene.md",
     "ui_copy": "ui_and_copy.md",
     "code_style": "code_quality.md",
     "doc_style": "ui_and_copy.md",
-    "code_review": "blind_review.md",
 }
 
 REPO_DOC_OVERRIDES: dict[PrincipleTopic, str] = {

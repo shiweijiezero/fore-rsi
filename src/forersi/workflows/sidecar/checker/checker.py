@@ -134,19 +134,13 @@ class PublicationCandidateSpec:
 
 
 class PublicationVerdict(BaseModel):
-    """Four-field blind verification verdict for one candidate in `submit_publication_check`."""
+    """Blind verification verdict for one candidate in `submit_publication_check`."""
 
     model_config = ConfigDict(extra="forbid")
 
     exploration_item_id: RequiredText
     next_step: CheckerNextStep = Field(
-        description=(
-            "Where the Explorer routes next: `'study'` (settled cleanly -> study primary sources "
-            "and open the next branch, or deepen study before revising), `'reflect'` (pause 1 "
-            "lock-free turn to digest expectation misses, disproved assumptions, or repeated "
-            "pitfalls before acting next), or `'work'` (revise code/fix bug, strip failed code "
-            "to salvage a verified asset, or push this branch instead of giving up)."
-        ),
+        description="'study', 'reflect', or 'work' (revise only).",
     )
 
     @field_validator("next_step", mode="before")
@@ -157,53 +151,21 @@ class PublicationVerdict(BaseModel):
         return value
 
     outcome: CheckerOutcome = Field(
-        description=(
-            "4-tier settlement or revision outcome: `'mature'` (verified trunk win, #0 baseline, "
-            "parity-checked trunk cleanup/refactor, or trunk-ready speedup/foundation), "
-            "`'reference'` (preserved settled reference anchor with workspace intact: verified "
-            "constructive reusable kernel/verifier/profiler, `fix bug` repair, clean orthogonal "
-            "sub-module win, or runnable Gen-1 paradigm foundation — never pure negative-result "
-            "disproof shells), `'retire'` (confirmed failed/broken/dead-end, cosmetic churn, or "
-            "disproof-only branch whose workspace is reclaimed), or `'revise'` (send back to fix "
-            "defects, clean messy wins, strip noisy patches around a salvageable asset, or push "
-            "further)."
-        ),
+        description="'mature', 'reference', 'retire', or 'revise' (#0: mature/revise only; pre-commit: never mature).",
     )
     feedback: RequiredText = Field(
-        description=(
-            "Actionable feedback persisted to disk for the Explorer and later Checker rounds. "
-            "Never leak raw hidden holdout items, answers, or per-item failure logs from "
-            "the isolated private holdout directory (`.private_eval/<session>/`)."
-        ),
+        description="Actionable guidance for the Explorer (zero hidden holdout or `.private_eval` paths).",
     )
     reason: RequiredText = Field(
-        description=(
-            "Sole official progress recap, objective conclusion, causal attribution, and "
-            "expectation reconciliation for this node written into `record.md` and "
-            "`exploration_map.md`: briefly summarize what the branch actually changed and how "
-            "experiments progressed from firsthand on-disk evidence (full source modules, "
-            "start-to-finish raw logs, per-slice/per-domain metrics, `#0` & parent deltas, and "
-            "aggregate holdout consistency), state plainly whether the author's original plan "
-            "expectation held up and why any discrepancy occurred, and note any reusable assets "
-            "worth carrying forward. Never leak raw hidden holdout items, answers, per-item logs, "
-            "or `.private_eval/` paths into `reason` (it is readable by Explorers)."
-        ),
+        description="Official node recap, causal evidence, and expectation reconciliation for `record.md` (zero `.private_eval` leakage).",
     )
     falsified_landmark_labels: list[str] = Field(
         default_factory=list,
-        description=(
-            "Optional external landmark label(s) from `reference_landmarks.json` that this node's "
-            "verified evidence proved miscalibrated, impossible, or incomparable, so the host "
-            "marks them `falsified_by_checker=true`."
-        ),
+        description="Disproved `reference_landmarks.json` labels verified firsthand.",
     )
     recalibration_targets: list[str] = Field(
         default_factory=list,
-        description=(
-            "Optional ancestor node ID(s) (e.g. `['3', '7']`) whose earlier metrics appear "
-            "harness-bug-inflated based on this `fix bug` verification, waking `Watchdog` "
-            "immediately for recalibration."
-        ),
+        description="Ancestor node IDs exposed as bug-inflated by a `fix bug` repair (wakes `Watchdog`).",
     )
 
     @property
@@ -536,8 +498,7 @@ class CheckerAgent(BaseAgent):
             list(rev.task_submission.constraints.stop_conditions) if rev is not None else []
         )
         standards = ", ".join(
-            f"`{p}`"
-            for p in resolve_principle_paths(("code_review", "eval", "code_style", "ui_copy"))
+            f"`{p}`" for p in resolve_principle_paths(("code_review", "code_style", "ui_copy"))
         )
         task_file_line = (
             f"Task revision file: `{rev.revision_file_path.resolve()}`"

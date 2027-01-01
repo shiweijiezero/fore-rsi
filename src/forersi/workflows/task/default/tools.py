@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
@@ -52,7 +52,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     write_discovered_landmarks,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
-from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
@@ -79,7 +78,6 @@ __all__ = [
     "DiscoveredReferenceLandmark",
     "ExperimenterAgent",
     "ExplorerAgent",
-    "ParentExplorationNote",
     "ReferenceLandmarkKind",
     "persist_discovered_reference_landmarks",
 ]
@@ -98,24 +96,13 @@ type ReferenceLandmarkKind = Literal[
 ]
 
 
-class ParentExplorationNote(BaseModel):
-    """Structured per-parent attribution note avoiding free-key JSON maps under MCP schemas."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    parent_id: SingleLineText = Field(description="Parent exploration ID (e.g. `'0'` or `'#2'`).")
-    note: RequiredText = Field(
-        description="Concrete contribution or delta relative to `parent_id`."
-    )
-
-
 class DiscoveredReferenceLandmark(ReferenceBenchmark):
     """Calibrated external reference anchor persisted to `<session>/reference_landmarks.json`."""
 
     model_config = ConfigDict(extra="forbid")
     condition: str = Field(
         default="default",
-        description="Evaluation condition matching `#0` (`ExperimentMetricResult.condition`).",
+        description="Evaluation condition matching `#0`.",
     )
 
 
@@ -292,7 +279,11 @@ class ExplorerAgent(BaseAgent):
             register_agent_tool(self.complete_reflection),
             register_agent_tool(self.set_parents),
             register_agent_tool(self.open_node),
-            register_agent_tool(self.submit_experiment),
+            *(
+                (register_agent_tool(self.submit_experiment),)
+                if workflow.has_team_experimenter()
+                else ()
+            ),
             register_agent_tool(self.submit_for_check),
         ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
@@ -432,8 +423,6 @@ class ExplorerAgent(BaseAgent):
 
             self.workflow.checkpoint.study_rounds += 1
 
-            clean_sources = _normalize_external_refs(primary_sources)
-
             slot.feedback = None
             self.step_next_state = ExplorerStep(resolved_next)
             self.workflow.save_checkpoint()
@@ -443,7 +432,6 @@ class ExplorerAgent(BaseAgent):
             out: dict[str, object] = {
                 "study_rounds": self.workflow.checkpoint.study_rounds,
                 "next_step": resolved_next,
-                "primary_sources": clean_sources,
                 "summary": cleaned_summary,
             }
             if landmarks_count is not None:
@@ -654,12 +642,7 @@ class ExplorerAgent(BaseAgent):
         experiment_spec: str | None = None,
         queue_experiment: bool = False,
     ) -> dict[str, object]:
-        """Open a new exploring node `#N` directly from `STUDY`/`REFLECT` and enter `WORK` (or `AWAIT_EXPERIMENT`).
-
-        Anchor `expected_outcome` in the measurable bottleneck error or cost headroom observed in
-        preliminary probes (plus the primary condition that could make the change neutral or worse)
-        rather than ungrounded headline wishes.
-        """
+        """Open a new exploring node `#N` directly from `STUDY`/`REFLECT` and enter `WORK` (or `AWAIT_EXPERIMENT` if `queue_experiment=True`)."""
         async with self._claim_step_exit("open_node"):
             return await self._execute_open_node(
                 name=name,
@@ -943,7 +926,6 @@ class ExplorerAgent(BaseAgent):
 
     async def submit_experiment(
         self,
-        exploration_id: str | None = None,
         *,
         evaluation_mode: EvaluationMode = "full",
         experiment_spec: str | None = None,
@@ -958,10 +940,9 @@ class ExplorerAgent(BaseAgent):
         knowledge_refs: list[str] | None = None,
         reusable_contributions: list[str] | None = None,
     ) -> dict[str, object]:
-        """Queue `#N` to `Experimenter` (from `WORK` or `STUDY`) and enter `AWAIT_EXPERIMENT`."""
+        """Queue your active node `#N` to `Experimenter` and enter `$0` wait in `AWAIT_EXPERIMENT`."""
         async with self._claim_step_exit("submit_experiment"):
             return await self._execute_submit_experiment(
-                exploration_id=exploration_id,
                 evaluation_mode=evaluation_mode,
                 experiment_spec=experiment_spec,
                 expected_duration_seconds=expected_duration_seconds,
@@ -979,7 +960,6 @@ class ExplorerAgent(BaseAgent):
     async def _execute_submit_experiment(
         self,
         *,
-        exploration_id: str | None,
         evaluation_mode: EvaluationMode,
         experiment_spec: str | None,
         expected_duration_seconds: int | None,
@@ -1000,12 +980,7 @@ class ExplorerAgent(BaseAgent):
         slot = self.bound_slot
         if slot is None or slot.active_item_id is None:
             raise ToolError("No active exploration node is bound to this slot.")
-        raw_eid = exploration_id if exploration_id is not None else slot.active_item_id
-        eid = raw_eid.strip().lstrip("#")
-        if eid != slot.active_item_id:
-            raise ToolError(
-                f"Cannot submit `#{eid}` from this slot; active bound node is `#{slot.active_item_id}`."
-            )
+        eid = slot.active_item_id.strip().lstrip("#")
         try:
             item = self.workflow.exploration_pool.get(eid)
         except FileNotFoundError as error:
@@ -1027,7 +1002,6 @@ class ExplorerAgent(BaseAgent):
             target_metrics=target_metrics,
             probe_command=probe_command,
             probe_summary=probe_summary,
-            parent_notes=parent_notes,
             parent_exploration_ids=parent_exploration_ids,
             causal_notes=causal_notes,
             external_refs=external_refs,
@@ -1176,7 +1150,6 @@ class ExplorerAgent(BaseAgent):
 
     async def submit_for_check(
         self,
-        exploration_id: str | None = None,
         summary: str = "",
         *,
         causal_notes: str = "",
@@ -1186,10 +1159,9 @@ class ExplorerAgent(BaseAgent):
         knowledge_refs: list[str] | None = None,
         reusable_contributions: list[str] | None = None,
     ) -> dict[str, object]:
-        """Submit `#N` to `BLIND_CHECK` (from `WORK`, `STUDY`, or `REFLECT`); blind `Checker` settles `mature`, `reference`, `retire`, or `revise`."""
+        """Submit your active node `#N` to independent `BLIND_CHECK` for `mature`, `reference`, `retire`, or `revise`."""
         async with self._claim_step_exit("submit_for_check"):
             return await self._execute_submit_for_check(
-                exploration_id=exploration_id,
                 summary=summary,
                 causal_notes=causal_notes,
                 probe_command=probe_command,
@@ -1202,7 +1174,6 @@ class ExplorerAgent(BaseAgent):
     async def _execute_submit_for_check(
         self,
         *,
-        exploration_id: str | None,
         summary: str,
         causal_notes: str,
         probe_command: str | None,
@@ -1214,12 +1185,7 @@ class ExplorerAgent(BaseAgent):
         slot = self.bound_slot
         if slot is None or slot.active_item_id is None:
             raise ToolError("No active exploration node is bound to this slot.")
-        raw_eid = exploration_id if exploration_id is not None else slot.active_item_id
-        eid = raw_eid.strip().lstrip("#")
-        if eid != slot.active_item_id:
-            raise ToolError(
-                f"Cannot submit `#{eid}` for blind check from this slot; active bound node is `#{slot.active_item_id}`."
-            )
+        eid = slot.active_item_id.strip().lstrip("#")
         try:
             item = self.workflow.exploration_pool.get(eid)
         except FileNotFoundError as error:
@@ -1322,7 +1288,6 @@ class ExplorerAgent(BaseAgent):
         target_metrics: list[MetricTarget] | None,
         probe_command: str | None,
         probe_summary: str | None,
-        parent_notes: list[ParentExplorationNote] | None,
         parent_exploration_ids: list[str] | None,
         causal_notes: str | None,
         external_refs: list[str] | None,
@@ -1340,21 +1305,8 @@ class ExplorerAgent(BaseAgent):
             updates["probe_command"] = probe_command.strip()
         if probe_summary is not None:
             updates["probe_summary"] = probe_summary.strip()
-        note_parts: list[str] = []
         if causal_notes is not None and causal_notes.strip():
-            note_parts.append(causal_notes.strip())
-        elif causal_notes is None and item.causal_notes:
-            note_parts.append(item.causal_notes)
-        if parent_notes:
-            formatted = "\n".join(
-                f"- Parent `#{e.parent_id.strip().lstrip('#')}`: {e.note.strip()}"
-                for e in parent_notes
-                if e.parent_id.strip() and e.note.strip()
-            )
-            if formatted and formatted not in "\n".join(note_parts):
-                note_parts.append(formatted)
-        if causal_notes is not None or parent_notes:
-            updates["causal_notes"] = "\n\n".join(note_parts).strip()
+            updates["causal_notes"] = causal_notes.strip()
         if external_refs is not None:
             updates["external_refs"] = list(
                 dict.fromkeys([*item.external_refs, *_normalize_external_refs(external_refs)])
@@ -1452,7 +1404,7 @@ class ExplorerAgent(BaseAgent):
             if (
                 not ex_id
                 or ex_id == BASELINE_ID
-                or existing.status not in (*ACTIVE_EXPLORATION_STATUSES, "mature")
+                or existing.status not in ACTIVE_EXPLORATION_STATUSES
             ):
                 continue
             ex_parents = tuple(
@@ -1601,12 +1553,7 @@ class ExperimenterAgent(BaseAgent):
         }
 
     async def list_experiment_queue(self) -> dict[str, object]:
-        """Return the full evaluation queue across all pending and in-progress candidates.
-
-        Explorer `experiment_spec` entries describe what question or invariant to verify; any
-        attached command is advisory only. Experimenter holds full authority to optimize, batch,
-        tier, warm-reuse, or replace execution commands (using `label` + `#0` re-run if criteria change).
-        """
+        """Return pending and active evaluation queue entries (`experiment_spec` commands are advisory)."""
         entries = await asyncio.to_thread(
             self.workflow.experiments.list_queue,
             observer_seat=self.agent_name,
@@ -1619,11 +1566,7 @@ class ExperimenterAgent(BaseAgent):
         }
 
     async def claim_experiment(self, candidate_ids: list[str]) -> dict[str, object]:
-        """Atomically claim one or more queued `candidate_ids` before launching evaluation jobs.
-
-        Prevents sibling Experimenters from double-running the same candidate and persists
-        ownership across pause/resume restarts. Skip any candidate returned in `already_claimed_by`.
-        """
+        """Atomically claim queued `candidate_ids` before launching runs (skip any `already_claimed_by`)."""
         if not candidate_ids:
             raise ToolError("Pass at least one candidate ID to `claim_experiment`.")
         result = self.workflow.experiments.claim_candidates(self.agent_name, candidate_ids)
@@ -1640,18 +1583,7 @@ class ExperimenterAgent(BaseAgent):
         *,
         keep_queued: bool = False,
     ) -> dict[str, object]:
-        """Submit one or a batch of pure objective `ExperimentResultRecord` entries.
-
-        Pass `result={...}` for a single candidate or `results=[{...}, ...]` for a batch.
-        Declare `kind` (`"canonical"`, `"diagnostic"`, or `"early_stopped"`) explicitly on each
-        record, and declare `direction` (`"higher"` or `"lower"`, plus optional `unit`) on each
-        metric entry inside `metrics`.
-        Set `keep_queued=True` when reporting an intermediate fast-screen / stage result and
-        immediately continuing a follow-up full evaluation on the same checkout without waking
-        or bouncing back to the Explorer; the response includes `next_run_directory` for the
-        next stage's outputs. Default `keep_queued=False` settles the queue entry and wakes
-        the Explorer immediately.
-        """
+        """Submit single (`result`) or batch (`results`) objective measurements (`keep_queued=True` chains fast screen into full eval)."""
         self.require_tool_submission("submit_result")
         batch: list[ExperimentResultRecord] = []
         if result is not None:
@@ -1730,12 +1662,7 @@ class ExperimenterAgent(BaseAgent):
         watch_pids: list[int] | None = None,
         watch_done_paths: list[str] | None = None,
     ) -> dict[str, object]:
-        """Stateless `$0` sleep primitive (`<= 0` when idle) waking on enqueue, PID exit, done-path, inbox, or timer.
-
-        Pass `estimated_seconds_by_candidate` as each candidate's **total** expected wall-clock
-        duration in seconds from experiment start (elapsed + remaining, never remaining time
-        alone), used for neutral elapsed-vs-estimate display.
-        """
+        """Sleep at `$0` (`<= 0` sleeps until work arrives) with optional `watch_pids`/`watch_done_paths` wakeups and total-duration ETAs."""
         self.require_tool_submission("schedule_checkin")
         try:
             result = await asyncio.to_thread(

@@ -82,60 +82,36 @@ type AllocationProfileTuple = tuple[str, tuple[str, ...], tuple[str, ...]]
 
 
 class AgentAllocation(BaseModel):
-    """Declared backend harness, model, reasoning effort, subagent cap, and concurrency quota for one role."""
+    """Backend harness, model, effort, subagent cap, and concurrency quota for one role."""
 
     harness: AgentHarness | None = Field(
         default=None,
-        description=(
-            "Optional native agent CLI backend ('pi', 'codex', 'claude', or 'agy'). "
-            "Omit or use null when no role-specific backend was requested so the role inherits "
-            "the session's default --harness."
-        ),
+        description="CLI backend ('pi', 'codex', 'claude', 'agy'); null inherits --harness.",
     )
     model: RequiredText | None = Field(
         default=None,
-        description=(
-            "Optional model slug for this role allocation. Omit or use null to use the "
-            "backend CLI's native default model."
-        ),
+        description="Model slug; null uses the backend default.",
     )
     effort: ReasoningEffort | None = Field(
         default=None,
-        description=(
-            "Optional reasoning effort level for this role allocation. Omit or use null to "
-            "inherit the session's --effort or backend default ('high' for Antigravity, "
-            "'medium' for other backends) unless the user explicitly requested a different tier."
-        ),
+        description="Reasoning effort tier; null inherits session/backend default.",
     )
     quota: NonNegativeInt | Literal["unlimited"]
     max_subagents: NonNegativeInt | None = Field(
         default=None,
-        description=(
-            "Optional maximum number of concurrent subagents each member of this allocation may run "
-            "(defaults to 5 when omitted or null; 0 disables subagents)."
-        ),
+        description="Max concurrent subagents per seat (default 5; 0 disables).",
     )
     specialty: str = Field(
         default="",
-        description=(
-            "Optional specialization focus for members of this slot allocation (for example a "
-            "specific bottleneck or diagnostic subsystem); leave empty for general slots."
-        ),
+        description="Optional subsystem focus for this slot allocation.",
     )
     skills: tuple[str, ...] = Field(
         default=(),
-        description=(
-            "Optional subset of session skill slugs or names mounted specifically onto members "
-            "of this allocation; leave empty to mount all session skills."
-        ),
+        description="Optional skill slug subset for this allocation (empty mounts all).",
     )
     knowledge: tuple[str, ...] = Field(
         default=(),
-        description=(
-            "Optional subset of session or discoverable knowledge package names or "
-            "`<package>/<category>` subtopic slices mounted onto members of this allocation "
-            "(alongside `<session>/knowledge/`); leave empty to mount all session knowledge."
-        ),
+        description="Optional `<pkg>` or `<pkg>/<category>` knowledge slice subset (empty mounts all).",
     )
 
 

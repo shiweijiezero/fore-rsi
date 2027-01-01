@@ -739,9 +739,7 @@ async def _run_blind_checker(
                     "candidate": candidate,
                     "baseline_path": base_dir,
                     "operator_intent_path": operator_intent_file_path(workflow.session_directory),
-                    "principle_paths": resolve_principle_paths(
-                        ("code_review", "code_style", "oversight")
-                    ),
+                    "principle_paths": resolve_principle_paths(("code_review", "code_style")),
                     "active_inner_session": workflow.checkpoint.active_inner_session,
                     "output_directory": workflow.session_directory.parent.resolve(),
                     "author_claim_path": author_claim_path,

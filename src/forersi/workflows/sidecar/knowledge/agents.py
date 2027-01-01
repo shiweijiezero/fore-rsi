@@ -1171,8 +1171,7 @@ class KnowledgeWorkflowBase[
             else None
         )
         standards = [
-            str(p)
-            for p in resolve_principle_paths(("ui_copy", "code_style", "eval", "code_review"))
+            str(p) for p in resolve_principle_paths(("ui_copy", "code_style", "code_review"))
         ]
         return {
             **inherited,

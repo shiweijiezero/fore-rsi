@@ -114,6 +114,7 @@ from forersi.workflow_runtimes.state_graph import (
     coalesce_inbox_messages,
     format_bounded_inbox_notes,
     format_direct_speaker_note,
+    send_direct_team_message,
     send_team_message,
     step_model_tool_name,
 )
@@ -309,7 +310,17 @@ class BaseAgent:
         if self.allows_team_messaging and not any(
             tool.__name__ == send_team_message.__name__ for tool in bound_tools
         ):
-            bound_tools.append(register_agent_tool(send_team_message, caller=self))
+            is_oversight_sender = (
+                self.operator_chat_owned
+                or self.role_name == "Coordinator"
+                or self.activity_kind in ("coordinating", "supervising", "oversight")
+            )
+            if is_oversight_sender:
+                bound_tools.append(register_agent_tool(send_team_message, caller=self))
+            else:
+                direct_tool = register_agent_tool(send_direct_team_message, caller=self)
+                direct_tool.__name__ = send_team_message.__name__
+                bound_tools.append(direct_tool)
         if (
             self.enables_knowledge_search
             and self.mounts_session_knowledge
@@ -319,7 +330,11 @@ class BaseAgent:
             from forersi.workflow_runtimes.knowledge.search import search_agent_knowledge
 
             bound_tools.append(register_agent_tool(search_agent_knowledge, caller=self))
-        if not any(tool.__name__ == delegate_subagent.__name__ for tool in bound_tools):
+        if (
+            self.role_name != "Checker"
+            and agent_config.max_subagents != 0
+            and not any(tool.__name__ == delegate_subagent.__name__ for tool in bound_tools)
+        ):
             bound_tools.append(register_agent_tool(delegate_subagent, caller=self))
         self.core_tools: tuple[AgentTool, ...] = tuple(bound_tools)
         self.core_observed_tools: tuple[AgentTool, ...] = tuple(
