@@ -35,7 +35,6 @@ from pydantic_core import PydanticUndefined
 
 from forersi.agent_runtimes import AgentTool
 from forersi.agent_runtimes.base_runtime import InboxMessage as RuntimeInboxMessage
-from forersi.workflow_runtimes.knowledge.shared_docs import SharedVisibilityScope
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -711,7 +710,7 @@ async def send_direct_team_message(
 async def send_team_message(
     message: str,
     target: str | None = None,
-    scope: SharedVisibilityScope = "member",
+    scope: Literal["member"] = "member",
     urgent: bool = False,
     *,
     caller: BaseAgent,

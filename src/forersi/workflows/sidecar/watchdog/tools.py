@@ -8,7 +8,7 @@ from __future__ import annotations
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import (
@@ -348,7 +348,17 @@ class WatchdogAgent(BaseAgent):
 
     async def submit_watchdog_audit(
         self,
-        inspected_paths: list[str],
+        inspected_paths: Annotated[
+            list[str],
+            Field(
+                min_length=1,
+                description=(
+                    "Firsthand primary files inspected on disk during this check-in (source files, "
+                    "raw `artifacts/`, `transcript.jsonl`, `runtime/eval/workers/`, or the isolated "
+                    "holdout directory), never summary reports alone."
+                ),
+            ),
+        ],
         summary: str = "",
         *,
         messages: list[WatchdogMessage] | None = None,

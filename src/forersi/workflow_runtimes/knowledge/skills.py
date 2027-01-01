@@ -298,11 +298,12 @@ def discover_available_skills(
     """Discover all valid leaf skills across `local/skills/`, `skills/`, user config, and packaged roots."""
     base_wd = (working_directory or Path.cwd()).expanduser().resolve()
     roots = candidate_skill_roots(base_wd)
-    raw_matches: list[tuple[Path, str, str, str]] = []
+    raw_matches: list[tuple[Path, str, str, str, str]] = []
     seen_dirs: set[Path] = set()
-    seen_names: set[str] = set()
+    seen_rel_keys: set[str] = set()
 
     for tier, root_dir in roots:
+        resolved_root = root_dir.resolve()
         for leaf_dir in _collect_leaf_skill_dirs(root_dir):
             resolved_dir = leaf_dir.resolve()
             if resolved_dir in seen_dirs:
@@ -313,28 +314,46 @@ def discover_available_skills(
                 continue
             skill_file = resolved_dir / SKILL_FILENAME
             name, description = parse_skill_frontmatter(skill_file)
-            norm_name = _sanitize_skill_slug(name or resolved_dir.name).lower()
+            rel_path = resolved_dir.relative_to(resolved_root).as_posix()
+            rel_key = rel_path.lower()
             seen_dirs.add(resolved_dir)
-            if norm_name and norm_name in seen_names:
+            if rel_key in seen_rel_keys:
                 continue
-            if norm_name:
-                seen_names.add(norm_name)
-            raw_matches.append((resolved_dir, tier, name, description))
+            seen_rel_keys.add(rel_key)
+            raw_matches.append((resolved_dir, tier, name, description, rel_path))
 
     if not raw_matches:
         return ()
-    slugs = _assign_unique_skill_slugs([directory for directory, _, _, _ in raw_matches])
-    return tuple(
-        ResolvedSkill(
-            slug=slug,
-            name=name,
-            description=description,
-            source_directory=directory,
-            skill_file=directory / SKILL_FILENAME,
-            origin=tier,
+    dir_counts: dict[str, int] = {}
+    name_counts: dict[str, int] = {}
+    for resolved_dir, _, name, _, _ in raw_matches:
+        dir_key = _sanitize_skill_slug(resolved_dir.name).lower()
+        name_key = _sanitize_skill_slug(name or resolved_dir.name).lower()
+        dir_counts[dir_key] = dir_counts.get(dir_key, 0) + 1
+        name_counts[name_key] = name_counts.get(name_key, 0) + 1
+
+    results: list[ResolvedSkill] = []
+    for resolved_dir, tier, name, description, rel_path in raw_matches:
+        leaf_slug = _sanitize_skill_slug(resolved_dir.name)
+        dir_key = leaf_slug.lower()
+        name_key = _sanitize_skill_slug(name or resolved_dir.name).lower()
+        display_slug = (
+            rel_path
+            if (dir_counts.get(dir_key, 0) > 1 or name_counts.get(name_key, 0) > 1)
+            and "/" in rel_path
+            else leaf_slug
         )
-        for (directory, tier, name, description), slug in zip(raw_matches, slugs, strict=True)
-    )
+        results.append(
+            ResolvedSkill(
+                slug=display_slug,
+                name=name,
+                description=description,
+                source_directory=resolved_dir,
+                skill_file=resolved_dir / SKILL_FILENAME,
+                origin=tier,
+            )
+        )
+    return tuple(results)
 
 
 def load_snapshotted_session_skills(session_directory: Path) -> tuple[SnapshottedSkill, ...]:

@@ -61,6 +61,7 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     TaskSubmission,
     check_team_backends_ready,
     find_unpriced_budget_models,
+    read_task_active_windows,
     write_discovered_landmarks,
 )
 from forersi.workflow_runtimes.knowledge.resolver import (
@@ -86,7 +87,6 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     write_parent_outer_session_pointer,
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
-    collect_session_telemetry_metrics,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.standards import PRINCIPLES_DIR, resolve_principle_paths
@@ -546,12 +546,8 @@ class SupervisorAgent(BaseAgent):
             raise ToolError(f"Switch to `{cand_dir}` failed: {err}")
         self.workflow.register_managed_inner_session(inner_ref, make_active=True)
         self.workflow.record_candidate_inner_session(cid, inner_ref, register_managed=True)
-        elapsed = float(
-            (await asyncio.to_thread(collect_session_telemetry_metrics, inner_dir)).get(
-                "elapsed_seconds"
-            )
-            or 0.0
-        )
+        elapsed_val, _ = await asyncio.to_thread(read_task_active_windows, inner_dir)
+        elapsed = max(0.0, float(elapsed_val or 0.0))
         if cid == BASELINE_ID:
             self.workflow.checkpoint.observing_candidate_id = (
                 self.workflow.checkpoint.first_lap_hypothesis
@@ -1052,12 +1048,8 @@ async def reload_inner_session_with_workflow(
     rt = WorkflowRunner.runtime_directory(inner_dir)
 
     async def read_elapsed_seconds() -> float:
-        return float(
-            (await asyncio.to_thread(collect_session_telemetry_metrics, inner_dir)).get(
-                "elapsed_seconds"
-            )
-            or 0.0
-        )
+        elapsed_val, _ = await asyncio.to_thread(read_task_active_windows, inner_dir)
+        return max(0.0, float(elapsed_val or 0.0))
 
     def write_rec(
         status: str, *, elapsed_seconds: float, err: str | None = None, fb: Path | None = None

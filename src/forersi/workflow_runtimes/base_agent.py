@@ -582,36 +582,21 @@ class BaseAgent:
 
     def seat_prompt_knowledge_context(self, base_store: "KnowledgeStore") -> dict[str, Any]:
         """Build per-seat `knowledge_store`, `mounted_knowledge`, and `mounted_knowledge_slices` variables."""
-        from forersi.workflow_runtimes.knowledge.store import list_knowledge_companion_files
-
         slices = self.mounted_knowledge_slices()
         mounted_kbs = self.mounted_knowledge()
         scoped_store = self.seat_knowledge_store(base_store)
-        slice_entries: list[dict[str, Any]] = []
-        for kb, sub, focus_dir in slices:
-            comp_files = list_knowledge_companion_files(kb.directory, category=sub)
-            kb_root_resolved = kb.directory.resolve()
-            rel_comp_files = tuple(
-                (
-                    comp_file.resolve().relative_to(kb_root_resolved).as_posix()
-                    if comp_file.resolve().is_relative_to(kb_root_resolved)
-                    else comp_file.resolve().as_posix()
-                )
-                for comp_file in comp_files[:12]
-            )
-            slice_entries.append(
-                {
-                    "slug": kb.slug,
-                    "name": kb.name,
-                    "subtopic": sub,
-                    "spec": f"{kb.slug}/{sub}" if sub else kb.slug,
-                    "directory": kb.directory,
-                    "focus_directory": focus_dir,
-                    "index_path": kb.index_path,
-                    "companion_files": rel_comp_files,
-                    "companion_total": len(comp_files),
-                }
-            )
+        slice_entries: list[dict[str, Any]] = [
+            {
+                "slug": kb.slug,
+                "name": kb.name,
+                "subtopic": sub,
+                "spec": f"{kb.slug}/{sub}" if sub else kb.slug,
+                "directory": kb.directory,
+                "focus_directory": focus_dir,
+                "index_path": kb.index_path,
+            }
+            for kb, sub, focus_dir in slices
+        ]
         out: dict[str, Any] = {
             "knowledge_store": scoped_store,
             "mounted_knowledge": mounted_kbs,

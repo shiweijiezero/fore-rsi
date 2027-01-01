@@ -1070,11 +1070,7 @@ async def publish_attached_sidecar_submission(
     """Apply `new_submission` role quotas (preserving explicit `quota=0` roles) onto an attached sidecar."""
     from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 
-    sub_wf.cached_standby_targets = parent.cached_standby_targets
-    effective = await sub_wf.with_standby_harness_allocations(
-        sub_wf.effective_team_roles(new_submission.agent_team.roles),
-        constraints=constraints,
-    )
+    effective = sub_wf.effective_team_roles(new_submission.agent_team.roles)
     role_allocs = tuple(new_submission.agent_team.roles.get(zero_preserve_role, ()))
     if not any(a.quota != 0 for a in role_allocs):
         zeroed = [

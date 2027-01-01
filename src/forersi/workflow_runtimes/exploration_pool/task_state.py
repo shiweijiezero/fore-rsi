@@ -274,14 +274,11 @@ def write_discovered_landmarks(
     `<session>/reference_landmarks.json` path.
     """
     resolved_session = session_directory.expanduser().resolve()
-    existing_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
-    landmarks_path = resolve_session_brief_path(
-        resolved_session, REFERENCE_LANDMARKS_FILENAME, for_write=True
-    )
+    landmarks_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
     lock_path = landmarks_path.with_suffix(".lock")
     with exclusive_file_lock(lock_path, timeout_seconds=15.0):
         existing_landmarks, existing_superseded, existing_no_benchmarks = (
-            read_discovered_landmarks_state(existing_path)
+            read_discovered_landmarks_state(landmarks_path)
         )
 
         incoming_landmarks: list[ReferenceLandmark] = []
@@ -358,15 +355,12 @@ def mark_landmarks_falsified_by_checker(
     if not cleaned_labels:
         return 0
     resolved_session = session_directory.expanduser().resolve()
-    existing_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
-    landmarks_path = resolve_session_brief_path(
-        resolved_session, REFERENCE_LANDMARKS_FILENAME, for_write=True
-    )
+    landmarks_path = resolve_session_brief_path(resolved_session, REFERENCE_LANDMARKS_FILENAME)
     lock_path = landmarks_path.with_suffix(".lock")
     marked = 0
     with exclusive_file_lock(lock_path, timeout_seconds=15.0):
         existing_landmarks, existing_superseded, existing_no_benchmarks = (
-            read_discovered_landmarks_state(existing_path)
+            read_discovered_landmarks_state(landmarks_path)
         )
         if not existing_landmarks:
             return 0

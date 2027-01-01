@@ -15,6 +15,7 @@ from uuid import uuid4
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import ConfigDict, Field, ValidationError
 
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
@@ -51,7 +52,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_reference_landmarks,
     write_discovered_landmarks,
 )
-from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    NATIVE_SEARCH_HARNESSES,
+    probe_network_reachability,
+)
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
@@ -398,10 +402,18 @@ class ExplorerAgent(BaseAgent):
                     "enter `work`, or pass `next_step='study'` / `'reflect'`."
                 )
 
-            if not self.workflow.checkpoint.network_reachability:
-                self.workflow.checkpoint.network_reachability = await asyncio.to_thread(
-                    probe_network_reachability
-                )
+            has_native_search = (
+                canonical_harness_name(self.agent_runtime.agent_config.harness)
+                in NATIVE_SEARCH_HARNESSES
+            )
+            net_state = await asyncio.to_thread(
+                probe_network_reachability,
+                has_native_search=has_native_search,
+            )
+            if net_state != "offline":
+                self.workflow.checkpoint.network_reachability = net_state
+            elif self.workflow.checkpoint.network_reachability == "offline":
+                self.workflow.checkpoint.network_reachability = ""
             landmarks_count: int | None = None
             if (
                 discovered_landmarks is not None

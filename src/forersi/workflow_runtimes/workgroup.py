@@ -59,13 +59,11 @@ class Workgroup:
         *,
         saved_agent_names: Mapping[str, str] | None = None,
         saved_member_names: Sequence[str] = (),
-        messages_directory: Path | None = None,
     ) -> None:
-        """Bind `workgroup_name`, optional saved resume member names, and `runtime/messages/` root."""
+        """Bind `workgroup_name` and optional saved resume member names."""
         self.workgroup_name = workgroup_name
         self.saved_agent_names: dict[str, str] = dict(saved_agent_names or {})
         self.saved_member_names: list[str] = list(dict.fromkeys(saved_member_names))
-        self.messages_directory: Path | None = messages_directory
         self.agents: dict[str, BaseAgent] = {}
         self.retired_records: dict[str, tuple[Path, ...]] = {}
         self.saved_inboxes: dict[str, list[InboxMessage]] = {}
@@ -269,7 +267,6 @@ class Workgroup:
             sender=sender,
             message=raw_message,
             recipient=raw_recipient if isinstance(raw_recipient, str) else None,
-            messages_directory=self.messages_directory,
         )
 
     def has_saved_inbox_for(
@@ -635,21 +632,8 @@ class Workgroups(Mapping[str, Workgroup]):
         """Create the workflow's `global` workgroup before any agents launch."""
         self.workflow = workflow
         self.workgroup_sequence = 0
-        self.global_workgroup = Workgroup(
-            workflow.config.GLOBAL_WORKGROUP_NAME,
-            messages_directory=self._resolve_messages_directory(),
-        )
+        self.global_workgroup = Workgroup(workflow.config.GLOBAL_WORKGROUP_NAME)
         self.workgroups_by_name = {self.global_workgroup.workgroup_name: self.global_workgroup}
-
-    def _resolve_messages_directory(self) -> Path | None:
-        """Return `<team_root>/runtime/messages` for 1-to-1 mail provenance."""
-        with suppress(Exception):
-            root_wf = self.workflow.team_root_workflow()
-            shared_docs = getattr(root_wf, "shared_docs", None)
-            messages_dir = getattr(shared_docs, "messages_directory", None)
-            if isinstance(messages_dir, Path):
-                return messages_dir
-        return None
 
     def __getitem__(self, workgroup_name: str) -> Workgroup:
         """Return the registered `Workgroup` named `workgroup_name`."""
@@ -673,8 +657,6 @@ class Workgroups(Mapping[str, Workgroup]):
         """Return existing `workgroup_name` or register a named role pool / workgroup container."""
         existing = self.workgroups_by_name.get(workgroup_name)
         if existing is not None:
-            if existing.messages_directory is None:
-                existing.messages_directory = self._resolve_messages_directory()
             if saved_agent_names:
                 for role_key, name in saved_agent_names.items():
                     existing.saved_agent_names.setdefault(role_key, name)
@@ -689,7 +671,6 @@ class Workgroups(Mapping[str, Workgroup]):
             workgroup_name,
             saved_agent_names=saved_agent_names,
             saved_member_names=saved_member_names,
-            messages_directory=self._resolve_messages_directory(),
         )
         self.workgroups_by_name[workgroup_name] = created
         return created
@@ -817,55 +798,20 @@ def _is_point_to_point_worker_notice_for_seat(
     sender: str,
     message: str,
     recipient: str | None = None,
-    messages_directory: Path | None = None,
 ) -> bool:
-    """Return whether a persisted worker-sent notice belongs to `agent_name`'s 1-to-1 seat channel."""
+    """Return whether a persisted worker-sent notice explicitly targets `agent_name`'s seat."""
     body = strip_self_speaker_prefix(sender, message)
     if not body:
         return False
 
     clean_recipient = (recipient or "").strip()
-    if clean_recipient:
-        rec_wg, sep, rec_member = clean_recipient.partition("/")
-        return _seat_matches_member_identity(
-            workgroup_name=workgroup_name,
-            agent_name=agent_name,
-            candidate_workgroup=rec_wg.strip() if sep else None,
-            candidate_member=rec_member.strip() if sep else clean_recipient,
-        )
-
-    if messages_directory is None:
-        return False
-    direct_dir = messages_directory / "direct"
-    if not direct_dir.is_dir():
+    if not clean_recipient:
         return False
 
-    normalized_full = " ".join(message.split())
-    normalized_body = " ".join(body.split())
-    probes = tuple(dict.fromkeys(p for p in (normalized_full, normalized_body) if p))
-    if not probes:
-        return False
-
-    for direct_file in sorted(direct_dir.glob("*.md")):
-        stem = direct_file.stem
-        if "--" in stem:
-            file_wg, _, file_member = stem.partition("--")
-            cand_wg: str | None = file_wg
-        else:
-            cand_wg = None
-            file_member = stem
-        if not _seat_matches_member_identity(
-            workgroup_name=workgroup_name,
-            agent_name=agent_name,
-            candidate_workgroup=cand_wg,
-            candidate_member=file_member,
-        ):
-            continue
-        with suppress(OSError, UnicodeError):
-            channel_norm = " ".join(
-                direct_file.read_text(encoding="utf-8", errors="replace").split()
-            )
-            if any(probe in channel_norm for probe in probes):
-                return True
-
-    return False
+    rec_wg, sep, rec_member = clean_recipient.partition("/")
+    return _seat_matches_member_identity(
+        workgroup_name=workgroup_name,
+        agent_name=agent_name,
+        candidate_workgroup=rec_wg.strip() if sep else None,
+        candidate_member=rec_member.strip() if sep else clean_recipient,
+    )

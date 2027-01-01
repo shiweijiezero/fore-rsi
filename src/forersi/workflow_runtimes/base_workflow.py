@@ -689,18 +689,20 @@ class BaseWorkflow(ABC):
 
     def discoverable_optional_skills(self) -> tuple[ResolvedSkill, ...]:
         """Return valid optional skills in `local/skills/` and `skills/` not yet snapshotted onto this session."""
-        mounted_keys = {
-            *(skill.slug.lower() for skill in self.session_skills),
-            *(skill.name.lower() for skill in self.session_skills),
-            *(str(Path(skill.source_directory).resolve()) for skill in self.session_skills),
+        mounted_slugs = {skill.slug.lower() for skill in self.session_skills}
+        mounted_names = {skill.name.lower() for skill in self.session_skills}
+        mounted_sources = {
+            str(Path(skill.source_directory).resolve())
+            for skill in self.session_skills
+            if skill.source_directory
         }
         discovered = discover_available_skills(self.working_directory)
         return tuple(
             item
             for item in discovered
-            if item.slug.lower() not in mounted_keys
-            and item.name.lower() not in mounted_keys
-            and str(item.source_directory.resolve()) not in mounted_keys
+            if str(item.source_directory.resolve()) not in mounted_sources
+            and item.slug.lower() not in mounted_slugs
+            and ("/" in item.slug or item.name.lower() not in mounted_names)
         )
 
     def _resolve_declared_knowledge_spec(self, spec: str | Path) -> tuple[ResolvedKnowledge, ...]:
@@ -2089,24 +2091,17 @@ class BaseWorkflow(ABC):
         coalesce_key: str | None = None,
         recipient: str | None = None,
     ) -> bool:
-        """Queue `message` into `agent`'s inbox by default, or steer mid-turn only when `steer=True`."""
-        from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-        from forersi.workflow_runtimes.handoffs.turn_errors import TURN_RUNTIME_EXCEPTIONS
-        from forersi.workflow_runtimes.state_graph import format_direct_speaker_note
+        """Queue `message` into `agent`'s inbox by default, or preempt and steer mid-turn when `steer=True`."""
+        from forersi.workflow_runtimes.base_agent import AgentState
 
-        sender_label = BaseAgent.sender_label(sender)
-        if steer and agent.state == AgentState.RUNNING:
-            steered_msg = format_direct_speaker_note(sender_label, message, multi_speaker=False)
-            try:
-                async with asyncio.timeout(5.0):
-                    if await agent.send_message(steered_msg, mode="steer", sender=sender):
-                        return True
-            except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
-                logger.warning(
-                    "Could not steer {} immediately; queued notice for next turn: {}",
-                    agent.get_full_name(),
-                    error,
-                )
+        cleaned = message.strip()
+        if (
+            steer
+            and cleaned
+            and agent.state == AgentState.RUNNING
+            and await agent.preempt_and_steer(cleaned, sender=sender, queue_if_idle=False)
+        ):
+            return True
         can_queue = (
             agent.state != AgentState.FAILED
             and not agent.agent_runtime.closed
@@ -2132,21 +2127,23 @@ class BaseWorkflow(ABC):
         target: str | None = None,
         urgent: bool = False,
     ) -> dict[str, object]:
-        """Persist a scoped message and deliver point-to-point `scope="member"` notices.
+        """Persist and deliver a 1-to-1 `scope="member"` notice to one teammate.
 
         Visibility and delivery contract:
-            - Worker execution roles (`Explorer`, `Experimenter`, `Maintainer`, `Knowledge`, and any
-              non-orchestration/non-oversight role) are restricted strictly to 1-to-1
-              `scope="member"` when a specific teammate's immediate action is required; calls with
-              `scope="global"` or `"workgroup"` are declined without writing broadcast files so
-              shared findings stay in `record.md`, `target_profile.md`, and `runtime/eval/workers/`.
-            - `scope="member"` writes `runtime/messages/direct/<wg>--<agent>.md` and delivers into
-              the single addressed teammate's inbox (`<workgroup>/<agent>` or unambiguous `<agent>`).
-            - `scope="global"` / `"workgroup"` (orchestration and oversight roles only) write
-              statically to `runtime/messages/` without fanning out into worker inboxes.
+            - Only 1-to-1 `scope="member"` is supported; shared findings belong in durable disk
+              files (`record.md`, `target_profile.md`, `runtime/eval/workers/`) rather than
+              broadcast channels.
+            - Writes `runtime/messages/direct/<wg>--<agent>.md` and delivers into the addressed
+              teammate's inbox (`<workgroup>/<agent>` or unambiguous `<agent>`), honoring
+              `urgent=True` preemption only for orchestration and oversight senders.
         """
-        if scope not in ("global", "workgroup", "member"):
-            raise ValueError("scope must be one of: 'global', 'workgroup', 'member'.")
+        if scope != "member":
+            raise ValueError(
+                "send_team_message only supports 1-to-1 `scope='member'` with a specific "
+                "`target='<workgroup>/<member>'`. Record shared findings, falsifications, and "
+                "evaluation scripts on disk in `record.md`, `target_profile.md`, or "
+                "`runtime/eval/workers/`."
+            )
         clean_msg = normalize_team_message_newlines(message).strip()
         if not clean_msg:
             raise ValueError("message must be non-empty.")
@@ -2200,19 +2197,6 @@ class BaseWorkflow(ABC):
                 "oversight",
             )
 
-        if scope != "member" and not is_orchestration_or_oversight(sender):
-            return {
-                "delivered": False,
-                "scope": scope,
-                "delivered_to": [],
-                "guidance": (
-                    "Execution roles only use 1-to-1 `scope='member'` with a specific "
-                    "`target='<workgroup>/<member>'` when that single teammate must take concrete "
-                    "action. Record shared findings, falsifications, and evaluation scripts on disk "
-                    "in `record.md`, `target_profile.md`, or `runtime/eval/workers/`."
-                ),
-            }
-
         def iter_searchable_groups() -> list[tuple[BaseWorkflow, Workgroup]]:
             pairs: list[tuple[BaseWorkflow, Workgroup]] = []
             for owner_wf in team_workflows:
@@ -2238,95 +2222,6 @@ class BaseWorkflow(ABC):
                         seen_wgs.add(cand_wg)
                         pairs.append((owner_wf, owner_wf.workgroups.ensure(cand_wg)))
             return pairs
-
-        if scope == "global":
-            if target is not None and target.strip() and target.strip().lower() != "global":
-                raise ValueError("Omit `target` (or pass 'global') when scope='global'.")
-            resolved_audience = "global"
-            channel_path = await asyncio.to_thread(
-                root_wf.shared_docs.append_message,
-                sender=sender_id,
-                scope="global",
-                audience="global",
-                message=clean_msg,
-            )
-            return {
-                "scope": scope,
-                "audience": resolved_audience,
-                "delivered_to": delivered_to,
-                "channel_path": str(channel_path),
-            }
-
-        if scope == "workgroup":
-            raw_workgroup = (
-                target.strip() if target and target.strip() else sender.workgroup.workgroup_name
-            )
-            searchable_groups = iter_searchable_groups()
-            matched_pair: tuple[BaseWorkflow, Workgroup] | None = next(
-                (
-                    (owner_wf, candidate_group)
-                    for owner_wf, candidate_group in searchable_groups
-                    if candidate_group.workgroup_name == raw_workgroup
-                ),
-                None,
-            )
-            if matched_pair is None:
-                lowered = raw_workgroup.lower()
-                lowered_stem = lowered.rstrip("s")
-                matched_workgroups = [
-                    (owner_wf, candidate_group)
-                    for owner_wf, candidate_group in searchable_groups
-                    if candidate_group.workgroup_name.lower() == lowered
-                    or (
-                        bool(lowered_stem)
-                        and candidate_group.workgroup_name.lower().rstrip("s") == lowered_stem
-                    )
-                    or any(
-                        a.role_name.lower() == lowered
-                        for a in tuple(candidate_group.agents.values())
-                    )
-                ]
-                if len(matched_workgroups) == 1:
-                    matched_pair = matched_workgroups[0]
-            if matched_pair is None:
-                known = sorted(
-                    {
-                        candidate_group.workgroup_name
-                        for owner_wf, candidate_group in searchable_groups
-                        if candidate_group.workgroup_name
-                        not in (owner_wf.config.GLOBAL_WORKGROUP_NAME, "checkers")
-                    }
-                )
-                raise ValueError(
-                    f"Unknown workgroup {raw_workgroup!r} (available workgroups: {known or list(self.workgroups)})."
-                )
-            matched_wf, matched_group = matched_pair
-            if matched_group.workgroup_name == "checkers" or any(
-                a.role_name == "Checker" for a in tuple(matched_group.agents.values())
-            ):
-                raise ValueError("Independent Checker workgroups do not accept team messages.")
-            if (
-                matched_group.workgroup_name == matched_wf.config.GLOBAL_WORKGROUP_NAME
-                and all(is_entry_or_coordinator(a) for a in tuple(matched_group.agents.values()))
-                and not matched_wf.saved_workgroup_member_names(matched_group.workgroup_name)
-            ):
-                raise ValueError(
-                    "Use scope='global' to log a session-wide note rather than targeting the Coordinator workgroup."
-                )
-            resolved_audience = matched_group.workgroup_name
-            channel_path = await asyncio.to_thread(
-                root_wf.shared_docs.append_message,
-                sender=sender_id,
-                scope="workgroup",
-                audience=resolved_audience,
-                message=clean_msg,
-            )
-            return {
-                "scope": scope,
-                "audience": resolved_audience,
-                "delivered_to": delivered_to,
-                "channel_path": str(channel_path),
-            }
 
         raw_member = target.strip() if target and target.strip() else ""
         if not raw_member:

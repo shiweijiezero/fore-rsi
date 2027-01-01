@@ -1,85 +1,91 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Check candidate workflow AST overlay compatibility, import isolation, and <1ms rollback.
+"""Audit immutable candidate workflow packages for import isolation, prefixed templates, and rollback.
 
 Verification flow:
-    workflow.py source + local modules --> audit_overlay_compatibility (structural & local-import checks)
-                                       --> OverlayHostSimulator.validate_turn
-                                             +-- WorkflowValidationError --> keep overlay active
-                                             +-> runtime defect ---------> <1ms rollback to baseline
+    workflow.py source + templates --> audit_workflow_package (import & Jinja2 prefix checks)
+                                   --> WorkflowSwitchSimulator.switch_to
+                                         +-- boot succeeds --> status="active" in active_workflow.json
+                                         +-> boot defect ----> automatic rollback to previous/v0
 """
 
 from __future__ import annotations
 
 import ast
+import re
 import textwrap
 from collections.abc import Callable, Mapping, Set
 from dataclasses import dataclass
 
 __all__ = [
-    "HOT_SWITCH_INCOMPATIBLE_OVERRIDES",
-    "UNDELEGATED_LOOP_OVERRIDES",
-    "OverlayAuditReport",
-    "OverlayHostSimulator",
-    "WorkflowValidationError",
-    "audit_overlay_compatibility",
+    "BUILTIN_TEMPLATE_PREFIXES",
+    "ActiveWorkflowRecord",
+    "PackageAuditReport",
+    "WorkflowSwitchSimulator",
+    "audit_workflow_package",
 ]
 
-HOT_SWITCH_INCOMPATIBLE_OVERRIDES: frozenset[str] = frozenset(
+BUILTIN_TEMPLATE_PREFIXES: frozenset[str] = frozenset(
     {
-        "__init__",
-        "agent_roles",
-        "extra_subflow_workers",
+        "task-default/",
+        "task-inference/",
+        "rsi-default/",
+        "sidecar-checker/",
+        "sidecar-watchdog/",
+        "sidecar-knowledge-live/",
+        "sidecar-knowledge-distill/",
+        "sidecar-knowledge-survey/",
     }
 )
-UNDELEGATED_LOOP_OVERRIDES: frozenset[str] = frozenset({"run_workflow"})
-
-
-class WorkflowValidationError(ValueError):
-    """Intentional submission rejection returned to the agent without rolling back the overlay."""
+_EXTENDS_RE = re.compile(r"""\{%-?\s*extends\s+["']([^"']+)["']""")
 
 
 @dataclass(frozen=True, slots=True)
-class OverlayAuditReport:
-    """Static import-isolation and live hot-switch compatibility diagnosis for `workflow.py`."""
+class PackageAuditReport:
+    """Static import-isolation and template-prefix diagnosis for an immutable candidate workflow."""
 
     defined_members: tuple[str, ...]
-    incompatible_overrides: tuple[str, ...]
-    undelegated_overrides: tuple[str, ...]
     unportable_imports: tuple[str, ...]
+    unprefixed_extends: tuple[str, ...]
 
     @property
-    def is_live_overlay_compatible(self) -> bool:
-        """Return `True` when zero structural blockers, loop overrides, or leaky imports exist."""
-        return (
-            not self.incompatible_overrides
-            and not self.undelegated_overrides
-            and not self.unportable_imports
-        )
+    def is_switch_ready(self) -> bool:
+        """Return `True` when zero leaky imports or recursive unprefixed `extends` exist."""
+        return not self.unportable_imports and not self.unprefixed_extends
 
 
-def audit_overlay_compatibility(
+@dataclass(frozen=True, slots=True)
+class ActiveWorkflowRecord:
+    """Minimal `runtime/active_workflow.json` state written by `reload_inner_session_with_workflow`."""
+
+    status: str
+    workflow_dir: str
+    previous_workflow_dir: str | None
+    fallback_dir: str | None
+    error: str | None = None
+
+
+def audit_workflow_package(
     source_text: str,
     *,
     package_local_modules: Set[str] = frozenset(),
-) -> OverlayAuditReport:
-    """Inspect `workflow.py` AST for hot-switch blockers and leaky intra-package imports.
+    prompt_templates: Mapping[str, str] | None = None,
+) -> PackageAuditReport:
+    """Inspect `workflow.py` AST and optional Jinja2 templates before calling `switch_inner_workflow`.
 
     Flow:
         parse AST --> allow installed third-party packages while flagging bare unprefixed
                       imports of `package_local_modules` and parent-escaping `level > 1` imports
-                  --> check ClassDef members against HOT_SWITCH_INCOMPATIBLE_OVERRIDES and
-                      UNDELEGATED_LOOP_OVERRIDES
+                  --> scan candidate Jinja2 templates for unprefixed `extends` tags that would
+                      self-recurse under `PrefixLoader`
 
-    Called before writing `<candidate-dir>` to `runtime/.workflow-switch`. Mirrors
-    `compile_workflow_overlay` in `src/forersi/workflows/task/default/overlay.py`.
+    Mirrors `validate_candidate_workflow_directory` in `src/forersi/workflows/rsi/default/tools.py`.
     """
     tree = ast.parse(textwrap.dedent(source_text))
     defined: list[str] = []
-    incompatible: list[str] = []
-    undelegated: list[str] = []
     bad_imports: list[str] = []
+    bad_extends: list[str] = []
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -101,56 +107,59 @@ def audit_overlay_compatibility(
             continue
         for member in node.body:
             symbol = _extract_member_name(member)
-            if symbol is None:
-                continue
-            defined.append(symbol)
-            if symbol in HOT_SWITCH_INCOMPATIBLE_OVERRIDES:
-                incompatible.append(symbol)
-            elif symbol in UNDELEGATED_LOOP_OVERRIDES:
-                undelegated.append(symbol)
+            if symbol is not None:
+                defined.append(symbol)
 
-    return OverlayAuditReport(
+    for rel_name, template_text in (prompt_templates or {}).items():
+        for match in _EXTENDS_RE.finditer(template_text):
+            target = match.group(1).strip()
+            if not any(target.startswith(prefix) for prefix in BUILTIN_TEMPLATE_PREFIXES):
+                bad_extends.append(f"{rel_name} -> {target}")
+
+    return PackageAuditReport(
         defined_members=tuple(defined),
-        incompatible_overrides=tuple(incompatible),
-        undelegated_overrides=tuple(undelegated),
         unportable_imports=tuple(sorted(set(bad_imports))),
+        unprefixed_extends=tuple(sorted(set(bad_extends))),
     )
 
 
-class OverlayHostSimulator:
-    """Simulates `TaskDefaultWorkflow` exception routing and sub-millisecond pointer rollback."""
+class WorkflowSwitchSimulator:
+    """Simulates `switch_inner_workflow` activation and automatic `previous`/`v0` rollback."""
 
-    __slots__ = ("_active_hook", "_baseline_hook", "status")
+    __slots__ = ("active_dir", "record")
 
-    def __init__(self, baseline_hook: Callable[[Mapping[str, float]], None]) -> None:
-        self._baseline_hook = baseline_hook
-        self._active_hook = baseline_hook
-        self.status = "baseline"
+    def __init__(self, initial_dir: str) -> None:
+        self.active_dir = initial_dir
+        self.record = ActiveWorkflowRecord("active", initial_dir, None, None)
 
-    def mount_overlay(self, candidate_hook: Callable[[Mapping[str, float]], None]) -> None:
-        """Activate `candidate_hook` on the simulated host."""
-        self._active_hook = candidate_hook
-        self.status = "active"
-
-    def validate_turn(self, submission: Mapping[str, float]) -> tuple[str, str]:
-        """Run active validation hook and partition expected domain errors from code defects.
-
-        Flow:
-            call _active_hook(submission)
-              +-- returns None -----------------> ("accepted", status)
-              +-- raises WorkflowValidationError -> ("rejected:<msg>", "active")
-              +-> raises other Exception -------> restore _baseline_hook in <1ms & re-validate
-        """
+    def switch_to(
+        self,
+        candidate_dir: str,
+        boot_fn: Callable[[str], None],
+    ) -> ActiveWorkflowRecord:
+        """Activate `candidate_dir` or roll back automatically to `previous_workflow_dir`."""
+        previous = self.active_dir
         try:
-            self._active_hook(submission)
-            return ("accepted", self.status)
-        except WorkflowValidationError as exc:
-            return (f"rejected:{exc}", self.status)
+            boot_fn(candidate_dir)
         except Exception as exc:
-            self._active_hook = self._baseline_hook
-            self.status = f"rolled_back:{type(exc).__name__}"
-            self._active_hook(submission)
-            return ("accepted_after_rollback", self.status)
+            self.active_dir = previous
+            self.record = ActiveWorkflowRecord(
+                status="rolled_back",
+                workflow_dir=candidate_dir,
+                previous_workflow_dir=previous,
+                fallback_dir=previous,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return self.record
+        self.active_dir = candidate_dir
+        self.record = ActiveWorkflowRecord(
+            status="active",
+            workflow_dir=candidate_dir,
+            previous_workflow_dir=previous,
+            fallback_dir=None,
+            error=None,
+        )
+        return self.record
 
 
 def _extract_member_name(statement: ast.stmt) -> str | None:

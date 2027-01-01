@@ -61,7 +61,6 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     write_parent_outer_session_pointer,
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
-    SessionMonitor,
     collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
@@ -136,7 +135,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         cache_directory: Path | None = None,
     ) -> None:
         super().__init__(config, session_directory, cache_directory=cache_directory)
-        self.inner_monitor = SessionMonitor(self.session_directory.parent.resolve())
         self.inner_bootstrap_in_progress = False
         self.lead_subflow_concluded = False
         self._last_budget_refresh_at = 0.0
@@ -371,10 +369,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             "sleep_started_elapsed_seconds": None,
         }
 
-    def upstream_issues_path(self, *, for_write: bool = False) -> Path:
-        return resolve_session_brief_path(
-            self.session_directory, UPSTREAM_ISSUES_FILENAME, for_write=for_write
-        )
+    def upstream_issues_path(self) -> Path:
+        return resolve_session_brief_path(self.session_directory, UPSTREAM_ISSUES_FILENAME)
 
     def baseline_workspace_path(self) -> Path | None:
         with suppress(FileNotFoundError):
@@ -713,12 +709,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         self, location: str, summary: str, *, evidence_path: str = ""
     ) -> Path:
         """Append a deduplicated platform/runtime bug entry into root `upstream_issues.md`."""
-        existing_path = self.upstream_issues_path(for_write=False)
-        issues_path = self.upstream_issues_path(for_write=True)
+        issues_path = self.upstream_issues_path()
         issues_path.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
         existing = (
-            existing_path.read_text(encoding="utf-8")
-            if existing_path.is_file()
+            issues_path.read_text(encoding="utf-8")
+            if issues_path.is_file()
             else "# Upstream Platform Issues\n\n"
         )
         loc, desc = location.strip(), " ".join(summary.split())

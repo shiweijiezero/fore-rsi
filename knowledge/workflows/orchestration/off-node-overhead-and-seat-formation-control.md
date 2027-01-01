@@ -162,7 +162,7 @@ Primary database and session usage records across all three stages show how seat
 Three quantitative boundaries emerged directly from primary logs:
 
 1. Bounding active merges prevented subset storms. In Stage 1, letting 17 of 35 nodes run as multi-parent merges produced 11 retired merges, 9 of which were superseded subset merges (nodes 14 through 21 and node 23) whose parent sets were already contained in a single super-merge. Switching in Stages 2 and 3 to an 80% single-anchor majority with at most 1 to 2 active merge seats raised Stage 2 multi-parent maturity conversion to 78.6% (11 of 14 settled merges) and kept single-anchor seats advancing orthogonal subsystems.
-2. Quiet-window tuning cut supervision burn. Early in Stage 1, Watchdog spend reached 17.4% of cumulative session spend ($125.61 of $719.73) from frequent mid-coding check-ins. Raising `min_quiet_seconds` to 360 seconds and setting `settle_batch_size=2` brought Watchdog spend down to 10.5% in Stage 2 and 8.2% in Stage 3 without missing structural faults.
+2. Quiet-window tuning cut supervision burn. Early in Stage 1, Watchdog spend reached 17.4% of cumulative session spend ($125.61 of $719.73) from frequent mid-coding check-ins. Widening Watchdog `next_check_after_seconds` to 360 seconds and checking in after batches of settled nodes brought Watchdog spend down to 10.5% in Stage 2 and 8.2% in Stage 3 without missing structural faults.
 3. Off-node overhead remains stubborn unless idle agents sleep at zero tokens. Even with lower Watchdog share in Stage 3, total off-node shared overhead stayed near 43.7% because Experimenter orchestration ($258.44), Checker blind reviews ($107.65), Knowledge turns ($75.98), and rotation handoffs accumulate whenever manual LLM polling replaces deterministic queue execution.
 
 ### Cross-Domain Recalibration Boundaries
@@ -177,7 +177,7 @@ Forcing parallel single-anchor seats to edit disjoint peripheral files drives en
 
 ### Waking Supervisors on High-Frequency Wall Timers
 
-Polling an active session every 60 seconds during 12-minute evaluation runs burns supervisory tokens on empty status checks. Anchor `min_quiet_seconds` to at least half of one evaluation service interval and reserve immediate zero-delay wakeups strictly for hard circuit breakers such as stalled units, crashes, or queue exhaustion.
+Polling an active session every 60 seconds during 12-minute evaluation runs burns supervisory tokens on empty status checks. Anchor `next_check_after_seconds` to at least half of one evaluation service interval and reserve immediate zero-delay wakeups strictly for hard circuit breakers such as stalled units, crashes, or queue exhaustion.
 
 ### Leaving Superseded Subset Merges in the Evaluation Queue
 

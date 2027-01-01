@@ -15,17 +15,18 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from forersi.utils.paths import exclusive_file_lock, write_private_text
 
 __all__ = [
     "MESSAGES_DIR_NAME",
     "MESSAGE_HEADER_RE",
+    "NATIVE_SEARCH_HARNESSES",
     "NETWORK_REACHABILITY_ENV_VAR",
     "OPERATOR_INTENT_FILENAME",
     "REFERENCE_LANDMARKS_FILENAME",
     "TARGET_PROFILE_FILENAME",
-    "UPSTREAM_GRADUATION_FILENAME",
     "UPSTREAM_ISSUES_FILENAME",
     "WORKGROUPS_SHARED_DIR_NAME",
     "NetworkReachability",
@@ -44,14 +45,22 @@ type SharedVisibilityScope = Literal["global", "workgroup", "member"]
 type NetworkReachability = Literal["open", "search_only", "offline"]
 
 NETWORK_REACHABILITY_ENV_VAR = "FORERSI_NETWORK_REACHABILITY"
+NATIVE_SEARCH_HARNESSES: frozenset[str] = frozenset({"codex", "claude", "antigravity"})
+_PROXY_ENV_VARS: tuple[str, ...] = (
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+)
 _REACHABILITY_TTL_SECONDS = 120.0
-_CACHED_REACHABILITY: tuple[float, NetworkReachability] | None = None
+_CACHED_REACHABILITY: tuple[float, bool, bool] | None = None
 
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
 TARGET_PROFILE_FILENAME = "target_profile.md"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 UPSTREAM_ISSUES_FILENAME = "upstream_issues.md"
-UPSTREAM_GRADUATION_FILENAME = UPSTREAM_ISSUES_FILENAME
 
 MESSAGES_DIR_NAME = "messages"
 WORKGROUPS_SHARED_DIR_NAME = "workgroups"
@@ -73,11 +82,8 @@ _INLINE_MARKDOWN_EMPH_RE = re.compile(r"(\*\*|__)(.+?)\1")
 def resolve_session_brief_path(
     session_directory: Path,
     filename: str,
-    *,
-    for_write: bool = False,
 ) -> Path:
     """Resolve a session-root living brief (`operator_intent.md`, `target_profile.md`, etc.)."""
-    _ = for_write
     return session_directory.expanduser().resolve() / filename
 
 
@@ -253,44 +259,87 @@ def normalize_team_message_newlines(text: str) -> str:
     )
 
 
+def _configured_proxy_endpoints() -> list[tuple[str, int]]:
+    """Return unique `(host, port)` endpoints parsed from standard proxy environment variables."""
+    endpoints: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    for var in _PROXY_ENV_VARS:
+        raw = os.environ.get(var, "").strip()
+        if not raw:
+            continue
+        candidate = raw if "://" in raw else f"http://{raw}"
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").strip()
+        if not host:
+            continue
+        try:
+            port = parsed.port
+        except ValueError:
+            continue
+        if port is None:
+            scheme = parsed.scheme.lower()
+            if scheme == "https":
+                port = 443
+            elif scheme.startswith("socks"):
+                port = 1080
+            else:
+                port = 8080
+        endpoint = (host, port)
+        if endpoint not in seen:
+            seen.add(endpoint)
+            endpoints.append(endpoint)
+    return endpoints
 def probe_network_reachability(
     timeout_seconds: float = 0.8,
     *,
     force_refresh: bool = False,
+    has_native_search: bool = False,
 ) -> NetworkReachability:
-    """Detect current external network reachability (`open`, `search_only`, or `offline`)."""
+    """Detect current external network reachability (`open`, `search_only`, or `offline`).
+
+    Always respects `FORERSI_NETWORK_REACHABILITY` first, probes configured proxy endpoints before
+    falling back to bare TCP 443 checks, and avoids locking out external search as `"offline"`
+    when proxy variables are configured or the active harness exposes native web search.
+    """
     global _CACHED_REACHABILITY
     env_override = os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
     if env_override in ("open", "search_only", "offline"):
         return env_override  # type: ignore[return-value]
 
+    proxy_configured = any(os.environ.get(var, "").strip() for var in _PROXY_ENV_VARS)
     now = time.monotonic()
     if (
         not force_refresh
         and _CACHED_REACHABILITY is not None
         and (now - _CACHED_REACHABILITY[0]) < _REACHABILITY_TTL_SECONDS
+        and _CACHED_REACHABILITY[2] == proxy_configured
     ):
-        return _CACHED_REACHABILITY[1]
-
-    bound_timeout = max(0.3, float(timeout_seconds))
-    reachable = False
-    for host in ("api.github.com", "arxiv.org", "api.openalex.org"):
-        try:
-            with socket.create_connection((host, 443), timeout=bound_timeout):
-                reachable = True
-                break
-        except OSError:
-            continue
-
-    status: NetworkReachability
-    if not reachable:
-        status = "offline"
-    elif shutil.which("git") is None:
-        status = "search_only"
+        reachable = _CACHED_REACHABILITY[1]
     else:
-        status = "open"
-    _CACHED_REACHABILITY = (now, status)
-    return status
+        bound_timeout = max(0.3, float(timeout_seconds))
+        reachable = False
+        for proxy_host, proxy_port in _configured_proxy_endpoints():
+            try:
+                with socket.create_connection((proxy_host, proxy_port), timeout=bound_timeout):
+                    reachable = True
+                    break
+            except OSError:
+                continue
+        if not reachable:
+            for host in ("api.github.com", "arxiv.org", "api.openalex.org"):
+                try:
+                    with socket.create_connection((host, 443), timeout=bound_timeout):
+                        reachable = True
+                        break
+                except OSError:
+                    continue
+        _CACHED_REACHABILITY = (now, reachable, proxy_configured)
+
+    if reachable:
+        return "open" if shutil.which("git") is not None else "search_only"
+    if proxy_configured or has_native_search:
+        return "search_only"
+    return "offline"
 
 
 def list_cached_corpus_entries(

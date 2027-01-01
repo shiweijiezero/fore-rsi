@@ -2144,8 +2144,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "eval_directory": self.eval_directory,
             "eval_workers_directory": self.experiments.eval_workers_root(),
             "network_reachability": (
-                self.checkpoint.network_reachability
-                or os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
+                os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
+                or (
+                    self.checkpoint.network_reachability
+                    if self.checkpoint.network_reachability != "offline"
+                    else ""
+                )
                 or "unknown"
             ),
             "knowledge_store": self.knowledge_store,
