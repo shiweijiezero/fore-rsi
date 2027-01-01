@@ -137,12 +137,12 @@ impl MemberStateColumn {
         }
     }
 
-    fn pick_state_label<'a>(
+    fn pick_state_label(
         self,
-        member: &'a ForeRsiSidebarMember,
+        member: &ForeRsiSidebarMember,
         free_after_full_name: u16,
         is_zh: bool,
-    ) -> Option<&'a str> {
+    ) -> Option<&str> {
         if self.width == 0 {
             return None;
         }
