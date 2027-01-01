@@ -535,6 +535,11 @@ class SupervisorAgent(BaseAgent):
         prev_dir = read_inner_workflow_dir(inner_dir) or (
             str(p) if (p := self.workflow.baseline_workspace_path()) else None
         )
+        pre_switch_ids = (
+            await asyncio.to_thread(snapshot_inner_non_baseline_ids, inner_dir)
+            if cid != BASELINE_ID
+            else []
+        )
         ok, err = await reload_inner_session_with_workflow(
             inner_dir,
             target_workflow_dir=cand_dir,
@@ -566,7 +571,6 @@ class SupervisorAgent(BaseAgent):
                     else default_horizon
                 ),
             )
-            pre_switch_ids = await asyncio.to_thread(snapshot_inner_non_baseline_ids, inner_dir)
             hyp = FirstLapHypothesis(
                 switched_workflow_dir=str(cand_dir),
                 previous_workflow_dir=prev_dir,

@@ -354,7 +354,7 @@ class ExplorerPoolDriver:
                 submitted = await agent.request_submission(
                     prompt,
                     spec.expected_tool_calls(),
-                    is_step_complete=_slot_invalidated_externally,
+                    should_abort=_slot_invalidated_externally,
                 )
             finally:
                 agent.temporary_bound_node_ids = prior_bound

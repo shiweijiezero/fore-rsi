@@ -1550,7 +1550,7 @@ def provision_verification_workspace(
     with acquire_live_clone_source(source_workspace) as pinned:
         if not pinned:
             return None
-        provision_workspace_checkout_readonly(source_workspace, target)
+        provision_workspace_checkout_readonly(source_workspace, target, allow_alternates=True)
     return target
 
 

@@ -155,16 +155,19 @@ def provision_workspace_checkout_readonly(
     dest_workspace: Path,
     *,
     overwrite_non_empty: bool = False,
+    allow_alternates: bool = False,
 ) -> bool:
     """Materialize a standalone checkout at `dest_workspace` without mutating `source_workspace` or its `.git`.
 
-    Called by `--reference` adoption and read-only `sidecar-checker` verification checkouts.
+    Called by `--reference` adoption (self-contained `allow_alternates=False`) and ephemeral
+    read-only `sidecar-checker` verification checkouts (`allow_alternates=True`).
     """
     return materialize_workspace_checkout(
         source_workspace,
         dest_workspace,
         overwrite_non_empty=overwrite_non_empty,
         standalone_git=True,
+        allow_alternates=allow_alternates,
     )
 
 
@@ -1051,6 +1054,7 @@ def _try_cow_copy_tree(src: Path, dest: Path) -> bool:
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
     except (OSError, subprocess.SubprocessError):
+        remove_directory_tree(dest, ignore_errors=True)
         return False
     if proc.returncode != 0:
         remove_directory_tree(dest, ignore_errors=True)
@@ -1070,6 +1074,7 @@ def materialize_workspace_checkout(
     *,
     overwrite_non_empty: bool,
     standalone_git: bool,
+    allow_alternates: bool = False,
 ) -> bool:
     """Provision a native Git worktree or standalone Git checkout at `dest_workspace`.
 
@@ -1094,10 +1099,10 @@ def materialize_workspace_checkout(
             return False
 
     if (src / ".git").exists():
-        git_cloner = (
-            clone_standalone_git_with_overlay if standalone_git else clone_git_worktree_with_overlay
-        )
-        if git_cloner(src, dest):
+        if standalone_git:
+            if clone_standalone_git_with_overlay(src, dest, allow_alternates=allow_alternates):
+                return True
+        elif clone_git_worktree_with_overlay(src, dest):
             return True
 
     if dest.exists():
@@ -1169,12 +1174,15 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
 
 
 def _init_standalone_git_with_alternates(dest: Path, src: Path, head_rev: str) -> bool:
-    """Fast-path standalone read-only Git checkout sharing `src`'s object store via read-only `alternates`."""
+    """Fast-path ephemeral read-only Git checkout sharing `src`'s object store via `alternates`."""
     common_dir = resolve_git_common_dir(src)
     if common_dir is None:
         return False
     objects_dir = (common_dir / "objects").resolve()
     if not objects_dir.is_dir():
+        return False
+    objects_line = objects_dir.as_posix()
+    if "\n" in objects_line or "\r" in objects_line or objects_line.startswith(("#", '"')):
         return False
     if not prepare_clean_destination(dest, overwrite_non_empty=True):
         return False
@@ -1184,7 +1192,7 @@ def _init_standalone_git_with_alternates(dest: Path, src: Path, head_rev: str) -
         run_git(dest, ["config", "core.autocrlf", "false"], timeout=15, check=True)
         alternates = dest / ".git" / "objects" / "info" / "alternates"
         alternates.parent.mkdir(parents=True, exist_ok=True)
-        write_private_text(alternates, f"{objects_dir}\n", newline="\n")
+        write_private_text(alternates, f"{objects_line}\n", newline="\n")
         run_git(
             dest,
             ["checkout", "--detach", "--force", "-q", head_rev],
@@ -1197,12 +1205,19 @@ def _init_standalone_git_with_alternates(dest: Path, src: Path, head_rev: str) -
         return False
 
 
-def clone_standalone_git_with_overlay(src: Path, dest: Path) -> bool:
-    """Clone `src` into a standalone Git repo at `dest` via fast read-only alternates or shallow fetch, replaying dirty files."""
+def clone_standalone_git_with_overlay(
+    src: Path,
+    dest: Path,
+    *,
+    allow_alternates: bool = False,
+) -> bool:
+    """Clone `src` into a standalone Git repo at `dest` via shallow fetch (or alternates when opted in), replaying dirty files."""
     head_rev = resolve_git_head(src)
     if head_rev is None:
         return False
-    initialized = _init_standalone_git_with_alternates(dest, src, head_rev)
+    initialized = (
+        _init_standalone_git_with_alternates(dest, src, head_rev) if allow_alternates else False
+    )
     if not initialized:
         initialized = (
             init_standalone_git_from_fetch(

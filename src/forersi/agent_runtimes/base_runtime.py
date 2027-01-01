@@ -309,11 +309,11 @@ class AgentRuntime(ABC):
 
         Called by `create_agent_runtime` during `BaseAgent` initialization. Initializes independent
         locks for lifecycle transitions (`lifecycle`), preemption/abort serialization (`preempt_lock`),
-        and serialized prompt dispatch (`message_lock`). Always acquire locks in the canonical
-        order `lifecycle -> preempt_lock -> message_lock` (and before any harness `changed`
-        condition) so teardown, archival, preemption, and prompt delivery never deadlock or leave
-        an unauthorized process running on an archived or closed conversation.
-        and ordered sidebar badge updates (`pane_state_lock`).
+        serialized prompt dispatch (`message_lock`), and ordered sidebar badge updates
+        (`pane_state_lock`). Always acquire locks in the canonical order
+        `lifecycle -> preempt_lock -> message_lock` (and before any harness `changed` condition)
+        so teardown, archival, preemption, and prompt delivery never deadlock or leave an
+        unauthorized process running on an archived or closed conversation.
         """
         self.workgroup_name = workgroup_name
         self.agent_name = agent_name
@@ -1096,7 +1096,8 @@ class AgentRuntime(ABC):
     async def abort_and_archive_turn(self) -> bool:
         """Kill any hung CLI process tree out-of-band on wall-clock turn timeout and archive its native conversation.
 
-        Operates under `self.preempt_lock` without waiting for `wait_for_settle()` or
+        Operates under `self.lifecycle` and `self.preempt_lock` (acquiring `self.message_lock`
+        for archival and finalization) without waiting for `wait_for_settle()` or
         `foreground_turn_lock`. Moves the active session record into `.history-*` / `archive-*.jsonl`
         so token/USD billing and foldable dormant views remain 100% lossless while the next Turn 1
         opens a brand-new conversation UUID.

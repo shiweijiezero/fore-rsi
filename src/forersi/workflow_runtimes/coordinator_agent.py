@@ -1372,9 +1372,14 @@ async def commit_coordinator_task_submission(
         added_or_changed_benchmarks = [
             b for key, b in current_by_key.items() if prior_by_key.get(key) != b
         ]
-        removed_benchmark_labels = [
-            b.label for key, b in prior_by_key.items() if key not in current_by_key
-        ]
+        surviving_cond_labels = {(b.condition, b.label) for b in current_by_key.values()}
+        removed_benchmark_labels = list(
+            dict.fromkeys(
+                f"{b.condition}/{b.label}" if b.condition else b.label
+                for key, b in prior_by_key.items()
+                if key not in current_by_key and (b.condition, b.label) not in surviving_cond_labels
+            )
+        )
     if added_or_changed_benchmarks or removed_benchmark_labels:
         try:
             await asyncio.to_thread(

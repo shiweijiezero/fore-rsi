@@ -893,6 +893,7 @@ class BaseAgent:
         max_attempts: int | None = None,
         retry_prompt: str | Callable[[], str | None] | None = None,
         is_step_complete: Callable[[], bool] | None = None,
+        should_abort: Callable[[], bool] | None = None,
         post_turn_check: Callable[[], Awaitable[None]] | None = None,
         turn_timeout_seconds: float | None = None,
     ) -> bool:
@@ -926,6 +927,7 @@ class BaseAgent:
                 limit=limit,
                 retry_prompt=retry_prompt,
                 is_step_complete=is_step_complete,
+                should_abort=should_abort,
                 post_turn_check=post_turn_check,
                 turn_timeout_seconds=turn_timeout_seconds,
             )
@@ -939,6 +941,7 @@ class BaseAgent:
         limit: int = 1,
         retry_prompt: str | Callable[[], str | None] | None = None,
         is_step_complete: Callable[[], bool] | None = None,
+        should_abort: Callable[[], bool] | None = None,
         post_turn_check: Callable[[], Awaitable[None]] | None = None,
         turn_timeout_seconds: float | None = None,
     ) -> bool:
@@ -970,6 +973,8 @@ class BaseAgent:
         try:
             with self.track_step_active_work():
                 while loop_state.status == "not_submitted":
+                    if should_abort is not None and should_abort():
+                        return False
                     loop_state.loop_iterations += 1
                     if loop_state.loop_iterations > self.MAX_SUBMISSION_LOOP_ITERATIONS:
                         raise AgentNonRetryableTurnError(
@@ -990,6 +995,14 @@ class BaseAgent:
                         loop_state.sent_this_attempt = (
                             loop_state.sent_this_attempt or self._last_attempt_dispatched
                         )
+                        if should_abort is not None and should_abort():
+                            with suppress(OSError, ValueError, sqlite3.Error):
+                                await self.base_workflow.record_member_turn_usage_async(
+                                    self,
+                                    node_ids=self.active_usage_node_ids()
+                                    or self.temporary_bound_node_ids,
+                                )
+                            return False
                         already_completed = await self.handle_submission_turn_error(
                             error,
                             loop_state,
@@ -1018,6 +1031,12 @@ class BaseAgent:
                         attempt_elapsed=time.monotonic() - attempt_started,
                         total_elapsed=time.monotonic() - started,
                     )
+                    if (
+                        loop_state.status != "submitted"
+                        and should_abort is not None
+                        and should_abort()
+                    ):
+                        return False
                     if loop_state.status == "not_submitted":
                         if retry_prompt is None:
                             resolved_retry: str | None = None
@@ -1455,6 +1474,8 @@ class BaseAgent:
             if self.post_submission_quota_error is not None:
                 pending_quota_error = self.post_submission_quota_error
                 self.post_submission_quota_error = None
+                if self.agent_scheduler.has_depleted_quota_shift:
+                    await self.agent_scheduler.reconcile_quota_recovery()
                 pair_still_exhausted = self.agent_scheduler.is_pair_exhausted(
                     canonical_harness_name(self.agent_runtime.harness_name),
                     self.agent_runtime.agent_config.model,
