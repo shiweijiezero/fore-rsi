@@ -446,6 +446,10 @@ _CLAUDE_ISOLATED_SETTINGS_STRIP_KEYS = frozenset(
         "statusLine",
         "enableAllProjectMcpServers",
         "enabledMcpjsonServers",
+        "allowedMcpjsonServers",
+        "disabledMcpjsonServers",
+        "mcpServers",
+        "additionalDirectories",
         "outputStyle",
         "strictKnownMarketplaces",
     }

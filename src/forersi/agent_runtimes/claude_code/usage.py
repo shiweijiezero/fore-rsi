@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import suppress
@@ -327,7 +328,14 @@ def apply_claude_record(ledger: IncrementalFileLedger, parsed: dict[str, object]
         return
     msg_id = str(msg.get("id") or parsed.get("uuid") or f"line-{ledger.line_index}")
     cost_val = parsed.get("costUSD")
-    raw_cost = float(cost_val) if isinstance(cost_val, int | float) else None
+    raw_cost = (
+        float(cost_val)
+        if not isinstance(cost_val, bool)
+        and isinstance(cost_val, int | float)
+        and math.isfinite(cost_val)
+        and float(cost_val) > 0.0
+        else None
+    )
     model_str = str(msg["model"]) if isinstance(msg.get("model"), str) else None
     input_tokens = int_field(usage, "input_tokens")
     cache_read = int_field(usage, "cache_read_input_tokens")

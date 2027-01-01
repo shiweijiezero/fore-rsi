@@ -20,7 +20,7 @@ from functools import cache, partial, update_wrapper
 from inspect import signature
 from pathlib import Path
 from secrets import token_urlsafe
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, get_type_hints
 
 from forersi.config import user_state_dir
 from forersi.sessions.location import MCP_ADDRESS_DIR_NAME
@@ -219,15 +219,16 @@ class ToolMcpHost:
                         task_status.started(endpoint.url)
                         await endpoint.stop_event.wait()
                     finally:
-                        self.mcp_router.routes.remove(route)
-                        del self.tool_endpoints[server]
-                        if address_file is not None:
-                            try:
-                                if address_file.read_text(encoding="utf-8") == endpoint.url:
-                                    address_file.unlink()
-                            except FileNotFoundError:
-                                pass
-                        session_scope.cancel()
+                        try:
+                            if route in self.mcp_router.routes:
+                                self.mcp_router.routes.remove(route)
+                            self.tool_endpoints.pop(server, None)
+                            if address_file is not None:
+                                with suppress(OSError):
+                                    if address_file.read_text(encoding="utf-8") == endpoint.url:
+                                        address_file.unlink()
+                        finally:
+                            session_scope.cancel()
         finally:
             endpoint.closed_event.set()
 
@@ -257,23 +258,50 @@ def register_agent_tool(
 
     update_wrapper(registered_tool, tool)
     public = signature(tool)
+    tool_name = getattr(tool, "__name__", repr(tool))
     tool_globals = getattr(tool, "__globals__", None)
+    hint_map: dict[str, Any] = {}
+    with suppress(Exception):
+        hint_map = get_type_hints(tool, globalns=tool_globals, include_extras=True)
+
+    def _resolve_annotation(raw_ann: Any, *, label: str) -> Any:
+        ann = raw_ann
+        for _ in range(2):
+            if not isinstance(ann, str):
+                return ann
+            if not isinstance(tool_globals, dict):
+                raise TypeError(
+                    f"Tool {tool_name!r} {label} has unresolved string annotation {ann!r}."
+                )
+            try:
+                ann = eval(ann, tool_globals)
+            except Exception as error:
+                raise TypeError(
+                    f"Tool {tool_name!r} {label} has unresolved forward-reference annotation "
+                    f"{ann!r}: {error}"
+                ) from error
+        if isinstance(ann, str):
+            raise TypeError(
+                f"Tool {tool_name!r} {label} has unresolved forward-reference annotation {ann!r}."
+            )
+        return ann
+
     exposed_parameters = []
     resolved_annotations: dict[str, Any] = {}
     for parameter in public.parameters.values():
         if parameter.name in dependencies:
             continue
-        ann = parameter.annotation
-        if isinstance(ann, str) and isinstance(tool_globals, dict):
-            with suppress(NameError, SyntaxError, TypeError, AttributeError):
-                ann = eval(ann, tool_globals)
+        ann = _resolve_annotation(
+            hint_map.get(parameter.name, parameter.annotation),
+            label=f"parameter {parameter.name!r}",
+        )
         exposed_parameters.append(parameter.replace(annotation=ann))
         if ann is not public.empty:
             resolved_annotations[parameter.name] = ann
-    return_ann = public.return_annotation
-    if isinstance(return_ann, str) and isinstance(tool_globals, dict):
-        with suppress(NameError, SyntaxError, TypeError, AttributeError):
-            return_ann = eval(return_ann, tool_globals)
+    return_ann = _resolve_annotation(
+        hint_map.get("return", public.return_annotation),
+        label="return annotation",
+    )
     if return_ann is not public.empty:
         resolved_annotations["return"] = return_ann
     tool_wrapper: Any = registered_tool

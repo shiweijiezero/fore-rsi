@@ -81,6 +81,7 @@ class StepSpec[StateT: StrEnum]:
     exit_tools: frozenset[str]
     allowed_next: frozenset[StateT]
     require_all_exit_tools: bool = False
+    allow_multiple: bool = False
 
     def expected_tool_calls(self, *, step_name: str | None = None) -> ExpectedToolCalls:
         """Build the `ExpectedToolCalls` gate enforcing this step's single-purpose exit contract."""
@@ -90,6 +91,7 @@ class StepSpec[StateT: StrEnum]:
             step=step_name or str(self.state),
             tools=self.exit_tools,
             require_all=self.require_all_exit_tools,
+            allow_multiple=self.allow_multiple,
         )
 
 
@@ -284,6 +286,7 @@ class ExpectedToolCalls:
     step: str
     tools: frozenset[str]
     require_all: bool = True
+    allow_multiple: bool = False
 
     def __post_init__(self) -> None:
         """Reject empty `tools` sets so every workflow step tracks at least one MCP tool."""

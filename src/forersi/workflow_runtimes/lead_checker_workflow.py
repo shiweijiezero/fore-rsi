@@ -838,6 +838,26 @@ class LeadCheckerPoolWorkflow[
                 {lead_task, stop_task},
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            if (
+                stop_task in done
+                and not lead_task.done()
+                and self.config.drain_on_budget
+                and not self.shutting_down
+                and not self.stop_requested.is_set()
+                and self.task.recorded_stop is not None
+                and self.task.recorded_stop.is_budget_limit
+            ):
+                operator_stop = asyncio.create_task(self.stop_requested.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {lead_task, operator_stop},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not operator_stop.done():
+                        operator_stop.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await operator_stop
             if lead_task in done and not lead_task.cancelled():
                 lead_error = lead_task.exception()
                 if lead_error is not None:
@@ -2039,7 +2059,6 @@ class LeadCheckerPoolWorkflow[
         if (
             agent is None
             or self.shutting_down
-            or bool(self.checkpoint.pending_feedback)
             or any(reason.startswith("checker_") for reason in next_reasons)
         ):
             return False
@@ -2067,7 +2086,6 @@ class LeadCheckerPoolWorkflow[
             if detected_reason is None:
                 return False
             effective_reason = effective_reason or detected_reason
-        pending_acct_switch = agent.needs_boundary_seat_account_switch()
 
         prior_name = agent.agent_name
         role_name = agent.role_name
@@ -2085,7 +2103,7 @@ class LeadCheckerPoolWorkflow[
         workgroup = agent.workgroup
         successor_name = await retire_agent_onto_successor_seat(
             agent,
-            reason=effective_reason or f"compactions={agent.observed_compaction_events}",
+            reason=effective_reason or f"{agent.observed_compaction_events} context compactions",
             briefing=relay_briefing,
         )
         if successor_name not in workgroup.saved_member_names:
@@ -2097,17 +2115,6 @@ class LeadCheckerPoolWorkflow[
             self.set_saved_lead_agent_name(successor_name)
         if workgroup.saved_agent_names.get(role_name) in (None, prior_name):
             workgroup.saved_agent_names[role_name] = successor_name
-        if pending_acct_switch:
-            from forersi.agent_runtimes.account_profiles import bind_member_session_oauth_lease
-
-            await asyncio.to_thread(
-                bind_member_session_oauth_lease,
-                cfg.harness,
-                self.session_directory,
-                workgroup.workgroup_name,
-                successor_name,
-                default_model=cfg.model,
-            )
         self.save_checkpoint()
         self.publish_agent_states()
         return True

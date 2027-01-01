@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import replace
 from pathlib import Path
-from typing import ClassVar, Literal, Protocol, TypedDict, cast
+from typing import ClassVar, Literal, NotRequired, Protocol, TypedDict, cast
 from urllib.parse import quote, unquote
 
 from loguru import logger
@@ -106,6 +106,24 @@ _LINGERING_POST_REPLY_QUIESCENT_SECONDS = 1.5
 _LINGERING_NO_REPLY_WEDGED_SECONDS = 15.0
 _LINGERING_POST_INTERRUPT_SLEEP_SECONDS = 0.8
 _MAX_LINGERING_INTERRUPT_ATTEMPTS = 5
+PREEMPT_PROCESS_RECOVERY_NOTICE = (
+    "Note: Your prior CLI process tree was terminated to deliver this urgent update. "
+    "Any local background commands, watchers, or timers from that process were terminated "
+    "and will not send completion wakeups; any remote SSH jobs may still be running detached "
+    "on the remote host, so inspect and reconcile them before launching duplicates."
+)
+
+
+def append_preempt_process_recovery_notice(message: str) -> str:
+    """Append the factual process-tree termination notice to an urgent preemption steer."""
+    cleaned = message.strip()
+    if not cleaned:
+        return PREEMPT_PROCESS_RECOVERY_NOTICE
+    if PREEMPT_PROCESS_RECOVERY_NOTICE in cleaned:
+        return cleaned
+    return f"{cleaned}\n\n{PREEMPT_PROCESS_RECOVERY_NOTICE}"
+
+
 PAUSED_PANE_STATES: frozenset[str] = frozenset({"paused", "quota_exhausted"})
 TERMINAL_PANE_STATES: frozenset[str] = frozenset({"retired", "failed"})
 PRESERVED_PAUSE_MEMBER_STATES: frozenset[str] = frozenset(
@@ -156,6 +174,7 @@ __all__ = [
     "COMPLETED_WORKFLOW_TOKENS",
     "LOOPBACK_MCP_TIMEOUT_SECONDS",
     "PAUSED_PANE_STATES",
+    "PREEMPT_PROCESS_RECOVERY_NOTICE",
     "PRESERVED_PAUSE_MEMBER_STATES",
     "RESUMABLE_PAUSED_WORKFLOW_TOKENS",
     "TERMINAL_PANE_STATES",
@@ -163,6 +182,8 @@ __all__ = [
     "InboxMessage",
     "MessageDeliveryMode",
     "PromptStartTimeout",
+    "SteerMessage",
+    "append_preempt_process_recovery_notice",
     "member_pane_key",
     "parse_member_pane_key",
     "resolve_ephemeral_subagent_auth",
@@ -175,6 +196,12 @@ class InboxMessage(TypedDict):
 
     sender: str
     message: str
+
+
+class SteerMessage(InboxMessage):
+    """Buffered mid-turn steer entry binding urgent preemption strictly to its own message."""
+
+    preempt: NotRequired[bool]
 
 
 class PromptStartTimeout(RuntimeError):
@@ -298,7 +325,7 @@ class AgentRuntime(ABC):
         self.failed_pane_id: str | None = None
         self.failure: str | None = None
         self.queue: deque[str] = deque()
-        self.steers: deque[InboxMessage] = deque()
+        self.steers: deque[SteerMessage] = deque()
         self.pending_delivery: MessageDeliveryMode | None = None
         self.last_prompt_accepted = True
         self.closed = False
@@ -817,7 +844,6 @@ class AgentRuntime(ABC):
         """Release turn permits and either retain warm 0-PTY sticky daemons or hibernate to dormant."""
         if (
             self.closed
-            or not self.workspace_id
             or self.is_entry_pane
             or self.dormant
             or self.turn_in_progress
@@ -828,7 +854,6 @@ class AgentRuntime(ABC):
         async with self.lifecycle, self.message_lock:
             if (
                 self.closed
-                or not self.workspace_id
                 or self.is_entry_pane
                 or self.dormant
                 or self.turn_in_progress
@@ -1007,13 +1032,19 @@ class AgentRuntime(ABC):
         message: str,
         *,
         sender: str = "workflow",
+        preempt_background_wait: bool = True,
     ) -> bool:
         """Preempt any active mid-turn stream or tool execution and inject `message` in place.
 
         Preserves the active native session/thread/conversation ID so the running `wait_for_settle()`
         absorbs the mid-turn interruption and continues waiting for the steered continuation turn.
         """
-        await self.send_message(message, mode="steer", sender=sender)
+        await self.send_message(
+            message,
+            mode="steer",
+            sender=sender,
+            preempt_background_wait=preempt_background_wait,
+        )
         return True
 
     async def kick_and_archive_conversation(self) -> bool:
@@ -1038,9 +1069,8 @@ class AgentRuntime(ABC):
             self.turn_in_progress = False
             self.live_model_selection = None
             self.reset_step_completion()
-            if not self.is_entry_pane:
-                self.dormant = True
-                self.headless_active = False
+            self.dormant = True
+            self.headless_active = False
             if self.workspace_id and not self.is_entry_pane and not self.closed:
                 with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
                     pane = await self.mount_dormant_pane(
@@ -1050,9 +1080,8 @@ class AgentRuntime(ABC):
                     self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
                     manager.register(self)
         finally:
-            if not self.is_entry_pane:
-                self.dormant = True
-                self.headless_active = False
+            self.dormant = True
+            self.headless_active = False
             manager.release_turn_permit(self)
 
     async def wait_for_operator_turn(self) -> None:
@@ -1071,20 +1100,56 @@ class AgentRuntime(ABC):
         mode: MessageDeliveryMode = "queue",
         *,
         sender: str = "workflow",
+        preempt_background_wait: bool = False,
     ) -> None:
         """Deliver `message` to the native conversation via `"queue"` or `"steer"` mode.
 
         Called by `BaseAgent.send_message` after prepending queued workflow notices. Implementations
         must deliver `message` through a private control channel without clobbering any human draft
-        in the interactive prompt editor.
+        in the interactive prompt editor. When `preempt_background_wait=False`, steering must remain
+        strictly advisory and never terminate active background waits or subprocess trees.
         """
 
-    def enqueue_prompt(self, message: str, mode: MessageDeliveryMode, sender: str) -> None:
-        """Keep the sender with a buffered steer until the native runtime takes it."""
+    def enqueue_prompt(
+        self,
+        message: str,
+        mode: MessageDeliveryMode,
+        sender: str,
+        *,
+        preempt: bool = False,
+    ) -> None:
+        """Keep the sender (and per-entry `preempt` bit) with a buffered steer until taken."""
         if mode == "steer":
-            self.steers.append({"sender": sender, "message": message})
+            entry: SteerMessage = {"sender": sender, "message": message}
+            if preempt:
+                entry["preempt"] = True
+            self.steers.append(entry)
         else:
             self.queue.append(message)
+
+    def next_steer_is_preempt(self) -> bool:
+        """Return whether the front buffered steer requests urgent turn preemption."""
+        return bool(self.steers) and bool(self.steers[0].get("preempt"))
+
+    def has_preempt_steer(self) -> bool:
+        """Return whether any buffered steer requests urgent turn preemption."""
+        return any(bool(entry.get("preempt")) for entry in self.steers)
+
+    def coalesce_steers_for_preempt(self) -> bool:
+        """Coalesce buffered advisory steers ahead of an urgent preempt steer into one entry."""
+        if not self.has_preempt_steer():
+            return False
+        if len(self.steers) == 1:
+            return True
+        first_sender = str(self.steers[0].get("sender") or "workflow")
+        merged = "\n\n".join(
+            text for entry in self.steers if (text := str(entry.get("message") or "").strip())
+        )
+        self.steers.clear()
+        if merged:
+            self.steers.append({"sender": first_sender, "message": merged, "preempt": True})
+            return True
+        return False
 
     @property
     def has_pending_prompt(self) -> bool:
@@ -1239,6 +1304,10 @@ class AgentRuntime(ABC):
         """Return whether a foreground tool call is still executing inside the native CLI."""
         return False
 
+    def is_compacting(self) -> bool:
+        """Return whether the native CLI is actively executing context compaction."""
+        return False
+
     async def refresh_foreground_work_state(self) -> None:
         """Refresh cached foreground tool or compaction flags when polling a completed step."""
 
@@ -1260,17 +1329,22 @@ class AgentRuntime(ABC):
                         latest_output = max(latest_output, mapped)
         return latest_any, latest_output
 
-    async def interrupt_completed_turn(self) -> None:
-        """Settle a lingering native turn in place once its workflow step is complete and idle."""
+    async def interrupt_completed_turn(self, *, force: bool = False) -> None:
+        """Settle a lingering native turn in place once its single-exit workflow step committed.
+
+        When `force=False`, settles only once foreground tools have cleared; when `force=True`,
+        aborts post-exit runaway foreground tools while keeping non-error `completed_step` semantics
+        (never interrupting active context compaction).
+        """
 
     async def settle_lingering_completed_turn(self) -> None:
-        """Interrupt an orphaned native turn in place once post-submission output goes quiescent.
+        """Interrupt an orphaned native turn in place once a single-exit step commits.
 
         Normal turns finish naturally on their own (`wait_for_settle` wins first and cancels this
-        task). When a backgrounded non-daemon child task keeps a native CLI turn open after the
-        required MCP deliverable succeeded, all foreground tool calls finished, and the model's
-        closing reply stopped streaming, calls `interrupt_completed_turn()` so the session settles
-        cleanly in place without restarting the CLI process.
+        task). Only single-exit steps (`allow_multiple=False`) set `step_completed_event`. Once
+        committed, respects active context compaction, settles politely (`force=False`) when idle
+        after the closing reply or quiescent pause, and escalates to `force=True` if post-exit
+        foreground work lingers or polite interruption does not settle the turn.
         """
         started_wall = time.time()
         started_mono = time.monotonic()
@@ -1289,44 +1363,53 @@ class AgentRuntime(ABC):
                 tracked_completed_at = completed_at
                 interrupt_attempts = 0
             await self.refresh_foreground_work_state()
-            if self.has_active_foreground_work():
+            if self.is_compacting():
                 continue
             now = time.monotonic()
-            if self.last_stream_activity_at > 0.0:
-                latest_any = self.last_stream_activity_at
-                latest_output = self.last_assistant_activity_at
+            has_foreground = self.has_active_foreground_work()
+            if has_foreground:
+                if (now - completed_at) < _LINGERING_NO_REPLY_WEDGED_SECONDS:
+                    continue
+                should_force = True
             else:
-                latest_any, latest_output = await asyncio.to_thread(
-                    self.latest_stream_activity,
-                    started_wall=started_wall,
-                    started_mono=started_mono,
-                )
-            post_reply_quiescent = (
-                latest_output > completed_at + 0.1
-                and (now - latest_any) >= _LINGERING_POST_REPLY_QUIESCENT_SECONDS
-            )
-            no_reply_wedged = (
-                now - max(completed_at, latest_any)
-            ) >= _LINGERING_NO_REPLY_WEDGED_SECONDS
-            if post_reply_quiescent or no_reply_wedged:
-                if interrupt_attempts >= _MAX_LINGERING_INTERRUPT_ATTEMPTS:
-                    logger.warning(
-                        "{} lingering native turn did not settle after {} interrupt attempts; "
-                        "stopping in-place interrupt retries",
-                        self.session_display_name,
-                        interrupt_attempts,
+                if self.last_stream_activity_at > 0.0:
+                    latest_any = self.last_stream_activity_at
+                    latest_output = self.last_assistant_activity_at
+                else:
+                    latest_any, latest_output = await asyncio.to_thread(
+                        self.latest_stream_activity,
+                        started_wall=started_wall,
+                        started_mono=started_mono,
                     )
-                    return
-                interrupt_attempts += 1
-                logger.info(
-                    "{} settling lingering native turn in place after completed step (attempt {}/{})",
+                post_reply_quiescent = (
+                    latest_output > completed_at + 0.1
+                    and (now - latest_any) >= _LINGERING_POST_REPLY_QUIESCENT_SECONDS
+                )
+                no_reply_wedged = (
+                    now - max(completed_at, latest_any)
+                ) >= _LINGERING_NO_REPLY_WEDGED_SECONDS
+                if not (post_reply_quiescent or no_reply_wedged):
+                    continue
+                should_force = interrupt_attempts >= 1
+            if interrupt_attempts >= _MAX_LINGERING_INTERRUPT_ATTEMPTS:
+                logger.warning(
+                    "{} lingering native turn did not settle after {} interrupt attempts; "
+                    "stopping in-place interrupt retries",
                     self.session_display_name,
                     interrupt_attempts,
-                    _MAX_LINGERING_INTERRUPT_ATTEMPTS,
                 )
-                with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
-                    await self.interrupt_completed_turn()
-                await asyncio.sleep(_LINGERING_POST_INTERRUPT_SLEEP_SECONDS)
+                return
+            interrupt_attempts += 1
+            logger.info(
+                "{} settling lingering native turn in place after completed step (attempt {}/{}, force={})",
+                self.session_display_name,
+                interrupt_attempts,
+                _MAX_LINGERING_INTERRUPT_ATTEMPTS,
+                should_force,
+            )
+            with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
+                await self.interrupt_completed_turn(force=should_force)
+            await asyncio.sleep(_LINGERING_POST_INTERRUPT_SLEEP_SECONDS)
 
     async def close(
         self,
@@ -1822,7 +1905,7 @@ class AgentRuntime(ABC):
                     self.pane_id,
                     error,
                 )
-        if bool(self.workspace_id) and state in QUIESCENT_PANE_STATES:
+        if state in QUIESCENT_PANE_STATES:
             if self.is_entry_pane:
                 get_pane_activation_manager(self.terminal_session_name).release_turn_permit(self)
             elif state != "ready":

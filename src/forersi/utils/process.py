@@ -327,48 +327,40 @@ async def terminate_process_tree(
                 async with asyncio.timeout(timeout):
                     await process.wait()
     finally:
-        snapshot_descendants()
-        if job is not None:
-            with suppress(OSError):
-                job.close()
-        cleanup_cancelled = False
-        if sys.platform == "win32":
-            if process.returncode is None or seen_children:
-                try:
-                    await _run_windows_taskkill_tree(pid, timeout=2.0)
-                except asyncio.CancelledError:
-                    cleanup_cancelled = True
-        else:
-            if is_pgrp_leader:
-                with suppress(ProcessLookupError, PermissionError, OSError):
-                    os.killpg(pid, signal.SIGKILL)
-            _signal_posix_groups([pid, *seen_children], signal.SIGKILL, host_pgid=host_pgid)
+        import anyio
 
-        for child in seen_children.values():
-            with suppress(psutil.Error, OSError):
-                child.kill()
-        if process.returncode is None:
-            with suppress(ProcessLookupError, OSError):
-                process.kill()
-        try:
-            await _reap_process_shielded(process, timeout=5.0)
-        except asyncio.CancelledError:
-            cleanup_cancelled = True
-        if seen_children:
-            if not cleanup_cancelled:
+        with anyio.CancelScope(shield=True):
+            snapshot_descendants()
+            if job is not None:
+                with suppress(OSError):
+                    job.close()
+            if sys.platform == "win32":
+                if process.returncode is None or seen_children:
+                    with suppress(OSError, TimeoutError):
+                        await _run_windows_taskkill_tree(pid, timeout=2.0)
+            else:
+                if is_pgrp_leader:
+                    with suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(pid, signal.SIGKILL)
+                _signal_posix_groups([pid, *seen_children], signal.SIGKILL, host_pgid=host_pgid)
+
+            for child in seen_children.values():
                 with suppress(psutil.Error, OSError):
-                    try:
-                        await asyncio.to_thread(
-                            psutil.wait_procs,
-                            list(seen_children.values()),
-                            timeout=1.0,
-                        )
-                    except asyncio.CancelledError:
-                        cleanup_cancelled = True
-            for cid, child_proc in seen_children.items():
-                _reap_direct_posix_child(cid, proc=child_proc)
-        if cleanup_cancelled:
-            raise asyncio.CancelledError
+                    child.kill()
+            if process.returncode is None:
+                with suppress(ProcessLookupError, OSError):
+                    process.kill()
+            with suppress(OSError, TimeoutError):
+                await _reap_process_shielded(process, timeout=5.0)
+            if seen_children:
+                with suppress(psutil.Error, OSError):
+                    await asyncio.to_thread(
+                        psutil.wait_procs,
+                        list(seen_children.values()),
+                        timeout=1.0,
+                    )
+                for cid, child_proc in seen_children.items():
+                    _reap_direct_posix_child(cid, proc=child_proc)
 
 
 def process_create_time(process: psutil.Process) -> float:

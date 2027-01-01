@@ -469,11 +469,21 @@ def find_agy_transcript(
 ) -> Path | None:
     """Locate Antigravity's `transcript.jsonl` in workflow-owned `conversations/` or `~/.gemini`."""
     resolved_agy = agy_dir.resolve() if agy_dir is not None else None
+    mirrored_conv_root = (resolved_agy / "conversations") if resolved_agy is not None else None
+
+    def _is_mirrored_copy(path: Path) -> bool:
+        return mirrored_conv_root is not None and path.is_relative_to(mirrored_conv_root)
+
     cache_key = (resolved_agy, member_stem, conversation_id)
     now_mono = time.monotonic()
     with JSONL_CACHE_LOCK:
         cached = _AGY_TRANSCRIPT_PATH_CACHE.get(cache_key)
-        if cached is not None and (now_mono - cached[0]) < 120.0 and cached[1].is_file():
+        if (
+            cached is not None
+            and (now_mono - cached[0]) < 120.0
+            and cached[1].is_file()
+            and not _is_mirrored_copy(cached[1])
+        ):
             _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(cache_key)
             return cached[1]
         if member_stem is None and resolved_agy is not None:
@@ -482,6 +492,7 @@ def find_agy_transcript(
                 stem_less is not None
                 and (now_mono - stem_less[0]) < 120.0
                 and stem_less[1].is_file()
+                and not _is_mirrored_copy(stem_less[1])
             ):
                 return stem_less[1]
 
@@ -520,7 +531,7 @@ def find_agy_transcript(
                 if candidate.stat().st_size > owned_match.stat().st_size:
                     chosen = candidate.resolve()
                     break
-    if chosen is not None:
+    if chosen is not None and not _is_mirrored_copy(chosen):
         with JSONL_CACHE_LOCK:
             _AGY_TRANSCRIPT_PATH_CACHE[cache_key] = (now_mono, chosen)
             _AGY_TRANSCRIPT_PATH_CACHE.move_to_end(cache_key)
@@ -792,6 +803,37 @@ def build_agy_member_usage(
         and not built.usage.fully_priced
         and acp_cost_usd > built.usage.cost_usd
     ):
+        delta_usd = acp_cost_usd - built.usage.cost_usd
+        unpriced_entries = [
+            (model_name, model_usage)
+            for model_name, model_usage in built.by_model.items()
+            if model_usage.unpriced_tokens > 0
+        ]
+        total_unpriced_tokens = sum(u.unpriced_tokens for _, u in unpriced_entries)
+        updated_by_model = dict(built.by_model)
+        if unpriced_entries and total_unpriced_tokens > 0:
+            distributed = 0.0
+            for idx, (model_name, model_usage) in enumerate(unpriced_entries):
+                if idx + 1 == len(unpriced_entries):
+                    share_usd = max(0.0, delta_usd - distributed)
+                else:
+                    share_usd = delta_usd * (model_usage.unpriced_tokens / total_unpriced_tokens)
+                    distributed += share_usd
+                updated_by_model[model_name] = replace(
+                    model_usage,
+                    cost_usd=model_usage.cost_usd + share_usd,
+                    priced_tokens=model_usage.total_tokens,
+                    unpriced_tokens=0,
+                )
+        elif updated_by_model:
+            first_model = next(iter(updated_by_model))
+            first_usage = updated_by_model[first_model]
+            updated_by_model[first_model] = replace(
+                first_usage,
+                cost_usd=first_usage.cost_usd + delta_usd,
+                priced_tokens=first_usage.total_tokens,
+                unpriced_tokens=0,
+            )
         built = replace(
             built,
             usage=replace(
@@ -800,6 +842,7 @@ def build_agy_member_usage(
                 priced_tokens=built.usage.total_tokens,
                 unpriced_tokens=0,
             ),
+            by_model=updated_by_model,
         )
     return built
 

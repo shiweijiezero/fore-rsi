@@ -54,6 +54,7 @@ from forersi.agent_runtimes.authentication import (
     cached_account_auth_probe,
     prompt_login_choice,
     prompt_secret,
+    resolve_env_home,
     run_auth_probe,
     run_interactive_login,
     run_isolated_or_default_sign_in,
@@ -664,10 +665,8 @@ def _read_auth_state(*, home: Path | None = None) -> dict[str, object]:
 
 
 def _resolve_cli_dir(environment: Mapping[str, str] | None) -> Path:
-    if environment is not None and (
-        rh := str(environment.get("HOME") or environment.get("USERPROFILE") or "").strip()
-    ):
-        cand = Path(rh).expanduser() / ".gemini" / "antigravity-cli"
+    if (env_home := resolve_env_home(environment)) is not None:
+        cand = env_home / ".gemini" / "antigravity-cli"
         with suppress(OSError):
             return cand.resolve()
         return cand

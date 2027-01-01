@@ -26,6 +26,7 @@ from forersi.agent_runtimes.antigravity.telemetry.usage import (
     discover_agy_descendant_ids,
     find_agy_transcript,
 )
+from forersi.agent_runtimes.authentication import resolve_env_home
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
@@ -36,6 +37,7 @@ from forersi.agent_runtimes.ephemeral import (
 from forersi.agent_runtimes.isolation import (
     agy_isolated_homes_root,
     build_isolated_harness_env,
+    cwd_has_repo_local_skills,
     remove_isolated_agy_home,
     stage_isolated_agy_home,
 )
@@ -201,8 +203,7 @@ async def run_agy_ephemeral_subagent(
             env = build_isolated_harness_env("antigravity", mode="oauth", base_env=filtered_env)
             if adc_enabled:
                 env["AGY_ADC_AUTH"] = filtered_env["AGY_ADC_AUTH"]
-        source_home_raw = env.get("HOME") or env.get("USERPROFILE")
-        source_home = Path(source_home_raw).expanduser() if source_home_raw else host_home
+        source_home = resolve_env_home(env) or host_home
         try:
             isolated_home = stage_isolated_agy_home(source_home, home_tmp_dir)
             env["FORERSI_HOST_HOME"] = str(host_home)
@@ -228,8 +229,10 @@ async def run_agy_ephemeral_subagent(
                     f"{runner_dir}{os.pathsep}{current_path}" if current_path else runner_dir
                 )
 
-            use_ephemeral_ws_cwd = read_only or (
-                has_mounted_skills and is_isolated_session_cwd(cwd)
+            use_ephemeral_ws_cwd = (
+                read_only
+                or is_isolated_session_cwd(cwd)
+                or cwd_has_repo_local_skills(cwd)
             )
             add_dir_candidates = (
                 (ephemeral_ws.resolve(), cwd.resolve(), *resolved_extra_dirs)

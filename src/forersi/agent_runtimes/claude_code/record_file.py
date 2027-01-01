@@ -208,7 +208,11 @@ def session_directory(member: Path) -> Path:
     return member.parent / "projects" / "agents" / member.stem
 
 
-def heal_dangling_claude_tool_uses(transcript_path: Path) -> int:
+def heal_dangling_claude_tool_uses(
+    transcript_path: Path,
+    *,
+    reason: str = "Interrupted mid-turn before tool execution finished.",
+) -> int:
     """Trim any partial trailing line and close unmatched root `tool_use` blocks for `--resume`."""
     if not transcript_path.is_file():
         return 0
@@ -282,7 +286,7 @@ def heal_dangling_claude_tool_uses(transcript_path: Path) -> int:
                         "type": "tool_result",
                         "tool_use_id": tid,
                         "is_error": True,
-                        "content": "[Preempted mid-turn by workflow supervisor to deliver urgent factual update]",
+                        "content": reason,
                     }
                     for tid in dangling
                 ],

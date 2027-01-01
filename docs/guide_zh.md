@@ -395,7 +395,7 @@ forersi --session nightly-run
 
 点击 `[|| 暂停]`（或因预算、额度上限暂停）时，系统只停止新模型回合，不触发 `runtime/eval/workers/<seat>/cleanup.sh` 强杀健康的后台压测；恢复后 `Experimenter` 直接检查原进程与 `artifacts/`。执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点 `[■ 终止]` 则会立即终止本地与远端实验进程，释放加速卡。
 
-会话触达活跃时长、美元（默认 `$80`）或 Token 预算上限暂停后，打开 `forersi --session nightly-run` 点击顶栏一键追加按钮（或按 `b` 修改上限）即可续跑。也可以在 `forersi resume` 传入 `--budget`、`--timeout` 或对智能体不可见的 `--pause-after-cost`，或在聊天窗让 Coordinator 上调预算。
+会话触达活跃时长、美元（默认 `$80`）或 Token 预算上限暂停后，打开 `forersi --session nightly-run` 点击顶栏一键追加按钮（或按 `b` 修改上限）即可续跑。也可以在 `forersi resume` 传入 `--budget`、`--timeout`、`--drain-on-budget`（默认关闭，显式开启后触达预算上限时等待在途回合自然收尾再暂停）或对智能体不可见的 `--pause-after-cost`，或在聊天窗让 Coordinator 上调预算。
 
 当后端账号触发额度上限或 OAuth 授权到期时，ForeRSI 先把受影响席位切到池内健康账号，池内耗尽再递补后备模型。若无可用账号或模型，会话保留各成员原名称、对话历史与在途租约原地暂停，恢复后在原槽位继续。
 

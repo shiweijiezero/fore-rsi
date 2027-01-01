@@ -132,7 +132,7 @@ async function readInputs($, addressFile) {
           }
           continue;
         }
-        if (mode === 'steer' && turn) {
+        if (mode === 'preempt' && turn) {
           steeredTurn = turn;
           try { await $.turn.abort({ turnId: turn }); }
           catch (error) {

@@ -575,6 +575,7 @@ async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequenc
         {"--auto-resume-on-quota-reset", "--no-auto-resume-on-quota-reset"} & supplied
     )
     explicit_elastic_slots = bool({"--elastic-slots", "--no-elastic-slots"} & supplied)
+    explicit_drain_on_budget = bool({"--drain-on-budget", "--no-drain-on-budget"} & supplied)
     resume = mode in ("resume", "standby")
     if mode == "resume":
         from forersi.workflow_runtimes.handoffs.quota_recovery import activate_due_quota_profile
@@ -618,6 +619,7 @@ async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequenc
                 standby=current_standby,
                 auto_resume_configured=explicit_auto_resume,
                 elastic_slots_configured=explicit_elastic_slots,
+                drain_on_budget_configured=explicit_drain_on_budget,
             )
             outcome = await runner.run(workspace_id)
             if (
@@ -638,7 +640,7 @@ async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequenc
             ):
                 break
             current_resume = current_standby = True
-            explicit_auto_resume = explicit_elastic_slots = False
+            explicit_auto_resume = explicit_elastic_slots = explicit_drain_on_budget = False
     except asyncio.CancelledError:
         raise
     except BaseException:
@@ -898,6 +900,7 @@ def _deserialize_host_config(payload: str) -> Config:
             max_attempts=int(wf["max_attempts"]),
             elastic_slots=bool(wf.get("elastic_slots", False)),
             auto_resume_on_quota_reset=bool(wf.get("auto_resume_on_quota_reset", False)),
+            drain_on_budget=bool(wf.get("drain_on_budget", False)),
         ),
         logging=LoggingConfig(
             level=lg["level"],
