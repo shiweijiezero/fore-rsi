@@ -15,7 +15,6 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict
 
 from forersi.agent_runtimes import canonical_harness_name
-from forersi.agent_runtimes.account_profiles import release_member_session_oauth_lease
 from forersi.agent_runtimes.usage.store import (
     next_seat_member_name,
     parse_member_seat_and_generation,
@@ -578,7 +577,6 @@ class Workgroup:
                     agent.get_full_name(),
                 )
         finally:
-            still_owner = self.agents.get(agent.agent_name) is agent
             try:
                 # Pending messages already live durably in `mailbox.sqlite3` by `logical_seat`;
                 # simply release any remaining `IN_FLIGHT` claim tokens cleanly without double-copying.
@@ -589,14 +587,6 @@ class Workgroup:
                     self.retired_records[key] = tuple(
                         dict.fromkeys((*self.retired_records.get(key, ()), *current_files))
                     )
-                    if still_owner:
-                        await asyncio.to_thread(
-                            release_member_session_oauth_lease,
-                            agent.agent_runtime.harness_name,
-                            agent.base_workflow.session_directory,
-                            self.workgroup_name,
-                            agent.agent_name,
-                        )
             finally:
                 if self.agents.get(agent.agent_name) is agent:
                     self.agents.pop(agent.agent_name, None)

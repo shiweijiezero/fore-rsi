@@ -32,6 +32,7 @@ from forersi.agent_runtimes.model_catalog import (
     QUOTA_FAMILY_MODEL_SLUGS as _FAMILY_SLUGS,
 )
 from forersi.config import WorkflowConfig
+from forersi.sessions.location import owns_native_harness_storage
 from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     normalize_budget_harness_key,
@@ -61,7 +62,6 @@ from .account_pool import (
     set_session_seat_assignment,
 )
 from .profile_store import (
-    ISOLATED_PROFILE_HARNESSES,
     SavedAccountProfile,
     activate_account_profile,
     delete_account_profile,
@@ -74,6 +74,7 @@ from .profile_store import (
     sign_out_active_profile,
 )
 from .quota_ledger import (
+    HARNESS_QUOTA_FAMILY_SLUGS,
     AccountQuota,
     classify_harness_model_quota_family,
     currency_pool_matches_model,
@@ -225,7 +226,7 @@ class _HarnessAccountPoolView(BaseModel):
 
     harness: str
     node_label: str = "local"
-    source_mode: Literal["local", "remote_ssh"] = "local"
+    source_mode: Literal["local", "remote_ssh", "offline_snapshot"] = "local"
     has_synced_data: bool = True
     cli_installed: bool = False
     signed_in: bool = False
@@ -269,20 +270,27 @@ class _HarnessAccountPoolView(BaseModel):
             ]
         if isinstance(health_raw := data.get("pool_health"), Mapping):
             data["pool_health"] = {"harness": harness, **health_raw}
-        if ("enabled_profile_ids" not in data or data["enabled_profile_ids"] is None) and data.get(
-            "profiles"
-        ):
-            data["enabled_profile_ids"] = [
-                profile_id
-                for entry in data["profiles"]
-                if (
-                    profile_id := str(
-                        entry["profile_id"]
-                        if isinstance(entry, Mapping)
-                        else getattr(entry, "profile_id", "")
-                    )
+        known_profile_ids = [
+            profile_id
+            for entry in (data.get("profiles") or ())
+            if (
+                profile_id := str(
+                    entry["profile_id"]
+                    if isinstance(entry, Mapping)
+                    else getattr(entry, "profile_id", "")
                 )
-            ]
+            )
+        ]
+        if (
+            "enabled_profile_ids" not in data or data["enabled_profile_ids"] is None
+        ) and known_profile_ids:
+            data["enabled_profile_ids"] = known_profile_ids
+        elif isinstance(
+            raw_enabled := data.get("enabled_profile_ids"), Sequence | set | frozenset
+        ) and not isinstance(raw_enabled, str | bytes):
+            known_set = set(known_profile_ids)
+            if known_set:
+                data["enabled_profile_ids"] = [pid for pid in raw_enabled if str(pid) in known_set]
         if data.get("auth_mode") not in ("default", "oauth", "api_key"):
             data["auth_mode"] = "default"
         if not data.get("node_labels"):
@@ -305,7 +313,7 @@ class AccountPoolSnapshot(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     node_label: str
-    source_mode: Literal["local", "remote_ssh"]
+    source_mode: Literal["local", "remote_ssh", "offline_snapshot"]
     updated_at: float
     harnesses: dict[str, _HarnessAccountPoolView]
 
@@ -324,7 +332,7 @@ def load_account_pool_snapshot(
     home: Path | None = None,
     now: float | None = None,
 ) -> AccountPoolSnapshot:
-    """Build a read-only `AccountPoolSnapshot` from local state or synced `--ssh` JSON."""
+    """Build a read-only `AccountPoolSnapshot` from local state, synced `--ssh` JSON, or offline snapshot."""
     base_now = time.time() if now is None else now
     node_label = normalize_node_host(remote_ssh_target) or default_node_label()
     harnesses = (normalize_budget_harness_key(target_harness),) if target_harness else HARNESS_ORDER
@@ -361,6 +369,21 @@ def load_account_pool_snapshot(
             harnesses={harness: _empty_remote_view(harness, node_label) for harness in harnesses},
         )
 
+    # Relocated/offline replay snapshots never inspect or leak the viewing machine's local accounts.
+    if (
+        not remote_ssh
+        and session_directory is not None
+        and not owns_native_harness_storage(session_directory)
+    ):
+        return AccountPoolSnapshot(
+            node_label=node_label,
+            source_mode="offline_snapshot",
+            updated_at=base_now,
+            harnesses={
+                harness: _offline_snapshot_view(harness, node_label) for harness in harnesses
+            },
+        )
+
     local_views: dict[str, _HarnessAccountPoolView] = {}
     session_cap = effective_account_concurrency_cap(session_directory)
     for harness in harnesses:
@@ -368,11 +391,7 @@ def load_account_pool_snapshot(
         auth = describe_session_auth(harness, session_directory)
         pool = describe_session_oauth_pool(harness, session_directory, home=home, now=base_now)
         named_pools, _ = list_named_account_pools(harness, home=home)
-        profiles = (
-            list_account_profiles(harness, home=home, now=base_now)
-            if harness in ISOLATED_PROFILE_HARNESSES
-            else ()
-        )
+        profiles = list_account_profiles(harness, home=home, now=base_now)
         quotas = {
             profile.profile_id: peek_cached_account_quota(
                 harness, profile_id=profile.profile_id, home=home, now=base_now
@@ -432,7 +451,7 @@ def apply_account_pool_action(
         if (
             action == "set_profile_enabled"
             and not bool(action_payload.get("enabled", True))
-            and harness in ISOLATED_PROFILE_HARNESSES
+            and harness
         ):
             profile_id = str(action_payload.get("profile_id") or "").strip()
             cached_snapshot = load_account_pool_snapshot(
@@ -449,14 +468,14 @@ def apply_account_pool_action(
         return (True, bool(action_payload.get("is_mid_conversation", False)), 0)
 
     profile_id = str(action_payload.get("profile_id") or "").strip()
-    if action == "set_profile_enabled" and harness in ISOLATED_PROFILE_HARNESSES:
+    if action == "set_profile_enabled" and harness:
         if not profile_id:
             return (False, False, 0)
         pool = set_session_profile_enabled(
             harness, owning_dir, profile_id, enabled=bool(action_payload.get("enabled", True))
         )
         return (True, False, len(pool.enabled_profiles))
-    if action == "activate_profile" and harness in ISOLATED_PROFILE_HARNESSES:
+    if action == "activate_profile" and harness:
         if not profile_id or not activate_account_profile(harness, profile_id):
             return (False, False, 0)
         if describe_session_auth(harness, owning_dir).mode == "api_key":
@@ -471,7 +490,15 @@ def apply_account_pool_action(
         ):
             pool = set_session_profile_enabled(harness, owning_dir, profile_id, enabled=True)
         return (True, False, len(pool.enabled_profiles))
-    if action == "set_seat_assignment" and harness in ISOLATED_PROFILE_HARNESSES:
+    if action == "use_oauth_mode" and harness:
+        (
+            configure_session_oauth_mode
+            if has_explicit_env_credentials(harness)
+            else clear_session_auth_override
+        )(harness, owning_dir)
+        pool = describe_session_oauth_pool(harness, owning_dir)
+        return (True, False, len(pool.enabled_profiles))
+    if action == "set_seat_assignment" and harness:
         workgroup = str(action_payload.get("workgroup") or "").strip()
         active_agent = str(
             action_payload.get("active_agent")
@@ -481,27 +508,11 @@ def apply_account_pool_action(
         ).strip()
         if not active_agent:
             return (False, False, 0)
-        seat_session_name = str(action_payload.get("seat_session_name") or "").strip()
-        target_dir = owning_dir
-        if seat_session_name:
-            coupled_match = next(
-                (
-                    candidate
-                    for candidate in coupled_session_dirs(owning_dir)
-                    if candidate.name == seat_session_name
-                ),
-                None,
-            )
-            if coupled_match is not None:
-                target_dir = coupled_match
-            else:
-                for candidate in (
-                    owning_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / seat_session_name,
-                    owning_dir.parent / seat_session_name,
-                ):
-                    if candidate.is_dir():
-                        target_dir = candidate
-                        break
+        target_dir = _resolve_seat_action_target_dir(
+            owning_dir,
+            seat_session_dir=str(action_payload.get("seat_session_dir") or "").strip(),
+            seat_session_name=str(action_payload.get("seat_session_name") or "").strip(),
+        )
         raw_model = action_payload.get("model")
         raw_node = action_payload.get("node_label")
         pool, deferred = set_session_seat_assignment(
@@ -523,14 +534,18 @@ def apply_account_pool_action(
             ),
         )
         return (True, deferred, len(pool.enabled_profiles))
-    if action == "clear_seat_assignments" and harness in ISOLATED_PROFILE_HARNESSES:
+    if action == "clear_seat_assignments" and harness:
+        cleared_dirs: set[Path] = set()
         for coupled_dir in coupled_session_dirs(owning_dir):
-            configure_session_oauth_profiles(
-                harness, coupled_dir, assignments={}, sync_coupled_sessions=False
-            )
+            for companion_dir in _iter_active_companion_state_dirs(coupled_dir):
+                if companion_dir not in cleared_dirs:
+                    cleared_dirs.add(companion_dir)
+                    configure_session_oauth_profiles(
+                        harness, companion_dir, assignments={}, sync_coupled_sessions=False
+                    )
         pool = describe_session_oauth_pool(harness, owning_dir)
         return (True, False, len(pool.enabled_profiles))
-    if action == "set_membership_expiry" and harness in ISOLATED_PROFILE_HARNESSES:
+    if action == "set_membership_expiry" and harness:
         updated = set_profile_membership_expiry(
             harness, profile_id, opt_float(action_payload.get("expires_at"))
         )
@@ -592,13 +607,37 @@ def apply_account_pool_action(
             owning_dir, raw_cap, sync_coupled_sessions=True
         )
         return (True, False, applied_cap)
-    if action == "delete_profile" and harness in ISOLATED_PROFILE_HARNESSES:
+    if action == "delete_profile" and harness:
         return (delete_account_profile(harness, profile_id), False, 1)
-    if action == "sign_out" and harness in ISOLATED_PROFILE_HARNESSES:
+    if action == "sign_out" and harness:
         return (sign_out_active_profile(harness), False, 1)
     if action == "import_desktop_agy":
-        imported = import_desktop_agy_account(activate=bool(action_payload.get("activate", True)))
-        return (imported is not None, False, 1 if imported else 0)
+        activate = bool(action_payload.get("activate", True))
+        add_to_pool = bool(action_payload.get("add_to_pool", True))
+        imported = import_desktop_agy_account(activate=activate)
+        if imported is None:
+            return (False, False, 0)
+        if activate:
+            if describe_session_auth("antigravity", owning_dir).mode == "api_key":
+                (
+                    configure_session_oauth_mode
+                    if has_explicit_env_credentials("antigravity")
+                    else clear_session_auth_override
+                )("antigravity", owning_dir)
+            pool = describe_session_oauth_pool("antigravity", owning_dir)
+            if pool.restrict_profiles and all(
+                p.profile_id != imported.profile_id for p in pool.enabled_profiles
+            ):
+                pool = _set_session_profile_enabled(
+                    "antigravity", owning_dir, imported.profile_id, enabled=True
+                )
+            return (True, False, len(pool.enabled_profiles))
+        if add_to_pool:
+            pool = _set_session_profile_enabled(
+                "antigravity", owning_dir, imported.profile_id, enabled=True
+            )
+            return (True, False, len(pool.enabled_profiles))
+        return (True, False, 1)
     if action == "refresh_quotas":
         _snapshot_remote_account_pools(
             session_directory, refresh_quotas=True, target_harness=harness or None
@@ -650,11 +689,7 @@ def summarize_session_oauth_pool_health(
     """Summarize enabled, healthy, and cooling OAuth account counts by active model family."""
     normalized = normalize_budget_harness_key(harness_key)
     base_now = time.time() if now is None else now
-    saved = (
-        list_account_profiles(normalized, home=home, now=base_now)
-        if normalized in ISOLATED_PROFILE_HARNESSES
-        else ()
-    )
+    saved = list_account_profiles(normalized, home=home, now=base_now)
     pool = describe_session_oauth_pool(normalized, session_directory, home=home, now=base_now)
     enabled = pool.enabled_profiles
     models = (
@@ -783,7 +818,7 @@ def healthy_family_canonical_slugs(
     entry_model: str | None = None,
 ) -> tuple[str, ...]:
     """Return canonical model slugs belonging to `(short_harness, family)`."""
-    slugs = list(_FAMILY_SLUGS.get((short_harness.strip().lower(), family), ()))
+    slugs = list(HARNESS_QUOTA_FAMILY_SLUGS.get((short_harness.strip().lower(), family), ()))
     if (
         entry_model
         and default_harness
@@ -1106,6 +1141,7 @@ def _collect_scope_raw_seats(
         active_agent: str,
         *,
         state: str,
+        session_dir: Path = scope_dir,
         role_name: str = "",
         model: str | None = default_model,
         item_ids: tuple[str, ...] = (),
@@ -1115,6 +1151,7 @@ def _collect_scope_raw_seats(
     ) -> dict[str, Any]:
         return {
             "rank": rank,
+            "session_dir": session_dir,
             "workgroup": workgroup,
             "base_agent": base_agent,
             "active_agent": active_agent,
@@ -1194,6 +1231,7 @@ def _collect_scope_raw_seats(
                     clean_group,
                     base_agent,
                     agent_raw,
+                    session_dir=target_dir,
                     role_name=role_raw,
                     model=model_value,
                     state="sleeping" if state_value == "retired" else state_value,
@@ -1286,6 +1324,7 @@ def _collect_scope_raw_seats(
                         workgroup_name,
                         canonical_base,
                         canonical_base,
+                        session_dir=target_dir,
                         role_name=role_key.strip(),
                         model=slot_model or default_model,
                         state="paused" if session_state == "stopped" else "unspawned",
@@ -1365,7 +1404,7 @@ def _discover_session_seat_bindings(
 ) -> tuple[SeatAccountBinding, ...]:
     normalized = normalize_budget_harness_key(harness_key)
     base_now = time.time() if now is None else now
-    if session_directory is None or normalized not in ISOLATED_PROFILE_HARNESSES:
+    if session_directory is None:
         return ()
     owning_dir = owning_session_dir(normalized, session_directory)
     pool = describe_session_oauth_pool(normalized, owning_dir, home=home, now=base_now)
@@ -1380,16 +1419,21 @@ def _discover_session_seat_bindings(
         )
         for profile_id in saved_by_id
     }
+    pools_by_dir: dict[Path, _SessionOAuthPoolSnapshot] = {owning_dir: pool}
+
+    def _pool_for_dir(target_dir: Path) -> _SessionOAuthPoolSnapshot:
+        resolved = target_dir.expanduser().resolve()
+        if resolved not in pools_by_dir:
+            pools_by_dir[resolved] = describe_session_oauth_pool(
+                normalized, resolved, home=home, now=base_now
+            )
+        return pools_by_dir[resolved]
 
     bindings: list[SeatAccountBinding] = []
     for scope_dir in coupled_session_dirs(owning_dir):
         if describe_session_auth(normalized, scope_dir).mode == "api_key":
             continue
-        scope_pool = (
-            pool
-            if scope_dir == owning_dir
-            else describe_session_oauth_pool(normalized, scope_dir, home=home, now=base_now)
-        )
+        scope_pool = _pool_for_dir(scope_dir)
         scope_label = "" if scope_dir == owning_dir else scope_dir.name
         seat_records, _, session_state = _collect_scope_raw_seats(
             normalized, scope_dir=scope_dir, pool=scope_pool
@@ -1406,6 +1450,8 @@ def _discover_session_seat_bindings(
         )
         for full_key in ordered_keys:
             row = seat_records[full_key]
+            seat_dir = Path(row["session_dir"]).expanduser().resolve()
+            seat_pool = _pool_for_dir(seat_dir)
             workgroup = str(row["workgroup"])
             base_agent = str(row["base_agent"])
             active_agent = str(row["active_agent"])
@@ -1420,12 +1466,12 @@ def _discover_session_seat_bindings(
                 inactive_all=inactive_all,
             )
             assigned_id = match_seat_assignment(
-                scope_pool.assignments,
+                seat_pool.assignments,
                 clean_group=workgroup,
                 clean_agent=active_agent.lower(),
                 base_agent=base_agent,
                 base_full_seat=full_key,
-                session_scope=scope_label,
+                session_scope=seat_dir.name if seat_dir != owning_dir else scope_label,
                 node_label=seat_node,
             )
             assigned_profile = (
@@ -1434,7 +1480,7 @@ def _discover_session_seat_bindings(
                 else None
             )
             live_profile_id = row["live_profile_id"]
-            lease = scope_pool.seat_leases.get(full_key)
+            lease = seat_pool.seat_leases.get(full_key)
             if live_profile_id and live_profile_id in saved_by_id:
                 active_profile = saved_by_id[live_profile_id]
             elif lease and lease.profile_id in enabled_by_id:
@@ -1442,7 +1488,7 @@ def _discover_session_seat_bindings(
             else:
                 resolved_profile_id = resolve_member_session_oauth_profile_id(
                     normalized,
-                    scope_dir,
+                    seat_dir,
                     workgroup,
                     active_agent,
                     default_model=model_name,
@@ -1454,7 +1500,7 @@ def _discover_session_seat_bindings(
                 )
             bindings.append(
                 SeatAccountBinding(
-                    session_directory=scope_dir,
+                    session_directory=seat_dir,
                     session_scope_label=scope_label,
                     workgroup=workgroup,
                     base_agent=base_agent,
@@ -1492,6 +1538,45 @@ def _discover_session_seat_bindings(
                 )
             )
     return tuple(bindings)
+
+
+def _resolve_seat_action_target_dir(
+    owning_dir: Path,
+    *,
+    seat_session_dir: str = "",
+    seat_session_name: str = "",
+) -> Path:
+    """Resolve the exact owning/sidecar session directory for a `set_seat_assignment` control action."""
+    coupled = _coupled_session_dirs(owning_dir)
+    valid_dirs: set[Path] = set()
+    for base_dir in coupled:
+        for companion in _iter_active_companion_state_dirs(base_dir):
+            valid_dirs.add(companion.expanduser().resolve())
+    if seat_session_dir:
+        with suppress(OSError):
+            explicit = Path(seat_session_dir).expanduser().resolve()
+            if explicit in valid_dirs and explicit.is_dir():
+                return explicit
+    if seat_session_name:
+        for base_dir in coupled:
+            for candidate in (
+                base_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / seat_session_name,
+                base_dir.parent / seat_session_name,
+            ):
+                if candidate.is_dir():
+                    return candidate.resolve()
+    return owning_dir
+
+
+def _offline_snapshot_view(harness: str, node: str) -> _HarnessAccountPoolView:
+    return _HarnessAccountPoolView(
+        harness=harness,
+        node_label=node,
+        source_mode="offline_snapshot",
+        has_synced_data=False,
+        pool_health=_SessionOAuthPoolHealth(harness=harness),
+        node_labels=(node,),
+    )
 
 
 def _empty_remote_view(harness: str, node: str) -> _HarnessAccountPoolView:

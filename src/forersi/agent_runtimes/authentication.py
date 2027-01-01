@@ -24,7 +24,6 @@ from loguru import logger
 
 from forersi.agent_runtimes.account_profiles import (
     AUTH_PROBE_CACHE_FILENAME,
-    ISOLATED_PROFILE_HARNESSES,
     PROFILE_METADATA_FILENAME,
     SIGNED_OUT_PROFILE_ID,
     active_account_profile_id,
@@ -459,7 +458,7 @@ async def cached_account_auth_probe(
     now = time.time()
 
     cache_file = user_state_dir() / AUTH_PROBE_CACHE_FILENAME
-    entries = read_json_object(cache_file) or {}
+    entries = (await asyncio.to_thread(read_json_object, cache_file)) or {}
     cached = entries.get(cache_key)
     if (
         isinstance(cached, dict)
@@ -650,48 +649,59 @@ async def run_isolated_or_default_sign_in(
 ) -> bool:
     """Run `sign_in_fn(child_env)` inside a staged isolated dir or `default`, promoting on success."""
     harness_name = normalize_budget_harness_key(harness_key)
-    use_staged = harness_name in ISOLATED_PROFILE_HARNESSES and (
-        force_staged
-        or active_account_profile_id(harness_name) == SIGNED_OUT_PROFILE_ID
-        or inspect_local_harness_account(harness_name, profile_id="default").signed_in
-    )
+
+    def _prepare_env() -> tuple[Path | None, dict[str, str]]:
+        use_staged = (
+            force_staged
+            or active_account_profile_id(harness_name) == SIGNED_OUT_PROFILE_ID
+            or inspect_local_harness_account(harness_name, profile_id="default").signed_in
+        )
+        if use_staged:
+            staged = prepare_staged_login_directory(harness_name)
+            return staged, apply_harness_profile_environment(harness_name, staging_dir=staged)
+        env = apply_harness_profile_environment(harness_name, profile_id="default")
+        if harness_name != "claude":
+            default_harness_config_dir(harness_name).mkdir(mode=0o700, parents=True, exist_ok=True)
+        return None, env
+
     staging_dir: Path | None = None
     try:
-        if use_staged:
-            staging_dir = prepare_staged_login_directory(harness_name)
-            child_env = apply_harness_profile_environment(harness_name, staging_dir=staging_dir)
-        else:
-            child_env = apply_harness_profile_environment(harness_name, profile_id="default")
-            if harness_name != "claude":
-                default_harness_config_dir(harness_name).mkdir(
-                    mode=0o700, parents=True, exist_ok=True
-                )
+        staging_dir, child_env = await asyncio.to_thread(_prepare_env)
         if not await sign_in_fn(child_env):
             return False
         if staging_dir is not None:
             return (
-                finalize_staged_account_profile(
+                await asyncio.to_thread(
+                    finalize_staged_account_profile,
                     harness_name,
                     staging_dir,
                     custom_label=custom_label,
                 )
                 is not None
             )
-        clear_profile_quota_exhaustion(harness_name, "default")
-        write_active_profile_marker(harness_name, "default")
+
+        def _commit_default() -> None:
+            clear_profile_quota_exhaustion(harness_name, "default")
+            write_active_profile_marker(harness_name, "default")
+
+        await asyncio.to_thread(_commit_default)
         return True
     finally:
         clear_auth_probe_cache()
-        state_dir = user_state_dir()
-        for name in (AUTH_PROBE_CACHE_FILENAME, "agy_headless_auth.json"):
-            with suppress(OSError):
-                (state_dir / name).unlink(missing_ok=True)
-        if (
-            staging_dir is not None
-            and staging_dir.exists()
-            and not (staging_dir / PROFILE_METADATA_FILENAME).is_file()
-        ):
-            remove_isolated_profile_storage(harness_name, staging_dir)
+
+        def _cleanup_after_sign_in() -> None:
+            state_dir = user_state_dir()
+            for name in (AUTH_PROBE_CACHE_FILENAME, "agy_headless_auth.json"):
+                with suppress(OSError):
+                    (state_dir / name).unlink(missing_ok=True)
+            if (
+                staging_dir is not None
+                and staging_dir.exists()
+                and not (staging_dir / PROFILE_METADATA_FILENAME).is_file()
+            ):
+                remove_isolated_profile_storage(harness_name, staging_dir)
+
+        await asyncio.to_thread(_cleanup_after_sign_in)
 
 
 # -------------------------------------------------------------------------
@@ -770,7 +780,7 @@ async def _execute_auth_probe_subprocess(
     environment: Mapping[str, str] | None,
     timeout_seconds: float,
 ) -> tuple[int, str, str]:
-    """Spawn one non-interactive probe subprocess with PGID/Job isolation and guaranteed reaping."""
+    """Spawn one isolated non-interactive probe subprocess with PGID/Job isolation and guaranteed reaping."""
     process, job = await spawn_headless_tree(
         command,
         cwd=Path.cwd(),
@@ -783,7 +793,8 @@ async def _execute_auth_probe_subprocess(
         async with asyncio.timeout(timeout_seconds):
             stdout, stderr = await process.communicate()
     except BaseException:
-        await terminate_process_tree(process, timeout=1.0, job=job)
+        if process.returncode is None:
+            await terminate_process_tree(process, timeout=1.0, job=job)
         raise
     finally:
         if job is not None:

@@ -28,6 +28,7 @@ if TYPE_CHECKING:
         parse_cli_account_profile_specs,
         probe_session_oauth_pool_login,
         reconcile_seat_oauth_lease_after_turn,
+        refresh_process_oauth_lease_heartbeats,
         release_member_session_oauth_lease,
         resolve_member_session_oauth_profile_id,
         save_named_account_pool,
@@ -35,6 +36,8 @@ if TYPE_CHECKING:
         select_ephemeral_session_oauth_profile,
         session_oauth_state_signature,
         set_session_account_concurrency_cap,
+        unlink_process_oauth_leases,
+        unlink_session_process_oauth_leases,
         validate_cli_account_pool_specs,
         validate_cli_account_profile_specs,
     )
@@ -68,6 +71,7 @@ if TYPE_CHECKING:
     from .profile_store import (
         AUTH_PROBE_CACHE_FILENAME,
         CLAUDE_SECRET_ENV_KEYS,
+        CLAUDE_SECRET_SETTINGS,
         ISOLATED_PROFILE_HARNESSES,
         PI_AMBIENT_KEY_ENV_VARS,
         PROFILE_METADATA_FILENAME,
@@ -112,9 +116,11 @@ if TYPE_CHECKING:
         write_active_profile_marker,
     )
     from .quota_ledger import (
+        API_KEY_FORBIDDEN_RE,
         BURST_RATE_LIMIT_RE,
         GEMINI_FLASH_TIER_TOKENS,
         GENERIC_QUOTA_EXCEEDED_RE,
+        HARNESS_QUOTA_FAMILY_SLUGS,
         INVALID_API_KEY_RE,
         QUOTA_EXHAUSTED_RE,
         QUOTA_RESET_ETA_RE,
@@ -134,7 +140,9 @@ if TYPE_CHECKING:
         extract_quota_reset_timestamp,
         format_compact_eta_seconds,
         harness_model_matches_quota_key,
+        infer_model_family,
         is_burst_rate_limit_fault,
+        is_hard_quota_fault,
         is_lock_timeout_detail,
         is_profile_model_exhausted,
         is_profile_quota_healthy,
@@ -172,6 +180,7 @@ if TYPE_CHECKING:
         session_member_credential_tag,
         split_member_reference,
     )
+    from .thinking_scrubber import sanitize_cross_org_thinking_signatures
 
 _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     "account_pool": (
@@ -193,6 +202,7 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "parse_cli_account_profile_specs",
         "probe_session_oauth_pool_login",
         "reconcile_seat_oauth_lease_after_turn",
+        "refresh_process_oauth_lease_heartbeats",
         "release_member_session_oauth_lease",
         "resolve_member_session_oauth_profile_id",
         "save_named_account_pool",
@@ -200,6 +210,8 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "select_ephemeral_session_oauth_profile",
         "session_oauth_state_signature",
         "set_session_account_concurrency_cap",
+        "unlink_process_oauth_leases",
+        "unlink_session_process_oauth_leases",
         "validate_cli_account_pool_specs",
         "validate_cli_account_profile_specs",
     ),
@@ -233,6 +245,7 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
     "profile_store": (
         "AUTH_PROBE_CACHE_FILENAME",
         "CLAUDE_SECRET_ENV_KEYS",
+        "CLAUDE_SECRET_SETTINGS",
         "ISOLATED_PROFILE_HARNESSES",
         "PI_AMBIENT_KEY_ENV_VARS",
         "PROFILE_METADATA_FILENAME",
@@ -277,9 +290,11 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "write_active_profile_marker",
     ),
     "quota_ledger": (
+        "API_KEY_FORBIDDEN_RE",
         "BURST_RATE_LIMIT_RE",
         "GEMINI_FLASH_TIER_TOKENS",
         "GENERIC_QUOTA_EXCEEDED_RE",
+        "HARNESS_QUOTA_FAMILY_SLUGS",
         "INVALID_API_KEY_RE",
         "QUOTA_EXHAUSTED_RE",
         "QUOTA_RESET_ETA_RE",
@@ -299,7 +314,9 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "extract_quota_reset_timestamp",
         "format_compact_eta_seconds",
         "harness_model_matches_quota_key",
+        "infer_model_family",
         "is_burst_rate_limit_fault",
+        "is_hard_quota_fault",
         "is_lock_timeout_detail",
         "is_profile_model_exhausted",
         "is_profile_quota_healthy",
@@ -313,6 +330,7 @@ _MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "resolve_effective_harness_model",
         "resolve_quota_exhaustion_key",
     ),
+    "thinking_scrubber": ("sanitize_cross_org_thinking_signatures",),
     "session_keys": (
         "ApiKeyProbeError",
         "CredentialMode",
@@ -344,12 +362,15 @@ _SYMBOL_TO_MODULE: dict[str, str] = {
 }
 
 __all__ = [
+    "API_KEY_FORBIDDEN_RE",
     "AUTH_PROBE_CACHE_FILENAME",
     "BURST_RATE_LIMIT_RE",
     "CLAUDE_SECRET_ENV_KEYS",
+    "CLAUDE_SECRET_SETTINGS",
     "GEMINI_FLASH_TIER_TOKENS",
     "GENERIC_QUOTA_EXCEEDED_RE",
     "HARNESS_ORDER",
+    "HARNESS_QUOTA_FAMILY_SLUGS",
     "INVALID_API_KEY_RE",
     "ISOLATED_PROFILE_HARNESSES",
     "PI_AMBIENT_KEY_ENV_VARS",
@@ -425,6 +446,7 @@ __all__ = [
     "import_desktop_agy_account",
     "infer_enclosing_session_dir",
     "infer_harnesses_from_quota_text",
+    "infer_model_family",
     "infer_paused_session_harnesses",
     "inspect_desktop_agy_account",
     "inspect_local_harness_account",
@@ -435,6 +457,7 @@ __all__ = [
     "is_agy_third_party",
     "is_burst_rate_limit_fault",
     "is_codex_spark",
+    "is_hard_quota_fault",
     "is_known_local_claude_profile",
     "is_lock_timeout_detail",
     "is_member_mid_conversation",
@@ -469,6 +492,7 @@ __all__ = [
     "reconcile_seat_oauth_lease_after_turn",
     "record_profile_burst_cooldown",
     "record_profile_quota_exhausted",
+    "refresh_process_oauth_lease_heartbeats",
     "release_member_session_oauth_lease",
     "remove_isolated_profile_storage",
     "resolve_effective_harness_model",
@@ -476,6 +500,7 @@ __all__ = [
     "resolve_member_session_oauth_profile_id",
     "resolve_profile_config_dir",
     "resolve_quota_exhaustion_key",
+    "sanitize_cross_org_thinking_signatures",
     "save_named_account_pool",
     "seed_child_session_oauth_profiles",
     "select_ephemeral_session_api_key",
@@ -492,6 +517,8 @@ __all__ = [
     "summarize_matched_model_bucket_quota",
     "summarize_session_model_family_readiness",
     "summarize_session_oauth_pool_health",
+    "unlink_process_oauth_leases",
+    "unlink_session_process_oauth_leases",
     "validate_cli_account_pool_specs",
     "validate_cli_account_profile_specs",
     "write_active_profile_marker",

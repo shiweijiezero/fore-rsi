@@ -34,6 +34,7 @@ import httpx2
 
 from forersi.agent_runtimes.installation import find_installed_cli
 from forersi.agent_runtimes.isolation import (
+    BASE_URL_OVERRIDE_ENV_VARS,
     HARNESS_AMBIENT_API_KEYS,
     isolated_harness_env_unsets,
 )
@@ -42,6 +43,7 @@ from forersi.utils.paths import (
     exclusive_file_lock,
     read_json_object,
     read_text_optional,
+    remove_directory_tree,
     write_private_text,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
@@ -67,6 +69,7 @@ from .quota_ledger import (
     AccountLockTimeoutError,
     classify_profile_quota_or_auth_fault,
     is_burst_rate_limit_fault,
+    is_hard_quota_fault,
 )
 
 __all__ = [
@@ -136,12 +139,20 @@ _PROBE_CACHE_TTL_SECONDS = 600.0
 _PROBE_TIMEOUT_SECONDS = 10.0
 _QUOTA_DISABLED_KEY_TTL_SECONDS = 3600.0
 _AUTH_DISABLED_KEY_TTL_SECONDS = 6 * 3600.0
-_HARD_QUOTA_429_RE = re.compile(
-    r"per[\s_-]*(?:day|week|month)\b"
-    r"|(?:requests?|tokens?|queries|calls|permodel)per(?:day|week|month)"
-    r"|\b(?:daily|weekly|monthly)\b[^\n]{0,60}\b(?:quota|limit|cap|allowance)\b",
-    re.IGNORECASE,
-)
+_EPHEMERAL_KEY_SLOT_MAX_AGE_SECONDS = 3600.0
+_PI_PROVIDER_BASE_URL_VARS: dict[str, frozenset[str]] = {
+    "google": frozenset({"GEMINI_API_BASE_URL", "GOOGLE_GEMINI_BASE_URL"}),
+    "openai": frozenset({"OPENAI_BASE_URL", "OPENAI_API_BASE"}),
+    "anthropic": frozenset({"ANTHROPIC_BASE_URL"}),
+    "openrouter": frozenset({"OPENROUTER_BASE_URL"}),
+    "deepseek": frozenset({"DEEPSEEK_BASE_URL"}),
+    "moonshot": frozenset({"MOONSHOT_BASE_URL"}),
+    "moonshotai": frozenset({"MOONSHOT_BASE_URL"}),
+    "moonshotai-cn": frozenset({"MOONSHOT_BASE_URL"}),
+    "xai": frozenset({"XAI_BASE_URL"}),
+    "mistral": frozenset({"MISTRAL_BASE_URL"}),
+    "groq": frozenset({"GROQ_BASE_URL"}),
+}
 
 _HARNESS_SUBDIR = {"antigravity": "agy", "codex": "codex", "claude": "claude", "pi": "pi"}
 _FIXED_PROVIDER = {"antigravity": "google", "codex": "openai", "claude": "anthropic"}
@@ -297,7 +308,12 @@ class ApiKeyProbeError(ValueError):
 
 @contextmanager
 def mutate_locked_private_json(
-    target_file: Path, *, timeout_seconds: float = 2.5
+    target_file: Path,
+    *,
+    timeout_seconds: float = 2.5,
+    delete_if_empty: bool = False,
+    compact: bool = False,
+    wrap_list_as: str | None = None,
 ) -> Generator[dict[str, object]]:
     """Atomically read-modify-write `target_file` (`0o600`), raising `AccountLockTimeoutError`."""
     target_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -310,14 +326,28 @@ def mutate_locked_private_json(
             raise AccountLockTimeoutError(
                 f"File lock timeout acquiring {target_file.name}"
             ) from None
-        before = dict(read_json_object(target_file) or {})
+        before: dict[str, object] = {}
+        loaded_was_list = False
+        if target_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parsed = json.loads(target_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    before = dict(parsed)
+                elif isinstance(parsed, list) and wrap_list_as is not None:
+                    before = {wrap_list_as: list(parsed)}
+                    loaded_was_list = True
         payload = json.loads(json.dumps(before, allow_nan=False))
         yield payload
-        if payload != before or not target_file.is_file():
-            write_private_text(
-                target_file,
-                json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        if delete_if_empty and not payload:
+            target_file.unlink(missing_ok=True)
+            invalidate_stat_cached_json(target_file)
+        elif payload != before or loaded_was_list or not target_file.is_file():
+            serialized = (
+                json.dumps(payload, separators=(",", ":"), allow_nan=False)
+                if compact
+                else json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
             )
+            write_private_text(target_file, serialized + "\n")
             invalidate_stat_cached_json(target_file)
 
 
@@ -522,10 +552,10 @@ def configure_session_oauth_mode(harness_key: str, session_directory: Path) -> N
     target_dir = session_harness_dir(normalized, owning)
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     pool_file = target_dir / SESSION_API_KEYS_FILENAME
-    lock_file = target_dir / f".{SESSION_API_KEYS_FILENAME}.lock"
-    with exclusive_file_lock(lock_file):
-        write_private_text(pool_file, json.dumps({"mode": "oauth", "keys": []}, indent=2) + "\n")
-        invalidate_stat_cached_json(pool_file)
+    with mutate_locked_private_json(pool_file) as payload:
+        payload.clear()
+        payload["mode"] = "oauth"
+        payload["keys"] = []
         (target_dir / SESSION_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
         env_disabled = target_dir / _ENV_DISABLED_KEYS_FILENAME
         env_disabled.unlink(missing_ok=True)
@@ -539,10 +569,8 @@ def clear_session_auth_override(harness_key: str, session_directory: Path) -> No
         if not harness_dir.is_dir():
             continue
         pool_file = harness_dir / SESSION_API_KEYS_FILENAME
-        lock_file = harness_dir / f".{SESSION_API_KEYS_FILENAME}.lock"
-        with exclusive_file_lock(lock_file):
-            pool_file.unlink(missing_ok=True)
-            invalidate_stat_cached_json(pool_file)
+        with mutate_locked_private_json(pool_file, delete_if_empty=True) as payload:
+            payload.clear()
             (harness_dir / SESSION_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
             env_disabled = harness_dir / _ENV_DISABLED_KEYS_FILENAME
             env_disabled.unlink(missing_ok=True)
@@ -583,18 +611,11 @@ def _persist_env_disabled_keys(
     valid_fps: set[str],
 ) -> None:
     target = _env_disabled_keys_path(normalized, session_directory)
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock_file = target.parent / f".{target.name}.lock"
     serialized = _serialize_disabled_keys(disabled_keys, valid_fps=valid_fps)
-    with exclusive_file_lock(lock_file):
+    with mutate_locked_private_json(target, delete_if_empty=True) as payload:
+        payload.clear()
         if serialized:
-            write_private_text(
-                target,
-                json.dumps({"disabled_keys": serialized}, ensure_ascii=False, indent=2) + "\n",
-            )
-        else:
-            target.unlink(missing_ok=True)
-        invalidate_stat_cached_json(target)
+            payload["disabled_keys"] = serialized
 
 
 def _update_file_disabled_keys(
@@ -610,7 +631,7 @@ def _update_file_disabled_keys(
     if not pool_file.is_file():
         return
     pi_provider = _infer_pi_provider(default_model, owning) if normalized == "pi" else ""
-    with mutate_locked_private_json(pool_file) as payload:
+    with mutate_locked_private_json(pool_file, wrap_list_as="keys") as payload:
         if not payload or str(payload.get("mode") or "").strip().lower() in ("oauth", "profile"):
             return
         raw_keys = payload.get("keys")
@@ -628,6 +649,9 @@ def _update_file_disabled_keys(
                 )
                 if parsed_target is not None:
                     valid_fps.add(parsed_target.fingerprint)
+        if not valid_fps:
+            return
+        payload.setdefault("mode", "api_key")
         serialized = _serialize_disabled_keys(disabled_keys, valid_fps=valid_fps)
         if serialized:
             payload["disabled_keys"] = serialized
@@ -658,22 +682,15 @@ def configure_session_api_keys(
     target_dir = session_harness_dir(normalized, owning)
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     pool_file = target_dir / SESSION_API_KEYS_FILENAME
-    lock_file = target_dir / f".{SESSION_API_KEYS_FILENAME}.lock"
-    with exclusive_file_lock(lock_file):
-        existing = read_json_object(pool_file)
+    with mutate_locked_private_json(pool_file, wrap_list_as="keys") as payload:
         kept_assignments = (
             dict(assignments)
             if assignments is not None
-            else (
-                _normalize_assignments(existing.get("assignments"))
-                if isinstance(existing, dict)
-                else {}
-            )
+            else _normalize_assignments(payload.get("assignments"))
         )
-        payload: dict[str, object] = {
-            "mode": "api_key",
-            "keys": [entry.raw_token for entry in parsed],
-        }
+        payload.clear()
+        payload["mode"] = "api_key"
+        payload["keys"] = [entry.raw_token for entry in parsed]
         if kept_assignments:
             payload["assignments"] = kept_assignments
         if disabled_keys:
@@ -682,8 +699,6 @@ def configure_session_api_keys(
             )
             if serialized:
                 payload["disabled_keys"] = serialized
-        write_private_text(pool_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-        invalidate_stat_cached_json(pool_file)
         (target_dir / SESSION_SINGLE_API_KEY_FILENAME).unlink(missing_ok=True)
         env_disabled = target_dir / _ENV_DISABLED_KEYS_FILENAME
         env_disabled.unlink(missing_ok=True)
@@ -879,17 +894,43 @@ def session_member_credential_tag(
     return f"api_key:{selected.fingerprint if selected is not None else 'exhausted'}"
 
 
+def _prune_stale_ephemeral_key_slots(normalized: str) -> None:
+    """Remove stale standalone `ephemeral-key-slots` directories older than `_EPHEMERAL_KEY_SLOT_MAX_AGE_SECONDS`."""
+    ephemeral_root = state_root_for_home() / "account_profiles" / normalized / "ephemeral-key-slots"
+    if not ephemeral_root.is_dir():
+        return
+    cutoff = time.time() - _EPHEMERAL_KEY_SLOT_MAX_AGE_SECONDS
+    slots_parent = ephemeral_root / "key-slots"
+    if slots_parent.is_dir():
+        with suppress(OSError):
+            for child in list(slots_parent.iterdir()):
+                with suppress(OSError):
+                    if child.stat().st_mtime < cutoff:
+                        remove_directory_tree(child, ignore_errors=True)
+    with suppress(OSError):
+        if slots_parent.is_dir() and not any(slots_parent.iterdir()):
+            slots_parent.rmdir()
+        if not any(ephemeral_root.iterdir()):
+            ephemeral_root.rmdir()
+
+
 def materialize_session_key_home(
-    harness_key: str, session_directory: Path | None, entry: SessionApiKeyEntry
+    harness_key: str,
+    session_directory: Path | None,
+    entry: SessionApiKeyEntry,
+    *,
+    slot_root: Path | None = None,
 ) -> Path:
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ("codex", "pi"):
         raise ValueError(f"Harness {harness_key!r} does not use a key-slot directory.")
-    base_dir = (
-        session_harness_dir(normalized, session_directory)
-        if session_directory is not None
-        else (state_root_for_home() / "account_profiles" / normalized / "ephemeral-key-slots")
-    )
+    if slot_root is not None:
+        base_dir = slot_root.expanduser().resolve()
+    elif session_directory is not None:
+        base_dir = session_harness_dir(normalized, session_directory)
+    else:
+        _prune_stale_ephemeral_key_slots(normalized)
+        base_dir = state_root_for_home() / "account_profiles" / normalized / "ephemeral-key-slots"
     slot_dir = (base_dir / "key-slots" / f"slot-{entry.fingerprint}").resolve()
     slot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     default_dir = default_harness_config_dir(normalized)
@@ -928,6 +969,7 @@ def session_key_launch_overrides(
     *,
     entry: SessionApiKeyEntry | None,
     auth_mode: CredentialMode,
+    slot_root: Path | None = None,
 ) -> dict[str, str | None]:
     normalized = normalize_budget_harness_key(harness_key)
     effective_mode = "api_key" if entry is not None else auth_mode
@@ -943,10 +985,18 @@ def session_key_launch_overrides(
     if normalized == "claude":
         return {**overrides, "ANTHROPIC_API_KEY": entry.secret}
     if normalized == "codex":
-        slot_home = materialize_session_key_home("codex", session_directory, entry)
+        slot_home = materialize_session_key_home(
+            "codex", session_directory, entry, slot_root=slot_root
+        )
         return {**overrides, "CODEX_HOME": str(slot_home), "OPENAI_API_KEY": entry.secret}
-    slot_home = materialize_session_key_home("pi", session_directory, entry)
-    return {**overrides, "PI_CODING_AGENT_DIR": str(slot_home)}
+    # Pi `api_key` mode: preserve `entry.provider`'s own `*_BASE_URL` (matching the 1-token probe)
+    # while unsetting foreign providers' `*_BASE_URL` overrides.
+    keep_urls = _PI_PROVIDER_BASE_URL_VARS.get(entry.provider.lower(), frozenset())
+    pi_url_unsets: dict[str, str | None] = {
+        var: None for var in BASE_URL_OVERRIDE_ENV_VARS if var not in keep_urls
+    }
+    slot_home = materialize_session_key_home("pi", session_directory, entry, slot_root=slot_root)
+    return {**overrides, **pi_url_unsets, "PI_CODING_AGENT_DIR": str(slot_home)}
 
 
 # -------------------------------------------------------------------------
@@ -1223,7 +1273,7 @@ async def _execute_one_token_probe(
                 index, entry, "unauthorized", 429, message or "auth error (429)"
             )
         if not is_burst_rate_limit_fault(detail_429) and (
-            is_quota_429 or bool(_HARD_QUOTA_429_RE.search(detail_429))
+            is_quota_429 or is_hard_quota_fault(detail_429)
         ):
             return _ApiKeyProbeVerdict(
                 index, entry, "quota_exhausted", 429, message or "quota exhausted (429)"
@@ -1367,8 +1417,9 @@ def _resolve_probe_proxy(normalized: str) -> str | None:
     elif normalized == "pi":
         launcher = find_pi_cli()
     else:
-        exe_name = "codex.exe" if os.name == "nt" else "codex"
-        launcher = find_installed_cli("codex", Path.home() / ".local/bin" / exe_name)
+        from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+
+        launcher = CodexAgentRuntime.find_executable()
     if launcher is None or not launcher.is_file():
         return None
     with suppress(OSError):
@@ -1450,10 +1501,19 @@ def _write_probe_cache(
     if not fresh:
         return
     cache_path = _probe_cache_path()
-    lock_file = cache_path.parent / f".{cache_path.name}.lock"
-    with suppress(OSError, TimeoutError), exclusive_file_lock(lock_file):
-        cache = _read_probe_cache()
+    with (
+        suppress(OSError, TimeoutError),
+        mutate_locked_private_json(cache_path, compact=True) as cache,
+    ):
         now = time.time()
+        for key in list(cache):
+            val = cache[key]
+            if not (
+                isinstance(val, Mapping)
+                and isinstance(checked := val.get("checked_at"), int | float)
+                and now - float(checked) < 86400.0
+            ):
+                cache.pop(key, None)
         for verdict in fresh:
             base_url, model = _resolve_probe_endpoint(
                 normalized, verdict.entry.provider, default_model, session_dir
@@ -1467,7 +1527,6 @@ def _write_probe_cache(
                 "detail": verdict.detail[:220],
                 "checked_at": now,
             }
-        write_private_text(cache_path, json.dumps(cache, separators=(",", ":")) + "\n")
 
 
 # -------------------------------------------------------------------------
@@ -1476,9 +1535,9 @@ def _write_probe_cache(
 
 
 def _load_env_keys(normalized: str, *, pi_provider: str) -> tuple[SessionApiKeyEntry, ...]:
+    """Read strictly plural `*_API_KEYS` env pools across all 4 harnesses."""
     blob = {
-        "antigravity": os.environ.get("GEMINI_API_KEYS", "").strip()
-        or os.environ.get("GEMINI_API_KEY", "").strip(),
+        "antigravity": os.environ.get("GEMINI_API_KEYS", "").strip(),
         "codex": os.environ.get("OPENAI_API_KEYS", "").strip(),
         "claude": os.environ.get("ANTHROPIC_API_KEYS", "").strip(),
         "pi": os.environ.get("PI_API_KEYS", "").strip(),
@@ -1513,7 +1572,7 @@ def _parse_key_token(
     if any(ch.isspace() or ord(ch) < 33 or ch in {'"', "'"} for ch in cleaned):
         if strict:
             raise ValueError(
-                f"Invalid API key token (length={len(cleaned)}, contains whitespace, "
+                f"Invalid API key token for {normalized!r} (length={len(cleaned)}, contains whitespace, "
                 "control characters, or quotes)."
             )
         return None
@@ -1528,7 +1587,7 @@ def _parse_key_token(
         if strict:
             key_kind = f"prefixed ({explicit_prov})" if explicit_prov else "unprefixed"
             raise ValueError(
-                f"API key is too short (kind={key_kind}, secret_length={len(secret)}, minimum=12)."
+                f"API key for {normalized!r} is too short (kind={key_kind}, secret_length={len(secret)}, minimum=12)."
             )
         return None
     if (fixed := _FIXED_PROVIDER.get(normalized)) is not None:

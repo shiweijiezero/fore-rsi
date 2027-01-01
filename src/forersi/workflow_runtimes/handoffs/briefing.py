@@ -268,10 +268,7 @@ async def retire_agent_onto_successor_seat(
     (`runtime/eval/workers/<logical_seat>/`), and in-flight background experiments stay bound to
     the logical seat and are never reset, killed, or orphaned during shift rotation.
     """
-    from forersi.agent_runtimes.account_profiles import (
-        bind_member_session_oauth_lease,
-        release_member_session_oauth_lease,
-    )
+    from forersi.agent_runtimes.account_profiles import bind_member_session_oauth_lease
     from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
     from forersi.workflow_runtimes.handoffs.history import collect_agent_active_workspace_paths
 
@@ -300,13 +297,6 @@ async def retire_agent_onto_successor_seat(
     )
     successor_full = f"{wg.workgroup_name}/{successor_name}"
     await wg.discard_member(agent, forget_saved_name=True)
-    await asyncio.to_thread(
-        release_member_session_oauth_lease,
-        agent.agent_runtime.harness_name,
-        workflow.session_directory,
-        wg.workgroup_name,
-        prior_short,
-    )
     if pending_acct_switch:
         resolved_model = agent.agent_runtime.model_selection()[0] or agent_cfg.model
         await asyncio.to_thread(

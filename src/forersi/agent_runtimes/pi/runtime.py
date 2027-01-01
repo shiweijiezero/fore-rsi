@@ -54,10 +54,7 @@ from forersi.agent_runtimes.ephemeral import (
     unpriced_budget_model_error,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
-from forersi.agent_runtimes.isolation import (
-    build_isolated_harness_env,
-    isolated_harness_cli_flags,
-)
+from forersi.agent_runtimes.isolation import isolated_harness_cli_flags
 from forersi.agent_runtimes.pi.ephemeral import PiEphemeralStreamAccumulator
 from forersi.agent_runtimes.pi.usage import resolve_active_pi_transcript
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
@@ -213,14 +210,11 @@ class PiAgentRuntime(AgentRuntime):
                     if (auth_mode == "oauth" or candidate.profile_id != "default")
                     else "default"
                 )
-                env = build_isolated_harness_env(
+                env = apply_harness_profile_environment(
                     "pi",
-                    mode=cand_mode,
-                    base_env=apply_harness_profile_environment(
-                        "pi",
-                        extra_overrides=extra,
-                        profile_id=candidate.profile_id,
-                    ),
+                    extra_overrides=extra,
+                    profile_id=candidate.profile_id,
+                    isolation_mode=cand_mode,
                 )
                 ready, provider = await cls.check_credentials(
                     executable, model=model, environment=env
@@ -232,10 +226,10 @@ class PiAgentRuntime(AgentRuntime):
             return (False, last_provider)
         if restricted:
             return (False, None)
-        environment = build_isolated_harness_env(
+        environment = apply_harness_profile_environment(
             "pi",
-            mode=env_mode,
-            base_env=apply_harness_profile_environment("pi", extra_overrides=extra),
+            extra_overrides=extra,
+            isolation_mode=env_mode,
         )
         return await cls.check_credentials(executable, model=model, environment=environment)
 
@@ -480,14 +474,11 @@ class PiAgentRuntime(AgentRuntime):
             system_prompt=self.effective_system_prompt(),
             headless=True,
         )
-        environment = build_isolated_harness_env(
+        environment = apply_harness_profile_environment(
             "pi",
-            mode="default",
-            base_env=apply_harness_profile_environment(
-                "pi",
-                profile_id=self.resolve_member_oauth_profile_id(),
-                extra_overrides=self.launch_environment(),
-            ),
+            profile_id=self.resolve_member_oauth_profile_id(),
+            extra_overrides=self.launch_environment(),
+            isolation_mode="default",
         )
         self._reset_rpc_runtime_state()
         process, job = await spawn_headless_tree(
@@ -1660,98 +1651,100 @@ class PiAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> str | None:
         """Query offline `pi --mode rpc` `get_state` for the authoritative `provider/id` model."""
-        _, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
-            "pi",
-            cwd=Path.cwd(),
-            context_scope_root=context_scope_root,
-            extra_directories=(),
-            prompt="resolve_ephemeral_model",
-            model=model,
-            profile_id=None,
-            session_dir=session_dir,
-        )
-        environment = build_isolated_harness_env(
-            "pi",
-            mode="default",
-            base_env=apply_harness_profile_environment(
+        with TemporaryDirectory(prefix="forersi-pi-keyslot-") as keyslot_tmp:
+            _, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
                 "pi",
-                profile_id=effective_profile,
-                extra_overrides=key_overrides,
-            ),
-        )
-        clean_model = adapt_pi_google_model_provider(model, environment=environment)
-        probe_timeout = (
-            min(15.0, max(0.1, timeout_seconds)) if timeout_seconds is not None else 15.0
-        )
-        command = [
-            str(executable),
-            "--offline",
-            "--mode",
-            "rpc",
-            "--no-session",
-            "--no-tools",
-            "--no-context-files",
-            *isolated_harness_cli_flags("pi"),
-        ]
-        if clean_model is not None:
-            command.extend(["--model", clean_model])
+                cwd=Path.cwd(),
+                context_scope_root=context_scope_root,
+                extra_directories=(),
+                prompt="resolve_ephemeral_model",
+                model=model,
+                profile_id=None,
+                session_dir=session_dir,
+                slot_root=Path(keyslot_tmp),
+            )
+            environment = build_isolated_harness_env(
+                "pi",
+                mode="default",
+                base_env=apply_harness_profile_environment(
+                    "pi",
+                    profile_id=effective_profile,
+                    extra_overrides=key_overrides,
+                ),
+            )
+            clean_model = adapt_pi_google_model_provider(model, environment=environment)
+            probe_timeout = (
+                min(15.0, max(0.1, timeout_seconds)) if timeout_seconds is not None else 15.0
+            )
+            command = [
+                str(executable),
+                "--offline",
+                "--mode",
+                "rpc",
+                "--no-session",
+                "--no-tools",
+                "--no-context-files",
+                *isolated_harness_cli_flags("pi"),
+            ]
+            if clean_model is not None:
+                command.extend(["--model", clean_model])
 
-        process, job = await spawn_headless_tree(
-            command,
-            cwd=Path.cwd(),
-            env=environment,
-            stdin_mode=asyncio.subprocess.PIPE,
-            stdout_mode=asyncio.subprocess.PIPE,
-            stderr_mode=asyncio.subprocess.DEVNULL,
-        )
-        try:
-            async with asyncio.timeout(probe_timeout):
-                if process.stdin is not None:
-                    with suppress(BrokenPipeError, ConnectionResetError, OSError):
-                        process.stdin.write(b'{"id":"1","type":"get_state"}\n')
-                        await process.stdin.drain()
-                assert process.stdout is not None
-                async for event in iter_ndjson_objects(process.stdout):
-                    if event.get("type") != "response" or event.get("command") != "get_state":
-                        continue
-                    if not event.get("success"):
-                        return None
-                    data = event.get("data")
-                    model_obj = data.get("model") if isinstance(data, dict) else None
-                    if not isinstance(model_obj, dict):
-                        return None
-                    raw_id = model_obj.get("id")
-                    raw_provider = model_obj.get("provider")
-                    model_id = raw_id.strip() if isinstance(raw_id, str) else ""
-                    provider = raw_provider.strip() if isinstance(raw_provider, str) else ""
-                    if not model_id or model_id == "unknown":
-                        return None
-                    if (
-                        provider
-                        and provider != "unknown"
-                        and not model_id.startswith(f"{provider}/")
-                    ):
-                        return f"{provider}/{model_id}"
-                    return model_id
-        finally:
-            if process.stdin is not None:
-                with suppress(OSError):
-                    process.stdin.close()
+            process, job = await spawn_headless_tree(
+                command,
+                cwd=Path.cwd(),
+                env=environment,
+                stdin_mode=asyncio.subprocess.PIPE,
+                stdout_mode=asyncio.subprocess.PIPE,
+                stderr_mode=asyncio.subprocess.DEVNULL,
+            )
             try:
-                await asyncio.shield(terminate_ephemeral_tree(process, job))
-                with suppress(OSError, ProcessLookupError, RuntimeError):
-                    async with asyncio.timeout(1.0):
-                        await process.wait()
-                if process.stdin is not None:
-                    with suppress(OSError, ProcessLookupError, RuntimeError):
-                        async with asyncio.timeout(0.5):
-                            await process.stdin.wait_closed()
+                async with asyncio.timeout(probe_timeout):
+                    if process.stdin is not None:
+                        with suppress(BrokenPipeError, ConnectionResetError, OSError):
+                            process.stdin.write(b'{"id":"1","type":"get_state"}\n')
+                            await process.stdin.drain()
+                    assert process.stdout is not None
+                    async for event in iter_ndjson_objects(process.stdout):
+                        if event.get("type") != "response" or event.get("command") != "get_state":
+                            continue
+                        if not event.get("success"):
+                            return None
+                        data = event.get("data")
+                        model_obj = data.get("model") if isinstance(data, dict) else None
+                        if not isinstance(model_obj, dict):
+                            return None
+                        raw_id = model_obj.get("id")
+                        raw_provider = model_obj.get("provider")
+                        model_id = raw_id.strip() if isinstance(raw_id, str) else ""
+                        provider = raw_provider.strip() if isinstance(raw_provider, str) else ""
+                        if not model_id or model_id == "unknown":
+                            return None
+                        if (
+                            provider
+                            and provider != "unknown"
+                            and not model_id.startswith(f"{provider}/")
+                        ):
+                            return f"{provider}/{model_id}"
+                        return model_id
             finally:
-                if job is not None:
-                    job.close()
-        if clean_model is not None and not any(ch in clean_model for ch in ("*", "?", "[")):
-            return clean_model
-        return None
+                if process.stdin is not None:
+                    with suppress(OSError):
+                        process.stdin.close()
+                try:
+                    await asyncio.shield(terminate_ephemeral_tree(process, job))
+                    with suppress(OSError, ProcessLookupError, RuntimeError):
+                        async with asyncio.timeout(1.0):
+                            await process.wait()
+                    if process.stdin is not None:
+                        with suppress(OSError, ProcessLookupError, RuntimeError):
+                            async with asyncio.timeout(0.5):
+                                await process.stdin.wait_closed()
+                finally:
+                    if job is not None:
+                        job.close()
+            if clean_model is not None and not any(ch in clean_model for ch in ("*", "?", "[")):
+                return clean_model
+            return None
 
     @classmethod
     async def run_ephemeral_subagent(
@@ -1822,43 +1815,45 @@ class PiAgentRuntime(AgentRuntime):
             *tool_flags,
         ]
         scope_root = (context_scope_root or cwd).expanduser().resolve()
-        _, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
-            "pi",
-            cwd=cwd,
-            context_scope_root=context_scope_root,
-            extra_directories=extra_directories,
-            prompt=prompt,
-            model=model,
-            profile_id=profile_id,
-            session_dir=session_dir,
-        )
-        environment = build_isolated_harness_env(
-            "pi",
-            mode="default",
-            base_env=apply_harness_profile_environment(
+        with TemporaryDirectory(prefix="forersi-pi-keyslot-") as keyslot_tmp:
+            _, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
+                "pi",
+                cwd=cwd,
+                context_scope_root=context_scope_root,
+                extra_directories=extra_directories,
+                prompt=prompt,
+                model=model,
+                profile_id=profile_id,
+                session_dir=session_dir,
+                slot_root=Path(keyslot_tmp),
+            )
+            environment = build_isolated_harness_env(
+                "pi",
+                mode="default",
+                base_env=apply_harness_profile_environment(
                 "pi",
                 profile_id=effective_profile,
                 extra_overrides={CONTEXT_SCOPE_ROOT_ENV: str(scope_root), **key_overrides},
-            ),
-        )
-        effective_model = adapt_pi_google_model_provider(model, environment=environment)
-        if effective_model is not None:
-            cmd.extend(["--model", effective_model])
-        if effort is not None:
-            cmd.extend(["--thinking", effort])
-        accumulator = PiEphemeralStreamAccumulator(
-            fallback_model=effective_model,
-            max_cost_usd=max_cost_usd,
-            pricing_overrides=load_pricing_overrides(),
-        )
-        stdout, stderr, code, timed_out = await run_headless_cli(
-            cmd,
-            cwd=cwd,
-            stdin_text=prompt,
-            env=environment,
-            timeout_seconds=timeout_seconds,
-            stop_on_stdout_line=accumulator.observe_line,
-        )
+                isolation_mode="default",
+            )
+            effective_model = adapt_pi_google_model_provider(model, environment=environment)
+            if effective_model is not None:
+                cmd.extend(["--model", effective_model])
+            if effort is not None:
+                cmd.extend(["--thinking", effort])
+            accumulator = PiEphemeralStreamAccumulator(
+                fallback_model=effective_model,
+                max_cost_usd=max_cost_usd,
+                pricing_overrides=load_pricing_overrides(),
+            )
+            stdout, stderr, code, timed_out = await run_headless_cli(
+                cmd,
+                cwd=cwd,
+                stdin_text=prompt,
+                env=environment,
+                timeout_seconds=timeout_seconds,
+                stop_on_stdout_line=accumulator.observe_line,
+            )
         if accumulator.unpriced_model is not None and max_cost_usd is not None:
             raise unpriced_budget_model_error(repr(accumulator.unpriced_model))
         parsed = accumulator.build_result(stdout)

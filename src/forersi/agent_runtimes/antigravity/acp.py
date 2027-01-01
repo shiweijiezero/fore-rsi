@@ -116,7 +116,11 @@ async def check_auth_method(
                         stdin.close()
                         await asyncio.wait_for(stdin.wait_closed(), timeout=2.0)
             finally:
-                await terminate_process_tree(process, timeout=2.0, job=job)
+                if process.returncode is None:
+                    await terminate_process_tree(process, timeout=2.0, job=job)
+                elif job is not None:
+                    with suppress(OSError):
+                        job.close()
 
         await shield_async_cleanup(_cleanup_acp_probe())
 

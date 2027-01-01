@@ -490,7 +490,7 @@ def isolated_harness_env_unsets(
     - `oauth` / `quota_probe`: unset ALL `PAYG_API_KEY_ENV_VARS` & `BASE_URL_OVERRIDE_ENV_VARS`
       (plus Claude Bedrock/Vertex/Foundry cloud flags on `claude`).
     - `api_key`: unset ALL `PAYG_API_KEY_ENV_VARS`, foreign `BASE_URL_OVERRIDE_ENV_VARS`
-      (and ALL ambient `BASE_URL_OVERRIDE_ENV_VARS` on `pi`), plus Claude cloud flags on `claude`.
+      (preserving matching provider `*_BASE_URL` overrides), plus Claude cloud flags on `claude`.
     - `default`: unset only foreign `PAYG_API_KEY_ENV_VARS` & foreign `BASE_URL_OVERRIDE_ENV_VARS`
       so single ambient API keys and custom gateways stay functional on the `default` profile.
     """
@@ -510,11 +510,7 @@ def isolated_harness_env_unsets(
     elif clean_mode == "api_key":
         vars_to_unset = [
             *PAYG_API_KEY_ENV_VARS,
-            *(
-                BASE_URL_OVERRIDE_ENV_VARS
-                if normalized == "pi"
-                else (v for v in BASE_URL_OVERRIDE_ENV_VARS if v not in own_urls)
-            ),
+            *(v for v in BASE_URL_OVERRIDE_ENV_VARS if v not in own_urls),
         ]
     else:
         vars_to_unset = [*PAYG_API_KEY_ENV_VARS, *BASE_URL_OVERRIDE_ENV_VARS]

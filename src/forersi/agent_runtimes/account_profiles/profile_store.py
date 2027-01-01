@@ -11,6 +11,7 @@ symlink provisioning, activation, Desktop import, and deletion live strictly in 
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -33,8 +34,10 @@ from typing import Any
 
 from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_executable
 from forersi.agent_runtimes.isolation import (
+    _CLAUDE_CLOUD_PROVIDER_ENV_VARS,
     CLAUDE_SECRET_ENV_KEYS,
     PI_AMBIENT_KEY_ENV_VARS,
+    build_isolated_harness_env,
     isolated_harness_env_unsets,
     loopback_no_proxy_overrides,
     remove_isolated_agy_home,
@@ -61,6 +64,7 @@ from .adapters import HARNESS_ORDER, adapter_for_harness, canonical_harness_or_n
 __all__ = [
     "AUTH_PROBE_CACHE_FILENAME",
     "CLAUDE_SECRET_ENV_KEYS",
+    "CLAUDE_SECRET_SETTINGS",
     "ISOLATED_PROFILE_HARNESSES",
     "PI_AMBIENT_KEY_ENV_VARS",
     "PROFILE_METADATA_FILENAME",
@@ -146,7 +150,8 @@ _CLAUDE_CLOUD_FLAGS = (
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
 )
-_CLAUDE_SECRET_SETTINGS = frozenset({"apiKeyHelper", "awsAuthRefresh", "gcpAuthRefresh"})
+CLAUDE_SECRET_SETTINGS = frozenset({"apiKeyHelper", "awsAuthRefresh", "gcpAuthRefresh"})
+_CLAUDE_SECRET_SETTINGS = CLAUDE_SECRET_SETTINGS
 _ENDPOINT_FALLBACK_ENV = {
     "anthropic": "ANTHROPIC_BASE_URL",
     "google": "GEMINI_API_BASE_URL",
@@ -185,6 +190,10 @@ _STAT_CACHE: OrderedDict[
 ] = OrderedDict()
 _FINGERPRINT_STAMP: dict[tuple[str, str], tuple[str, int]] = {}
 _KEYCHAIN_CACHE: tuple[float, tuple[bytes, dict[str, object]] | None] | None = None
+_KEYCHAIN_POS_CACHE_TTL_SECONDS = 5.0
+_KEYCHAIN_NEG_CACHE_TTL_SECONDS = 30.0
+_AGY_STAMP_TTL_SECONDS = 240.0
+_AUTH_PROBE_TTL_SECONDS = 1800.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,11 +616,13 @@ def _compute_agy_oauth_digest(email: str, refresh_token: str, access_token: str)
 
 
 def _read_desktop_agy_oauth_payload(
-    *, home: Path | None = None, use_cache: bool = True
+    *, home: Path | None = None, use_cache: bool = True, allow_subprocess: bool = True
 ) -> tuple[bytes, dict[str, object]] | None:
     resolved_home = resolve_host_home(home)
     if (real_host := _macos_host_home(resolved_home)) is not None and (
-        keychain := _read_macos_keychain(real_host, use_cache=use_cache)
+        keychain := _read_macos_keychain(
+            real_host, use_cache=use_cache, allow_subprocess=allow_subprocess
+        )
     ) is not None:
         return keychain
     unified = (
@@ -846,7 +857,7 @@ def active_account_profile_stamp(
     """Return `(profile_id, generation, stamp_ns)` lock-free without non-auth mtime noise."""
     normalized = normalize_budget_harness_key(harness_key)
     resolved_home = resolve_host_home(home)
-    if profile_id is not None and normalized in ISOLATED_PROFILE_HARNESSES:
+    if profile_id is not None:
         clean_id = profile_id.strip() or "default"
         if clean_id == SIGNED_OUT_PROFILE_ID:
             return (SIGNED_OUT_PROFILE_ID, 1, 0)
@@ -864,11 +875,7 @@ def active_account_profile_stamp(
         return ("default", 1 if stamp_ns > 0 else 0, stamp_ns)
 
     data = _read_cached_mapping(marker)
-    raw_id = (
-        str(data.get("profile_id") or "default").strip() or "default"
-        if normalized in ISOLATED_PROFILE_HARNESSES
-        else "default"
-    )
+    raw_id = str(data.get("profile_id") or "default").strip() or "default"
     raw_gen = data.get("generation")
     generation = raw_gen if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else 1
     updated = _parse_positive_epoch(data.get("updated_at"))
@@ -1086,8 +1093,6 @@ def read_profile_exhausted_tuples(
         for model_key in sorted(bucket)
         if include_auth_expired or bucket[model_key].get("auth_expired") is not True
     )
-
-
 def _merge_exhausted_models(
     *groups: tuple[tuple[str, float | None], ...],
 ) -> tuple[tuple[str, float | None], ...]:
@@ -1107,9 +1112,9 @@ def list_account_profiles(
     harness_key: str, *, home: Path | None = None, now: float | None = None
 ) -> tuple[SavedAccountProfile, ...]:
     """List deduplicated promoted profiles (`default` + isolated) lock-free for `harness_key`."""
+    from .quota_ledger import profile_exhausted_models
+
     normalized = normalize_budget_harness_key(harness_key)
-    if normalized not in ISOLATED_PROFILE_HARNESSES:
-        return ()
     base_now = time.time() if now is None else now
     active_id = active_account_profile_id(normalized, home=home)
     default_dir = default_harness_config_dir(normalized, home=home)
@@ -1418,12 +1423,19 @@ def resolve_runtime_endpoint_hints(
         subdir = {"antigravity": "agy", "codex": "codex", "claude": "claude", "pi": "pi"}[
             normalized
         ]
-        pool_doc = _read_cached_mapping(
+        pool_raw = read_stat_cached_json(
             session_directory / "runtime/harnesses" / subdir / "api_keys.json"
         )
-        if str(pool_doc.get("mode") or "") != "oauth" and isinstance(
-            raw_keys := pool_doc.get("keys"), list
-        ):
+        raw_keys = (
+            pool_raw
+            if isinstance(pool_raw, list)
+            else (
+                pool_raw.get("keys")
+                if isinstance(pool_raw, Mapping) and str(pool_raw.get("mode") or "") != "oauth"
+                else None
+            )
+        )
+        if isinstance(raw_keys, list):
             providers = {
                 t.split(":", 1)[0].strip().lower()
                 for t in raw_keys
@@ -1638,7 +1650,9 @@ def apply_harness_profile_environment(
     staging_dir: Path | None = None,
     home: Path | None = None,
     extra_overrides: Mapping[str, str | None] | None = None,
+    isolation_mode: str | None = None,
 ) -> dict[str, str]:
+    """Build a child CLI environment with profile overrides and optional single-pass isolation."""
     env = dict(os.environ if base_environment is None else base_environment)
     combined = harness_launch_environment_overrides(
         harness_key, profile_id=profile_id, staging_dir=staging_dir, home=home
@@ -1657,6 +1671,8 @@ def apply_harness_profile_environment(
                 if key != "NO_PROXY" and key.lower() == "no_proxy":
                     env.pop(key, None)
         env.update(no_proxy_updates)
+    if isolation_mode is not None:
+        return build_isolated_harness_env(harness_key, mode=isolation_mode, base_env=env)
     return env
 
 
@@ -1690,11 +1706,7 @@ def set_profile_membership_expiry(
     harness_key: str, profile_id: str, expires_at: float | None, *, home: Path | None = None
 ) -> bool:
     normalized, clean_id = normalize_budget_harness_key(harness_key), profile_id.strip()
-    if (
-        normalized not in ISOLATED_PROFILE_HARNESSES
-        or not clean_id
-        or clean_id == SIGNED_OUT_PROFILE_ID
-    ):
+    if not clean_id or clean_id == SIGNED_OUT_PROFILE_ID:
         return False
     target_dir = (
         default_harness_config_dir(normalized, home=home)
@@ -1719,8 +1731,6 @@ def set_profile_membership_expiry(
 
 def prepare_staged_login_directory(harness_key: str, *, home: Path | None = None) -> Path:
     normalized = normalize_budget_harness_key(harness_key)
-    if normalized not in ISOLATED_PROFILE_HARNESSES:
-        raise ValueError(f"Harness {harness_key!r} does not use isolated profile directories.")
     resolved_home = resolve_host_home(home)
     profiles_dir = isolated_profiles_directory(normalized, home=resolved_home)
     profiles_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1745,7 +1755,7 @@ def finalize_staged_account_profile(
     home: Path | None = None,
 ) -> SavedAccountProfile | None:
     normalized = normalize_budget_harness_key(harness_key)
-    if normalized not in ISOLATED_PROFILE_HARNESSES or not staging_dir.is_dir():
+    if not staging_dir.is_dir():
         remove_isolated_profile_storage(normalized, staging_dir, home=home)
         return None
     final_dir = staging_dir.resolve()
@@ -1912,11 +1922,7 @@ def activate_account_profile(
     harness_key: str, profile_id: str, *, home: Path | None = None
 ) -> bool:
     normalized, clean_id = normalize_budget_harness_key(harness_key), profile_id.strip()
-    if (
-        normalized not in ISOLATED_PROFILE_HARNESSES
-        or not clean_id
-        or clean_id == SIGNED_OUT_PROFILE_ID
-    ):
+    if not clean_id or clean_id == SIGNED_OUT_PROFILE_ID:
         return False
     default_dir = default_harness_config_dir(normalized, home=home)
     if clean_id == "default":
@@ -1940,11 +1946,7 @@ def activate_account_profile(
 
 def delete_account_profile(harness_key: str, profile_id: str, *, home: Path | None = None) -> bool:
     normalized, clean_id = normalize_budget_harness_key(harness_key), profile_id.strip()
-    if normalized not in ISOLATED_PROFILE_HARNESSES or clean_id in (
-        "",
-        "default",
-        SIGNED_OUT_PROFILE_ID,
-    ):
+    if clean_id in ("", "default", SIGNED_OUT_PROFILE_ID):
         return False
     if not (target_dir := isolated_profiles_directory(normalized, home=home) / clean_id).is_dir():
         return False
@@ -1961,10 +1963,7 @@ def delete_account_profile(harness_key: str, profile_id: str, *, home: Path | No
 
 def sign_out_active_profile(harness_key: str, *, home: Path | None = None) -> bool:
     normalized = normalize_budget_harness_key(harness_key)
-    if (
-        normalized not in ISOLATED_PROFILE_HARNESSES
-        or (active_id := active_account_profile_id(normalized, home=home)) == SIGNED_OUT_PROFILE_ID
-    ):
+    if (active_id := active_account_profile_id(normalized, home=home)) == SIGNED_OUT_PROFILE_ID:
         return False
     if active_id != "default":
         return delete_account_profile(normalized, active_id, home=home)
@@ -2103,7 +2102,9 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
                     drop_agy_gemini=True,
                 )
             _ensure_agy_onboarding_complete(profile_dir)
-        elif normalized == "codex" and should_sync("config.toml"):
+        elif normalized == "codex" and (
+            not is_alt_home or not (profile_dir / "config.toml").is_file()
+        ):
             _sync_codex_toml(profile_dir / "config.toml", default_dir / "config.toml")
         elif normalized == "claude" and should_sync("settings.json"):
             _sync_sanitized_json(
@@ -2164,7 +2165,10 @@ def _credential_files(
     if normalized == "antigravity":
         return agy_profile_credential_paths(config_dir, is_default=is_default)
     if normalized == "claude":
-        return (_claude_account_file(home, config_dir, is_default=is_default),)
+        return (
+            _claude_account_file(home, config_dir, is_default=is_default),
+            config_dir / ".credentials.json",
+        )
     return (config_dir / "auth.json",)
 
 
@@ -2337,15 +2341,32 @@ def _macos_host_home(resolved_home: Path) -> Path | None:
     return None
 
 
+def _in_running_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
 def _read_macos_keychain(
-    real_host: Path, *, use_cache: bool
+    real_host: Path, *, use_cache: bool, allow_subprocess: bool = True
 ) -> tuple[bytes, dict[str, object]] | None:
     global _KEYCHAIN_CACHE
     now_monotonic = time.monotonic()
     with _STAT_LOCK:
         cached_keychain = _KEYCHAIN_CACHE
-    if use_cache and cached_keychain is not None and (now_monotonic - cached_keychain[0]) < 1.5:
-        return cached_keychain[1]
+    if use_cache and cached_keychain is not None:
+        cached_at, cached_payload = cached_keychain
+        ttl = (
+            _KEYCHAIN_POS_CACHE_TTL_SECONDS
+            if cached_payload is not None
+            else _KEYCHAIN_NEG_CACHE_TTL_SECONDS
+        )
+        if (now_monotonic - cached_at) < ttl:
+            return cached_payload
+    if not allow_subprocess or _in_running_event_loop():
+        return cached_keychain[1] if (use_cache and cached_keychain is not None) else None
     security = "/usr/bin/security" if Path("/usr/bin/security").is_file() else "security"
     base_cmd = [
         security,
@@ -2397,9 +2418,69 @@ def _read_macos_keychain(
                             parsed,
                         )
                         break
+    finished_monotonic = time.monotonic()
     with _STAT_LOCK:
-        _KEYCHAIN_CACHE = (now_monotonic, payload)
+        _KEYCHAIN_CACHE = (finished_monotonic, payload)
     return payload
+
+
+def _agy_cred_signature(config_dir: Path, *, is_default: bool) -> list[list[object]]:
+    sig: list[list[object]] = []
+    for path in (
+        *agy_profile_credential_paths(config_dir, is_default=is_default),
+        config_dir / "settings.json",
+    ):
+        with suppress(OSError):
+            st = path.stat()
+            sig.append([os.path.normcase(str(path)), st.st_mtime_ns, st.st_size])
+    return sig
+
+
+def _agy_stamp_entry_is_fresh_ok(
+    entry: Mapping[str, object],
+    *,
+    config_dir: Path,
+    is_default: bool,
+    now: float,
+) -> bool:
+    if entry.get("status") != "ok":
+        return False
+    verified_at = _parse_positive_epoch(entry.get("verified_at"))
+    if verified_at is None or verified_at > now + 5.0:
+        return False
+    expires_at = _parse_positive_epoch(entry.get("expires_at"))
+    if expires_at is not None:
+        if now > expires_at:
+            return False
+    elif (now - verified_at) > _AGY_STAMP_TTL_SECONDS:
+        return False
+    recorded_sig = entry.get("cred_sig")
+    return not (
+        isinstance(recorded_sig, list)
+        and _agy_cred_signature(config_dir, is_default=is_default) != recorded_sig
+    )
+
+
+def _agy_probe_cache_entry_is_fresh_ok(
+    entry: Mapping[str, object],
+    *,
+    now: float,
+) -> bool:
+    verified_at = _parse_positive_epoch(entry.get("verified_at"))
+    if verified_at is None or not (0.0 <= now - verified_at <= _AUTH_PROBE_TTL_SECONDS):
+        return False
+    watched = entry.get("watched_mtimes")
+    if isinstance(watched, Mapping):
+        for raw_path, recorded_mtime in watched.items():
+            if not isinstance(raw_path, str):
+                continue
+            try:
+                actual_mtime = Path(raw_path).expanduser().stat().st_mtime_ns
+            except OSError:
+                actual_mtime = -1
+            if actual_mtime != recorded_mtime:
+                return False
+    return True
 
 
 def _inspect_agy_directory(
@@ -2428,6 +2509,7 @@ def _inspect_agy_directory(
     if has_oauth and "@" not in email:
         email = _read_agy_log_email(config_dir)
     if is_default and not has_oauth:
+        now = time.time()
         state_dir = state_root_for_home(resolved_home if explicit_home else None)
         stamp_doc, probe_doc = (
             _read_cached_mapping(state_dir / "agy_headless_auth.json"),
@@ -2437,16 +2519,26 @@ def _inspect_agy_directory(
         with suppress(OSError):
             resolved_cfg = resolved_cfg.resolve()
         norm_cfg = os.path.normcase(str(resolved_cfg))
-        statuses = {
-            entry.get("status")
+        matching_stamps = [
+            entry
             for key, entry in stamp_doc.items()
             if isinstance(entry, Mapping)
             and ("::" not in str(key) or str(key).endswith(f"::{norm_cfg}"))
-        }
-        if "unauthenticated" not in statuses and (
-            "ok" in statuses
-            or any(str(k).startswith(("agy:default:", "agy:/", "agy:\\")) for k in probe_doc)
-        ):
+        ]
+        has_unauth = any(entry.get("status") == "unauthenticated" for entry in matching_stamps)
+        has_fresh_stamp = any(
+            _agy_stamp_entry_is_fresh_ok(
+                entry, config_dir=resolved_cfg, is_default=is_default, now=now
+            )
+            for entry in matching_stamps
+        )
+        has_fresh_probe = any(
+            str(key).startswith(("agy:default:", "agy:/", "agy:\\"))
+            and isinstance(entry, Mapping)
+            and _agy_probe_cache_entry_is_fresh_ok(entry, now=now)
+            for key, entry in probe_doc.items()
+        )
+        if not has_unauth and (has_fresh_stamp or has_fresh_probe):
             has_oauth = True
             email = email if "@" in email else _read_agy_log_email(config_dir)
     has_api_key = bool(
@@ -2696,27 +2788,34 @@ def _sync_sanitized_json(
 
 
 def _sync_codex_toml(target: Path, source: Path) -> None:
-    if not source.is_file():
-        with suppress(OSError):
-            target.unlink(missing_ok=True)
-        return
-    with suppress(OSError, UnicodeError, tomllib.TOMLDecodeError):
-        raw = source.read_text(encoding="utf-8")
-        if tomllib.loads(raw).get("cli_auth_credentials_store") in ("keyring", "auto"):
-            rewritten = re.sub(
-                r'(?m)^(\s*cli_auth_credentials_store\s*=\s*)["\'](?:keyring|auto)["\']',
-                r'\1"file"',
-                raw,
-            )
-            if (
-                not target.is_file()
-                or target.is_symlink()
-                or target.read_text(encoding="utf-8") != rewritten
-            ):
-                write_private_text(target, rewritten)
-            return
+    """Write a private isolated `config.toml` unconditionally pinning `cli_auth_credentials_store = "file"`."""
+    raw = ""
+    if source.is_file():
+        with suppress(OSError, UnicodeError):
+            raw = source.read_text(encoding="utf-8")
+    if not raw.strip():
+        desired = 'cli_auth_credentials_store = "file"\n'
+    elif re.search(r"(?m)^\s*cli_auth_credentials_store\s*=", raw):
+        desired = re.sub(
+            r"(?m)^(\s*cli_auth_credentials_store\s*=\s*)[^\r\n#]+",
+            r'\1"file"',
+            raw,
+        )
+        if not desired.endswith("\n"):
+            desired += "\n"
+    else:
+        desired = 'cli_auth_credentials_store = "file"\n' + raw
+        if not desired.endswith("\n"):
+            desired += "\n"
     with suppress(OSError):
-        link_or_copy_shared_file(target, source)
+        if is_link_or_junction(target):
+            unlink_link_or_junction(target)
+        if (
+            not target.is_file()
+            or target.is_symlink()
+            or target.read_text(encoding="utf-8", errors="replace") != desired
+        ):
+            write_private_text(target, desired)
 
 
 def _unlink_direct_links(directory: Path) -> None:

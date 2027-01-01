@@ -18,14 +18,18 @@ Single state owner for:
 
 from __future__ import annotations
 
+import atexit
+import json
 import os
 import re
 import socket
+import threading
 import time
 import zlib
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
@@ -34,6 +38,8 @@ from pydantic import BaseModel, ConfigDict
 
 from forersi.agent_runtimes.isolation import PAYG_API_KEY_ENV_VARS
 from forersi.config import WorkflowConfig
+from forersi.utils.paths import write_private_text
+from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .adapters import HARNESS_ORDER, short_harness_name
@@ -44,6 +50,7 @@ from .profile_store import (
     active_account_profile_id,
     active_account_profile_stamp,
     harness_profiles_root,
+    invalidate_stat_cached_json,
     list_account_profiles,
     quota_state_path,
     read_stat_cached_json,
@@ -52,11 +59,10 @@ from .profile_store import (
 from .quota_ledger import (
     AccountLockTimeoutError,
     ProfileRunwayAssessment,
-    active_occupancy_path,
+    _leases_directory,
     evaluate_profile_runway_slack,
     is_profile_quota_healthy,
     normalize_quota_model_key,
-    occupancy_entry_is_live,
     profile_burst_cooldown_until,
     read_live_occupancy_entries,
     seat_load_weight,
@@ -94,6 +100,7 @@ __all__ = [
     "parse_cli_account_profile_specs",
     "probe_session_oauth_pool_login",
     "reconcile_seat_oauth_lease_after_turn",
+    "refresh_process_oauth_lease_heartbeats",
     "release_member_session_oauth_lease",
     "resolve_member_session_oauth_profile_id",
     "save_named_account_pool",
@@ -101,6 +108,8 @@ __all__ = [
     "select_ephemeral_session_oauth_profile",
     "session_oauth_state_signature",
     "set_session_account_concurrency_cap",
+    "unlink_process_oauth_leases",
+    "unlink_session_process_oauth_leases",
     "validate_cli_account_pool_specs",
     "validate_cli_account_profile_specs",
 ]
@@ -119,6 +128,10 @@ _SPEC_HARNESS_ALIASES = {
     "pi": "pi",
 }
 _POOL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SAFE_HOST_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_PROCESS_LEASE_LOCK = threading.Lock()
+# Keyed by (normalized_harness, resolved_session_dir, resolved_home_or_none) -> {seat: {profile_id, weight, model_key}}
+_PROCESS_LEASES: dict[tuple[str, Path, Path | None], dict[str, dict[str, object]]] = {}
 
 
 class _SeatProfileLease(BaseModel):
@@ -329,6 +342,56 @@ def set_session_account_concurrency_cap(
 # -------------------------------------------------------------------------
 
 
+def _safe_host_token() -> str:
+    cleaned = _SAFE_HOST_RE.sub("_", socket.gethostname().strip() or "local").strip("._-")
+    return (cleaned or "local")[:48]
+
+
+def _session_hash_token(session_dir: Path) -> str:
+    return sha256(str(session_dir.expanduser().resolve()).encode("utf-8")).hexdigest()[:12]
+
+
+def _process_lease_path(
+    normalized: str,
+    session_dir: Path,
+    *,
+    pid: int | None = None,
+    home: Path | None = None,
+) -> Path:
+    effective_pid = os.getpid() if pid is None else pid
+    filename = f"{_safe_host_token()}--{effective_pid}--{_session_hash_token(session_dir)}.json"
+    return _leases_directory(normalized, home=home) / filename
+
+
+def _write_process_lease_file(
+    normalized: str,
+    resolved_session: Path,
+    seats: Mapping[str, Mapping[str, object]],
+    *,
+    home: Path | None,
+    timestamp: float,
+) -> None:
+    lease_path = _process_lease_path(normalized, resolved_session, home=home)
+    if not seats:
+        with suppress(OSError):
+            lease_path.unlink(missing_ok=True)
+        invalidate_stat_cached_json(lease_path)
+        return
+    doc: dict[str, object] = {
+        "host": socket.gethostname(),
+        "pid": os.getpid(),
+        "session_dir": str(resolved_session),
+        "heartbeat_at": timestamp,
+        "seats": {seat: dict(info) for seat, info in sorted(seats.items())},
+    }
+    with suppress(OSError):
+        write_private_text(
+            lease_path,
+            json.dumps(doc, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n",
+        )
+        invalidate_stat_cached_json(lease_path)
+
+
 def _sync_seat_occupancy(
     normalized: str,
     *,
@@ -344,38 +407,135 @@ def _sync_seat_occupancy(
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return
     timestamp = time.time() if now is None else now
-    resolved_session = str(session_dir.expanduser().resolve())
-    occupancy_key = f"{resolved_session}::{base_full_seat}"
-    occupancy_path = active_occupancy_path(normalized, home=home)
-    with suppress(OSError, TimeoutError), mutate_locked_private_json(occupancy_path) as payload:
-        raw_entries = payload.get("entries")
-        cleaned: dict[str, dict[str, object]] = (
-            {
-                key: dict(entry)
-                for key, entry in raw_entries.items()
-                if isinstance(key, str)
-                and isinstance(entry, Mapping)
-                and key != occupancy_key
-                and occupancy_entry_is_live(entry, now=timestamp)
-            }
-            if isinstance(raw_entries, Mapping)
-            else {}
-        )
+    resolved_session = session_dir.expanduser().resolve()
+    resolved_home = home.expanduser().resolve() if home is not None else None
+    key = (normalized, resolved_session, resolved_home)
+    with _PROCESS_LEASE_LOCK:
+        seats = _PROCESS_LEASES.setdefault(key, {})
         if profile is not None:
-            cleaned[occupancy_key] = {
-                "session_dir": resolved_session,
-                "seat": base_full_seat,
+            seats[base_full_seat] = {
                 "profile_id": profile.profile_id,
-                "fingerprint": profile.fingerprint,
-                "organization_id": profile.organization_id,
-                "model_key": model_key or "*",
                 "weight": seat_load_weight(workgroup_name, agent_name),
-                "host": socket.gethostname(),
-                "pid": os.getpid(),
-                "updated_at": timestamp,
+                "model_key": model_key or "*",
             }
-        payload["entries"] = cleaned
-        payload["updated_at"] = timestamp
+        else:
+            seats.pop(base_full_seat, None)
+            if not seats:
+                _PROCESS_LEASES.pop(key, None)
+        snapshot = dict(seats)
+    _write_process_lease_file(
+        normalized, resolved_session, snapshot, home=resolved_home, timestamp=timestamp
+    )
+
+
+def _session_matches_root(candidate: Path, root: Path) -> bool:
+    return candidate == root or candidate.is_relative_to(
+        root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+    )
+
+
+def refresh_process_oauth_lease_heartbeats(
+    session_directory: Path | None = None,
+    *,
+    home: Path | None = None,
+    now: float | None = None,
+) -> int:
+    """Refresh `heartbeat_at` on this process's exclusive lease files (called every 60s)."""
+    timestamp = time.time() if now is None else now
+    target_root = (
+        session_directory.expanduser().resolve() if session_directory is not None else None
+    )
+    target_home = home.expanduser().resolve() if home is not None else None
+    with _PROCESS_LEASE_LOCK:
+        items = [
+            (normalized, sess_dir, lease_home, dict(seats))
+            for (normalized, sess_dir, lease_home), seats in _PROCESS_LEASES.items()
+            if seats
+            and (target_root is None or _session_matches_root(sess_dir, target_root))
+            and (target_home is None or lease_home == target_home)
+        ]
+    refreshed = 0
+    for normalized, sess_dir, lease_home, seats in items:
+        _write_process_lease_file(normalized, sess_dir, seats, home=lease_home, timestamp=timestamp)
+        refreshed += 1
+    return refreshed
+
+
+def unlink_process_oauth_leases(
+    session_directory: Path | None = None,
+    *,
+    home: Path | None = None,
+) -> int:
+    """Unlink this process's exclusive lease files on normal exit or workflow shutdown."""
+    target_root = (
+        session_directory.expanduser().resolve() if session_directory is not None else None
+    )
+    target_home = home.expanduser().resolve() if home is not None else None
+    with _PROCESS_LEASE_LOCK:
+        to_remove = [
+            key
+            for key in list(_PROCESS_LEASES)
+            if (target_root is None or _session_matches_root(key[1], target_root))
+            and (target_home is None or key[2] == target_home)
+        ]
+        for key in to_remove:
+            _PROCESS_LEASES.pop(key, None)
+    removed = 0
+    for normalized, sess_dir, lease_home in to_remove:
+        lease_path = _process_lease_path(normalized, sess_dir, home=lease_home)
+        with suppress(OSError):
+            if lease_path.exists():
+                removed += 1
+            lease_path.unlink(missing_ok=True)
+        invalidate_stat_cached_json(lease_path)
+    return removed
+
+
+def unlink_session_process_oauth_leases(
+    session_directory: Path,
+    *,
+    pids: Collection[int] = (),
+    home: Path | None = None,
+) -> int:
+    """Unlink lease files belonging to `session_directory` (and nested subworkflows) on stop."""
+    target_root = session_directory.expanduser().resolve()
+    target_pids = {int(p) for p in pids if isinstance(p, int) and p > 0}
+    current_host = socket.gethostname()
+    removed = unlink_process_oauth_leases(target_root, home=home)
+    for harness in _HARNESS_ORDER:
+        leases_dir = _leases_directory(harness, home=home)
+        if not leases_dir.is_dir():
+            continue
+        with suppress(OSError), os.scandir(leases_dir) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json") or not entry.is_file():
+                    continue
+                lease_path = Path(entry.path)
+                doc = read_stat_cached_json(lease_path)
+                if not isinstance(doc, Mapping):
+                    continue
+                raw_sess = str(doc.get("session_dir") or "").strip()
+                if not raw_sess:
+                    continue
+                with suppress(OSError):
+                    doc_sess = Path(raw_sess).expanduser().resolve()
+                    if not _session_matches_root(doc_sess, target_root):
+                        continue
+                    entry_host = str(doc.get("host") or "").strip()
+                    raw_pid = doc.get("pid")
+                    same_host = not entry_host or entry_host == current_host
+                    should_unlink = not target_pids or (
+                        isinstance(raw_pid, int)
+                        and (raw_pid in target_pids or (same_host and not is_pid_alive(raw_pid)))
+                    )
+                    if should_unlink:
+                        lease_path.unlink(missing_ok=True)
+                        invalidate_stat_cached_json(lease_path)
+                        removed += 1
+    return removed
+
+
+atexit.register(unlink_process_oauth_leases)
 
 
 def _prune_occupancy_keys(
@@ -385,28 +545,32 @@ def _prune_occupancy_keys(
     home: Path | None = None,
     now: float | None = None,
 ) -> None:
-    """Remove specific `session_dir::seat` entries from `active_occupancy.json` outside pool locks."""
+    """Remove specific `session_dir::seat` entries from this process's own lease cache (never creates TUI ghost leases)."""
     if not occupancy_keys or normalized not in ISOLATED_PROFILE_HARNESSES:
         return
-    occupancy_path = active_occupancy_path(normalized, home=home)
-    if not occupancy_path.is_file():
-        return
     timestamp = time.time() if now is None else now
+    resolved_home = home.expanduser().resolve() if home is not None else None
     drop_set = set(occupancy_keys)
-    with suppress(OSError, TimeoutError), mutate_locked_private_json(occupancy_path) as payload:
-        raw_entries = payload.get("entries")
-        if not isinstance(raw_entries, Mapping):
-            return
-        cleaned = {
-            key: dict(entry)
-            for key, entry in raw_entries.items()
-            if isinstance(key, str)
-            and isinstance(entry, Mapping)
-            and key not in drop_set
-            and occupancy_entry_is_live(entry, now=timestamp)
-        }
-        payload["entries"] = cleaned
-        payload["updated_at"] = timestamp
+    touched: list[tuple[Path, dict[str, dict[str, object]]]] = []
+    with _PROCESS_LEASE_LOCK:
+        for key in list(_PROCESS_LEASES):
+            k_norm, k_sess, k_home = key
+            if k_norm != normalized or k_home != resolved_home:
+                continue
+            seats = _PROCESS_LEASES[key]
+            mutated = False
+            for seat in list(seats):
+                if f"{k_sess}::{seat}" in drop_set:
+                    seats.pop(seat, None)
+                    mutated = True
+            if mutated:
+                if not seats:
+                    _PROCESS_LEASES.pop(key, None)
+                touched.append((k_sess, dict(seats)))
+    for sess_dir, snapshot in touched:
+        _write_process_lease_file(
+            normalized, sess_dir, snapshot, home=resolved_home, timestamp=timestamp
+        )
 
 
 def release_member_session_oauth_lease(
@@ -711,9 +875,9 @@ def _weighted_profile_loads(
         live_entries: Mapping[str, Mapping[str, object]] = entries_override
         allow_lease_fallback = False
     else:
-        occ_path = active_occupancy_path(normalized, home=home)
+        leases_dir = _leases_directory(normalized, home=home)
         live_entries = read_live_occupancy_entries(normalized, home=home, now=now)
-        allow_lease_fallback = not occ_path.is_file()
+        allow_lease_fallback = not leases_dir.is_dir()
 
     for occ_key, entry in live_entries.items():
         if exclude_occupancy_key and occ_key == exclude_occupancy_key:
@@ -797,27 +961,6 @@ def _rank_candidates(
     return assessed
 
 
-def _should_preempt_warm_lease(
-    current: ProfileRunwayAssessment,
-    best: ProfileRunwayAssessment,
-    *,
-    seat_weight: float,
-    concurrency_cap: float,
-) -> bool:
-    """Symmetric preemption guard: yield mid-conversation ONLY on concurrency-cap overflow or better Pi tier."""
-    if best.profile.profile_id == current.profile.profile_id:
-        return False
-    if best.pi_tier < current.pi_tier:
-        return True
-    if best.pi_tier > current.pi_tier:
-        return False
-    cap = max(1.0, float(concurrency_cap))
-    weight = max(0.0, float(seat_weight))
-    current_over_cap = (max(0.0, current.active_seat_count) + weight) > cap + 1e-9
-    best_fits = (max(0.0, best.active_seat_count) + weight) <= cap + 1e-9
-    return current_over_cap and best_fits
-
-
 def _desired_seat_profile(
     normalized: str,
     pool: SessionOAuthPoolSnapshot,
@@ -830,10 +973,10 @@ def _desired_seat_profile(
     now: float,
     exclude_ids: Collection[str] = (),
     allow_switch: bool = False,
-    allow_preempt: bool = True,
     entries_override: Mapping[str, Mapping[str, object]] | None = None,
     concurrency_cap: int | None = None,
 ) -> tuple[SavedAccountProfile | None, ProfileRunwayAssessment | None, bool]:
+    """Select the target profile for a seat, preserving healthy warm leases unless explicitly pinned or `allow_switch=True`."""
     clean_group, clean_agent, base_agent, base_full = normalize_member_base_seat(
         workgroup_name, agent_name
     )
@@ -873,8 +1016,7 @@ def _desired_seat_profile(
         return (None, None, False)
 
     if (
-        not allow_preempt
-        and not allow_switch
+        not allow_switch
         and lease is not None
         and lease.lease_state != "quota_exhausted"
         and lease.profile_id in by_id
@@ -919,27 +1061,6 @@ def _desired_seat_profile(
     if not ranked:
         return (None, None, False)
 
-    # Preserve prompt cache on an active healthy lease unless at a clean conversation boundary
-    # (`allow_switch=True`) or over `concurrency_cap`.
-    if (
-        not allow_switch
-        and lease is not None
-        and lease.lease_state != "quota_exhausted"
-        and lease.profile_id in by_id
-        and lease.profile_id not in excluded
-    ):
-        current_assessment = next(
-            (item for item in ranked if item.profile.profile_id == lease.profile_id),
-            None,
-        )
-        if current_assessment is not None and not _should_preempt_warm_lease(
-            current_assessment,
-            ranked[0],
-            seat_weight=seat_weight,
-            concurrency_cap=cap,
-        ):
-            return (current_assessment.profile, current_assessment, False)
-
     return (ranked[0].profile, ranked[0], False)
 
 
@@ -952,7 +1073,6 @@ def resolve_member_session_oauth_profile_id(
     default_model: str | None = None,
     home: Path | None = None,
     now: float | None = None,
-    allow_preempt: bool = True,
 ) -> str:
     normalized = normalize_budget_harness_key(harness_key)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
@@ -974,7 +1094,6 @@ def resolve_member_session_oauth_profile_id(
         session_dir=workflow_directory,
         home=home,
         now=base_now,
-        allow_preempt=allow_preempt,
     )
     if chosen is not None:
         return chosen.profile_id
@@ -1050,7 +1169,17 @@ def session_oauth_state_signature(
         if include_host_profiles:
             signature.append(active_account_profile_stamp(harness, home=home))
             signature.append(_fast_stat(_named_pools_path(harness, home=home)))
-            signature.append(_fast_stat(active_occupancy_path(harness, home=home)))
+            leases_dir = _leases_directory(harness, home=home)
+            lease_stats: list[tuple[str, tuple[int, int, int]]] = []
+            with suppress(OSError), os.scandir(leases_dir) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".json"):
+                        with suppress(OSError):
+                            st = entry.stat()
+                            lease_stats.append(
+                                (entry.name, (st.st_ino, st.st_mtime_ns, st.st_size))
+                            )
+            signature.append(tuple(sorted(lease_stats)))
             signature.append(_fast_stat(quota_state_path(harness, home=home)))
             signature.append(tuple(sorted(quota_snaps_by_harness.get(harness, ()))))
     return tuple(signature)
@@ -1215,8 +1344,7 @@ def bind_member_session_oauth_lease(
     pool_file = session_harness_dir(normalized, lease_dir) / _SESSION_OAUTH_PROFILES_FILENAME
 
     # Phase 1 (unlocked): pre-read live occupancy and concurrency cap so we NEVER nest locks.
-    occ_path = active_occupancy_path(normalized, home=home)
-    occ_file_exists = occ_path.is_file()
+    occ_file_exists = _leases_directory(normalized, home=home).is_dir()
     live_occ: Mapping[str, Mapping[str, object]] | None = (
         read_live_occupancy_entries(normalized, home=home, now=base_now)
         if occ_file_exists
@@ -1360,13 +1488,11 @@ def reconcile_seat_oauth_lease_after_turn(
     pool_file = session_harness_dir(normalized, lease_dir) / _SESSION_OAUTH_PROFILES_FILENAME
 
     # Phase 1 (unlocked): pre-read live occupancy and concurrency cap (zero nested locks).
-    occ_path = active_occupancy_path(normalized, home=home)
-    occ_file_exists = occ_path.is_file()
+    occ_file_exists = _leases_directory(normalized, home=home).is_dir()
     live_occ: Mapping[str, Mapping[str, object]] | None = (
         read_live_occupancy_entries(normalized, home=home, now=now) if occ_file_exists else None
     )
     cap = effective_account_concurrency_cap(lease_dir)
-    seat_weight = seat_load_weight(workgroup_name, agent_name)
 
     switched_profile: SavedAccountProfile | None = None
     sync_profile: SavedAccountProfile | None = None
@@ -1439,23 +1565,12 @@ def reconcile_seat_oauth_lease_after_turn(
                 if current_profile is not None
                 else None
             )
-            preempt_warm = bool(
-                current_assessment is not None
-                and assessment is not None
-                and _should_preempt_warm_lease(
-                    current_assessment,
-                    assessment,
-                    seat_weight=seat_weight,
-                    concurrency_cap=float(cap),
-                )
-            )
             should_switch = (
                 desired is not None
                 and desired.profile_id != profile_id
                 and (
                     is_explicit
                     or allow_conversation_switch
-                    or preempt_warm
                     or current_profile is None
                     or current_assessment is None
                     or not is_profile_quota_healthy(
@@ -1557,8 +1672,7 @@ def failover_member_oauth_profile(
     pool_file = session_harness_dir(normalized, lease_dir) / _SESSION_OAUTH_PROFILES_FILENAME
 
     # Phase 1 (unlocked): pre-read live occupancy and concurrency cap.
-    occ_path = active_occupancy_path(normalized, home=home)
-    occ_file_exists = occ_path.is_file()
+    occ_file_exists = _leases_directory(normalized, home=home).is_dir()
     live_occ: Mapping[str, Mapping[str, object]] | None = (
         read_live_occupancy_entries(normalized, home=home, now=base_now)
         if occ_file_exists

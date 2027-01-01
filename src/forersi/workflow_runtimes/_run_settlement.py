@@ -32,6 +32,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
 
+from forersi.agent_runtimes.account_profiles import (
+    refresh_process_oauth_lease_heartbeats,
+    unlink_process_oauth_leases,
+)
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     classify_exception_category,
     extract_turn_faults,
@@ -344,13 +348,33 @@ async def run_teardown_sequence(
         raise asyncio.CancelledError()
 
 
+_LEASE_HEARTBEAT_INTERVAL_SECONDS = 60.0
+
+
+async def _run_lease_heartbeat_loop(workflow: BaseWorkflow) -> None:
+    """Refresh this process's exclusive OAuth lease files every 60s during long turns."""
+    while not workflow.shutting_down:
+        await asyncio.sleep(_LEASE_HEARTBEAT_INTERVAL_SECONDS)
+        if workflow.shutting_down:
+            break
+        try:
+            await asyncio.to_thread(
+                refresh_process_oauth_lease_heartbeats,
+                workflow.session_directory,
+            )
+        except OSError as exc:
+            logger.debug("OAuth lease heartbeat refresh skipped: {}", exc)
+
+
 async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> WorkflowState:
     """Execute `workflow.run_workflow`, drain `subflow_tasks`, close members, and settle outcome."""
     settlement_ctl = workflow._run_settlement
     current_task, entry_cancelling = settlement_ctl.begin_run(workflow)
     raw_outcome: WorkflowState | None = None
     caught_unlatched_cancel = False
+    lease_heartbeat_task: asyncio.Task[None] | None = None
     workflow.active_workspace_id = workspace_id
+    lease_heartbeat_task = asyncio.create_task(_run_lease_heartbeat_loop(workflow))
     try:
         workflow.cache_directory.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -456,6 +480,8 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
         workflow.shutting_down = True
 
         async def _complete_run_teardown() -> None:
+            if lease_heartbeat_task is not None:
+                await drain_tasks_uncancelled((lease_heartbeat_task,), cancel=True)
             settled_state = settlement_ctl.apply_before_persistence(
                 workflow,
                 fallback_outcome=raw_outcome,
@@ -531,6 +557,14 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                     logger.warning("Final member state publication failed during shutdown: {}", exc)
                 await _mount_post_run_transcript_panes(workflow, workspace_id, paused=final_paused)
             settlement_ctl.apply_before_persistence(workflow, fallback_outcome=raw_outcome)
+            if not workflow.standby:
+                try:
+                    await asyncio.to_thread(
+                        unlink_process_oauth_leases,
+                        workflow.session_directory,
+                    )
+                except OSError as exc:
+                    logger.debug("Failed to unlink process OAuth leases on exit: {}", exc)
             await workflow.after_run_teardown()
 
         teardown_task = asyncio.create_task(_complete_run_teardown())

@@ -1732,7 +1732,11 @@ class BaseWorkflow(ABC):
         retire: bool = False,
     ) -> None:
         """Release persisted background or external session resources on explicit stop or delete."""
+        from forersi.agent_runtimes.account_profiles import unlink_session_process_oauth_leases
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+        with suppress(OSError):
+            await asyncio.to_thread(unlink_session_process_oauth_leases, session_directory)
 
         sub_root = session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
         if not sub_root.is_dir():

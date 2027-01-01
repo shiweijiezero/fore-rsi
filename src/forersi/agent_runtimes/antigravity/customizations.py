@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import cast
 
 from forersi.agent_runtimes.account_profiles import (
+    HARNESS_QUOTA_FAMILY_SLUGS,
     default_harness_config_dir,
     isolated_profiles_directory,
     resolve_host_home,
@@ -277,16 +278,25 @@ def agy_healthy_family_model_slugs(
     families, _, _ = _effective_agy_catalog(home=home)
     ordered_families = list(dict.fromkeys((*AGY_SUFFIXED_EFFORT_FAMILIES.keys(), *families.keys())))
     if "claude" in clean_family or "3p" in clean_family:
+        declarative_claude = HARNESS_QUOTA_FAMILY_SLUGS.get(("agy", "Claude"), ())
         return tuple(
-            slug for slug in ordered_families if slug.startswith("claude-") and "opus" not in slug
+            dict.fromkeys(
+                [
+                    *(
+                        slug
+                        for slug in declarative_claude
+                        if slug in families and "opus" not in slug
+                    ),
+                    *(
+                        slug
+                        for slug in ordered_families
+                        if slug.startswith("claude-") and "opus" not in slug
+                    ),
+                ]
+            )
         )
     if "gemini" in clean_family:
-        preferred_gemini = (
-            "gemini-4-neon",
-            "gemini-4-carbon",
-            "gemini-4-hydrogen",
-            "gemini-helium",
-        )
+        preferred_gemini = HARNESS_QUOTA_FAMILY_SLUGS.get(("agy", "Gemini"), ())
         return tuple(
             dict.fromkeys(
                 [

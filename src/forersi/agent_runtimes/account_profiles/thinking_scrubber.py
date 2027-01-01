@@ -4,18 +4,20 @@
 """Cross-organization thinking-signature scrubbing on real Pi and Claude Code JSONL transcripts.
 
 Single owner for sanitizing org-bound `thinking` / `redacted_thinking` blocks and cryptographic
-signature fields when a seat switches between distinct account organizations mid-conversation
-(`#20/#27`).
+thinking signature fields when a seat switches between distinct account organizations or API keys
+mid-conversation (`#20/#27`). Runs strictly after the old harness process stops and before
+reconnecting/resuming, under per-file exclusive locking while preserving same-inode hardlinks.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
-from forersi.utils.paths import read_json_object, write_private_text
+from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .profile_store import SavedAccountProfile
@@ -25,7 +27,25 @@ __all__ = [
     "sanitize_cross_org_thinking_signatures",
 ]
 
-_SIGNATURE_FIELDS = frozenset({"signature", "thinkingSignature", "thoughtSignature"})
+_THINKING_SIGNATURE_FIELDS = frozenset(
+    {
+        "signature",
+        "thinkingSignature",
+        "thoughtSignature",
+        "thought_signature",
+        "encrypted_content",
+    }
+)
+# Metadata keys that may sit directly on non-thinking assistant blocks (e.g. Gemini `thoughtSignature`
+# on a `toolCall` block) — strictly excludes generic `"signature"` and never descends into tool payloads.
+_BLOCK_METADATA_SIGNATURE_FIELDS = frozenset(
+    {
+        "thinkingSignature",
+        "thoughtSignature",
+        "thought_signature",
+        "encrypted_content",
+    }
+)
 _SCRUBBED_THINKING_PLACEHOLDER = "[thinking omitted across account switch]"
 
 
@@ -82,40 +102,100 @@ def sanitize_cross_org_thinking_signatures(
             if first_error is None:
                 first_error = error
             continue
-        if resolved in seen_paths:
+        if resolved in seen_paths or not resolved.is_file():
             continue
         seen_paths.add(resolved)
         try:
-            lines = resolved.read_text(encoding="utf-8").splitlines()
-            rewritten: list[str] = []
-            file_removed = 0
-            for line in lines:
-                if not line.strip():
-                    rewritten.append(line)
-                    continue
-                try:
-                    parsed = json.loads(line)
-                except json.JSONDecodeError:
-                    rewritten.append(line)
-                    continue
-                cleaned, count = _scrub_jsonl_record(
-                    parsed, drop_all_thinking_blocks=drop_all_thinking
-                )
-                file_removed += count
-                rewritten.append(
-                    json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
-                    if count
-                    else line
-                )
-            if file_removed:
-                write_private_text(resolved, "\n".join(rewritten) + "\n")
-                total_removed += file_removed
+            total_removed += _scrub_single_jsonl_locked(
+                resolved,
+                drop_all_thinking=drop_all_thinking,
+                sync_claude_native=(normalized == "claude"),
+            )
         except (OSError, UnicodeError) as error:
             if first_error is None:
                 first_error = error
     if raise_on_error and first_error is not None:
         raise first_error
     return total_removed
+
+
+def _scrub_single_jsonl_locked(
+    resolved: Path,
+    *,
+    drop_all_thinking: bool,
+    sync_claude_native: bool,
+) -> int:
+    lock_file = resolved.parent / f".{resolved.name}.scrub.lock"
+    with suppress(OSError, TimeoutError, UnicodeError), exclusive_file_lock(lock_file):
+        if not resolved.is_file():
+            return 0
+        lines = resolved.read_text(encoding="utf-8").splitlines()
+        rewritten: list[str] = []
+        file_removed = 0
+        for line in lines:
+            if not line.strip():
+                rewritten.append(line)
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                rewritten.append(line)
+                continue
+            cleaned, count = _scrub_jsonl_record(parsed, drop_all_thinking_blocks=drop_all_thinking)
+            file_removed += count
+            rewritten.append(
+                json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")) if count else line
+            )
+        if not file_removed:
+            return 0
+        rewritten_text = "\n".join(rewritten) + "\n"
+        _write_preserving_hardlink(resolved, rewritten_text)
+        if sync_claude_native:
+            _sync_unlinked_claude_native_copy(resolved, rewritten_text)
+        return file_removed
+    return 0
+
+
+def _write_preserving_hardlink(path: Path, text: str) -> None:
+    """Write `text` in place when `st_nlink > 1` (preserving Windows hardlinks), else atomically."""
+    prior_nlink = 1
+    with suppress(OSError):
+        prior_nlink = path.stat().st_nlink
+    if prior_nlink > 1:
+        encoded = text.encode("utf-8")
+        with path.open("r+b") as handle:
+            handle.seek(0)
+            handle.write(encoded)
+            handle.truncate()
+            handle.flush()
+        return
+    write_private_text(path, text)
+
+
+def _sync_unlinked_claude_native_copy(owned_transcript: Path, rewritten_text: str) -> None:
+    """Sync cross-drive copy-synced Claude native transcript if bound via `.session` without hardlink."""
+    with suppress(OSError, IndexError):
+        if (
+            len(owned_transcript.parents) >= 4
+            and owned_transcript.parents[1].name == "agents"
+            and owned_transcript.parents[2].name == "projects"
+        ):
+            anchor = owned_transcript.parents[3] / f"{owned_transcript.parent.name}.session"
+            binding = read_json_object(anchor)
+            raw_link = (
+                str(binding.get("transcript_link") or "").strip()
+                if isinstance(binding, Mapping)
+                and str(binding.get("id") or "").strip() == owned_transcript.stem
+                else ""
+            )
+            if raw_link:
+                native_path = Path(raw_link)
+                if (
+                    native_path.is_file()
+                    and not native_path.is_symlink()
+                    and not os.path.samefile(native_path, owned_transcript)
+                ):
+                    write_private_text(native_path, rewritten_text)
 
 
 def _is_cross_organization_switch(
@@ -138,52 +218,121 @@ def _is_cross_organization_switch(
     return True
 
 
-def _scrub_jsonl_record(record: object, *, drop_all_thinking_blocks: bool) -> tuple[object, int]:
-    """Scrub incompatible cross-org thinking blocks & cryptographic signature fields.
+def _has_nonempty_content_block(blocks: Sequence[object]) -> bool:
+    """Return whether `blocks` contains at least one valid non-empty content block for Anthropic/Pi."""
+    for block in blocks:
+        if isinstance(block, str):
+            if block.strip():
+                return True
+            continue
+        if not isinstance(block, Mapping):
+            continue
+        btype = str(block.get("type") or "").strip().lower()
+        if btype == "text":
+            if str(block.get("text") or "").strip():
+                return True
+        elif btype:
+            return True
+    return False
 
-    For Claude Code (Anthropic API), leaving a `type="thinking"` block without a valid org-bound
-    `signature` triggers HTTP 400, and leaving an empty text block (`text=""`) also triggers HTTP
-    400 (`text content blocks must be non-empty`). When dropping thinking blocks empties an
-    assistant content list, substitute a non-empty placeholder so the `uuid`/`parentUuid` chain
-    remains valid across account switches.
+
+def _scrub_assistant_content_blocks(
+    content: list[object], *, drop_all_thinking_blocks: bool
+) -> tuple[list[object], int]:
+    """Scrub thinking blocks & top-level thinking metadata strictly within an assistant `content` list.
+
+    NEVER descends into `tool_use.input`, `toolCall.arguments`, or `tool_result` payloads so
+    business keys named `"signature"` are 100% preserved. Guarantees Anthropic never receives an
+    empty content list or whitespace-only text block after thinking removal (HTTP 400 prevention).
     """
+    cleaned_list: list[object] = []
     removed = 0
-    if isinstance(record, list):
-        cleaned_list: list[object] = []
-        dropped_any_block = False
-        for item in record:
-            if isinstance(item, Mapping):
-                block_type = str(item.get("type") or "").strip().lower()
-                if block_type == "redacted_thinking":
-                    removed += 1
-                    dropped_any_block = True
-                    continue
-                if block_type == "thinking" and (
-                    drop_all_thinking_blocks or any(sig in item for sig in _SIGNATURE_FIELDS)
-                ):
-                    removed += 1
-                    dropped_any_block = True
-                    continue
-            cleaned_item, count = _scrub_jsonl_record(
-                item, drop_all_thinking_blocks=drop_all_thinking_blocks
-            )
-            removed += count
-            cleaned_list.append(cleaned_item)
-        if dropped_any_block and not cleaned_list:
-            cleaned_list.append({"type": "text", "text": _SCRUBBED_THINKING_PLACEHOLDER})
-        return cleaned_list, removed
-    if isinstance(record, Mapping):
-        cleaned_map: dict[str, object] = {}
-        for key, value in record.items():
-            if key in _SIGNATURE_FIELDS:
+    dropped_any_block = False
+
+    for item in content:
+        if not isinstance(item, Mapping):
+            cleaned_list.append(item)
+            continue
+        block_type = str(item.get("type") or "").strip().lower()
+        if block_type == "redacted_thinking":
+            removed += 1
+            dropped_any_block = True
+            continue
+        if block_type == "thinking":
+            if drop_all_thinking_blocks or any(sig in item for sig in _THINKING_SIGNATURE_FIELDS):
                 removed += 1
+                dropped_any_block = True
                 continue
-            cleaned_val, count = _scrub_jsonl_record(
-                value, drop_all_thinking_blocks=drop_all_thinking_blocks
+            cleaned_list.append(dict(item))
+            continue
+        if block_type in ("tool_result", "mcp_tool_result", "toolresult"):
+            cleaned_list.append(item)
+            continue
+        # Preserve `tool_use.input` / `toolCall.arguments` / text payloads intact; strip only
+        # explicit thinking-signature metadata fields on the block wrapper itself.
+        block_removed = sum(1 for key in item if key in _BLOCK_METADATA_SIGNATURE_FIELDS)
+        if block_removed:
+            removed += block_removed
+            cleaned_list.append(
+                {k: v for k, v in item.items() if k not in _BLOCK_METADATA_SIGNATURE_FIELDS}
             )
-            removed += count
-            cleaned_map[str(key)] = cleaned_val
-        return cleaned_map, removed
+        else:
+            cleaned_list.append(item)
+
+    # Remove empty/whitespace-only text blocks when dropping thinking blocks left nothing substantive,
+    # substituting a valid placeholder so Anthropic never rejects with HTTP 400.
+    if dropped_any_block and not _has_nonempty_content_block(cleaned_list):
+        cleaned_list = [
+            block
+            for block in cleaned_list
+            if not (
+                isinstance(block, Mapping)
+                and str(block.get("type") or "").strip().lower() == "text"
+                and not str(block.get("text") or "").strip()
+            )
+        ]
+        cleaned_list.append({"type": "text", "text": _SCRUBBED_THINKING_PLACEHOLDER})
+    return cleaned_list, removed
+
+
+def _scrub_jsonl_record(record: object, *, drop_all_thinking_blocks: bool) -> tuple[object, int]:
+    """Scrub incompatible cross-org thinking blocks strictly inside assistant `message.content`."""
+    if not isinstance(record, Mapping):
+        return record, 0
+
+    record_type = str(record.get("type") or "").strip().lower()
+    raw_message = record.get("message")
+    if isinstance(raw_message, Mapping):
+        msg_role = str(raw_message.get("role") or "").strip().lower()
+        is_assistant = msg_role in ("assistant", "agent") or (
+            not msg_role and record_type in ("assistant", "agent")
+        )
+        raw_content = raw_message.get("content")
+        if is_assistant and isinstance(raw_content, list):
+            cleaned_content, removed = _scrub_assistant_content_blocks(
+                raw_content, drop_all_thinking_blocks=drop_all_thinking_blocks
+            )
+            if removed:
+                updated_msg = dict(raw_message)
+                updated_msg["content"] = cleaned_content
+                updated_record = dict(record)
+                updated_record["message"] = updated_msg
+                return updated_record, removed
+        return record, 0
+
+    # Top-level assistant message format (`{"role": "assistant", "content": [...]}`).
+    top_role = str(record.get("role") or "").strip().lower()
+    raw_top_content = record.get("content")
+    if (top_role in ("assistant", "agent") or record_type in ("assistant", "agent")) and isinstance(
+        raw_top_content, list
+    ):
+        cleaned_content, removed = _scrub_assistant_content_blocks(
+            raw_top_content, drop_all_thinking_blocks=drop_all_thinking_blocks
+        )
+        if removed:
+            updated_record = dict(record)
+            updated_record["content"] = cleaned_content
+            return updated_record, removed
     return record, 0
 
 
