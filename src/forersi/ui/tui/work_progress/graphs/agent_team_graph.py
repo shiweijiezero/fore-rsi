@@ -88,6 +88,7 @@ _RUNNING_STEPS = {
     "distill_reference": "Distilling reference knowledge…",
     "survey_and_screen": "Surveying primary sources…",
     "author_knowledge": "Authoring knowledge cards…",
+    "batch_blind_review": "Reviewing knowledge batch…",
     "review_workflow": "Cross-branch review…",
     "supervise": "Supervising inner run…",
     "diagnose_inner": "Diagnosing inner run…",

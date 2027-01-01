@@ -22,8 +22,9 @@ import json
 import math
 import os
 import re
+import shutil
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
@@ -57,6 +58,8 @@ __all__ = [
     "collect_leaf_skill_dirs",
     "isolated_harness_cli_flags",
     "isolated_harness_env_unsets",
+    "iter_skill_files",
+    "link_or_copy_skill_directory",
     "loopback_no_proxy_overrides",
     "remove_isolated_agy_home",
     "remove_isolated_agy_workflow_homes",
@@ -599,6 +602,51 @@ def collect_leaf_skill_dirs(
 
     walk(start)
     return found
+
+
+def iter_skill_files(source_dir: Path) -> Iterable[tuple[Path, Path]]:
+    """Yield `(source_file, relative_path)` pairs inside `source_dir`, skipping caches and outside links."""
+    resolved_root = source_dir.resolve()
+
+    def walk(current: Path) -> Iterable[tuple[Path, Path]]:
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name in SKIPPED_SKILL_WALK_DIRS or entry.name.endswith(
+                (".pyc", ".pyo", ".DS_Store")
+            ):
+                continue
+            if entry.is_symlink():
+                with suppress(OSError):
+                    target = entry.resolve()
+                    if target.is_file() and target.is_relative_to(resolved_root):
+                        yield target, entry.relative_to(resolved_root)
+                continue
+            if entry.is_dir():
+                yield from walk(entry)
+            elif entry.is_file():
+                yield entry, entry.relative_to(resolved_root)
+
+    yield from walk(resolved_root)
+
+
+def link_or_copy_skill_directory(
+    source_dir: Path,
+    target_dir: Path,
+    *,
+    dir_mode: int = 0o755,
+) -> None:
+    """Materialize `source_dir` into `target_dir` using file hardlinks (`shutil.copy2` fallback)."""
+    target_dir.mkdir(mode=dir_mode, parents=True, exist_ok=True)
+    for source_file, rel_path in iter_skill_files(source_dir):
+        destination = target_dir / rel_path
+        destination.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
+        try:
+            os.link(source_file, destination)
+        except OSError:
+            shutil.copy2(source_file, destination)
 
 
 # -------------------------------------------------------------------------

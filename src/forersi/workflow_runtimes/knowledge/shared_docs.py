@@ -22,7 +22,6 @@ from forersi.workflow_runtimes.knowledge.research_corpus import (
     count_cached_corpus_entries,
     list_cached_corpus_entries,
     probe_network_reachability,
-    read_research_manifest,
     research_manifest_path,
 )
 from forersi.workflow_runtimes.knowledge.session_briefs import (
@@ -56,7 +55,6 @@ __all__ = [
     "list_cached_corpus_entries",
     "normalize_team_message_newlines",
     "probe_network_reachability",
-    "read_research_manifest",
     "research_manifest_path",
     "resolve_session_brief_path",
     "split_operator_intent_document",

@@ -709,8 +709,10 @@ def materialize_agy_ephemeral_workspace(
     use_gemini_api_key: bool,
 ) -> tuple[bool, list[Path]]:
     """Stage transient `.agents/` hooks/skills and `settings.json` for `run_agy_ephemeral_subagent`."""
-    from forersi.agent_runtimes.isolation import assign_unique_skill_slugs
-    from forersi.workflow_runtimes.knowledge.skills import _link_or_copy_skill_directory
+    from forersi.agent_runtimes.isolation import (
+        assign_unique_skill_slugs,
+        link_or_copy_skill_directory,
+    )
 
     agents_dir = _ensure_agy_workspace_agents_dir(ephemeral_workspace)
     has_mounted_skills = False
@@ -734,7 +736,7 @@ def materialize_agy_ephemeral_workspace(
                 resolved_skills, assign_unique_skill_slugs(resolved_skills), strict=True
             ):
                 staged_dest = staged_root / slug
-                _link_or_copy_skill_directory(skill_dir, staged_dest)
+                link_or_copy_skill_directory(skill_dir, staged_dest, dir_mode=0o700)
                 staged_leaf_dirs.append(staged_dest)
                 skill_access_dirs.append(skill_dir)
             has_mounted_skills = write_agy_skills_manifest(agents_dir, staged_leaf_dirs)

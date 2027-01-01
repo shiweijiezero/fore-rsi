@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import shutil
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -67,6 +69,7 @@ from forersi.workflow_runtimes.knowledge.session_briefs import (
     resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.knowledge.store import (
+    FENCE_RE,
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
     KnowledgeTurnDiff,
@@ -1015,9 +1018,81 @@ class KnowledgeWorkflowBase[
         cache_directory: Path | None = None,
     ) -> None:
         self._steering_lock = asyncio.Lock()
+        self._batch_curation_report_state: dict[str, Any] | None = None
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.bind_reference_sessions(())
         self.on_session_knowledge_refreshed()
+
+    async def after_run_teardown(self) -> None:
+        """Write a concise user-facing `<session>/report.md` for standalone batch curation runs."""
+        if (
+            not self.standby
+            and not self.storage_abandoned
+            and getattr(self, "attached_parent", None) is None
+            and self._batch_curation_report_state is not None
+        ):
+            self._write_batch_curation_report(self._batch_curation_report_state)
+        await super().after_run_teardown()
+
+    def _write_batch_curation_report(self, state: Mapping[str, Any]) -> None:
+        """Atomically write `<session>/report.md` summarizing retained and dropped batch cards."""
+        mode_label = str(state.get("mode_label") or "Knowledge curation")
+        target_dir = str(state.get("target_knowledge_dir") or self.resolve_target_knowledge_dir())
+        review_rounds = int(state.get("review_rounds") or 0)
+        retained_added = [str(x) for x in state.get("retained_added", ())]
+        retained_modified = [str(x) for x in state.get("retained_modified", ())]
+        retained_removed = [str(x) for x in state.get("retained_removed", ())]
+        dropped_cards = [str(x) for x in state.get("dropped_cards", ())]
+        drop_reasons = [str(x) for x in state.get("drop_reasons", ())]
+        review_summary = str(state.get("review_summary") or "").strip()
+
+        goal_text = ""
+        if self.task.current_task is not None:
+            goal_text = (self.task.current_task.task_submission.goal or "").strip()
+
+        lines: list[str] = [f"# {mode_label} Summary", ""]
+        if goal_text:
+            lines.append(f"- Goal: {goal_text}")
+        lines.append(f"- Target knowledge directory: `{target_dir}`")
+        if review_rounds > 0:
+            lines.append(f"- Blind review rounds completed: {review_rounds}")
+        else:
+            lines.append("- Blind review: skipped (no independent Checker quota allocated)")
+        if review_summary:
+            lines.append(f"- Review summary: {review_summary}")
+        lines.append("")
+
+        lines.append("## Retained Knowledge Changes")
+        lines.append("")
+        if retained_added:
+            lines.append(f"- Added ({len(retained_added)}):")
+            lines.extend(f"  - `{rel}`" for rel in retained_added)
+        if retained_modified:
+            lines.append(f"- Modified ({len(retained_modified)}):")
+            lines.extend(f"  - `{rel}`" for rel in retained_modified)
+        if retained_removed:
+            lines.append(f"- Removed ({len(retained_removed)}):")
+            lines.extend(f"  - `{rel}`" for rel in retained_removed)
+        if not (retained_added or retained_modified or retained_removed):
+            lines.append("- No net retained card changes in this run.")
+        lines.append("")
+
+        if dropped_cards:
+            lines.append("## Dropped Cards (Failed Final Blind Review)")
+            lines.append("")
+            lines.append(
+                "These cards failed the final independent blind review and were removed or "
+                "rolled back cleanly so the target knowledge tree and `index.md` remain clean:"
+            )
+            lines.append("")
+            lines.extend(f"- `{rel}`" for rel in dropped_cards)
+            if drop_reasons:
+                lines.append("")
+                lines.append("Review issues cited:")
+                lines.extend(f"- {reason}" for reason in drop_reasons)
+            lines.append("")
+
+        write_private_text(self.overview_report_path, "\n".join(lines).rstrip() + "\n")
 
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind `--reference` sessions, defaulting to the enclosing parent session under `subworkflows/`."""
@@ -1684,6 +1759,172 @@ class KnowledgeWorkflowBase[
                 normalized.append(cleaned)
         return normalized
 
+    @staticmethod
+    def _resolve_owning_card_rel(
+        rel_posix: str,
+        *,
+        all_known_paths: set[str],
+    ) -> str | None:
+        """Map any card, companion file, or `__local_overlay__` path to its owning card relpath."""
+        if not rel_posix or _is_auto_index_rel(rel_posix):
+            return None
+        if rel_posix.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX):
+            inner = rel_posix.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX).strip("/")
+            if not inner or "/" not in inner:
+                return None
+            parts = inner.split("/")
+            for depth in range(2, len(parts) + 1):
+                candidate = "/".join(parts[:depth]) + ".md"
+                if candidate in all_known_paths:
+                    return candidate
+            return None
+        if _is_card_rel(rel_posix, all_known_paths):
+            return rel_posix
+        if "/" in rel_posix:
+            parts = rel_posix.split("/")
+            for depth in range(2, len(parts)):
+                candidate = "/".join(parts[:depth]) + ".md"
+                if candidate in all_known_paths:
+                    return candidate
+        return None
+
+    @staticmethod
+    def _restore_subtree_from_snapshot(
+        root_dir: Path,
+        subtree_rel_prefix: str,
+        expected_files: Mapping[str, bytes],
+    ) -> None:
+        """Synchronize `root_dir / subtree_rel_prefix` exactly to `expected_files`."""
+        resolved_root = root_dir.expanduser().resolve()
+        sub_dir = (resolved_root / subtree_rel_prefix.rstrip("/")).resolve()
+        if not sub_dir.is_relative_to(resolved_root):
+            return
+        if sub_dir.is_dir() and not sub_dir.is_symlink():
+            for dirpath, _dirnames, filenames in os.walk(sub_dir, topdown=False):
+                cur = Path(dirpath)
+                for fname in filenames:
+                    fpath = cur / fname
+                    with suppress(ValueError):
+                        rel = fpath.relative_to(resolved_root).as_posix()
+                        if rel not in expected_files:
+                            fpath.unlink(missing_ok=True)
+                with suppress(OSError):
+                    if cur != resolved_root and not any(cur.iterdir()):
+                        cur.rmdir()
+        for rel, raw_bytes in expected_files.items():
+            dest = (resolved_root / rel).resolve()
+            if not dest.is_relative_to(resolved_root):
+                continue
+            dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            dest.write_bytes(raw_bytes)
+        if not expected_files and sub_dir.is_dir() and not sub_dir.is_symlink():
+            remove_directory_tree(sub_dir, ignore_errors=True)
+        # Prune empty ancestor directories up to `resolved_root`.
+        cur_parent = sub_dir.parent
+        while cur_parent != resolved_root and cur_parent.is_relative_to(resolved_root):
+            try:
+                if any(cur_parent.iterdir()):
+                    break
+                cur_parent.rmdir()
+            except OSError:
+                break
+            cur_parent = cur_parent.parent
+
+    @staticmethod
+    def _sanitize_broken_relative_links_in_tree(resolved_root: Path) -> list[str]:
+        """Neutralize relative links in surviving cards that broke after dropping rejected cards."""
+        md_link_re = re.compile(r"(!?)\[([^\[\]\n]*)\]\(([^()\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
+        inline_rel_re = re.compile(
+            r"`((?:\.\./[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*)"
+            r"|(?:\./[a-z0-9][a-z0-9-]*/[A-Za-z0-9_./-]+))`"
+        )
+
+        def _is_broken_relative_target(raw_target: str, article_dir: Path) -> bool:
+            if not raw_target or raw_target.startswith(
+                ("http://", "https://", "mailto:", "#", "file://")
+            ):
+                return False
+            path_part = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
+            if not path_part or any(ch in path_part for ch in "<>{"):
+                return False
+            resolved_target = (article_dir / path_part).resolve(strict=False)
+            if not resolved_target.is_relative_to(resolved_root):
+                return False
+            exists = (
+                resolved_target.is_dir() if path_part.endswith("/") else resolved_target.is_file()
+            ) and not resolved_target.is_symlink()
+            return not exists
+
+        all_stats = stat_knowledge_files(resolved_root)
+        updated_rels: list[str] = []
+        for rel in sorted(all_stats):
+            if not _is_card_rel(rel, all_stats):
+                continue
+            card_path = resolved_root / rel
+            if not card_path.is_file() or card_path.is_symlink():
+                continue
+            try:
+                original = card_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
+            article_dir = card_path.parent.resolve()
+            companion_prefix = f"./{card_path.stem}/"
+            out_lines: list[str] = []
+            active_fence: str | None = None
+            changed = False
+
+            def _replace_md_link(
+                match: re.Match[str],
+                *,
+                _article_dir: Path = article_dir,
+            ) -> str:
+                nonlocal changed
+                _bang, label, target = match.group(1), match.group(2), match.group(3).strip()
+                if _is_broken_relative_target(target, _article_dir):
+                    changed = True
+                    return label or Path(target.split("#", 1)[0]).stem
+                return match.group(0)
+
+            def _replace_inline_rel(
+                match: re.Match[str],
+                *,
+                _article_dir: Path = article_dir,
+                _companion_prefix: str = companion_prefix,
+            ) -> str:
+                nonlocal changed
+                inline_target = match.group(1).strip()
+                clean_target = inline_target.split("#", 1)[0].split("?", 1)[0]
+                is_checked = inline_target.startswith(_companion_prefix) or (
+                    inline_target.startswith("../") and clean_target.endswith(".md")
+                )
+                if is_checked and _is_broken_relative_target(inline_target, _article_dir):
+                    changed = True
+                    return Path(clean_target).name
+                return match.group(0)
+
+            for raw_line in original.splitlines(keepends=True):
+                stripped = raw_line.strip()
+                if m_fence := FENCE_RE.match(stripped):
+                    marker = m_fence.group(1)
+                    if active_fence is None:
+                        active_fence = marker[0] * len(marker)
+                    elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                        active_fence = None
+                    out_lines.append(raw_line)
+                    continue
+                if active_fence is not None:
+                    out_lines.append(raw_line)
+                    continue
+
+                new_line = md_link_re.sub(_replace_md_link, raw_line)
+                new_line = inline_rel_re.sub(_replace_inline_rel, new_line)
+                out_lines.append(new_line)
+
+            if changed:
+                write_private_text(card_path, "".join(out_lines))
+                updated_rels.append(rel)
+        return updated_rels
+
     def _drop_rejected_cards_sync(
         self,
         *,
@@ -1692,7 +1933,7 @@ class KnowledgeWorkflowBase[
         cards_to_drop: Sequence[str],
         pre_run_bytes: Mapping[str, bytes],
     ) -> list[str]:
-        """Delete newly added rejected cards or restore pre-run bytes for rejected edits, then rebuild `index.md`."""
+        """Delete newly added rejected cards or restore pre-run card/companion/overlay bytes, sanitize links, and rebuild `index.md`."""
         dropped: list[str] = []
         resolved_target = target_kb_dir.expanduser().resolve()
         for rel in cards_to_drop:
@@ -1701,33 +1942,54 @@ class KnowledgeWorkflowBase[
             card_path = (resolved_target / rel).resolve()
             if not card_path.is_relative_to(resolved_target):
                 continue
+            stem = rel.removesuffix(".md")
+            comp_prefix = f"{stem}/"
+            overlay_prefix = f"{LOCAL_OVERLAY_SNAPSHOT_PREFIX}{stem}/"
+            prior_comp_files = {k: v for k, v in pre_run_bytes.items() if k.startswith(comp_prefix)}
+            prior_overlay_files = {
+                k.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX): v
+                for k, v in pre_run_bytes.items()
+                if k.startswith(overlay_prefix)
+            }
             prior_content = pre_run_bytes.get(rel)
             if prior_content is not None:
-                # Pre-existing card modified in this batch: restore exact pre-run content cleanly.
+                # Pre-existing card modified in this batch: restore exact pre-run card + companion + overlay files.
                 card_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
                 card_path.write_bytes(prior_content)
+                self._restore_subtree_from_snapshot(resolved_target, comp_prefix, prior_comp_files)
+                if paired_overlay_dir is not None and paired_overlay_dir.is_dir():
+                    self._restore_subtree_from_snapshot(
+                        paired_overlay_dir, comp_prefix, prior_overlay_files
+                    )
                 dropped.append(rel)
             else:
-                # Newly added card in this batch: remove card file and any newly created companion dir.
+                # Newly added card in this batch: remove card file and restore/remove companion + overlay dirs.
                 if card_path.is_file():
                     card_path.unlink(missing_ok=True)
                     dropped.append(rel)
-                comp_dir = card_path.with_suffix("")
-                comp_prefix = f"{rel.removesuffix('.md')}/"
-                had_pre_existing_comp = any(k.startswith(comp_prefix) for k in pre_run_bytes)
-                if comp_dir.is_dir() and not comp_dir.is_symlink() and not had_pre_existing_comp:
-                    remove_directory_tree(comp_dir, ignore_errors=True)
+                self._restore_subtree_from_snapshot(resolved_target, comp_prefix, prior_comp_files)
                 if paired_overlay_dir is not None and paired_overlay_dir.is_dir():
-                    ov_comp = (paired_overlay_dir / rel.removesuffix(".md")).resolve()
-                    if ov_comp.is_dir() and ov_comp.is_relative_to(paired_overlay_dir.resolve()):
-                        remove_directory_tree(ov_comp, ignore_errors=True)
+                    self._restore_subtree_from_snapshot(
+                        paired_overlay_dir, comp_prefix, prior_overlay_files
+                    )
+                # Prune empty category ancestor directories up to `resolved_target`.
+                cur_parent = card_path.parent
+                while cur_parent != resolved_target and cur_parent.is_relative_to(resolved_target):
+                    try:
+                        if any(cur_parent.iterdir()):
+                            break
+                        cur_parent.rmdir()
+                    except OSError:
+                        break
+                    cur_parent = cur_parent.parent
         if dropped:
+            sanitized_rels = self._sanitize_broken_relative_links_in_tree(resolved_target)
             rebuild_knowledge_index(resolved_target)
             with suppress(OSError, sqlite3.Error, ValueError):
                 sync_knowledge_search_index(
                     resolved_target,
                     session_directory=resolve_knowledge_search_session_dir(self),
-                    dirty_paths=dropped,
+                    dirty_paths=[*dropped, *sanitized_rels],
                 )
         return dropped
 
@@ -1766,22 +2028,65 @@ class KnowledgeWorkflowBase[
         batch_removed: set[str] = set()
 
         def _record_diff(diff: KnowledgeTurnDiff) -> None:
+            live_stats = (
+                stat_knowledge_files(target_kb_dir, overlay_root=paired_overlay_dir)
+                if target_kb_dir.is_dir()
+                else {}
+            )
+            all_known_paths = (
+                set(pre_run_bytes)
+                | set(live_stats)
+                | set(diff.added)
+                | set(diff.modified)
+                | set(diff.removed)
+            )
             for rel in diff.added:
-                if rel.endswith(".md") and not _is_auto_index_rel(rel):
-                    batch_removed.discard(rel)
-                    if rel in pre_run_bytes:
-                        batch_modified.add(rel)
+                owner = self._resolve_owning_card_rel(rel, all_known_paths=all_known_paths)
+                if owner is None:
+                    continue
+                if owner == rel:
+                    batch_removed.discard(owner)
+                    if owner in pre_run_bytes:
+                        batch_modified.add(owner)
                     else:
-                        batch_added.add(rel)
+                        batch_added.add(owner)
+                elif owner in live_stats and owner not in batch_added:
+                    batch_modified.add(owner)
             for rel in diff.modified:
-                if rel.endswith(".md") and not _is_auto_index_rel(rel) and rel not in batch_added:
-                    batch_modified.add(rel)
+                owner = self._resolve_owning_card_rel(rel, all_known_paths=all_known_paths)
+                if owner is not None and owner in live_stats and owner not in batch_added:
+                    batch_modified.add(owner)
             for rel in diff.removed:
-                if rel.endswith(".md") and not _is_auto_index_rel(rel):
-                    batch_added.discard(rel)
-                    batch_modified.discard(rel)
-                    if rel in pre_run_bytes:
-                        batch_removed.add(rel)
+                owner = self._resolve_owning_card_rel(rel, all_known_paths=all_known_paths)
+                if owner is None:
+                    continue
+                if owner == rel:
+                    batch_added.discard(owner)
+                    batch_modified.discard(owner)
+                    if owner in pre_run_bytes:
+                        batch_removed.add(owner)
+                elif owner in live_stats and owner not in batch_added:
+                    batch_modified.add(owner)
+
+        def _store_report_state(
+            *,
+            review_rounds: int,
+            dropped: Sequence[str] = (),
+            drop_reasons: Sequence[str] = (),
+            review_summary: str = "",
+        ) -> None:
+            dropped_set = set(dropped)
+            self._batch_curation_report_state = {
+                "mode_label": mode_label,
+                "target_knowledge_dir": str(target_kb_dir),
+                "review_rounds": review_rounds,
+                "retained_added": sorted(batch_added - dropped_set),
+                "retained_modified": sorted(batch_modified - dropped_set),
+                "retained_removed": sorted(batch_removed),
+                "dropped_cards": list(dropped),
+                "drop_reasons": list(drop_reasons),
+                "review_summary": review_summary,
+            }
 
         agent = await self.ensure_lead_member(workspace_id)
         outcome = await self.execute_knowledge_turn(
@@ -1831,6 +2136,7 @@ class KnowledgeWorkflowBase[
             or self.task.should_stop
             or not touched_cards
         ):
+            _store_report_state(review_rounds=0)
             return []
 
         # Batch Blind Review #1 (fresh zero-context Checker).
@@ -1845,14 +2151,17 @@ class KnowledgeWorkflowBase[
             evidence_context=prompt_context,
         )
         if review_1 is None:
+            _store_report_state(review_rounds=0)
             return []
         async with self._steering_lock:
             self.checkpoint.review_rounds_completed = 1
             self.save_checkpoint()
         if review_1.verdict == "approve":
+            _store_report_state(review_rounds=1, review_summary=review_1.summary)
             return []
 
         if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
+            _store_report_state(review_rounds=1, review_summary=review_1.summary)
             return []
 
         # Author Revise Round (STRICTLY ONCE — max 1 revise allowed!).
@@ -1875,9 +2184,11 @@ class KnowledgeWorkflowBase[
         _record_diff(revise_outcome.turn_diff)
         touched_cards = sorted(batch_added | batch_modified)
         if not touched_cards:
+            _store_report_state(review_rounds=1, review_summary=review_1.summary)
             return []
 
         if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
+            _store_report_state(review_rounds=1, review_summary=review_1.summary)
             return []
 
         # Batch Blind Review #2 (final verdict — NO 2nd revise loop; drop rejected cards cleanly!).
@@ -1895,6 +2206,10 @@ class KnowledgeWorkflowBase[
             self.checkpoint.review_rounds_completed = 2
             self.save_checkpoint()
         if review_2 is None or review_2.verdict == "approve":
+            _store_report_state(
+                review_rounds=2,
+                review_summary=review_2.summary if review_2 is not None else review_1.summary,
+            )
             return []
 
         cards_to_drop = self._normalize_rejected_card_rels(
@@ -1912,22 +2227,8 @@ class KnowledgeWorkflowBase[
             pre_run_bytes=pre_run_bytes,
         )
         if dropped:
-            from forersi.workflow_runtimes.exploration_pool.task_state import TaskStop
-
             self.refresh_mounted_knowledge_stores()
             reasons_txt = "; ".join(review_2.issues[:6]) or review_2.summary
-            concluded_note = (
-                f"{mode_label} finished after final blind review; dropped {len(dropped)} "
-                f"unapproved card(s) ({', '.join(dropped)}) — {reasons_txt}"
-            )
-            rev = self.task.current_task
-            self.task.record_stop(
-                TaskStop(
-                    cause="condition",
-                    reason=concluded_note,
-                    revision_number=rev.revision_number if rev is not None else 1,
-                )
-            )
             logger.warning(
                 "{} dropped {} unapproved card(s) after final review: {} ({})",
                 mode_label,
@@ -1935,6 +2236,14 @@ class KnowledgeWorkflowBase[
                 dropped,
                 reasons_txt,
             )
+        _store_report_state(
+            review_rounds=2,
+            dropped=dropped,
+            drop_reasons=review_2.issues[:10]
+            if review_2.issues
+            else ([review_2.summary] if review_2.summary else ()),
+            review_summary=review_2.summary,
+        )
         return dropped
 
 

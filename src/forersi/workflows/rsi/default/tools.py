@@ -118,6 +118,7 @@ __all__ = [
     "commit_supervision_turn",
     "is_disallowed_inner_workflow_class",
     "is_disallowed_inner_workflow_name",
+    "is_outer_workflows_knowledge_spec",
     "pause_inner_session",
     "read_inner_previous_workflow_dir",
     "read_inner_workflow_dir",

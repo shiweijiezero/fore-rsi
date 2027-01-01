@@ -7,7 +7,7 @@ The derived `.sqlite3` index is stored strictly outside knowledge Git trees (und
 `<session>/runtime/cache/knowledge_fts.sqlite3` or `<XDG_CACHE_HOME>/forersi/knowledge-fts/`),
 may be deleted at any time without data loss, syncs incrementally by `(rel_path, mtime_ns, size,
 companions_sig)` with all disk I/O and tokenization performed outside SQLite write locks, and
-ranks session empirically-curated cards ahead of same-topic static prior cards.
+ranks session and mounted cards equally by BM25 relevance while exposing objective scope metadata.
 """
 
 from __future__ import annotations
@@ -141,7 +141,6 @@ class _PreparedCardRow:
     body_tok: str
     pitfalls_tok: str
     rel_tok: str
-    existing_doc_id: int | None
 
 
 def tokenize_bilingual(text: str) -> str:
@@ -380,7 +379,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             """
         )
         # Weight hierarchy: Title (6.0) > TL;DR (4.0) > Principles/Method/Applicability (3.5)
-        # > rel_path (2.0) > Body/Results/code_refs (1.5) > Pitfalls (1.0) > root_key (0.0).
+        # > rel_path (2.0) > Body/Results/companions (1.5) > Pitfalls (1.0) > root_key (0.0).
         conn.execute(
             "INSERT INTO kb_fts(kb_fts, rank) VALUES ('rank', 'bm25(6.0, 4.0, 3.5, 1.5, 1.0, 2.0, 0.0)')"
         )
@@ -462,7 +461,7 @@ def _scan_card_companions(card_file: Path) -> tuple[tuple[str, ...], str, tuple[
     if not comp_dir.is_dir() or comp_dir.is_symlink():
         return (), "", ()
     rel_names: list[str] = []
-    md_files: list[tuple[int, str, Path]] = []
+    md_files: list[tuple[str, Path]] = []
     sig_parts: list[str] = []
     stack: list[tuple[str, str]] = [(str(comp_dir), "")]
     while stack:
@@ -489,20 +488,18 @@ def _scan_card_companions(card_file: Path) -> tuple[tuple[str, ...], str, tuple[
                     rel_names.append(rel)
                     sig_parts.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
                     if name.endswith(".md"):
-                        # Prioritize `code_refs.md` ahead of other companion docs.
-                        prio = 0 if name == "code_refs.md" else 1
-                        md_files.append((prio, rel, Path(entry.path)))
+                        md_files.append((rel, Path(entry.path)))
     if not rel_names:
         return (), "", ()
     rel_names.sort()
-    md_files.sort(key=lambda item: (item[0], item[1]))
+    md_files.sort(key=lambda item: item[0])
     sig_parts.sort()
     sig = hashlib.sha256("\n".join(sig_parts).encode("utf-8")).hexdigest()[:16]
-    return tuple(rel_names), sig, tuple(path for _, _, path in md_files)
+    return tuple(rel_names), sig, tuple(path for _, path in md_files)
 
 
 def _read_companion_markdown_excerpt(md_files: Sequence[Path]) -> str:
-    """Read bounded searchable text from companion Markdown files (including `code_refs.md`)."""
+    """Read bounded searchable text from companion Markdown files under `<slug>/`."""
     if not md_files:
         return ""
     chunks: list[str] = []
@@ -619,7 +616,6 @@ def _prepare_card_row(
     full_path: Path,
     mtime_ns: int,
     size_bytes: int,
-    existing_doc_id: int | None,
 ) -> _PreparedCardRow | None:
     """Read card + companion docs and tokenize entirely outside any SQLite write lock."""
     try:
@@ -648,7 +644,6 @@ def _prepare_card_row(
         body_tok=tokenize_bilingual(body_excerpt),
         pitfalls_tok=tokenize_bilingual(pitfalls),
         rel_tok=tokenize_bilingual(rel_posix.removesuffix(".md")),
-        existing_doc_id=existing_doc_id,
     )
 
 
@@ -658,9 +653,18 @@ def _apply_prepared_row(
     root_str: str,
     root_tok: str,
     row: _PreparedCardRow,
-) -> None:
-    """Write one pre-tokenized `_PreparedCardRow` inside an active SQLite write transaction."""
-    if row.existing_doc_id is not None:
+) -> bool:
+    """Write one pre-tokenized `_PreparedCardRow` inside an active SQLite write transaction.
+
+    Resolves the live `doc_id` inside the write lock so concurrent indexers never collide on
+    `(root_path, rel_path)` or leave orphaned FTS5 rows. Returns `True` on insert, `False` on update.
+    """
+    existing = conn.execute(
+        "SELECT doc_id FROM kb_docs WHERE root_path = ? AND rel_path = ?",
+        (root_str, row.rel_posix),
+    ).fetchone()
+    if existing is not None:
+        doc_id = int(existing[0])
         conn.execute(
             """
             UPDATE kb_docs
@@ -676,11 +680,11 @@ def _apply_prepared_row(
                 row.title,
                 row.summary,
                 row.snippet,
-                row.existing_doc_id,
+                doc_id,
             ),
         )
-        conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (row.existing_doc_id,))
-        doc_id = row.existing_doc_id
+        conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (doc_id,))
+        inserted = False
     else:
         cursor = conn.execute(
             """
@@ -703,6 +707,7 @@ def _apply_prepared_row(
             ),
         )
         doc_id = int(cursor.lastrowid or 0)
+        inserted = True
 
     conn.execute(
         """
@@ -723,6 +728,7 @@ def _apply_prepared_row(
             root_tok,
         ),
     )
+    return inserted
 
 
 def _prune_orphan_roots(conn: sqlite3.Connection) -> int:
@@ -811,8 +817,8 @@ def _sync_single_root(
             sorted_candidate_rels = sorted(candidate_card_rels)
 
             # Prepare all disk reads & tokenization OUTSIDE `_write_tx(conn)`.
-            to_prepare: list[tuple[str, Path, int, int, int | None]] = []
-            to_delete_rels: list[int] = []
+            to_prepare: list[tuple[str, Path, int, int]] = []
+            to_delete_rels: list[str] = []
             ghost_delete_prefixes: list[str] = []
             needs_write = int(root_row[0]) != idx_mtime or int(root_row[1]) != idx_size
 
@@ -826,7 +832,7 @@ def _sync_single_root(
 
             for rel in sorted_candidate_rels:
                 row = conn.execute(
-                    "SELECT doc_id, mtime_ns, size_bytes, companions_sig FROM kb_docs WHERE root_path = ? AND rel_path = ?",
+                    "SELECT mtime_ns, size_bytes, companions_sig FROM kb_docs WHERE root_path = ? AND rel_path = ?",
                     (root_str, rel),
                 ).fetchone()
                 card_file = root / rel
@@ -843,38 +849,29 @@ def _sync_single_root(
                     _, comp_sig, _ = _scan_card_companions(card_file)
                     if (
                         row is not None
-                        and int(row[1]) == st.st_mtime_ns
-                        and int(row[2]) == st.st_size
-                        and str(row[3]) == comp_sig
+                        and int(row[0]) == st.st_mtime_ns
+                        and int(row[1]) == st.st_size
+                        and str(row[2]) == comp_sig
                     ):
                         unchanged += 1
                         continue
                     needs_write = True
-                    to_prepare.append(
-                        (
-                            rel,
-                            card_file,
-                            st.st_mtime_ns,
-                            st.st_size,
-                            int(row[0]) if row is not None else None,
-                        )
-                    )
+                    to_prepare.append((rel, card_file, st.st_mtime_ns, st.st_size))
                 elif row is not None:
                     needs_write = True
-                    to_delete_rels.append(int(row[0]))
+                    to_delete_rels.append(rel)
 
             if not needs_write:
                 return 0, 0, 0, unchanged
 
             prepared_rows: list[_PreparedCardRow] = []
-            for rel, card_file, mtime_ns, size_bytes, existing_id in to_prepare:
+            for rel, card_file, mtime_ns, size_bytes in to_prepare:
                 if (
                     prep := _prepare_card_row(
                         rel_posix=rel,
                         full_path=card_file,
                         mtime_ns=mtime_ns,
                         size_bytes=size_bytes,
-                        existing_doc_id=existing_id,
                     )
                 ) is not None:
                     prepared_rows.append(prep)
@@ -891,14 +888,19 @@ def _sync_single_root(
                         conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (int(doc_id),))
                         removed += 1
 
-                for doc_id in to_delete_rels:
-                    conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (doc_id,))
-                    conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (doc_id,))
-                    removed += 1
+                for rel in to_delete_rels:
+                    existing = conn.execute(
+                        "SELECT doc_id FROM kb_docs WHERE root_path = ? AND rel_path = ?",
+                        (root_str, rel),
+                    ).fetchone()
+                    if existing is not None:
+                        doc_id = int(existing[0])
+                        conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (doc_id,))
+                        conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (doc_id,))
+                        removed += 1
 
                 for prep in prepared_rows:
-                    _apply_prepared_row(conn, root_str=root_str, root_tok=root_tok, row=prep)
-                    if prep.existing_doc_id is None:
+                    if _apply_prepared_row(conn, root_str=root_str, root_tok=root_tok, row=prep):
                         added += 1
                     else:
                         updated += 1
@@ -922,16 +924,16 @@ def _sync_single_root(
     live_cards = _scan_card_files(root)
     idx_mtime, idx_size = _stat_root_index(root)
     ro_existing = conn.execute(
-        "SELECT doc_id, rel_path, mtime_ns, size_bytes, companions_sig FROM kb_docs WHERE root_path = ?",
+        "SELECT rel_path, mtime_ns, size_bytes, companions_sig FROM kb_docs WHERE root_path = ?",
         (root_str,),
     ).fetchall()
     ro_root = conn.execute(
         "SELECT index_mtime_ns, index_size, doc_count FROM kb_roots WHERE root_path = ?",
         (root_str,),
     ).fetchone()
-    existing_map: dict[str, tuple[int, int, int, str]] = {
-        str(rel): (int(doc_id), int(mtime), int(size), str(comp_sig))
-        for doc_id, rel, mtime, size, comp_sig in ro_existing
+    existing_map: dict[str, tuple[int, int, str]] = {
+        str(rel): (int(mtime), int(size), str(comp_sig))
+        for rel, mtime, size, comp_sig in ro_existing
     }
     if (
         ro_root is not None
@@ -944,57 +946,52 @@ def _sync_single_root(
             and live[0] == mtime
             and live[1] == size
             and live[3] == comp_sig
-            for rel, (_, mtime, size, comp_sig) in existing_map.items()
+            for rel, (mtime, size, comp_sig) in existing_map.items()
         )
     ):
         return 0, 0, 0, len(live_cards)
 
-    to_delete_ids = [
-        doc_id for rel, (doc_id, _, _, _) in existing_map.items() if rel not in live_cards
-    ]
-    to_upsert: list[tuple[str, int, int, Path, int | None]] = []
+    to_delete_rels = [rel for rel in existing_map if rel not in live_cards]
+    to_upsert: list[tuple[str, int, int, Path]] = []
     for rel, (mtime_ns, size_bytes, full_path_str, comp_sig) in live_cards.items():
         prev = existing_map.get(rel)
         if (
             prev is not None
-            and prev[1] == mtime_ns
-            and prev[2] == size_bytes
-            and prev[3] == comp_sig
+            and prev[0] == mtime_ns
+            and prev[1] == size_bytes
+            and prev[2] == comp_sig
         ):
             unchanged += 1
             continue
-        to_upsert.append(
-            (
-                rel,
-                mtime_ns,
-                size_bytes,
-                Path(full_path_str),
-                prev[0] if prev is not None else None,
-            )
-        )
+        to_upsert.append((rel, mtime_ns, size_bytes, Path(full_path_str)))
 
-    # Delete removed rows in bounded transactions.
-    for start in range(0, len(to_delete_ids), _WRITE_BATCH_SIZE):
-        batch_ids = to_delete_ids[start : start + _WRITE_BATCH_SIZE]
+    # Delete removed rows in bounded transactions, resolving live `doc_id` inside the write lock.
+    for start in range(0, len(to_delete_rels), _WRITE_BATCH_SIZE):
+        batch_rels = to_delete_rels[start : start + _WRITE_BATCH_SIZE]
         with _write_tx(conn):
-            for doc_id in batch_ids:
-                conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (doc_id,))
-                conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (doc_id,))
-                removed += 1
+            for rel in batch_rels:
+                existing = conn.execute(
+                    "SELECT doc_id FROM kb_docs WHERE root_path = ? AND rel_path = ?",
+                    (root_str, rel),
+                ).fetchone()
+                if existing is not None:
+                    doc_id = int(existing[0])
+                    conn.execute("DELETE FROM kb_fts WHERE rowid = ?", (doc_id,))
+                    conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (doc_id,))
+                    removed += 1
 
     # Read files and tokenize outside the write lock in bounded chunks so 100k-card rebuilds
     # never hold `BEGIN IMMEDIATE` across disk I/O.
     for start in range(0, len(to_upsert), _WRITE_BATCH_SIZE):
         chunk = to_upsert[start : start + _WRITE_BATCH_SIZE]
         prepared_chunk: list[_PreparedCardRow] = []
-        for rel, mtime_ns, size_bytes, full_path, prev_doc_id in chunk:
+        for rel, mtime_ns, size_bytes, full_path in chunk:
             if (
                 prep := _prepare_card_row(
                     rel_posix=rel,
                     full_path=full_path,
                     mtime_ns=mtime_ns,
                     size_bytes=size_bytes,
-                    existing_doc_id=prev_doc_id,
                 )
             ) is not None:
                 prepared_chunk.append(prep)
@@ -1002,8 +999,7 @@ def _sync_single_root(
             continue
         with _write_tx(conn):
             for prep in prepared_chunk:
-                _apply_prepared_row(conn, root_str=root_str, root_tok=root_tok, row=prep)
-                if prep.existing_doc_id is None:
+                if _apply_prepared_row(conn, root_str=root_str, root_tok=root_tok, row=prep):
                     added += 1
                 else:
                     updated += 1
@@ -1223,7 +1219,7 @@ def search_knowledge(
             "LIMIT ?"
         )
 
-        # Fetch extra candidates so session priority ranking and B-tree prefix filtering never starve Top-K.
+        # Fetch extra candidates so B-tree prefix filtering never starves Top-K.
         inner_limits = (
             (max(bounded_limit * 8, 256), 4096) if has_rel_prefix else (max(bounded_limit * 4, 64),)
         )
@@ -1314,7 +1310,7 @@ async def search_agent_knowledge(
     *,
     caller: BaseAgent,
 ) -> dict[str, object]:
-    """Search session and mounted knowledge cards (including `code_refs.md`) via FTS5 + BM25."""
+    """Search session and mounted knowledge cards (plus companion Markdown docs) via FTS5 + BM25."""
     if hasattr(caller, "knowledge_search_specs"):
         specs = caller.knowledge_search_specs()
         roots = tuple(root for root, _, _ in specs)

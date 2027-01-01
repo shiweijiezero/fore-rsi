@@ -22,7 +22,7 @@ Refine and organize knowledge from `--reference` session(s) {{ reference_session
 {% if paired_overlay_dir %}- Paired local companion overlay: `{{ paired_overlay_dir }}` (never create `index.md` here)
 {% endif %}- Primary evidence coordinates (inspect first):
   - Reference session transcripts: {% for ref_dir in reference_session_dirs %}`{{ ref_dir }}/runtime/harnesses/`{% if not loop.last %}, {% endif %}{% endfor %}
-  - Session research & offline cache: {% for ref_dir in reference_session_dirs %}`{{ ref_dir }}/runtime/research/`{% if not loop.last %}, {% endif %}{% endfor %} (manifest: `{{ research_manifest_path }}`; fallback cache: `{{ shared_cache.root }}`)
+  - Session research & offline cache: {% for ref_dir in reference_session_dirs %}`{{ ref_dir }}/runtime/research/` (manifest: `{{ ref_dir }}/runtime/research/manifest.jsonl`){% if not loop.last %}, {% endif %}{% endfor %} (fallback cache: `{{ shared_cache.root }}`)
 {% if primary_node_lines %}{% for line in primary_node_lines %}  {{ line }}
 {% endfor %}{% endif %}
 1. Inspect primary workspace modules, patches, raw `artifacts/`, transcripts, and cached repos/papers first alongside your task charter `{{ operator_intent_path }}`, `{{ target_index_path }}`, and `search_knowledge(query=..., path_prefix=...)`.
