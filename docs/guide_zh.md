@@ -23,7 +23,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | `task-inference` | 针对固定模型、加速卡芯片与负载的大模型或深度学习推理优化单层直跑 | 先建立分阶段热点与 Roofline 画像（`target_profile.md` 与各席位 `runtime/eval/workers/<seat>/`），持久化编译缓存至 `<cache-dir>/workflows/task-inference/`，并自动挂载内置 `skills/inference/` 五项加速技能 |
 | `rsi-default`（省略时默认） | 常规及数小时以上的无人值守任务，或基于 `--reference` 历史会话演进独立 `--workflow` 目录 | 无需额外的外层冷启动推理开销即可直接拉起预置好的内层 `task-default` 或 `task-inference` 会话（共享同一总预算），内层健康推进期外层保持 0 Token 静默休眠，仅在浮现流程摩擦或整波结算时唤醒演进工作流 |
 
-此外，仓库自维护使用 `forersi-maintain`，独立审查、会话体检修复、运行期轨迹入库、跨会话经验提炼与多源领域调研可分别调用 `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge-live`、`sidecar-knowledge-distill` 与 `sidecar-knowledge-survey`。
+仓库自维护使用 `forersi-maintain`，独立审查、会话体检修复、运行期轨迹入库、跨会话经验提炼与多源领域调研可分别调用 `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge-live`、`sidecar-knowledge-distill` 与 `sidecar-knowledge-survey`。
 
 希望把全部 Token 预算直接用于推理集群攻坚时，单层启动 `task-inference`：
 
@@ -142,14 +142,15 @@ forersi check --workflow task-inference --task my-task.md --skill ./my-skills
 
 在 `pi`、`codex`、`claude` 与 `agy` 四个后端上，ForeRSI 均会将工作流席位与宿主机个人技能隔离，仅挂载分配给该席位的技能。在 `agy` 上，宿主机 `~/.agents` 与 `~/.gemini/config/{skills,plugins}` 始终被屏蔽（无技能无头运行附带 `--disable-slash-commands`），而已有仓库工作目录的交互窗格仍遵循 `agy` 原生的仓库内 `.agents/` 发现机制。
 
-ForeRSI 按以下优先级查找 `--skill` 目标（`SKILL.md` 头部写法与内置五项推理加速技能说明见[可选技能目录](../skills/README_zh.md)）：
+ForeRSI 按以下五级顺序查找 `--skill` 目标（`SKILL.md` 头部写法与内置五项推理加速技能说明见[可选技能目录](../skills/README_zh.md)）：
 
 | 存放位置 | Git 跟踪策略 | 典型用途 |
 | --- | --- | --- |
 | 显式路径（`./my-skill` 或 `/abs/path/to/skills`） | 由调用方管理 | 直接挂载本地技能目录，或传入父级目录自动展开其下全部含 `SKILL.md` 的叶子技能 |
 | `local/skills/` | 已由 `.gitignore` 忽略 | 在项目工作区内放置含内部集群地址、SSH 脚本与私有硬件剖析经验的技能，避免误提交 |
+| 项目 `skills/` | 由调用方管理 | 在自有项目仓库内共享团队公共技能 |
 | `~/.config/forersi/skills/`（Windows 为 `%APPDATA%\forersi\skills`） | 仓库外部 | 在同一台机器的多个项目间复用个人或团队私有技能 |
-| `skills/` | 随仓库或安装包发行 | 项目公共技能及 ForeRSI 随包发行的 `skills/inference/` 推理加速技能 |
+| 随包内置 `skills/` | 随仓库或安装包发行 | ForeRSI 随包发行的 `skills/inference/` 推理加速技能 |
 
 启动时可按技能名（自动检索 `local/skills/` 或 `~/.config/forersi/skills/`）或本地目录路径同时挂载多项技能，也可在 `forersi resume` 恢复时向已有会话增量追加新技能：
 
@@ -287,7 +288,7 @@ forersi --session work --harness claude
 }
 ```
 
-默认配置下，四个后端均沿用各自 CLI 的原生默认模型，推理强度在 `agy` 上默认 `high`，在 `codex`、`claude` 与 `pi` 上默认 `medium`。四个后端统一在上下文满 512K Token 时触发自动压缩（小窗口模型在接近自身物理上限处触发）。
+默认配置下，`agy` 使用 `gemini-4-neon` 与 `high` 推理强度，`codex`、`claude` 与 `pi` 沿用各自 CLI 的原生默认模型与 `medium` 推理强度。四个后端统一在上下文满 512K Token 时触发自动压缩（小窗口模型在接近自身物理上限处触发）。
 
 第 1 次压缩后，席位留在原窗口继续复用热 KV 缓存；仅在满 2 次压缩且上下文回涨达到 55% 水位时，才于干净边界带着无损首轮简报轮换至 `-2`、`-3` 继任席位。你可以在任务文件中或通过 Coordinator 消息调整压缩阈值。
 
@@ -512,5 +513,5 @@ forersi resume --session /data/runs/sglang-round1
 
 - 任务概览与核心指标进展：汇总当前优化目标、最新巡查报告链接，以及各评测工况相对基线 `#0` 的最优成绩。
 - 效率与成本明细：按角色、模型与探索节点统计活跃运行时长、实验算力耗时、热加载与常驻热复用相对冷启动的命中次数、启动加载与有效压测耗时占比、跨分支去重后的 Token 消耗、调用次数和预估美元花费。
-- 探索节点、知识与实验对比：列出基线、活跃、领先、已晋升及近期尝试的关键节点（完整未裁剪历史保存在 `explorations/lineage.sqlite3`），连同已入库的知识文章、按工况分组的测量对比表，以及待确认资源清理提示。
+- 探索节点、知识与实验对比：列出基线、活跃、领先、已晋升及近期尝试的关键节点（完整未裁剪历史保存在 `explorations/lineage.sqlite3`），连同已入库的知识文章、按工况分组的测量对比表，以及待处理资源清理提示。
 - 里程碑与搜索轨迹图：同时生成动态 SVG 与高清 PNG 图表，对比采纳主干里程碑与全量搜索轨迹，在按活跃时间展开的曲线下方同步绘出各成员工作区间与花费泳道，并在折叠块内附带按活跃时间和按评测步数排列的双横轴视图。

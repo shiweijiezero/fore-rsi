@@ -65,22 +65,17 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ### 函数 docstring
 
-所有公开函数，以及负责跨进程握手、数据库事务、锁范围切换或关键状态约束的阶段函数，都用英文 docstring 简明交代四件事：
+好代码靠清晰的领域命名、强类型和平直控制流自解释。不要给简短直观的小函数机械套满“目的、调用方、副作用、回滚”四要素八股 docstring，也不要在注释里硬写一改就过期的调用方名单（`Called by ...`）。
 
-- 目的：负责哪个阶段、判断或数据转换。
-- 调用方：由哪条命令、工作流阶段或运行时调用。
-- 输出与副作用：返回值，以及修改的内存状态或磁盘文件。
-- 失败与回滚约束：加锁顺序、槽位占用、取消行为，以及出错回滚后保持干净的状态。
+英文 docstring 只留给公开接口，以及代码语法本身表达不出来的关键契约：跨模块输入输出不变量、加锁顺序、事务释放边界、取消与回滚保障，以及删掉就会复发的非直觉物理防坑原因。
 
 ### 多阶段 ASCII 流程图
 
-工作流主循环、状态图驱动循环、角色回合提交循环、跨进程握手以及会话启停恢复函数，在 docstring 中附上紧凑的 ASCII 流程图（`-->`、`+--`、`+->`），一眼看清阶段顺序与异常回滚分支：
+多阶段工作流、状态图驱动循环、角色回合提交循环、跨进程握手以及会话启停与回滚主干函数，在 docstring 中保留一张紧凑的 ASCII 流程图（`-->`、`+--`、`+->`），让读者几秒内看清全局顺序与异常回滚分支：
 
 ```python
 async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Sequence[str]) -> None:
     """Validate a new session, prepare CLI credentials, and start the detached workflow host.
-
-    Called by `forersi.main.main` when launching a brand-new workflow session.
 
     Startup flow:
         lock session name --> validate workflow & unused session/terminal records
