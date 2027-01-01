@@ -631,6 +631,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if inside_forersi_pane():
             await asyncio.to_thread(hide_charts_overlay, self.root_session_directory, force=True)
         await self._sync_language_async(apply=False)
+        with suppress(NoMatches, WrongType):
+            self.query_one("#toggle-details", Button).label = self._details_toggle_label()
         await self._sync_client_signals(apply_theme=True)
         await self.sync_terminal_client_presence(force=True)
         await self.refresh_items()
@@ -2186,6 +2188,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             is_checker_report=self.is_checker_report_view,
             charts_shown=charts_shown,
         )
+        with suppress(NoMatches, WrongType):
+            btn = self.query_one("#toggle-details", Button)
+            desired = self._details_toggle_label()
+            if str(btn.label) != str(desired):
+                btn.label = desired
 
     def on_resize(self) -> None:
         with suppress(NoMatches, WrongType):

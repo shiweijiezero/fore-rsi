@@ -16,9 +16,14 @@ Screen *:disabled:can-focus {
     text-opacity: 1;
 }
 
-Screen > .screen--selection {
-    background: $primary 25%;
-    color: $text;
+Screen:dark > .screen--selection {
+    background: #1d4ed8;
+    color: #ffffff;
+}
+
+Screen:light > .screen--selection {
+    background: #dbeafe;
+    color: #1e3a8a;
 }
 
 Screen * {
@@ -46,7 +51,7 @@ Toast,
 Toast:ansi {
     background: $surface;
     color: $text;
-    border: round $text-muted;
+    border: round $border;
     padding: 0 1;
 }
 

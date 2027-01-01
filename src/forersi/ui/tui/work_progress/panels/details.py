@@ -320,22 +320,6 @@ class ProgressDetails(Vertical):
         has_prop = has_item or is_prov
         is_kb = isinstance(sel, KnowledgeCardNode)
         has_sh, has_kb = bool(app.shared_entries), bool(app.knowledge_entries)
-        tc = self.query_one("#detail-tabs-content", TabbedContent)
-        with tc.prevent(TabbedContent.TabActivated):
-            for tid, vis in (
-                ("overview-tab", True),
-                ("cost-tab", True),
-                ("shared-tab", has_sh),
-                ("knowledge-tab", has_kb),
-                ("proposal-tab", has_prop),
-                ("experiment", has_item),
-                ("watchdog-tab", is_wd),
-            ):
-                if vis:
-                    tc.show_tab(tid)
-                else:
-                    tc.hide_tab(tid)
-
         valid_sess = (
             self.tab in ("overview-tab", "cost-tab")
             or (self.tab == "shared-tab" and has_sh)
@@ -371,9 +355,28 @@ class ProgressDetails(Vertical):
         else:
             self.tab = "proposal-tab" if is_prov else self.node_tab
 
-        if tc.active != self.tab:
-            with tc.prevent(TabbedContent.TabActivated):
+        tab_visibility = (
+            ("overview-tab", True),
+            ("cost-tab", True),
+            ("shared-tab", has_sh),
+            ("knowledge-tab", has_kb),
+            ("proposal-tab", has_prop),
+            ("experiment", has_item),
+            ("watchdog-tab", is_wd),
+        )
+        tc = self.query_one("#detail-tabs-content", TabbedContent)
+        inner_tabs = tc.query_one(Tabs)
+        with tc.prevent(TabbedContent.TabActivated), inner_tabs.prevent(Tabs.TabActivated):
+            # Show visible tabs and activate `self.tab` BEFORE hiding inactive tabs so
+            # `Tabs.hide()` never auto-switches away from a still-active tab on the next tick.
+            for tid, vis in tab_visibility:
+                if vis or tid == self.tab:
+                    tc.show_tab(tid)
+            if tc.active != self.tab:
                 tc.active = self.tab
+            for tid, vis in tab_visibility:
+                if not vis and tid != self.tab:
+                    tc.hide_tab(tid)
 
     def on_resize(self, event: events.Resize) -> None:
         if event.size.width > 0 and event.size.width != self.last_resize_width:

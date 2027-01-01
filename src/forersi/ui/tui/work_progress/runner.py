@@ -248,7 +248,7 @@ def run_embedded_page() -> None:
             time.sleep(delay)
             if not _alive():
                 break
-            if os.name != "nt" and is_valid_runtime_entry(entry):
+            if os.name != "nt" and (entry is None or is_valid_runtime_entry(entry)):
                 _relaunch_viewer_process(entry, pid_file=pid_file)
             continue
         if not _alive():

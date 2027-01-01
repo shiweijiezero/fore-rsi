@@ -445,7 +445,13 @@ def install_forersi_ansi_themes(app: App[Any]) -> None:
             accent="#22c55e",
             surface="#1e2430",
             panel="#283244",
-            variables={"text": "ansi_default", "text-muted": "#94a3b8", "text-disabled": "#64748b"},
+            variables={
+                "text": "ansi_default",
+                "text-muted": "#94a3b8",
+                "text-disabled": "#64748b",
+                "border": "#64748b",
+                "border-blurred": "#64748b",
+            },
         )
     )
     app.register_theme(
@@ -462,7 +468,13 @@ def install_forersi_ansi_themes(app: App[Any]) -> None:
             accent="#059669",
             surface="#e6ebf2",
             panel="#d8e0ec",
-            variables={"text": "ansi_default", "text-muted": "#64748b", "text-disabled": "#94a3b8"},
+            variables={
+                "text": "ansi_default",
+                "text-muted": "#64748b",
+                "text-disabled": "#94a3b8",
+                "border": "#64748b",
+                "border-blurred": "#64748b",
+            },
         )
     )
 

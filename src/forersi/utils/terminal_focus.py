@@ -127,6 +127,7 @@ class TerminalFocusHub:
         self._supervisor_task: asyncio.Task[None] | None = None
         self._producer_task: asyncio.Task[None] | None = None
         self._task_group: asyncio.TaskGroup | None = None
+        self._draining = False
         self._stop_event = asyncio.Event()
 
     @property
@@ -151,9 +152,16 @@ class TerminalFocusHub:
             record.enqueue(TerminalFocusEvent(event_type="initial"))
         self._subscribers.add(record)
         self._stop_event.clear()
-        if self._task_group is not None:
+        if (
+            not self._draining
+            and self._task_group is not None
+            and self._producer_task is not None
+            and not self._producer_task.done()
+            and not self._producer_task.cancelling()
+        ):
             record.task = self._task_group.create_task(self._dispatch_loop(record))
         elif self._supervisor_task is None or self._supervisor_task.done():
+            self._draining = False
             self._supervisor_task = asyncio.create_task(self._run_supervisor())
         return TerminalFocusSubscription(self, record)
 
@@ -161,14 +169,16 @@ class TerminalFocusHub:
         """Unsubscribe all listeners and await full `TaskGroup` shutdown."""
         for record in tuple(self._subscribers):
             record.closed = True
+            record.queue.clear()
             record.wakeup.set()
             if record.task is not None and not record.task.done():
                 record.task.cancel()
         self._subscribers.clear()
         self._stop_event.set()
+        self._draining = True
         if self._producer_task is not None and not self._producer_task.done():
             self._producer_task.cancel()
-        supervisor, self._supervisor_task = self._supervisor_task, None
+        supervisor = self._supervisor_task
         if supervisor is not None:
             with suppress(asyncio.CancelledError, *_TRANSIENT_ERRORS):
                 await supervisor
@@ -177,13 +187,15 @@ class TerminalFocusHub:
         record.closed = True
         record.queue.clear()
         record.wakeup.set()
+        if record.task is not None and not record.task.done():
+            record.task.cancel()
         self._subscribers.discard(record)
         if not self._subscribers:
             self._stop_event.set()
+            self._draining = True
             if self._producer_task is not None and not self._producer_task.done():
                 self._producer_task.cancel()
-            supervisor, self._supervisor_task = self._supervisor_task, None
-            return supervisor
+            return self._supervisor_task
         return None
 
     def _broadcast(self, event: TerminalFocusEvent, *, only_poll_always: bool = False) -> None:
@@ -195,7 +207,11 @@ class TerminalFocusHub:
             record.enqueue(event)
 
     async def _run_supervisor(self) -> None:
+        current = asyncio.current_task()
         try:
+            if not self._subscribers or self._stop_event.is_set():
+                return
+            self._draining = False
             async with asyncio.TaskGroup() as tg:
                 self._task_group = tg
                 self._producer_task = tg.create_task(self._pump_events())
@@ -213,10 +229,11 @@ class TerminalFocusHub:
         finally:
             self._task_group = None
             self._producer_task = None
+            self._draining = False
             if self._subscribers and not self._stop_event.is_set():
-                # Restart cleanly if new subscribers joined right as the prior TaskGroup exited.
+                # Restart cleanly if subscribers joined while the prior TaskGroup was draining.
                 self._supervisor_task = asyncio.create_task(self._run_supervisor())
-            else:
+            elif self._supervisor_task is current:
                 self._supervisor_task = None
 
     async def _dispatch_loop(self, record: _SubscriberRecord) -> None:

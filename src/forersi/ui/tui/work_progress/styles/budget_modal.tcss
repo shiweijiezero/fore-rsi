@@ -17,7 +17,7 @@ BudgetHarnessModal #budget-dialog {
     max-height: 46;
     background: $background;
     color: $foreground;
-    border: round $text-muted;
+    border: round $border;
     padding: 1 2;
 }
 
@@ -461,7 +461,6 @@ BudgetHarnessModal #budget-dialog.-narrow #budget-scroll {
 }
 
 BudgetHarnessModal #budget-dialog.-narrow #budget-title-row,
-BudgetHarnessModal #budget-dialog.-narrow .section-header-row.-with-action,
 BudgetHarnessModal #budget-dialog.-narrow .account-row,
 BudgetHarnessModal #budget-dialog.-narrow .field-row,
 BudgetHarnessModal #budget-dialog.-narrow .cap-row,
@@ -483,12 +482,10 @@ BudgetHarnessModal #budget-dialog.-narrow .account-actions-row {
     height: 1;
 }
 
-BudgetHarnessModal #budget-dialog.-narrow #budget-title-actions > Button:first-of-type,
-BudgetHarnessModal #budget-dialog.-narrow .section-header-row.-with-action > Button {
+BudgetHarnessModal #budget-dialog.-narrow #budget-title-actions > Button:first-of-type {
     margin-left: 0;
 }
 
-BudgetHarnessModal #budget-dialog.-narrow .section-header-row.-with-action > .section-title,
 BudgetHarnessModal #budget-dialog.-narrow .account-provider,
 BudgetHarnessModal #budget-dialog.-narrow .field-label,
 BudgetHarnessModal #budget-dialog.-narrow .cap-label {

@@ -14,7 +14,7 @@ PauseDetailModal {
         max-height: 26;
         background: $background;
         color: $text;
-        border: round $text-muted;
+        border: round $border;
         padding: 1 2;
     }
 
