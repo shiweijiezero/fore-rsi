@@ -33,6 +33,7 @@ from forersi.config import WorkflowConfig
 from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
 from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.types import is_os_io_error_text
 
 from .adapters import (
     CODEX_SPARK_TIER_TOKENS,
@@ -212,6 +213,7 @@ QUOTA_EXHAUSTED_RE = re.compile(
 )
 GENERIC_QUOTA_EXCEEDED_RE = re.compile(
     r"(?<!rate )(?<!concurrency )(?<!capacity )(?<!connection )(?<!context )"
+    r"(?<!disk )(?<!storage )(?<!filesystem )(?<!inode )"
     r"\bquota(?:[_ ]limit)?[_ ](?:exceeded|reached|exhausted)\b"
     r"|resource[_ ]exhausted[^\n]{0,120}\b(?:quota|spend(?:ing)?\s+cap)\b",
     re.IGNORECASE,
@@ -337,8 +339,8 @@ def parse_burst_retry_delay_seconds(detail: str) -> float | None:
 
 
 def classify_profile_quota_or_auth_fault(detail: str) -> tuple[bool, bool]:
-    """Return `(is_quota_fault, is_auth_fault)`, strictly excluding lock timeouts from 401 (#86)."""
-    if is_lock_timeout_detail(detail):
+    """Return `(is_quota_fault, is_auth_fault)`, excluding lock timeouts (#86) and OS disk/IO errors."""
+    if is_lock_timeout_detail(detail) or is_os_io_error_text(detail):
         return False, False
     is_auth = bool(SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail))
     is_quota = not is_burst_rate_limit_fault(detail) and bool(

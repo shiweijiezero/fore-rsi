@@ -664,9 +664,9 @@ async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequenc
     config.cache_dir = resolve_project_path(config.cache_dir)
     session_dir = WorkflowRunner.session_directory(config.output_dir, config.session)
     record = WorkflowRunner.session_record_path(config.output_dir, config.session)
+    setup_logging(config.logging, interactive_log=WorkflowRunner.host_log_path(session_dir))
     with suppress(OSError), open(os.devnull, "wb") as null_stream:
         os.dup2(null_stream.fileno(), 2)
-    setup_logging(config.logging, interactive_log=WorkflowRunner.host_log_path(session_dir))
     supplied = config.explicit_fields
     explicit_elastic_slots = bool({"--elastic-slots", "--no-elastic-slots"} & supplied)
     explicit_drain_on_budget = bool({"--drain-on-budget", "--no-drain-on-budget"} & supplied)

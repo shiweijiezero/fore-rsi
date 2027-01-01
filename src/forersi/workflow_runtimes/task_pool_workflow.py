@@ -1569,6 +1569,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.operator_pause_reason = None
         self._silent_operator_pause = False
         self.stop_reason = None
+        self.stop_error_category = None
         self.can_clear_task_stop = bool(self.subworkflow_reparse_task)
         if self.standby or (self.resume and not self.was_activated):
             clear_triggered_operator_pause_state(self.session_directory)

@@ -112,7 +112,7 @@ from forersi.workflow_runtimes.monitoring.member_snapshot import (
     resolve_effective_member_state,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.types import RoleActivityKind, WorkflowState
+from forersi.workflow_runtimes.types import RoleActivityKind, TurnErrorCategory, WorkflowState
 from forersi.workflow_runtimes.workspaces.provisioning import (
     prune_git_common_dir,
     prune_git_worktrees,
@@ -277,6 +277,7 @@ class BaseWorkflow(ABC):
     uses_resident_coordinator: ClassVar[bool] = False
     owns_exploration_pool: ClassVar[bool] = True
     requires_reference: ClassVar[bool] = False
+    declares_explicit_startup_ready: ClassVar[bool] = False
     # Only custom workflows that operate directly on the launch repository checkout bind
     # `agent_working_directory` to that checkout root; all other workflows isolate CLI agents
     # under `<user_state_dir>/session-cwds/<session_uuid>/`.
@@ -400,7 +401,10 @@ class BaseWorkflow(ABC):
         self.pausing_on_shutdown = False
         self.storage_abandoned = False
         self.stop_reason: str | None = None
+        self.stop_error_category: TurnErrorCategory | None = None
         self.report_outcome: str | None = None
+        self._startup_ready_fired: bool = False
+        self._on_startup_ready: Callable[[], None] | None = None
         self._usage_lock = threading.RLock()
         self._event_loop: asyncio.AbstractEventLoop | None = None
         with suppress(RuntimeError):
@@ -435,6 +439,15 @@ class BaseWorkflow(ABC):
         self.auth_required_harnesses: set[str] = set()
         self.auth_badge_sync_tasks: set[asyncio.Task[None]] = set()
         self._entry_handoff_tasks: dict[str, asyncio.Task[None]] = {}
+
+    def mark_startup_ready(self) -> None:
+        """Signal `WorkflowRunner` synchronously that initialization succeeded and `RUNNING` may be persisted."""
+        if self._startup_ready_fired:
+            return
+        self._startup_ready_fired = True
+        callback = self._on_startup_ready
+        if callback is not None:
+            callback()
 
     @staticmethod
     def _compute_session_agent_working_directory(

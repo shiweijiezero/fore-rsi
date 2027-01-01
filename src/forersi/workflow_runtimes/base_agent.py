@@ -952,6 +952,7 @@ class BaseAgent:
         started = time.monotonic()
         self.active_step_name = step_label
         self.turn_attempt_generation += 1
+        self.last_unexpected_tool_error = None
         loop_state = _SubmissionLoopState(
             initial_prompt=prompt,
             active_prompt=prompt,
@@ -1381,6 +1382,7 @@ class BaseAgent:
         self._last_attempt_dispatched = state.sent_this_attempt
         with self.track_turn_active_work():
             if not state.sent_this_attempt:
+                self.last_unexpected_tool_error = None
                 state.turn_started_epoch = time.time()
                 prior_stamp = self.agent_runtime.launched_profile_stamp
                 await self.send_message(
@@ -1404,6 +1406,7 @@ class BaseAgent:
         state.dispatched_inbox_for_overflow.clear()
         self.model_verified = True
         self.post_submission_quota_error = None
+        self.last_unexpected_tool_error = None
         self._turns_settled_in_window += 1
         await self.agent_scheduler.record_turn_quota_healthy(
             self,
@@ -1448,6 +1451,7 @@ class BaseAgent:
             )
         turn_permit_acquired = False
         if mode == "queue":
+            self.last_unexpected_tool_error = None
             if self.post_submission_quota_error is not None:
                 pending_quota_error = self.post_submission_quota_error
                 self.post_submission_quota_error = None

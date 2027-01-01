@@ -124,6 +124,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     knowledge_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_DIR,)
     uses_resident_coordinator: ClassVar[bool] = True
     supports_task_pool_controls: ClassVar[bool] = True
+    declares_explicit_startup_ready: ClassVar[bool] = True
     explorer_quota_cap: int | None = None
     companion_role_names: ClassVar[frozenset[str]] = frozenset({"Checker", "Watchdog", "Knowledge"})
     required_team_role_names: ClassVar[tuple[str, ...]] = ("Explorer", "Checker")
@@ -253,6 +254,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         ):
             await self.activate_from_coordinator()
 
+        self.mark_startup_ready()
         await self.wait_until_active()
         if self.shutting_down or self.stop_requested.is_set():
             if (

@@ -10,16 +10,22 @@ Coordinator-declared `reference_benchmarks` with primary-study calibrated extern
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import exclusive_file_lock, write_private_text
+from forersi.utils.paths import (
+    exclusive_file_lock,
+    read_json_object,
+    write_private_json,
+    write_private_text,
+)
 from forersi.workflow_runtimes.knowledge.shared_docs import resolve_session_brief_path
 
 if TYPE_CHECKING:
@@ -27,6 +33,7 @@ if TYPE_CHECKING:
 
 TASK_DIR_NAME = "task"
 TASK_STOP_FILENAME = "stop.json"
+TASK_STOP_LOCK_FILENAME = ".stop.json.lock"
 TASK_ELAPSED_FILENAME = "elapsed.json"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 DEFAULT_MAX_INFLIGHT_SYNTHESES = 2
@@ -74,6 +81,7 @@ __all__ = [
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
     "TASK_STOP_FILENAME",
+    "TASK_STOP_LOCK_FILENAME",
     "CostBudgetRemaining",
     "ExplorationCadencePolicy",
     "HarnessBudgetSpec",
@@ -82,6 +90,7 @@ __all__ = [
     "ReferenceLandmarkKind",
     "TaskBudgets",
     "TaskStop",
+    "clear_task_stop",
     "compute_cost_budget_remaining",
     "mark_landmarks_falsified_by_checker",
     "merge_harness_budget_spec",
@@ -95,7 +104,10 @@ __all__ = [
     "resolve_default_knowledge_curation_interval",
     "resolve_effective_time_budget",
     "resolve_exploration_cadence_policy",
+    "task_stop_lock_path",
+    "task_stop_path",
     "write_discovered_landmarks",
+    "write_task_stop",
 ]
 
 
@@ -948,15 +960,39 @@ def read_task_budgets(session_directory: Path) -> TaskBudgets:
     return parse_task_budgets(payload) if payload is not None else TaskBudgets()
 
 
-def read_task_stop(session_directory: Path) -> TaskStop | None:
-    """Load `<session>/runtime/task/stop.json` for read-only viewers (`WorkProgressApp`), or `None` if absent."""
-    stop_file = (
-        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME / TASK_STOP_FILENAME
+def task_stop_path(session_directory: Path) -> Path:
+    """Return `<session>/runtime/task/stop.json`."""
+    return session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME / TASK_STOP_FILENAME
+
+
+def task_stop_lock_path(session_directory: Path) -> Path:
+    """Return `<session>/runtime/task/.stop.json.lock` synchronizing cross-process `stop.json` I/O."""
+    return (
+        session_directory
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / TASK_DIR_NAME
+        / TASK_STOP_LOCK_FILENAME
     )
+
+
+def read_task_stop(session_directory: Path) -> TaskStop | None:
+    """Load `<session>/runtime/task/stop.json` under its cross-process file lock, or `None` if absent."""
+    stop_file = task_stop_path(session_directory)
+    if not stop_file.parent.is_dir():
+        return None
+    lock_file = task_stop_lock_path(session_directory)
     try:
-        contents = stop_file.read_text(encoding="utf-8")
+        with exclusive_file_lock(lock_file):
+            contents = stop_file.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
+    except OSError as lock_err:
+        if lock_err.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+        try:
+            contents = stop_file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
     try:
         raw = json.loads(contents)
         if not isinstance(raw, Mapping):
@@ -964,3 +1000,36 @@ def read_task_stop(session_directory: Path) -> TaskStop | None:
         return TaskStop(**raw)
     except (json.JSONDecodeError, TypeError) as error:
         raise ValueError(f"Invalid task stop record at {stop_file}: {error}") from error
+def write_task_stop(session_directory: Path, stop: TaskStop) -> Path:
+    """Atomically write `<session>/runtime/task/stop.json` under its cross-process file lock."""
+    stop_file = task_stop_path(session_directory)
+    lock_file = task_stop_lock_path(session_directory)
+    stop_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with exclusive_file_lock(lock_file):
+        write_private_json(stop_file, asdict(stop))
+    return stop_file
+
+
+def clear_task_stop(
+    session_directory: Path,
+    *,
+    expected_cause: str | None = None,
+    expected_revision_number: int | None = None,
+) -> bool:
+    """Atomically remove `<session>/runtime/task/stop.json` under its cross-process file lock."""
+    stop_file = task_stop_path(session_directory)
+    if not stop_file.parent.is_dir():
+        return False
+    lock_file = task_stop_lock_path(session_directory)
+    with exclusive_file_lock(lock_file):
+        if not stop_file.is_file():
+            return False
+        if expected_cause is not None or expected_revision_number is not None:
+            current = read_json_object(stop_file) or {}
+            if (expected_cause is not None and current.get("cause") != expected_cause) or (
+                expected_revision_number is not None
+                and current.get("revision_number") != expected_revision_number
+            ):
+                return False
+        stop_file.unlink(missing_ok=True)
+        return True

@@ -84,7 +84,7 @@ __all__ = [
     "persist_discovered_reference_landmarks",
 ]
 
-DOMAIN_TOOL_ERRORS = (ValidationError, ValueError, OSError)
+DOMAIN_TOOL_ERRORS = (ValidationError, ValueError, FileNotFoundError)
 _SINGLE_ANCHOR_BRANCH_GUIDANCE = (
     "Branch from a single settled anchor (a mature branch, an earlier branch, or `#0`) "
     "and submit a fresh-mechanism exploration instead."

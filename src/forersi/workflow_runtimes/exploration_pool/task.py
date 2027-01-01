@@ -59,6 +59,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     ReferenceLandmarkKind,
     TaskBudgets,
     TaskStop,
+    clear_task_stop,
     compute_cost_budget_remaining,
     merge_harness_budget_spec,
     normalize_budget_harness_key,
@@ -68,6 +69,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_task_stop,
     resolve_exploration_cadence_policy,
     write_discovered_landmarks,
+    write_task_stop,
 )
 from forersi.workflow_runtimes.types import RequiredText
 
@@ -796,9 +798,8 @@ class Task:
             loaded = TaskRevision(next_num, path, submission)
             self.task_revisions.append(loaded)
             next_num += 1
-        stop_cleared = (
-            self.recorded_stop is not None and not (self.directory / TASK_STOP_FILENAME).is_file()
-        )
+        disk_stop = read_task_stop(self.session_directory)
+        stop_cleared = self.recorded_stop is not None and disk_stop is None
         if stop_cleared:
             self.recorded_stop = None
         if loaded is None:
@@ -907,7 +908,7 @@ class Task:
     def clear_stop(self) -> None:
         """Clear a latched `TaskStop` and remove `runtime/task/stop.json` when resuming with an updated task."""
         self.recorded_stop = None
-        (self.directory / TASK_STOP_FILENAME).unlink(missing_ok=True)
+        clear_task_stop(self.session_directory)
 
     # ------------------------------------------------------------------
     # Current revision and deadline/stop inspection properties
@@ -1186,9 +1187,7 @@ class Task:
         self.notify_observers()
         if not self.session_directory.is_dir():
             return
-        write_private_text(
-            self.directory / TASK_STOP_FILENAME, json.dumps(asdict(stop), indent=2) + "\n"
-        )
+        write_task_stop(self.session_directory, stop)
 
     def notify_observers(self) -> None:
         """Signal all coroutines awaiting `self.changed` and replace the event for future transitions."""

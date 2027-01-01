@@ -233,29 +233,16 @@ class AttachedCheckerSidecar:
                     with suppress(Exception):
                         await sub_wf.retire_faulted_checker_seat(acquired_checkers[-1])
 
-        # Only non-turn sidecar infrastructure failures reach here; wake Watchdog to inspect.
+        # Only non-turn sidecar infrastructure failures reach here; wake Watchdog and propagate
+        # the real infrastructure fault instead of fabricating a fake `revise` verdict.
+        assert last_error is not None
         notify_fn = getattr(self.parent, "request_watchdog_review", None)
         if callable(notify_fn):
             notify_fn(
-                f"Checker sidecar failed twice ({last_error}); isolated without interrupting parent workers.",
+                f"Checker sidecar failed twice ({last_error}); surfacing infrastructure fault.",
                 urgent=True,
             )
-        fallback = PublicationCheck(
-            verdicts=[
-                PublicationVerdict(
-                    exploration_item_id=spec.exploration_id,
-                    next_step="work",
-                    outcome="revise",
-                    feedback=(
-                        "Blind review encountered a temporary checker sidecar fault and did not "
-                        "complete. Re-submit once ready without changing verified work."
-                    ),
-                    reason=f"Isolated sidecar-checker fault: {last_error}",
-                )
-                for spec in specs
-            ]
-        )
-        return fallback, "checkers/checker-fallback", None
+        raise last_error
 
     def _review_history_directory(self) -> Path:
         """Resolve `<sidecar-checker>/runtime/workflow/review_history` even before sidecar startup."""

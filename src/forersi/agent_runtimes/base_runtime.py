@@ -2096,10 +2096,10 @@ class AgentRuntime(ABC):
                 until_stopped=True,
                 timeout_ms=timeout_ms,
             )
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, TimeoutError):
             if not fast:
                 raise
-            with suppress(subprocess.CalledProcessError):
+            with suppress(OSError, subprocess.CalledProcessError):
                 await remove_terminal_pane(
                     self.terminal_session_name,
                     key=self.pane_key,

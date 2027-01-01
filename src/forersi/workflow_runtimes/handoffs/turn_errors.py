@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import re
 import sqlite3
 from dataclasses import dataclass
 from subprocess import CalledProcessError
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import httpx2
 from loguru import logger
@@ -29,6 +30,7 @@ from forersi.agent_runtimes.account_profiles import (
     parse_burst_retry_delay_seconds,
 )
 from forersi.agent_runtimes.antigravity.customizations import is_known_agy_model
+from forersi.workflow_runtimes.types import TurnErrorCategory, is_os_io_error_text
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -44,6 +46,7 @@ __all__ = [
     "NON_RETRYABLE_TURN_RE",
     "QUOTA_EXHAUSTED_RE",
     "SESSION_AUTH_EXPIRED_RE",
+    "TERMINAL_DISCONNECT_RE",
     "TRANSIENT_CONTINUATION_PROMPT",
     "TURN_RUNTIME_EXCEPTIONS",
     "UPSTREAM_TRANSIENT_RE",
@@ -54,6 +57,8 @@ __all__ = [
     "AgentTransientTurnError",
     "AgentTurnError",
     "MemberTurnFaultGuard",
+    "TurnErrorCategory",
+    "classify_exception_category",
     "classify_turn_error",
     "extract_quota_errors",
     "extract_turn_faults",
@@ -61,7 +66,9 @@ __all__ = [
     "is_closed_runtime_turn_race",
     "is_conversation_local_turn_fault",
     "is_missing_native_session_error",
+    "is_os_io_fault",
     "is_preempt_interruption_error",
+    "is_terminal_disconnect_fault",
     "isolate_local_worker_fault",
 ]
 
@@ -172,6 +179,49 @@ _UNRECOGNIZED_MODEL_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 _AGENT_LABEL_MODEL_RE = re.compile(r"\(([^()\s]+)\)\s*$")
+TERMINAL_DISCONNECT_RE = re.compile(
+    r"\bserver_not_running\b"
+    r"|terminal\s+control\s+socket\s+closed"
+    r"|herdr\.sock"
+    r"|terminal\s+server[^\n]{0,60}not\s+running"
+    r"|terminal\s+connection\s+lost"
+    r"|terminal\s+rpc\s+[^\n]{0,40}timed\s+out"
+    r"|(?:pane|workspace)\s+[^\n]{0,40}(?:closed|disconnected)",
+    re.IGNORECASE,
+)
+_UPSTREAM_TIMEOUT_OR_STREAM_RE = re.compile(
+    r"\b(?:timed?\s*out|timeout|deadline[_ ]exceeded|upstream\s+(?:error|timeout|connect)|"
+    r"etimedout|econnreset|stream\s+(?:closed|terminated|ended)|http\s*5\d\d)\b",
+    re.IGNORECASE,
+)
+_OS_IO_ERRNOS: frozenset[int] = frozenset(
+    code
+    for name in (
+        "ENOSPC",
+        "EDQUOT",
+        "EIO",
+        "EROFS",
+        "EMFILE",
+        "ENFILE",
+        "EACCES",
+        "EPERM",
+        "ENOMEM",
+    )
+    if (code := getattr(errno, name, None)) is not None
+)
+_OS_IO_WINERRORS: frozenset[int] = frozenset({5, 39, 112, 1295})
+_CATEGORY_PRIORITY: tuple[TurnErrorCategory, ...] = (
+    TurnErrorCategory.OS_IO,
+    TurnErrorCategory.QUOTA_EXHAUSTED,
+    TurnErrorCategory.AUTH_REQUIRED,
+    TurnErrorCategory.TERMINAL_DISCONNECT,
+    TurnErrorCategory.UPSTREAM_API,
+    TurnErrorCategory.CONTEXT_OVERFLOW,
+    TurnErrorCategory.NON_RETRYABLE,
+    TurnErrorCategory.STEP_SUBMISSION,
+    TurnErrorCategory.LOCK_CONTENTION,
+    TurnErrorCategory.HOST_RUNTIME,
+)
 TRANSIENT_CONTINUATION_PROMPT = (
     "Your previous turn was interrupted mid-flight by a transient API fault or seamless account "
     "failover. Inspect any processes, files, or tool state already created in this turn so "
@@ -182,21 +232,43 @@ TRANSIENT_CONTINUATION_PROMPT = (
 class AgentTurnError(RuntimeError):
     """Base exception raised when an agent turn fails due to runtime, network, or quota errors."""
 
+    default_category: ClassVar[TurnErrorCategory] = TurnErrorCategory.HOST_RUNTIME
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        category: TurnErrorCategory | None = None,
+    ) -> None:
+        """Record `message` and explicit upstream `category`."""
+        super().__init__(message)
+        self.category: TurnErrorCategory = (
+            category if category is not None else self.default_category
+        )
+
 
 class AgentTransientTurnError(AgentTurnError):
     """Raised when transient network, stream, or rate-limit errors exhaust turn recovery attempts."""
+
+    default_category: ClassVar[TurnErrorCategory] = TurnErrorCategory.UPSTREAM_API
 
 
 class AgentContextOverflowError(AgentTurnError):
     """Raised when a native turn overflows its context window and requires conversation rotation."""
 
+    default_category: ClassVar[TurnErrorCategory] = TurnErrorCategory.CONTEXT_OVERFLOW
+
 
 class AgentNonRetryableTurnError(AgentTurnError):
-    """Raised immediately when a turn aborts due to operator cancellation, confirmation, or invalid IDs."""
+    """Raised immediately when a turn aborts due to operator cancellation, confirmation, OS I/O, or invalid IDs."""
+
+    default_category: ClassVar[TurnErrorCategory] = TurnErrorCategory.NON_RETRYABLE
 
 
 class AgentStepSubmissionError(AgentTurnError):
     """Raised when an agent settles all step attempts without completing `ExpectedToolCalls`."""
+
+    default_category: ClassVar[TurnErrorCategory] = TurnErrorCategory.STEP_SUBMISSION
 
     def __init__(
         self,
@@ -205,9 +277,10 @@ class AgentStepSubmissionError(AgentTurnError):
         agent: BaseAgent | None = None,
         step: str = "",
         expected_tools: tuple[str, ...] = (),
+        category: TurnErrorCategory | None = None,
     ) -> None:
         """Record `message`, offending `agent`, `step`, and missing `expected_tools`."""
-        super().__init__(message)
+        super().__init__(message, category=category)
         self.agent = agent
         self.step = step
         self.expected_tools = tuple(expected_tools)
@@ -216,17 +289,79 @@ class AgentStepSubmissionError(AgentTurnError):
 class AgentQuotaExhaustedError(AgentTurnError):
     """Raised immediately (without blind retries) when model quota, credits, or auth are exhausted."""
 
+    default_category: ClassVar[TurnErrorCategory] = TurnErrorCategory.QUOTA_EXHAUSTED
+
     def __init__(
         self,
         message: str,
         *,
         agent: BaseAgent | None = None,
         quota_reported: bool = False,
+        category: TurnErrorCategory | None = None,
     ) -> None:
         """Record `message`, the exhausted `agent` instance, and whether quota state was recorded."""
-        super().__init__(message)
+        super().__init__(message, category=category)
         self.agent = agent
         self.quota_reported = quota_reported
+
+
+def is_os_io_fault(error: BaseException | None, detail: str = "") -> bool:
+    """Return `True` when `error` or `detail` represents an OS disk/quota/filesystem/I/O failure."""
+    if isinstance(error, OSError) and not isinstance(error, (ConnectionError, TimeoutError)):
+        if error.errno in _OS_IO_ERRNOS:
+            return True
+        if getattr(error, "winerror", None) in _OS_IO_WINERRORS:
+            return True
+    effective_detail = detail or (str(error).strip() if error is not None else "")
+    return is_os_io_error_text(effective_detail)
+
+
+def is_terminal_disconnect_fault(error: BaseException | None, detail: str = "") -> bool:
+    """Return `True` when `error` or `detail` represents a local terminal/workspace control disconnect."""
+    effective_detail = detail or (str(error).strip() if error is not None else "")
+    if TERMINAL_DISCONNECT_RE.search(effective_detail):
+        return True
+    return bool(
+        isinstance(
+            error,
+            (ConnectionResetError, BrokenPipeError, ConnectionRefusedError, ConnectionAbortedError),
+        )
+        and not isinstance(error, httpx2.HTTPError)
+        and not UPSTREAM_TRANSIENT_RE.search(effective_detail)
+    )
+
+
+def classify_exception_category(error: BaseException) -> TurnErrorCategory:
+    """Derive a single explicit `TurnErrorCategory` from `error` or `BaseExceptionGroup`."""
+    if isinstance(error, AgentTurnError):
+        return error.category
+    if isinstance(error, BaseExceptionGroup) and error.exceptions:
+        cats: list[TurnErrorCategory] = []
+        for child in error.exceptions:
+            if isinstance(child, asyncio.CancelledError):
+                continue
+            cats.append(classify_exception_category(child))
+        if not cats:
+            return TurnErrorCategory.HOST_RUNTIME
+        unique = set(cats)
+        if len(unique) == 1:
+            return cats[0]
+        for preferred in _CATEGORY_PRIORITY:
+            if preferred in unique:
+                return preferred
+        return cats[0]
+    detail = str(error).strip() or type(error).__name__
+    if is_os_io_fault(error, detail):
+        return TurnErrorCategory.OS_IO
+    if isinstance(error, AccountLockTimeoutError) or is_lock_timeout_detail(detail):
+        return TurnErrorCategory.LOCK_CONTENTION
+    if CONTEXT_OVERFLOW_RE.search(detail):
+        return TurnErrorCategory.CONTEXT_OVERFLOW
+    if is_terminal_disconnect_fault(error, detail):
+        return TurnErrorCategory.TERMINAL_DISCONNECT
+    if isinstance(error, (TimeoutError, httpx2.HTTPError)) or UPSTREAM_TRANSIENT_RE.search(detail):
+        return TurnErrorCategory.UPSTREAM_API
+    return TurnErrorCategory.HOST_RUNTIME
 
 
 # ------------------------------------------------------------------
@@ -244,21 +379,21 @@ def classify_turn_error(
 ) -> tuple[AgentTurnError, float]:
     """Classify a native runtime failure into `(typed_error, base_backoff_seconds)`.
 
-    Error taxonomy:
-      1. `AgentQuotaExhaustedError` (`0.0s`): billing/credits/plan capacity (`402`) or static
-         invalid API key, excluding per-minute/per-second burst rate limits.
-      2. `AgentContextOverflowError` (`0.0s`): true prompt/context window overflow
-         (`context_length_exceeded`, `prompt is too long`, `turn ended: MAX_TOKENS`) eligible for
-         bounded automatic conversation rotation (never triggered by generic `400 invalid input`).
-      3. `AgentNonRetryableTurnError` (`0.0s`): operator cancellation, interactive prompt block,
-         safety/recitation stop, unsupported region/location `400` blocks, missing
-         conversation/thread ID, or explicit invalid/unknown model error before `model_verified`
-         is established (excluding transient startup catalog-fetch misses on known built-in models).
-      4. `AgentTransientTurnError` (`5.0s` base): recoverable CLI session login expiry / account
-         switch (`401` / `not logged in` / `auth timed out`), transient model-catalog fetch misses
-         on known built-in or previously verified models, upstream `404 Requested entity was not
-         found`, `408`/`429`/`500`/`502`/`503`/`504`/`529`, overload, or burst `RESOURCE_EXHAUSTED`.
-      5. `AgentTransientTurnError` (`2.0s` base): local socket, IPC, or stream transport glitches.
+    Every returned `AgentTurnError` carries an explicit upstream `TurnErrorCategory` so downstream
+    TUI and reporting layers never guess error causes from generic `"turn interrupted"` prose:
+      1. `AgentNonRetryableTurnError` (`OS_IO`, `0.0s`): host OS disk/quota (`ENOSPC`/`EDQUOT`),
+         filesystem, or I/O failures (checked BEFORE quota regexes so `Disk quota exceeded` never
+         masquerades as model quota).
+      2. `AgentQuotaExhaustedError` (`QUOTA_EXHAUSTED` / `AUTH_REQUIRED`, `0.0s`): billing/credits/
+         plan capacity (`402`) or static invalid API key, excluding per-minute/per-second bursts.
+      3. `AgentContextOverflowError` (`CONTEXT_OVERFLOW`, `0.0s`): true prompt/context window
+         overflow eligible for bounded automatic conversation rotation.
+      4. `AgentNonRetryableTurnError` (`NON_RETRYABLE`, `0.0s`): operator cancellation, interactive
+         prompt block, safety/recitation stop, unsupported region/location `400` blocks, missing
+         conversation/thread ID, or explicit invalid/unknown model before `model_verified`.
+      5. `AgentTransientTurnError` (`AUTH_REQUIRED` / `UPSTREAM_API` / `TERMINAL_DISCONNECT` /
+         `LOCK_CONTENTION` / `HOST_RUNTIME`): recoverable CLI session login expiry, upstream HTTP
+         5xx/429/timeout/overload, local terminal control disconnect, or transient runtime faults.
     """
     if isinstance(error, AgentQuotaExhaustedError):
         return error, 0.0
@@ -266,26 +401,58 @@ def classify_turn_error(
         return error, 0.0
     if isinstance(error, AgentNonRetryableTurnError):
         return error, 0.0
+    if isinstance(error, AgentTransientTurnError):
+        return error, 2.0
     detail = str(error).strip() or type(error).__name__
+    if is_os_io_fault(error, detail):
+        return (
+            AgentNonRetryableTurnError(
+                f"{agent_label} OS/IO fault: {detail}",
+                category=TurnErrorCategory.OS_IO,
+            ),
+            0.0,
+        )
     if isinstance(error, AccountLockTimeoutError) or is_lock_timeout_detail(detail):
-        return AgentTransientTurnError(f"{agent_label} lock contention: {detail}"), 2.0
+        return (
+            AgentTransientTurnError(
+                f"{agent_label} lock contention: {detail}",
+                category=TurnErrorCategory.LOCK_CONTENTION,
+            ),
+            2.0,
+        )
     if CONTEXT_OVERFLOW_RE.search(detail):
-        return AgentContextOverflowError(f"{agent_label} context window exceeded: {detail}"), 0.0
+        return (
+            AgentContextOverflowError(
+                f"{agent_label} context window exceeded: {detail}",
+                category=TurnErrorCategory.CONTEXT_OVERFLOW,
+            ),
+            0.0,
+        )
     is_quota_phrase, _ = classify_profile_quota_or_auth_fault(detail)
     if is_quota_phrase:
         return (
             AgentQuotaExhaustedError(
-                f"Model quota or billing limit reached on {agent_label}: {detail}"
+                f"Model quota or billing limit reached on {agent_label}: {detail}",
+                category=TurnErrorCategory.QUOTA_EXHAUSTED,
             ),
             0.0,
         )
     if INVALID_API_KEY_RE.search(detail):
         return (
-            AgentQuotaExhaustedError(f"Authentication key rejected on {agent_label}: {detail}"),
+            AgentQuotaExhaustedError(
+                f"Authentication key rejected on {agent_label}: {detail}",
+                category=TurnErrorCategory.AUTH_REQUIRED,
+            ),
             0.0,
         )
     if NON_RETRYABLE_TURN_RE.search(detail) or DETERMINISTIC_MODEL_ARG_RE.search(detail):
-        return AgentNonRetryableTurnError(f"{agent_label} turn aborted: {detail}"), 0.0
+        return (
+            AgentNonRetryableTurnError(
+                f"{agent_label} turn aborted: {detail}",
+                category=TurnErrorCategory.NON_RETRYABLE,
+            ),
+            0.0,
+        )
     invalid_model_hit = bool(INVALID_MODEL_RE.search(detail))
     if (
         invalid_model_hit
@@ -297,24 +464,55 @@ def classify_turn_error(
             harness=harness,
         )
     ):
-        return AgentNonRetryableTurnError(f"{agent_label} turn aborted: {detail}"), 0.0
+        return (
+            AgentNonRetryableTurnError(
+                f"{agent_label} turn aborted: {detail}",
+                category=TurnErrorCategory.NON_RETRYABLE,
+            ),
+            0.0,
+        )
+    if SESSION_AUTH_EXPIRED_RE.search(detail):
+        return (
+            AgentTransientTurnError(
+                f"{agent_label} session auth expired: {detail}",
+                category=TurnErrorCategory.AUTH_REQUIRED,
+            ),
+            5.0,
+        )
+    if is_terminal_disconnect_fault(error, detail):
+        return (
+            AgentTransientTurnError(
+                f"{agent_label} terminal connection lost: {detail}",
+                category=TurnErrorCategory.TERMINAL_DISCONNECT,
+            ),
+            2.0,
+        )
     burst_delay = (
         parse_burst_retry_delay_seconds(detail) if is_burst_rate_limit_fault(detail) else None
     )
-    base_delay = (
-        burst_delay
-        if burst_delay is not None
-        else (
-            5.0
-            if (
-                invalid_model_hit
-                or UPSTREAM_TRANSIENT_RE.search(detail)
-                or SESSION_AUTH_EXPIRED_RE.search(detail)
-            )
-            else 2.0
-        )
+    is_upstream = bool(
+        burst_delay is not None
+        or invalid_model_hit
+        or isinstance(error, (TimeoutError, httpx2.HTTPError))
+        or UPSTREAM_TRANSIENT_RE.search(detail)
+        or _UPSTREAM_TIMEOUT_OR_STREAM_RE.search(detail)
     )
-    return AgentTransientTurnError(f"{agent_label} turn interrupted: {detail}"), base_delay
+    if is_upstream:
+        base_delay = burst_delay if burst_delay is not None else 5.0
+        return (
+            AgentTransientTurnError(
+                f"{agent_label} upstream API/timeout fault: {detail}",
+                category=TurnErrorCategory.UPSTREAM_API,
+            ),
+            base_delay,
+        )
+    return (
+        AgentTransientTurnError(
+            f"{agent_label} transient runtime fault: {detail}",
+            category=TurnErrorCategory.HOST_RUNTIME,
+        ),
+        2.0,
+    )
 
 
 def _is_transient_builtin_model_catalog_miss(
@@ -383,6 +581,12 @@ def is_preempt_interruption_error(typed_error: AgentTurnError) -> bool:
     """Return `True` only when `typed_error` matches a cancellation or transport abort from `preempt_and_steer`."""
     if isinstance(typed_error, (AgentQuotaExhaustedError, AgentContextOverflowError)):
         return False
+    if typed_error.category in (
+        TurnErrorCategory.OS_IO,
+        TurnErrorCategory.QUOTA_EXHAUSTED,
+        TurnErrorCategory.AUTH_REQUIRED,
+    ):
+        return False
     if isinstance(typed_error, AgentNonRetryableTurnError):
         return bool(_PREEMPT_CANCEL_TURN_RE.search(str(typed_error)))
     if isinstance(typed_error, AgentTransientTurnError):
@@ -401,12 +605,20 @@ def is_conversation_local_turn_fault(
     model_verified: bool = False,
     include_exhausted_transient: bool = False,
 ) -> bool:
-    """Return `True` when `error` is scoped to one poisoned conversation rather than global auth, quota, or model configuration."""
+    """Return `True` when `error` is scoped to one poisoned conversation rather than global auth, quota, OS I/O, or model configuration."""
     if isinstance(error, AgentQuotaExhaustedError):
+        return False
+    if isinstance(error, AgentTurnError) and error.category in (
+        TurnErrorCategory.OS_IO,
+        TurnErrorCategory.QUOTA_EXHAUSTED,
+        TurnErrorCategory.AUTH_REQUIRED,
+    ):
         return False
     if isinstance(error, (AgentStepSubmissionError, AgentContextOverflowError)):
         return True
     detail = str(error).strip()
+    if is_os_io_fault(error, detail):
+        return False
     if isinstance(error, AgentNonRetryableTurnError):
         if (
             _GLOBAL_LOCATION_OR_ACCESS_ABORT_RE.search(detail)

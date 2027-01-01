@@ -240,6 +240,7 @@ class WorkflowRunner:
         """Transition a standby host to active `RUNNING` in `runtime/workflow.json` once resumed."""
         self.workflow.standby = False
         self.workflow.stop_reason = None
+        self.workflow.stop_error_category = None
         try:
             self.workflow.cache_directory.mkdir(parents=True, exist_ok=True)
         except OSError as error:
@@ -248,7 +249,7 @@ class WorkflowRunner:
                 self.workflow.cache_directory,
                 error,
             )
-        if self.host_process is not None:
+        if self.host_process is not None and self.initial_record_written:
             self.write_session_record(
                 WorkflowState.RUNNING,
                 self.host_process,
@@ -292,13 +293,15 @@ class WorkflowRunner:
         """Serve MCP endpoints, run the workflow, and persist the terminal `WorkflowState`.
 
         Runner lifecycle:
-            clear stale .resume-request --> write runtime/workflow.json (RUNNING or standby prior_state)
+            clear stale .resume-request --> snapshot portable assets
                 --> start tool_mcp_host loopback server
-                --> workflow.run(workspace_id)
+                --> start workflow.run(workspace_id) and wait for startup readiness
+                --> write runtime/workflow.json (RUNNING or standby prior_state)
+                --> supervise workflow until exit:
                     +-- returns outcome    --> write COMPLETED or STOPPED
                     +-- still standby      --> restore prior_state on any exit (return, cancel, or error)
                     +-- CancelledError     --> write STOPPED
-                    +-- unhandled error    --> write FAILED  --> re-raise
+                    +-- unhandled error    --> write FAILED (never pre-writing RUNNING) --> re-raise
         """
         process = psutil.Process()
         self.host_process = process
@@ -322,20 +325,8 @@ class WorkflowRunner:
             stop_request.unlink(missing_ok=True)
 
         orphan_cleanup_task: asyncio.Task[int] | None = None
-        try:
-            # Stage: materialize isolated `session-cwds/<uuid>` only on actual launch (never in `__init__`)
-            # and drop stale resume/stop requests before publishing this host's identity.
-            await asyncio.to_thread(self.workflow.ensure_agent_working_directory)
-            if not self.workflow.standby:
-                orphan_cleanup_task = asyncio.create_task(
-                    asyncio.to_thread(
-                        self.workflow.cleanup_orphaned_session_cwds,
-                        self.workflow.session_uuid,
-                    )
-                )
-            self.resume_request_path(self.session_dir).unlink(missing_ok=True)
-            self.stop_request_path(self.session_dir).unlink(missing_ok=True)
-            self.workflow.coordinator_rotate_request_path(self.session_dir).unlink(missing_ok=True)
+
+        def _publish_started_record() -> None:
             if self.workflow.standby and self.prior_state is not None:
                 self.write_session_record(
                     self.prior_state,
@@ -349,6 +340,23 @@ class WorkflowRunner:
                     process,
                     defer_portable_snapshot=True,
                 )
+            if on_started is not None:
+                on_started()
+
+        try:
+            # Stage: materialize isolated `session-cwds/<uuid>` only on actual launch (never in `__init__`)
+            # and drop stale resume/stop requests before starting MCP and workflow readiness.
+            await asyncio.to_thread(self.workflow.ensure_agent_working_directory)
+            if not self.workflow.standby:
+                orphan_cleanup_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        self.workflow.cleanup_orphaned_session_cwds,
+                        self.workflow.session_uuid,
+                    )
+                )
+            self.resume_request_path(self.session_dir).unlink(missing_ok=True)
+            self.stop_request_path(self.session_dir).unlink(missing_ok=True)
+            self.workflow.coordinator_rotate_request_path(self.session_dir).unlink(missing_ok=True)
             await asyncio.to_thread(
                 snapshot_portable_session_assets,
                 self.session_dir,
@@ -358,24 +366,22 @@ class WorkflowRunner:
             try:
                 if self.owns_mcp_host:
                     async with self.workflow.tool_mcp_host.serve():
-                        if on_started is not None:
-                            on_started()
                         outcome = await self.run_supervised_workflow(
                             workspace_id,
                             process,
                             stop_request,
                             lease_token=lease_token,
                             process_created_at=process_created_at,
+                            on_ready=_publish_started_record,
                         )
                 else:
-                    if on_started is not None:
-                        on_started()
                     outcome = await self.run_supervised_workflow(
                         workspace_id,
                         process,
                         stop_request,
                         lease_token=lease_token,
                         process_created_at=process_created_at,
+                        on_ready=_publish_started_record,
                     )
             except BaseException as error:
                 final_state, swallow = self.workflow._run_settlement.resolve_exception_state(
@@ -384,8 +390,9 @@ class WorkflowRunner:
                     stop_marker_exists=stop_request.is_file(),
                 )
                 # Invariant: flush final usage before writing terminal `workflow.json` so external
-                # watchers/mirrors see consistent totals once the terminal state is published, and
-                # never recreate `runtime/workflow.json` if storage was deleted or superseded.
+                # watchers/mirrors see consistent totals once the terminal state is published,
+                # never recreate `runtime/workflow.json` if storage was deleted or superseded, and
+                # never publish a brand-new record for a fresh session that crashed before readiness.
                 if not self.workflow.storage_abandoned and self.record_path.is_file():
                     if not self.workflow.standby:
                         with suppress(OSError, ValueError):
@@ -412,7 +419,9 @@ class WorkflowRunner:
                     fallback_outcome=outcome,
                     stop_marker_exists=stop_request.is_file(),
                 )
-                if not self.workflow.storage_abandoned and self.record_path.is_file():
+                if not self.workflow.storage_abandoned and (
+                    self.record_path.is_file() or not self.initial_record_written
+                ):
                     if not self.workflow.standby:
                         with suppress(OSError, ValueError):
                             await asyncio.to_thread(self.workflow.flush_usage, force=True)
@@ -861,6 +870,11 @@ class WorkflowRunner:
                 ).value
         if isinstance(stop_reason := record.get("stop_reason"), str) and stop_reason:
             session["stop_reason"] = stop_reason
+        if (
+            isinstance(stop_error_category := record.get("stop_error_category"), str)
+            and stop_error_category
+        ):
+            session["stop_error_category"] = stop_error_category
         if isinstance(working_dir := record.get("working_directory"), str) and working_dir:
             resolved_wd = resolve_session_path(session_directory, working_dir)
             session["working_directory"] = (
@@ -1970,6 +1984,7 @@ class WorkflowRunner:
         *,
         lease_token: str | None = None,
         process_created_at: float | None = None,
+        on_ready: Callable[[], None] | None = None,
     ) -> WorkflowState:
         """Run `self.workflow.run` while monitoring cooperative stops, record ownership, and terminal liveness."""
         terminal_socket = terminal_socket_path(self.workflow.terminal_session_name)
@@ -1991,14 +2006,16 @@ class WorkflowRunner:
             process_created_at=process_created_at,
             lease_token=lease_token,
         )
-        workflow = asyncio.create_task(self.workflow.run(workspace_id))
+        self.workflow._startup_ready_fired = False
         workflow_cancel_sent = False
+        watcher: asyncio.Task[None] | None = None
+        workflow: asyncio.Task[WorkflowState] | None = None
 
         def cancel_workflow_once() -> None:
             nonlocal workflow_cancel_sent
             if not workflow_cancel_sent:
                 workflow_cancel_sent = True
-                if not workflow.done():
+                if workflow is not None and not workflow.done():
                     workflow.cancel()
 
         async def watch_host_lifecycle() -> None:
@@ -2045,7 +2062,17 @@ class WorkflowRunner:
                 with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
                     await self.workflow.poll_operator_chat_lifecycle()
 
-        watcher = asyncio.create_task(watch_host_lifecycle())
+        def _handle_workflow_ready() -> None:
+            nonlocal watcher
+            if self.workflow._run_settlement.is_latched or self.workflow.shutting_down:
+                return
+            if on_ready is not None:
+                on_ready()
+            if watcher is None:
+                watcher = asyncio.create_task(watch_host_lifecycle())
+
+        self.workflow._on_startup_ready = _handle_workflow_ready
+        workflow = asyncio.create_task(self.workflow.run(workspace_id))
         outer_cancelled = False
         try:
             await asyncio.wait((workflow,))
@@ -2067,14 +2094,18 @@ class WorkflowRunner:
                 self.workflow.mark_host_cancelled()
             cancel_workflow_once()
         finally:
-            if not watcher.done():
+            self.workflow._on_startup_ready = None
+            if watcher is not None and not watcher.done():
                 watcher.cancel()
             # Invariant: drain `workflow` and `watcher` via `asyncio.wait` without re-cancelling
             # `workflow`, so `BaseWorkflow.run()`'s `finally:` (`close_members` and
             # `after_run_teardown` `report.md` publication) always completes even when `SIGTERM`
             # or parent task cancellation arrives milliseconds after `.stop-<pid>`.
-            while not workflow.done() or not watcher.done():
-                pending = tuple(task for task in (workflow, watcher) if not task.done())
+            tracked: tuple[asyncio.Task[object], ...] = (
+                (workflow, watcher) if watcher is not None else (workflow,)
+            )
+            while any(not task.done() for task in tracked):
+                pending = tuple(task for task in tracked if not task.done())
                 if not pending:
                     break
                 try:
@@ -2249,6 +2280,8 @@ class WorkflowRunner:
             if state != WorkflowState.RUNNING:
                 if self.workflow.stop_reason:
                     record["stop_reason"] = self.workflow.stop_reason
+                if self.workflow.stop_error_category:
+                    record["stop_error_category"] = str(self.workflow.stop_error_category)
                 record["paused_at"] = (
                     prior_paused_at
                     if (
