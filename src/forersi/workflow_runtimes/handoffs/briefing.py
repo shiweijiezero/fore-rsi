@@ -342,6 +342,13 @@ def observe_agent_prompt_tokens(
     if clamped_tokens > 0:
         agent.last_observed_prompt_tokens = clamped_tokens
         agent.peak_prompt_tokens = max(prior, clamped_tokens)
+    elif (
+        compaction_events is not None
+        and compaction_events == agent.observed_compaction_events
+        and agent.observed_compaction_events > 0
+    ):
+        agent.last_observed_prompt_tokens = 0
+        agent.peak_prompt_tokens = 0
     return False
 
 

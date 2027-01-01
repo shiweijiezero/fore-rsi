@@ -3184,12 +3184,16 @@ class BaseAgent:
         return detected
 
     def _on_runtime_compaction_completed(self) -> None:
-        """Record an event-driven native compaction without double-counting or clobbering tokens."""
+        """Record an event-driven native compaction during active workflow turns without double-counting."""
+        if not self._in_workflow_turn_wait:
+            return
         self._stream_compactions_in_turn += 1
         self.compaction_detected_since_last_step = True
         target_events = self._turn_compaction_baseline + self._stream_compactions_in_turn
         if target_events > self.observed_compaction_events:
             self.observed_compaction_events = target_events
+            self.last_observed_prompt_tokens = 0
+            self.peak_prompt_tokens = 0
 
     def _on_runtime_prompt_usage_observed(self, prompt_tokens: int) -> None:
         """Record an event-driven prompt-token watermark directly from a native stream frame."""

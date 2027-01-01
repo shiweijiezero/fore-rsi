@@ -969,7 +969,7 @@ class CodexAppServer:
             was_compacting = self.compacting
             already_notified = self._active_compaction_notified
             self.compacting = False
-            self._active_compaction_notified = False
+            self._active_compaction_notified = was_compacting and not already_notified
             if was_compacting:
                 async with self.settled:
                     self.settled.notify_all()

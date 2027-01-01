@@ -831,10 +831,7 @@ async def apply_agy_headless_stream_line(
                 else (step.get("tool_name") or step_type or "tool")
             )
             if state == "ACTIVE":
-                is_new_step = step_key not in runtime.headless_in_flight_steps
                 runtime.headless_in_flight_steps.add(step_key)
-                if is_new_step and runtime.step_completed:
-                    runtime.notify_post_completion_tool_call()
             else:
                 runtime.headless_in_flight_steps.discard(step_key)
             runtime.record_stream_activity(assistant_output=False)
