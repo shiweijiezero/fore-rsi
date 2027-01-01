@@ -65,7 +65,6 @@ SPDX_MARKER = "SPDX-License-Identifier: Apache-2.0"
 TERMINAL_PRECOMMIT_HOOKS = ("forersi-terminal-format", "forersi-terminal-clippy")
 TERMINAL_TRIGGER_PREFIXES: tuple[str, ...] = (
     "terminal/",
-    "docs/assets/",
     "setup.py",
     "pyproject.toml",
     "MANIFEST.in",

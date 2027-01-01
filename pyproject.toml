@@ -102,7 +102,7 @@ namespaces = false
 ]
 "forersi" = ["py.typed"]
 "forersi.reporting" = ["templates/*.j2"]
-"forersi.ui.tui" = ["assets/*.png", "**/*.tcss"]
+"forersi.ui.tui" = ["assets/*.png", "assets/*.icns", "**/*.tcss"]
 "forersi.workflow_runtimes.knowledge" = ["templates/*.md"]
 "forersi.workflow_runtimes.standards" = ["*.j2", "*.md"]
 "forersi.agent_runtimes.pi" = [

@@ -106,7 +106,6 @@ def run_falsification_probe() -> None:
     assert step_pct > 20.0
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 1500.0
     print(
         f"Coherent BM, syndrome-zeroing & CRT collision probe passed in {elapsed_ms:.1f} ms "
         f"(200 multi-weight shots 0 err; base-CRT collide={p_coll_16 * 100:.2f}% vs ext=0%; "

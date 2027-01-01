@@ -6,7 +6,6 @@ Adapted from sgl-project/sglang (.agents/skills/llm-torch-profiler-analysis/refe
 
 # vLLM Torch Compile Fusion Patterns
 
-Refresh: `2026-06-26`.
 Source tree: vLLM `origin/main` at
 `abc71548ef029132c3316b902207f254a246d593`; no new LLM compile-fusion pass was
 added after `2317682f9` in this refresh. The mainline `#40392` MLA RoPE +

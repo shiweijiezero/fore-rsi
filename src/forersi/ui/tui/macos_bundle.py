@@ -26,6 +26,57 @@ __all__ = [
 _LIGHT_TERMINAL_PROFILES = frozenset(
     {"basic", "novel", "ocean", "grass", "man page", "red sands", "clear light"}
 )
+_PACKAGED_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+_PACKAGED_ICON_PNG = _PACKAGED_ASSETS_DIR / "forersi-macos-icon.png"
+_PACKAGED_ICON_ICNS = _PACKAGED_ASSETS_DIR / "ForeRSI.icns"
+
+
+def _resolve_prebuilt_icns(resolved_icon: Path | None) -> Path | None:
+    """Return the prepackaged `ForeRSI.icns` unless a custom override PNG differs from the bundled icon."""
+    if not _PACKAGED_ICON_ICNS.is_file():
+        return None
+    if resolved_icon is None:
+        return _PACKAGED_ICON_ICNS
+    try:
+        if resolved_icon.resolve() == _PACKAGED_ICON_PNG.resolve():
+            return _PACKAGED_ICON_ICNS
+        if (
+            _PACKAGED_ICON_PNG.is_file()
+            and resolved_icon.stat().st_size == _PACKAGED_ICON_PNG.stat().st_size
+            and resolved_icon.read_bytes() == _PACKAGED_ICON_PNG.read_bytes()
+        ):
+            return _PACKAGED_ICON_ICNS
+    except OSError:
+        return None
+    return None
+
+
+def _build_icns_from_png(icon_png: Path, icns_out: Path) -> None:
+    """Compile a custom PNG icon into a macOS `.icns` bundle resource via `sips` and `iconutil`."""
+    with tempfile.TemporaryDirectory() as td:
+        iconset = Path(td) / "ForeRSI.iconset"
+        iconset.mkdir()
+        for sz in (16, 32, 128, 256, 512):
+            for mult, suf in ((1, ""), (2, "@2x")):
+                px = str(sz * mult)
+                subprocess.run(
+                    [
+                        "sips",
+                        "-z",
+                        px,
+                        px,
+                        str(icon_png),
+                        "--out",
+                        str(iconset / f"icon_{sz}x{sz}{suf}.png"),
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+        subprocess.run(
+            ["iconutil", "-c", "icns", str(iconset), "-o", str(icns_out)],
+            check=True,
+            capture_output=True,
+        )
 
 
 def ensure_forersi_ghostty_bundle(ghostty_app: Path, icon_png: Path | None = None) -> Path:
@@ -34,15 +85,21 @@ def ensure_forersi_ghostty_bundle(ghostty_app: Path, icon_png: Path | None = Non
     if not info_src.is_file():
         return ghostty_app
     resolved_icon = icon_png if (icon_png and icon_png.is_file()) else resolve_forersi_macos_icon()
+    prebuilt_icns = _resolve_prebuilt_icns(resolved_icon)
     try:
         info_st = info_src.stat()
-        icon_mtime = resolved_icon.stat().st_mtime_ns if resolved_icon is not None else 0
+        if prebuilt_icns is not None:
+            icon_tag = f"icns:{prebuilt_icns.stat().st_mtime_ns}"
+        elif resolved_icon is not None:
+            icon_tag = f"png:{resolved_icon.stat().st_mtime_ns}"
+        else:
+            icon_tag = "none"
     except OSError:
         return ghostty_app
 
     bundle_dir = user_state_dir() / "ForeRSI.app"
     stamp_path = bundle_dir / "Contents" / ".forersi-stamp"
-    stamp = f"{info_st.st_mtime_ns}:{info_st.st_size}:{icon_mtime}\n"
+    stamp = f"{info_st.st_mtime_ns}:{info_st.st_size}:{icon_tag}\n"
     try:
         if (
             (bundle_dir / "Contents" / "MacOS" / "ghostty").is_file()
@@ -75,38 +132,13 @@ def ensure_forersi_ghostty_bundle(ghostty_app: Path, icon_png: Path | None = Non
             return ghostty_app
         plist_data["CFBundleName"] = plist_data["CFBundleDisplayName"] = "ForeRSI"
 
-        if resolved_icon is not None:
-            with tempfile.TemporaryDirectory() as td:
-                iconset = Path(td) / "ForeRSI.iconset"
-                iconset.mkdir()
-                for sz in (16, 32, 128, 256, 512):
-                    for mult, suf in ((1, ""), (2, "@2x")):
-                        px = str(sz * mult)
-                        subprocess.run(
-                            [
-                                "sips",
-                                "-z",
-                                px,
-                                px,
-                                str(resolved_icon),
-                                "--out",
-                                str(iconset / f"icon_{sz}x{sz}{suf}.png"),
-                            ],
-                            check=True,
-                            capture_output=True,
-                        )
-                subprocess.run(
-                    [
-                        "iconutil",
-                        "-c",
-                        "icns",
-                        str(iconset),
-                        "-o",
-                        str(tmp_bundle / "Contents" / "Resources" / "ForeRSI.icns"),
-                    ],
-                    check=True,
-                    capture_output=True,
-                )
+        icns_dst = tmp_bundle / "Contents" / "Resources" / "ForeRSI.icns"
+        if prebuilt_icns is not None:
+            shutil.copy2(prebuilt_icns, icns_dst)
+            plist_data["CFBundleIconFile"] = "ForeRSI"
+            plist_data.pop("CFBundleIconName", None)
+        elif resolved_icon is not None:
+            _build_icns_from_png(resolved_icon, icns_dst)
             plist_data["CFBundleIconFile"] = "ForeRSI"
             plist_data.pop("CFBundleIconName", None)
 
@@ -129,7 +161,7 @@ def ensure_forersi_ghostty_bundle(ghostty_app: Path, icon_png: Path | None = Non
 def resolve_forersi_macos_icon() -> Path | None:
     for cand in (
         user_config_dir() / "forersi-macos-icon.png",
-        Path(__file__).resolve().parent / "assets" / "forersi-macos-icon.png",
+        _PACKAGED_ICON_PNG,
     ):
         if cand.is_file():
             return cand

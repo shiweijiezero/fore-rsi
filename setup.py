@@ -26,8 +26,6 @@ TERMINAL_CACHE_SCHEMA_VERSION = "forersi-terminal-bin-v1"
 MAX_CACHED_TERMINAL_FINGERPRINTS = 4
 _TERMINAL_FINGERPRINT_EXPLICIT_FILES: tuple[str, ...] = (
     "setup.py",
-    "docs/assets/forersi-dark.png",
-    "docs/assets/forersi-light.png",
     "terminal/Cargo.toml",
     "terminal/Cargo.lock",
     "terminal/build.rs",
@@ -38,7 +36,7 @@ _TERMINAL_FINGERPRINT_TREES: tuple[str, ...] = (
     "terminal/src",
     "terminal/crates",
     "terminal/scripts",
-    "terminal/assets/sounds",
+    "terminal/assets",
     "terminal/vendor",
 )
 _TERMINAL_FINGERPRINT_SKIPPED_DIRS: frozenset[str] = frozenset(
@@ -382,35 +380,6 @@ setup(
     long_description=build_pypi_readme(root / "README.md", project["version"]),
     long_description_content_type="text/markdown",
     data_files=[
-        (
-            "libexec/forersi",
-            [
-                # Companion runtime scripts mirrored by `stage_runtime_asset` with `libexec/` fallback.
-                "src/forersi/agent_runtimes/pi/herdr-agent-state.ts",
-                "src/forersi/agent_runtimes/pi/tool_mcp.ts",
-                "src/forersi/agent_runtimes/pi/ipc.ts",
-                "src/forersi/agent_runtimes/pi/context_window.ts",
-                "src/forersi/agent_runtimes/pi/login.ts",
-                "src/forersi/agent_runtimes/tools/tool_stdio.py",
-                "src/forersi/agent_runtimes/antigravity/agy_launch.py",
-                "src/forersi/agent_runtimes/antigravity/native_status.py",
-                "src/forersi/agent_runtimes/antigravity/turn_events.py",
-            ],
-        ),
-        (
-            "libexec/forersi/turn_events/.claude-plugin",
-            [
-                "src/forersi/agent_runtimes/claude_code/turn_events/.claude-plugin/plugin.json",
-            ],
-        ),
-        (
-            "libexec/forersi/turn_events/hooks",
-            [
-                "src/forersi/agent_runtimes/claude_code/turn_events/hooks/hooks.json",
-                "src/forersi/agent_runtimes/claude_code/turn_events/hooks/input_stream.py",
-                "src/forersi/agent_runtimes/claude_code/turn_events/hooks/register.js",
-            ],
-        ),
         (
             "share/forersi/tasks/kaggle",
             [

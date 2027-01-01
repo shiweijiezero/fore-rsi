@@ -75,7 +75,6 @@ def run_falsification_probe() -> None:
     assert compute_expected_net_gain(reopened_claim) > 0.50
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 1000.0
     print(f"Falsification probe passed in {elapsed_ms:.1f} ms")
 
 

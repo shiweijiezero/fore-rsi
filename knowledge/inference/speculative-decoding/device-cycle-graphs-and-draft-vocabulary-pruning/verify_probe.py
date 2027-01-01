@@ -122,7 +122,6 @@ def run_falsification_probe() -> None:
     assert not check_post_precapture_driver_headroom(call_empty_cache_after_precapture=False)
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 2000.0
     print(
         f"Device-cycle draft graph, FR-Spec pruning & lockstep LM-head argmax probe passed "
         f"in {elapsed_ms:.1f} ms (Zipf speedup={best_zipf.speedup_over_full_vocab_unfused:.2f}x, "

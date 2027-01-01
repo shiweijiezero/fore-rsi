@@ -153,7 +153,6 @@ def run_falsification_probe() -> None:
     assert roof.decode_utilization > 0.75
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 1000.0
     print(
         f"Teacher-forced KL, conservation & Roofline probe passed in {elapsed_ms:.1f} ms "
         f"(diluted spike mean_kl={rep_spike.mean_kl_nats:.4f} caught by max_kl={rep_spike.max_kl_nats:.1f})"

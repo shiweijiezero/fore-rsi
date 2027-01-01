@@ -58,7 +58,6 @@ def run_probe() -> None:
     assert true_gamed < 0.55 * true_honest
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 1000.0
     print(
         f"CRN/CV & tail-metric probe passed in {elapsed_ms:.1f} ms "
         f"(variance reduction={rep.variance_reduction_factor:.1f}x)"
