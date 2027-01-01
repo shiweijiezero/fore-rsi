@@ -136,11 +136,12 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
     `0` and stops the attached subworkflow cleanly when the parent session pauses or concludes:
 
         build_watchdog_sidecar_submission(parent, revision)
-            +-- [Watchdog quota == 0] --> 0-token wait on quota_changed / stop_requested
+            +-- [Watchdog quota == 0] --> 0-token wait on quota_epoch / stop_requested
             +-> [Watchdog quota >= 1] --> parent.run_subworkflow(SidecarWatchdogWorkflow)
-                                              --> stop cleanly on parent stop or await quota change
+                                              --> stop cleanly on parent stop or await quota_epoch
     """
     while not is_attached_parent_stopping(parent):
+        seen_quota_epoch = parent.agent_scheduler.quota_epoch
         revision = parent.task.current_task
         submission = (
             build_watchdog_sidecar_submission(parent, revision) if revision is not None else None
@@ -163,7 +164,7 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                 await asyncio.wait_for(
                     parent.wait_for_first_signal(
                         wd_ch_event.wait(),
-                        parent.agent_scheduler.quota_changed.wait(),
+                        parent.agent_scheduler.wait_for_quota_change(seen_quota_epoch),
                         parent.stop_requested.wait(),
                         parent.task.wait_for_stop(),
                     ),
@@ -203,7 +204,6 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             / WorkflowConfig.RUNTIME_DIR_NAME
             / WorkflowConfig.SESSION_RECORD_NAME
         )
-        quota_event_before_run = parent.agent_scheduler.quota_changed
         mark_running = getattr(parent, "mark_watchdog_sidecar_running", None)
         if callable(mark_running):
             mark_running(running=True)
@@ -270,16 +270,10 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                 if not is_attached_parent_stopping(parent):
                     if _is_supervised_by_outer_watchdog(parent):
                         continue
-                    # Preserve any `quota_changed` pulse that fired while the sidecar was running.
-                    if (
-                        quota_event_before_run.is_set()
-                        or parent.agent_scheduler.quota_changed is not quota_event_before_run
-                    ):
-                        continue
                     with suppress(TimeoutError):
                         await asyncio.wait_for(
                             parent.wait_for_first_signal(
-                                parent.agent_scheduler.quota_changed.wait(),
+                                parent.agent_scheduler.wait_for_quota_change(seen_quota_epoch),
                                 parent.stop_requested.wait(),
                                 parent.task.wait_for_stop(),
                             ),

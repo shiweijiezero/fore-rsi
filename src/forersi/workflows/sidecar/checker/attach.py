@@ -963,7 +963,6 @@ class AttachedCheckerSidecar:
                         sub_wf,
                         new_submission=new_sub,
                         constraints=active_rev.task_submission.constraints,
-                        zero_preserve_role=CheckerAgent.role_name,
                     )
                     self.synced_revision_number = active_rev.revision_number
                     self.synced_checker_allocations = next_checker_allocs

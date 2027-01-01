@@ -106,18 +106,12 @@ class Workgroup:
             or target in self.retired_records
         )
 
-    def active_member_names(
-        self,
-        *,
-        dormant_agents: Collection[BaseAgent] = (),
-    ) -> tuple[str, ...]:
+    def active_member_names(self) -> tuple[str, ...]:
         """Return live and reserved non-retired member names in logical `(seat, generation)` order."""
-        dormant_set = set(dormant_agents)
         candidates: list[str] = [
             name
             for name, agent in tuple(self.agents.items())
-            if (not agent.state.is_terminal or agent in dormant_set)
-            and not self.is_member_retired(name)
+            if not agent.state.is_terminal and not self.is_member_retired(name)
         ]
         for saved_name in (*self.saved_member_names, *self.saved_agent_names.values()):
             if saved_name and not self.is_member_retired(saved_name):
@@ -132,6 +126,117 @@ class Workgroup:
             if parse_member_seat_and_generation(candidate)[0] == role_prefix:
                 return candidate
         return None
+
+    def resolve_saved_member_name(
+        self,
+        role_name: str,
+        *,
+        explicit_saved_name: str | None = None,
+        allow_role_saved_fallback: bool = True,
+    ) -> str | None:
+        """Resolve the saved seat name a new `role_name` member would reuse under current occupancy."""
+        if explicit_saved_name is not None:
+            return explicit_saved_name if explicit_saved_name not in self.agents else None
+        if (pooled := self.peek_saved_member_name(role_name.lower())) is not None:
+            return pooled
+        if allow_role_saved_fallback:
+            role_saved = self.saved_agent_names.get(role_name)
+            if (
+                role_saved is not None
+                and role_saved not in self.agents
+                and not self.is_member_retired(role_saved)
+            ):
+                return role_saved
+        return None
+
+    def restore_saved_role_name(
+        self,
+        role_name: str,
+        agent_name: str,
+        *,
+        prior_role_saved: str | None,
+        wrote_role_saved_name: bool,
+    ) -> None:
+        """Roll back `saved_agent_names[role_name]` when a newly assigned member fails before starting."""
+        if not wrote_role_saved_name or self.saved_agent_names.get(role_name) != agent_name:
+            return
+        if prior_role_saved is not None and not self.is_member_retired(prior_role_saved):
+            self.saved_agent_names[role_name] = prior_role_saved
+        else:
+            self.saved_agent_names.pop(role_name, None)
+
+    def allocate_member_name_for_role(
+        self,
+        role_name: str,
+        *,
+        is_entry_agent: bool,
+        role_counter: int,
+        active_peer_names: Collection[str],
+        historical_names: Collection[str],
+        explicit_saved_name: str | None = None,
+        allow_role_saved_fallback: bool = True,
+    ) -> tuple[str, bool, int]:
+        """Allocate a member seat name and return `(agent_name, wrote_role_saved, next_counter)`."""
+        role_prefix = role_name.lower()
+        wrote_saved = False
+        if explicit_saved_name is not None and explicit_saved_name not in self.agents:
+            saved_name: str | None = (
+                self.allocate_successor_member_name(
+                    explicit_saved_name, historical_names=historical_names
+                )
+                if self.is_member_retired(explicit_saved_name)
+                else explicit_saved_name
+            )
+        else:
+            saved_name = self.resolve_saved_member_name(
+                role_name,
+                explicit_saved_name=None,
+                allow_role_saved_fallback=allow_role_saved_fallback,
+            )
+
+        if saved_name is not None:
+            agent_name = saved_name
+        elif (
+            is_entry_agent
+            and role_counter == 0
+            and not self.is_member_retired(role_prefix)
+            and role_prefix not in historical_names
+        ):
+            agent_name = role_prefix
+            self.saved_agent_names[role_name] = agent_name
+            wrote_saved = True
+        elif is_entry_agent:
+            agent_name = self.allocate_successor_member_name(
+                role_prefix, historical_names=historical_names
+            )
+            self.saved_agent_names[role_name] = agent_name
+            wrote_saved = True
+        else:
+            agent_name = self.allocate_role_member_name(
+                role_prefix,
+                active_peer_names=active_peer_names,
+                historical_names=historical_names,
+            )
+            if allow_role_saved_fallback:
+                cur_saved = self.saved_agent_names.get(role_name)
+                if cur_saved is None or self.is_member_retired(cur_saved):
+                    self.saved_agent_names[role_name] = agent_name
+                    wrote_saved = True
+
+        parsed_prefix, seat_num, _ = parse_member_seat_and_generation(agent_name)
+        active_seats = {
+            s_num
+            for cand in (*active_peer_names, agent_name)
+            if (parsed := parse_member_seat_and_generation(cand))[0] == role_prefix
+            and (s_num := parsed[1]) >= 1
+        }
+        if active_seats:
+            next_counter = max(active_seats)
+        elif agent_name == role_prefix or parsed_prefix == role_prefix:
+            next_counter = max(role_counter, seat_num if seat_num > 0 else 1)
+        else:
+            next_counter = role_counter
+        return agent_name, wrote_saved, next_counter
 
     def allocate_successor_member_name(
         self,
@@ -404,13 +509,7 @@ class Workgroup:
                 )
             )
             for agent in tuple(self.agents.values()):
-                if agent.agent_runtime.closed:
-                    await self._discard_member_unlocked(agent)
-                    continue
-                if (
-                    agent.state == AgentState.RETIRED
-                    and not await workflow.agent_scheduler.reactivate_agent(agent)
-                ):
+                if agent.agent_runtime.closed or agent.state == AgentState.RETIRED:
                     await self._discard_member_unlocked(agent)
                 elif agent.state.is_paused_like:
                     cfg = agent.agent_runtime.agent_config
@@ -647,12 +746,11 @@ class Workgroups(Mapping[str, Workgroup]):
     ) -> dict[str, list[str]]:
         """Snapshot live and reserved non-retired member names per workgroup for `checkpoint.json`."""
         excluded = set(exclude_workgroups)
-        dormant = frozenset(self.workflow.agent_scheduler.dormant_agents)
         snapshots: dict[str, list[str]] = {}
         for wg_name, group in tuple(self.workgroups_by_name.items()):
             if wg_name in excluded:
                 continue
-            names = list(group.active_member_names(dormant_agents=dormant))
+            names = list(group.active_member_names())
             if names:
                 snapshots[wg_name] = names
         return snapshots

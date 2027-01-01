@@ -618,11 +618,19 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return cap
 
     def authorized_experimenter_slots(self) -> int:
-        """Return the operator-authorized maximum concurrent `Experimenter` count (`>= 0`)."""
+        """Return desired concurrent `Experimenter` slots, expanding elastically only on passive check-in waits."""
         if not self.has_team_experimenter():
             return 0
-        raw_cap = self.agent_scheduler.max_role_slots(ExperimenterAgent)
-        return 1 if raw_cap is None else max(0, int(raw_cap))
+        raw_base = self.agent_scheduler.max_concurrent_role(ExperimenterAgent)
+        base_cap = 1 if raw_base == "unlimited" else max(0, int(raw_base))
+        if base_cap == 0 or not self.agent_scheduler.is_role_elastic(ExperimenterAgent):
+            return base_cap
+        passive_waiting = self.experiments.passive_waiting_worker_count()
+        if passive_waiting <= 0:
+            return base_cap
+        raw_elastic = self.agent_scheduler.max_role_slots(ExperimenterAgent)
+        elastic_cap = base_cap * 2 if raw_elastic is None else max(base_cap, int(raw_elastic))
+        return min(elastic_cap, base_cap + passive_waiting)
 
     def effective_exploration_policy(self) -> ExplorationCadencePolicy:
         """Resolve active synthesis concurrency, merge spacing, and knowledge thresholds."""
@@ -1628,7 +1636,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             for m in dict.fromkeys(
                 (
                     *tuple(self.agent_scheduler.active_agents),
-                    *tuple(self.agent_scheduler.dormant_agents),
                     *workgroup_members,
                 )
             )

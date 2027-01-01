@@ -1540,7 +1540,7 @@ class ExplorerPoolDriver:
                 # Preserve agents holding an active in-flight node across headcount shrinks;
                 # only hand off mid-node when the agent's model was removed (quota == 0) or depleted.
                 sched = self.workflow.agent_scheduler
-                sched_slot = sched.active_agents.get(ag) or sched.dormant_agents.get(ag)
+                sched_slot = sched.active_agents.get(ag)
                 if sched_slot is not None:
                     role_cls, settings = sched_slot
                     limit = sched.slot_quota(role_cls, settings)

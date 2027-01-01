@@ -171,18 +171,38 @@ def derive_checker_sidecar_allocations(
                 None,
             )
             if extra_cross is not None:
-                checker_allocs.append(
-                    extra_cross.model_copy(
-                        update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
+                if had_nonzero_source_checker and not any(
+                    a.quota == "unlimited" for a in checker_allocs
+                ):
+                    explicit_total = sum(int(a.quota) for a in checker_allocs)
+                    if explicit_total >= 2:
+                        # Split 1 seat onto the cross-family model without exceeding the explicit cap.
+                        largest_idx = max(
+                            range(len(checker_allocs)),
+                            key=lambda idx: int(checker_allocs[idx].quota),
+                        )
+                        checker_allocs[largest_idx] = checker_allocs[largest_idx].model_copy(
+                            update={"quota": int(checker_allocs[largest_idx].quota) - 1}
+                        )
+                        checker_allocs.append(
+                            extra_cross.model_copy(
+                                update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
+                            )
+                        )
+                else:
+                    checker_allocs.append(
+                        extra_cross.model_copy(
+                            update={"quota": 1, "specialty": "", "skills": (), "knowledge": ()}
+                        )
                     )
-                )
-                target_parallel = max(
-                    target_parallel,
-                    min(max_parallel_checkers, len(checker_allocs)),
-                )
+                    target_parallel = max(
+                        target_parallel,
+                        min(max_parallel_checkers, len(checker_allocs)),
+                    )
 
     if (
-        explorer_allocs
+        not had_nonzero_source_checker
+        and explorer_allocs
         and checker_allocs
         and not any(a.quota == "unlimited" for a in checker_allocs)
     ):

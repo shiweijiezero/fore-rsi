@@ -732,7 +732,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Restore `AgentScheduler` role quotas and context thresholds from `revision`."""
         self._reconcile_watchdog_quota_overrides_only(revision)
         still_exhausted = await asyncio.to_thread(self._effective_exhausted_harness_budgets)
-        cleared_harnesses = self.agent_scheduler.reconcile_harness_budget_exhaustion(
+        cleared_harnesses = await self.agent_scheduler.reconcile_harness_budget_exhaustion(
             still_exhausted
         )
         sub = revision.task_submission

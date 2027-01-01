@@ -30,10 +30,6 @@ from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.account_profiles import classify_profile_quota_or_auth_fault
-from forersi.agent_runtimes.authentication import (
-    default_effort_for_harness_model,
-    default_harness_allocation_model,
-)
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
@@ -1114,37 +1110,10 @@ async def publish_attached_sidecar_submission(
     *,
     new_submission: Any,
     constraints: Any,
-    zero_preserve_role: str,
 ) -> None:
-    """Apply `new_submission` role quotas (preserving explicit `quota=0` roles) onto an attached sidecar."""
-    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
-
+    """Apply `new_submission` role quotas onto an attached sidecar (`role_quota_update` preserves explicit `0`)."""
     _ = constraints
     effective = sub_wf.effective_team_roles(new_submission.agent_team.roles)
-    role_allocs = tuple(new_submission.agent_team.roles.get(zero_preserve_role, ()))
-    if not any(a.quota != 0 for a in role_allocs):
-        zeroed = [
-            a.model_copy(update={"quota": 0})
-            for a in (role_allocs or effective.get(zero_preserve_role, ()))
-        ]
-        fallback_model = parent.config.entry_model or default_harness_allocation_model(
-            parent.config.harness_or_default,
-            session_directory=parent.session_directory,
-        )
-        effective[zero_preserve_role] = zeroed or [
-            AgentAllocation(
-                model=fallback_model,
-                effort=(
-                    parent.config.entry_effort
-                    or default_effort_for_harness_model(
-                        parent.config.harness_or_default,
-                        fallback_model,
-                        session_directory=parent.session_directory,
-                    )
-                ),
-                quota=0,
-            )
-        ]
     async with sub_wf.agent_scheduler.role_quota_update(
         effective,
         auto_compact_tokens=new_submission.agent_team.effective_auto_compact_tokens,

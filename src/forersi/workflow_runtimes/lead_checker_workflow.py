@@ -1383,9 +1383,7 @@ class LeadCheckerPoolWorkflow[
         if mutated:
             remaining = [
                 name
-                for name in group.active_member_names(
-                    dormant_agents=frozenset(self.agent_scheduler.dormant_agents)
-                )
+                for name in group.active_member_names()
                 if parse_member_seat_and_generation(name)[0] == role_prefix
             ]
             next_primary = remaining[0] if remaining else None
@@ -1781,12 +1779,11 @@ class LeadCheckerPoolWorkflow[
     ) -> tuple[str, ...]:
         """Return ordered non-retired live and saved member names for `(workgroup_name, role_cls)`."""
         role_prefix = role_cls.role_name.lower()
-        dormant = frozenset(self.agent_scheduler.dormant_agents)
         collected: list[str] = []
         group = self.workgroups.workgroups_by_name.get(workgroup_name)
         if group is not None:
             for member in group.members_of_role(role_cls):
-                if (not member.state.is_terminal or member in dormant) and not (
+                if not member.state.is_terminal and not (
                     self._is_retired_member_name(workgroup_name, member.agent_name)
                 ):
                     collected.append(member.agent_name)
@@ -2757,9 +2754,7 @@ class LeadCheckerPoolWorkflow[
                         1,
                     )
                 continue
-            for member_name in group.active_member_names(
-                dormant_agents=frozenset(self.agent_scheduler.dormant_agents)
-            ):
+            for member_name in group.active_member_names():
                 prefix, seat_num, _ = parse_member_seat_and_generation(member_name)
                 if prefix and seat_num >= 1:
                     seats_by_prefix.setdefault(prefix, set()).add(seat_num)

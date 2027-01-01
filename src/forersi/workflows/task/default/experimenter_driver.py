@@ -263,6 +263,16 @@ class ExperimenterDriver:
         with self._state_lock:
             return _logical_seat_name(seat_name) in self._checkin_timers
 
+    def passive_waiting_worker_count(self) -> int:
+        """Return how many `Experimenter` seats are passively awaiting a scheduled check-in timer."""
+        with self._state_lock:
+            return sum(
+                1
+                for slot in self._slots.values()
+                if not slot.turn_active
+                and _logical_seat_name(slot.seat_name) in self._checkin_timers
+            )
+
     def checkin_note(self, seat_name: str) -> str:
         """Return any active background check-in note for `seat_name`'s logical seat."""
         with self._state_lock:

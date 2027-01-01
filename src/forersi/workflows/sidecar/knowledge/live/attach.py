@@ -436,7 +436,6 @@ class AttachedKnowledgeLiveSidecar:
                             sub_wf,
                             new_submission=new_sub,
                             constraints=active_rev.task_submission.constraints,
-                            zero_preserve_role=KnowledgeAgent.role_name,
                         )
                         self._synced_revision_number = active_rev.revision_number
                         self._synced_role_allocations = next_allocs

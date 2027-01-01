@@ -2277,7 +2277,7 @@ class BaseWorkflow(ABC):
         can_queue = (
             agent.state != AgentState.FAILED
             and not agent.agent_runtime.closed
-            and (agent.state != AgentState.RETIRED or agent in self.agent_scheduler.dormant_agents)
+            and agent.state != AgentState.RETIRED
         )
         if can_queue:
             agent.add_to_inbox(
@@ -2777,7 +2777,6 @@ class BaseWorkflow(ABC):
         error: AgentQuotaExhaustedError,
         *,
         required_roles: Sequence[type[BaseAgent]],
-        required_family: str | None = None,
         sync_target_scheduler: AgentScheduler | None = None,
         on_pause: Callable[[], None] | None = None,
         before_replace: Callable[[], Awaitable[None] | None] | None = None,
@@ -2788,7 +2787,7 @@ class BaseWorkflow(ABC):
             report_quota_exhausted(agent) (+ optional parent scheduler sync)
                 +-- same `(harness, model)` still healthy in place (account failover succeeded)
                 |     --> reload runtime credentials in place, keep original `agent_name`, return `True`
-                +-- has_healthy_quota(required_roles, required_family=required_family)?
+                +-- has_healthy_quota(required_roles)?
                     +-- False --> run `on_pause()`, keep `agent` & saved member name in place,
                     |             save checkpoint, publish states, return `False`
                     +-- True  --> run `before_replace()`, `discard_member(..., forget_saved_name=True)`,
@@ -2835,10 +2834,7 @@ class BaseWorkflow(ABC):
                     self.save_checkpoint()
                     self.publish_agent_states()
                     return True
-        if not self.agent_scheduler.has_healthy_quota(
-            required_roles,
-            required_family=required_family,
-        ):
+        if not self.agent_scheduler.has_healthy_quota(required_roles):
             if on_pause is not None:
                 on_pause()
             self.save_checkpoint()
@@ -3718,6 +3714,12 @@ class BaseWorkflow(ABC):
         runner.workflow.enclosing_parent_workflow = self
         if configure_workflow is not None:
             configure_workflow(runner.workflow)
+        if (
+            attached_parent := runner.workflow._attached_parent()
+        ) is not None and attached_parent is not runner.workflow:
+            runner.workflow.agent_scheduler.attach_exhaustion_ledger(
+                attached_parent.agent_scheduler.exhaustion_ledger
+            )
         await _abort_if_parent_stopping()
         runner.workflow.parent_usage_listener = self.refresh_from_subworkflow_usage
         runner.workflow.parent_auth_listener = self.set_harness_auth_required

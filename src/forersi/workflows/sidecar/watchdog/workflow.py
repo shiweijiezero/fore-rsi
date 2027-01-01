@@ -336,7 +336,6 @@ class SidecarWatchdogWorkflow(
                 self,
                 new_submission=new_submission,
                 constraints=parent_revision.task_submission.constraints,
-                zero_preserve_role=WatchdogAgent.role_name,
             )
             self.synced_parent_revision = parent_revision.revision_number
             self.synced_watchdog_allocations = next_watchdog_allocs
@@ -360,10 +359,7 @@ class SidecarWatchdogWorkflow(
         exhaustion_updated = exhaustion_changed or (
             exhaustion_sig != self._synced_exhaustion_signature
         )
-        members_snapshot = (
-            *tuple(self.agent_scheduler.active_agents),
-            *tuple(self.agent_scheduler.dormant_agents),
-        )
+        members_snapshot = tuple(self.agent_scheduler.active_agents)
         member_sig = tuple(sorted((m.get_full_name(), m.state.value) for m in members_snapshot))
         members_changed = member_sig != self._synced_agent_state_signature
 
@@ -400,10 +396,7 @@ class SidecarWatchdogWorkflow(
                 member_sig = tuple(
                     sorted(
                         (m.get_full_name(), m.state.value)
-                        for m in (
-                            *tuple(self.agent_scheduler.active_agents),
-                            *tuple(self.agent_scheduler.dormant_agents),
-                        )
+                        for m in tuple(self.agent_scheduler.active_agents)
                     )
                 )
             self._synced_agent_state_signature = member_sig
