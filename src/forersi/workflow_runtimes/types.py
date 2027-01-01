@@ -50,10 +50,10 @@ __all__ = [
 BASELINE_ID = "0"
 
 OS_IO_ERROR_TEXT_RE = re.compile(
-    r"\bdisk\s+quota\s+exceeded\b"
+    r"\bdis[ck]\s+quota\s+exceeded\b"
     r"|\bno\s+space\s+left\s+on\s+device\b"
     r"|\b(?:edquot|enospc|erofs|emfile|enfile)\b"
-    r"|\[errno\s+(?:5|12|24|28|30|122)\]"
+    r"|\[errno\s+(?:5|12|24|28|30|69|122)\]"
     r"|\bread-only\s+file\s*system\b"
     r"|\btoo\s+many\s+open\s+files\b"
     r"|\binput/output\s+error\b"

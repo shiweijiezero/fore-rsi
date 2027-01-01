@@ -10,10 +10,11 @@ Coordinator-declared `reference_benchmarks` with primary-study calibrated extern
 
 from __future__ import annotations
 
-import errno
 import json
 import math
+import os
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -21,6 +22,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import (
+    WINDOWS_REPLACE_RETRY_DELAYS_SECONDS,
     exclusive_file_lock,
     read_json_object,
     write_private_json,
@@ -976,23 +978,20 @@ def task_stop_lock_path(session_directory: Path) -> Path:
 
 
 def read_task_stop(session_directory: Path) -> TaskStop | None:
-    """Load `<session>/runtime/task/stop.json` under its cross-process file lock, or `None` if absent."""
+    """Load `<session>/runtime/task/stop.json` lock-free (safe on read-only/`--reference` dirs), or `None` if absent."""
     stop_file = task_stop_path(session_directory)
-    if not stop_file.parent.is_dir():
-        return None
-    lock_file = task_stop_lock_path(session_directory)
-    try:
-        with exclusive_file_lock(lock_file):
-            contents = stop_file.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    except OSError as lock_err:
-        if lock_err.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
-            raise
+    delays = iter(WINDOWS_REPLACE_RETRY_DELAYS_SECONDS)
+    while True:
         try:
             contents = stop_file.read_text(encoding="utf-8")
+            break
         except FileNotFoundError:
             return None
+        except PermissionError:
+            delay = next(delays, None)
+            if os.name != "nt" or delay is None:
+                raise
+            time.sleep(delay)
     try:
         raw = json.loads(contents)
         if not isinstance(raw, Mapping):

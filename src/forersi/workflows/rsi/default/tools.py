@@ -509,7 +509,10 @@ class SupervisorAgent(BaseAgent):
     ) -> dict[str, object]:
         """Validate immutable workflow directory `candidate_id` and switch `<inner>` at a clean step boundary (`0` rolls back to `v0`)."""
         cid = candidate_id.strip().lstrip("#")
-        item = self.workflow.exploration_pool.get(cid)
+        try:
+            item = self.workflow.exploration_pool.get(cid)
+        except FileNotFoundError as error:
+            raise ToolError(f"Candidate `#{cid}` not found in exploration pool.") from error
         if not item.code_workspace_path or not Path(item.code_workspace_path).is_dir():
             raise ToolError(f"Candidate `#{cid}` has no workflow directory on disk.")
         cand_dir = Path(item.code_workspace_path).resolve()

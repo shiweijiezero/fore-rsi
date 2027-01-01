@@ -428,9 +428,7 @@ async def wait_terminal_agent(
     if timeout_ms is not None:
         params["timeout_ms"] = int(timeout_ms)
     rpc_timeout = (
-        max(5.0, (max(0, int(timeout_ms)) / 1000.0) + 3.5)
-        if timeout_ms is not None
-        else DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS
+        max(5.0, (max(0, int(timeout_ms)) / 1000.0) + 3.5) if timeout_ms is not None else None
     )
     rpc_result = await call_terminal_rpc(session, "agent.wait", params, timeout=rpc_timeout)
     if rpc_result is not None:

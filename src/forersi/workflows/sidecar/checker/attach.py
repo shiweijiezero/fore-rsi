@@ -192,7 +192,8 @@ class AttachedCheckerSidecar:
                 +-- [AgentQuotaExhaustedError / AgentTurnError] --> propagate directly so caller
                 |   handles quota failover and `_checker_fault_streaks`
                 +-- [sidecar infra fault] --> reset sidecar only when no sibling reviews are active
-                |   (else retire only the faulted seat) and retry once
+                |   (else retire only the faulted seat) and retry once; if the retry still fails,
+                |   notify Watchdog and propagate the infrastructure error (never fabricating `revise`)
                 +-> record_review_duration() --> remove temporary checkout(s) in finally
         """
         # Cancel any in-flight spot-check on these nodes immediately before acquiring a final seat.

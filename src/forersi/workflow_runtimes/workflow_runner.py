@@ -69,7 +69,7 @@ from forersi.workflow_runtimes.subworkflows import (
     resolve_enclosing_parent_session_dir,
     resolve_session_sibling_root,
 )
-from forersi.workflow_runtimes.types import WorkflowState
+from forersi.workflow_runtimes.types import TurnErrorCategory, WorkflowState
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.tools.tool_mcp import ToolMcpHost
@@ -126,6 +126,7 @@ class WorkflowRunner:
             cache_dir.resolve() if cache_dir is not None else resolve_project_path(Path("./cache"))
         )
         saved_reason: object = None
+        saved_error_category: object = None
         if not resume:
             if self.record_path.exists():
                 raise ValueError(
@@ -191,6 +192,7 @@ class WorkflowRunner:
                 raise ValueError(f"Session {self.session_name!r} has no known execution state.")
             self.prior_state = observed
             saved_reason = record.get("stop_reason")
+            saved_error_category = record.get("stop_error_category")
             saved_spec = str(
                 record.get("workflow_spec") or record.get("workflow_name") or ""
             ).strip()
@@ -233,6 +235,9 @@ class WorkflowRunner:
         self.workflow.prior_state = self.prior_state
         if standby and isinstance(saved_reason, str) and saved_reason:
             self.workflow.stop_reason = saved_reason
+        if standby and isinstance(saved_error_category, str) and saved_error_category.strip():
+            with suppress(ValueError):
+                self.workflow.stop_error_category = TurnErrorCategory(saved_error_category.strip())
         self.workflow.on_resumed = self.activate_running_state
         self.host_process: psutil.Process | None = None
 

@@ -277,6 +277,8 @@ class BaseWorkflow(ABC):
     uses_resident_coordinator: ClassVar[bool] = False
     owns_exploration_pool: ClassVar[bool] = True
     requires_reference: ClassVar[bool] = False
+    # Subclasses with multi-step async startup set `True` and call `mark_startup_ready()` once
+    # initialized so `WorkflowRunner` never writes `RUNNING` before startup completes.
     declares_explicit_startup_ready: ClassVar[bool] = False
     # Only custom workflows that operate directly on the launch repository checkout bind
     # `agent_working_directory` to that checkout root; all other workflows isolate CLI agents

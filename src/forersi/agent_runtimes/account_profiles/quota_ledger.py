@@ -213,7 +213,7 @@ QUOTA_EXHAUSTED_RE = re.compile(
 )
 GENERIC_QUOTA_EXCEEDED_RE = re.compile(
     r"(?<!rate )(?<!concurrency )(?<!capacity )(?<!connection )(?<!context )"
-    r"(?<!disk )(?<!storage )(?<!filesystem )(?<!inode )"
+    r"(?<!disk )(?<!disc )(?<!storage )(?<!filesystem )(?<!inode )"
     r"\bquota(?:[_ ]limit)?[_ ](?:exceeded|reached|exhausted)\b"
     r"|resource[_ ]exhausted[^\n]{0,120}\b(?:quota|spend(?:ing)?\s+cap)\b",
     re.IGNORECASE,

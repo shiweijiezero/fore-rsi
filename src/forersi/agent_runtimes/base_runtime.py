@@ -82,6 +82,7 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.utils.terminal import (
+    DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS,
     PaneLocation,
     call_terminal_rpc,
     ensure_terminal_pane,
@@ -2425,10 +2426,19 @@ class AgentRuntime(ABC):
         wait_params: dict[str, object] = {"target": target, "until_ready": True}
         if not is_root_entry:
             wait_params["timeout_ms"] = self.TERMINAL_READY_TIMEOUT_MS
+        rpc_timeout = (
+            None
+            if is_root_entry
+            else max(
+                DEFAULT_TERMINAL_RPC_TIMEOUT_SECONDS,
+                (self.TERMINAL_READY_TIMEOUT_MS / 1000.0) + 5.0,
+            )
+        )
         rpc_res = await call_terminal_rpc(
             self.terminal_session_name,
             "agent.wait",
             wait_params,
+            timeout=rpc_timeout,
         )
         if rpc_res is not None:
             raw_agent = rpc_res.get("agent")
@@ -2439,6 +2449,7 @@ class AgentRuntime(ABC):
                 ["agent", "wait", target, "--until-ready", *timeout],
                 self.terminal_session_name,
                 capture_output=True,
+                timeout=rpc_timeout,
             )
             parsed_agent = json.loads(result.stdout)["result"]["agent"]
             agent = parsed_agent if isinstance(parsed_agent, dict) else {}
