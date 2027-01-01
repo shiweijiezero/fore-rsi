@@ -105,7 +105,7 @@ class SidecarKnowledgeSurveyWorkflow(
             agent = await self._execute_screening_step(agent, target_kb_dir)
             if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
                 return
-        if await self.rotate_lead_if_needed(agent):
+        if await self.rotate_lead_if_needed(agent, allow_active_worktree_relay=True):
             agent = await self.ensure_lead_member(workspace_id)
         if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
             return
@@ -189,5 +189,4 @@ class SidecarKnowledgeSurveyWorkflow(
             self.checkpoint.cached_literature = list(sc.cached_literature)
             self.checkpoint.credibility_plan = sc.credibility_plan
             self.save_checkpoint()
-        await self.rotate_lead_if_needed(current_agent, allow_active_worktree_relay=True)
         return current_agent

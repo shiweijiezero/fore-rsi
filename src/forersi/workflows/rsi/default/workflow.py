@@ -633,14 +633,22 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         with suppress(OSError):
             if not (outer_text := outer_intent.read_text(encoding="utf-8").strip()):
                 return
-            _, outer_blocks = split_operator_intent_document(outer_text)
-            outer_directives = [
-                (full_block, " ".join(body.split()))
-                for full_block, source_title, body in outer_blocks
-                if not is_task_charter_intent_source(source_title)
-                and source_title != "Coordinator closeout follow-up"
-                and " ".join(body.split())
-            ]
+            outer_preamble, outer_blocks = split_operator_intent_document(outer_text)
+            outer_directives: list[tuple[str, str]] = []
+            seen_outer_bodies: set[str] = set()
+            for full_block, source_title, body in outer_blocks:
+                norm_body = " ".join(body.split())
+                if (
+                    is_task_charter_intent_source(source_title)
+                    or source_title == "Coordinator closeout follow-up"
+                    or not norm_body
+                    or norm_body in seen_outer_bodies
+                ):
+                    continue
+                seen_outer_bodies.add(norm_body)
+                outer_directives.append((full_block, norm_body))
+            if outer_blocks and not outer_directives:
+                return
             for target in (
                 (inner_dir.resolve(),)
                 if inner_dir
@@ -654,7 +662,14 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     with suppress(OSError):
                         existing_text = inner_intent.read_text(encoding="utf-8").strip()
                 if not existing_text:
-                    updated_text = outer_text + "\n"
+                    if outer_blocks:
+                        seed_parts = [
+                            *([outer_preamble] if outer_preamble else []),
+                            *(full_block for full_block, _ in outer_directives),
+                        ]
+                        updated_text = "\n\n".join(seed_parts).rstrip() + "\n"
+                    else:
+                        updated_text = outer_text + "\n"
                 else:
                     if not outer_directives:
                         continue
