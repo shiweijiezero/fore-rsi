@@ -279,12 +279,18 @@ async def resume_existing_workflow(
             cache_dir=config.cache_dir if "--cache-dir" in supplied_options else None,
         )
         record = WorkflowRunner.session_record_path(config.output_dir, name)
-        session = WorkflowRunner.read_workflow_session(session_dir)
+        try:
+            session = WorkflowRunner.read_workflow_session(session_dir)
+        except ValueError as error:
+            raise RuntimeError(str(error)) from error
         if session is None:
             raise CliUsageError(f"Session {name!r} does not exist.")
         if session["session_name"] != name:
             raise CliUsageError(f"The saved workflow record does not belong to session {name!r}.")
-        observed_state = WorkflowState(str(session.get("state", WorkflowState.UNKNOWN)))
+        try:
+            observed_state = WorkflowState(str(session.get("state", WorkflowState.UNKNOWN)))
+        except ValueError as error:
+            raise RuntimeError(str(error)) from error
         if observed_state == WorkflowState.UNKNOWN:
             raise CliUsageError(f"Session {name!r} has no known workflow state.")
 
@@ -337,16 +343,22 @@ async def resume_existing_workflow(
             await terminal.prepare()
             return True
 
-        _, workflow_spec, merged_workflow, resolved_cache = WorkflowRunner.resolve_saved_config(
-            record,
-            config.workflow,
-            supplied_options,
-            default_cache_dir=config.cache_dir if "--cache-dir" in supplied_options else None,
-        )
+        try:
+            _, workflow_spec, merged_workflow, resolved_cache = WorkflowRunner.resolve_saved_config(
+                record,
+                config.workflow,
+                supplied_options,
+                default_cache_dir=config.cache_dir if "--cache-dir" in supplied_options else None,
+            )
+        except ValueError as error:
+            raise RuntimeError(str(error)) from error
         config.workflow = merged_workflow
         config.cache_dir = resolved_cache
-        validate_workflow_spec(workflow_spec)
-        validate_saved_workflow_session(workflow_spec, session_dir)
+        try:
+            validate_workflow_spec(workflow_spec)
+            validate_saved_workflow_session(workflow_spec, session_dir)
+        except ValueError as error:
+            raise RuntimeError(str(error)) from error
         if (
             isinstance(saved_wd := session.get("working_directory"), str)
             and Path(saved_wd).is_dir()
@@ -895,7 +907,7 @@ async def _request_standby_resume(session_dir: Path) -> bool:
     ):
         if monotonic() >= deadline:
             request.unlink(missing_ok=True)
-            raise ValueError(
+            raise RuntimeError(
                 f"The standby workflow host did not resume within {STANDBY_RESUME_TIMEOUT_SECONDS:.0f}s; "
                 f"see {WorkflowRunner.host_log_path(session_dir)}."
             )

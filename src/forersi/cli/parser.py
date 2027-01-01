@@ -33,6 +33,38 @@ _LOG_LEVELS: tuple[str, ...] = (
 _LOG_FORMATS: tuple[str, ...] = ("text", "json")
 _REASONING_EFFORTS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
+_SINGLE_ARG_OPTIONS: frozenset[str] = frozenset(
+    {
+        "--session",
+        "--ssh",
+        "--output-dir",
+        "--cache-dir",
+        "--timeout",
+        "--budget",
+        "--pause-after-cost",
+        "--workflow",
+        "--task",
+        "--attach-inner",
+        "--account-concurrency-cap",
+        "--harness",
+        "--model",
+        "--effort",
+        "--max-attempts",
+        "--log-level",
+        "--log-file",
+        "--log-format",
+    }
+)
+_MULTI_ARG_OPTIONS: frozenset[str] = frozenset(
+    {
+        "--reference",
+        "--skill",
+        "--knowledge",
+        "--account-profile",
+        "--account-pool",
+    }
+)
+
 
 @dataclass(frozen=True, slots=True)
 class _CommandSpec:
@@ -122,6 +154,8 @@ _SUBCOMMAND_SPECS: tuple[_CommandSpec, ...] = (
     ),
 )
 
+_SUBCOMMANDS: frozenset[str] = frozenset(spec.name for spec in _SUBCOMMAND_SPECS)
+
 
 def parse_args(args: Sequence[str] | None = None) -> Config:
     """Parse CLI tokens via stdlib `argparse` subparsers and return a validated `Config`.
@@ -130,21 +164,69 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
     Exits with status 0 for `--help` or `--version`, and status 2 for syntax or usage errors.
     """
     raw_arguments = list(args) if args is not None else sys.argv[1:]
+    hoisted_arguments = _hoist_subcommand(raw_arguments)
     explicit_sink: set[str] = set()
-    parser, subcommand_allowed = _build_parser(explicit_sink)
-    namespace = parser.parse_args(raw_arguments)
-
-    explicit = frozenset(explicit_sink)
-    action: SessionAction | None = namespace.session_action
-    if action is not None and (disallowed := sorted(explicit - subcommand_allowed[action])):
-        usage_error(f"{action} does not accept {', '.join(disallowed)}.")
+    parser = _build_parser(explicit_sink)
+    namespace = parser.parse_args(hoisted_arguments)
 
     try:
-        config = _namespace_to_config(namespace, explicit)
+        config = _namespace_to_config(namespace, frozenset(explicit_sink))
         validate_config(config)
     except CliUsageError as error:
         usage_error(str(error))
     return config
+
+
+def _hoist_subcommand(arguments: list[str]) -> list[str]:
+    """Hoist a trailing or mid-argv subcommand ahead of option flags before `argparse` runs.
+
+    Skips tokens after `--` and leaves invocations containing `-h`/`--help` unchanged.
+    Preserves option values matching subcommand names (`--session run`, `--reference run`),
+    while hoisting a subcommand that follows a zero-arg flag (`--static-only check`),
+    a completed single-arg flag, or a multi-arg flag that already consumed at least one value
+    (`--reference s1 run`).
+    """
+    cutoff = arguments.index("--") if "--" in arguments else len(arguments)
+    prefix = arguments[:cutoff]
+    if any(token in ("-h", "--help") for token in prefix):
+        return arguments
+
+    expect_single_value = False
+    in_multi_option = False
+    multi_values_seen = 0
+    hoist_index: int | None = None
+
+    for idx, token in enumerate(prefix):
+        if expect_single_value:
+            expect_single_value = False
+            continue
+        if token.startswith("-"):
+            in_multi_option = False
+            multi_values_seen = 0
+            opt, has_eq, _ = token.partition("=")
+            if not has_eq:
+                if opt in _SINGLE_ARG_OPTIONS:
+                    expect_single_value = True
+                elif opt in _MULTI_ARG_OPTIONS:
+                    in_multi_option = True
+                    multi_values_seen = 0
+            continue
+        if in_multi_option:
+            if multi_values_seen == 0:
+                multi_values_seen = 1
+                continue
+            if token in _SUBCOMMANDS:
+                hoist_index = idx
+                break
+            multi_values_seen += 1
+            continue
+        if token in _SUBCOMMANDS:
+            hoist_index = idx
+        break
+
+    if hoist_index is None or hoist_index == 0:
+        return arguments
+    return [arguments[hoist_index], *arguments[:hoist_index], *arguments[hoist_index + 1 :]]
 
 
 def _forersi_version() -> str:
@@ -219,14 +301,12 @@ class _ExtendExplicitAction(argparse.Action):
         dest: str,
         *,
         explicit_sink: set[str],
-        accumulated: list[str],
         split_separator: str = ",",
         check_existing_path: bool = True,
         target_noun: str = "value",
         **kwargs: Any,
     ) -> None:
         self._explicit_sink = explicit_sink
-        self._accumulated = accumulated
         self._split_separator = split_separator
         self._check_existing_path = check_existing_path
         self._target_noun = target_noun
@@ -254,10 +334,11 @@ class _ExtendExplicitAction(argparse.Action):
                     parsed_items.append(cleaned)
         if not parsed_items:
             parser.error(f"{self.option_strings[0]} requires at least one {self._target_noun}.")
+        existing: list[str] = list(getattr(namespace, self.dest, None) or ())
         for item in parsed_items:
-            if item not in self._accumulated:
-                self._accumulated.append(item)
-        setattr(namespace, self.dest, list(self._accumulated))
+            if item not in existing:
+                existing.append(item)
+        setattr(namespace, self.dest, existing)
         self._explicit_sink.add(self.option_strings[0])
 
 
@@ -265,12 +346,8 @@ def _populate_parser(
     parser: argparse.ArgumentParser,
     features: frozenset[str],
     explicit_sink: set[str],
-    repeated_buffers: dict[str, list[str]],
-    *,
-    subparser: bool,
-) -> frozenset[str]:
-    """Attach all option groups enabled by `features` onto `parser` and return allowed flag names."""
-    allowed: set[str] = set()
+) -> None:
+    """Attach all option groups enabled by `features` onto `parser`."""
     check_mode = "check_only" in features
 
     def add(
@@ -281,19 +358,13 @@ def _populate_parser(
         action: type[argparse.Action] = _StoreExplicitAction,
         **kwargs: Any,
     ) -> None:
-        resolved_default = (
-            argparse.SUPPRESS
-            if subparser and flag not in ("--static-only", "--allow-risk")
-            else default
-        )
-        act = group.add_argument(
+        group.add_argument(
             flag,
             action=action,
             explicit_sink=explicit_sink,
-            default=resolved_default,
+            default=default,
             **kwargs,
         )
-        allowed.update(act.option_strings)
 
     if check_mode:
         check_group = parser.add_argument_group("check options")
@@ -423,7 +494,6 @@ def _populate_parser(
                 "--reference",
                 dest="references",
                 action=_ExtendExplicitAction,
-                accumulated=repeated_buffers["references"],
                 default=[],
                 split_separator=",",
                 check_existing_path=True,
@@ -444,7 +514,6 @@ def _populate_parser(
             "--skill",
             dest="skills",
             action=_ExtendExplicitAction,
-            accumulated=repeated_buffers["skills"],
             default=[],
             split_separator=",",
             check_existing_path=True,
@@ -457,7 +526,6 @@ def _populate_parser(
             "--knowledge",
             dest="knowledge",
             action=_ExtendExplicitAction,
-            accumulated=repeated_buffers["knowledge"],
             default=[],
             split_separator=",",
             check_existing_path=True,
@@ -471,7 +539,6 @@ def _populate_parser(
                 "--account-profile",
                 dest="account_profiles",
                 action=_ExtendExplicitAction,
-                accumulated=repeated_buffers["account_profiles"],
                 default=[],
                 split_separator=";",
                 check_existing_path=False,
@@ -484,7 +551,6 @@ def _populate_parser(
                 "--account-pool",
                 dest="account_pools",
                 action=_ExtendExplicitAction,
-                accumulated=repeated_buffers["account_pools"],
                 default=[],
                 split_separator=";",
                 check_existing_path=False,
@@ -580,21 +646,10 @@ def _populate_parser(
         metavar="FORMAT",
         help="Output format for diagnostic logs: text or json (default: text).",
     )
-    return frozenset(allowed)
 
 
-def _build_parser(
-    explicit_sink: set[str],
-) -> tuple[argparse.ArgumentParser, dict[str, frozenset[str]]]:
+def _build_parser(explicit_sink: set[str]) -> argparse.ArgumentParser:
     """Construct the top-level parser and per-subcommand parsers from `_SUBCOMMAND_SPECS`."""
-    repeated_buffers: dict[str, list[str]] = {
-        "references": [],
-        "skills": [],
-        "knowledge": [],
-        "account_profiles": [],
-        "account_pools": [],
-    }
-
     parser = argparse.ArgumentParser(
         prog="forersi",
         usage="forersi [COMMAND] [OPTIONS]",
@@ -613,9 +668,8 @@ def _build_parser(
         dest="session_action",
         metavar="{run,resume,check,list,stop,delete}",
     )
-    _populate_parser(parser, _BARE_FEATURES, explicit_sink, repeated_buffers, subparser=False)
+    _populate_parser(parser, _BARE_FEATURES, explicit_sink)
 
-    subcommand_allowed: dict[str, frozenset[str]] = {}
     for spec in _SUBCOMMAND_SPECS:
         sub = subparsers.add_parser(
             spec.name,
@@ -624,10 +678,8 @@ def _build_parser(
             description=spec.description,
             allow_abbrev=False,
         )
-        subcommand_allowed[spec.name] = _populate_parser(
-            sub, spec.features, explicit_sink, repeated_buffers, subparser=True
-        )
-    return parser, subcommand_allowed
+        _populate_parser(sub, spec.features, explicit_sink)
+    return parser
 
 
 def _namespace_to_config(
@@ -635,50 +687,54 @@ def _namespace_to_config(
     explicit_fields: frozenset[str],
 ) -> Config:
     """Convert an `argparse.Namespace` into a typed `Config` instance."""
-    max_attempts: int = namespace.max_attempts
+    max_attempts: int = getattr(namespace, "max_attempts", 3)
     if max_attempts < 1:
         raise CliUsageError("--max-attempts must be at least 1.")
-    account_concurrency_cap: int = namespace.account_concurrency_cap
+    account_concurrency_cap: int = getattr(
+        namespace,
+        "account_concurrency_cap",
+        WorkflowConfig.DEFAULT_ACCOUNT_CONCURRENCY_CAP,
+    )
     if account_concurrency_cap < 1:
         raise CliUsageError("--account-concurrency-cap must be at least 1.")
 
     workflow = WorkflowConfig(
-        workflow_name=namespace.workflow_name,
-        task=namespace.task,
-        references=tuple(namespace.references),
-        attach_inner=namespace.attach_inner,
-        skills=tuple(namespace.skills),
-        knowledge=tuple(namespace.knowledge),
-        account_profiles=tuple(namespace.account_profiles),
-        account_pools=tuple(namespace.account_pools),
+        workflow_name=getattr(namespace, "workflow_name", WorkflowConfig.DEFAULT_WORKFLOW_NAME),
+        task=getattr(namespace, "task", None),
+        references=tuple(getattr(namespace, "references", ())),
+        attach_inner=getattr(namespace, "attach_inner", None),
+        skills=tuple(getattr(namespace, "skills", ())),
+        knowledge=tuple(getattr(namespace, "knowledge", ())),
+        account_profiles=tuple(getattr(namespace, "account_profiles", ())),
+        account_pools=tuple(getattr(namespace, "account_pools", ())),
         account_concurrency_cap=account_concurrency_cap,
-        harness=namespace.harness,
-        entry_model=namespace.entry_model,
-        entry_effort=cast(ReasoningEffort | None, namespace.entry_effort),
+        harness=getattr(namespace, "harness", None),
+        entry_model=getattr(namespace, "entry_model", None),
+        entry_effort=cast(ReasoningEffort | None, getattr(namespace, "entry_effort", None)),
         max_attempts=max_attempts,
-        elastic_slots=bool(namespace.elastic_slots),
-        drain_on_budget=bool(namespace.drain_on_budget),
+        elastic_slots=bool(getattr(namespace, "elastic_slots", False)),
+        drain_on_budget=bool(getattr(namespace, "drain_on_budget", False)),
     )
     logging = LoggingConfig(
         level=cast(
             Literal["TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL"],
-            namespace.log_level,
+            getattr(namespace, "log_level", "INFO"),
         ),
-        file=namespace.log_file,
-        format=cast(Literal["text", "json"], namespace.log_format),
+        file=getattr(namespace, "log_file", None),
+        format=cast(Literal["text", "json"], getattr(namespace, "log_format", "text")),
     )
     return Config(
         session_action=cast(SessionAction | None, namespace.session_action),
-        session=namespace.session,
-        ssh=namespace.ssh,
-        output_dir=namespace.output_dir,
-        cache_dir=namespace.cache_dir,
-        detach=bool(namespace.detach),
+        session=getattr(namespace, "session", None),
+        ssh=getattr(namespace, "ssh", None),
+        output_dir=getattr(namespace, "output_dir", Path("./outputs")),
+        cache_dir=getattr(namespace, "cache_dir", Path("./cache")),
+        detach=bool(getattr(namespace, "detach", False)),
         static_only=bool(getattr(namespace, "static_only", False)),
         allow_risk=bool(getattr(namespace, "allow_risk", False)),
-        timeout=namespace.timeout,
-        budget=namespace.budget,
-        pause_after_cost=namespace.pause_after_cost,
+        timeout=getattr(namespace, "timeout", None),
+        budget=getattr(namespace, "budget", None),
+        pause_after_cost=getattr(namespace, "pause_after_cost", None),
         workflow=workflow,
         logging=logging,
         explicit_fields=explicit_fields,
