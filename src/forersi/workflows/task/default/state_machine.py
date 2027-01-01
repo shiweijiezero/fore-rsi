@@ -254,6 +254,7 @@ EXPERIMENTER_STATE_GRAPH: StateGraph[ExperimenterStep] = StateGraph(
                     ExperimenterStep.RUN_EXPERIMENT,
                 }
             ),
+            allow_multiple=True,
         ),
     ),
     reset_origins=frozenset({ExperimenterStep.AWAIT_QUEUE, ExperimenterStep.STUDY_ENVIRONMENT}),

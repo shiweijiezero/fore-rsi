@@ -238,6 +238,10 @@ class ExplorerPoolDriver:
                     continue
                 if (agent := await self._acquire_runnable_agent(slot, workspace_id)) is None:
                     continue
+                if slot.state != ExplorerStep.BLIND_CHECK and await self._rotate_slot_agent_if_needed(
+                    slot, agent
+                ):
+                    continue
                 agent.bound_slot, agent.step_next_state = slot, None
                 if slot.state == ExplorerStep.BLIND_CHECK:
                     wf.publish_agent_states()
@@ -399,6 +403,7 @@ class ExplorerPoolDriver:
                 raise _te.AgentStepSubmissionError(msg, agent=agent, step=str(slot.state))
             fault_guard.reset()
             nxt = agent.step_next_state
+            agent.step_next_state = None
             EXPLORER_STATE_GRAPH.validate_transition(slot.state, nxt, trigger=str(slot.state))
             slot.state = nxt
             if nxt in (ExplorerStep.AWAIT_EXPERIMENT, ExplorerStep.BLIND_CHECK):
@@ -1064,6 +1069,10 @@ class ExplorerPoolDriver:
                     self.run_slot_loop(s, wid)
                 )
 
+    def active_slot_tasks(self) -> tuple[asyncio.Task[None], ...]:
+        """Return currently tracked live Explorer slot tasks."""
+        return tuple(task for task in self._slot_tasks.values() if not task.done())
+
     def clear_slot_tasks(self) -> None:
         self._slot_tasks.clear()
 
@@ -1475,22 +1484,10 @@ class ExplorerPoolDriver:
             fallback = (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
             slot.preferred_settings = active[1] if active else fallback
             slot.preferred_profile = (agent.specialty, cfg.skills, cfg.knowledge)
-            pending_acct = agent.needs_boundary_seat_account_switch()
             doc = await asyncio.to_thread(
                 _br.build_default_boundary_briefing, agent, kind="boundary"
             )
-            successor = await self._handoff_slot_seat(
+            await self._handoff_slot_seat(
                 slot, agent, reason=reason, briefing=doc, planned=True
             )
-            if pending_acct:
-                from forersi.agent_runtimes.account_profiles import bind_member_session_oauth_lease
-
-                await asyncio.to_thread(
-                    bind_member_session_oauth_lease,
-                    cfg.harness,
-                    wf.session_directory,
-                    EXPLORERS_WORKGROUP_NAME,
-                    successor,
-                    default_model=cfg.model,
-                )
             return True

@@ -102,8 +102,12 @@ class SidecarKnowledgeSurveyWorkflow(
 
         if not self.checkpoint.screening_completed:
             await self._execute_screening_step(agent, target_kb_dir)
+            if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
+                return
         if await self.rotate_lead_if_needed(agent):
             agent = await self.ensure_lead_member(workspace_id)
+        if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
+            return
 
         await self.execute_knowledge_turn(
             agent,

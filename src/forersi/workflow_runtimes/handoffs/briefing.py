@@ -262,19 +262,26 @@ def observe_agent_prompt_tokens(
     clamped_tokens = max(0, current_prompt_tokens)
     name = agent.get_full_name()
     if conversation_key and conversation_key != agent.observed_conversation_key:
+        was_uninitialized = not agent.observed_conversation_key and (
+            agent.observed_compaction_events > 0
+            or agent.last_observed_prompt_tokens > 0
+            or agent.observed_call_count > 0
+        )
         agent.observed_conversation_key = conversation_key
-        if clamped_tokens > 0:
-            agent.last_observed_prompt_tokens = agent.peak_prompt_tokens = clamped_tokens
-        else:
-            agent.last_observed_prompt_tokens = agent.peak_prompt_tokens = 0
-        agent.observed_compaction_events = new_events = max(0, compaction_events or 0)
-        agent.last_reanchored_compaction_events = 0
-        agent.observed_call_count = max(0, call_count or 0)
-        if new_events > 0:
-            agent.compaction_detected_since_last_step = True
-            logger.info("Detected compaction on {} (events={}).", name, new_events)
-            return True
-        return False
+        if not was_uninitialized:
+            if clamped_tokens > 0:
+                agent.last_observed_prompt_tokens = agent.peak_prompt_tokens = clamped_tokens
+            else:
+                agent.last_observed_prompt_tokens = agent.peak_prompt_tokens = 0
+            agent.observed_compaction_events = new_events = max(0, compaction_events or 0)
+            agent.last_reanchored_compaction_events = 0
+            agent.last_inflight_reanchored_compaction_events = 0
+            agent.observed_call_count = max(0, call_count or 0)
+            if new_events > 0:
+                agent.compaction_detected_since_last_step = True
+                logger.info("Detected compaction on {} (events={}).", name, new_events)
+                return True
+            return False
 
     if call_count is not None:
         agent.observed_call_count = max(agent.observed_call_count, max(0, call_count))
@@ -345,7 +352,10 @@ async def retire_agent_onto_successor_seat(
     (`runtime/eval/workers/<logical_seat>/`), and in-flight background experiments stay bound to
     the logical seat and are never reset, killed, or orphaned during shift rotation.
     """
-    from forersi.agent_runtimes.account_profiles import release_member_session_oauth_lease
+    from forersi.agent_runtimes.account_profiles import (
+        bind_member_session_oauth_lease,
+        release_member_session_oauth_lease,
+    )
     from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
     from forersi.workflow_runtimes.handoffs.history import (
         collect_agent_active_workspace_paths,
@@ -357,6 +367,8 @@ async def retire_agent_onto_successor_seat(
     prior_short = agent.agent_name
     prior_full = agent.get_full_name()
     logical_seat_full = agent.logical_seat_full_name
+    pending_acct_switch = agent.needs_boundary_seat_account_switch()
+    agent_cfg = agent.agent_runtime.agent_config
     active_node_ids = tuple(nid for nid in agent.resolved_active_work_node_ids() if nid)
     active_workspaces = tuple(str(p) for p in collect_agent_active_workspace_paths(agent))
     worker_dir = (
@@ -383,6 +395,15 @@ async def retire_agent_onto_successor_seat(
         wg.workgroup_name,
         prior_short,
     )
+    if pending_acct_switch:
+        await asyncio.to_thread(
+            bind_member_session_oauth_lease,
+            agent_cfg.harness,
+            workflow.session_directory,
+            wg.workgroup_name,
+            successor_name,
+            default_model=agent_cfg.model,
+        )
     if (
         not workflow.owns_workgroup_member_names_externally(wg.workgroup_name)
         and successor_name not in wg.saved_member_names

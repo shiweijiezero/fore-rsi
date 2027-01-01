@@ -300,6 +300,7 @@ def create_workflow_runner(
     resume: bool = False,
     standby: bool = False,
     elastic_slots_configured: bool = False,
+    drain_on_budget_configured: bool = False,
 ) -> WorkflowRunner:
     """Resolve `config.workflow.workflow_name` and build the session's `WorkflowRunner`.
 
@@ -320,6 +321,7 @@ def create_workflow_runner(
         standby=standby,
         workflow_spec=canonical,
         elastic_slots_configured=elastic_slots_configured,
+        drain_on_budget_configured=drain_on_budget_configured,
         cli_cost_budget=config.budget,
         cli_time_budget=config.timeout,
     )

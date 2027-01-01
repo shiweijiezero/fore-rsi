@@ -362,6 +362,41 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         raise worker_err
                 if self.should_stop_execution():
                     break
+            if (
+                self.config.drain_on_budget
+                and not self.shutting_down
+                and not self.stop_requested.is_set()
+                and self.task.recorded_stop is not None
+                and self.task.recorded_stop.is_budget_limit
+            ):
+                active_workers = set(
+                    (
+                        *self.explorers.active_slot_tasks(),
+                        *self.experiments.active_worker_tasks(),
+                    )
+                )
+                if active_workers:
+                    operator_stop = asyncio.create_task(self.stop_requested.wait())
+                    try:
+                        while active_workers and not self.shutting_down and not self.stop_requested.is_set():
+                            done, _ = await asyncio.wait(
+                                {*active_workers, operator_stop},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if operator_stop in done:
+                                break
+                            for finished in done:
+                                active_workers.discard(finished)
+                                self._pool_tasks.discard(finished)
+                                if (
+                                    not finished.cancelled()
+                                    and (worker_err := finished.exception()) is not None
+                                ):
+                                    raise worker_err
+                    finally:
+                        if not operator_stop.done():
+                            operator_stop.cancel()
+                            await asyncio.gather(operator_stop, return_exceptions=True)
         finally:
             self._active_pool_workspace_id = None
             active_exc = sys.exc_info()[1]

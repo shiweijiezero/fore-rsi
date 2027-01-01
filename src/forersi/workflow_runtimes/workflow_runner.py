@@ -98,6 +98,7 @@ class WorkflowRunner:
         parent_node_id: str | None = None,
         override_references: bool = False,
         elastic_slots_configured: bool = False,
+        drain_on_budget_configured: bool = False,
         cli_cost_budget: float | None = None,
         cli_time_budget: float | None = None,
     ) -> None:
@@ -148,6 +149,8 @@ class WorkflowRunner:
             record = json.loads(self.record_path.read_text(encoding="utf-8"))
             if not elastic_slots_configured and isinstance(record.get("elastic_slots"), bool):
                 workflow_config.elastic_slots = bool(record["elastic_slots"])
+            if not drain_on_budget_configured and isinstance(record.get("drain_on_budget"), bool):
+                workflow_config.drain_on_budget = bool(record["drain_on_budget"])
             if override_references and workflow_config.references:
                 self.reference_sessions = self.resolve_reference_sessions(
                     workflow_config.references,
@@ -1360,6 +1363,19 @@ class WorkflowRunner:
                     )
                 )
             ),
+            drain_on_budget=(
+                overrides.drain_on_budget
+                if (
+                    "--drain-on-budget" in supplied_options
+                    or "--no-drain-on-budget" in supplied_options
+                )
+                else bool(
+                    record.get(
+                        "drain_on_budget",
+                        overrides.drain_on_budget,
+                    )
+                )
+            ),
         )
         return state, workflow_spec, merged, resolved_cache
 
@@ -2048,6 +2064,7 @@ class WorkflowRunner:
                 "max_attempts": workflow_config.max_attempts,
                 "account_concurrency_cap": workflow_config.account_concurrency_cap,
                 "elastic_slots": workflow_config.elastic_slots,
+                "drain_on_budget": workflow_config.drain_on_budget,
                 "supports_progress_charts": self.workflow.has_progress_charts(),
                 "task": str(workflow_config.task) if workflow_config.task is not None else None,
                 "session_uuid": self.workflow.session_uuid,

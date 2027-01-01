@@ -245,6 +245,7 @@ class BaseAgent:
     turn_soft_wrapup_ratio: ClassVar[float | None] = None
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
+    POST_EXIT_SETTLE_GRACE_SECONDS: ClassVar[float] = 90.0
     INFLIGHT_USAGE_REFRESH_SECONDS: ClassVar[float] = 8.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
     CONTEXT_OVERFLOW_RECOVERY_LIMIT: ClassVar[int] = 2
@@ -284,6 +285,7 @@ class BaseAgent:
         self.peak_prompt_tokens: int = 0
         self.observed_compaction_events: int = 0
         self.last_reanchored_compaction_events: int = 0
+        self.last_inflight_reanchored_compaction_events: int = 0
         self.observed_call_count: int = 0
         self.dispatched_step_turns: int = 0
         self.observed_conversation_key: str = ""
@@ -752,6 +754,7 @@ class BaseAgent:
         reanchor_triggered: bool,
         intent_context_block: str,
         is_fresh_turn1: bool = False,
+        omit_compaction_note: bool = False,
     ) -> str:
         """Assemble `message` with on-disk anchor context; same-window compaction notes append at tail."""
         composed = message
@@ -785,7 +788,7 @@ class BaseAgent:
                     compaction_events=self.observed_compaction_events,
                     compaction_reanchor_due=bool(reanchor_triggered),
                 )
-        if not pending_handoff and reanchor_triggered:
+        if not pending_handoff and reanchor_triggered and not omit_compaction_note:
             inlined_full_register = (
                 inlined_full_register
                 or SEAT_SCRATCHPAD_HEADING in composed
@@ -812,7 +815,12 @@ class BaseAgent:
             max_messages=self.MAX_INBOX_MESSAGES,
         )
 
-    def require_tool_submission(self, tool_name: str, *, allow_multiple: bool = False) -> None:
+    def require_tool_submission(
+        self,
+        tool_name: str,
+        *,
+        allow_multiple: bool | None = None,
+    ) -> None:
         """Guard a role MCP tool so it succeeds only during the step that requested it."""
         from mcp.server.mcpserver.exceptions import ToolError
 
@@ -829,7 +837,10 @@ class BaseAgent:
                 f"The current step `{calls.expected.step}` is not requesting `{tool_name}`. "
                 f"Expected tool(s): {expected_tools}."
             )
-        if not allow_multiple and (
+        effective_allow_multiple = (
+            calls.expected.allow_multiple if allow_multiple is None else allow_multiple
+        )
+        if not effective_allow_multiple and (
             tool_name in calls.successful_tools
             or calls.is_step_complete()
             or tool_name in calls.in_flight_exit_tools
@@ -1165,7 +1176,7 @@ class BaseAgent:
             and calls.outcome is None
             and calls.expected is expected
             and (
-                calls.is_step_complete()
+                (not calls.expected.allow_multiple and calls.is_step_complete())
                 or (state.is_step_complete is not None and state.is_step_complete())
             )
         ):
@@ -1541,6 +1552,7 @@ class BaseAgent:
         previous_system_prompt_delta = self._pending_system_prompt_delta
         pending: list[InboxMessage] = []
         reanchor_triggered = False
+        already_steered_inflight_compaction = False
         is_fresh_turn1 = False
         pending_handoff: str | None = None
         intent_context_block = ""
@@ -1661,6 +1673,12 @@ class BaseAgent:
                     self.consume_compaction_notice()
                     or self.observed_compaction_events > self.last_reanchored_compaction_events
                 )
+                already_steered_inflight_compaction = (
+                    reanchor_triggered
+                    and self.observed_compaction_events > 0
+                    and self.last_inflight_reanchored_compaction_events
+                    >= self.observed_compaction_events
+                )
                 self.last_reanchored_compaction_events = self.observed_compaction_events
                 intent_session_dir = self.resolve_operator_intent_session_dir()
                 intent_path, current_digest, _, full_intent_text = await asyncio.to_thread(
@@ -1754,6 +1772,9 @@ class BaseAgent:
                 reanchor_triggered=reanchor_triggered,
                 intent_context_block=intent_context_block,
                 is_fresh_turn1=(is_fresh_turn1 and self.role_name != "Checker"),
+                omit_compaction_note=(
+                    mode == "queue" and already_steered_inflight_compaction
+                ),
             )
             if queued_prompt_delta:
                 composed = f"{composed.rstrip()}\n\n{queued_prompt_delta.strip()}"
@@ -1779,7 +1800,12 @@ class BaseAgent:
                     attribution_sender,
                     step_text=message,
                 )
-            await self.agent_runtime.send_message(composed, mode=mode, sender=resolved_sender)
+            await self.agent_runtime.send_message(
+                composed,
+                mode=mode,
+                sender=resolved_sender,
+                preempt_background_wait=False,
+            )
         except BaseException:
             # Restore step tracking, compaction re-anchor flag, prompt delta, unsent inbox, and held turn permit.
             self.step_tool_calls = previous_step_tool_calls
@@ -1903,6 +1929,7 @@ class BaseAgent:
                     cleaned_wrapup,
                     mode="steer",
                     sender="workflow",
+                    preempt_background_wait=False,
                 )
             except TURN_RUNTIME_EXCEPTIONS as error:
                 logger.warning(
@@ -1946,11 +1973,17 @@ class BaseAgent:
                 try:
                     async with asyncio.timeout(effective_timeout) as turn_deadline:
 
-                        async def _disarm_timeout_on_step_complete() -> None:
+                        async def _bound_timeout_on_step_complete() -> None:
                             await self.agent_runtime.step_completed_event.wait()
-                            turn_deadline.reschedule(None)
+                            post_exit_deadline = (
+                                asyncio.get_running_loop().time()
+                                + self.POST_EXIT_SETTLE_GRACE_SECONDS
+                            )
+                            current_when = turn_deadline.when()
+                            if current_when is None or post_exit_deadline < current_when:
+                                turn_deadline.reschedule(post_exit_deadline)
 
-                        disarm_task = asyncio.create_task(_disarm_timeout_on_step_complete())
+                        disarm_task = asyncio.create_task(_bound_timeout_on_step_complete())
                         try:
                             await self.agent_runtime.wait_for_settle()
                         finally:
@@ -2078,7 +2111,10 @@ class BaseAgent:
         """Refresh incremental token/USD billing, mid-turn compaction re-anchors, and 55% wrap-up steers."""
         last_activity = 0.0
         last_mtime = 0.0
-        last_inflight_compaction_count = self.last_reanchored_compaction_events
+        last_inflight_compaction_count = max(
+            self.last_reanchored_compaction_events,
+            self.last_inflight_reanchored_compaction_events,
+        )
         watermark_wrapup_steered = False
         while not self.base_workflow.shutting_down:
             await asyncio.sleep(self.INFLIGHT_USAGE_REFRESH_SECONDS)
@@ -2123,6 +2159,10 @@ class BaseAgent:
                                 reanchor_notice,
                                 mode="steer",
                                 sender="workflow",
+                                preempt_background_wait=False,
+                            )
+                            self.last_inflight_reanchored_compaction_events = (
+                                self.observed_compaction_events
                             )
             if (
                 not watermark_wrapup_steered
@@ -2158,6 +2198,7 @@ class BaseAgent:
                             wrapup_msg,
                             mode="steer",
                             sender="workflow",
+                            preempt_background_wait=False,
                         )
 
     # ------------------------------------------------------------------
@@ -2170,6 +2211,7 @@ class BaseAgent:
         *,
         sender: "BaseAgent | str | None" = None,
         queue_if_idle: bool = True,
+        preempt_background_wait: bool = True,
     ) -> bool:
         """Interrupt an active healthy turn out-of-band to inject an urgent factual update.
 
@@ -2216,7 +2258,11 @@ class BaseAgent:
             steered = False
             steer_error: BaseException | None = None
             try:
-                steered = await self.agent_runtime.preempt_and_steer(notice, sender=sender_label)
+                steered = await self.agent_runtime.preempt_and_steer(
+                    notice,
+                    sender=sender_label,
+                    preempt_background_wait=preempt_background_wait,
+                )
             except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
                 steer_error = error
             with suppress(OSError, ValueError, sqlite3.Error):
@@ -3103,7 +3149,16 @@ class BaseAgent:
         workflow = self.base_workflow
         template_dir = self.system_template_dir or self.role_name.lower()
         base_ctx: dict[str, Any] = {"role_name": self.role_name}
-        role_ctx: dict[str, Any] = dict(base_ctx)
+        role_ctx: dict[str, Any] = {
+            **base_ctx,
+            "mounted_skills": (),
+            "mounted_knowledge": (),
+            "mounted_knowledge_slices": (),
+        }
+        desired_skill_dirs = self.mounted_skill_directories()
+        if self.agent_runtime.skill_directories != desired_skill_dirs:
+            self.agent_runtime.skill_directories = desired_skill_dirs
+            self.agent_runtime.refresh_agent_config()
         if self.role_name != "Checker":
             role_ctx["member_specialty"] = self.specialty
             if self.mounts_session_skills:
@@ -3115,6 +3170,8 @@ class BaseAgent:
                 )
                 if kb_store is not None:
                     role_ctx.update(self.seat_prompt_knowledge_context(kb_store))
+                else:
+                    role_ctx["mounted_knowledge"] = self.mounted_knowledge()
         role_ctx.update(self.extra_system_prompt_context())
         self.update_system_prompt(
             merge_prompts(
@@ -3567,6 +3624,7 @@ class BaseAgent:
         self.peak_prompt_tokens = 0
         self.observed_compaction_events = 0
         self.last_reanchored_compaction_events = 0
+        self.last_inflight_reanchored_compaction_events = 0
         self.observed_call_count = 0
         self.dispatched_step_turns = 0
         self.observed_conversation_key = ""
@@ -4135,7 +4193,10 @@ class BaseAgent:
                     and step_tool_calls.outcome is None
                 ):
                     step_tool_calls.successful_tools.add(tool.__name__)
-                    if step_tool_calls.is_step_complete():
+                    if (
+                        step_tool_calls.is_step_complete()
+                        and not step_tool_calls.expected.allow_multiple
+                    ):
                         self.agent_runtime.notify_step_completed()
                     logger.info(
                         "{agent} submitted tool {tool} (step={step}, attempt={attempt})",
@@ -4157,6 +4218,23 @@ class BaseAgent:
                 log_directory=self.agent_runtime.tool_output_spill_directory(),
                 tool_name=tool.__name__,
             )
+            if (
+                is_exit_tool
+                and step_tool_calls is not None
+                and not step_tool_calls.expected.allow_multiple
+                and step_tool_calls.is_step_complete()
+                and allows_notice_injection
+                and isinstance(folded_result, dict)
+                and "step_exit_notice" not in folded_result
+            ):
+                folded_result = {
+                    **folded_result,
+                    "step_exit_notice": (
+                        f"Step `{step_tool_calls.expected.step}` has committed cleanly. "
+                        "End this turn immediately without further edits or commands; the next "
+                        "step prompt will arrive right away."
+                    ),
+                }
             if (
                 self.agent_runtime.operator_chat_owned
                 and isinstance(folded_result, dict)
@@ -4257,7 +4335,7 @@ def _fold_mcp_result_recursive(
         if depth > 6:
             return value
         if isinstance(value, str):
-            if len(value) > nested_max_inline_bytes // 2:
+            if len(value.encode("utf-8", errors="replace")) > nested_max_inline_bytes // 2:
                 return fold_oversized_text(
                     value,
                     log_directory=log_directory,

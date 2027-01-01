@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import replace
@@ -184,12 +185,17 @@ def resolve_pi_model_label(provider: object, model_id: object) -> str | None:
 
 
 def extract_pi_provider_cost(usage: Mapping[str, object]) -> float | None:
-    """Extract positive provider-reported USD cost from a Pi `usage` object when present."""
+    """Extract strictly positive provider-reported USD cost from a Pi `usage` object when present."""
     cost_obj = usage.get("cost")
-    if isinstance(cost_obj, dict) and isinstance(cost_obj.get("total"), int | float):
-        raw_total = float(cost_obj["total"])
-        if raw_total > 0.0 or bool(cost_obj.get("totalFromProvider")):
-            return raw_total
+    if isinstance(cost_obj, dict):
+        raw_val = cost_obj.get("total")
+        if (
+            not isinstance(raw_val, bool)
+            and isinstance(raw_val, int | float)
+            and math.isfinite(raw_val)
+            and float(raw_val) > 0.0
+        ):
+            return float(raw_val)
     return None
 
 

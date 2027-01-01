@@ -404,7 +404,7 @@ While attached to a workspace, the left sidebar footer provides session lifecycl
 
 Pausing via `[|| Pause]` (or on a budget or quota limit) halts new LLM turns without running `runtime/eval/workers/<seat>/cleanup.sh` against healthy background benchmarks; on resume, `Experimenter` inspects live PIDs and `artifacts/` directly. Running `forersi stop`, `forersi delete`, double `Ctrl+C`, or `[■ Terminate]` stops local and remote experiment processes immediately so accelerators never leak.
 
-When a session pauses on its active runtime, USD (default `$80`), or token cap, reopen `forersi --session nightly-run` and click a `+Resume` button in the top bar (or press `b` to edit limits). You can also pass `--budget`, `--timeout`, or operator-only `--pause-after-cost` to `forersi resume`, or ask the Coordinator in chat.
+When a session pauses on its active runtime, USD (default `$80`), or token cap, reopen `forersi --session nightly-run` and click a `+Resume` button in the top bar (or press `b` to edit limits). You can also pass `--budget`, `--timeout`, `--drain-on-budget` (opt-in graceful drain of active turns on budget cap, off by default), or operator-only `--pause-after-cost` to `forersi resume`, or ask the Coordinator in chat.
 
 When a backend hits a quota cap or expired OAuth grant, ForeRSI shifts only the affected seat onto the next healthy profile in the pool before trying fallback models. If no healthy profile or fallback remains, the session pauses in place while keeping member names, conversation history, and active leases intact so resuming continues in the same slots.
 

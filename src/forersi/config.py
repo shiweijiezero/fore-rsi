@@ -137,6 +137,8 @@ class WorkflowConfig:
     max_attempts: Annotated[int, arg(prefix_name=False)] = 3
     # Allow opening up to 2x role slots while earlier members passively await queued or running downstream work.
     elastic_slots: Annotated[bool, arg(prefix_name=False)] = False
+    # Allow active in-flight worker turns to finish gracefully when a time, token, or USD budget cap is reached instead of pausing immediately.
+    drain_on_budget: Annotated[bool, arg(prefix_name=False)] = False
 
     def __post_init__(self) -> None:
         """Validate positive retry threshold and normalize comma-separated `--reference` names."""

@@ -117,6 +117,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--effort LEVEL` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色或 `check` 只读走查的推理强度档位（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；`agy` 默认 `high`，其余后端默认 `medium`） |
 | `--max-attempts INT` | `3` | 启动 / 恢复 | 必选工具调用、方向提案、代码审查或结束核验的最大重试次数（至少为 `1`） |
 | `--elastic-slots` | `False` | 启动 / 恢复 | 允许角色在前序成员等待下游实验或审查时，按需弹性扩展至最高 2 倍并发槽位 |
+| `--drain-on-budget` | `False` | 启动 / 恢复 | 触达时长、Token 或美元预算上限时，等待当前在途工作回合自然收尾后再暂停，而非立即中断 |
 
 每条 `--account-profile` 或 `--account-pool` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/account_profiles.json`，不改写宿主机全局 `active.json`。命名有序账号池（`--account-pool agy:primary --account-pool agy:backup`）、显式账号顺序列表（`codex:default,acct-99a1b2c3`）、单席位固定绑定（`<seat>=<profile>` 与全局账号池完全正交，不会清空 `--account-pool`，其余席位继续按池顺序调度）、`<seat>=all` 解除单席位绑定以及 `agy:all` 显式启用全部已保存账号（不回退到 `default_pool`）可自由组合：
 

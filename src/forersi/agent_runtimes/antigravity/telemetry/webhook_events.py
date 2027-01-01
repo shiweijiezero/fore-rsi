@@ -224,6 +224,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                     return JSONResponse({"injectSteps": injected})
                 return JSONResponse({})
             runtime.active_turn = True
+            runtime.tui_preempt_cancelled = False
             runtime.pre_invocation_seen = True
             runtime.awaiting_background_tasks = False
             runtime.background_wait_deadline = None
@@ -378,6 +379,8 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
             runtime.pre_invocation_seen = False
             runtime.idle_since = None
             runtime.error_since = None
+            if reason == "USER_CANCELED" and runtime.tui_preempt_cancelled:
+                runtime.tui_preempt_cancelled = False
             if accepted:
                 runtime.acknowledge_turn_start()
             else:

@@ -600,6 +600,7 @@ async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequenc
     setup_logging(config.logging, interactive_log=WorkflowRunner.host_log_path(session_dir))
     supplied = supplied_option_names(arguments)
     explicit_elastic_slots = bool({"--elastic-slots", "--no-elastic-slots"} & supplied)
+    explicit_drain_on_budget = bool({"--drain-on-budget", "--no-drain-on-budget"} & supplied)
     resume = mode in ("resume", "standby")
     if mode == "resume":
         from forersi.workflow_runtimes.monitoring.budget_pacing import (
@@ -640,6 +641,7 @@ async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequenc
                 resume=current_resume,
                 standby=current_standby,
                 elastic_slots_configured=explicit_elastic_slots,
+                drain_on_budget_configured=explicit_drain_on_budget,
             )
             outcome = await runner.run(workspace_id)
             if (
@@ -660,7 +662,7 @@ async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequenc
             ):
                 break
             current_resume = current_standby = True
-            explicit_elastic_slots = False
+            explicit_elastic_slots = explicit_drain_on_budget = False
     except asyncio.CancelledError:
         raise
     except BaseException:
@@ -933,6 +935,7 @@ def _deserialize_host_config(payload: str) -> Config:
             entry_effort=wf.get("entry_effort"),
             max_attempts=int(wf["max_attempts"]),
             elastic_slots=bool(wf.get("elastic_slots", False)),
+            drain_on_budget=bool(wf.get("drain_on_budget", False)),
         ),
         logging=LoggingConfig(
             level=lg["level"],

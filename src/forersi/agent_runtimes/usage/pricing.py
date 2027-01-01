@@ -70,7 +70,7 @@ class PricingTier:
     input_tokens_above: int
     input: float
     output: float
-    cache_read: float = 0.0
+    cache_read: float | None = None
     cache_write: float = 0.0
 
 
@@ -80,11 +80,11 @@ class ModelPricing:
 
     input: float
     output: float
-    cache_read: float = 0.0
+    cache_read: float | None = None
     cache_write: float = 0.0
     tiers: tuple[PricingTier, ...] = ()
 
-    def rate_for_input(self, total_input_tokens: int) -> tuple[float, float, float, float]:
+    def rate_for_input(self, total_input_tokens: int) -> tuple[float, float, float | None, float]:
         """Return `(input, output, cache_read, cache_write)` per-1M USD rates for `total_input_tokens`."""
         selected: ModelPricing | PricingTier = self
         highest_threshold = -1
@@ -118,7 +118,7 @@ def estimate_call_cost(
         provider_cost_usd is not None
         and not isinstance(provider_cost_usd, bool)
         and math.isfinite(provider_cost_usd)
-        and provider_cost_usd >= 0.0
+        and provider_cost_usd > 0.0
     ):
         return (float(provider_cost_usd), True)
     total_input = input_tokens + cache_read_tokens + cache_write_tokens
@@ -128,10 +128,11 @@ def estimate_call_cost(
     if pricing is None:
         return (0.0, False)
     in_rate, out_rate, cr_rate, cw_rate = pricing.rate_for_input(total_input)
+    effective_cr = cr_rate if cr_rate is not None else in_rate
     effective_cw = cw_rate if cw_rate > 0.0 else in_rate
     cost = (
         input_tokens * in_rate
-        + cache_read_tokens * cr_rate
+        + cache_read_tokens * effective_cr
         + cache_write_tokens * effective_cw
         + output_tokens * out_rate
     ) / 1_000_000.0
@@ -174,7 +175,11 @@ def resolve_model_pricing(
 
 def format_model_rate(pricing: ModelPricing) -> str:
     """Format per-1M-token USD rates compactly (`$3/$0.15/$15`, appending `↑` when tiered)."""
-    cache_str = f"${pricing.cache_read:g}" if pricing.cache_read > 0 else "—"
+    cache_str = (
+        f"${pricing.cache_read:g}"
+        if pricing.cache_read is not None and pricing.cache_read > 0
+        else "—"
+    )
     tier_mark = "↑" if pricing.tiers else ""
     return f"${pricing.input:g}/{cache_str}/${pricing.output:g}{tier_mark}"
 
@@ -334,18 +339,20 @@ def _optional_non_negative_float(
     mapping: Mapping[str, object],
     primary_key: str,
     fallback_key: str,
-) -> tuple[float, bool]:
+    *,
+    default: float | None = 0.0,
+) -> tuple[float | None, bool]:
     """Read an optional non-negative finite float from `mapping`, returning `(value, is_valid)`."""
     if primary_key in mapping:
         raw = mapping[primary_key]
     elif fallback_key in mapping:
         raw = mapping[fallback_key]
     else:
-        return (0.0, True)
+        return (default, True)
     if raw is None:
-        return (0.0, True)
+        return (default, True)
     parsed = _non_negative_finite_float(raw)
-    return (parsed, True) if parsed is not None else (0.0, False)
+    return (parsed, True) if parsed is not None else (default, False)
 
 
 def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
@@ -354,10 +361,15 @@ def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
     out_val = _non_negative_finite_float(entry.get("output"))
     if inp_val is None or out_val is None:
         return None
-    cache_read, cr_ok = _optional_non_negative_float(entry, "cache_read", "cacheRead")
-    cache_write, cw_ok = _optional_non_negative_float(entry, "cache_write", "cacheWrite")
+    cache_read, cr_ok = _optional_non_negative_float(
+        entry, "cache_read", "cacheRead", default=None
+    )
+    cache_write_opt, cw_ok = _optional_non_negative_float(
+        entry, "cache_write", "cacheWrite", default=0.0
+    )
     if not cr_ok or not cw_ok:
         return None
+    cache_write = cache_write_opt if cache_write_opt is not None else 0.0
     tiers: list[PricingTier] = []
     if isinstance(raw_tiers := entry.get("tiers"), list):
         for item in raw_tiers:
@@ -366,8 +378,12 @@ def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
             above = int_field(item, "input_tokens_above", int_field(item, "inputTokensAbove", -1))
             tier_in = _non_negative_finite_float(item.get("input"))
             tier_out = _non_negative_finite_float(item.get("output"))
-            tier_cr, tier_cr_ok = _optional_non_negative_float(item, "cache_read", "cacheRead")
-            tier_cw, tier_cw_ok = _optional_non_negative_float(item, "cache_write", "cacheWrite")
+            tier_cr, tier_cr_ok = _optional_non_negative_float(
+                item, "cache_read", "cacheRead", default=None
+            )
+            tier_cw_opt, tier_cw_ok = _optional_non_negative_float(
+                item, "cache_write", "cacheWrite", default=0.0
+            )
             if (
                 above >= 0
                 and tier_in is not None
@@ -381,7 +397,7 @@ def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
                         input=tier_in,
                         output=tier_out,
                         cache_read=tier_cr,
-                        cache_write=tier_cw,
+                        cache_write=tier_cw_opt if tier_cw_opt is not None else 0.0,
                     )
                 )
     return ModelPricing(
@@ -398,7 +414,8 @@ def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
 # ------------------------------------------------------------------
 
 # Ordered most-specific prefix first within each vendor family.
-# Arguments: `ModelPricing(input, output, cache_read=0.0, cache_write=0.0, tiers=())`.
+# Arguments: `ModelPricing(input, output, cache_read=None, cache_write=0.0, tiers=())`.
+# When `cache_read` is `None`, any reported `cache_read_tokens` bill at `input` rather than `$0.00`.
 MODEL_PRICING: tuple[tuple[str, ModelPricing], ...] = (
     # OpenAI
     (
@@ -546,45 +563,45 @@ MODEL_PRICING: tuple[tuple[str, ModelPricing], ...] = (
     ("grok-4", ModelPricing(3.0, 15.0, 0.75)),
     ("grok-3", ModelPricing(3.0, 15.0, 0.75)),
     # DeepSeek
-    ("deepseek-v4.1-flash", ModelPricing(0.3, 1.2)),
-    ("deepseek-v4-flash", ModelPricing(0.14, 0.28)),
-    ("deepseek-v4-pro-0813", ModelPricing(1.32, 3.96)),
+    ("deepseek-v4.1-flash", ModelPricing(0.3, 1.2, 0.03)),
+    ("deepseek-v4-flash", ModelPricing(0.14, 0.28, 0.014)),
+    ("deepseek-v4-pro-0813", ModelPricing(1.32, 3.96, 0.132)),
     ("deepseek-v4-pro", ModelPricing(0.435, 0.87, 0.003625)),
     ("deepseek-v3.2", ModelPricing(0.28, 0.4, 0.028)),
     ("deepseek-v3.1", ModelPricing(0.27, 1.0, 0.07)),
     ("deepseek-v3", ModelPricing(0.27, 1.1, 0.07)),
-    ("deepseek-r1-0528", ModelPricing(3.0, 5.0)),
+    ("deepseek-r1-0528", ModelPricing(3.0, 5.0, 0.75)),
     ("deepseek-r1", ModelPricing(0.55, 2.19, 0.14)),
     ("deepseek-chat", ModelPricing(0.27, 1.1, 0.07)),
     ("deepseek-reasoner", ModelPricing(0.55, 2.19, 0.14)),
     # Alibaba Qwen
-    ("qwen3.8-2.4t", ModelPricing(2.5, 6.25)),
-    ("qwen3.8-27b", ModelPricing(0.4, 3.0)),
-    ("qwen3.8", ModelPricing(2.5, 6.25)),
-    ("qwen3.6-35b", ModelPricing(0.15, 0.95)),
-    ("qwen3.6-27b", ModelPricing(0.47, 3.19)),
-    ("qwen3.6", ModelPricing(0.47, 3.19)),
-    ("qwen3.5-397b", ModelPricing(0.6, 3.6)),
-    ("qwen3.5-122b", ModelPricing(0.4, 3.2)),
-    ("qwen3.5-35b", ModelPricing(0.25, 2.0)),
-    ("qwen3.5-27b", ModelPricing(0.3, 2.4)),
-    ("qwen3.5-9b", ModelPricing(0.17, 0.25)),
-    ("qwen3-coder-480b", ModelPricing(2.0, 2.0)),
-    ("qwen3-coder-next", ModelPricing(0.2, 1.5)),
-    ("qwen3-coder-30b", ModelPricing(0.07, 0.26)),
-    ("qwen3-coder", ModelPricing(0.2, 1.5)),
-    ("qwen3-next", ModelPricing(0.25, 1.0)),
-    ("qwen3-vl-235b-a22b-thinking", ModelPricing(0.98, 3.95)),
-    ("qwen3-vl-235b", ModelPricing(0.3, 1.5)),
-    ("qwen3-vl-30b", ModelPricing(0.2, 0.7)),
-    ("qwen3-235b-a22b-instruct", ModelPricing(0.855, 2.565)),
-    ("qwen3-235b-a22b-thinking", ModelPricing(0.3, 3.0)),
-    ("qwen3-235b", ModelPricing(0.2, 0.8)),
-    ("qwen3-32b", ModelPricing(0.29, 0.59)),
-    ("qwen3-30b-a3b-instruct", ModelPricing(0.09, 0.3)),
-    ("qwen3-30b", ModelPricing(0.12, 0.5)),
-    ("qwen3-8b", ModelPricing(0.07, 0.18)),
-    ("qwen2.5-coder-32b", ModelPricing(0.06, 0.2)),
+    ("qwen3.8-2.4t", ModelPricing(2.5, 6.25, 0.25)),
+    ("qwen3.8-27b", ModelPricing(0.4, 3.0, 0.04)),
+    ("qwen3.8", ModelPricing(2.5, 6.25, 0.25)),
+    ("qwen3.6-35b", ModelPricing(0.15, 0.95, 0.015)),
+    ("qwen3.6-27b", ModelPricing(0.47, 3.19, 0.047)),
+    ("qwen3.6", ModelPricing(0.47, 3.19, 0.047)),
+    ("qwen3.5-397b", ModelPricing(0.6, 3.6, 0.06)),
+    ("qwen3.5-122b", ModelPricing(0.4, 3.2, 0.04)),
+    ("qwen3.5-35b", ModelPricing(0.25, 2.0, 0.025)),
+    ("qwen3.5-27b", ModelPricing(0.3, 2.4, 0.03)),
+    ("qwen3.5-9b", ModelPricing(0.17, 0.25, 0.017)),
+    ("qwen3-coder-480b", ModelPricing(2.0, 2.0, 0.2)),
+    ("qwen3-coder-next", ModelPricing(0.2, 1.5, 0.02)),
+    ("qwen3-coder-30b", ModelPricing(0.07, 0.26, 0.007)),
+    ("qwen3-coder", ModelPricing(0.2, 1.5, 0.02)),
+    ("qwen3-next", ModelPricing(0.25, 1.0, 0.025)),
+    ("qwen3-vl-235b-a22b-thinking", ModelPricing(0.98, 3.95, 0.098)),
+    ("qwen3-vl-235b", ModelPricing(0.3, 1.5, 0.03)),
+    ("qwen3-vl-30b", ModelPricing(0.2, 0.7, 0.02)),
+    ("qwen3-235b-a22b-instruct", ModelPricing(0.855, 2.565, 0.0855)),
+    ("qwen3-235b-a22b-thinking", ModelPricing(0.3, 3.0, 0.03)),
+    ("qwen3-235b", ModelPricing(0.2, 0.8, 0.02)),
+    ("qwen3-32b", ModelPricing(0.29, 0.59, 0.029)),
+    ("qwen3-30b-a3b-instruct", ModelPricing(0.09, 0.3, 0.009)),
+    ("qwen3-30b", ModelPricing(0.12, 0.5, 0.012)),
+    ("qwen3-8b", ModelPricing(0.07, 0.18, 0.007)),
+    ("qwen2.5-coder-32b", ModelPricing(0.06, 0.2, 0.006)),
     # Moonshot Kimi
     ("kimi-k3.1-pro-highspeed", ModelPricing(4.0, 20.0, 0.2)),
     ("kimi-k3.1-pro", ModelPricing(2.0, 10.0, 0.2)),
@@ -594,10 +611,10 @@ MODEL_PRICING: tuple[tuple[str, ModelPricing], ...] = (
     ("k3", ModelPricing(3.0, 15.0, 0.3)),
     ("kimi-for-coding-highspeed", ModelPricing(1.9, 8.0, 0.38)),
     ("kimi-for-coding", ModelPricing(0.95, 4.0, 0.19)),
-    ("kimi-k2.7", ModelPricing(0.95, 4.0)),
+    ("kimi-k2.7", ModelPricing(0.95, 4.0, 0.19)),
     ("kimi-k2.6", ModelPricing(0.95, 4.0, 0.16)),
     ("kimi-k2.5", ModelPricing(0.6, 3.0, 0.1)),
-    ("kimi-k2-instruct", ModelPricing(1.0, 3.0)),
+    ("kimi-k2-instruct", ModelPricing(1.0, 3.0, 0.15)),
     ("kimi-k2", ModelPricing(0.6, 2.5, 0.15)),
     # Z.ai GLM
     ("glm-5.3-flash", ModelPricing(0.15, 0.5, 0.03)),
@@ -607,19 +624,19 @@ MODEL_PRICING: tuple[tuple[str, ModelPricing], ...] = (
     ("glm-5-turbo", ModelPricing(1.2, 4.0, 0.24)),
     ("glm-5", ModelPricing(1.0, 3.2, 0.2)),
     ("glm-4.7", ModelPricing(0.6, 2.2, 0.11)),
-    ("glm-4.6v", ModelPricing(0.3, 0.9)),
-    ("glm-4.6", ModelPricing(0.55, 2.2)),
-    ("glm-4.5-air", ModelPricing(0.13, 0.85)),
-    ("glm-4.5v", ModelPricing(0.6, 1.8)),
-    ("glm-4.5", ModelPricing(0.6, 2.2)),
+    ("glm-4.6v", ModelPricing(0.3, 0.9, 0.06)),
+    ("glm-4.6", ModelPricing(0.55, 2.2, 0.11)),
+    ("glm-4.5-air", ModelPricing(0.13, 0.85, 0.026)),
+    ("glm-4.5v", ModelPricing(0.6, 1.8, 0.11)),
+    ("glm-4.5", ModelPricing(0.6, 2.2, 0.11)),
     # MiniMax
     ("minimax-m3.1-flash", ModelPricing(0.15, 0.6, 0.015)),
     ("minimax-m3", ModelPricing(0.3, 1.2, 0.06, tiers=(PricingTier(512_000, 0.6, 2.4, 0.12),))),
     ("minimax-m2.7-highspeed", ModelPricing(0.6, 2.4, 0.06, 0.375)),
     ("minimax-m2.7", ModelPricing(0.3, 1.2, 0.06, 0.375)),
     ("minimax-m2.5", ModelPricing(0.3, 1.2, 0.03)),
-    ("minimax-m2", ModelPricing(0.3, 1.2)),
-    ("minimax-m1", ModelPricing(0.55, 2.2)),
+    ("minimax-m2", ModelPricing(0.3, 1.2, 0.03)),
+    ("minimax-m1", ModelPricing(0.55, 2.2, 0.055)),
     # Meta Llama
     ("llama-3.3-70b", ModelPricing(0.59, 0.79)),
     ("llama-3.2-3b", ModelPricing(0.0509, 0.335)),

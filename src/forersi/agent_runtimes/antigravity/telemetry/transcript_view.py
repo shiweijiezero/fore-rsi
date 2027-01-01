@@ -17,6 +17,7 @@ from forersi.agent_runtimes.antigravity.acp import (
 from forersi.agent_runtimes.antigravity.telemetry.usage import find_agy_transcript
 from forersi.agent_runtimes.usage.saved_transcript import (
     clip_fold_tool_output,
+    coalesce_streaming_message_entries,
     encode_dormant_fold_marker,
     format_cached_transcript_segment,
     format_transcript_markdown_ansi,
@@ -144,6 +145,7 @@ def _render_native_transcript_file(
     except OSError:
         return ""
 
+    entries = coalesce_streaming_message_entries(entries)
     fold_id = max(1, fold_id_start)
 
     def next_fold(detail_lines: list[str]) -> str:

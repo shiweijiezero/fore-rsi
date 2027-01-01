@@ -1809,7 +1809,7 @@ class ExperimenterAgent(BaseAgent):
         next stage's outputs. Default `keep_queued=False` settles the queue entry and wakes
         the Explorer immediately.
         """
-        self.require_tool_submission("submit_result", allow_multiple=True)
+        self.require_tool_submission("submit_result")
         batch: list[ExperimentResultRecord] = []
         if result is not None:
             batch.append(result)
@@ -1851,7 +1851,7 @@ class ExperimenterAgent(BaseAgent):
         duration in seconds from experiment start (elapsed + remaining, never remaining time
         alone), used directly for progress display and `OVERDUE` detection.
         """
-        self.require_tool_submission("schedule_checkin", allow_multiple=True)
+        self.require_tool_submission("schedule_checkin")
         result = self.workflow.experiments.schedule_checkin(
             self.agent_name,
             wake_after_seconds=wake_after_seconds,
@@ -1872,7 +1872,7 @@ class ExperimenterAgent(BaseAgent):
         reason: str,
     ) -> dict[str, object]:
         """Return a crashing or unrunnable candidate (including greenfield `#0`) to its Explorer for fixing."""
-        self.require_tool_submission("return_experiment", allow_multiple=True)
+        self.require_tool_submission("return_experiment")
         self._record_turn_candidate_id(exploration_id)
         try:
             outcome = await asyncio.to_thread(

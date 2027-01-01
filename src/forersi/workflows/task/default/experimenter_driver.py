@@ -2111,6 +2111,14 @@ class ExperimenterDriver:
                 )
         return scaled_up
 
+    def active_worker_tasks(self) -> tuple[asyncio.Task[None], ...]:
+        """Return currently tracked live Experimenter worker tasks."""
+        return tuple(
+            slot.task
+            for slot in self._slots.values()
+            if slot.task is not None and not slot.task.done()
+        )
+
     def clear_worker_tasks(self) -> tuple[asyncio.Task[None], ...]:
         """Detach and return tracked worker task handles on workflow exit."""
         tasks = tuple(slot.task for slot in self._slots.values() if slot.task is not None)
@@ -2384,6 +2392,8 @@ class ExperimenterDriver:
                 self.study_in_progress = True
                 try:
                     agent = await self._ensure_worker_agent(worker_index, workspace_id, agent)
+                    if await self._rotate_worker_if_needed(worker_index, agent) is None:
+                        agent = await self._ensure_worker_agent(worker_index, workspace_id, None)
                     agent.reset_turn_tracking()
                     base = (
                         await asyncio.to_thread(self.workflow.exploration_pool.get, BASELINE_ID)
@@ -2586,6 +2596,8 @@ class ExperimenterDriver:
             turn_succeeded = False
             try:
                 agent = await self._ensure_worker_agent(worker_index, workspace_id, agent)
+                if await self._rotate_worker_if_needed(worker_index, agent) is None:
+                    agent = await self._ensure_worker_agent(worker_index, workspace_id, None)
                 with self._state_lock:
                     turn_epoch = self._queue_epoch
                     slot.observed_epoch = turn_epoch
