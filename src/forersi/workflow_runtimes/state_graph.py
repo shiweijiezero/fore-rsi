@@ -81,6 +81,7 @@ class StepSpec[StateT: StrEnum]:
     exit_tools: frozenset[str]
     allowed_next: frozenset[StateT]
     require_all_exit_tools: bool = False
+    allow_multiple: bool = False
 
     def expected_tool_calls(self, *, step_name: str | None = None) -> ExpectedToolCalls:
         """Build the `ExpectedToolCalls` gate enforcing this step's single-purpose exit contract."""
@@ -90,6 +91,7 @@ class StepSpec[StateT: StrEnum]:
             step=step_name or str(self.state),
             tools=self.exit_tools,
             require_all=self.require_all_exit_tools,
+            allow_multiple=self.allow_multiple,
         )
 
 
@@ -158,21 +160,10 @@ class StateGraph[StateT: StrEnum]:
         target: StateT,
         *,
         trigger: str = "step_exit",
-        is_kick_reset: bool = False,
-        preserve_in_place: bool = False,
     ) -> TransitionRecord[StateT]:
-        """Verify `current -> target` is declared (or targets a valid `reset_origins` on kick reset)."""
+        """Verify `current -> target` is declared in this `StateGraph`."""
         current_spec = self.get(current)
         self.get(target)
-        if is_kick_reset:
-            if target not in self.reset_origins and not (
-                preserve_in_place and target == current and current_spec.template is not None
-            ):
-                allowed = ", ".join(sorted(str(s) for s in self.reset_origins))
-                raise StateTransitionError(
-                    f"Kick reset in {self.name!r} must target a clean origin ({allowed}), got {target!r}."
-                )
-            return TransitionRecord(previous_state=current, next_state=target, trigger=trigger)
         if target not in current_spec.allowed_next:
             allowed = ", ".join(sorted(str(s) for s in current_spec.allowed_next))
             raise StateTransitionError(
@@ -284,6 +275,7 @@ class ExpectedToolCalls:
     step: str
     tools: frozenset[str]
     require_all: bool = True
+    allow_multiple: bool = False
 
     def __post_init__(self) -> None:
         """Reject empty `tools` sets so every workflow step tracks at least one MCP tool."""
@@ -540,24 +532,38 @@ def format_bounded_inbox_notes(
 
     # Independent high-priority channel: pack Watchdog (tier 2) first, then other oversight/operator
     # (tier 1), then routine workflow/system/peer notes (tier 0), preserving chronological order.
+    def render_with_omission(indices: Sequence[int]) -> str:
+        body = render_entries([public_entries[i] for i in indices])
+        omitted_n = len(public_entries) - len(indices)
+        if omitted_n > 0:
+            notice = f"(+{omitted_n} earlier inbox message(s) omitted)"
+            return f"{notice}\n\n{body}" if body else notice
+        return body
+
     kept_indices: list[int] = []
     for tier in (2, 1, 0):
         tier_indices = [idx for idx, (_, _, _, prio) in enumerate(public_entries) if prio == tier]
         for idx in reversed(tier_indices):
             trial = sorted([idx, *kept_indices])
-            if len(render_entries([public_entries[i] for i in trial]).encode("utf-8")) <= max_bytes:
+            if len(render_with_omission(trial).encode("utf-8")) <= max_bytes:
                 kept_indices = trial
 
     if kept_indices:
-        return render_entries([public_entries[i] for i in kept_indices])
+        return render_with_omission(kept_indices)
 
     highest_tier = max(prio for _, _, _, prio in public_entries)
     priority_entry = next(entry for entry in reversed(public_entries) if entry[3] == highest_tier)
     newest_sender, newest_msg, newest_omit, newest_prio = priority_entry
+    omitted_others = max(0, len(public_entries) - 1)
+    omitted_prefix = (
+        f"(+{omitted_others} earlier inbox message(s) omitted)\n\n" if omitted_others > 0 else ""
+    )
 
     def render_clipped(prefix_len: int) -> str:
         clipped_msg = newest_msg[:prefix_len].rstrip() + "..."
-        return render_entries([(newest_sender, clipped_msg, newest_omit, newest_prio)])
+        return omitted_prefix + render_entries(
+            [(newest_sender, clipped_msg, newest_omit, newest_prio)]
+        )
 
     lo, hi = 0, len(newest_msg)
     best = render_clipped(0)

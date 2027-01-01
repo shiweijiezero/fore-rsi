@@ -52,7 +52,10 @@ from forersi.workflow_runtimes.knowledge.store import KnowledgeEntry, KnowledgeS
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )
-from forersi.workflow_runtimes.monitoring.session_snapshot import extract_dead_end_triples
+from forersi.workflow_runtimes.monitoring.session_snapshot import (
+    extract_dead_end_triples,
+    read_agent_state_rows,
+)
 from forersi.workflow_runtimes.workspaces.provisioning import (
     is_imported_code_snapshot,
     is_populated_checkout_directory,
@@ -252,6 +255,7 @@ def write_exploration_map(
         and it.prior_stage_evaluations
         and is_populated_checkout_directory(it.code_workspace_path)
     )
+    spot_check_ids = _read_active_spot_check_node_ids(directory)
 
     synth_lines = _render_synthesis_lines(
         resolved,
@@ -308,6 +312,7 @@ def write_exploration_map(
                     limit=profile.causal_table_limit,
                     is_zh=is_zh,
                     root_map=root_map,
+                    spot_check_ids=spot_check_ids,
                 )
             )
         lines.extend(
@@ -335,7 +340,13 @@ def write_exploration_map(
         )
         lines.extend(
             _render_active_lines(
-                active, lookahead_ids, active_populated_ids, directory, profile, is_zh
+                active,
+                lookahead_ids,
+                active_populated_ids,
+                directory,
+                profile,
+                is_zh,
+                spot_check_ids=spot_check_ids,
             )
         )
         lines.extend(
@@ -379,6 +390,23 @@ def write_exploration_map(
     return map_path
 
 
+def _read_active_spot_check_node_ids(session_dir: Path) -> frozenset[str]:
+    """Return node IDs currently under non-blocking Checker spot-check (read-only projection)."""
+    ids: set[str] = set()
+    for row in read_agent_state_rows(session_dir, include_subworkflows=True):
+        state = str(row.get("state") or "").strip().lower()
+        step = str(row.get("step") or "").strip().lower()
+        if state not in ("running", "queued") or step not in ("spot_check_node", "spot_check"):
+            continue
+        raw_ids = row.get("item_ids")
+        if isinstance(raw_ids, list):
+            for cid in raw_ids:
+                cleaned = str(cid or "").strip().lstrip("#")
+                if cleaned:
+                    ids.add(cleaned)
+    return frozenset(ids)
+
+
 def _render_causal_table(
     items: Sequence[ExplorationItem],
     *,
@@ -387,6 +415,7 @@ def _render_causal_table(
     limit: int,
     is_zh: bool,
     root_map: Mapping[str, str] | None = None,
+    spot_check_ids: AbstractSet[str] = frozenset(),
 ) -> list[str]:
     """Render a compact 5-second objective causal table straight from SQLite exploration rows."""
     ordered = [it for it in items if it.exploration_id is not None]
@@ -442,11 +471,15 @@ def _render_causal_table(
             compact_report_cell(it.expected_outcome or "—", max_chars=52)
         )
         nm = metrics.by_node.get(eid)
-        metric_txt = (
-            compact_report_cell("; ".join(nm.headlines[:2]), max_chars=72)
-            if (nm and nm.headlines)
-            else compact_report_cell(it.experiment_summary or "—", max_chars=48)
-        )
+        if nm and nm.headlines:
+            metric_txt = compact_report_cell("; ".join(nm.headlines[:2]), max_chars=72)
+        elif it.status == "reference":
+            metric_txt = compact_report_cell(
+                format_mature_brief_metrics(eid, item=it, metrics=metrics, is_zh=is_zh),
+                max_chars=72,
+            )
+        else:
+            metric_txt = compact_report_cell(it.experiment_summary or "—", max_chars=48)
         conclusion_raw = (
             it.checker_conclusion
             or (it.branch_stop_reason if it.checker_name else None)
@@ -460,8 +493,11 @@ def _render_causal_table(
             )
         )
         conclusion = _escape_table_cell(compact_report_cell(conclusion_raw, max_chars=72))
+        status_cell = f"`{it.status}`" + (
+            (" (抽检中)" if is_zh else " (spot-checking)") if eid in spot_check_ids else ""
+        )
         lines.append(
-            f"| `#{safe_eid}` | {parents} | `{it.status}` | {approach} | {expected_txt} | {_escape_table_cell(metric_txt)} | {conclusion} |"
+            f"| `#{safe_eid}` | {parents} | {status_cell} | {approach} | {expected_txt} | {_escape_table_cell(metric_txt)} | {conclusion} |"
         )
     if len(ordered) > len(shown):
         om = len(ordered) - len(shown)
@@ -674,7 +710,7 @@ def _render_hot_index(
             f"{lbl}: {', '.join(f'`#{it.exploration_id}` ({it.name})' for it in group[:4])}"
             for lbl, group in (
                 (
-                    "垫脚石 `adopted=[]`" if is_zh else "stepping stones `adopted=[]`",
+                    "待合流垫脚石" if is_zh else "stepping stones",
                     resolved_unabs.stepping_stones,
                 ),
                 (
@@ -932,6 +968,8 @@ def _render_active_lines(
     directory: Path,
     profile: MapBudgetProfile,
     is_zh: bool,
+    *,
+    spot_check_ids: AbstractSet[str] = frozenset(),
 ) -> list[str]:
     if not active:
         return []
@@ -971,8 +1009,9 @@ def _render_active_lines(
                 note = f" [{lbl}{f': {vals}' if vals else ''} | code: `{_rel_posix(Path(item.code_workspace_path), directory)}`]"
             elif vals:
                 note = f" [{f'阶段{st.stage}' if is_zh else f'stage {st.stage}'}: {vals}]"
+        spot_tag = (" (抽检中)" if is_zh else " (spot-checking)") if eid in spot_check_ids else ""
         lines.append(
-            f"- `#{eid}` {item.name} (`{item.status}`, {owner}, {_parent_clause(item.parent_exploration_ids, is_zh)}){note}: {compact_report_cell(item.description, max_chars=profile.active_desc_chars)}"
+            f"- `#{eid}` {item.name} (`{item.status}`{spot_tag}, {owner}, {_parent_clause(item.parent_exploration_ids, is_zh)}){note}: {compact_report_cell(item.description, max_chars=profile.active_desc_chars)}"
         )
     if len(active) > len(shown):
         om = len(active) - len(shown)
@@ -1149,9 +1188,9 @@ def _render_synthesis_lines(
             f"`#{it.exploration_id}` ({it.name})" for it in unabs_mature[:MAX_MAP_UNMERGED_LEAVES]
         )
         out.append(
-            f"- 尚未并入 `#{lead_id}` 的成熟垫脚石或正交分支：{tags}。"
+            f"- 尚未并入 `#{lead_id}` 的垫脚石或正交成熟分支：{tags}。"
             if is_zh
-            else f"- Unabsorbed mature stepping stones / orthogonal branches (outside `#{lead_id}`): {tags}."
+            else f"- Unabsorbed stepping stones / orthogonal mature branches (outside `#{lead_id}`): {tags}."
         )
     elif len(unmerged) >= 2:
         tags = ", ".join(
@@ -1381,8 +1420,10 @@ def _workspace_hint(
             tot_l, max_f, max_l = footprint
             return f" | code: `{rel_ws}` | LOC: {tot_l}L{f', max: `{max_f}` {max_l}L' if max_f else ''}"
         return f" | code: `{rel_ws}`"
-    patch = pool.item_directory(eid) / "workspace.patch"
-    return f" | patch: `{_rel_posix(patch, session_dir)}`" if patch.is_file() else ""
+    from forersi.workflow_runtimes.exploration_pool.git_lineage import resolve_node_snapshot_ref
+
+    snap = resolve_node_snapshot_ref(pool, eid) if eid else None
+    return f" | git ref: `{snap.ref_name}`" if snap is not None else ""
 
 
 def _rel_posix(path: Path, base: Path) -> str:

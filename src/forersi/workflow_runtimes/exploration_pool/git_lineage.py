@@ -35,7 +35,6 @@ from forersi.utils.paths import (
     exclusive_file_lock,
     remove_directory_tree,
     replace_path,
-    write_private_bytes,
     write_private_text,
 )
 from forersi.workflow_runtimes.exploration_pool.models import SETTLED_EXPLORATION_STATUSES
@@ -421,26 +420,15 @@ def resolve_node_snapshot_ref(
     if not clean_id:
         return None
     try:
-        item = pool.get(clean_id)
+        pool.get(clean_id)
     except (FileNotFoundError, KeyError):
         return None
-    patch_file = pool.item_directory(clean_id) / "workspace.patch"
-    has_patch = patch_file.is_file() and not patch_file.is_symlink()
-    if not item.code_workspace_path and not has_patch:
-        return None
-    patch_snapshot_ref = read_patch_snapshot_ref(patch_file) if has_patch else None
 
     session_ns = read_session_snapshot_namespace(pool, fallback_item_id=clean_id)
     candidate_refs: list[str] = []
     if session_ns is not None:
         with suppress(ValueError):
             candidate_refs.append(node_snapshot_ref_name(clean_id, namespace=session_ns))
-    if (
-        patch_snapshot_ref
-        and patch_snapshot_ref.startswith(SESSION_SNAPSHOT_REF_PREFIX)
-        and patch_snapshot_ref not in candidate_refs
-    ):
-        candidate_refs.append(patch_snapshot_ref)
 
     repos = iter_pool_git_repositories(
         pool,
@@ -876,9 +864,6 @@ def rotate_isolated_session_lineage_namespace(
                     old_namespace=old_ns,
                     new_namespace=new_ns,
                 )
-            rewrite_session_patch_namespaces(
-                resolved_session, old_namespace=old_ns, new_namespace=new_ns
-            )
 
         save_snapshot_cache(resolved_session, default_snapshot_cache(namespace=new_ns))
         return new_ns
@@ -1036,27 +1021,9 @@ def read_session_snapshot_namespace(
     *,
     fallback_item_id: str | None = None,
 ) -> str | None:
-    """Read `pool`'s snapshot ref namespace from runtime metadata, bundles, or archived patches."""
-    if (found := read_session_snapshot_namespace_from_dir(pool.workspace)) is not None:
-        return found
-
-    if fallback_item_id is not None:
-        with suppress(FileNotFoundError, KeyError, OSError):
-            patch_ref = read_patch_snapshot_ref(
-                pool.item_directory(fallback_item_id) / "workspace.patch"
-            )
-            if (ns := extract_namespace_from_snapshot_ref(patch_ref)) is not None:
-                return ns
-
-    for item in pool.list():
-        if item.exploration_id is None:
-            continue
-        patch_ref = read_patch_snapshot_ref(
-            pool.item_directory(item.exploration_id) / "workspace.patch"
-        )
-        if (ns := extract_namespace_from_snapshot_ref(patch_ref)) is not None:
-            return ns
-    return None
+    """Read `pool`'s snapshot ref namespace from runtime metadata or portable bundles."""
+    _ = fallback_item_id
+    return read_session_snapshot_namespace_from_dir(pool.workspace)
 
 
 def ensure_session_snapshot_namespace(pool: ExplorationPool) -> str:
@@ -1729,39 +1696,6 @@ def rewrite_session_bundles_namespace(
                             extra.unlink(missing_ok=True)
 
 
-def rewrite_session_patch_namespaces(
-    session_root: Path,
-    *,
-    old_namespace: str,
-    new_namespace: str,
-) -> None:
-    """Update `# git-snapshot-ref:` / `# git-parent-ref:` namespace prefixes inside `explorations/*/workspace.patch`."""
-    explorations_root = session_root / "explorations"
-    if not explorations_root.is_dir():
-        return
-    old_prefix = f"{SESSION_SNAPSHOT_REF_PREFIX}{old_namespace}/".encode()
-    new_prefix = f"{SESSION_SNAPSHOT_REF_PREFIX}{new_namespace}/".encode()
-    for patch_file in sorted(explorations_root.glob("*/workspace.patch")):
-        if patch_file.is_symlink() or not patch_file.is_file():
-            continue
-        with suppress(OSError):
-            raw = patch_file.read_bytes()
-            if old_prefix not in raw:
-                continue
-            lines = raw.splitlines(keepends=True)
-            changed = False
-            for idx, line in enumerate(lines):
-                if line.startswith(b"diff --git "):
-                    break
-                if line.startswith((b"# git-snapshot-ref:", b"# git-parent-ref:")) and (
-                    old_prefix in line
-                ):
-                    lines[idx] = line.replace(old_prefix, new_prefix)
-                    changed = True
-            if changed:
-                write_private_bytes(patch_file, b"".join(lines))
-
-
 def compute_refs_digest(refs_map: Mapping[str, str]) -> str:
     """Return a deterministic SHA-256 digest over `{node_id: commit_sha}` entries."""
     hasher = hashlib.sha256()
@@ -2108,18 +2042,3 @@ def git_commit_matches_snapshot(
     if existing_parents != list(expected_parents):
         return False
     return read_snapshot_base_head(common_dir, commit_sha) == expected_base_head
-
-
-def read_patch_snapshot_ref(patch_file: Path) -> str | None:
-    """Read `# git-snapshot-ref:` from `patch_file` header lines without reading the full diff."""
-    if not patch_file.is_file() or patch_file.is_symlink():
-        return None
-    with suppress(OSError, UnicodeError), patch_file.open("r", encoding="utf-8") as handle:
-        for _ in range(16):
-            line = handle.readline()
-            if not line or line.startswith("diff --git "):
-                break
-            stripped = line.strip()
-            if stripped.startswith("# git-snapshot-ref:"):
-                return stripped.split(":", 1)[1].strip() or None
-    return None

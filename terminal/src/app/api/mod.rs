@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 mod agent_view;
 mod agents;
 mod env;
-mod integrations;
 mod layouts;
 pub(crate) mod panes;
 pub(super) mod responses;
@@ -264,22 +263,11 @@ impl App {
         } else {
             None
         };
-        #[cfg(test)]
-        let manifest_update_agents =
-            if let AppEvent::AgentDetectionManifestsUpdated { activated, .. } = &ev {
-                Some(activated.clone())
-            } else {
-                None
-            };
         let terminal_cwd_reported = matches!(ev, AppEvent::TerminalCwdReported { .. });
         let previous_toast = self.state.toast.clone();
         let pane_updates = self.state.handle_app_event(ev);
         if checkpointed_pane_exit {
             self.finish_checkpointed_pane_exit();
-        }
-        #[cfg(test)]
-        if let Some(agents) = manifest_update_agents {
-            self.reset_agent_detection_for_agents(&agents);
         }
         if let Some((pane_id, agent)) = released_agent {
             if pane_updates.iter().any(|update| update.pane_id == pane_id) {
@@ -326,24 +314,6 @@ impl App {
         self.sync_toast_deadline(previous_toast);
         self.shutdown_detached_terminal_runtimes();
         pane_updates
-    }
-
-    #[cfg(test)]
-    fn reset_agent_detection_for_agents(&self, agents: &[crate::detect::Agent]) {
-        if agents.is_empty() {
-            return;
-        }
-        for (terminal_id, terminal) in &self.state.terminals {
-            let Some(agent) = terminal.effective_known_agent().or(terminal.detected_agent) else {
-                continue;
-            };
-            if !agents.contains(&agent) {
-                continue;
-            }
-            if let Some(runtime) = self.terminal_runtimes.get(terminal_id) {
-                runtime.reset_agent_detection();
-            }
-        }
     }
 
     fn reset_all_agent_detection_runtimes(&self) {
@@ -855,9 +825,7 @@ impl App {
         request: crate::api::types::Request,
     ) -> String {
         self.sync_pending_terminal_titles();
-        use crate::api::types::{
-            ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
-        };
+        use crate::api::types::{Method, ResponseResult, SuccessResponse};
 
         let response = match request.method {
             Method::ServerStop(_) => {
@@ -874,16 +842,6 @@ impl App {
                     "SSH agent registration requires a persistent local JSON API connection",
                 );
             }
-            Method::ServerLiveHandoff(_) => {
-                let response = ErrorResponse {
-                    id: request.id,
-                    error: ErrorBody {
-                        code: "unsupported_in_app_mode".into(),
-                        message: "live handoff is only supported by the headless server".into(),
-                    },
-                };
-                return serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
-            }
             Method::ServerReloadConfig(_) => {
                 let report = self.reload_config();
                 SuccessResponse {
@@ -896,18 +854,15 @@ impl App {
             }
             Method::ServerAgentManifests(_) => {
                 self.state.refresh_agent_manifest_summaries();
-                let update_status = crate::detect::manifest_update::load_status();
                 SuccessResponse {
                     id: request.id,
                     result: ResponseResult::AgentManifestStatus {
-                        last_check_unix: update_status.last_check_unix,
-                        last_result: update_status.last_result.clone(),
                         manifests: self
                             .state
                             .agent_manifest_summaries
                             .clone()
                             .into_iter()
-                            .map(|summary| agent_manifest_info(summary, &update_status))
+                            .map(agent_manifest_info)
                             .collect(),
                     },
                 }
@@ -915,15 +870,11 @@ impl App {
             Method::ServerReloadAgentManifests(_) => {
                 let summaries = crate::detect::manifest::reload_manifests();
                 self.state.agent_manifest_summaries = summaries.clone();
-                let update_status = crate::detect::manifest_update::load_status();
                 self.reset_all_agent_detection_runtimes();
                 SuccessResponse {
                     id: request.id,
                     result: ResponseResult::AgentManifestReload {
-                        manifests: summaries
-                            .into_iter()
-                            .map(|summary| agent_manifest_info(summary, &update_status))
-                            .collect(),
+                        manifests: summaries.into_iter().map(agent_manifest_info).collect(),
                     },
                 }
             }
@@ -1077,15 +1028,6 @@ impl App {
                 };
             }
             Method::PaneSendKeys(params) => return self.handle_pane_send_keys(request.id, params),
-            Method::IntegrationList(_) => {
-                return self.handle_integration_list(request.id);
-            }
-            Method::IntegrationInstall(params) => {
-                return self.handle_integration_install(request.id, params);
-            }
-            Method::IntegrationUninstall(params) => {
-                return self.handle_integration_uninstall(request.id, params);
-            }
             _ => {
                 return responses::encode_error(
                     request.id,
@@ -1192,19 +1134,12 @@ fn sanitized_notification_text(value: &str, max_chars: usize) -> Option<String> 
 
 fn agent_manifest_info(
     summary: crate::detect::manifest::AgentManifestSummary,
-    update_status: &crate::detect::manifest_update::ManifestUpdateStatus,
 ) -> crate::api::types::AgentManifestInfo {
-    let remote = update_status.agent_status(summary.agent);
     crate::api::types::AgentManifestInfo {
         agent: crate::detect::agent_label(summary.agent).to_string(),
         source: summary.active_source.label(),
         source_kind: summary.active_source.kind().to_string(),
         active_version: summary.active_version,
-        cached_remote_version: summary.cached_remote_version,
-        local_override_shadowing_remote: summary.local_override_shadowing_remote,
-        remote_update_result: remote.as_ref().map(|status| status.last_result.clone()),
-        remote_update_error: remote.as_ref().and_then(|status| status.last_error.clone()),
-        remote_last_checked_unix: remote.and_then(|status| status.last_checked_unix),
         warning: summary.warning,
     }
 }
@@ -1274,45 +1209,6 @@ mod tests {
             },
         );
         app
-    }
-
-    #[tokio::test]
-    async fn manifest_activation_event_resets_matching_agent_detection_runtime() {
-        let (_api_tx, api_rx) = crate::api::api_request_channel();
-        let mut app = App::new(
-            &crate::config::Config::default(),
-            crate::app::AppPolicy::TEST,
-            None,
-            api_rx,
-            crate::api::EventHub::default(),
-        );
-        app.state.workspaces = vec![crate::workspace::Workspace::test_new("manifest-reset")];
-        app.state.ensure_test_terminals();
-        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
-        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
-            .attached_terminal_id
-            .clone();
-        app.state
-            .terminals
-            .get_mut(&terminal_id)
-            .unwrap()
-            .detected_agent = Some(Agent::Codex);
-        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
-        let reset_notify = runtime.agent_detection_reset_notify_for_test();
-        app.terminal_runtimes.insert(terminal_id, runtime);
-
-        app.handle_internal_event(AppEvent::AgentDetectionManifestsUpdated {
-            updated: Vec::new(),
-            activated: vec![Agent::Codex],
-            status: crate::detect::manifest_update::ManifestUpdateStatus::default(),
-        });
-
-        tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            reset_notify.notified(),
-        )
-        .await
-        .expect("matching agent detection runtime should be reset");
     }
 
     #[tokio::test]

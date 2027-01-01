@@ -12,7 +12,8 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import cast
 
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
+from forersi.agent_runtimes.ephemeral import spawn_headless_tree
+from forersi.utils.process import terminate_process_tree
 
 __all__ = [
     "check_auth_method",
@@ -62,23 +63,19 @@ async def check_auth_method(
         {key: value for key, value in environment.items() if not key.startswith("ANTIGRAVITY_")}
     )
     try:
-        process = await asyncio.create_subprocess_exec(
-            str(executable),
-            "acp",
-            "--stdio",
-            "--process-per-session",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+        process, job = await spawn_headless_tree(
+            [str(executable), "acp", "--stdio", "--process-per-session"],
+            cwd=Path.cwd(),
             env=clean_env,
-            cwd=str(Path.cwd()),
-            creationflags=BACKGROUND_PROCESS_FLAGS,
+            stdin_mode=asyncio.subprocess.PIPE,
+            stdout_mode=asyncio.subprocess.PIPE,
+            stderr_mode=asyncio.subprocess.DEVNULL,
         )
     except OSError:
         return False
 
     if process.stdin is None or process.stdout is None:
-        await terminate_process_tree(process, timeout=0.0)
+        await terminate_process_tree(process, timeout=0.0, job=job)
         return False
 
     connection = connect_to_agent(
@@ -101,13 +98,20 @@ async def check_auth_method(
     except (OSError, EOFError, RequestError, TimeoutError, RuntimeError):
         return False
     finally:
-        with suppress(OSError, EOFError, RequestError, TimeoutError, RuntimeError):
-            await connection.close()
-        with suppress(OSError, TimeoutError, RuntimeError):
-            process.stdin.close()
-            await asyncio.wait_for(process.stdin.wait_closed(), timeout=2.0)
-        if process.returncode is None:
-            await terminate_process_tree(process, timeout=2.0)
+        from forersi.utils.process import shield_async_cleanup
+
+        async def _cleanup_acp_probe() -> None:
+            try:
+                with suppress(Exception):
+                    await connection.close()
+                with suppress(OSError, TimeoutError, RuntimeError):
+                    if (stdin := process.stdin) is not None:
+                        stdin.close()
+                        await asyncio.wait_for(stdin.wait_closed(), timeout=2.0)
+            finally:
+                await terminate_process_tree(process, timeout=2.0, job=job)
+
+        await shield_async_cleanup(_cleanup_acp_probe())
 
 
 def extract_user_request(content: str) -> str:

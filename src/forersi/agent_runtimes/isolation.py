@@ -54,6 +54,7 @@ __all__ = [
     "assign_unique_skill_slugs",
     "build_isolated_harness_env",
     "collect_leaf_skill_dirs",
+    "cwd_has_repo_local_skills",
     "isolated_harness_cli_flags",
     "isolated_harness_env_unsets",
     "remove_isolated_agy_home",
@@ -269,7 +270,15 @@ _AGY_ISOLATED_GEMINI_SKIP_NAMES: frozenset[str] = frozenset(
     {
         "config",
         "antigravity-cli",
+        "AGENTS.md",
+        "AGENTS.override.md",
         "GEMINI.md",
+        "agents",
+        "skills",
+        "rules",
+        "plugins",
+        "hooks.json",
+        "sidecars",
         "mcp_config.json",
         "mcp.json",
         _AGY_COPIED_MANIFEST_FILENAME,
@@ -277,6 +286,12 @@ _AGY_ISOLATED_GEMINI_SKIP_NAMES: frozenset[str] = frozenset(
 )
 _AGY_ISOLATED_CONFIG_SKIP_NAMES: frozenset[str] = frozenset(
     {
+        "AGENTS.md",
+        "AGENTS.override.md",
+        "GEMINI.md",
+        "agents",
+        "hooks.json",
+        "sidecars",
         "skills",
         "skills.json",
         "plugins",
@@ -288,6 +303,28 @@ _AGY_ISOLATED_CONFIG_SKIP_NAMES: frozenset[str] = frozenset(
         "mcp_servers.json",
     }
 )
+_CODEX_ISOLATED_CONFIG_STRIP_KEYS: tuple[str, ...] = (
+    "mcp_servers",
+    "plugins",
+    "apps",
+    "developer_instructions",
+    "model_instructions_file",
+    "project_doc_fallback_filenames",
+)
+
+
+def cwd_has_repo_local_skills(cwd: Path) -> bool:
+    """Return whether `cwd` (or any ancestor up to its enclosing Git root) has repo-local skills."""
+    resolved_cwd = cwd.expanduser().resolve()
+    git_root = resolve_enclosing_git_root(resolved_cwd)
+    for directory in (resolved_cwd, *resolved_cwd.parents):
+        if (directory / ".agents" / "skills").is_dir() or (
+            directory / ".gemini" / "skills"
+        ).is_dir():
+            return True
+        if directory == git_root or not directory.is_relative_to(git_root):
+            break
+    return False
 
 
 def _normalize_harness(harness: str) -> str:
@@ -647,6 +684,7 @@ def stage_merged_codex_home(
         merged_home / "config.toml",
         disabled_skill_files=disabled_skill_files,
         strip_host_mcp_servers=isolate_skills,
+        mounted_skill_dirs=resolved_dirs,
     )
     with suppress(OSError):
         if source_entries:
@@ -1040,14 +1078,27 @@ def _sanitize_isolated_codex_toml(
     *,
     disabled_skill_files: Sequence[Path],
     strip_host_mcp_servers: bool,
+    mounted_skill_dirs: Sequence[Path] = (),
 ) -> str:
-    """Strip host `[mcp_servers]` and merge `disabled_skill_files` into Codex `config.toml`."""
-    parsed: dict[str, object] = tomllib.loads(base_text) if base_text.strip() else {}
+    """Strip host customization/MCP keys and merge `disabled_skill_files` into Codex `config.toml`."""
+    if base_text.strip():
+        try:
+            parsed: dict[str, object] = tomllib.loads(base_text)
+        except tomllib.TOMLDecodeError as error:
+            logger.warning(
+                "Host Codex config.toml is invalid TOML ({}); using clean isolated config.toml.",
+                error,
+            )
+            parsed = {}
+    else:
+        parsed = {}
     disabled_strs = [str(skill_file) for skill_file in disabled_skill_files]
     disabled_set = set(disabled_strs)
+    allowed_dirs = tuple(Path(d).expanduser().resolve() for d in mounted_skill_dirs)
     if strip_host_mcp_servers:
-        parsed.pop("mcp_servers", None)
-    if disabled_strs:
+        for key in _CODEX_ISOLATED_CONFIG_STRIP_KEYS:
+            parsed.pop(key, None)
+    if disabled_strs or strip_host_mcp_servers:
         raw_skills = parsed.get("skills")
         skills_section: dict[str, object] = dict(raw_skills) if isinstance(raw_skills, dict) else {}
         raw_cfg = skills_section.get("config")
@@ -1062,12 +1113,32 @@ def _sanitize_isolated_codex_toml(
                 if item_path in disabled_set:
                     updated["enabled"] = False
                     seen_paths.add(item_path)
+                    new_cfg.append(updated)
+                    continue
+                if strip_host_mcp_servers:
+                    is_mounted = False
+                    if item_path and allowed_dirs:
+                        with suppress(OSError, ValueError):
+                            resolved_item = Path(item_path).expanduser().resolve()
+                            is_mounted = any(
+                                resolved_item == allowed or resolved_item.is_relative_to(allowed)
+                                for allowed in allowed_dirs
+                            )
+                    if not is_mounted:
+                        continue
                 new_cfg.append(updated)
         for path_str in disabled_strs:
             if path_str not in seen_paths:
                 new_cfg.append({"path": path_str, "enabled": False})
-        skills_section["config"] = new_cfg
-        parsed["skills"] = skills_section
+        if new_cfg:
+            skills_section["config"] = new_cfg
+            parsed["skills"] = skills_section
+        elif isinstance(raw_skills, dict):
+            skills_section.pop("config", None)
+            if skills_section:
+                parsed["skills"] = skills_section
+            else:
+                parsed.pop("skills", None)
     rendered = _dump_toml_document(parsed)
     if rendered:
         tomllib.loads(rendered)
@@ -1080,6 +1151,7 @@ def _sync_isolated_codex_config_toml(
     *,
     disabled_skill_files: Sequence[Path],
     strip_host_mcp_servers: bool,
+    mounted_skill_dirs: Sequence[Path] = (),
 ) -> None:
     """Own `merged_home/config.toml` exclusively without mutating the user's real `~/.codex/config.toml`."""
     source_exists = source_config.is_file() or source_config.is_symlink()
@@ -1107,9 +1179,15 @@ def _sync_isolated_codex_config_toml(
     needs_rewrite = bool(disabled_skill_files)
     if not needs_rewrite and strip_host_mcp_servers and base_text.strip():
         try:
-            needs_rewrite = "mcp_servers" in tomllib.loads(base_text)
+            parsed_host = tomllib.loads(base_text)
         except tomllib.TOMLDecodeError:
-            needs_rewrite = False
+            needs_rewrite = True
+        else:
+            raw_skills = parsed_host.get("skills")
+            has_skills_cfg = isinstance(raw_skills, dict) and bool(raw_skills.get("config"))
+            needs_rewrite = has_skills_cfg or any(
+                key in parsed_host for key in _CODEX_ISOLATED_CONFIG_STRIP_KEYS
+            )
 
     if not needs_rewrite:
         if source_exists:
@@ -1120,6 +1198,7 @@ def _sync_isolated_codex_config_toml(
         base_text,
         disabled_skill_files=disabled_skill_files,
         strip_host_mcp_servers=strip_host_mcp_servers,
+        mounted_skill_dirs=mounted_skill_dirs,
     )
     if is_link_or_junction(dest_config):
         unlink_link_or_junction(dest_config)

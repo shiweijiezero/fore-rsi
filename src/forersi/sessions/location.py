@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -100,6 +101,7 @@ def write_host_heartbeat(
     *,
     pid: int,
     process_created_at: float | None = None,
+    lease_token: str | None = None,
 ) -> None:
     """Publish a fresh host-liveness heartbeat so sibling NFS hosts distinguish live runs from copies."""
     resolved = safe_expanduser(session_directory).resolve()
@@ -110,25 +112,39 @@ def write_host_heartbeat(
         "pid": int(pid),
         "heartbeat_at": time.time(),
     }
-    if process_created_at is not None:
+    if process_created_at is not None and math.isfinite(float(process_created_at)):
         payload["process_created_at"] = float(process_created_at)
-    with suppress(OSError):
+    if lease_token:
+        payload["lease_token"] = lease_token
+    with suppress(OSError, ValueError):
         write_private_text(
             runtime_dir / HOST_HEARTBEAT_NAME,
-            json.dumps(payload, ensure_ascii=False) + "\n",
+            json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n",
         )
 
 
-def clear_host_heartbeat(session_directory: Path, *, pid: int | None = None) -> None:
-    """Remove `.host-heartbeat.json` cleanly on host exit when owned by `pid`."""
+def clear_host_heartbeat(
+    session_directory: Path,
+    *,
+    pid: int | None = None,
+    lease_token: str | None = None,
+) -> None:
+    """Remove `.host-heartbeat.json` cleanly on host exit when owned by `(pid, lease_token)`."""
     resolved = safe_expanduser(session_directory).resolve()
     hb_path = resolved / WorkflowConfig.RUNTIME_DIR_NAME / HOST_HEARTBEAT_NAME
     if not hb_path.is_file():
         return
-    if pid is not None:
+    if pid is not None or lease_token is not None:
         parsed = read_json_object(hb_path)
-        if parsed is not None and parsed.get("pid") not in (None, pid):
-            return
+        if parsed is not None:
+            if pid is not None and parsed.get("pid") not in (None, pid):
+                return
+            if (
+                lease_token is not None
+                and parsed.get("lease_token") is not None
+                and parsed.get("lease_token") != lease_token
+            ):
+                return
     with suppress(OSError):
         hb_path.unlink(missing_ok=True)
 

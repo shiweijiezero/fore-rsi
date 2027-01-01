@@ -59,10 +59,6 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.exploration_pool import task_state as _tst
 from forersi.workflow_runtimes.exploration_pool.task import Task, read_task_active_windows
-from forersi.workflow_runtimes.handoffs.quota_recovery import (
-    effective_quota_auto_resume_enabled,
-    quota_auto_resume_due_signature,
-)
 from forersi.workflow_runtimes.handoffs.roster import read_saved_role_quota_caps
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     SharedDocEntry,
@@ -158,12 +154,9 @@ class SessionViewSnapshot:
     resource_telemetry: _rs.ResourceTelemetrySnapshot
     inner_experiment_pulse: _rs.InnerExperimentPulse | None
     reference_models: dict[str, str]
-    viewed_auto_resume: bool
-    root_auto_resume: bool
     pause_diagnostic: PauseDiagnostic | None
     root_pause_diagnostic: PauseDiagnostic | None
     pause_alerts: _pr.PauseAlertResolution
-    due_child_auto_resumes: tuple[tuple[str, Path, tuple[int, int]], ...]
     archive_stamp_sig: tuple[int, int] | None
     ui_package_mtime_ns: int
     client_signals: ClientSignalsSnapshot = field(default_factory=ClientSignalsSnapshot)
@@ -218,8 +211,6 @@ class SessionViewSnapshot:
             self.inner_experiment_pulse,
             self.ssh_disconnect_error,
             self.reference_models,
-            self.viewed_auto_resume,
-            self.root_auto_resume,
             self.pause_alerts,
             cs.client_kitty,
             cs.client_ssh,
@@ -603,18 +594,6 @@ class SessionReadModel:
         )
         ssh_error = _ssh_err(session_dir)
         root_ssh_error = ssh_error if is_root_view else _ssh_err(root_dir)
-        root_auto_resume = effective_quota_auto_resume_enabled(root_dir)
-        viewed_auto_resume = (
-            root_auto_resume
-            if is_root_view
-            else effective_quota_auto_resume_enabled(
-                session_dir,
-                fallback_enabled=root_auto_resume
-                and any(
-                    c.managed and c.directory.resolve() == session_dir for c in root_inner_sessions
-                ),
-            )
-        )
         viewed_op_pause = tick_bag.op_pause(session_dir)
         root_op_pause = viewed_op_pause if is_root_view else tick_bag.op_pause(root_dir)
         viewed_pause_at = (
@@ -657,7 +636,6 @@ class SessionReadModel:
             task_stop=task_stop,
             workflow_signature=workflow_sig,
             language=language,
-            auto_resume_enabled=viewed_auto_resume,
             ssh_disconnect_error=ssh_error,
             operator_pause_state=viewed_op_pause,
         )
@@ -671,7 +649,6 @@ class SessionReadModel:
                 task_stop=root_task_stop,
                 workflow_signature=root_workflow_sig,
                 language=language,
-                auto_resume_enabled=root_auto_resume,
                 ssh_disconnect_error=root_ssh_error,
                 operator_pause_state=root_op_pause,
             )
@@ -714,19 +691,8 @@ class SessionReadModel:
             root_diagnostic=root_pause_diag,
             inner_sessions=root_inner_sessions,
             language=language,
-            viewed_auto_resume=viewed_auto_resume,
-            root_auto_resume=root_auto_resume,
             viewed_budgets=effective_budgets,
             viewed_usage=budget_usage,
-        )
-        due_child_resumes = _due_child_resumes(
-            root_dir,
-            root_inner_sessions,
-            root_task_stop,
-            root_state,
-            root_pause_diag,
-            root_stopping_mode,
-            root_auto_resume,
         )
         client_signals = _read_client_signals_snapshot(root_dir)
         archive_stamp = (
@@ -776,12 +742,9 @@ class SessionReadModel:
             resource_telemetry,
             inner_pulse,
             dict(self.reference_models),
-            viewed_auto_resume,
-            root_auto_resume,
             pause_diag,
             root_pause_diag,
             pause_alerts,
-            due_child_resumes,
             archive_stamp,
             self.cached_ui_package_mtime_ns,
             client_signals,
@@ -1238,9 +1201,7 @@ def _read_client_signals_snapshot(root_session_directory: Path) -> ClientSignals
     )
 
 
-def load_off_view_budget_context(
-    target_dir: Path, *, language: UiLanguage, auto_resume_enabled: bool
-) -> OffViewBudgetContext:
+def load_off_view_budget_context(target_dir: Path, *, language: UiLanguage) -> OffViewBudgetContext:
     eff = resolve_effective_session_budget_and_usage(target_dir)
     usage = eff.combined_usage if eff.is_coupled else eff.own_usage
     wf = WorkflowRunner.read_workflow_session(target_dir) or {}
@@ -1256,7 +1217,6 @@ def load_off_view_budget_context(
         task_stop=Task(target_dir, auto_start_clock=False).recorded_stop,
         workflow_signature=sig,
         language=language,
-        auto_resume_enabled=auto_resume_enabled,
         ssh_disconnect_error=_ssh_err(target_dir),
     )
     return OffViewBudgetContext(usage, wf_st, pdiag)
@@ -1586,34 +1546,6 @@ def _enrich_oauth_pools(
         if companion_pairs
         else companion_bundle,
     )
-
-
-def _due_child_resumes(
-    rdir: Path,
-    inners: Sequence[_sw.InnerSessionSummary],
-    rstop: _tst.TaskStop | None,
-    rst: WorkflowState | None,
-    rdiag: PauseDiagnostic | None,
-    rsmode: Literal["pause", "finish"] | None,
-    rauto: bool,
-) -> tuple[tuple[str, Path, tuple[int, int]], ...]:
-    allows = rstop is None and (
-        rst == WorkflowState.RUNNING
-        or (rst == WorkflowState.STOPPED and rdiag is not None and rdiag.kind == "quota")
-    )
-    if rsmode is not None or not inners or not allows:
-        return ()
-    sub_r = (rdir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
-    due = []
-    for ch in inners:
-        if not ch.actionable or ch.live or ch.state != WorkflowState.STOPPED.value:
-            continue
-        cd = ch.directory.resolve()
-        if cd.parent != sub_r and (
-            sig := quota_auto_resume_due_signature(cd, fallback_enabled=rauto and ch.managed)
-        ):
-            due.append((ch.name, cd.parent, sig))
-    return tuple(due)
 
 
 def _ref_creator_model(sdir: Path, reused_from: str) -> str:

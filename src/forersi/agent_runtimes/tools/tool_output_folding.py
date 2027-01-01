@@ -94,23 +94,38 @@ def fold_oversized_text(
 
     lines = text.splitlines()
     total_lines = len(lines)
-    scale = min(
-        1.0,
-        max(
-            0.35,
-            (max_inline_bytes - 512)
-            / float(_HEAD_KEEP_BYTES + _DIAG_KEEP_BYTES + _TAIL_KEEP_BYTES),
-        ),
+    path_note = (
+        f"full unfiltered output saved at `{spill_path}`; inspect targeted line ranges via `read_file` or `rg`"
+        if spill_path is not None
+        else "redirect verbose stdout/stderr to `./tmp/` when full logs are needed"
     )
-    head_budget = max(512, int(_HEAD_KEEP_BYTES * scale))
-    diag_budget = max(256, int(_DIAG_KEEP_BYTES * scale))
-    tail_budget = max(512, int(_TAIL_KEEP_BYTES * scale))
+    banner_template = (
+        f"... [{total_lines:,} middle line(s) folded from {total_bytes:,} bytes / "
+        f"{total_lines:,} lines; {path_note}] ..."
+    )
+    diag_header = "[High-signal middle diagnostic lines]\n"
+    overhead_bytes = (
+        len(banner_template.encode("utf-8", errors="replace"))
+        + len(diag_header.encode("utf-8", errors="replace"))
+        + 16
+    )
+    available_body = max(0, max_inline_bytes - overhead_bytes)
+    base_total = float(_HEAD_KEEP_BYTES + _DIAG_KEEP_BYTES + _TAIL_KEEP_BYTES)
+    head_budget = min(_HEAD_KEEP_BYTES, int(available_body * (_HEAD_KEEP_BYTES / base_total)))
+    diag_budget = min(_DIAG_KEEP_BYTES, int(available_body * (_DIAG_KEEP_BYTES / base_total)))
+    tail_budget = min(_TAIL_KEEP_BYTES, max(0, available_body - head_budget - diag_budget))
 
-    head_lines, head_end_idx = _take_head_lines(lines, head_budget)
-    tail_lines, tail_start_idx = _take_tail_lines(lines, tail_budget, min_index=head_end_idx)
+    head_lines, head_end_idx = (
+        _take_head_lines(lines, head_budget) if head_budget >= 64 else ([], 0)
+    )
+    tail_lines, tail_start_idx = (
+        _take_tail_lines(lines, tail_budget, min_index=head_end_idx)
+        if tail_budget >= 64
+        else ([], total_lines)
+    )
 
     diag_lines: list[str] = []
-    if tail_start_idx > head_end_idx:
+    if diag_budget >= 64 and tail_start_idx > head_end_idx:
         diag_used = 0
         for idx in range(head_end_idx, tail_start_idx):
             raw_ln = lines[idx]
@@ -124,11 +139,6 @@ def fold_oversized_text(
             diag_used += cost
 
     omitted_lines = max(0, tail_start_idx - head_end_idx)
-    path_note = (
-        f"full unfiltered output saved at `{spill_path}`; inspect targeted line ranges via `read_file` or `rg`"
-        if spill_path is not None
-        else "redirect verbose stdout/stderr to `./tmp/` when full logs are needed"
-    )
     sections: list[str] = []
     if head_lines:
         sections.append("\n".join(head_lines))
@@ -142,12 +152,15 @@ def fold_oversized_text(
 
     folded = "\n".join(sections)
     if len(folded.encode("utf-8", errors="replace")) > max_inline_bytes:
-        folded = (
-            folded.encode("utf-8", errors="replace")[: max(128, max_inline_bytes - 4)]
-            .decode("utf-8", errors="ignore")
-            .rstrip()
-            + "\n..."
-        )
+        encoded = folded.encode("utf-8", errors="replace")
+        if max_inline_bytes >= 4:
+            folded = (
+                encoded[: max_inline_bytes - 3].decode("utf-8", errors="ignore").rstrip() + "..."
+            )
+            while len(folded.encode("utf-8", errors="replace")) > max_inline_bytes:
+                folded = folded[:-4] + "..." if len(folded) > 4 else folded[:max_inline_bytes]
+        else:
+            folded = encoded[:max_inline_bytes].decode("utf-8", errors="ignore")
     return folded, spill_path
 
 
@@ -158,7 +171,7 @@ def fold_oversized_mcp_result(
     tool_name: str,
     max_inline_bytes: int = _MAX_INLINE_TOOL_OUTPUT_BYTES,
 ) -> Any:
-    """Fold oversized `str` or `dict` string fields without breaking typed MCP return schemas."""
+    """Fold oversized `str` or `dict` string fields proportionally within `max_inline_bytes`."""
     if isinstance(result, str):
         return fold_oversized_text(
             result,
@@ -166,29 +179,46 @@ def fold_oversized_mcp_result(
             tool_name=tool_name,
             max_inline_bytes=max_inline_bytes,
         )[0]
-    if not isinstance(result, dict) or not result:
+    if not isinstance(result, dict) or not result or max_inline_bytes <= 0:
         return result
 
-    str_entries = [
+    all_str_entries = [
         (key, len(val.encode("utf-8", errors="replace")))
         for key, val in result.items()
-        if isinstance(val, str) and len(val) > 1024
+        if isinstance(val, str)
     ]
-    total_str_bytes = sum(sz for _, sz in str_entries)
+    total_str_bytes = sum(sz for _, sz in all_str_entries)
     if total_str_bytes <= max_inline_bytes:
         return result
 
+    # Water-filling proportional cap: preserve short fields verbatim and cap the largest fields
+    # evenly so total UTF-8 string bytes stay strictly `<= max_inline_bytes` with zero 4096 floor.
+    ordered = sorted(all_str_entries, key=lambda item: item[1])
+    remaining_budget = max_inline_bytes
+    field_caps: dict[Any, int] = {}
+    for idx, (_key, sz) in enumerate(ordered):
+        remaining_count = len(ordered) - idx
+        fair_share = remaining_budget // remaining_count
+        if sz <= fair_share:
+            remaining_budget -= sz
+        else:
+            remainder = remaining_budget - fair_share * remaining_count
+            for offset, (cap_key, _) in enumerate(ordered[idx:]):
+                field_caps[cap_key] = max(0, fair_share + (1 if offset < remainder else 0))
+            break
+
     updated = dict(result)
-    per_field_cap = max(4_096, max_inline_bytes // max(1, len(str_entries)))
-    for key, sz in str_entries:
-        if sz > per_field_cap:
-            folded_val, _ = fold_oversized_text(
-                updated[key],
-                log_directory=log_directory,
-                tool_name=f"{tool_name}-{key}",
-                max_inline_bytes=per_field_cap,
-            )
-            updated[key] = folded_val
+    for key, cap in field_caps.items():
+        if cap <= 0:
+            updated[key] = ""
+            continue
+        folded_val, _ = fold_oversized_text(
+            updated[key],
+            log_directory=log_directory,
+            tool_name=f"{tool_name}-{key}",
+            max_inline_bytes=cap,
+        )
+        updated[key] = folded_val
     return updated
 
 

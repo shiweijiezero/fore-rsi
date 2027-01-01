@@ -104,7 +104,7 @@ MAX_REPORT_CHART_SERIES = 8
 
 _ZH_STATUS = {
     "selecting": "选方向中",
-    "pending_confirmation": "待确认",
+    "pending_confirmation": "待审查",
     "approved": "已批准",
     "rejected": "已拒绝",
     "exploring": "探索中",

@@ -102,8 +102,12 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 prompt = runtime.begin_prompt(dispatched_mode)
                 runtime.active_turn = True
                 runtime.workflow_turn_active = True
-                runtime.awaiting_turn_start = False
-                runtime.awaiting_start_deadline = None
+                runtime.awaiting_turn_start = True
+                runtime.awaiting_start_deadline = (
+                    time.monotonic()
+                    + HEADLESS_AUTH_TIMEOUT_SECONDS
+                    + runtime.START_ACK_TIMEOUT_SECONDS
+                )
                 runtime.completed_step_cancelled = False
                 runtime.headless_steer_preempted = False
                 runtime.headless_awaiting_background = False
@@ -129,6 +133,12 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 ),
                 timeout=HEADLESS_AUTH_TIMEOUT_SECONDS,
             )
+            async with runtime.changed:
+                runtime.awaiting_turn_start = True
+                runtime.awaiting_start_deadline = (
+                    time.monotonic() + runtime.START_ACK_TIMEOUT_SECONDS
+                )
+                runtime.changed.notify_all()
             runtime.active_process_started_wall = time.time()
             process, job = await spawn_headless_tree(
                 command,
@@ -138,8 +148,34 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 stdout_mode=asyncio.subprocess.PIPE,
                 stderr_mode=asyncio.subprocess.PIPE,
             )
-            runtime.headless_process = process
-            runtime.headless_job = job
+            async with runtime.changed:
+                runtime.headless_process = process
+                runtime.headless_job = job
+                if runtime.headless_steer_preempted:
+                    runtime.headless_steer_preempted = False
+                    if runtime.steers:
+                        if dispatched_mode == "queue":
+                            steered_notes = "\n\n".join(
+                                entry["message"] for entry in runtime.steers if entry.get("message")
+                            )
+                            runtime.clear_steers()
+                            if steered_notes:
+                                prompt = f"{prompt}\n\n{steered_notes}"
+                                stdin_payload = format_agy_stream_user_input(
+                                    sanitize_composer_prompt(prompt)
+                                )
+                        elif len(runtime.steers) > 1:
+                            first_sender = runtime.steers[0]["sender"]
+                            merged_steer = "\n\n".join(
+                                entry["message"] for entry in runtime.steers if entry.get("message")
+                            )
+                            runtime.steers.clear()
+                            runtime.steers.append({"sender": first_sender, "message": merged_steer})
+                            prompt = merged_steer
+                            stdin_payload = format_agy_stream_user_input(
+                                sanitize_composer_prompt(prompt)
+                            )
+                runtime.changed.notify_all()
             assert process.stdout is not None and process.stderr is not None
             stderr_task = asyncio.create_task(process.stderr.read())
             outcome = _HeadlessStreamOutcome(
@@ -504,57 +540,59 @@ async def _handle_headless_turn_result_stdin(
         _close_headless_stdin(process)
         return _ParkWakeResult(continued=False, exited_from_park=False)
 
-    # 1. Immediately flush any pending in-turn gentle steer onto the warm stream.
-    steered_entries: list[dict[str, str]] = []
+    # 1. Immediately flush any pending in-turn gentle steer onto the warm stream, keeping it
+    # tracked as `pending_delivery="steer"` in `runtime.steers[0]` until `init`/`step_update`.
+    merged_steer = ""
     async with runtime.changed:
         if runtime.has_ready_steers:
-            if runtime.pending_delivery == "steer":
-                runtime.pending_delivery = None
-            steered_entries = [
+            raw_entries = [
                 {
                     "sender": str(entry.get("sender") or "workflow"),
                     "message": str(entry.get("message") or ""),
                 }
                 for entry in runtime.steers
             ]
-            runtime.clear_steers()
-            runtime.headless_stop_received = False
-            runtime.headless_stop_error = None
-            runtime.headless_awaiting_background = False
-            runtime.headless_in_flight_steps.clear()
-            runtime.changed.notify_all()
-    if steered_entries:
-        merged_steer = "\n\n".join(
-            text for entry in steered_entries if (text := str(entry.get("message") or "").strip())
-        )
-        if merged_steer:
-            steer_payload = format_agy_stream_user_input(sanitize_composer_prompt(merged_steer))
-            try:
-                await _write_headless_stream_line(process, steer_payload)
-                return _ParkWakeResult(
-                    continued=True,
-                    exited_from_park=False,
-                    dispatched_prompt=merged_steer,
-                    dispatched_mode="steer",
+            merged_steer = "\n\n".join(
+                text for entry in raw_entries if (text := str(entry.get("message") or "").strip())
+            )
+            if merged_steer:
+                first_sender = str(raw_entries[0].get("sender") or "workflow")
+                runtime.steers.clear()
+                runtime.steers.append({"sender": first_sender, "message": merged_steer})
+                runtime.begin_prompt("steer")
+                runtime.awaiting_turn_start = True
+                runtime.awaiting_start_deadline = (
+                    time.monotonic() + runtime.START_ACK_TIMEOUT_SECONDS
                 )
-            except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
-                await asyncio.to_thread(runtime.sync_owned_conversations)
-                await asyncio.to_thread(
-                    write_agy_auth_stamp, executable, status="ok", environment=env
-                )
-                async with runtime.changed:
-                    for entry in reversed(steered_entries):
-                        runtime.steers.appendleft(
-                            {
-                                "sender": str(entry.get("sender") or "workflow"),
-                                "message": str(entry.get("message") or ""),
-                            }
-                        )
-                    runtime.pending_delivery = None
-                    runtime.active_turn = False
-                    runtime.changed.notify_all()
-                _close_headless_stdin(process)
-                return _ParkWakeResult(continued=False, exited_from_park=True)
+                runtime.headless_stop_received = False
+                runtime.headless_stop_error = None
+                runtime.headless_awaiting_background = False
+                runtime.headless_in_flight_steps.clear()
+                runtime.changed.notify_all()
+            else:
+                runtime.clear_steers()
+                runtime.changed.notify_all()
+    if merged_steer:
+        steer_payload = format_agy_stream_user_input(sanitize_composer_prompt(merged_steer))
+        try:
+            await _write_headless_stream_line(process, steer_payload)
+            return _ParkWakeResult(
+                continued=True,
+                exited_from_park=False,
+                dispatched_prompt=merged_steer,
+                dispatched_mode="steer",
+            )
+        except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
+            await asyncio.to_thread(runtime.sync_owned_conversations)
+            await asyncio.to_thread(write_agy_auth_stamp, executable, status="ok", environment=env)
+            async with runtime.changed:
+                runtime.pending_delivery = None
+                runtime.awaiting_turn_start = False
+                runtime.awaiting_start_deadline = None
+                runtime.active_turn = False
+                runtime.changed.notify_all()
+            _close_headless_stdin(process)
+            return _ParkWakeResult(continued=False, exited_from_park=True)
 
     # 2. Current turn settled cleanly: release `wait_for_settle()` and park the warm daemon at 0 CPU.
     await asyncio.to_thread(runtime.sync_owned_conversations)
@@ -599,8 +637,10 @@ async def _handle_headless_turn_result_stdin(
                 next_prompt = runtime.begin_prompt(next_mode)
                 runtime.active_turn = True
                 runtime.workflow_turn_active = True
-                runtime.awaiting_turn_start = False
-                runtime.awaiting_start_deadline = None
+                runtime.awaiting_turn_start = True
+                runtime.awaiting_start_deadline = (
+                    time.monotonic() + runtime.START_ACK_TIMEOUT_SECONDS
+                )
                 runtime.completed_step_cancelled = False
                 runtime.headless_steer_preempted = False
                 runtime.headless_awaiting_background = False
@@ -798,7 +838,7 @@ async def apply_agy_headless_stream_line(
         async with runtime.changed:
             runtime.headless_stop_received = False
             runtime.headless_stop_error = None
-            runtime.accept_prompt()
+            runtime.acknowledge_turn_start()
             runtime.changed.notify_all()
         init_obj = event.get("init")
         if isinstance(init_obj, dict) and isinstance(model := init_obj.get("model"), str) and model:
@@ -810,10 +850,10 @@ async def apply_agy_headless_stream_line(
         step = event.get("step_update")
         if not isinstance(step, dict):
             return None
-        if runtime.pending_delivery is not None:
+        if runtime.pending_delivery is not None or runtime.awaiting_turn_start:
             async with runtime.changed:
-                if runtime.pending_delivery is not None:
-                    runtime.accept_prompt()
+                if runtime.pending_delivery is not None or runtime.awaiting_turn_start:
+                    runtime.acknowledge_turn_start()
                     runtime.changed.notify_all()
         step_conv_id = step.get("conversation_id")
         if step_conv_id and step_conv_id != event.get("conversation_id"):
@@ -840,10 +880,10 @@ async def apply_agy_headless_stream_line(
         if not isinstance(res, dict):
             return None
         bind_stream_conversation_id(runtime, res.get("conversation_id"))
-        if runtime.pending_delivery is not None:
+        if runtime.pending_delivery is not None or runtime.awaiting_turn_start:
             async with runtime.changed:
-                if runtime.pending_delivery is not None:
-                    runtime.accept_prompt()
+                if runtime.pending_delivery is not None or runtime.awaiting_turn_start:
+                    runtime.acknowledge_turn_start()
                     runtime.changed.notify_all()
         runtime.headless_in_flight_steps.clear()
         runtime.record_stream_activity(assistant_output=True)

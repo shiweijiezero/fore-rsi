@@ -13,12 +13,5 @@ In this `rsi-default` Workflow-layer session, roles supervise inner task runs an
 - Task charter: `{{ operator_intent_path }}` | Platform bug list: `{{ upstream_issues_path | default(session_directory ~ "/upstream_issues.md") }}`.
 - Immutable workflow versions: `{{ workspaces_directory }}/` | Shared cache: `{{ shared_cache.root }}/`.
 - Managed inner session `<inner>`: `<inner>/runtime/harnesses/` (raw transcripts), `<inner>/workspaces/<node>/`, `<inner>/explorations/<node>/artifacts/`, `<inner>/explorations/lineage.sqlite3`, and `<inner>/operator_intent.md`.
-{% endif %}Run commands non-interactively without pop-up questionnaire tools.
-
-{% include "principles/core_principles.j2" %}
-{% if reference_sessions %}
-
-Read-only `--reference` sessions:
-{% for ref in reference_sessions %}- `{{ ref.name }}`: `{{ ref.directory }}`{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}
-{% endfor %}Treat every `--reference` directory as strictly read-only.
 {% endif %}
+{% include "common/_non_interactive_and_references.j2" %}

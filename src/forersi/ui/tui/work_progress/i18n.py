@@ -24,7 +24,7 @@ from forersi.config import UiLanguage
 from forersi.utils.math_text import contains_cjk
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationItemStatus
-from forersi.workflow_runtimes.handoffs import quota_recovery as _qr
+from forersi.workflow_runtimes.monitoring import budget_pacing as _bp
 
 __all__ = [
     "ACTIVE_STATUSES",
@@ -106,7 +106,6 @@ class PauseDiagnostic:
     exhausted_model: str | None = None
     reset_eta: str | None = None
     quota_reset_due: bool = False
-    auto_resume_ready: bool = False
     full_detail: str = ""
     actor_member: str | None = None
     has_more_detail: bool = False
@@ -770,7 +769,6 @@ def summarize_pause_reason(
     language: UiLanguage,
     paused_at_epoch: float | None = None,
     now_epoch: float | None = None,
-    auto_resume_enabled: bool = False,
     quota_inspection: tuple[float | None, bool] | None = None,
     task_stop_evidence: str | None = None,
     ssh_disconnect_error: str | None = None,
@@ -806,7 +804,6 @@ def summarize_pause_reason(
         model: str | None = None,
         eta: str | None = None,
         due: bool = False,
-        auto: bool = False,
         actor_ov: str | None = None,
         trivial: bool = False,
     ) -> PauseDiagnostic:
@@ -835,7 +832,6 @@ def summarize_pause_reason(
             model,
             eta,
             due,
-            auto,
             fb.strip(),
             actor_ov or actor,
             more,
@@ -890,7 +886,7 @@ def summarize_pause_reason(
             else f"Spent ${sp:.2f} reached the review checkpoint (${tg:.2f}); ready to resume after inspection."
         )
         return _mk("spend_pause", "paused", sh, t, dt)
-    is_op = _qr.is_controlled_operator_stop_reason(raw)
+    is_op = _bp.is_controlled_operator_stop_reason(raw)
     if task_stop_cause == "operator" or is_op:
         term = task_stop_cause == "operator"
         t = ("已手动终止" if term else "已暂停") if zh else ("Terminated" if term else "Paused")
@@ -908,13 +904,11 @@ def summarize_pause_reason(
             trivial=not (raw_ml and not is_op and ("\n" in raw_ml or len(clean_raw) > 52)),
         )
     if branches and all(
-        "per-harness budget reached" in b or any(k in b for k in _qr.ROLLING_QUOTA_KEYWORDS)
+        "per-harness budget reached" in b or any(k in b for k in _bp.ROLLING_QUOTA_KEYWORDS)
         for b in branches
     ):
-        return _diagnose_quota(
-            raw, low, zh, now_epoch, auto_resume_enabled, quota_inspection, actor, _mk
-        )
-    if branches and all(any(k in b for k in _qr.AUTH_STOP_KEYWORDS) for b in branches):
+        return _diagnose_quota(raw, low, zh, now_epoch, quota_inspection, actor, _mk)
+    if branches and all(any(k in b for k in _bp.AUTH_STOP_KEYWORDS) for b in branches):
         t = "需要完成账号登录" if zh else "Sign-in required"
         return _mk(
             "auth",
@@ -1014,26 +1008,22 @@ def _diagnose_quota(
     low: str,
     zh: bool,
     now_ep: float | None,
-    auto_en: bool,
     q_insp: tuple[float | None, bool] | None,
     actor: str | None,
     mk: Any,
 ) -> PauseDiagnostic:
-    mem, mod = _qr.parse_quota_stop_actor_and_model(raw)
+    mem, mod = _bp.parse_quota_stop_actor_and_model(raw)
     cap = "per-harness budget reached" in low
     now = time.time() if now_ep is None else now_ep
     det, sw = (None, False) if (cap or q_insp is None) else q_insp
-    eta, due, ready = None, sw, auto_en if sw else False
+    eta, due = None, sw
     if not sw:
         if det is not None:
             rem = det - now
             if rem <= 0.0:
-                due, ready = (
-                    True,
-                    (-rem) >= _qr.QUOTA_AUTO_RESUME_GRACE_SECONDS if auto_en else False,
-                )
+                due = True
             else:
-                eta = _qr.format_compact_eta_seconds(rem)
+                eta = _ap.format_compact_eta_seconds(rem)
         elif not cap:
             eta = _ap.extract_quota_reset_hint(raw, now=now)
     az = _actor_zh(mem) if zh else ""
@@ -1061,31 +1051,11 @@ def _diagnose_quota(
             if zh
             else (f"{mod} quota reset ready" if mod else "Quota reset ready")
         )
-        dt = (
-            (
-                f"{who} 预计额度重置时间已到，正在自动尝试恢复…"
-                if auto_en
-                else f"{who} 预计额度重置时间已到。"
-            )
-            if zh
-            else (
-                f"{who} passed its quota reset window; auto-resuming…"
-                if auto_en
-                else f"{who} passed its quota reset window."
-            )
-        )
+        dt = f"{who} 预计额度重置时间已到。" if zh else f"{who} passed its quota reset window."
         tst = (
-            (
-                f"{mn} 预计额度重置时间已到，正在从断点恢复运行…"
-                if auto_en
-                else f"{mn} 预计额度重置时间已到，可恢复运行。"
-            )
+            f"{mn} 预计额度重置时间已到，可恢复运行。"
             if zh
-            else (
-                f"{mn} quota reset window reached; resuming…"
-                if auto_en
-                else f"{mn} quota reset window reached."
-            )
+            else f"{mn} quota reset window reached."
         )
     else:
         t = "当前模型额度已用尽" if zh else "Model quota reached"
@@ -1111,7 +1081,6 @@ def _diagnose_quota(
         model=mod or None,
         eta=None if due else eta,
         due=due,
-        auto=ready,
         actor_ov=mem or actor,
     )
 
@@ -1270,7 +1239,7 @@ def extract_pause_actor_member(raw_text: str) -> str | None:
             or (wg.endswith("s") and "-" in ag and ag.rsplit("-", 1)[-1].isdigit())
         ):
             return f"{wg}/{ag}"
-    qm, _ = _qr.parse_quota_stop_actor_and_model(raw_text)
+    qm, _ = _bp.parse_quota_stop_actor_and_model(raw_text)
     return qm if (qm and "/" in qm) else None
 
 
@@ -1399,6 +1368,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Experiment": "实验",
     "Review": "审查",
     "Reviewing": "审查中",
+    "Spot-checking": "抽检中",
     "Running (est. {duration})": "实验中（预计 {duration}）",
     "Reusable contributions": "可复用产出",
     "External references": "外部引用",
@@ -1531,6 +1501,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Analyzing results…": "分析实验结果…",
     "Auditing {item} publication…": "终审 {item} 发布…",
     "Auditing publication batch…": "批量终审候选发布…",
+    "Spot-checking {item}…": "抽检 {item} 中…",
+    "Spot-checking…": "抽检中…",
     "Auditing workflow…": "终审候选工作流…",
     "Cross-branch review…": "跨分支巡检与总结…",
     "Curating knowledge…": "整理本场知识…",
@@ -1696,7 +1668,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Refreshing {agent} conversation in place…": "正在原位刷新 {agent} 对话窗口…",
     "Details": "详情",
     "▶ Resume": "▶ 恢复运行",
-    "○ Auto-resume": "○ 自动续跑",
     "Details [d]": "详情 [d]",
     "Pause & fault diagnostics": "异常与暂停诊断",
     "Collapse": "收起",

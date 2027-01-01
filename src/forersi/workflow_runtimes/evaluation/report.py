@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import posixpath
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
@@ -169,7 +169,24 @@ class ExperimentResultRecord(BaseModel):
     def _normalize_metrics(cls, value: object) -> object:
         return _coerce_ordered_metrics(value)
 
-    @field_validator("summary", "submitted_by", "submitted_at")
+    @field_validator("summary")
+    @classmethod
+    def _reject_private_eval_in_summary(cls, value: str, info: ValidationInfo) -> str:
+        stripped = value.strip()
+        if isinstance(info.context, Mapping) and info.context.get("from_storage"):
+            return stripped
+        if stripped and (
+            PRIVATE_EVAL_CONTAINER_NAME in stripped
+            or "runtime/private_eval" in stripped.replace("\\", "/")
+        ):
+            raise ValueError(
+                "Summary must not mention or leak isolated private holdout paths "
+                "(`.private_eval/` or `runtime/private_eval/`); keep private paths in "
+                "`hidden_detail_paths` only."
+            )
+        return stripped
+
+    @field_validator("submitted_by", "submitted_at")
     @classmethod
     def _strip_optional_text(cls, value: str) -> str:
         return value.strip()
@@ -393,27 +410,36 @@ def _path_has_private_eval_segment(raw_path: str) -> bool:
     )
 
 
-def _is_private_eval_path(raw_path: str) -> bool:
+def _is_private_eval_path(
+    raw_path: str,
+    *,
+    base_directories: Sequence[Path] = (),
+) -> bool:
     """Return True when `raw_path` (or its resolved symlink target) references `.private_eval/` or `runtime/private_eval/`."""
     stripped = strip_evidence_locator(raw_path).strip()
     if not stripped:
         return False
     if _path_has_private_eval_segment(stripped):
         return True
-    try:
-        candidate = Path(stripped).expanduser()
-        resolved = str(candidate.resolve())
-        if _path_has_private_eval_segment(resolved):
-            return True
-    except (OSError, RuntimeError, ValueError):
+    candidate = Path(stripped).expanduser()
+    probes: list[Path] = [candidate]
+    if not candidate.is_absolute():
+        for base_dir in base_directories:
+            probes.append(base_dir / candidate)
+    for probe in probes:
         try:
-            for parent in Path(stripped).expanduser().parents:
-                if parent.is_symlink() or parent.exists():
-                    if _path_has_private_eval_segment(str(parent.resolve())):
-                        return True
-                    break
+            resolved = str(probe.resolve())
+            if _path_has_private_eval_segment(resolved):
+                return True
         except (OSError, RuntimeError, ValueError):
-            return False
+            try:
+                for parent in probe.parents:
+                    if parent.is_symlink() or parent.exists():
+                        if _path_has_private_eval_segment(str(parent.resolve())):
+                            return True
+                        break
+            except (OSError, RuntimeError, ValueError):
+                continue
     return False
 
 

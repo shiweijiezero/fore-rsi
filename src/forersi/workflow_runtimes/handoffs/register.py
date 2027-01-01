@@ -18,8 +18,8 @@ from forersi.agent_runtimes.usage.store import encode_member_stem
 from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
-from forersi.utils.prompt_renderer import format_human_kv, format_human_list
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, task_state
+from forersi.workflow_runtimes.handoffs.prompt_filters import format_human_kv, format_human_list
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     OPERATOR_INTENT_FILENAME,
     extract_operator_intent_headings,
@@ -54,9 +54,9 @@ OPERATOR_INTENT_CONTEXT_HEADING = WorkflowConfig.OPERATOR_INTENT_CONTEXT_HEADING
 OPERATOR_INTENT_DELTA_HEADING = "# Task Requirements Update (`operator_intent.md` delta)"
 WORKING_REGISTER_FILENAME = "working_register.md"
 WORKING_REGISTER_HEADING = WorkflowConfig.WORKING_REGISTER_HEADING
-SEAT_SCRATCHPAD_DIVIDER = "<!-- FORERSI_SEAT_SCRATCHPAD_BELOW -->"
 SEAT_SCRATCHPAD_HEADING = "## Persistent Seat Scratchpad & Suspended Branches"
-_SEAT_SCRATCHPAD_PLACEHOLDER = (
+_LEGACY_SEAT_SCRATCHPAD_DIVIDER = "<!-- FORERSI_SEAT_SCRATCHPAD_BELOW -->"
+_LEGACY_SEAT_SCRATCHPAD_PLACEHOLDER = (
     "<!-- Seat-owned persistent notes preserved across steps and -2/-3 shifts. -->"
 )
 
@@ -219,15 +219,18 @@ def read_operator_intent_block_signatures(raw_text: str) -> tuple[str, ...]:
 
 
 def format_operator_intent_context_block(session_dir: Path) -> tuple[str, str]:
-    """Render `operator_intent.md` in full for Turn-1 or compaction re-anchor turns."""
+    """Return a concise natural-language disk pointer to `operator_intent.md` without dumping its body."""
     intent_path, digest, revision, full_text = read_operator_intent_snapshot(session_dir)
     if not full_text:
         return "", ""
-    rev_c = f"revision={revision}, " if revision > 0 else ""
-    header = (
-        f"{OPERATOR_INTENT_CONTEXT_HEADING}\n- Source: `{intent_path}` ({rev_c}sha256=`{digest}`)"
+    headings = extract_operator_intent_headings(full_text)
+    rev_note = f" (revision {revision})" if revision > 0 else ""
+    latest_note = f" (latest section: `{headings[-1]}`)" if headings else ""
+    text = (
+        f"Read the current task requirements in `{intent_path}`{rev_note}{latest_note} "
+        "directly with `read_file` before acting."
     )
-    return f"{header}\n\n{full_text}", digest
+    return text, digest
 
 
 def format_operator_intent_delta_block(
@@ -235,41 +238,45 @@ def format_operator_intent_delta_block(
     *,
     delivered_blocks: Sequence[str],
 ) -> tuple[str, str, tuple[str, ...]]:
-    """Render newly added or modified `## [...]` blocks from `operator_intent.md`."""
+    """Return a concise natural-language disk pointer when `operator_intent.md` gained new or edited entries."""
     intent_path, digest, revision, full_text = read_operator_intent_snapshot(session_dir)
     if not full_text:
         return "", "", ()
     current_sigs = read_operator_intent_block_signatures(full_text)
     _, parsed = split_operator_intent_document(full_text)
     if not delivered_blocks or not parsed:
-        return format_operator_intent_context_block(session_dir)[0], digest, current_sigs
+        pointer, _ = format_operator_intent_context_block(session_dir)
+        return pointer, digest, current_sigs
     delivered_set = set(delivered_blocks)
-    deltas = [
-        full_sec
-        for full_sec, _, body in parsed
+    changed_headings = [
+        heading.strip()
+        for _, heading, body in parsed
         if (sig := " ".join(body.split())) and sig not in delivered_set
     ]
-    if not deltas:
+    if not changed_headings:
         return "", digest, current_sigs
-    rev_c = f"revision={revision}, " if revision > 0 else ""
-    header = (
-        f"{OPERATOR_INTENT_DELTA_HEADING}\n- Source: `{intent_path}` ({rev_c}sha256=`{digest}`)"
+    rev_note = f" (revision {revision})" if revision > 0 else ""
+    latest_note = f", including `{changed_headings[-1]}`" if changed_headings[-1] else ""
+    text = (
+        f"Task requirements were updated in `{intent_path}`{rev_note}{latest_note}. "
+        "Read the latest entries directly with `read_file` before continuing."
     )
-    return f"{header}\n\n" + "\n\n".join(deltas).strip(), digest, current_sigs
+    return text, digest, current_sigs
 
 
 def build_operator_intent_pointer_lines(session_dir: Path) -> list[str]:
-    """Build single-line `operator_intent.md` disk pointer for ordinary steps."""
-    intent_path, digest, revision, raw_text = read_operator_intent_snapshot(session_dir)
+    """Build a natural single-line `operator_intent.md` disk pointer without machine hashes."""
+    intent_path, _, revision, raw_text = read_operator_intent_snapshot(session_dir)
     if not raw_text:
         return []
     headings = extract_operator_intent_headings(raw_text)
-    latest_c = f"; latest `{headings[-1]}`" if headings else ""
-    rev_c = f"revision={revision}, " if revision > 0 else ""
-    return [
-        f"- Task requirements (`{intent_path}`, {rev_c}sha256=`{digest}`, "
-        f"{len(raw_text.encode('utf-8')):,} bytes{latest_c}): read directly via `read_file` when needed."
-    ]
+    details: list[str] = []
+    if revision > 0:
+        details.append(f"revision {revision}")
+    if headings:
+        details.append(f"latest `{headings[-1]}`")
+    suffix = f" ({', '.join(details)})" if details else ""
+    return [f"- Task requirements are in `{intent_path}`{suffix}; read directly via `read_file`."]
 
 
 # ------------------------------------------------------------------
@@ -361,23 +368,32 @@ def restore_operator_intent_delivery(
 
 
 def extract_seat_scratchpad_notes(register_file: Path) -> str:
-    """Extract seat-authored notes below `SEAT_SCRATCHPAD_DIVIDER` in `register_file`."""
+    """Extract seat-authored notes below `SEAT_SCRATCHPAD_HEADING` in `register_file`."""
     if not register_file.is_file():
         return ""
     raw = ""
     with suppress(OSError, UnicodeDecodeError):
         raw = register_file.read_text(encoding="utf-8", errors="replace")
     tail = (
-        raw.split(SEAT_SCRATCHPAD_DIVIDER, 1)[1]
-        if SEAT_SCRATCHPAD_DIVIDER in raw
-        else (raw.split(SEAT_SCRATCHPAD_HEADING, 1)[1] if SEAT_SCRATCHPAD_HEADING in raw else "")
+        raw.split(SEAT_SCRATCHPAD_HEADING, 1)[1]
+        if SEAT_SCRATCHPAD_HEADING in raw
+        else (
+            raw.split(_LEGACY_SEAT_SCRATCHPAD_DIVIDER, 1)[1]
+            if _LEGACY_SEAT_SCRATCHPAD_DIVIDER in raw
+            else ""
+        )
     )
     if not tail:
         return ""
     return "\n".join(
         ln.rstrip()
         for ln in tail.splitlines()
-        if ln.strip() not in (SEAT_SCRATCHPAD_HEADING, _SEAT_SCRATCHPAD_PLACEHOLDER)
+        if ln.strip()
+        not in (
+            SEAT_SCRATCHPAD_HEADING,
+            _LEGACY_SEAT_SCRATCHPAD_DIVIDER,
+            _LEGACY_SEAT_SCRATCHPAD_PLACEHOLDER,
+        )
     ).strip()
 
 
@@ -387,7 +403,7 @@ def archive_and_clear_seat_scratchpad(
     *,
     reason: str = "",
 ) -> Path | None:
-    """Archive non-empty seat scratchpad notes on `kick_and_respawn` and reset the scratchpad block."""
+    """Archive non-empty seat scratchpad notes on causal reset and reset the scratchpad block."""
     reg_file = working_register_path(session_directory, active_member)
     if not reg_file.is_file():
         return None
@@ -396,23 +412,25 @@ def archive_and_clear_seat_scratchpad(
         raw = ""
         with suppress(OSError, UnicodeDecodeError):
             raw = reg_file.read_text(encoding="utf-8", errors="replace")
-        top_half = raw.split(SEAT_SCRATCHPAD_DIVIDER, 1)[0].split(SEAT_SCRATCHPAD_HEADING, 1)[0]
+        top_half = raw.split(_LEGACY_SEAT_SCRATCHPAD_DIVIDER, 1)[0].split(
+            SEAT_SCRATCHPAD_HEADING, 1
+        )[0]
         archive_path: Path | None = None
         if notes:
             seq = len(list(reg_file.parent.glob(f"{reg_file.stem}.kick-*.archived.md"))) + 1
             archive_path = reg_file.with_name(f"{reg_file.stem}.kick-{seq}.archived.md")
+            clean_reason = (
+                reason.strip().replace("_", " ") if reason.strip() else "directional reset"
+            )
             header = (
                 f"# Archived Seat Scratchpad (`{active_member or reg_file.stem}`)\n"
-                f"- Reason: {reason.strip() or 'directional_reset'}\n\n"
+                f"- Reason: {clean_reason}\n\n"
             )
             try:
                 write_private_text(archive_path, header + notes + "\n")
             except OSError as error:
                 logger.warning("Failed to archive seat scratchpad to {}: {}", archive_path, error)
-        cleared = (
-            f"{top_half.rstrip()}\n\n{SEAT_SCRATCHPAD_DIVIDER}\n"
-            f"{SEAT_SCRATCHPAD_HEADING}\n{_SEAT_SCRATCHPAD_PLACEHOLDER}\n"
-        )
+        cleared = f"{top_half.rstrip()}\n\n{SEAT_SCRATCHPAD_HEADING}\n"
         with suppress(OSError):
             write_private_text(reg_file, cleared)
     return archive_path
@@ -481,12 +499,12 @@ def build_and_persist_working_register(
             default_topics=default_topics,
         )
         focus_bits = [
-            f"session=`{resolved.name}`",
-            *([f"member=`{active_member}`"] if active_member else []),
-            *([f"step=`{active_step}`"] if active_step else []),
-            f"compactions={compaction_events}",
+            f"session `{resolved.name}`",
+            *([f"member `{active_member}`"] if active_member else []),
+            *([f"step `{active_step}`"] if active_step else []),
+            f"{compaction_events} compaction(s)",
         ]
-        lines: list[str] = [WORKING_REGISTER_HEADING, "- Live focus: " + " | ".join(focus_bits)]
+        lines: list[str] = [WORKING_REGISTER_HEADING, "- Live focus: " + ", ".join(focus_bits)]
         if goal or constraint_lines or intent_ptr:
             lines.extend(
                 [
@@ -509,9 +527,7 @@ def build_and_persist_working_register(
             )
         lines.extend(
             [
-                f"\n{SEAT_SCRATCHPAD_DIVIDER}",
-                SEAT_SCRATCHPAD_HEADING,
-                _SEAT_SCRATCHPAD_PLACEHOLDER,
+                f"\n{SEAT_SCRATCHPAD_HEADING}",
                 *([preserved_scratchpad] if preserved_scratchpad else []),
             ]
         )
@@ -552,7 +568,9 @@ def _extract_persisted_dynamic_sections(register_file: Path) -> list[tuple[str, 
         text = register_file.read_text(encoding="utf-8", errors="replace")
     if not text.strip():
         return []
-    text = text.split(SEAT_SCRATCHPAD_DIVIDER, 1)[0].split(f"\n{SEAT_SCRATCHPAD_HEADING}", 1)[0]
+    text = text.split(_LEGACY_SEAT_SCRATCHPAD_DIVIDER, 1)[0].split(
+        f"\n{SEAT_SCRATCHPAD_HEADING}", 1
+    )[0]
     preserved: list[tuple[str, list[str]]] = []
     for chunk in re.split(r"(?m)^##\s+", text)[1:]:
         head, _, body = chunk.partition("\n")
@@ -583,44 +601,37 @@ def append_working_register_reminder(
     default_topics: Sequence[PrincipleTopic] = (),
     items: Sequence[ExplorationItem] | None = None,
 ) -> str:
-    """Persist `<session>/runtime/registers/<seat>.md` and append a compact pointer or re-anchor tail."""
-    needs_full = compaction_reanchor_due or any(s and s.strip() for s in latest_steers)
-    base_prompt = prompt
+    """Persist `<session>/runtime/registers/<seat>.md` on disk and append a crisp path-only reminder."""
+    needs_write_refresh = compaction_reanchor_due or any(s and s.strip() for s in latest_steers)
     effective_dynamic: Sequence[tuple[str, Sequence[str]]] = dynamic_sections
     reg_file = working_register_path(session_directory, active_member)
-    if WORKING_REGISTER_HEADING in prompt:
-        heading_pos = prompt.rfind(WORKING_REGISTER_HEADING)
-        existing_tail = prompt[heading_pos:]
-        if not needs_full or _FULL_WORKING_REGISTER_SECTION_MARKER in existing_tail:
-            return prompt
-        from forersi.agent_runtimes.usage.transcript_heritage import FORERSI_INJECTED_START
-
-        prefix = prompt[:heading_pos].rstrip()
-        if prefix.endswith(FORERSI_INJECTED_START):
-            prefix = prefix[: -len(FORERSI_INJECTED_START)].rstrip()
-        base_prompt = prefix
-        if not effective_dynamic:
-            effective_dynamic = _extract_persisted_dynamic_sections(reg_file)
+    if str(reg_file) in prompt and not needs_write_refresh and not (touched_paths or planned_paths):
+        return prompt
+    if not effective_dynamic and reg_file.is_file():
+        effective_dynamic = _extract_persisted_dynamic_sections(reg_file)
 
     header_stale = False
     if reg_file.is_file():
-        expected_step = f"step=`{active_step}`" if active_step else ""
-        expected_comp = f"compactions={compaction_events}"
+        expected_step = f"step `{active_step}`" if active_step else ""
+        expected_comp = f"{compaction_events} compaction(s)"
         with suppress(OSError):
             first_lines = "\n".join(
                 reg_file.read_text(encoding="utf-8", errors="replace").splitlines()[:6]
             )
-            header_stale = (bool(expected_step) and expected_step not in first_lines) or (
-                expected_comp not in first_lines
+            header_stale = (
+                (bool(expected_step) and expected_step not in first_lines)
+                or (expected_comp not in first_lines)
+                or ("compactions=" in first_lines)
+                or ("session=`" in first_lines)
             )
     should_write = (
-        needs_full
+        needs_write_refresh
         or not reg_file.is_file()
         or header_stale
         or bool(touched_paths or planned_paths or effective_dynamic)
     )
     if should_write:
-        register_md, reanchor_paths = build_and_persist_working_register(
+        _, reanchor_paths = build_and_persist_working_register(
             session_directory,
             target_session_directory=target_session_directory,
             active_step=active_step,
@@ -637,65 +648,38 @@ def append_working_register_reminder(
             items=items,
         )
     else:
-        register_md = ""
         reanchor_paths = ()
 
-    if needs_full:
-        tail_body = register_md
-    else:
-        resolved = session_directory.expanduser().resolve()
-        target_session = _resolve_target_session(resolved, target_session_directory)
-        intent_lines = list(
-            dict.fromkeys(
-                (
-                    *build_operator_intent_pointer_lines(resolved),
-                    *(
-                        build_operator_intent_pointer_lines(target_session)
-                        if target_session != resolved
-                        else ()
-                    ),
-                )
-            )
-        )
-        focus = [
-            f"session=`{resolved.name}`",
-            *([f"member=`{active_member}`"] if active_member else []),
-            *([f"step=`{active_step}`"] if active_step else []),
-            f"compactions={compaction_events}",
-            f"register=`{reg_file}`",
-        ]
-        dynamic_preview = [
-            f"- {sec_title.strip()}: {first_row}"
-            for sec_title, sec_rows in effective_dynamic
-            if sec_title.strip()
-            and (
-                first_row := next(
-                    (row.strip().lstrip("- ").strip() for row in sec_rows if row and row.strip()),
-                    "",
-                )
-            )
-        ]
-        tail_body = "\n".join(
-            [
-                WORKING_REGISTER_HEADING,
-                "- Live focus: " + " | ".join(focus),
-                *dynamic_preview,
-                *intent_lines,
-            ]
-        )
+    resolved = session_directory.expanduser().resolve()
+    target_session = _resolve_target_session(resolved, target_session_directory)
+    intent_paths: list[Path] = []
+    for candidate_dir in (resolved, target_session):
+        intent_path, _, _, raw_text = read_operator_intent_snapshot(candidate_dir)
+        if raw_text and intent_path not in intent_paths:
+            intent_paths.append(intent_path)
 
-    # `periodic_principles_refresh.j2` already owns post-compaction principles re-anchoring;
-    # only append matched standards here when explicit file touches or planned paths triggered them.
-    reminder = format_working_register_reminder(
-        tail_body,
-        reanchor_paths=reanchor_paths,
-        require_self_read=bool(touched_paths or planned_paths),
-        compacted=compaction_reanchor_due,
-        compaction_events=compaction_events,
-    )
-    if not reminder:
-        return base_prompt
-    from forersi.agent_runtimes.usage.transcript_heritage import wrap_injected_prompt_block
-
-    wrapped = wrap_injected_prompt_block(reminder)
-    return f"{base_prompt.rstrip()}\n\n{wrapped}" if base_prompt.strip() else wrapped
+    sentences: list[str] = []
+    if str(reg_file) not in prompt:
+        if intent_paths:
+            intent_refs = " and ".join(f"`{p}`" for p in intent_paths)
+            sentences.append(
+                f"Your seat working register is at `{reg_file}`, and the current task requirements "
+                f"are in {intent_refs}; read them directly with `read_file` whenever you need to re-ground."
+            )
+        else:
+            sentences.append(
+                f"Your seat working register is at `{reg_file}`; read or update it directly on disk as needed."
+            )
+    clean_steers = [s.strip() for s in latest_steers if s and s.strip()]
+    if clean_steers:
+        sentences.append("Recent steering note(s): " + " ".join(clean_steers))
+    if (touched_paths or planned_paths) and reanchor_paths:
+        joined = ", ".join(f"`{p}`" for p in reanchor_paths)
+        sentences.append(
+            f"Before settling this step, check complete post-edit modules, callers, raw `artifacts/`, "
+            f"and {joined} on disk beyond `git diff`."
+        )
+    tail = " ".join(sentences).strip()
+    if not tail:
+        return prompt
+    return f"{prompt.rstrip()}\n\n{tail}" if prompt.strip() else tail

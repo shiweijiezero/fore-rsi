@@ -167,6 +167,7 @@ class SharedPlaywrightMcpServer:
         self._closed_event = asyncio.Event()
         self._process: asyncio.subprocess.Process | None = None
         self._job: WindowsProcessJob | None = None
+        self._stderr_drain_task: asyncio.Task[None] | None = None
         self._url: str | None = None
         self._unavailable = False
         self._closed = False
@@ -229,70 +230,137 @@ class SharedPlaywrightMcpServer:
                 self._unavailable = True
                 return None
 
-            try:
-                port = _reserve_loopback_port()
-            except OSError as error:
-                self._unavailable = True
-                logger.debug("Skipping shared Playwright MCP server: {}", error)
-                return None
-
-            command = _build_server_command(
-                launcher,
-                browser_args,
-                port=port,
-                idle_timeout_ms=self._idle_timeout_ms,
-            )
             cwd = self._resolve_cwd()
             ready_timeout = self._effective_start_timeout(via_npx=launcher.via_npx)
-            process: asyncio.subprocess.Process | None = None
-            job: WindowsProcessJob | None = None
-            try:
-                process, job = await spawn_headless_tree(
-                    command,
-                    cwd=cwd,
-                    env=env,
-                    stdin_mode=asyncio.subprocess.DEVNULL,
-                    stdout_mode=asyncio.subprocess.DEVNULL,
-                    stderr_mode=asyncio.subprocess.DEVNULL,
-                )
-                ready = await self._wait_for_ready(
-                    process,
-                    port=port,
-                    timeout_seconds=ready_timeout,
-                )
-            except asyncio.CancelledError:
-                if process is not None:
-                    await _reap_tree(process, job)
-                elif job is not None:
-                    with suppress(OSError):
-                        job.close()
-                raise
-            except (OSError, RuntimeError) as error:
-                if process is not None:
-                    await _reap_tree(process, job)
-                elif job is not None:
-                    with suppress(OSError):
-                        job.close()
-                self._unavailable = True
-                logger.debug("Shared Playwright MCP server could not start: {}", error)
-                return None
+            max_launch_attempts = 3
+            last_exit_code: int | None = None
+            last_stderr_snippet = ""
 
-            if not ready or self._closed:
-                await _reap_tree(process, job)
-                if not self._closed:
+            async def _drain_stderr(stream: asyncio.StreamReader, buf: bytearray) -> None:
+                with suppress(OSError, asyncio.CancelledError):
+                    while chunk := await stream.read(4096):
+                        buf.extend(chunk)
+                        if len(buf) > 8192:
+                            del buf[:-4096]
+
+            for attempt in range(1, max_launch_attempts + 1):
+                if self._closed:
+                    return None
+                try:
+                    port = _reserve_loopback_port()
+                except OSError as error:
+                    if attempt < max_launch_attempts:
+                        continue
                     self._unavailable = True
-                    logger.warning(
-                        "Shared Playwright MCP server did not become ready within {:.1f}s (exit={}).",
-                        ready_timeout,
-                        process.returncode,
-                    )
-                return None
+                    logger.debug("Skipping shared Playwright MCP server: {}", error)
+                    return None
 
-            self._process = process
-            self._job = job
-            self._url = f"http://{_LOOPBACK_HOST}:{port}/mcp"
-            logger.debug("Started shared Playwright MCP server at {}", self._url)
-            return self._url
+                command = _build_server_command(
+                    launcher,
+                    browser_args,
+                    port=port,
+                    idle_timeout_ms=self._idle_timeout_ms,
+                )
+                process: asyncio.subprocess.Process | None = None
+                job: WindowsProcessJob | None = None
+                stderr_tail = bytearray()
+                stderr_drain_task: asyncio.Task[None] | None = None
+
+                try:
+                    process, job = await spawn_headless_tree(
+                        command,
+                        cwd=cwd,
+                        env=env,
+                        stdin_mode=asyncio.subprocess.DEVNULL,
+                        stdout_mode=asyncio.subprocess.DEVNULL,
+                        stderr_mode=asyncio.subprocess.PIPE,
+                    )
+                    if process.stderr is not None:
+                        stderr_drain_task = asyncio.create_task(
+                            _drain_stderr(process.stderr, stderr_tail)
+                        )
+                    ready = await self._wait_for_ready(
+                        process,
+                        port=port,
+                        timeout_seconds=ready_timeout,
+                    )
+                except asyncio.CancelledError:
+                    import anyio
+
+                    with anyio.CancelScope(shield=True):
+                        if process is not None:
+                            await _reap_tree(process, job)
+                        elif job is not None:
+                            with suppress(OSError):
+                                job.close()
+                        if stderr_drain_task is not None:
+                            stderr_drain_task.cancel()
+                            with suppress(asyncio.CancelledError, OSError):
+                                await stderr_drain_task
+                    raise
+                except (OSError, RuntimeError) as error:
+                    import anyio
+
+                    with anyio.CancelScope(shield=True):
+                        if process is not None:
+                            await _reap_tree(process, job)
+                        elif job is not None:
+                            with suppress(OSError):
+                                job.close()
+                        if stderr_drain_task is not None:
+                            stderr_drain_task.cancel()
+                            with suppress(asyncio.CancelledError, OSError):
+                                await stderr_drain_task
+                    self._unavailable = True
+                    logger.debug("Shared Playwright MCP server could not start: {}", error)
+                    return None
+
+                if ready and not self._closed:
+                    self._process = process
+                    self._job = job
+                    self._stderr_drain_task = stderr_drain_task
+                    self._url = f"http://{_LOOPBACK_HOST}:{port}/mcp"
+                    logger.debug("Started shared Playwright MCP server at {}", self._url)
+                    return self._url
+
+                last_exit_code = process.returncode
+                import anyio
+
+                with anyio.CancelScope(shield=True):
+                    await _reap_tree(process, job)
+                    if stderr_drain_task is not None:
+                        with suppress(TimeoutError, asyncio.CancelledError, OSError):
+                            await asyncio.wait_for(stderr_drain_task, timeout=0.5)
+                        if not stderr_drain_task.done():
+                            stderr_drain_task.cancel()
+                            with suppress(asyncio.CancelledError, OSError):
+                                await stderr_drain_task
+                last_stderr_snippet = _format_stderr_snippet(
+                    stderr_tail.decode("utf-8", errors="replace")
+                )
+                if self._closed:
+                    return None
+                if last_exit_code is not None and attempt < max_launch_attempts:
+                    logger.debug(
+                        "Shared Playwright MCP server exited early on port {} (attempt {}/{}, exit={}{}); retrying on a fresh port.",
+                        port,
+                        attempt,
+                        max_launch_attempts,
+                        last_exit_code,
+                        f", stderr={last_stderr_snippet}" if last_stderr_snippet else "",
+                    )
+                    continue
+                break
+
+            if not self._closed:
+                self._unavailable = True
+                logger.warning(
+                    "Shared Playwright MCP server did not become ready within {:.1f}s (exit={}{}).",
+                    ready_timeout,
+                    last_exit_code,
+                    f", stderr={last_stderr_snippet}" if last_stderr_snippet else "",
+                )
+            return None
 
     async def close(self) -> None:
         """Deterministically reap any in-flight bootstrap subprocess, Node MCP server, and Chromium descendants."""
@@ -561,12 +629,18 @@ class SharedPlaywrightMcpServer:
     async def _terminate_locked(self) -> None:
         process, self._process = self._process, None
         job, self._job = self._job, None
+        stderr_task, self._stderr_drain_task = self._stderr_drain_task, None
         self._url = None
         if process is not None:
             await _reap_tree(process, job)
         elif job is not None:
             with suppress(OSError):
                 job.close()
+        if stderr_task is not None:
+            if not stderr_task.done():
+                stderr_task.cancel()
+            with suppress(asyncio.CancelledError, OSError):
+                await stderr_task
 
 
 def _managed_package_dir() -> Path:

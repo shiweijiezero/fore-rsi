@@ -592,6 +592,7 @@ fn load_live_section<T>(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn upsert_top_level_bool(content: &str, key: &str, value: bool) -> String {
     let replacement = format!("{key} = {value}");
     let mut lines: Vec<String> = content.lines().map(|line| line.to_string()).collect();

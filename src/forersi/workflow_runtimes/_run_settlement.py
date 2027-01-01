@@ -31,8 +31,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
 
-from forersi.workflow_runtimes.handoffs.quota_recovery import is_controlled_operator_stop_reason
 from forersi.workflow_runtimes.handoffs.turn_errors import extract_turn_faults
+from forersi.workflow_runtimes.monitoring.budget_pacing import is_controlled_operator_stop_reason
 from forersi.workflow_runtimes.monitoring.member_snapshot import read_preserved_pause_member_states
 from forersi.workflow_runtimes.types import WorkflowState
 
@@ -115,6 +115,8 @@ class _RunSettlement:
         if self.settlement is not None:
             return self.settlement
         if workflow.standby or workflow.storage_abandoned:
+            return None
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             return None
         if isinstance(exc, asyncio.CancelledError) or workflow.is_operator_host_stopping():
             if workflow.is_operator_host_stopping() and not workflow.host_cancelled:
@@ -355,22 +357,30 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
         workflow.ensure_node_usage_loaded()
     if workflow.resume or workflow.standby:
         try:
-            await workflow.refresh_member_tool_calls(include_saved=True)
+            await workflow.refresh_member_tool_calls(include_saved=True, force_recount_saved=True)
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
             logger.warning("Skipping initial member tool-call refresh: {}", exc)
 
+    unlatched_error: BaseException | None = None
+    post_latch_error: BaseException | None = None
     try:
         async with workflow.subflow_tasks:
             try:
                 raw_outcome = await workflow.run_workflow(workspace_id)
             except BaseException as exc:
                 settlement_ctl.latch_exception(workflow, exc)
-                if not settlement_ctl.is_latched and isinstance(exc, asyncio.CancelledError):
-                    caught_unlatched_cancel = True
-                    if raw_outcome is None and not workflow.standby:
-                        raw_outcome = WorkflowState.STOPPED
+                if not settlement_ctl.is_latched:
+                    if isinstance(exc, asyncio.CancelledError):
+                        caught_unlatched_cancel = True
+                        if raw_outcome is None and not workflow.standby:
+                            raw_outcome = WorkflowState.STOPPED
+                    elif isinstance(exc, (KeyboardInterrupt, SystemExit)) or (
+                        workflow.standby or workflow.storage_abandoned
+                    ):
+                        unlatched_error = exc
                 if (
                     not settlement_ctl.is_latched
+                    and not isinstance(exc, (KeyboardInterrupt, SystemExit))
                     and workflow.is_operator_host_stopping()
                     and not isinstance(exc, asyncio.CancelledError)
                 ):
@@ -391,11 +401,31 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                     workflow.publish_agent_states(paused_all=True)
                 await run_teardown_sequence(workflow.close_workflow)
     except BaseException as exc:
+        was_latched = settlement_ctl.is_latched
         settlement_ctl.latch_exception(workflow, exc)
-        if not settlement_ctl.is_latched and isinstance(exc, asyncio.CancelledError):
-            caught_unlatched_cancel = True
-            if raw_outcome is None and not workflow.standby:
-                raw_outcome = WorkflowState.STOPPED
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            unlatched_error = exc
+        elif was_latched:
+            if not isinstance(exc, asyncio.CancelledError):
+                logger.opt(exception=exc).error(
+                    "Post-settlement teardown/subflow error for {!r}: {}",
+                    workflow.terminal_session_name,
+                    exc,
+                )
+                if not workflow.is_operator_host_stopping():
+                    post_latch_error = exc
+        elif not settlement_ctl.is_latched:
+            if isinstance(exc, asyncio.CancelledError):
+                caught_unlatched_cancel = True
+                if raw_outcome is None and not workflow.standby:
+                    raw_outcome = WorkflowState.STOPPED
+            elif workflow.standby or workflow.storage_abandoned:
+                logger.opt(exception=exc).error(
+                    "Unhandled error during standby/abandoned workflow run for {!r}: {}",
+                    workflow.terminal_session_name,
+                    exc,
+                )
+                unlatched_error = exc
     finally:
         workflow.shutting_down = True
 
@@ -463,7 +493,10 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                         exc,
                     )
                 try:
-                    await workflow.refresh_member_tool_calls(include_saved=True)
+                    await workflow.refresh_member_tool_calls(
+                        include_saved=True,
+                        force_recount_saved=True,
+                    )
                     workflow.publish_agent_states(
                         paused_all=final_paused,
                         completed_all=not final_paused,
@@ -485,12 +518,17 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                     teardown_exc,
                 )
 
+    if unlatched_error is not None:
+        raise unlatched_error
+
     settled = settlement_ctl.settlement
     if settled is not None:
         while current_task is not None and current_task.cancelling() > entry_cancelling:
             current_task.uncancel()
         if settled.kind == "failed" and settled.exception is not None:
             raise settled.exception
+        if post_latch_error is not None and settled.kind == "completed":
+            raise post_latch_error
         return settled.state
 
     if current_task is not None and current_task.cancelling() > entry_cancelling:

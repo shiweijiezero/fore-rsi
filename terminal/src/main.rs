@@ -23,7 +23,6 @@ mod events;
 use ghostty_vt as ghostty;
 mod host_term;
 mod input;
-mod integration;
 mod ipc;
 mod kitty_graphics;
 mod layout;
@@ -578,7 +577,6 @@ fn main() -> io::Result<()> {
         println!("       herdr agent <subcommand> ...");
         println!("       herdr pane <subcommand> ...");
         println!("       herdr session <subcommand> ...");
-        println!("       herdr integration <subcommand> ...");
         println!();
         println!("Common commands:");
         for (command, description) in [
@@ -624,10 +622,6 @@ fn main() -> io::Result<()> {
             (
                 "herdr session <subcommand>",
                 "Manage named persistent sessions",
-            ),
-            (
-                "herdr integration <subcommand>",
-                "Manage built-in agent integrations",
             ),
         ] {
             println!("  {command:<32} {description}");
@@ -688,7 +682,6 @@ fn main() -> io::Result<()> {
                 "workspace",
                 "pane",
                 "session",
-                "integration",
             ]
             .contains(&arg.as_str())
         {

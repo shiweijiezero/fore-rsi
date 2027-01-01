@@ -131,6 +131,7 @@ _PREFIXES: tuple[tuple[str, _Fam, str], ...] = (
     ("sidecar-checker", "checker", "checker"),
     ("sidecar-watchdog", "watchdog", "watchdog"),
 )
+_SPOT_CHECK_STEPS = frozenset({"spot_check_node", "spot_check"})
 
 
 def _as_map(v: object) -> Mapping[str, Any]:
@@ -272,6 +273,7 @@ class CompanionSidecarBundle:
     workgroup_deliveries: tuple[tuple[str, int], ...] = ()
     checker_reviews_by_agent: tuple[tuple[str, int], ...] = ()
     active_checker_items_by_agent: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    active_spot_check_items_by_agent: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,6 +390,7 @@ def read_companion_sidecar_bundle(
     workgroup_deliveries: dict[str, int] = {}
     checker_reviews: dict[str, int] = defaultdict(int)
     active_checker_items: dict[str, tuple[str, ...]] = {}
+    active_spot_check_items: dict[str, tuple[str, ...]] = {}
     for item in items:
         if (
             item.checker_name
@@ -448,11 +451,13 @@ def read_companion_sidecar_bundle(
             if (
                 workgroup == "checkers"
                 and str(entry.get("state") or "") in ("running", "queued")
-                and str(entry.get("step") or "")
-                not in ("check_knowledge", "check_reference_adoption")
                 and (checked_ids := _strs(_list(entry, "item_ids")))
             ):
-                active_checker_items[agent] = checked_ids
+                step_val = str(entry.get("step") or "").strip().lower()
+                if step_val in _SPOT_CHECK_STEPS:
+                    active_spot_check_items[agent] = checked_ids
+                elif step_val not in ("check_knowledge", "check_reference_adoption"):
+                    active_checker_items[agent] = checked_ids
         for workgroup, agent in sorted((discovered_pairs | live_seat_set) - seen_pairs):
             if workgroup != "global" and workgroup and agent:
                 fallback_state = (
@@ -526,6 +531,7 @@ def read_companion_sidecar_bundle(
         tuple(workgroup_deliveries.items()),
         tuple(checker_reviews.items()),
         tuple(active_checker_items.items()),
+        tuple(active_spot_check_items.items()),
     )
 
 

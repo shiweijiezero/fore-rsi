@@ -62,6 +62,7 @@ class WorkflowConfig:
 
     DEFAULT_WORKFLOW_NAME: ClassVar[str] = "rsi-default"
     LEGACY_SAVED_WORKFLOW_FALLBACK: ClassVar[str] = "task-default"
+    DEFAULT_ACCOUNT_CONCURRENCY_CAP: ClassVar[int] = 25
     GLOBAL_WORKGROUP_NAME: ClassVar[str] = "global"
     WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
     SUBWORKFLOWS_DIR_NAME: ClassVar[str] = "subworkflows"
@@ -108,6 +109,16 @@ class WorkflowConfig:
         tuple[str, ...],
         arg(name="account-profile", prefix_name=False, help_behavior_hint=""),
     ] = ()
+    # Optional user-defined named ordered OAuth account pool(s) (`[<harness>:]<pool_name>[,...]` or `<harness>:all`) from `pools.json`.
+    account_pools: Annotated[
+        tuple[str, ...],
+        arg(name="account-pool", prefix_name=False, help_behavior_hint=""),
+    ] = ()
+    # Soft weighted concurrency cap per account before spilling seats to the next healthy account in pool order.
+    account_concurrency_cap: Annotated[
+        int,
+        arg(name="account-concurrency-cap", prefix_name=False),
+    ] = DEFAULT_ACCOUNT_CONCURRENCY_CAP
     # Agent CLI backend: pi, codex, claude, or agy.
     harness: Annotated[
         str | None,
@@ -126,15 +137,17 @@ class WorkflowConfig:
     max_attempts: Annotated[int, arg(prefix_name=False)] = 3
     # Allow opening up to 2x role slots while earlier members passively await queued or running downstream work.
     elastic_slots: Annotated[bool, arg(prefix_name=False)] = False
-    # Automatically resume a quota-paused session on rolling quota reset and recover unexpected host kills.
-    auto_resume_on_quota_reset: Annotated[bool, arg(prefix_name=False)] = False
+    # Allow active in-flight worker turns to finish gracefully when a time, token, or USD budget cap is reached instead of pausing immediately.
+    drain_on_budget: Annotated[bool, arg(prefix_name=False)] = False
 
     def __post_init__(self) -> None:
         """Validate positive retry threshold and normalize comma-separated `--reference` names."""
         if type(self.max_attempts) is not int or self.max_attempts < 1:
             raise ValueError("--max-attempts must be at least 1.")
+        if type(self.account_concurrency_cap) is not int or self.account_concurrency_cap < 1:
+            raise ValueError("--account-concurrency-cap must be at least 1.")
         if self.attach_inner is not None:
-            self.attach_inner = self.attach_inner.strip() or None
+            self.attach_inner = self.attach_inner.strip()
         normalized_refs: list[str] = []
         for entry in self.references:
             parts = (
@@ -178,6 +191,13 @@ class WorkflowConfig:
                 if cleaned and cleaned not in normalized_profiles:
                     normalized_profiles.append(cleaned)
         self.account_profiles = tuple(normalized_profiles)
+        normalized_pools: list[str] = []
+        for entry in self.account_pools:
+            for part in entry.split(";"):
+                cleaned = part.strip()
+                if cleaned and cleaned not in normalized_pools:
+                    normalized_pools.append(cleaned)
+        self.account_pools = tuple(normalized_pools)
 
     @property
     def harness_or_default(self) -> str:

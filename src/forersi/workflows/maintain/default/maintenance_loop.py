@@ -14,13 +14,12 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
 from forersi.workflow_runtimes.handoffs.turn_errors import (
-    AgentKickedTurnError,
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
     is_closed_runtime_turn_race,
@@ -131,6 +130,8 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
         revision := workflow.task.current_task
     ):
         maintainer = await workflow.ensure_lead_member(workspace_id)
+        if await workflow.rotate_lead_if_needed(maintainer):
+            maintainer = await workflow.ensure_lead_member(workspace_id)
         if maintainer.active_candidate_id != workflow.checkpoint.active_candidate_id:
             maintainer.active_candidate_id = workflow.checkpoint.active_candidate_id
         if queued := tuple(workflow.checkpoint.pending_wake_reasons):
@@ -138,7 +139,7 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
             workflow.checkpoint.pending_wake_reasons.clear()
         feedback, workflow.checkpoint.pending_feedback = workflow.checkpoint.pending_feedback, None
         workflow.operator_interrupt.clear()
-        completed_turn = False
+        feedback_consumed = False
         try:
             maintainer.refresh_system_prompt()
             repo_root = Path(workflow.checkpoint.repository_root or str(Path.cwd())).resolve()
@@ -171,6 +172,7 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
                 ),
                 retry_prompt=f"Call `{MaintenanceTurnDecision.tool_name}` directly now.",
             )
+            feedback_consumed = True
             workflow.checkpoint.review_number += 1
             workflow.save_checkpoint()
             workflow.request_report_refresh()
@@ -182,11 +184,6 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
                 maintainer=maintainer,
             )
             transient_failures = 0
-            completed_turn = True
-        except AgentKickedTurnError:
-            workflow.save_checkpoint()
-            wake_reasons = ("watchdog_kick_respawn",)
-            continue
         except AgentTransientTurnError as err:
             transient_failures += 1
             if transient_failures >= workflow.config.max_attempts:
@@ -222,7 +219,7 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
                 continue
             raise
         finally:
-            if not completed_turn and feedback:
+            if not feedback_consumed and feedback:
                 workflow.checkpoint.pending_feedback = (
                     f"{feedback}\n\n{workflow.checkpoint.pending_feedback}"
                     if workflow.checkpoint.pending_feedback
@@ -414,6 +411,18 @@ async def execute_maintenance_decision(
         workflow.checkpoint.pending_feedback = (
             f"Blind Checker rejected #{target_cid}: {verdict.reason}"
         )
+        prior_fb_path = _prior_checker_feedback_path(
+            workflow,
+            target_cid,
+            is_finish=decision.action == "finish",
+        )
+        await asyncio.to_thread(
+            _append_prior_checker_feedback,
+            prior_fb_path,
+            round_number=workflow.checkpoint.review_number,
+            rejection_kind=verdict.rejection_kind or "local_defect",
+            reason=verdict.reason,
+        )
         return False, ("checker_rework_requested",)
 
     if decision.action == "promote_candidate":
@@ -447,6 +456,39 @@ async def execute_maintenance_decision(
     return False, ("candidate_promoted_continue",)
 
 
+def _prior_checker_feedback_path(
+    workflow: ForersiMaintainWorkflow,
+    candidate_id: str | None,
+    *,
+    is_finish: bool = False,
+) -> Path:
+    slug = "finish_signoff" if (is_finish or not candidate_id) else f"candidate_{candidate_id}"
+    return (
+        workflow.workflow_runtime_directory / "checker_claims" / f"prior_feedback_{slug}.md"
+    ).resolve()
+
+
+def _append_prior_checker_feedback(
+    path: Path,
+    *,
+    round_number: int,
+    rejection_kind: str,
+    reason: str,
+) -> None:
+    existing = ""
+    if path.is_file():
+        with suppress(OSError):
+            existing = path.read_text(encoding="utf-8")
+    header = (
+        "# Prior Blind Checker Rejection Feedback\n\n"
+        "Inspect the candidate worktree, complete modules, and verification evidence "
+        "BEFORE opening this file.\n"
+    )
+    entry = f"\n## Review Round {round_number} Rejected (`{rejection_kind}`)\n\n{reason.strip()}\n"
+    content = (existing.rstrip() + "\n" + entry) if existing.strip() else (header + entry)
+    write_private_text(path, content, dir_mode=AGENT_ACCESSIBLE_DIR_MODE)
+
+
 async def run_blind_check(
     checker: CheckerAgent,
     revision: TaskRevision,
@@ -456,7 +498,9 @@ async def run_blind_check(
 ) -> MaintenanceCheckDecision:
     """Execute one fresh zero-history blind review with First-Screen Physical Inversion."""
     workflow = checker.workflow
+    checker.clear_pending_inbox()
     await checker.reset_conversation()
+    checker.clear_pending_inbox()
     checker.active_candidate_id = candidate.exploration_id
     workflow.publish_agent_states()
     try:
@@ -491,8 +535,16 @@ async def run_blind_check(
             if cleaned_summary:
                 claim_sections.extend(["", cleaned_summary])
             await asyncio.to_thread(
-                write_private_text, author_claim_path, "\n".join(claim_sections) + "\n"
+                write_private_text,
+                author_claim_path,
+                "\n".join(claim_sections) + "\n",
+                dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
             )
+        prior_fb_candidate = _prior_checker_feedback_path(
+            workflow,
+            candidate.exploration_id,
+            is_finish=decision.action == "finish",
+        )
         ctx = {
             **_shared_prompt_ctx(workflow, revision, principle_root=audit_base),
             "change_ledger_headline": ledger.format_headline(),
@@ -500,6 +552,9 @@ async def run_blind_check(
             "worktree_path": str(audit_base),
             "is_finish": decision.action == "finish",
             "author_claim_path": author_claim_path,
+            "prior_checker_feedback_path": (
+                prior_fb_candidate if prior_fb_candidate.is_file() else None
+            ),
             "tool": MaintenanceCheckDecision.tool_name,
         }
         return await checker.ask(

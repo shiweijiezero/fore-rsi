@@ -7,9 +7,8 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 import threading
-from collections.abc import Collection, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,11 +27,11 @@ from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     acquire_session_lineage_lock,
     clone_git_workspace_from_bundle,
     collect_existing_checkouts,
+    commit_workspace_snapshot_ref,
     compute_refs_digest,
     ensure_session_snapshot_namespace,
     extract_namespace_from_snapshot_ref,
     fetch_git_snapshot_bundle_refs,
-    iter_lineage_ancestor_ids,
     iter_pool_git_repositories,
     iter_session_lineage_bundles,
     list_git_node_snapshot_refs,
@@ -51,21 +50,13 @@ from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     sync_external_lineage_bundles,
 )
 from forersi.workflow_runtimes.types import BASELINE_ID
-from forersi.workflow_runtimes.workspaces.patches import (
-    ArchivedPatchMetadata,
-    apply_archived_workspace_patch,
-    archive_retired_workspace,
-    can_apply_archived_workspace_patch,
-    extract_archived_patch_diff,
-    read_archived_patch_metadata,
-)
 from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
+    ensure_git_repo_initialized,
     ensure_workspace_git_metadata,
     frontier_leader_exploration_ids,
     has_nested_git_marker,
     inside_directory,
-    is_git_commit_ancestor,
     is_populated_checkout_directory,
     move_git_worktree,
     provision_workspace_checkout,
@@ -74,7 +65,6 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
     remove_git_worktree,
     remove_provisioned_workspace,
     resolve_git_common_dir,
-    resolve_git_head,
     same_directory,
 )
 
@@ -298,36 +288,57 @@ def ensure_pool_item_workspace_git_metadata(pool: ExplorationPool, item: Explora
     )
 
 
-def archive_pool_item_workspace(pool: ExplorationPool, item: ExplorationItem) -> Path:
-    """Resolve `item`'s live parent checkout and archive its diff to `<item_dir>/workspace.patch`."""
-    assert item.exploration_id is not None
-    patch_path = pool.item_file(item.exploration_id, "workspace.patch")
+def archive_pool_item_workspace(pool: ExplorationPool, item: ExplorationItem) -> str | None:
+    """Snapshot `item`'s live workspace into its native Git ref (`refs/forersi/sessions/<ns>/node-<id>`)."""
+    if item.exploration_id is None:
+        return None
     if not (item.code_workspace_path and Path(item.code_workspace_path).is_dir()):
-        return patch_path
+        return None
     resolved_ws = Path(item.code_workspace_path).resolve()
-    candidate_parent_ids = (
-        *([item.provisioned_from_parent_id] if item.provisioned_from_parent_id else ()),
-        *item.parent_exploration_ids,
-        BASELINE_ID,
-    )
-    base_live: Path | None = None
-    base_pid: str | None = None
-    for cand_pid in dict.fromkeys(candidate_parent_ids):
-        if (
-            live_cand := resolve_live_item_checkout(pool, cand_pid, exclude_workspace=resolved_ws)
-        ) is not None:
-            base_live, base_pid = live_cand, cand_pid
-            break
-    if is_populated_checkout_directory(resolved_ws) and not (resolved_ws / ".git").exists():
-        ensure_pool_item_workspace_git_metadata(pool, item)
-    with suppress(OSError, subprocess.SubprocessError, ValueError):
-        archive_retired_workspace(
-            resolved_ws,
-            patch_path,
-            base_checkout=base_live,
-            base_parent_id=base_pid,
+    if not is_populated_checkout_directory(resolved_ws):
+        return None
+    if not (resolved_ws / ".git").exists() and not ensure_pool_item_workspace_git_metadata(
+        pool, item
+    ):
+        ensure_git_repo_initialized(resolved_ws)
+    common_dir = resolve_git_common_dir(resolved_ws)
+    if common_dir is None:
+        return None
+    session_root = pool.workspace.resolve()
+    with acquire_session_lineage_lock(session_root):
+        session_ns = ensure_session_snapshot_namespace(pool)
+        refs_map = list_git_node_snapshot_refs(common_dir, namespace=session_ns)
+        items_by_id = {
+            existing.exploration_id: existing
+            for existing in pool.list()
+            if existing.exploration_id is not None
+        }
+        parent_ref, _, _ = resolve_parent_snapshot_for_item(
+            item,
+            items_by_id=items_by_id,
+            refs_map=refs_map,
+            session_namespace=session_ns,
         )
-    return patch_path
+        node_ref = node_snapshot_ref_name(item.exploration_id, namespace=session_ns)
+        committed_sha = commit_workspace_snapshot_ref(
+            resolved_ws,
+            ref_name=node_ref,
+            parent_ref=parent_ref,
+            message=f"ForeRSI node #{item.exploration_id}: {item.name or 'snapshot'}",
+        )
+        if committed_sha is None:
+            return None
+        if not inside_directory(common_dir, session_root):
+            cache = load_snapshot_cache(session_root)
+            _, dirty = sync_external_lineage_bundles(
+                session_root,
+                external_common_dirs={common_dir},
+                session_namespace=session_ns,
+                cache=cache,
+            )
+            if dirty:
+                save_snapshot_cache(session_root, cache)
+        return node_ref
 
 
 def resolve_live_item_checkout(
@@ -359,11 +370,7 @@ def resolve_parent_checkout_source(
     *,
     exclude_workspace: Path | None = None,
 ) -> tuple[Path, Path | None] | None:
-    """Resolve real on-disk `(source_path, optional_patch_file)` proving `parent_id` is reconstructible.
-
-    Always returns real readable paths on disk (never synthetic `<bundle>/refs/...` paths or
-    unpacked ref subpaths) and succeeds for relocated bundle-only sessions even when `repos == []`.
-    """
+    """Resolve real on-disk `(source_path, None)` proving `parent_id` is reconstructible via live checkout or Git ref."""
     try:
         parent_item = pool.get(parent_id)
     except (FileNotFoundError, KeyError):
@@ -388,78 +395,14 @@ def resolve_parent_checkout_source(
     if live_checkout := populated_checkout(parent_item.code_workspace_path):
         return live_checkout, None
 
-    patch_path = pool.item_directory(parent_id) / "workspace.patch"
-    has_patch_file = patch_path.is_file() and not patch_path.is_symlink()
-    if not parent_item.code_workspace_path and not has_patch_file:
-        return None
-    patch_metadata = (
-        read_archived_patch_metadata(patch_path) if has_patch_file else ArchivedPatchMetadata()
-    )
-
     node_snapshot = resolve_node_snapshot_ref(pool, parent_id, exclude_workspace=excluded_workspace)
     if node_snapshot is not None:
         real_source = (
             node_snapshot.repo_checkout or node_snapshot.bundle_path or node_snapshot.common_dir
         )
         if real_source is not None and real_source.exists():
-            real_patch = patch_path.resolve() if has_patch_file else None
-            return real_source, real_patch
+            return real_source, None
 
-    if not has_patch_file:
-        return None
-
-    if patch_metadata.git_snapshot_commit or patch_metadata.git_snapshot_ref:
-        target_ref = patch_metadata.git_snapshot_commit or patch_metadata.git_snapshot_ref
-        assert target_ref is not None
-        for common_dir, repo_checkout in iter_pool_git_repositories(
-            pool,
-            preferred_item_id=parent_id,
-            exclude_workspace=excluded_workspace,
-        ):
-            if resolve_git_ref_commit(common_dir, target_ref) is not None:
-                return repo_checkout, patch_path.resolve()
-
-    def match_patch_base(ancestor_id: str) -> tuple[Path, Path] | None:
-        if (
-            patch_metadata.base_parent_id is not None
-            and ancestor_id != patch_metadata.base_parent_id
-        ):
-            return None
-        try:
-            ancestor_item = pool.get(ancestor_id)
-        except (FileNotFoundError, KeyError):
-            return None
-        resolved_ancestor = populated_checkout(ancestor_item.code_workspace_path)
-        if resolved_ancestor is None:
-            return None
-        if (
-            patch_metadata.base_git_head is not None
-            and resolve_git_head(resolved_ancestor) != patch_metadata.base_git_head
-        ):
-            return None
-        if can_apply_archived_workspace_patch(resolved_ancestor, patch_path):
-            return resolved_ancestor, patch_path.resolve()
-        return None
-
-    if patch_metadata.base_parent_id is not None:
-        return match_patch_base(patch_metadata.base_parent_id)
-
-    def lookup_parents(aid: str) -> Sequence[str]:
-        with suppress(FileNotFoundError, KeyError):
-            return pool.get(aid).parent_exploration_ids
-        return ()
-
-    initial_ancestors = [
-        *(
-            [parent_item.provisioned_from_parent_id]
-            if parent_item.provisioned_from_parent_id
-            else []
-        ),
-        *parent_item.parent_exploration_ids,
-    ]
-    for ancestor_id in iter_lineage_ancestor_ids(parent_id, initial_ancestors, lookup_parents):
-        if matched := match_patch_base(ancestor_id):
-            return matched
     return None
 
 
@@ -476,7 +419,7 @@ def provision_workspace_from_parent(
     overwrite_non_empty: bool = False,
     read_only_source: bool = False,
 ) -> bool:
-    """Materialize `dest_workspace` from `parent_id`'s live checkout, Git snapshot ref, or `workspace.patch`."""
+    """Materialize `dest_workspace` from `parent_id`'s live checkout or native Git snapshot ref/bundle."""
     if dest_workspace.is_symlink():
         return False
     resolved_dest = dest_workspace.resolve()
@@ -541,32 +484,6 @@ def provision_workspace_from_parent(
             ):
                 return True
 
-    for _ in range(2):
-        source = resolve_parent_checkout_source(pool, parent_id, exclude_workspace=resolved_dest)
-        if source is None:
-            return False
-        source_checkout, patch_path = source
-        if not source_checkout.is_dir():
-            return False
-        with acquire_live_clone_source(source_checkout) as pinned:
-            if not pinned:
-                continue
-            if not clone_fn(
-                source_checkout,
-                resolved_dest,
-                overwrite_non_empty=overwrite_non_empty,
-            ):
-                return False
-        if patch_path is not None:
-            try:
-                apply_archived_workspace_patch(resolved_dest, patch_path)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                remove_provisioned_workspace(
-                    resolved_dest,
-                    None if read_only_source else source_checkout,
-                )
-                return False
-        return True
     return False
 
 
@@ -575,6 +492,7 @@ def reclaim_retired_workspaces(
     workspaces_directory: Path,
     *,
     protected_parent_ids: Collection[str] = (),
+    protected_ids_provider: Callable[[], Collection[str]] | None = None,
     shared_cache: SharedCache | None = None,
     recent_mature_retention: int = DEFAULT_RECENT_MATURE_WORKSPACE_RETENTION,
     low_disk_free_gib: float = DEFAULT_LOW_DISK_FREE_GIB,
@@ -583,12 +501,8 @@ def reclaim_retired_workspaces(
     """Snapshot Git lineage refs, export portable bundles, sweep switch orphans, and reclaim eligible checkouts.
 
     Serialized across threads and OS processes via `acquire_session_lineage_lock` and
-    `acquire_reclaim_workspace_lock`. Automatically tightens historical non-leader `mature`
-    workspace retention when host free disk space drops below `low_disk_free_gib` (`12 GiB`) or
-    `critical_disk_free_gib` (`6 GiB`), reclaiming retired/rejected directories first while
-    strictly protecting `#0`, leading `mature` frontier nodes, all active/parent-referenced
-    checkouts, nested `.git` checkouts, and all `explorations/*/workspace.patch` & `record.md`
-    records.
+    `acquire_reclaim_workspace_lock`. Re-validates live SQLite items and `protected_ids_provider`
+    immediately before deleting each checkout (eliminating Phase 1 -> Phase 2 TOCTOU).
     """
     if not workspaces_directory.is_dir():
         return []
@@ -694,7 +608,7 @@ def reclaim_retired_workspaces(
                 )
             return []
 
-        reclaim_targets, reclaim_target_ids, durable_git_common_by_id = build_reclaim_targets(
+        reclaim_targets, _reclaim_target_ids, durable_git_common_by_id = build_reclaim_targets(
             items,
             existing_checkout_by_id=existing_checkout_by_id,
             git_common_by_id=git_common_by_id,
@@ -784,18 +698,7 @@ def reclaim_retired_workspaces(
         if cache_dirty:
             save_snapshot_cache(session_root, cache)
 
-        # Phase 2: Archive diffs (`workspace.patch`) and remove verified reclaimed checkouts.
-        durable_parent_ids = (
-            {BASELINE_ID}
-            | leader_ids
-            | {
-                item.exploration_id
-                for item in items
-                if item.exploration_id is not None
-                and item.status in ("mature", "reference")
-                and item.exploration_id not in reclaim_target_ids
-            }
-        )
+        # Phase 2: Re-verify live protections and remove verified reclaimed checkouts (keeping native Git refs).
         reclaimed, pruned_common_dirs = execute_reclaim_targets(
             pool,
             reclaim_targets=reclaim_targets,
@@ -804,10 +707,13 @@ def reclaim_retired_workspaces(
             git_common_by_id=git_common_by_id,
             committed_snapshots=committed_snapshots,
             failed_bundle_common_dirs=failed_bundle_common_dirs,
-            durable_parent_ids=durable_parent_ids,
             session_namespace=session_namespace or session_namespace_read,
             bundle_paths=iter_session_lineage_bundles(session_root),
             initial_pruned_common_dirs=orphaned_common_dirs,
+            protected_parent_ids=protected_parent_ids,
+            protected_ids_provider=protected_ids_provider,
+            recent_mature_retention=effective_mature_retention,
+            workspaces_root=workspaces_root,
         )
 
         # Phase 3: Prune stale `.git/worktrees` metadata across all touched repositories.
@@ -873,8 +779,12 @@ def compute_reclaim_protection_sets(
         and not same_directory(existing_checkout_by_id[item.exploration_id], workspaces_root)
     ]
     active_referenced_ids: set[str] = set()
+    protected_input_set = set(protected_parent_ids)
     for item in items:
-        if item.status in ACTIVE_EXPLORATION_STATUSES:
+        item_id = item.exploration_id
+        if item.status in ACTIVE_EXPLORATION_STATUSES or (
+            item_id is not None and item_id in protected_input_set
+        ):
             if item.parent_exploration_ids:
                 active_referenced_ids.update(item.parent_exploration_ids)
             if item.provisioned_from_parent_id:
@@ -1169,6 +1079,63 @@ def build_reclaim_targets(
     return reclaim_targets, reclaim_target_ids, durable_git_common_by_id
 
 
+def _is_group_still_reclaimable_live(
+    pool: ExplorationPool,
+    group_ids: set[str],
+    *,
+    is_mature_target: bool,
+    protected_parent_ids: Collection[str],
+    protected_ids_provider: Callable[[], Collection[str]] | None,
+    workspaces_root: Path,
+    recent_mature_retention: int,
+) -> bool:
+    """Re-read SQLite and live protected IDs inside the claim guard to eliminate Phase 1->2 TOCTOU."""
+    live_items = pool.list()
+    live_by_id = {it.exploration_id: it for it in live_items if it.exploration_id is not None}
+    live_protected = set(protected_parent_ids)
+    if protected_ids_provider is not None:
+        live_protected.update(protected_ids_provider())
+
+    live_referenced: set[str] = set(live_protected) | {BASELINE_ID}
+    for it in live_items:
+        eid = it.exploration_id
+        if it.status in ACTIVE_EXPLORATION_STATUSES or (eid is not None and eid in live_protected):
+            if eid is not None:
+                live_referenced.add(eid)
+            live_referenced.update(it.parent_exploration_ids)
+            if it.provisioned_from_parent_id:
+                live_referenced.add(it.provisioned_from_parent_id)
+    live_referenced.update(frontier_leader_exploration_ids(pool))
+
+    if is_mature_target and recent_mature_retention > 0:
+        non_base_mature = [
+            it
+            for it in live_items
+            if it.status == "mature"
+            and not it.cleanup_pending
+            and it.exploration_id not in (None, BASELINE_ID)
+            and it.code_workspace_path
+            and Path(it.code_workspace_path).is_dir()
+            and inside_directory(Path(it.code_workspace_path).resolve(), workspaces_root)
+            and not same_directory(Path(it.code_workspace_path).resolve(), workspaces_root)
+        ]
+        for it in non_base_mature[-recent_mature_retention:]:
+            if it.exploration_id is not None:
+                live_referenced.add(it.exploration_id)
+
+    for gid in group_ids:
+        if gid in live_referenced:
+            return False
+        live_item = live_by_id.get(gid)
+        if live_item is None or live_item.cleanup_pending:
+            return False
+        if live_item.status not in ("retired", "rejected", "mature"):
+            return False
+        if live_item.status == "mature" and not is_mature_target:
+            return False
+    return True
+
+
 def execute_reclaim_targets(
     pool: ExplorationPool,
     *,
@@ -1178,13 +1145,15 @@ def execute_reclaim_targets(
     git_common_by_id: Mapping[str, Path],
     committed_snapshots: Mapping[str, tuple[Path, str, str, str | None, str | None]],
     failed_bundle_common_dirs: set[Path],
-    durable_parent_ids: set[str],
     session_namespace: str | None,
     bundle_paths: Sequence[Path],
     initial_pruned_common_dirs: Collection[Path],
+    protected_parent_ids: Collection[str],
+    protected_ids_provider: Callable[[], Collection[str]] | None,
+    recent_mature_retention: int,
+    workspaces_root: Path,
 ) -> tuple[list[str], set[Path]]:
-    """Archive diffs and remove verified reclaim target directories safely."""
-    reclaiming_paths = [resolved for _, resolved, _, _ in reclaim_targets]
+    """Verify native Git refs, re-check live protections under claim guard, and remove reclaimed checkouts."""
     reclaimed: list[str] = []
     removed_ids: set[str] = set()
     pruned_common_dirs: set[Path] = set(initial_pruned_common_dirs)
@@ -1226,43 +1195,18 @@ def execute_reclaim_targets(
                 if is_mature_target:
                     continue
             else:
-                for member in group_items:
-                    if member.exploration_id is None:
-                        continue
-                    member_id = member.exploration_id
-                    member_dir = pool.item_directory(member_id)
-                    member_patch = member_dir / "workspace.patch"
-                    member_snap = committed_snapshots.get(member_id)
-                    if member_snap is None:
-                        continue
-                    m_common_dir, m_ref, m_sha, m_parent_ref, m_parent_id = member_snap
-                    existing_meta = (
-                        read_archived_patch_metadata(member_patch)
-                        if member_patch.exists()
-                        else None
-                    )
-                    if member_dir.is_dir() and (
-                        existing_meta is None
-                        or existing_meta.git_snapshot_ref != m_ref
-                        or existing_meta.git_snapshot_commit != m_sha
-                        or (
-                            m_parent_ref is not None
-                            and existing_meta.git_parent_ref != m_parent_ref
-                        )
-                        or (m_parent_id is not None and existing_meta.base_parent_id != m_parent_id)
-                    ):
-                        archive_retired_workspace(
-                            resolved,
-                            member_patch,
-                            base_parent_id=m_parent_id,
-                            exploration_id=member_id,
-                            parent_snapshot_ref=m_parent_ref,
-                            snapshot_commit_sha=m_sha,
-                            snapshot_namespace=session_namespace,
-                            git_common_dir=m_common_dir,
-                        )
                 with claim_checkout_for_reclamation(resolved) as claimed:
                     if not claimed:
+                        continue
+                    if not _is_group_still_reclaimable_live(
+                        pool,
+                        group_ids,
+                        is_mature_target=is_mature_target,
+                        protected_parent_ids=protected_parent_ids,
+                        protected_ids_provider=protected_ids_provider,
+                        workspaces_root=workspaces_root,
+                        recent_mature_retention=recent_mature_retention,
+                    ):
                         continue
                     if not (resolved / ".git").is_dir():
                         pruned_common_dirs.add(common_dir)
@@ -1275,42 +1219,18 @@ def execute_reclaim_targets(
             # Never reclaim a historical `mature` checkout unless its Git snapshot ref is verified.
             continue
 
-        for member in group_items:
-            if member.exploration_id is None:
-                continue
-            member_dir = pool.item_directory(member.exploration_id)
-            member_patch = member_dir / "workspace.patch"
-            existing_meta = (
-                read_archived_patch_metadata(member_patch) if member_patch.is_file() else None
-            )
-            has_usable_patch = (
-                existing_meta is not None
-                and (
-                    existing_meta.is_clean_checkout
-                    or existing_meta.is_unpopulated_workspace
-                    or extract_archived_patch_diff(member_patch) is not None
-                )
-                and (
-                    existing_meta.base_parent_id is None
-                    or existing_meta.base_parent_id in durable_parent_ids
-                )
-            )
-            if member_dir.is_dir() and not has_usable_patch:
-                base_checkout, base_parent_id = resolve_reclaim_base_checkout(
-                    member,
-                    items_by_id,
-                    resolved,
-                    durable_parent_ids=durable_parent_ids,
-                    reclaiming_paths=reclaiming_paths,
-                )
-                archive_retired_workspace(
-                    resolved,
-                    member_patch,
-                    base_checkout=base_checkout,
-                    base_parent_id=base_parent_id,
-                )
         with claim_checkout_for_reclamation(resolved) as claimed:
             if not claimed:
+                continue
+            if not _is_group_still_reclaimable_live(
+                pool,
+                group_ids,
+                is_mature_target=False,
+                protected_parent_ids=protected_parent_ids,
+                protected_ids_provider=protected_ids_provider,
+                workspaces_root=workspaces_root,
+                recent_mature_retention=recent_mature_retention,
+            ):
                 continue
             if (resolved / ".git").is_file():
                 target_common = resolve_git_common_dir(resolved)
@@ -1321,80 +1241,6 @@ def execute_reclaim_targets(
                 removed_ids.update(group_ids)
 
     return reclaimed, pruned_common_dirs
-
-
-def resolve_reclaim_base_checkout(
-    item: ExplorationItem,
-    items_by_id: Mapping[str, ExplorationItem],
-    resolved_checkout: Path,
-    *,
-    durable_parent_ids: Collection[str] = (),
-    reclaiming_paths: Collection[Path] = (),
-) -> tuple[Path | None, str | None]:
-    """Return `(base_checkout, base_parent_id)` for archiving a retired Git or plain workspace."""
-
-    def item_parents(node: ExplorationItem) -> list[str]:
-        return [
-            *([node.provisioned_from_parent_id] if node.provisioned_from_parent_id else []),
-            *node.parent_exploration_ids,
-        ]
-
-    ordered_ancestor_ids = iter_lineage_ancestor_ids(
-        item.exploration_id,
-        item_parents(item),
-        lambda aid: item_parents(anc) if (anc := items_by_id.get(aid)) is not None else (),
-    )
-
-    checkout_has_git = (resolved_checkout / ".git").exists()
-    current_head = resolve_git_head(resolved_checkout) if checkout_has_git else None
-    best_candidate: tuple[int, Path, str] | None = None
-    for parent_id in ordered_ancestor_ids:
-        parent_item = items_by_id.get(parent_id)
-        if parent_item is None or not is_populated_checkout_directory(
-            parent_item.code_workspace_path
-        ):
-            continue
-        assert parent_item.code_workspace_path is not None
-        resolved_parent = Path(parent_item.code_workspace_path).resolve()
-        if same_directory(resolved_checkout, resolved_parent):
-            continue
-        is_surviving = not any(
-            same_directory(resolved_parent, target_path) for target_path in reclaiming_paths
-        )
-        is_durable = is_surviving and parent_id in durable_parent_ids
-        if not checkout_has_git:
-            rank = 0 if is_durable else (1 if is_surviving else 2)
-        else:
-            parent_head = (
-                resolve_git_head(resolved_parent) if (resolved_parent / ".git").exists() else None
-            )
-            git_ancestry_match = (
-                current_head is not None
-                and parent_head is not None
-                and (
-                    parent_head == current_head
-                    or is_git_commit_ancestor(resolved_checkout, parent_head)
-                )
-            )
-            if git_ancestry_match and is_durable:
-                rank = 0
-            elif git_ancestry_match and is_surviving:
-                rank = 1
-            elif is_durable:
-                rank = 2
-            elif is_surviving:
-                rank = 3
-            elif git_ancestry_match:
-                rank = 4
-            else:
-                rank = 5
-        if rank == 0:
-            return resolved_parent, parent_id
-        if best_candidate is None or rank < best_candidate[0]:
-            best_candidate = (rank, resolved_parent, parent_id)
-    if best_candidate is not None:
-        return best_candidate[1], best_candidate[2]
-    return None, None
 
 
 @contextmanager
@@ -1528,15 +1374,49 @@ def sweep_orphaned_switch_temp_dirs(workspaces_root: Path) -> set[Path]:
     return affected_common_dirs
 
 
+_GIT_GC_AUTO_INTERVAL_SECONDS = 1800.0
+_GIT_GC_LAST_RUN_GUARD = threading.Lock()
+_GIT_GC_LAST_RUN_MONO: dict[Path, float] = {}
+
+
+def _maybe_run_git_gc_auto(common_dir: Path) -> None:
+    """Trigger bounded non-fatal `git gc --auto` at most once per `_GIT_GC_AUTO_INTERVAL_SECONDS`."""
+    import subprocess
+    import time
+
+    from forersi.workflow_runtimes.workspaces.provisioning import (
+        clean_git_subprocess_env,
+        run_git,
+    )
+
+    resolved = common_dir.resolve()
+    now = time.monotonic()
+    with _GIT_GC_LAST_RUN_GUARD:
+        last_run = _GIT_GC_LAST_RUN_MONO.get(resolved)
+        if last_run is not None and (now - last_run) < _GIT_GC_AUTO_INTERVAL_SECONDS:
+            return
+        _GIT_GC_LAST_RUN_MONO[resolved] = now
+    if not resolved.is_dir():
+        return
+    with suppress(OSError, subprocess.SubprocessError):
+        run_git(
+            resolved,
+            ["--git-dir", str(resolved), "gc", "--auto", "--quiet"],
+            env=clean_git_subprocess_env(),
+            timeout=60,
+        )
+
+
 def prune_affected_git_repositories(
     common_dirs: Collection[Path],
     *,
     shared_cache: SharedCache | None = None,
 ) -> None:
-    """Prune stale Git worktree admin directories for each affected `common_dir` and `shared_cache`."""
+    """Prune stale Git worktree admin directories and trigger periodic `git gc --auto`."""
     if not common_dirs:
         return
     for common_dir in dict.fromkeys(path.resolve() for path in common_dirs):
         prune_git_common_dir(common_dir)
+        _maybe_run_git_gc_auto(common_dir)
     if shared_cache is not None:
         shared_cache.prune_worktrees()

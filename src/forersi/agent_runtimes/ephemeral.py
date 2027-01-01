@@ -89,6 +89,37 @@ def _has_token_usage(result: EphemeralSubagentResult) -> bool:
     ) > 0
 
 
+def _resolve_attempt_cost(result: EphemeralSubagentResult) -> tuple[float, bool]:
+    """Return `(cost_usd, is_priced)` for one ephemeral attempt using its own model and tier."""
+    if not _has_token_usage(result):
+        if (
+            result.provider_cost_usd is not None
+            and not isinstance(result.provider_cost_usd, bool)
+            and result.provider_cost_usd > 0.0
+        ):
+            return (float(result.provider_cost_usd), True)
+        if result.accumulated_cost_usd is not None:
+            return (float(result.accumulated_cost_usd), result.is_priced)
+        return (0.0, result.is_priced)
+    if (
+        result.provider_cost_usd is not None
+        and not isinstance(result.provider_cost_usd, bool)
+        and result.provider_cost_usd > 0.0
+    ):
+        return (float(result.provider_cost_usd), True)
+    if result.accumulated_cost_usd is not None:
+        return (float(result.accumulated_cost_usd), result.is_priced)
+    from forersi.agent_runtimes.usage.pricing import estimate_call_cost
+
+    return estimate_call_cost(
+        result.model,
+        input_tokens=result.input_tokens,
+        cache_read_tokens=result.cache_read_tokens,
+        cache_write_tokens=result.cache_write_tokens,
+        output_tokens=result.output_tokens,
+    )
+
+
 def merge_ephemeral_results(
     prior: EphemeralSubagentResult | None,
     current: EphemeralSubagentResult,
@@ -98,8 +129,16 @@ def merge_ephemeral_results(
         return current
     prior_has_tokens = _has_token_usage(prior)
     current_has_tokens = _has_token_usage(current)
-    prior_has_provider = prior.provider_cost_usd is not None and prior.provider_cost_usd > 0.0
-    current_has_provider = current.provider_cost_usd is not None and current.provider_cost_usd > 0.0
+    prior_has_provider = (
+        prior.provider_cost_usd is not None
+        and not isinstance(prior.provider_cost_usd, bool)
+        and prior.provider_cost_usd > 0.0
+    )
+    current_has_provider = (
+        current.provider_cost_usd is not None
+        and not isinstance(current.provider_cost_usd, bool)
+        and current.provider_cost_usd > 0.0
+    )
     missing_provider = (prior_has_tokens and not prior_has_provider) or (
         current_has_tokens and not current_has_provider
     )
@@ -108,17 +147,19 @@ def merge_ephemeral_results(
         combined_provider if (combined_provider > 0.0 and not missing_provider) else None
     )
 
-    missing_acc = (prior_has_tokens and prior.accumulated_cost_usd is None) or (
-        current_has_tokens and current.accumulated_cost_usd is None
-    )
-    if (
-        prior.accumulated_cost_usd is not None or current.accumulated_cost_usd is not None
-    ) and not missing_acc:
-        combined_acc: float | None = (prior.accumulated_cost_usd or 0.0) + (
-            current.accumulated_cost_usd or 0.0
+    prior_cost, prior_priced = _resolve_attempt_cost(prior)
+    current_cost, current_priced = _resolve_attempt_cost(current)
+    combined_is_priced = prior_priced and current_priced
+    combined_acc: float | None = (
+        prior_cost + current_cost
+        if (
+            prior_has_tokens
+            or current_has_tokens
+            or prior.accumulated_cost_usd is not None
+            or current.accumulated_cost_usd is not None
         )
-    else:
-        combined_acc = None
+        else None
+    )
     return EphemeralSubagentResult(
         harness=current.harness,
         model=current.model or prior.model,
@@ -132,7 +173,7 @@ def merge_ephemeral_results(
         completed_rounds=prior.completed_rounds + current.completed_rounds,
         budget_exceeded=prior.budget_exceeded or current.budget_exceeded,
         accumulated_cost_usd=combined_acc,
-        is_priced=prior.is_priced and current.is_priced,
+        is_priced=combined_is_priced,
     )
 
 
@@ -224,6 +265,7 @@ async def run_headless_cli(
         err_task = asyncio.create_task(consume_stderr())
         feed_task: asyncio.Task[None] | None = None
         timed_out = False
+        terminated = False
         out_bytes = b""
         err_bytes = b""
         try:
@@ -270,6 +312,7 @@ async def run_headless_cli(
                 discard_stdout=out_task.done(),
                 discard_stderr=err_task.done(),
             )
+            terminated = True
             try:
                 async with asyncio.timeout(HEADLESS_DRAIN_TIMEOUT_SECONDS):
                     out_bytes, err_bytes = await asyncio.gather(out_task, err_task)
@@ -292,27 +335,31 @@ async def run_headless_cli(
                 with suppress(TimeoutError, OSError):
                     async with asyncio.timeout(HEADLESS_DRAIN_TIMEOUT_SECONDS):
                         await process.wait()
-        except BaseException:
-            for reader in (out_task, err_task):
-                if not reader.done():
-                    reader.cancel()
-            await asyncio.gather(out_task, err_task, return_exceptions=True)
-            await terminate_and_unblock(discard_stdout=True, discard_stderr=True)
-            raise
         finally:
-            pending_tasks = [
-                task
-                for task in (feed_task, out_task, err_task)
-                if task is not None and not task.done()
-            ]
-            for task in pending_tasks:
-                task.cancel()
-            if pending_tasks:
-                await asyncio.gather(*pending_tasks, return_exceptions=True)
-            for task in (feed_task, out_task, err_task):
-                if task is not None and task.done() and not task.cancelled():
-                    with suppress(BaseException):
-                        task.exception()
+            from forersi.utils.process import shield_async_cleanup
+
+            async def _cleanup_headless_command() -> None:
+                nonlocal terminated
+                if not terminated:
+                    try:
+                        await terminate_and_unblock(discard_stdout=True, discard_stderr=True)
+                    finally:
+                        terminated = True
+                pending_tasks = [
+                    task
+                    for task in (feed_task, out_task, err_task)
+                    if task is not None and not task.done()
+                ]
+                for task in pending_tasks:
+                    task.cancel()
+                if pending_tasks:
+                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+                for task in (feed_task, out_task, err_task):
+                    if task is not None and task.done() and not task.cancelled():
+                        with suppress(BaseException):
+                            task.exception()
+
+            await shield_async_cleanup(_cleanup_headless_command())
     return (
         out_bytes.decode("utf-8", errors="replace"),
         err_bytes.decode("utf-8", errors="replace"),
@@ -329,6 +376,7 @@ async def spawn_headless_tree(
     stdin_mode: int | None = asyncio.subprocess.DEVNULL,
     stdout_mode: int | None = asyncio.subprocess.PIPE,
     stderr_mode: int | None = asyncio.subprocess.PIPE,
+    limit: int | None = None,
 ) -> tuple[asyncio.subprocess.Process, WindowsProcessJob | None]:
     """Start an isolated POSIX process-group or Windows Job Object CLI process without a PTY."""
     job = None
@@ -341,16 +389,29 @@ async def spawn_headless_tree(
         creationflags |= windows_job.CREATE_SUSPENDED
     child_env = dict(os.environ if env is None else env)
     try:
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=str(cwd),
-            env=child_env,
-            stdin=stdin_mode,
-            stdout=stdout_mode,
-            stderr=stderr_mode,
-            start_new_session=(os.name != "nt"),
-            creationflags=creationflags,
-        )
+        if limit is not None:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=str(cwd),
+                env=child_env,
+                stdin=stdin_mode,
+                stdout=stdout_mode,
+                stderr=stderr_mode,
+                start_new_session=(os.name != "nt"),
+                creationflags=creationflags,
+                limit=limit,
+            )
+        else:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=str(cwd),
+                env=child_env,
+                stdin=stdin_mode,
+                stdout=stdout_mode,
+                stderr=stderr_mode,
+                start_new_session=(os.name != "nt"),
+                creationflags=creationflags,
+            )
         if job is not None:
             job.assign_and_resume(process.pid)
         return process, job

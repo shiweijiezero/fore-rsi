@@ -9,7 +9,7 @@ Direct note:
 {{ steering_feedback }}
 
 {% endif -%}
-Live wiki turn #{{ curation_turn_number }} (`wake_reason={{ wake_reason | default("periodic_curation") }}`) for `{{ target_session_directory }}` (network: `{{ network_reachability | default("open") }}`).
+Live wiki turn #{{ curation_turn_number }} (woke on {{ (wake_reason | default("periodic_curation")) | human_wake_reasons }}) for `{{ target_session_directory }}` (network: `{{ network_reachability | default("open") }}`).
 - Draft directory: `{{ draft_knowledge_dir }}` (index: `{{ draft_index_path }}`; published atomically to `{{ target_knowledge_dir }}` on `{{ tool }}`){% if resumed_draft | default(false) %}; resumed unfinished draft from prior interrupted turn{% endif %}
 {% if draft_overlay_dir %}- Private local overlay draft: `{{ draft_overlay_dir }}` (published atomically to `{{ paired_overlay_dir }}`; never create `index.md` here)
 {% endif %}- Task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}
@@ -17,30 +17,20 @@ Live wiki turn #{{ curation_turn_number }} (`wake_reason={{ wake_reason | defaul
 {% for foc in focus_notes %}  - {{ foc }}
 {% endfor %}{% endif %}{% if active_teammates %}- Active teammates (1-to-1 `send_team_message(scope="member", target=...)` for real leads or shared pitfalls): {{ active_teammates | human_list(code=true) }}
 {% endif %}
-Primary evidence coordinates (inspect FIRST before reading author summaries):
+Primary evidence coordinates (inspect first before reading author summaries):
 - Transcripts: `{{ transcripts_dir }}` | Session research scratch (already-covered map to push beyond): repos `{{ repos_cache_dir }}`, literature `{{ literature_cache_dir }}`
-- Shared context: {% if target_profile_exists | default(false) %}`{{ target_profile_path }}`, {% endif %}`{{ exploration_map_path }}`, `{{ target_session_directory }}/explorations/lineage.sqlite3`
-{% if external_landmark_lines %}- External reference landmarks (`reference_landmarks.json`):
-{% for lm in external_landmark_lines %}  - {{ lm }}
-{% endfor %}{% endif %}{% if primary_node_lines %}- Baseline and recent settled workspaces / patches / raw `artifacts/`:
+- Shared context: {% if target_profile_exists | default(false) %}`{{ target_profile_path }}`, {% endif %}`{{ exploration_map_path }}` (scan the full tree and timeline, not just the tail), `{{ target_session_directory }}/explorations/lineage.sqlite3`{% if reference_landmarks_path is defined and reference_landmarks_path %}, external landmarks `{{ reference_landmarks_path }}`{% endif %}
+{% if primary_node_lines %}- Baseline and recent settled workspaces / patches / raw `artifacts/`:
 {% for line in primary_node_lines %}{{ line }}
 {% endfor %}{% endif %}
-1. Inspect primary evidence and current wiki state: open `{{ operator_intent_path }}`, `{{ draft_index_path }}` (and relevant subdirectory indexes or `rg` matches), workspace code on `#0` and `mature`/`reference` nodes, raw `artifacts/`, verified `Checker` conclusions, and selective transcript ranges under `{{ transcripts_dir }}`. Keep cards constructive, mechanism-centered, and framed around the objective technical problem itself rather than contest, leaderboard, or session narratives (never standalone blocked-path catalogs, and keeping setbacks scoped to fixed assumptions whenever unbeaten landmarks remain). Draw lessons from `retired`/`rejected` nodes strictly via verified `Checker` conclusions only where they refine a working card's premise or Section 7 pitfall, without digging into unverified retired workspaces; cite external repos or papers only after inspecting actual implementation source or full content firsthand.
-{% if (wake_reason | default("")) == "disproved_knowledge_card" -%}
-2. Priority card repair (`disproved_knowledge_card`): one or more settled nodes above cited a `(disproved)` knowledge card. Inspect those nodes' verified `Checker` conclusions, raw `artifacts/` (and workspace code for `mature`/`reference` nodes), and `record.md` counter-evidence first, then repair or narrow the affected card's applicability/boundaries in place inside `{{ draft_knowledge_dir }}/` (or publish a premise-scoped override when the disproved card lives in a read-only mounted package) before doing any broader scouting.
-{% elif is_opening_pioneer | default(false) -%}
-2. Opening round after `#0` settled: inspect `#0`'s code and `artifacts/`, then {% if (network_reachability | default("open")) == "open" %}run your opening three-source primary research into `{{ repos_cache_dir }}` and `{{ literature_cache_dir }}`{% else %}mine local sources and caches while `{{ network_reachability }}`{% endif %} to publish 1 to 3 high-value cards (marking unbenchmarked leads plainly in Sections 5 and 6).
-{% elif is_stagnation_scouting_turn | default(false) -%}
-2. Stagnation scouting turn (recent settled nodes are consecutive retirements): focus on higher-ceiling alternatives rather than retirement logs. Inspect the target system's governing code and raw `artifacts/`, then {% if (network_reachability | default("open")) == "open" %}run three-source primary research into `{{ repos_cache_dir }}` and `{{ literature_cache_dir }}`{% else %}mine local sources and caches while `{{ network_reachability }}`{% endif %} for clean-slate formulations bypassing the stalled pipeline (marking unbenchmarked leads in Sections 5 and 6).
-{% elif has_unbeaten_external_landmarks | default(false) and (network_reachability | default("open")) == "open" -%}
-2. Curate verified findings, reconcile messages and `Checker` conclusions, and keep active three-source primary research running into `{{ repos_cache_dir }}` and `{{ literature_cache_dir }}` while the external landmarks above remain unbeaten (even as incremental nodes keep promoting), searching for unexploited governing structure and stronger public implementations rather than pure internal bookkeeping.
-{% else -%}
-2. Curate verified findings, reconcile messages and `Checker` conclusions, and {% if (network_reachability | default("open")) == "open" %}scout uncovered bottlenecks via three-source primary research into `{{ repos_cache_dir }}` and `{{ literature_cache_dir }}`{% else %}check local sources and caches while `{{ network_reachability }}`{% endif %} wherever higher-ceiling approaches are missing.
-{% endif -%}
-3. Execute write-time cleanup FIRST inside `{{ draft_knowledge_dir }}/` per your system prompt (exact 9 ordered `## ` sections, standalone Section 1 background, plain cause-and-premise framing, cross-directory contradiction check, zero private holdout leaks, and never hand-edit any `index.md` file).
-4. Send a brief one-way 1-to-1 tip via `send_team_message(scope="member", target="<workgroup>/<member>")` only after confirming in `exploration_map.md` or active workspaces that the specific teammate is touching the affected subsystem (stay silent on routine housekeeping turns and never reply to courtesy acknowledgements).
-5. Explain what you verified from primary sources and what you changed, then call `{{ tool }}` in this same turn.
+1. Inspect primary evidence and current wiki state firsthand: open `{{ operator_intent_path }}`, `{{ exploration_map_path }}`{% if reference_landmarks_path is defined and reference_landmarks_path %}, `{{ reference_landmarks_path }}`{% endif %}, `{{ draft_index_path }}`, workspace code on `#0` and `mature`/`reference` nodes, raw `artifacts/`, verified `Checker` conclusions, and selective transcript ranges under `{{ transcripts_dir }}`.
+2. Decide priorities from what you observe on disk:
+   - Repair any disproved or narrowed card first (checking the citing node's verified `Checker` conclusion, raw `artifacts/`, and code firsthand before editing or overriding).
+   - Curate newly verified mechanisms and reconcile teammate/`Checker` messages cleanly inside `{{ draft_knowledge_dir }}/` per your system prompt.
+   - Whenever bottlenecks, consecutive retirements, or unbeaten external landmarks in `reference_landmarks.json` leave headroom, {% if (network_reachability | default("open")) == "open" %}run three-source primary research outside already-covered files into `{{ repos_cache_dir }}` and `{{ literature_cache_dir }}`{% else %}mine local sources and caches while `{{ network_reachability }}`{% endif %} (marking unbenchmarked leads plainly in Sections 5 and 6).
+3. Send a brief one-way 1-to-1 tip via `send_team_message(scope="member", target="<workgroup>/<member>")` only after confirming in `exploration_map.md` or active workspaces that the specific teammate is touching the affected subsystem.
+4. Explain what you verified from primary sources and what you changed, then call `{{ tool }}` in this same turn.
 {% if record_claim_lines %}
-Author `record.md` summaries (unverified claims; inspect ONLY AFTER checking primary code and `artifacts/` above):
+Author `record.md` summaries (unverified claims; inspect only after checking primary code and `artifacts/` above):
 {% for line in record_claim_lines %}{{ line }}
 {% endfor %}{% endif %}

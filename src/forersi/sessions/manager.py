@@ -166,11 +166,6 @@ async def stop_inactive_session(name: str, output_dir: Path) -> bool:
 
     terminal_session = await find_terminal_session(name)
     await stop_workflow_and_terminal(name, output_dir, terminal_session, best_effort=True)
-    from forersi.workflow_runtimes.handoffs.quota_recovery import (
-        spawn_detached_quota_resume_watcher,
-    )
-
-    await asyncio.to_thread(spawn_detached_quota_resume_watcher, name, session_dir)
     return True
 
 

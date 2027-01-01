@@ -183,7 +183,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     last_inner_activity_settled_count: int | None = None
     last_inner_activity_submitted_count: int | None = None
     last_summary: str = ""
-    observed_node_ids: list[str] = Field(default_factory=list)
     pending_interventions: list[WatchdogInterventionRecord] = Field(default_factory=list)
     invalidated_nodes: dict[str, InvalidatedNodeBackup] = Field(default_factory=dict)
     reflection_count: int = 0
@@ -224,7 +223,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
 
     def reset_for_causal_replacement(self) -> None:
         """Clear prior observation and pending-intervention state on causal replacement."""
-        self.observed_node_ids.clear()
         self.pending_interventions.clear()
         self.pending_wake_reasons.clear()
         self.fault_backoff_until_epoch = None
@@ -265,22 +263,34 @@ def reconcile_pending_interventions(
                 )
                 continue
             same_turn = (
-                rec.kind == "message"
-                and member.state == "running"
+                member.state == "running"
                 and member.step == rec.baseline_step
+                and member.turn_started_at_seconds == rec.baseline_turn_started_at
+            )
+            still_dormant = (
+                rec.kind in ("message", "urgent_message")
+                and member.state in ("sleeping", "waiting", "idle")
+                and member.tool_calls == rec.baseline_tool_calls
                 and member.turn_started_at_seconds == rec.baseline_turn_started_at
             )
             if same_turn:
                 followups.append(
-                    f"Check-in #{rec.review_number} queued note to {rec.target} ({rec.summary}): "
-                    f"still inside prior {member.step or 'active'} turn; awaiting step boundary."
+                    f"Check-in #{rec.review_number} ({rec.kind} -> {rec.target}: {rec.summary}): "
+                    f"still inside prior {member.step or 'active'} turn; awaiting delivery/step boundary."
                 )
                 still_open.append(rec)
                 continue
-            delta_tools = max(0, member.tool_calls - rec.baseline_tool_calls)
+            if still_dormant:
+                followups.append(
+                    f"Check-in #{rec.review_number} ({rec.kind} -> {rec.target}: {rec.summary}): "
+                    f"seat is still {member.state} (unconsumed); keeping follow-up open."
+                )
+                still_open.append(rec)
+                continue
+            tx_note = f", transcript `{member.transcript_path}`" if member.transcript_path else ""
             followups.append(
                 f"Check-in #{rec.review_number} ({rec.kind} -> {rec.target}: {rec.summary}): "
-                f"seat is now {member.state} on {member.step or 'idle'} (+{delta_tools} tool calls)."
+                f"seat is now {member.state} on {member.step or 'idle'}{tx_note}."
             )
         elif rec.kind == "invalidate":
             raw_target = rec.target
@@ -289,10 +299,17 @@ def reconcile_pending_interventions(
             node = node_map.get(nid)
             status = node.status if node is not None else "missing"
             layer_tag = f"{rec.layer} " if inner_snapshot is not None else ""
-            followups.append(
-                f"Check-in #{rec.review_number} invalidation of {layer_tag}#{nid} "
-                f"({rec.summary}): current status={status}."
-            )
+            if node is not None and status not in ("retired", "rejected"):
+                followups.append(
+                    f"Check-in #{rec.review_number} invalidation of {layer_tag}#{nid} "
+                    f"({rec.summary}): still pending on disk (current status={status})."
+                )
+                still_open.append(rec)
+            else:
+                followups.append(
+                    f"Check-in #{rec.review_number} invalidation of {layer_tag}#{nid} "
+                    f"({rec.summary}): current status={status}."
+                )
         else:
             followups.append(
                 f"Check-in #{rec.review_number} ({rec.kind} -> {rec.target}): {rec.summary}."
@@ -355,13 +372,13 @@ def format_watchdog_self_telemetry(
     avg_gap = f"{round(sum(gaps) / len(gaps))}s" if gaps else "first check-in"
 
     clean_streak_clause = (
-        f", clean_streak={checkpoint.consecutive_clean_patrols}"
+        f", {checkpoint.consecutive_clean_patrols} clean patrol(s) in a row"
         if checkpoint.consecutive_clean_patrols > 0
         else ""
     )
     return (
         f"Watchdog self-audit (check-in #{review_number}): spend {format_usd(watchdog_usage.cost_usd)} "
-        f"({format_token_count(watchdog_usage.total_tokens)} tok, {wd_share}% of session "
+        f"({format_token_count(watchdog_usage.total_tokens)} tokens, {wd_share}% of session "
         f"{format_usd(total_usage.cost_usd)}); recent {len(window)} check-in(s): avg gap {avg_gap}, "
-        f"interventions={interventions}, published reports={reports}{clean_streak_clause}."
+        f"{interventions} intervention(s), {reports} published report(s){clean_streak_clause}."
     )

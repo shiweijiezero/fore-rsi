@@ -431,7 +431,11 @@ def validate_session_launch_state(
         )
     if not saved and config.session_action == "resume":
         usage_error(f"Session {name!r} does not exist.")
-    if config.workflow.account_profiles or config.workflow.entry_effort is not None:
+    if (
+        config.workflow.account_profiles
+        or config.workflow.account_pools
+        or config.workflow.entry_effort is not None
+    ):
         import json
 
         effective_harness = config.workflow.harness_or_default
@@ -461,6 +465,16 @@ def validate_session_launch_state(
                     f"Harness {resolved_harness!r} does not support --effort "
                     f"{config.workflow.entry_effort!r} (supported: {supported_list})."
                 )
+        if config.workflow.account_pools:
+            from forersi.agent_runtimes.account_profiles import validate_cli_account_pool_specs
+
+            try:
+                validate_cli_account_pool_specs(
+                    config.workflow.account_pools,
+                    default_harness=effective_harness,
+                )
+            except ValueError as error:
+                usage_error(str(error))
         if config.workflow.account_profiles:
             from forersi.agent_runtimes.account_profiles import validate_cli_account_profile_specs
 

@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -49,7 +48,6 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.exploration_pool.task import ReferenceBenchmark
 from forersi.workflow_runtimes.exploration_pool.task_state import (
-    DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS,
     ReferenceLandmark,
     read_reference_landmarks,
     write_discovered_landmarks,
@@ -57,7 +55,11 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
+from forersi.workflow_runtimes.workspaces.provisioning import (
+    compute_workspace_fingerprint,
+    ensure_git_repo_initialized,
+    inside_directory,
+)
 from forersi.workflow_runtimes.workspaces.reclamation import (
     ensure_pool_item_workspace_git_metadata,
     provision_workspace_from_parent,
@@ -69,7 +71,6 @@ from .state_machine import (
     ExplorerSlot,
     ExplorerStep,
     PendingCheckSubmission,
-    compute_smoothed_work_checkin_threshold,
 )
 
 if TYPE_CHECKING:
@@ -221,7 +222,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
     async def request_exploration_direction(
         self,
         direction: str,
-        suggested_parallel_explorers: int | None = None,
         *,
         workflow: TaskDefaultWorkflow,
     ) -> dict[str, object]:
@@ -236,8 +236,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         )
         if not already_claimed and cleaned not in workflow.checkpoint.requested_directions:
             workflow.checkpoint.requested_directions.append(cleaned)
-        if suggested_parallel_explorers is not None and suggested_parallel_explorers >= 1:
-            workflow.checkpoint.suggested_orthogonal_tracks = int(suggested_parallel_explorers)
         record_operator_intent(
             workflow.session_directory,
             source="User direction request (`Coordinator`)",
@@ -303,113 +301,45 @@ class ExplorerAgent(BaseAgent):
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
 
-    def _resolve_work_checkin_context(
-        self,
+    @staticmethod
+    def _apply_parent_metadata_updates(
+        updates: dict[str, Any],
         *,
-        step: str,
-    ) -> tuple[ExplorerSlot, ExplorationItem, tuple[str, int], float, float | None, int] | None:
-        """Return `(slot, item, stretch_key, threshold_s, empirical_avg_s, sample_count)` when eligible."""
-        if step != str(ExplorerStep.WORK):
-            return None
-        slot = self.bound_slot
-        if slot is None or not slot.active_item_id or slot.active_item_id == BASELINE_ID:
-            return None
-        eid = slot.active_item_id
-        try:
-            item = self.workflow.exploration_pool.get(eid)
-        except FileNotFoundError:
-            return None
-        if not item.direction_committed:
-            return None
-        stretch_key = (eid, len(item.experiment_results))
-        if slot.work_checkin_sent_key == stretch_key:
-            return None
-        rev = self.workflow.task.current_task
-        initial_seconds = (
-            rev.task_submission.constraints.work_checkin_interval_seconds
-            if rev is not None
-            else DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS
-        )
-        if initial_seconds <= 0:
-            return None
-        threshold, empirical, sample_count = compute_smoothed_work_checkin_threshold(
-            self.workflow.exploration_pool.list(),
-            initial_seconds=float(initial_seconds),
-        )
-        if threshold <= 0.0:
-            return None
-        return slot, item, stretch_key, threshold, empirical, sample_count
-
-    def resolve_soft_checkin_delay_seconds(self, *, step: str) -> float | None:
-        """Schedule one non-preemptive self-check once the current `WORK` stretch reaches the smoothed session pace."""
-        resolved = self._resolve_work_checkin_context(step=step)
-        if resolved is None:
-            return None
-        slot, _, stretch_key, threshold, _, _ = resolved
-        if slot.work_stretch_key != stretch_key or slot.work_stretch_started_at is None:
-            slot.work_stretch_key = stretch_key
-            slot.work_stretch_started_at = time.monotonic()
-        already_spent = max(0.0, time.monotonic() - slot.work_stretch_started_at)
-        return max(1.0, threshold - already_spent)
-
-    def build_soft_checkin_message(
-        self,
-        *,
-        step: str,
-        elapsed_seconds: float,
-        delay_seconds: float,
-    ) -> str | None:
-        """Build a one-shot neutral, two-sided `WORK` self-check steer and latch it for this stretch."""
-        _ = delay_seconds
-        resolved = self._resolve_work_checkin_context(step=step)
-        if resolved is None:
-            return None
-        slot, item, stretch_key, threshold, empirical, sample_count = resolved
-        slot.work_checkin_sent_key = stretch_key
-        stretch_elapsed = max(
-            elapsed_seconds,
-            time.monotonic() - (slot.work_stretch_started_at or time.monotonic()),
-        )
-        elapsed_min = max(1, round(stretch_elapsed / 60.0))
-        if empirical is not None and sample_count >= 1:
-            pace_anchor = (
-                f"session settled `WORK` average ~{max(1, round(empirical / 60.0))}m "
-                f"across {sample_count} node(s)"
-            )
-        else:
-            pace_anchor = f"initial {max(1, round(threshold / 60.0))}m self-check pace"
-        eval_context = (
-            "with no formal evaluation submitted yet"
-            if len(item.experiment_results) == 0
-            else "since the last returned evaluation"
-        )
-        return (
-            f"Quick neutral check-in: you have spent ~{elapsed_min}m in `WORK` on `#{item.exploration_id}` "
-            f"{eval_context} ({pace_anchor}). "
-            "If you are advancing solid model training, a deep derivation, or a complex build whose "
-            "local probes show steady progress, stay focused and finish cleanly rather than rushing a "
-            "half-baked submission. "
-            "If instead you are spinning in uncalibrated local search, hand-rebuilding infrastructure "
-            "that an allowed mature library or a clean settled parent already covers, or wrestling with "
-            "a cracked premise, queue a minimal testable slice to `Experimenter` or pivot promptly."
-        )
+        item: ExplorationItem,
+        parents: list[str],
+        chosen_primary: str | None,
+    ) -> None:
+        """Keep `provisioned_from_parent_id` consistent whenever `parent_exploration_ids` changes."""
+        updates["parent_exploration_ids"] = parents
+        if (
+            item.provisioned_from_parent_id is None
+            or item.provisioned_from_parent_id not in parents
+        ):
+            updates["provisioned_from_parent_id"] = chosen_primary if parents else None
 
     def handoff_state_lines(self) -> tuple[str, ...]:
         """Surface active slot step, node checkout, record, and artifacts on Turn-1 rotation."""
         slot = self.bound_slot
         if slot is None:
             return ()
-        lines = [
-            f"- Slot #{slot.slot_index}: step=`{slot.state}`, active_item=`{slot.active_item_id or 'none'}`"
-        ]
+        active_desc = (
+            f"working on `#{slot.active_item_id}`" if slot.active_item_id else "no active node yet"
+        )
+        lines = [f"- Explorer slot #{slot.slot_index} at step `{slot.state}` ({active_desc})."]
         if slot.active_item_id:
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(slot.active_item_id)
                 item_dir = self.workflow.exploration_pool.item_directory(slot.active_item_id)
+                parents_txt = (
+                    ", ".join(f"`#{pid}`" for pid in item.parent_exploration_ids)
+                    if item.parent_exploration_ids
+                    else "root"
+                )
                 lines.append(
-                    f"- Active node `#{slot.active_item_id}` (`{item.name}`, status=`{item.status}`, "
-                    f"parents={list(item.parent_exploration_ids)}): workspace=`{item.code_workspace_path}`, "
-                    f"record=`{item_dir / item.exploration_record_path}`, artifacts=`{item_dir / 'artifacts'}`"
+                    f"- Active node `#{slot.active_item_id}` (`{item.name}`, {item.status}, "
+                    f"parents: {parents_txt}): workspace `{item.code_workspace_path}`, "
+                    f"record `{item_dir / item.exploration_record_path}`, "
+                    f"artifacts `{item_dir / 'artifacts'}`"
                 )
         if slot.feedback:
             lines.append(f"- Step feedback: {slot.feedback}")
@@ -460,7 +390,6 @@ class ExplorerAgent(BaseAgent):
         primary_sources: list[str] | None = None,
         discovered_landmarks: list[DiscoveredReferenceLandmark] | None = None,
         superseded_landmark_labels: list[str] | None = None,
-        orthogonal_parallel_tracks: int | None = None,
         *,
         no_external_benchmarks: bool = False,
     ) -> dict[str, object]:
@@ -509,10 +438,6 @@ class ExplorerAgent(BaseAgent):
                 self.workflow.request_report_refresh()
 
             self.workflow.checkpoint.study_rounds += 1
-            if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
-                self.workflow.checkpoint.suggested_orthogonal_tracks = int(
-                    orthogonal_parallel_tracks
-                )
 
             clean_sources = _normalize_external_refs(primary_sources)
 
@@ -665,11 +590,13 @@ class ExplorerAgent(BaseAgent):
                 "lineage titles or cross-topic expectations."
             )
 
-        updates: dict[str, Any] = {
-            "parent_exploration_ids": parents,
-        }
-        if item.provisioned_from_parent_id is None:
-            updates["provisioned_from_parent_id"] = chosen_primary
+        updates: dict[str, Any] = {}
+        self._apply_parent_metadata_updates(
+            updates,
+            item=item,
+            parents=parents,
+            chosen_primary=chosen_primary,
+        )
         if name is not None:
             clean_name = name.strip()
             if not clean_name:
@@ -736,7 +663,6 @@ class ExplorerAgent(BaseAgent):
         expected_duration_seconds: int | None = None,
         target_metrics: list[MetricTarget] | None = None,
         primary_parent_id: str | None = None,
-        orthogonal_parallel_tracks: int | None = None,
         external_refs: list[str] | None = None,
         knowledge_refs: list[str] | None = None,
         experiment_spec: str | None = None,
@@ -760,7 +686,6 @@ class ExplorerAgent(BaseAgent):
                 expected_duration_seconds=expected_duration_seconds,
                 target_metrics=target_metrics,
                 primary_parent_id=primary_parent_id,
-                orthogonal_parallel_tracks=orthogonal_parallel_tracks,
                 external_refs=external_refs,
                 knowledge_refs=knowledge_refs,
                 experiment_spec=experiment_spec,
@@ -780,7 +705,6 @@ class ExplorerAgent(BaseAgent):
         expected_duration_seconds: int | None,
         target_metrics: list[MetricTarget] | None,
         primary_parent_id: str | None,
-        orthogonal_parallel_tracks: int | None,
         external_refs: list[str] | None,
         knowledge_refs: list[str] | None,
         experiment_spec: str | None,
@@ -794,12 +718,29 @@ class ExplorerAgent(BaseAgent):
         if existing_eid is not None:
             with suppress(FileNotFoundError):
                 existing_item = self.workflow.exploration_pool.get(existing_eid)
-            if existing_item is not None and existing_item.direction_committed:
-                raise ToolError(
-                    f"Node `#{existing_eid}` has already committed its direction; continue in `WORK`."
-                )
+            if existing_item is not None:
+                if existing_item.status in SETTLED_EXPLORATION_STATUSES or existing_item.status in (
+                    "queued_for_experiment",
+                    "experimenting",
+                    "pending_confirmation",
+                ):
+                    raise ToolError(
+                        f"Node `#{existing_eid}` is in status `{existing_item.status}` and cannot "
+                        "be committed again via `submit_exploration_item`."
+                    )
+                if existing_item.direction_committed:
+                    raise ToolError(
+                        f"Node `#{existing_eid}` has already committed its direction; continue in `WORK`."
+                    )
 
-        is_baseline = (existing_eid == BASELINE_ID) or (not self.workflow.has_baseline_item())
+        has_base_now = self.workflow.has_baseline_item()
+        if existing_eid is None and not has_base_now and slot.slot_index != 0:
+            raise ToolError(
+                "Baseline `#0` is being allocated by Explorer slot 0; stay in `STUDY` until `#0` exists."
+            )
+        is_baseline = (existing_eid == BASELINE_ID) or (
+            existing_eid is None and not has_base_now and slot.slot_index == 0
+        )
         chosen_parent: str | None = None
         try:
             if is_baseline:
@@ -947,35 +888,48 @@ class ExplorerAgent(BaseAgent):
             )
         else:
             # Hot-reload fallback when an older session entered `SELECT_DIRECTION` without auto-allocation.
-            eid = self.workflow.exploration_pool.add(
-                ExplorationItem(
-                    exploration_id=BASELINE_ID if is_baseline else None,
-                    name=sub.name,
-                    description=sub.description,
-                    expected_outcome=sub.expected_outcome,
-                    parent_exploration_ids=parents,
-                    provisioned_from_parent_id=chosen_parent,
-                    experiment_spec=sub.experiment_spec,
-                    required_units=sub.required_units,
-                    expected_duration_seconds=sub.expected_duration_seconds,
-                    target_metrics=sub.target_metrics,
-                    external_refs=sub.external_refs,
-                    knowledge_refs=sub.knowledge_refs,
-                    status="exploring",
-                    direction_committed=True,
-                    workgroup_name=self.workgroup.workgroup_name,
-                    explorer_name=self.agent_name,
-                    explorer_model=self.agent_runtime.agent_config.model,
-                    workflow_source=self.workflow.active_workflow_source(),
-                ),
-                task_revision_number=rev_num,
-            )
+            async with self.workflow.explorers._auto_allocate_lock:
+                if is_baseline and self.workflow.has_baseline_item():
+                    raise ToolError(
+                        "Baseline `#0` already exists; specify `parent_exploration_ids=['0']` "
+                        "for a non-baseline exploration."
+                    )
+                if not is_baseline and not self.workflow.has_baseline_item():
+                    raise ToolError(
+                        "Baseline `#0` has not been allocated yet; wait for slot 0 to allocate `#0`."
+                    )
+                eid = self.workflow.exploration_pool.add(
+                    ExplorationItem(
+                        exploration_id=BASELINE_ID if is_baseline else None,
+                        name=sub.name,
+                        description=sub.description,
+                        expected_outcome=sub.expected_outcome,
+                        parent_exploration_ids=parents,
+                        provisioned_from_parent_id=chosen_parent,
+                        experiment_spec=sub.experiment_spec,
+                        required_units=sub.required_units,
+                        expected_duration_seconds=sub.expected_duration_seconds,
+                        target_metrics=sub.target_metrics,
+                        external_refs=sub.external_refs,
+                        knowledge_refs=sub.knowledge_refs,
+                        status="exploring",
+                        direction_committed=True,
+                        workgroup_name=self.workgroup.workgroup_name,
+                        explorer_name=self.agent_name,
+                        explorer_model=self.agent_runtime.agent_config.model,
+                        workflow_source=self.workflow.active_workflow_source(),
+                    ),
+                    task_revision_number=rev_num,
+                )
             if is_baseline and explicit_ws is not None:
                 target_ws = explicit_ws
             else:
                 target_ws = (self.workflow.workspaces_directory / str(eid)).resolve()
                 target_ws.mkdir(mode=0o755, parents=True, exist_ok=True)
             self.workflow.exploration_pool.update(eid, code_workspace_path=str(target_ws))
+
+        if is_baseline and inside_directory(target_ws, self.workflow.workspaces_directory):
+            await asyncio.to_thread(ensure_git_repo_initialized, target_ws)
 
         restored_reclaimed_parent = False
         if not is_baseline and chosen_parent is not None:
@@ -1005,11 +959,6 @@ class ExplorerAgent(BaseAgent):
         if validated_supersede_ids:
             await self._retire_superseded_queued_items(
                 validated_supersede_ids, superseded_by_id=eid
-            )
-        if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
-            self.workflow.checkpoint.suggested_orthogonal_tracks = max(
-                self.workflow.checkpoint.suggested_orthogonal_tracks,
-                int(orthogonal_parallel_tracks),
             )
         slot.active_item_id = eid
         consumed_direction = False
@@ -1217,12 +1166,6 @@ class ExplorerAgent(BaseAgent):
                     check_cadence_limits=not was_merge,
                 )
 
-        if validated_supersede_ids:
-            await self._retire_superseded_queued_items(
-                validated_supersede_ids,
-                superseded_by_id=eid,
-            )
-
         self._enqueue_prepared_experiment(
             eid,
             item=item,
@@ -1231,6 +1174,11 @@ class ExplorerAgent(BaseAgent):
             evaluation_mode=evaluation_mode,
             return_step=slot.state,
         )
+        if validated_supersede_ids:
+            await self._retire_superseded_queued_items(
+                validated_supersede_ids,
+                superseded_by_id=eid,
+            )
         return {
             "exploration_id": eid,
             "status": "queued_for_experiment",
@@ -1344,7 +1292,6 @@ class ExplorerAgent(BaseAgent):
         external_refs: list[str] | None = None,
         knowledge_refs: list[str] | None = None,
         reusable_contributions: list[str] | None = None,
-        orthogonal_parallel_tracks: int | None = None,
     ) -> dict[str, object]:
         """Submit `#N` to `BLIND_CHECK` (from `WORK`, `SELECT_DIRECTION`, or `STUDY`); blind `Checker` settles `mature`, `reference`, `retire`, or `revise`."""
         async with self._claim_step_exit("submit_for_check"):
@@ -1357,7 +1304,6 @@ class ExplorerAgent(BaseAgent):
                 external_refs=external_refs,
                 knowledge_refs=knowledge_refs,
                 reusable_contributions=reusable_contributions,
-                orthogonal_parallel_tracks=orthogonal_parallel_tracks,
             )
 
     async def _execute_submit_for_check(
@@ -1371,7 +1317,6 @@ class ExplorerAgent(BaseAgent):
         external_refs: list[str] | None,
         knowledge_refs: list[str] | None,
         reusable_contributions: list[str] | None,
-        orthogonal_parallel_tracks: int | None,
     ) -> dict[str, object]:
         slot = self.bound_slot
         if slot is None or slot.active_item_id is None:
@@ -1488,11 +1433,6 @@ class ExplorerAgent(BaseAgent):
         except ValueError as error:
             raise ToolError(str(error)) from error
 
-        if orthogonal_parallel_tracks is not None and orthogonal_parallel_tracks >= 1:
-            self.workflow.checkpoint.suggested_orthogonal_tracks = max(
-                self.workflow.checkpoint.suggested_orthogonal_tracks,
-                int(orthogonal_parallel_tracks),
-            )
         updates["status"] = "pending_confirmation"
         try:
             self.workflow.exploration_pool.update(eid, updates)
@@ -1625,9 +1565,12 @@ class ExplorerAgent(BaseAgent):
                         "`set_parents(parent_exploration_ids=..., name=..., description=..., "
                         "expected_outcome=...)` before `submit_experiment`."
                     )
-                updates["parent_exploration_ids"] = updated_parents
-                if item.provisioned_from_parent_id is None:
-                    updates["provisioned_from_parent_id"] = chosen_primary
+                self._apply_parent_metadata_updates(
+                    updates,
+                    item=item,
+                    parents=updated_parents,
+                    chosen_primary=chosen_primary,
+                )
         return updates
 
     def _validate_direction_supersede_ids(
@@ -1758,6 +1701,8 @@ class ExplorerAgent(BaseAgent):
             if not sup_id or sup_id in (superseded_by_id, BASELINE_ID):
                 continue
             with suppress(FileNotFoundError):
+                if self.workflow.experiments._claim_owner_for_candidate(sup_id):
+                    continue
                 sup_item = self.workflow.exploration_pool.get(sup_id)
                 if sup_item.status == "queued_for_experiment":
                     self.workflow.exploration_pool.update(
@@ -1773,6 +1718,7 @@ class ExplorerAgent(BaseAgent):
                 self.workflow.exploration_pool,
                 self.workflow.workspaces_directory,
                 protected_parent_ids=self.workflow.live_protected_workspace_ids(),
+                protected_ids_provider=self.workflow.live_protected_workspace_ids,
                 shared_cache=self.workflow.shared_cache,
             )
 
@@ -1851,9 +1797,12 @@ class ExperimenterAgent(BaseAgent):
         driver = self.workflow.experiments
         worker_path = driver.worker_dir(self.agent_name)
         checkin_note = driver.checkin_note(self.agent_name)
+        queued_txt = (
+            ", ".join(f"`#{cid}`" for cid in driver.fifo_queue) if driver.fifo_queue else "none"
+        )
         lines = [
-            f"- Experimenter `{self.agent_name}` working dir: `{worker_path}` "
-            f"(queued candidates: {list(driver.fifo_queue)})",
+            f"- Experimenter `{self.agent_name}` working directory: `{worker_path}` "
+            f"(queued candidates: {queued_txt})",
         ]
         if checkin_note:
             lines.append(f"- Active background check-in note: {checkin_note}")
@@ -1927,7 +1876,7 @@ class ExperimenterAgent(BaseAgent):
         next stage's outputs. Default `keep_queued=False` settles the queue entry and wakes
         the Explorer immediately.
         """
-        self.require_tool_submission("submit_result", allow_multiple=True)
+        self.require_tool_submission("submit_result")
         batch: list[ExperimentResultRecord] = []
         if result is not None:
             batch.append(result)
@@ -1967,9 +1916,9 @@ class ExperimenterAgent(BaseAgent):
 
         Pass `estimated_seconds_by_candidate` as each candidate's **total** expected wall-clock
         duration in seconds from experiment start (elapsed + remaining, never remaining time
-        alone), used directly for progress display and `OVERDUE` detection.
+        alone), used for neutral elapsed-vs-estimate display.
         """
-        self.require_tool_submission("schedule_checkin", allow_multiple=True)
+        self.require_tool_submission("schedule_checkin")
         result = self.workflow.experiments.schedule_checkin(
             self.agent_name,
             wake_after_seconds=wake_after_seconds,
@@ -1990,7 +1939,7 @@ class ExperimenterAgent(BaseAgent):
         reason: str,
     ) -> dict[str, object]:
         """Return a crashing or unrunnable candidate (including greenfield `#0`) to its Explorer for fixing."""
-        self.require_tool_submission("return_experiment", allow_multiple=True)
+        self.require_tool_submission("return_experiment")
         self._record_turn_candidate_id(exploration_id)
         try:
             outcome = await asyncio.to_thread(

@@ -55,6 +55,8 @@ from forersi.utils.paths import (
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
+from .adapters import HARNESS_ORDER, adapter_for_harness, canonical_harness_or_none
+
 __all__ = [
     "AUTH_PROBE_CACHE_FILENAME",
     "CLAUDE_SECRET_ENV_KEYS",
@@ -115,16 +117,11 @@ ISOLATED_PROFILE_HARNESSES: frozenset[str] = frozenset({"antigravity", "codex", 
 _AGY_FORCE_FILE_TOKEN_ENV = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 _AGY_FILE_TOKEN_FILENAME = "antigravity-oauth-token"
 _AGY_UNIFIED_TOKEN_FILENAME = "antigravity-oauth-token-unified"
-_HARNESS_DIR_ENV_VAR = {
-    "codex": "CODEX_HOME",
-    "claude": "CLAUDE_CONFIG_DIR",
-    "pi": "PI_CODING_AGENT_DIR",
+_HARNESS_DIR_ENV_VAR: dict[str, str] = {
+    str(h): env_var for h in HARNESS_ORDER if (env_var := adapter_for_harness(h).config_env_var)
 }
-_HARNESS_SUBPATHS = {
-    "antigravity": (".gemini", "antigravity-cli"),
-    "codex": (".codex",),
-    "claude": (".claude",),
-    "pi": (".pi", "agent"),
+_HARNESS_SUBPATHS: dict[str, tuple[str, ...]] = {
+    str(h): adapter_for_harness(h).default_subpath for h in HARNESS_ORDER
 }
 _PI_ENV_TO_PROVIDER = {
     "OPENAI_API_KEY": "openai",
@@ -138,7 +135,7 @@ _PI_ENV_TO_PROVIDER = {
     "DEEPSEEK_API_KEY": "deepseek",
     "MOONSHOT_API_KEY": "moonshot",
 }
-_SINGLETON_PREFIXES = frozenset({"coordinator", "lead"})
+SINGLETON_PREFIXES = frozenset({"coordinator", "lead"})
 _VOLATILE_PI_KEYS = frozenset(
     {"access", "expires", "dpopNonce", "availableModelIds", "availableClassifierModelIds"}
 )
@@ -149,24 +146,6 @@ _CLAUDE_CLOUD_FLAGS = (
     "CLAUDE_CODE_USE_FOUNDRY",
 )
 _CLAUDE_SECRET_SETTINGS = frozenset({"apiKeyHelper", "awsAuthRefresh", "gcpAuthRefresh"})
-_SHARED_LAYOUT: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
-    "antigravity": (
-        ("conversations", "brain"),
-        ("builtin", "plugin_bin", "plugin_cli_shims", "plugin_data"),
-        (),
-    ),
-    "codex": (
-        ("sessions", "archived_sessions"),
-        ("skills", "rules", "memories", "memories_v2", "plugins", "packages"),
-        ("AGENTS.md", "hooks.json", "herdr-agent-state.sh"),
-    ),
-    "pi": (
-        (),
-        ("bin", "skills", "extensions", "prompts"),
-        ("settings.json", "models.json", "models-store.json", "trust.json"),
-    ),
-    "claude": ((), ("skills", "hooks", "plugins", "agents", "commands"), ("CLAUDE.md",)),
-}
 _ENDPOINT_FALLBACK_ENV = {
     "anthropic": "ANTHROPIC_BASE_URL",
     "google": "GEMINI_API_BASE_URL",
@@ -346,7 +325,7 @@ def isolated_profiles_directory(harness_key: str, *, home: Path | None = None) -
     return harness_profiles_root(harness_key, home=home) / "profiles"
 
 
-def _quota_state_path(harness_key: str, *, home: Path | None = None) -> Path:
+def quota_state_path(harness_key: str, *, home: Path | None = None) -> Path:
     return harness_profiles_root(harness_key, home=home) / "quota_state.json"
 
 
@@ -488,7 +467,7 @@ def normalize_member_base_seat(workgroup_name: str, agent_name: str) -> tuple[st
     clean_group = (workgroup_name.strip() or ref_group).lower()
     clean_agent = (bare or agent_name.strip()).lower()
     prefix, seat_num, _ = parse_member_seat_and_generation(clean_agent)
-    if prefix in _SINGLETON_PREFIXES or (clean_group == "global" and "-" not in prefix):
+    if prefix in SINGLETON_PREFIXES or (clean_group == "global" and "-" not in prefix):
         base_agent = prefix
     elif seat_num > 0:
         base_agent = f"{prefix}-{seat_num}"
@@ -498,7 +477,7 @@ def normalize_member_base_seat(workgroup_name: str, agent_name: str) -> tuple[st
     return (clean_group, clean_agent, base_agent, base_full)
 
 
-def _is_promoted_profile_dir(profile_dir: Path) -> bool:
+def is_promoted_profile_dir(profile_dir: Path) -> bool:
     return (profile_dir / PROFILE_METADATA_FILENAME).is_file()
 
 
@@ -753,13 +732,18 @@ def inspect_profile_directory(
                 else ("api-key" if file_key and not is_default else "")
             )
         )
+        quota_seed = (
+            json.dumps([account_id or None, email.lower() or None])
+            if (has_oauth and (account_id or email))
+            else (json.dumps([None, access_token]) if (has_oauth and access_token) else "")
+        )
         return ProfileDirectoryInspection(
             has_oauth or has_api_key,
             has_oauth,
             has_api_key,
             identity,
             sha256(seed.encode()).hexdigest() if seed else "",
-            json.dumps([account_id or None, access_token]) if access_token else "",
+            quota_seed,
             account_id or (email.lower() if "@" in email else ""),
         )
     if normalized == "claude":
@@ -865,7 +849,7 @@ def active_account_profile_stamp(
         clean_id = profile_id.strip() or "default"
         if clean_id == SIGNED_OUT_PROFILE_ID:
             return (SIGNED_OUT_PROFILE_ID, 1, 0)
-        if clean_id == "default" or _is_promoted_profile_dir(
+        if clean_id == "default" or is_promoted_profile_dir(
             isolated_profiles_directory(normalized, home=home) / clean_id
         ):
             stamp_ns = _observed_fingerprint_ns(normalized, clean_id, 0, home=resolved_home)
@@ -888,7 +872,7 @@ def active_account_profile_stamp(
     generation = raw_gen if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) else 1
     updated = _parse_positive_epoch(data.get("updated_at"))
     marker_ns = int(updated * 1_000_000_000) if updated else marker_stat.st_mtime_ns
-    if raw_id not in ("default", SIGNED_OUT_PROFILE_ID) and not _is_promoted_profile_dir(
+    if raw_id not in ("default", SIGNED_OUT_PROFILE_ID) and not is_promoted_profile_dir(
         isolated_profiles_directory(normalized, home=home) / raw_id
     ):
         raw_id = "default"
@@ -903,9 +887,7 @@ def active_account_profile_id(harness_key: str, *, home: Path | None = None) -> 
     return active_account_profile_stamp(harness_key, home=home)[0]
 
 
-def _resolve_effective_profile_id(
-    normalized: str, profile_id: str | None, home: Path | None
-) -> str:
+def resolve_effective_profile_id(normalized: str, profile_id: str | None, home: Path | None) -> str:
     return (
         (profile_id.strip() or "default")
         if profile_id is not None
@@ -920,11 +902,11 @@ def resolve_profile_config_dir(
     normalized = normalize_budget_harness_key(harness_key)
     default_dir = default_harness_config_dir(normalized, home=resolve_host_home(home))
     if normalized in ISOLATED_PROFILE_HARNESSES:
-        effective = _resolve_effective_profile_id(normalized, profile_id, home)
+        effective = resolve_effective_profile_id(normalized, profile_id, home)
         if effective == SIGNED_OUT_PROFILE_ID:
             return (harness_profiles_root(normalized, home=home) / ".signed-out").resolve()
         isolated_dir = isolated_profiles_directory(normalized, home=home) / effective
-        if effective != "default" and _is_promoted_profile_dir(isolated_dir):
+        if effective != "default" and is_promoted_profile_dir(isolated_dir):
             return isolated_dir.resolve()
     return default_dir
 
@@ -938,7 +920,7 @@ def inspect_local_harness_account(
 ) -> LocalHarnessAccountSnapshot:
     normalized = normalize_budget_harness_key(harness_key)
     installed = _is_harness_cli_installed(normalized, home=home, env=ambient_env)
-    effective = _resolve_effective_profile_id(normalized, profile_id, home)
+    effective = resolve_effective_profile_id(normalized, profile_id, home)
     if effective == SIGNED_OUT_PROFILE_ID:
         return LocalHarnessAccountSnapshot(
             normalized, installed, False, False, False, "", effective
@@ -987,7 +969,7 @@ def account_key(harness: str, *, profile_id: str | None = None, home: Path | Non
         normalized, home=home
     ):
         return ""
-    effective = _resolve_effective_profile_id(normalized, profile_id, home)
+    effective = resolve_effective_profile_id(normalized, profile_id, home)
     if effective == SIGNED_OUT_PROFILE_ID:
         return ""
     seed = inspect_profile_directory(
@@ -999,7 +981,7 @@ def account_key(harness: str, *, profile_id: str | None = None, home: Path | Non
     return sha256(seed.encode()).hexdigest() if seed else ""
 
 
-def _profile_credential_mtime_ns(
+def profile_credential_mtime_ns(
     normalized: str, profile_id: str, *, home: Path | None = None
 ) -> int:
     resolved_home = resolve_host_home(home)
@@ -1018,7 +1000,7 @@ def _profile_credential_mtime_ns(
     return latest
 
 
-def _current_default_profile_identity(normalized: str, *, home: Path | None = None) -> str:
+def current_default_profile_identity(normalized: str, *, home: Path | None = None) -> str:
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return ""
     resolved_home = resolve_host_home(home)
@@ -1035,7 +1017,7 @@ def _load_pruned_quota_ledger(
     normalized: str, *, now: float, grace_seconds: float = 0.0, home: Path | None = None
 ) -> tuple[dict[str, dict[str, dict[str, object]]], bool]:
     """Single shared `quota_state.json` pruner for both `profile_store` and `quota_ledger`."""
-    profiles_map = _read_cached_mapping(_quota_state_path(normalized, home=home)).get("profiles")
+    profiles_map = _read_cached_mapping(quota_state_path(normalized, home=home)).get("profiles")
     if not isinstance(profiles_map, Mapping):
         return {}, False
     cleaned: dict[str, dict[str, dict[str, object]]] = {}
@@ -1065,7 +1047,7 @@ def _load_pruned_quota_ledger(
                 entry.get("auth_expired") is True
                 and isinstance(rec_mtime, int)
                 and not isinstance(rec_mtime, bool)
-                and _profile_credential_mtime_ns(normalized, profile_id, home=home) > rec_mtime
+                and profile_credential_mtime_ns(normalized, profile_id, home=home) > rec_mtime
             ):
                 mutated = True
                 continue
@@ -1073,7 +1055,7 @@ def _load_pruned_quota_ledger(
                 recorded_id := str(entry.get("identity") or "").strip().lower()
             ):
                 if live_default is None:
-                    live_default = _current_default_profile_identity(normalized, home=home)
+                    live_default = current_default_profile_identity(normalized, home=home)
                 if live_default and live_default != recorded_id:
                     mutated = True
                     continue
@@ -1083,7 +1065,7 @@ def _load_pruned_quota_ledger(
     return cleaned, mutated
 
 
-def _read_profile_exhausted_tuples(
+def read_profile_exhausted_tuples(
     harness_key: str,
     profile_id: str,
     *,
@@ -1141,7 +1123,7 @@ def list_account_profiles(
             if (
                 not entry_dir.is_dir()
                 or entry_dir.name.startswith(".")
-                or not _is_promoted_profile_dir(entry_dir)
+                or not is_promoted_profile_dir(entry_dir)
             ):
                 continue
             resolved_dir = entry_dir.resolve()
@@ -1156,7 +1138,7 @@ def list_account_profiles(
                 _parse_positive_epoch(metadata.get("saved_at")) or 0.0,
                 active_id == entry_dir.name,
                 resolved_dir,
-                _read_profile_exhausted_tuples(normalized, entry_dir.name, now=base_now, home=home),
+                read_profile_exhausted_tuples(normalized, entry_dir.name, now=base_now, home=home),
                 info.fingerprint,
                 _quota_key_from_seed(normalized, info.quota_account_seed),
                 _parse_positive_epoch(metadata.get("membership_expires_at")),
@@ -1179,7 +1161,7 @@ def list_account_profiles(
         p for p, fp in isolated if default_info.fingerprint and fp == default_info.fingerprint
     ]
     shared_exhausted = _merge_exhausted_models(
-        _read_profile_exhausted_tuples(normalized, "default", now=base_now, home=home),
+        read_profile_exhausted_tuples(normalized, "default", now=base_now, home=home),
         *(p.exhausted_models for p in matches),
     )
     duplicate = matches[0] if matches else None
@@ -1332,7 +1314,7 @@ def adapt_pi_google_model_provider(
     return cleaned
 
 
-def _pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None) -> int | None:
+def pi_profile_model_tier(profile: SavedAccountProfile, target_model: str | None) -> int | None:
     if profile.config_directory is None:
         return 0
     providers = configured_pi_providers(
@@ -1593,17 +1575,18 @@ def provision_profile_directory(
     normalized = normalize_budget_harness_key(harness_key)
     default_dir = default_harness_config_dir(normalized, home=resolve_host_home(home))
     if normalized in ISOLATED_PROFILE_HARNESSES:
-        effective = _resolve_effective_profile_id(normalized, profile_id, home)
+        effective = resolve_effective_profile_id(normalized, profile_id, home)
         if effective == SIGNED_OUT_PROFILE_ID:
             return _ensure_signed_out_dir(normalized, home=home)
         isolated_dir = isolated_profiles_directory(normalized, home=home) / effective
-        if effective != "default" and _is_promoted_profile_dir(isolated_dir):
+        if effective != "default" and is_promoted_profile_dir(isolated_dir):
             resolved_dir = isolated_dir.resolve()
-            _sync_isolated_profile_links(normalized, resolved_dir, default_dir)
+            sync_isolated_profile_links(normalized, resolved_dir, default_dir)
             return resolved_dir
-    for subdir in _SHARED_LAYOUT.get(normalized, ((), (), ()))[0]:
-        with suppress(OSError):
-            (default_dir / subdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+    if canonical_harness_or_none(normalized) is not None:
+        for subdir in adapter_for_harness(normalized).shared_layout.local_dirs:
+            with suppress(OSError):
+                (default_dir / subdir).mkdir(mode=0o700, parents=True, exist_ok=True)
     return default_dir
 
 
@@ -1625,7 +1608,7 @@ def harness_launch_environment_overrides(
     if staging_dir is not None:
         unsets = isolated_harness_env_unsets(normalized, mode="oauth", include_oauth_tokens=True)
         return {**unsets, env_var: str(staging_dir.resolve())}
-    effective = _resolve_effective_profile_id(normalized, profile_id, home)
+    effective = resolve_effective_profile_id(normalized, profile_id, home)
     if effective == "default":
         unsets = isolated_harness_env_unsets(normalized, mode="default")
         default_dir = provision_profile_directory(normalized, "default", home=resolved_home)
@@ -1737,7 +1720,7 @@ def prepare_staged_login_directory(harness_key: str, *, home: Path | None = None
     while (candidate := resolved_root / f"acct-{secrets.token_hex(4)}").exists():
         pass
     candidate.mkdir(mode=0o700, parents=True, exist_ok=False)
-    _sync_isolated_profile_links(
+    sync_isolated_profile_links(
         normalized, candidate, default_harness_config_dir(normalized, home=resolved_home)
     )
     if normalized == "antigravity":
@@ -1777,7 +1760,7 @@ def finalize_staged_account_profile(
     others = [
         d.resolve()
         for d in sorted(profiles_dir.iterdir())
-        if d.is_dir() and d.resolve() != final_dir and _is_promoted_profile_dir(d)
+        if d.is_dir() and d.resolve() != final_dir and is_promoted_profile_dir(d)
     ]
     explicit_label = (custom_label or "").strip()
     matched = next(
@@ -1840,7 +1823,7 @@ def finalize_staged_account_profile(
     meta_path = final_dir / PROFILE_METADATA_FILENAME
     write_private_text(meta_path, json.dumps(metadata, indent=2, ensure_ascii=False) + "\n")
     invalidate_stat_cached_json(meta_path)
-    _sync_isolated_profile_links(normalized, final_dir, default_dir)
+    sync_isolated_profile_links(normalized, final_dir, default_dir)
     _clear_raw_quota_entry(normalized, profile_id, home=home)
     if activate or was_active:
         write_active_profile_marker(normalized, profile_id, home=home)
@@ -1935,10 +1918,10 @@ def activate_account_profile(
             return False
     else:
         target_dir = isolated_profiles_directory(normalized, home=home) / clean_id
-        if not _is_promoted_profile_dir(target_dir):
+        if not is_promoted_profile_dir(target_dir):
             return False
         resolved_dir = target_dir.resolve()
-        _sync_isolated_profile_links(normalized, resolved_dir, default_dir)
+        sync_isolated_profile_links(normalized, resolved_dir, default_dir)
         if not inspect_profile_directory(
             normalized, resolved_dir, is_default=False, home=home
         ).signed_in:
@@ -2041,7 +2024,7 @@ def _ensure_agy_wrapper_home(
         wrapper_home = _agy_wrapper_path(profile_id, resolved_home=resolved_home, persist=True)
         profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not signed_out:
-            _sync_isolated_profile_links(
+            sync_isolated_profile_links(
                 "antigravity",
                 profile_dir,
                 default_harness_config_dir("antigravity", home=resolved_home),
@@ -2056,7 +2039,7 @@ def _ensure_agy_wrapper_home(
         )
 
 
-def _sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir: Path) -> None:
+def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir: Path) -> None:
     """Share non-auth settings, skills, and conversation dirs while preserving `.primary-home` (#414)."""
     with suppress(OSError):
         if profile_dir.resolve() == default_dir.resolve():
@@ -2076,7 +2059,14 @@ def _sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_di
         )
         is_alt_home = is_pool_profile and primary_home != default_home.expanduser().resolve()
         profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        shared_subs, shared_dirs, shared_files = _SHARED_LAYOUT.get(normalized, ((), (), ()))
+        layout = (
+            adapter_for_harness(normalized).shared_layout
+            if canonical_harness_or_none(normalized) is not None
+            else None
+        )
+        shared_subs = layout.local_dirs if layout is not None else ()
+        shared_dirs = layout.shared_dirs if layout is not None else ()
+        shared_files = layout.shared_files if layout is not None else ()
 
         for subdir in shared_subs:
             profile_sub = profile_dir / subdir
@@ -2201,37 +2191,87 @@ def _observed_fingerprint_ns(
         return changed
 
 
+def write_quota_state_payload(
+    normalized: str,
+    *,
+    profiles_map: Mapping[str, Mapping[str, Mapping[str, object]]],
+    burst_cooldowns: Mapping[str, Mapping[str, Mapping[str, object]]] = {},
+    home: Path | None = None,
+) -> None:
+    """Single-owner atomic writer for `quota_state.json`, preserving both `profiles` and `burst_cooldowns`."""
+    path = quota_state_path(normalized, home=home)
+    clean_profiles = {p: dict(b) for p, b in profiles_map.items() if b}
+    clean_bursts = {p: dict(b) for p, b in burst_cooldowns.items() if b}
+    try:
+        if not clean_profiles and not clean_bursts:
+            path.unlink(missing_ok=True)
+        else:
+            payload: dict[str, object] = {}
+            if clean_profiles:
+                payload["profiles"] = clean_profiles
+            if clean_bursts:
+                payload["burst_cooldowns"] = clean_bursts
+            write_private_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    finally:
+        invalidate_stat_cached_json(path)
+
+
 def _clear_raw_quota_entry(
     normalized: str, profile_id: str, *, exact_key: str | None = None, home: Path | None = None
 ) -> None:
-    path = _quota_state_path(normalized, home=home)
+    path = quota_state_path(normalized, home=home)
     if not path.is_file():
         return
     with exclusive_file_lock(
         account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
     ):
         raw = read_json_object(path)
-        if (
-            not isinstance(raw, dict)
-            or not isinstance(profiles_map := raw.get("profiles"), dict)
-            or not isinstance(bucket := profiles_map.get(profile_id), dict)
-        ):
+        if not isinstance(raw, dict):
             return
+        raw_profiles = raw.get("profiles")
+        profiles_map: dict[str, dict[str, dict[str, object]]] = (
+            {
+                pid: {mk: dict(entry) for mk, entry in bucket.items() if isinstance(entry, Mapping)}
+                for pid, bucket in raw_profiles.items()
+                if isinstance(pid, str) and isinstance(bucket, Mapping)
+            }
+            if isinstance(raw_profiles, Mapping)
+            else {}
+        )
+        raw_bursts = raw.get("burst_cooldowns")
+        burst_map: dict[str, dict[str, dict[str, object]]] = (
+            {
+                pid: {mk: dict(entry) for mk, entry in bucket.items() if isinstance(entry, Mapping)}
+                for pid, bucket in raw_bursts.items()
+                if isinstance(pid, str) and isinstance(bucket, Mapping)
+            }
+            if isinstance(raw_bursts, Mapping)
+            else {}
+        )
+        mutated = False
         if exact_key is None:
-            profiles_map.pop(profile_id, None)
-        else:
-            bucket.pop(exact_key, None)
-            if not bucket:
+            if profile_id in profiles_map:
                 profiles_map.pop(profile_id, None)
-        invalidate_stat_cached_json(path)
-        with suppress(OSError):
-            if not profiles_map:
-                path.unlink(missing_ok=True)
-            else:
-                write_private_text(
-                    path,
-                    json.dumps({"profiles": profiles_map}, indent=2, ensure_ascii=False) + "\n",
-                )
+                mutated = True
+            if profile_id in burst_map:
+                burst_map.pop(profile_id, None)
+                mutated = True
+        else:
+            bucket = profiles_map.get(profile_id)
+            if bucket is not None and exact_key in bucket:
+                bucket.pop(exact_key, None)
+                if not bucket:
+                    profiles_map.pop(profile_id, None)
+                mutated = True
+        if mutated:
+            write_quota_state_payload(
+                normalized,
+                profiles_map=profiles_map,
+                burst_cooldowns=burst_map,
+                home=home,
+            )
 
 
 def _agy_launch_overrides(
@@ -2254,11 +2294,11 @@ def _agy_launch_overrides(
 
     if staging_dir is not None:
         resolved_staging = staging_dir.resolve()
-        _sync_isolated_profile_links("antigravity", resolved_staging, default_dir)
+        sync_isolated_profile_links("antigravity", resolved_staging, default_dir)
         return wrapped_env(
             _ensure_agy_wrapper_home(resolved_staging.name, resolved_staging, home=host_home)
         )
-    effective = _resolve_effective_profile_id("antigravity", profile_id, host_home)
+    effective = resolve_effective_profile_id("antigravity", profile_id, host_home)
     if effective == "default":
         overrides = isolated_harness_env_unsets("antigravity", mode="default")
         if (default_dir / _AGY_FILE_TOKEN_FILENAME).is_file():
@@ -2404,7 +2444,7 @@ def _inspect_agy_directory(
     has_api_key = bool(
         is_default
         and (
-            str(ambient.get("AGY_ADC_AUTH") or "").lower() == "true"
+            str(ambient.get("AGY_ADC_AUTH") or "").strip().lower() == "true"
             or str(ambient.get("GEMINI_API_KEY") or "").strip()
             or str(ambient.get("GEMINI_API_KEYS") or "").strip()
         )
@@ -2563,7 +2603,7 @@ def _resolve_primary_home(
             for entry_dir in sorted(profiles_dir.iterdir()):
                 if not entry_dir.is_dir() or is_link_or_junction(entry_dir):
                     continue
-                for sub in _SHARED_LAYOUT[harness][0]:
+                for sub in adapter_for_harness(harness).shared_layout.local_dirs:
                     link_path = entry_dir / sub
                     if is_link_or_junction(link_path) and link_path.is_dir():
                         target = link_path.resolve()

@@ -234,7 +234,6 @@ fn endpoint_notice_and_multiline_diagnostic_cover_the_actual_rows() {
 fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
     let palette = ClientShellConfig::from_config(&Config::default()).palette;
     let overlays = vec![
-        ClientShellOverlay::Onboarding,
         ClientShellOverlay::Rename(ClientRenameOverlay {
             title: "rename",
             input: "name".into(),
@@ -278,10 +277,6 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
             selected: 0,
             original_theme_name: String::new(),
             original_palette: palette,
-            integrations: Vec::new(),
-            integration_messages: Vec::new(),
-            loading_integrations: false,
-            installing_integrations: false,
         }),
     ];
     for overlay in overlays {
@@ -498,7 +493,15 @@ fn popup_terminal_keeps_own_graphics_and_hides_only_background_overlap() {
         &frame.graphics.clone().into_inline_bytes(),
         inside
     ));
-    state.overlay = Some(ClientShellOverlay::Onboarding);
+    state.overlay = Some(ClientShellOverlay::ConfirmClose(
+        ClientConfirmCloseOverlay {
+            workspace_id: "ws_1".into(),
+            close_group: false,
+            tab_target: None,
+            title: "close".into(),
+            detail: "confirm".into(),
+        },
+    ));
     let frame = state.compose(106, 20).unwrap();
     assert!(is_placed(
         &frame.graphics.clone().into_inline_bytes(),

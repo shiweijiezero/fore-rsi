@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Jinja2 template rendering, natural-language formatting filters, and section-joining helpers."""
+"""Pure generic Jinja2 template rendering, in-memory snapshot caching, generic filters, and extension hooks."""
 
 from __future__ import annotations
 
 import dataclasses
+import importlib.metadata
 import os
-import re
 import threading
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -30,27 +30,18 @@ from loguru import logger
 from pydantic import BaseModel
 
 from forersi.utils.paths import safe_expanduser
-from forersi.workflow_runtimes.loader import (
-    discover_builtin_workflows,
-    scan_workflow_file_name,
-)
 
 __all__ = [
     "build_prompt_environment",
-    "format_human_budget_summary",
-    "format_human_catalog_summary",
-    "format_human_inner_context",
-    "format_human_inner_snapshot",
     "format_human_kv",
     "format_human_list",
-    "format_human_metrics_summary",
-    "format_human_pace_summary",
-    "format_human_runs_summary",
-    "format_human_wake_reasons",
+    "format_human_scalar",
     "invalidate_prompt_template_snapshots",
     "merge_prompts",
+    "normalize_prompt_value",
     "prompt_json_default",
-    "register_human_prompt_filters",
+    "register_prompt_filters",
+    "register_prompt_prefix_resolver",
     "render_prompt",
     "render_prompt_from_dirs",
 ]
@@ -61,379 +52,14 @@ _FORERSI_PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 _SNAPSHOT_SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
     {"__pycache__", ".git", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
 )
+_PROMPT_EXTENSIONS_ENTRY_POINT_GROUP = "forersi.prompt_extensions"
 
-
-@dataclass(frozen=True, slots=True)
-class _DirectoryTemplateSnapshot:
-    """Immutable in-memory snapshot of all template files under one resolved directory root."""
-
-    root: Path
-    generation: int
-    templates: Mapping[str, str]
-    declared_workflow_name: str | None = None
-
-
-class _TemplateSnapshotStore:
-    """Thread-safe in-memory snapshot cache protecting editable-install sessions from disk drift.
-
-    First-access snapshotting captures the entire template tree under each mounted directory root
-    so late-rendered templates (including transitive `{% include %}` and `{% extends %}` targets)
-    stay consistent with the in-memory Python classes even if `git pull` or branch switches mutate
-    the source checkout mid-run. Only explicit `runtime/active_workflow.json` switch or dynamic reload calls invoke
-    `invalidate(...)` for the reloaded package paths.
-    """
-
-    def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self._generation = 0
-        self._snapshots: OrderedDict[Path, _DirectoryTemplateSnapshot] = OrderedDict()
-
-    def snapshot_directory(self, directory: Path) -> _DirectoryTemplateSnapshot:
-        """Return the cached snapshot for `directory`, capturing it from disk on first access."""
-        resolved = safe_expanduser(directory).resolve()
-        with self._lock:
-            cached = self._snapshots.get(resolved)
-            if cached is not None:
-                self._snapshots.move_to_end(resolved)
-                return cached
-
-        templates: dict[str, str] = {}
-        if resolved.is_dir():
-            for walk_root, dirnames, filenames in os.walk(resolved, followlinks=False):
-                root_path = Path(walk_root)
-                dirnames[:] = sorted(
-                    d
-                    for d in dirnames
-                    if not d.startswith(".")
-                    and d not in _SNAPSHOT_SKIPPED_DIR_NAMES
-                    and not (root_path / d).is_symlink()
-                )
-                for filename in sorted(filenames):
-                    if filename.startswith("."):
-                        continue
-                    file_path = root_path / filename
-                    try:
-                        if file_path.is_symlink():
-                            target = file_path.resolve(strict=True)
-                            if not target.is_relative_to(resolved) or not target.is_file():
-                                continue
-                            read_target = target
-                        else:
-                            if not file_path.is_file():
-                                continue
-                            read_target = file_path
-                        if read_target.stat().st_size > _MAX_SNAPSHOT_TEMPLATE_BYTES:
-                            continue
-                        source = read_target.read_text(encoding="utf-8-sig")
-                    except (OSError, RuntimeError, UnicodeDecodeError) as error:
-                        logger.debug("Skipping unreadable prompt asset {}: {}", file_path, error)
-                        continue
-                    rel_parts = file_path.relative_to(resolved).parts
-                    templates["/".join(rel_parts)] = source
-        declared_name = scan_workflow_file_name(resolved.parent / "workflow.py")
-
-        with self._lock:
-            existing = self._snapshots.get(resolved)
-            if existing is not None:
-                self._snapshots.move_to_end(resolved)
-                return existing
-            self._generation += 1
-            snapshot = _DirectoryTemplateSnapshot(
-                root=resolved,
-                generation=self._generation,
-                templates=templates,
-                declared_workflow_name=declared_name,
-            )
-            self._snapshots[resolved] = snapshot
-            self._snapshots.move_to_end(resolved)
-            while len(self._snapshots) > _MAX_SNAPSHOT_STORE_ENTRIES:
-                self._snapshots.popitem(last=False)
-            return snapshot
-
-    def has_snapshot(self, directory: Path) -> bool:
-        """Return `True` when `directory` already has an active in-memory template snapshot."""
-        resolved = safe_expanduser(directory).resolve()
-        with self._lock:
-            return resolved in self._snapshots
-
-    def is_current(self, directory: Path, generation: int) -> bool:
-        """Return `True` when `directory`'s active snapshot still matches `generation`."""
-        with self._lock:
-            snap = self._snapshots.get(directory)
-            return snap is not None and snap.generation == generation
-
-    def invalidate(self, paths: Sequence[str | Path] | None = None) -> int:
-        """Evict cached directory snapshots globally (`paths=None`) or overlapping `paths`."""
-        with self._lock:
-            if paths is None:
-                evicted = len(self._snapshots)
-                self._snapshots.clear()
-                if evicted > 0:
-                    self._generation += 1
-                return evicted
-            targets = [safe_expanduser(p).resolve() for p in paths]
-            if not targets:
-                return 0
-            to_drop = [
-                root
-                for root in self._snapshots
-                if any(
-                    root == target or root.is_relative_to(target) or target.is_relative_to(root)
-                    for target in targets
-                )
-            ]
-            for root in to_drop:
-                self._snapshots.pop(root, None)
-            if to_drop:
-                self._generation += 1
-            return len(to_drop)
-
-
-_TEMPLATE_SNAPSHOT_STORE = _TemplateSnapshotStore()
-
-
-def invalidate_prompt_template_snapshots(paths: Sequence[str | Path] | None = None) -> int:
-    """Invalidate in-memory `.j2` template snapshots for reloaded workflow paths (or all when `None`)."""
-    return _TEMPLATE_SNAPSHOT_STORE.invalidate(paths)
-
-
-WAKE_REASON_LABELS: Mapping[str, str] = {
-    "cold_start_bootstrap": "initial session startup",
-    "scheduled_adaptive_checkin": "scheduled adaptive check-in",
-    "baseline_settled": "baseline #0 just settled",
-    "operator_task_update": "user updated the task requirements",
-    "frontier_stagnation": "frontier progress has stalled across recent settled nodes",
-    "inner_session_stopped": "the managed inner session stopped",
-    "periodic_supervision": "periodic supervision check-in",
-    "initial_curation": "initial knowledge curation pass",
-    "team_message_received": "a teammate sent a direct message to Watchdog",
-}
-PARENTHETICAL_WAKE_RE = re.compile(r"^([a-z0-9_]+)\((.*)\)$", re.IGNORECASE)
-
-
-def _is_snapshotted_template_dir(directory: Path) -> bool:
-    """Return `True` when `directory` belongs to a workflow/package template tree worth snapshotting."""
-    resolved = safe_expanduser(directory).resolve()
-    if _TEMPLATE_SNAPSHOT_STORE.has_snapshot(resolved):
-        return True
-    if resolved.is_relative_to(_FORERSI_PACKAGE_ROOT):
-        return True
-    return (resolved.parent / "workflow.py").is_file() or (
-        resolved.parent.parent / "workflow.py"
-    ).is_file()
-
-
-def render_prompt(
-    template_path: str | Path,
-    context: Mapping[str, object] | None = None,
-) -> str:
-    """Render Jinja2 template `template_path` as plain text with `StrictUndefined` checking.
-
-    Called by workflow role agents and `reporting.task_report.write_task_report`. Resolves
-    `{% include %}` and `{% extends %}` relative to `template_path`'s parent directory, disables
-    HTML autoescaping for Markdown/code prompts, and raises `jinja2.UndefinedError` immediately if
-    any template variable is missing.
-    """
-    raw_path = safe_expanduser(template_path)
-    if not raw_path.is_symlink() and _is_snapshotted_template_dir(raw_path.parent):
-        return render_prompt_from_dirs(raw_path.name, (raw_path.parent,), context)
-    try:
-        resolved_file = raw_path.resolve(strict=True)
-    except (OSError, RuntimeError) as error:
-        raise TemplateNotFound(raw_path.name) from error
-    if not resolved_file.is_file():
-        raise TemplateNotFound(raw_path.name)
-    try:
-        entry_source = resolved_file.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError) as error:
-        raise TemplateNotFound(raw_path.name) from error
-    search_roots = [resolved_file.parent]
-    raw_parent = raw_path.parent.resolve()
-    if raw_parent != resolved_file.parent and raw_parent.is_dir():
-        search_roots.append(raw_parent)
-    environment = _build_environment_with_loaders(
-        primary_loaders=(
-            _SingleTemplateLoader(
-                raw_path.name,
-                entry_source,
-                str(resolved_file),
-                tuple(search_roots),
-            ),
-        ),
-        prefixed={},
-        fallback_paths=[],
-    )
-    return environment.get_template(raw_path.name).render(context or {})
-
-
-def render_prompt_from_dirs(
-    template_name: str,
-    search_dirs: Sequence[str | Path],
-    context: Mapping[str, object] | None = None,
-) -> str:
-    """Render `template_name` from `search_dirs` with `<workflow_name>/...` template inheritance.
-
-    Called by `TaskPoolWorkflow.render_role_prompt` and `render_prompt`. Searches `search_dirs` in
-    priority order and mounts built-in workflows under their self-declared `<workflow_name>/...`
-    prefixes (`task-default/...`, `task-inference/...`, `rsi-default/...`, `sidecar-watchdog/...`,
-    `sidecar-checker/...`, `sidecar-knowledge-live/...`, `sidecar-knowledge-distill/...`,
-    `sidecar-knowledge-survey/...`).
-    """
-    environment = build_prompt_environment(search_dirs)
-    return environment.get_template(template_name).render(context or {})
-
-
-class _SingleTemplateLoader(BaseLoader):
-    """On-demand loader for standalone `render_prompt(path)` without snapshotting unbounded parent dirs."""
-
-    def __init__(
-        self,
-        entry_name: str,
-        entry_source: str,
-        entry_filename: str,
-        search_roots: tuple[Path, ...],
-    ) -> None:
-        self._entry_name = entry_name
-        self._entry_source = entry_source
-        self._entry_filename = entry_filename
-        self._search_roots = search_roots
-
-    def get_source(self, environment: Environment, template: str):
-        _ = environment
-        pieces = split_template_path(template)
-        rel_posix = "/".join(pieces)
-        if rel_posix == self._entry_name:
-            return (self._entry_source, self._entry_filename, lambda: True)
-        for root in self._search_roots:
-            candidate = root.joinpath(*pieces)
-            try:
-                target = candidate.resolve(strict=True)
-                if (
-                    not target.is_relative_to(root)
-                    or not target.is_file()
-                    or target.stat().st_size > _MAX_SNAPSHOT_TEMPLATE_BYTES
-                ):
-                    continue
-                source = target.read_text(encoding="utf-8-sig")
-            except (OSError, RuntimeError, UnicodeDecodeError):
-                continue
-            return (source, str(target), lambda: True)
-        raise TemplateNotFound(template)
-
-
-class _SnapshotFileSystemLoader(BaseLoader):
-    """Jinja2 loader serving all templates exclusively from `_TEMPLATE_SNAPSHOT_STORE`."""
-
-    def __init__(self, search_paths: Sequence[Path]) -> None:
-        self.searchpath = tuple(safe_expanduser(path).resolve() for path in search_paths)
-
-    def get_source(self, environment: Environment, template: str):
-        _ = environment
-        pieces = split_template_path(template)
-        rel_posix = "/".join(pieces)
-        for root in self.searchpath:
-            snapshot = _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(root)
-            source = snapshot.templates.get(rel_posix)
-            if source is not None:
-                filename = str(root.joinpath(*pieces))
-                gen = snapshot.generation
-                return (
-                    source,
-                    filename,
-                    lambda r=root, g=gen: _TEMPLATE_SNAPSHOT_STORE.is_current(r, g),
-                )
-        raise TemplateNotFound(template)
-
-    def list_templates(self) -> list[str]:
-        found: set[str] = set()
-        for root in self.searchpath:
-            found.update(_TEMPLATE_SNAPSHOT_STORE.snapshot_directory(root).templates)
-        return sorted(found)
-
-
-def _build_environment_with_loaders(
-    *,
-    primary_loaders: Sequence[BaseLoader],
-    prefixed: dict[str, BaseLoader],
-    fallback_paths: list[Path],
-) -> Environment:
-    """Attach built-in workflow prefixes, principles, shared prompts, and human filters."""
-    for declaration in discover_builtin_workflows().values():
-        builtin_prompts = declaration.package_dir / "prompts"
-        if builtin_prompts.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(builtin_prompts):
-            _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(builtin_prompts)
-            prefixed[declaration.workflow_name] = _SnapshotFileSystemLoader((builtin_prompts,))
-    runtimes_dir = _FORERSI_PACKAGE_ROOT / "workflow_runtimes"
-    principles_dir = runtimes_dir / "standards"
-    if principles_dir.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(principles_dir):
-        _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(principles_dir)
-        prefixed["principles"] = _SnapshotFileSystemLoader((principles_dir,))
-    shared_prompts_dir = (runtimes_dir / "prompts").resolve()
-    if (
-        shared_prompts_dir.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(shared_prompts_dir)
-    ) and shared_prompts_dir not in fallback_paths:
-        _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(shared_prompts_dir)
-        fallback_paths.append(shared_prompts_dir)
-    loaders: list[BaseLoader] = [*primary_loaders]
-    if fallback_paths:
-        loaders.append(_SnapshotFileSystemLoader(fallback_paths))
-    loaders.append(PrefixLoader(prefixed))
-    environment = Environment(
-        loader=ChoiceLoader(loaders),
-        undefined=StrictUndefined,
-        autoescape=False,
-        keep_trailing_newline=True,
-    )
-    environment.policies["json.dumps_kwargs"] = {
-        "default": prompt_json_default,
-        "ensure_ascii": False,
-    }
-    register_human_prompt_filters(environment)
-    return environment
-
-
-def build_prompt_environment(search_dirs: Sequence[str | Path]) -> Environment:
-    """Build a `StrictUndefined` Jinja2 `Environment` backed solely by in-memory template snapshots."""
-    paths = [
-        safe_expanduser(directory).resolve()
-        for directory in search_dirs
-        if safe_expanduser(directory).is_dir()
-        or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(safe_expanduser(directory))
-    ]
-    prefixed: dict[str, BaseLoader] = {}
-    for path in paths:
-        snapshot = _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(path)
-        loader = _SnapshotFileSystemLoader((path,))
-        if path.parent.name:
-            prefixed[path.parent.name] = loader
-            prefixed[path.parent.name.replace("_", "-")] = loader
-        if snapshot.declared_workflow_name:
-            prefixed[snapshot.declared_workflow_name] = loader
-
-    return _build_environment_with_loaders(
-        primary_loaders=(),
-        prefixed=prefixed,
-        fallback_paths=list(paths),
-    )
-
-
-def register_human_prompt_filters(environment: Any) -> None:
-    """Register natural-language Jinja2 formatting filters so prompts stay free of raw JSON dumps."""
-    environment.filters["human_list"] = format_human_list
-    environment.filters["human_wake_reasons"] = format_human_wake_reasons
-    environment.filters["human_pace"] = format_human_pace_summary
-    environment.filters["human_budget"] = format_human_budget_summary
-    environment.filters["human_catalog"] = format_human_catalog_summary
-    environment.filters["human_metrics"] = format_human_metrics_summary
-    environment.filters["human_runs"] = format_human_runs_summary
-    environment.filters["human_inner_snapshot"] = format_human_inner_snapshot
-    environment.filters["human_inner_context"] = format_human_inner_context
-    environment.filters["human_kv"] = format_human_kv
-
-
-def merge_prompts(prompts: Iterable[str]) -> str:
-    """Join non-empty rendered prompt blocks with `\\n\\n`, trimming surrounding whitespace."""
-    return "\n\n".join(prompt.strip() for prompt in prompts if prompt.strip())
+_EXTENSION_LOCK = threading.RLock()
+_ENTRY_POINTS_LOADED = False
+_REGISTERED_FILTERS: dict[str, Callable[..., Any]] = {}
+_DISCOVER_PREFIXES_FN: Callable[[], Mapping[str, Path]] | None = None
+_SCAN_DECLARED_NAME_FN: Callable[[Path], str | None] | None = None
+_SHARED_FALLBACK_DIRS: tuple[Path, ...] = ()
 
 
 def normalize_prompt_value(value: object) -> Any:
@@ -533,569 +159,6 @@ def format_human_list(
     return f"{', '.join(parts[:-1])}, {conjunction} {parts[-1]}"
 
 
-def format_single_wake_reason(raw_reason: str) -> str:
-    """Translate one internal trigger token into natural conversational English keeping exact IDs."""
-    cleaned = raw_reason.strip()
-    if not cleaned:
-        return ""
-    if cleaned.startswith("inner_session(") and "): " in cleaned:
-        prefix, rest = cleaned.split("): ", 1)
-        inner_name = prefix[len("inner_session(") :].strip()
-        return f"from managed inner session `{inner_name}`, {format_single_wake_reason(rest)}"
-    if cleaned in WAKE_REASON_LABELS:
-        return WAKE_REASON_LABELS[cleaned]
-    match = PARENTHETICAL_WAKE_RE.match(cleaned)
-    if match:
-        head = match.group(1).lower()
-        detail = match.group(2).strip()
-        if head == "candidate_nodes_settled":
-            items_txt = [
-                f"{part.split(':', 1)[0].strip()} ({part.split(':', 1)[1].strip()})"
-                if ":" in part
-                else part.strip()
-                for part in detail.split(",")
-                if part.strip()
-            ]
-            return f"candidate node(s) {format_human_list(items_txt)} just settled"
-        if head == "inflight_zero_probe_high_spend":
-            return f"an in-flight worker piled up edits/tokens without running a probe ({detail})"
-        if head in ("inflight_tool_error_loop", "inflight_tool_error_streak"):
-            return f"an in-flight worker hit repeated tool errors ({detail})"
-        if head in ("inflight_multi_compaction_drift", "inflight_multi_compaction_degradation"):
-            return f"an in-flight worker went through multiple context compactions ({detail})"
-        if head == "inflight_unprobed_edits":
-            return f"an in-flight worker accumulated unprobed edits ({detail})"
-        if head == "inflight_step_churn_checkpoint":
-            return (
-                "an in-flight worker reached a high tool-call count within its current turn "
-                f"without settling ({detail})"
-            )
-        if head == "inflight_micro_slice_churn":
-            return (
-                "an in-flight worker accumulated repeated <=120-line micro-slice file reads "
-                f"within its current turn ({detail})"
-            )
-        if head == "inflight_idle_lease_churn":
-            return (
-                "an in-flight worker is holding idle leased evaluation units while running repeated "
-                f"read or slice-read calls in one turn ({detail})"
-            )
-        if head == "zero_hardware_local_self_retire_streak":
-            return (
-                "Explorers retired consecutive candidates locally without running a single "
-                f"hardware evaluation ({detail})"
-            )
-        if head in ("stagnant_frontier", "frontier_stall_streak"):
-            return f"the primary metric has not advanced ({detail})"
-        if head == "local_self_retire_without_promotion_streak":
-            return (
-                "Explorers keep retiring their own candidates without ever asking the blind "
-                f"Checker ({detail})"
-            )
-        if head == "closed_door_zero_external_ref_streak":
-            return (
-                "Explorers ran consecutive non-advancing candidates with zero external primary "
-                f"sources ({detail})"
-            )
-        if head == "idle_units_with_queued_experiments":
-            return (
-                "queued experiment candidates are waiting while evaluation units sit idle without "
-                f"an active launch ({detail})"
-            )
-        if head == "idle_units_with_inflight_explorer_grind":
-            return (
-                "evaluation units are sitting free with an empty queue while an Explorer seat "
-                f"accumulates long single-turn tool or micro-slice churn ({detail})"
-            )
-        if head == "idle_hardware_empty_queue_explorer_grind":
-            return (
-                "all evaluation units have been sitting idle with an empty queue after #0 while "
-                f"active Explorers remain mid-turn without submitting ({detail})"
-            )
-        if head == "experiment_queue_backlog_pressure":
-            return (
-                "the evaluation queue accumulated significant backlog pressure needing batch "
-                f"co-leasing or queue triage ({detail})"
-            )
-        if head in ("zero_eval_burn_imbalance", "inner_zero_eval_burn"):
-            return (
-                "significant time or budget burned with zero formal evaluations completed "
-                f"({detail})"
-            )
-        if head in ("off_node_idle_hardware_imbalance", "inner_process_imbalance"):
-            return (
-                "input-output structural imbalance detected (high off-node overhead or >90% "
-                f"evaluation hardware idle rate: {detail})"
-            )
-        if head == "low_host_disk_space":
-            return f"host free disk space dropped below the safe waterline ({detail})"
-        if head == "checker_turn_timeout":
-            return f"a blind Checker review hit its wall-clock timeout and wrote a diagnostic summary ({detail})"
-        readable_head = head.replace("_", " ")
-        return f"{readable_head} ({detail})" if detail else readable_head
-    if cleaned.startswith("<") and cleaned.endswith(">"):
-        return cleaned
-    return cleaned.replace("_", " ")
-
-
-def format_human_wake_reasons(value: object, empty: str = "routine check-in") -> str:
-    """Format a list of wake trigger strings into natural conversational English."""
-    val = normalize_prompt_value(value)
-    if isinstance(val, str):
-        translated = format_single_wake_reason(val)
-        return translated or empty
-    if isinstance(val, Sequence):
-        items = [format_single_wake_reason(str(item)) for item in val if str(item).strip()]
-        items = [it for it in items if it]
-        return format_human_list(items, empty=empty)
-    return empty
-
-
-def format_human_pace_summary(value: object) -> str:
-    """Format `pace_telemetry` or `node_spend` mappings as natural conversational English."""
-    val = normalize_prompt_value(value)
-    if not isinstance(val, Mapping) or not val:
-        return format_human_scalar(val) if val else "no resource usage recorded yet"
-
-    clauses: list[str] = []
-    if "elapsed_seconds" in val:
-        elapsed = val.get("elapsed_seconds")
-        t_budget = val.get("time_budget_seconds")
-        if t_budget is not None:
-            clauses.append(f"{elapsed}s elapsed out of {t_budget}s time budget")
-        else:
-            clauses.append(f"{elapsed}s elapsed (unbounded time)")
-    if "used_tokens" in val or "tokens" in val:
-        toks = val.get("used_tokens", val.get("tokens"))
-        tok_budget = val.get("token_budget")
-        tok_txt = f"{toks:,}" if isinstance(toks, int) else str(toks)
-        if tok_budget is not None:
-            b_txt = f"{tok_budget:,}" if isinstance(tok_budget, int) else str(tok_budget)
-            clauses.append(f"{tok_txt} / {b_txt} tokens used")
-        else:
-            clauses.append(f"{tok_txt} tokens used")
-    if "used_cost_usd" in val or "cost_usd" in val:
-        cost = val.get("used_cost_usd", val.get("cost_usd"))
-        c_budget = val.get("cost_budget_usd")
-        cost_txt = f"${cost:.4f}" if isinstance(cost, (int, float)) else str(cost)
-        if c_budget is not None:
-            cb_txt = f"${c_budget:.2f}" if isinstance(c_budget, (int, float)) else str(c_budget)
-            clauses.append(f"{cost_txt} spent out of {cb_txt} budget")
-        else:
-            clauses.append(f"{cost_txt} spent")
-    if "active_duration_seconds" in val:
-        clauses.append(f"{val['active_duration_seconds']}s active work on this node")
-    if "turns" in val:
-        clauses.append(f"{val['turns']} turn(s)")
-    if "experiment_units_total" in val:
-        leased = val.get("experiment_units_leased", 0)
-        total = val.get("experiment_units_total", 0)
-        q_depth = val.get("experiment_queue_depth", 0)
-        clauses.append(
-            f"{leased}/{total} experiment unit(s) currently leased with {q_depth} item(s) queued"
-        )
-    if "desired_active_explorers" in val:
-        clauses.append(f"{val['desired_active_explorers']} active explorer slot(s)")
-    if clauses:
-        return "; ".join(clauses)
-    return format_human_kv(val)
-
-
-def format_human_budget_summary(value: object) -> str:
-    """Format `budget_status` or `spend_telemetry` mappings into readable human prose."""
-    val = normalize_prompt_value(value)
-    if not isinstance(val, Mapping) or not val:
-        return "unbounded (no hard budget caps active)"
-
-    clauses: list[str] = []
-    if "combined_cost_usd" in val or "combined_tokens" in val:
-        c_usd = val.get("combined_cost_usd", 0.0)
-        c_tok = val.get("combined_tokens", 0)
-        usd_s = f"${c_usd:.4f}" if isinstance(c_usd, (int, float)) else str(c_usd)
-        tok_s = f"{c_tok:,}" if isinstance(c_tok, int) else str(c_tok)
-        clauses.append(f"combined spend {usd_s} ({tok_s} tokens)")
-    if "outer_cost_usd" in val or "managed_inner_cost_usd" in val:
-        o_usd = val.get("outer_cost_usd", 0.0)
-        i_usd = val.get("managed_inner_cost_usd", 0.0)
-        o_s = f"${o_usd:.4f}" if isinstance(o_usd, (int, float)) else str(o_usd)
-        i_s = f"${i_usd:.4f}" if isinstance(i_usd, (int, float)) else str(i_usd)
-        clauses.append(f"outer supervision {o_s} vs managed inner runs {i_s}")
-    if "workers_share_pct" in val and "oversight_share_pct" in val:
-        kb_pct = val.get("knowledge_share_pct")
-        if isinstance(kb_pct, (int, float)) and not isinstance(kb_pct, bool) and kb_pct > 0:
-            clauses.append(
-                f"work-vs-overhead split {val['workers_share_pct']}% workers / "
-                f"{val['oversight_share_pct']}% oversight / {kb_pct}% knowledge"
-            )
-        else:
-            clauses.append(
-                f"work-vs-oversight split {val['workers_share_pct']}% workers / "
-                f"{val['oversight_share_pct']}% oversight"
-            )
-    if "elapsed_seconds" in val and val.get("time_budget_seconds") is not None:
-        rem_s = val.get("remaining_seconds")
-        rem_clause = f" ({rem_s}s left)" if rem_s is not None else ""
-        clauses.append(
-            f"time {val['elapsed_seconds']}s / {val['time_budget_seconds']}s{rem_clause}"
-        )
-    if "used_tokens" in val and val.get("token_budget") is not None:
-        u_t = val["used_tokens"]
-        b_t = val["token_budget"]
-        r_t = val.get("remaining_tokens")
-        u_s = f"{u_t:,}" if isinstance(u_t, int) else str(u_t)
-        b_s = f"{b_t:,}" if isinstance(b_t, int) else str(b_t)
-        r_s = (
-            f" ({r_t:,} left)"
-            if isinstance(r_t, int)
-            else (f" ({r_t} left)" if r_t is not None else "")
-        )
-        clauses.append(f"tokens {u_s} / {b_s}{r_s}")
-    if val.get("cost_budget_usd") is not None:
-        b_c = val["cost_budget_usd"]
-        u_c = val.get("used_cost_usd")
-        r_c = val.get("remaining_cost_usd")
-        b_s = f"${b_c:.2f}" if isinstance(b_c, (int, float)) else str(b_c)
-        if u_c is not None and r_c is not None:
-            u_s = f"${u_c:.2f}" if isinstance(u_c, (int, float)) else str(u_c)
-            r_s = f"${r_c:.2f}" if isinstance(r_c, (int, float)) else str(r_c)
-            clauses.append(f"cost {u_s} / {b_s} ({r_s} left)")
-        else:
-            clauses.append(f"cost cap {b_s}")
-    if clauses:
-        return "; ".join(clauses)
-    return format_human_kv(val)
-
-
-def format_human_catalog_summary(value: object) -> str:
-    """Render `comparison_catalog` rows into clear natural-language metric comparisons."""
-    val = normalize_prompt_value(value)
-    if not val:
-        return "no comparable measurements recorded yet"
-    if isinstance(val, str):
-        return val
-    if not isinstance(val, Sequence):
-        return format_human_kv(val)
-
-    summaries: list[str] = []
-    for entry in val:
-        if not isinstance(entry, Mapping):
-            summaries.append(format_human_scalar(entry))
-            continue
-        if isinstance(omitted_n := entry.get("omitted_diagnostic_series"), int) and omitted_n > 0:
-            brief_path = str(
-                entry.get("exploration_map_path") or "explorations/exploration_map.md"
-            ).strip()
-            summaries.append(f"+{omitted_n} diagnostic series in `{brief_path}`")
-            continue
-        if isinstance(
-            raw_unmatched := entry.get("unmatched_external_landmarks"), Sequence
-        ) and not isinstance(raw_unmatched, str | bytes):
-            lm_parts: list[str] = []
-            for lm in raw_unmatched:
-                if not isinstance(lm, Mapping):
-                    continue
-                lbl = str(lm.get("label") or "external").strip()
-                cond = str(lm.get("condition") or "default").strip() or "default"
-                met = str(lm.get("metric") or "metric").strip() or "metric"
-                val_v = lm.get("value")
-                u = str(lm.get("unit") or "").strip()
-                u_s = f" {u}" if u else ""
-                direction = str(lm.get("direction") or "").strip()
-                dir_s = f", {direction} is better" if direction else ""
-                kind = str(lm.get("kind") or "").strip()
-                kind_s = f", {kind}" if kind else ""
-                lm_parts.append(f"{lbl} (`{cond} / {met}`={val_v}{u_s}{dir_s}{kind_s})")
-            if lm_parts:
-                summaries.append(
-                    f"External landmarks (unmatched condition/metric): {'; '.join(lm_parts)}"
-                )
-            continue
-        cond = entry.get("condition", "default")
-        metric = entry.get("metric", "metric")
-        unit = str(entry.get("unit") or "").strip()
-        unit_s = f" {unit}" if unit else ""
-        direction = entry.get("direction", "higher")
-        base_v = entry.get("baseline_value")
-        best_v = entry.get("best_value")
-        raw_best_source = entry.get("best_source") or entry.get("best_item_id")
-        if raw_best_source:
-            src_s = str(raw_best_source).strip()
-            best_source_label = src_s if src_s.startswith("#") else f"#{src_s}"
-        else:
-            best_source_label = "#?"
-        if base_v is not None:
-            base_clause = f"#0 baseline {base_v}{unit_s}"
-        elif entry.get("baseline_settled"):
-            base_clause = "not measured on #0"
-        else:
-            base_clause = "pending #0"
-        best_clause = f"current best {best_v}{unit_s} on {best_source_label}"
-        extras: list[str] = []
-        floor = entry.get("strongest_floor")
-        if isinstance(floor, Mapping):
-            fl_label = floor.get("label", "external floor")
-            fl_val = floor.get("value")
-            fl_cmp = entry.get("best_vs_floor")
-            fl_gap = (
-                fl_cmp.get("relative_vs_anchor_pct")
-                if isinstance(fl_cmp, Mapping)
-                else entry.get("best_vs_floor_pct")
-            )
-            gap_s = f" ({fl_gap:+.1f}% vs floor)" if isinstance(fl_gap, (int, float)) else ""
-            extras.append(f"external floor {fl_label}={fl_val}{unit_s}{gap_s}")
-        target = entry.get("strongest_target")
-        if isinstance(target, Mapping):
-            tg_label = target.get("label", "target")
-            tg_val = target.get("value")
-            tg_cmp = entry.get("best_vs_target")
-            tg_gap = (
-                tg_cmp.get("relative_vs_anchor_pct")
-                if isinstance(tg_cmp, Mapping)
-                else entry.get("best_vs_target_pct")
-            )
-            gap_s = f" ({tg_gap:+.1f}% vs target)" if isinstance(tg_gap, (int, float)) else ""
-            extras.append(f"target {tg_label}={tg_val}{unit_s}{gap_s}")
-        tail = f"; {', '.join(extras)}" if extras else ""
-        summaries.append(
-            f"`{cond} / {metric}` ({direction} is better): {base_clause}, {best_clause}{tail}"
-        )
-    return " | ".join(summaries)
-
-
-def format_human_metrics_summary(value: object) -> str:
-    """Format `target_metrics` or `measurements` lists in natural human language."""
-    val = normalize_prompt_value(value)
-    if not val:
-        return "none recorded"
-    if isinstance(val, str):
-        return val
-    if not isinstance(val, Sequence):
-        return format_human_kv(val)
-
-    items: list[str] = []
-    for row in val:
-        if not isinstance(row, Mapping):
-            items.append(format_human_scalar(row))
-            continue
-        cond = row.get("condition", "default")
-        metric = row.get("metric", "metric")
-        unit = str(row.get("unit") or "").strip()
-        unit_s = f" {unit}" if unit else ""
-        if "expected_value" in row and row.get("expected_value") is not None:
-            exp_v = row.get("expected_value")
-            direction = row.get("direction", "")
-            dir_s = f", {direction} better" if direction else ""
-            rat = str(row.get("rationale") or "").strip()
-            rat_s = f" ({rat})" if rat else ""
-            items.append(f"`{cond} / {metric}` target {exp_v}{unit_s}{dir_s}{rat_s}")
-        else:
-            m_val = row.get("value")
-            status = row.get("status", "valid")
-            ev = str(row.get("evidence") or "").strip()
-            ev_s = f" [from {ev}]" if ev else ""
-            val_s = f"{m_val}{unit_s}" if m_val is not None else "null"
-            items.append(f"`{cond} / {metric}` = {val_s} ({status}){ev_s}")
-    return "; ".join(items)
-
-
-def format_human_runs_summary(value: object) -> str:
-    """Format active/queued experiment summaries or lease allocations without raw JSON."""
-    val = normalize_prompt_value(value)
-    if not val:
-        return "none"
-    if isinstance(val, str):
-        return val
-    if isinstance(val, Mapping):
-        parts = [
-            f"`{k}` -> {format_human_list(v, empty='none', code=True)}" for k, v in val.items()
-        ]
-        return "; ".join(parts) if parts else "none"
-    if isinstance(val, Sequence):
-        rows: list[str] = []
-        for entry in val:
-            if not isinstance(entry, Mapping):
-                rows.append(format_human_scalar(entry))
-                continue
-            eid = entry.get("exploration_id", entry.get("id", "?"))
-            name = entry.get("name", "")
-            owner = entry.get("experimenter", entry.get("owner", ""))
-            units = entry.get("units", entry.get("required_units"))
-            elapsed = entry.get("elapsed_seconds")
-            bits: list[str] = [f"#{eid}"]
-            if name:
-                bits.append(f"({name})")
-            if owner:
-                bits.append(f"on {owner}")
-            if units is not None:
-                u_txt = (
-                    format_human_list(units, code=True)
-                    if isinstance(units, Sequence) and not isinstance(units, str)
-                    else f"{units} unit(s)"
-                )
-                bits.append(f"using {u_txt}")
-            if elapsed is not None:
-                bits.append(f"running {elapsed}s")
-            rows.append(" ".join(bits))
-        return "; ".join(rows) if rows else "none"
-    return format_human_scalar(val)
-
-
-def format_human_inner_snapshot(value: object) -> str:
-    """Format an inner session runtime snapshot mapping into clear human prose."""
-    val = normalize_prompt_value(value)
-    if not val:
-        return "no inner session snapshot available"
-    if isinstance(val, str):
-        return val
-    if not isinstance(val, Mapping):
-        return format_human_scalar(val)
-
-    bits: list[str] = []
-    name = val.get("session_name") or val.get("name") or val.get("session_directory")
-    if name:
-        bits.append(f"session `{name}`")
-    state = val.get("status") or val.get("state") or val.get("host_state")
-    if state:
-        bits.append(f"status `{state}`")
-    wf = val.get("workflow_name") or val.get("active_workflow")
-    if wf:
-        bits.append(f"running workflow `{wf}`")
-    pid = val.get("host_pid") or val.get("pid")
-    if pid is not None:
-        bits.append(f"host PID {pid}")
-    stop = val.get("stop_reason") or val.get("stop")
-    if stop:
-        bits.append(f"stop={format_human_kv(stop) if isinstance(stop, Mapping) else stop}")
-    covered = {
-        "session_name",
-        "name",
-        "session_directory",
-        "status",
-        "state",
-        "host_state",
-        "workflow_name",
-        "active_workflow",
-        "host_pid",
-        "pid",
-        "stop_reason",
-        "stop",
-    }
-    extra = {k: v for k, v in val.items() if k not in covered and v not in (None, "", [], {})}
-    if extra:
-        bits.append(format_human_kv(extra))
-    return ", ".join(bits) if bits else format_human_kv(val)
-
-
-def format_human_inner_context(value: object) -> str:
-    """Format `inner_context` (`O(1)` inner session summary) as natural prose + clean node bullets."""
-    val = normalize_prompt_value(value)
-    if not val:
-        return "no inner session context collected yet"
-    if isinstance(val, str):
-        return val
-    if not isinstance(val, Mapping):
-        return format_human_scalar(val)
-
-    lines: list[str] = []
-    s_dir = val.get("session_directory")
-    db_path = val.get("database_path")
-    disk_gib = val.get("disk_free_gib")
-    loc_bits: list[str] = []
-    if s_dir:
-        loc_bits.append(f"session root `{s_dir}`")
-    if db_path:
-        loc_bits.append(f"lineage DB `{db_path}`")
-    if disk_gib is not None:
-        loc_bits.append(f"{disk_gib} GiB free disk")
-    if loc_bits:
-        lines.append("Locations: " + ", ".join(loc_bits) + ".")
-
-    counts = val.get("counts")
-    usage = val.get("usage")
-    rotations = val.get("planned_context_rotations")
-    kicks = val.get("kick_respawns")
-    resets = val.get("stateful_role_resets")
-    convs = val.get("agent_conversations")
-    stat_bits: list[str] = []
-    if isinstance(counts, Mapping) and counts:
-        stat_bits.append("node counts: " + format_human_kv(counts))
-    if isinstance(usage, Mapping) and usage:
-        stat_bits.append("usage: " + format_human_kv(usage))
-    if isinstance(rotations, Mapping) and rotations:
-        stat_bits.append("context rotations: " + format_human_kv(rotations))
-    if isinstance(kicks, Mapping) and kicks:
-        stat_bits.append("kick respawns: " + format_human_kv(kicks))
-    if isinstance(resets, Mapping) and resets:
-        stat_bits.append("role resets: " + format_human_kv(resets))
-    if isinstance(convs, Sequence) and not isinstance(convs, (str, bytes)) and convs:
-        seg_entries: list[str] = []
-        total_segs = 0
-        for row in convs:
-            if not isinstance(row, Mapping):
-                continue
-            m_name = str(row.get("member") or "").strip()
-            seg_n = row.get("conversation_count")
-            if m_name and isinstance(seg_n, int) and not isinstance(seg_n, bool) and seg_n > 0:
-                total_segs += seg_n
-                if seg_n >= 2 or len(convs) <= 6:
-                    seg_entries.append(f"`{m_name}`={seg_n}")
-        if total_segs > 0:
-            seg_detail = f" ({', '.join(seg_entries[:8])})" if seg_entries else ""
-            stat_bits.append(
-                f"session segments: {total_segs} across {len(convs)} seat(s){seg_detail}"
-            )
-    if stat_bits:
-        lines.append("Activity: " + "; ".join(stat_bits) + ".")
-
-    nodes = val.get("active_or_recent_nodes") or val.get("nodes_summary")
-    if isinstance(nodes, Sequence) and not isinstance(nodes, str) and nodes:
-        recent = list(nodes)[-10:]
-        node_bits: list[str] = []
-        for n in recent:
-            if isinstance(n, Mapping):
-                nid = n.get("exploration_id", n.get("id", "?"))
-                st = n.get("status", "?")
-                nm = n.get("name", "")
-                ws = n.get("code_workspace_path") or n.get("workspace_or_patch_path", "")
-                node_dur = n.get("node_duration_seconds")
-                exp_dur = n.get("experiment_seconds")
-                dur_parts: list[str] = []
-                if (
-                    isinstance(node_dur, int | float)
-                    and not isinstance(node_dur, bool)
-                    and node_dur > 0
-                ):
-                    dur_parts.append(f"{round(node_dur)}s total")
-                if (
-                    isinstance(exp_dur, int | float)
-                    and not isinstance(exp_dur, bool)
-                    and exp_dur > 0
-                ):
-                    dur_parts.append(f"{round(exp_dur)}s eval")
-                dur_s = f", {' / '.join(dur_parts)}" if dur_parts else ""
-                ws_s = f", workspace=`{ws}`" if ws else ""
-                node_bits.append(f"`#{nid}` ({nm or 'unnamed'}, {st}{dur_s}{ws_s})")
-            else:
-                node_bits.append(format_human_scalar(n))
-        lines.append(
-            f"Recent nodes (showing {len(recent)} of {len(nodes)}): " + "; ".join(node_bits) + "."
-        )
-
-    wd = val.get("recent_watchdog_reports") or val.get("watchdog_report_paths")
-    if isinstance(wd, Sequence) and not isinstance(wd, str) and wd:
-        wd_tail = list(wd)[-5:]
-        lines.append(
-            "Recent inner Watchdog reports: " + format_human_list(wd_tail, code=True) + "."
-        )
-
-    tr = val.get("all_transcript_paths")
-    if isinstance(tr, Sequence) and not isinstance(tr, str) and tr:
-        tr_tail = list(tr)[-6:]
-        lines.append("Recent inner transcripts: " + format_human_list(tr_tail, code=True) + ".")
-
-    return "\n  ".join(lines) if lines else format_human_kv(val)
-
-
 def format_human_kv(value: object, empty: str = "none") -> str:
     """Format an arbitrary mapping into natural readable `key=value` prose without JSON braces."""
     val = normalize_prompt_value(value)
@@ -1122,6 +185,412 @@ def format_human_kv(value: object, empty: str = "none") -> str:
         if v_txt and v_txt != "()":
             parts.append(f"{label}: {v_txt}")
     return ", ".join(parts) if parts else empty
+
+
+_DEFAULT_GENERIC_FILTERS: Mapping[str, Callable[..., Any]] = {
+    "human_list": format_human_list,
+    "human_kv": format_human_kv,
+}
+
+
+def _ensure_prompt_extensions_loaded() -> None:
+    """Lazily invoke registered `forersi.prompt_extensions` entry points once without upward imports."""
+    global _ENTRY_POINTS_LOADED
+    with _EXTENSION_LOCK:
+        if _ENTRY_POINTS_LOADED:
+            return
+        _ENTRY_POINTS_LOADED = True
+    for ep in importlib.metadata.entry_points(group=_PROMPT_EXTENSIONS_ENTRY_POINT_GROUP):
+        try:
+            hook = ep.load()
+            if callable(hook):
+                hook()
+        except Exception as error:
+            logger.debug("Skipping prompt extension entry point {}: {}", ep.name, error)
+
+
+def register_prompt_filters(filters: Mapping[str, Callable[..., Any]]) -> None:
+    """Register domain-layer Jinja2 filters applied to every created prompt `Environment`."""
+    with _EXTENSION_LOCK:
+        _REGISTERED_FILTERS.update(filters)
+
+
+def register_prompt_prefix_resolver(
+    *,
+    discover_prefixes: Callable[[], Mapping[str, Path]] | None = None,
+    scan_declared_name: Callable[[Path], str | None] | None = None,
+    shared_fallback_dirs: Sequence[Path] = (),
+) -> None:
+    """Register domain-layer template prefix discovery and shared fallback prompt roots."""
+    global _DISCOVER_PREFIXES_FN, _SCAN_DECLARED_NAME_FN, _SHARED_FALLBACK_DIRS
+    should_invalidate = False
+    with _EXTENSION_LOCK:
+        if discover_prefixes is not None:
+            _DISCOVER_PREFIXES_FN = discover_prefixes
+        if scan_declared_name is not None:
+            if scan_declared_name is not _SCAN_DECLARED_NAME_FN:
+                should_invalidate = True
+            _SCAN_DECLARED_NAME_FN = scan_declared_name
+        if shared_fallback_dirs:
+            _SHARED_FALLBACK_DIRS = tuple(
+                safe_expanduser(path).resolve() for path in shared_fallback_dirs
+            )
+    if should_invalidate:
+        _TEMPLATE_SNAPSHOT_STORE.invalidate()
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectoryTemplateSnapshot:
+    """Immutable in-memory snapshot of all template files under one resolved directory root."""
+
+    root: Path
+    generation: int
+    templates: Mapping[str, str]
+    declared_workflow_name: str | None = None
+
+
+class _TemplateSnapshotStore:
+    """Thread-safe in-memory snapshot cache protecting editable-install sessions from disk drift.
+
+    First-access snapshotting captures the entire template tree under each mounted directory root
+    so late-rendered templates (including transitive `{% include %}` and `{% extends %}` targets)
+    stay consistent with the in-memory Python classes even if `git pull` or branch switches mutate
+    the source checkout mid-run. Only explicit `runtime/active_workflow.json` switch or dynamic reload calls invoke
+    `invalidate(...)` for the reloaded package paths.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._generation = 0
+        self._snapshots: OrderedDict[Path, _DirectoryTemplateSnapshot] = OrderedDict()
+
+    def snapshot_directory(self, directory: Path) -> _DirectoryTemplateSnapshot:
+        """Return the cached snapshot for `directory`, capturing it from disk on first access."""
+        _ensure_prompt_extensions_loaded()
+        resolved = safe_expanduser(directory).resolve()
+        with self._lock:
+            cached = self._snapshots.get(resolved)
+            if cached is not None:
+                self._snapshots.move_to_end(resolved)
+                return cached
+
+        templates: dict[str, str] = {}
+        if resolved.is_dir():
+            for walk_root, dirnames, filenames in os.walk(resolved, followlinks=False):
+                root_path = Path(walk_root)
+                dirnames[:] = sorted(
+                    d
+                    for d in dirnames
+                    if not d.startswith(".")
+                    and d not in _SNAPSHOT_SKIPPED_DIR_NAMES
+                    and not (root_path / d).is_symlink()
+                )
+                for filename in sorted(filenames):
+                    if filename.startswith("."):
+                        continue
+                    file_path = root_path / filename
+                    try:
+                        if file_path.is_symlink():
+                            target = file_path.resolve(strict=True)
+                            if not target.is_relative_to(resolved) or not target.is_file():
+                                continue
+                            read_target = target
+                        else:
+                            if not file_path.is_file():
+                                continue
+                            read_target = file_path
+                        if read_target.stat().st_size > _MAX_SNAPSHOT_TEMPLATE_BYTES:
+                            continue
+                        source = read_target.read_text(encoding="utf-8-sig")
+                    except (OSError, RuntimeError, UnicodeDecodeError) as error:
+                        logger.debug("Skipping unreadable prompt asset {}: {}", file_path, error)
+                        continue
+                    rel_parts = file_path.relative_to(resolved).parts
+                    templates["/".join(rel_parts)] = source
+        with _EXTENSION_LOCK:
+            scan_fn = _SCAN_DECLARED_NAME_FN
+        declared_name = scan_fn(resolved) if scan_fn is not None else None
+
+        with self._lock:
+            existing = self._snapshots.get(resolved)
+            if existing is not None:
+                self._snapshots.move_to_end(resolved)
+                return existing
+            self._generation += 1
+            snapshot = _DirectoryTemplateSnapshot(
+                root=resolved,
+                generation=self._generation,
+                templates=templates,
+                declared_workflow_name=declared_name,
+            )
+            self._snapshots[resolved] = snapshot
+            self._snapshots.move_to_end(resolved)
+            while len(self._snapshots) > _MAX_SNAPSHOT_STORE_ENTRIES:
+                self._snapshots.popitem(last=False)
+            return snapshot
+
+    def has_snapshot(self, directory: Path) -> bool:
+        """Return `True` when `directory` already has an active in-memory template snapshot."""
+        resolved = safe_expanduser(directory).resolve()
+        with self._lock:
+            return resolved in self._snapshots
+
+    def is_current(self, directory: Path, generation: int) -> bool:
+        """Return `True` when `directory`'s active snapshot still matches `generation`."""
+        with self._lock:
+            snap = self._snapshots.get(directory)
+            return snap is not None and snap.generation == generation
+
+    def invalidate(self, paths: Sequence[str | Path] | None = None) -> int:
+        """Evict cached directory snapshots globally (`paths=None`) or overlapping `paths`."""
+        with self._lock:
+            if paths is None:
+                evicted = len(self._snapshots)
+                self._snapshots.clear()
+                if evicted > 0:
+                    self._generation += 1
+                return evicted
+            targets = [safe_expanduser(p).resolve() for p in paths]
+            if not targets:
+                return 0
+            to_drop = [
+                root
+                for root in self._snapshots
+                if any(
+                    root == target or root.is_relative_to(target) or target.is_relative_to(root)
+                    for target in targets
+                )
+            ]
+            for root in to_drop:
+                self._snapshots.pop(root, None)
+            if to_drop:
+                self._generation += 1
+            return len(to_drop)
+
+
+_TEMPLATE_SNAPSHOT_STORE = _TemplateSnapshotStore()
+
+
+def invalidate_prompt_template_snapshots(paths: Sequence[str | Path] | None = None) -> int:
+    """Invalidate in-memory `.j2` template snapshots for reloaded workflow paths (or all when `None`)."""
+    return _TEMPLATE_SNAPSHOT_STORE.invalidate(paths)
+
+
+def _is_snapshotted_template_dir(directory: Path) -> bool:
+    """Return `True` when `directory` belongs to a workflow/package template tree worth snapshotting."""
+    resolved = safe_expanduser(directory).resolve()
+    if _TEMPLATE_SNAPSHOT_STORE.has_snapshot(resolved):
+        return True
+    if resolved.is_relative_to(_FORERSI_PACKAGE_ROOT):
+        return True
+    return (resolved.parent / "workflow.py").is_file() or (
+        resolved.parent.parent / "workflow.py"
+    ).is_file()
+
+
+def render_prompt(
+    template_path: str | Path,
+    context: Mapping[str, object] | None = None,
+) -> str:
+    """Render Jinja2 template `template_path` as plain text with `StrictUndefined` checking.
+
+    Called by workflow role agents and `reporting.task_report.write_task_report`. Resolves
+    `{% include %}` and `{% extends %}` relative to `template_path`'s parent directory, disables
+    HTML autoescaping for Markdown/code prompts, and raises `jinja2.UndefinedError` immediately if
+    any template variable is missing.
+    """
+    raw_path = safe_expanduser(template_path)
+    if not raw_path.is_symlink() and _is_snapshotted_template_dir(raw_path.parent):
+        return render_prompt_from_dirs(raw_path.name, (raw_path.parent,), context)
+    try:
+        resolved_file = raw_path.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise TemplateNotFound(raw_path.name) from error
+    if not resolved_file.is_file():
+        raise TemplateNotFound(raw_path.name)
+    try:
+        entry_source = resolved_file.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as error:
+        raise TemplateNotFound(raw_path.name) from error
+    search_roots = [resolved_file.parent]
+    raw_parent = raw_path.parent.resolve()
+    if raw_parent != resolved_file.parent and raw_parent.is_dir():
+        search_roots.append(raw_parent)
+    environment = _build_environment_with_loaders(
+        primary_loaders=(
+            _SingleTemplateLoader(
+                raw_path.name,
+                entry_source,
+                str(resolved_file),
+                tuple(search_roots),
+            ),
+        ),
+        prefixed={},
+        fallback_paths=[],
+    )
+    return environment.get_template(raw_path.name).render(context or {})
+
+
+def render_prompt_from_dirs(
+    template_name: str,
+    search_dirs: Sequence[str | Path],
+    context: Mapping[str, object] | None = None,
+) -> str:
+    """Render `template_name` from `search_dirs` with registered `<prefix>/...` template inheritance."""
+    environment = build_prompt_environment(search_dirs)
+    return environment.get_template(template_name).render(context or {})
+
+
+class _SingleTemplateLoader(BaseLoader):
+    """On-demand loader for standalone `render_prompt(path)` without snapshotting unbounded parent dirs."""
+
+    def __init__(
+        self,
+        entry_name: str,
+        entry_source: str,
+        entry_filename: str,
+        search_roots: tuple[Path, ...],
+    ) -> None:
+        self._entry_name = entry_name
+        self._entry_source = entry_source
+        self._entry_filename = entry_filename
+        self._search_roots = search_roots
+
+    def get_source(self, environment: Environment, template: str):
+        _ = environment
+        pieces = split_template_path(template)
+        rel_posix = "/".join(pieces)
+        if rel_posix == self._entry_name:
+            return (self._entry_source, self._entry_filename, lambda: True)
+        for root in self._search_roots:
+            candidate = root.joinpath(*pieces)
+            try:
+                target = candidate.resolve(strict=True)
+                if (
+                    not target.is_relative_to(root)
+                    or not target.is_file()
+                    or target.stat().st_size > _MAX_SNAPSHOT_TEMPLATE_BYTES
+                ):
+                    continue
+                source = target.read_text(encoding="utf-8-sig")
+            except (OSError, RuntimeError, UnicodeDecodeError):
+                continue
+            return (source, str(target), lambda: True)
+        raise TemplateNotFound(template)
+
+
+class _SnapshotFileSystemLoader(BaseLoader):
+    """Jinja2 loader serving all templates exclusively from `_TEMPLATE_SNAPSHOT_STORE`."""
+
+    def __init__(self, search_paths: Sequence[Path]) -> None:
+        self.searchpath = tuple(safe_expanduser(path).resolve() for path in search_paths)
+
+    def get_source(self, environment: Environment, template: str):
+        _ = environment
+        pieces = split_template_path(template)
+        rel_posix = "/".join(pieces)
+        for root in self.searchpath:
+            snapshot = _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(root)
+            source = snapshot.templates.get(rel_posix)
+            if source is not None:
+                filename = str(root.joinpath(*pieces))
+                gen = snapshot.generation
+                return (
+                    source,
+                    filename,
+                    lambda r=root, g=gen: _TEMPLATE_SNAPSHOT_STORE.is_current(r, g),
+                )
+        raise TemplateNotFound(template)
+
+    def list_templates(self) -> list[str]:
+        found: set[str] = set()
+        for root in self.searchpath:
+            found.update(_TEMPLATE_SNAPSHOT_STORE.snapshot_directory(root).templates)
+        return sorted(found)
+
+
+def _build_environment_with_loaders(
+    *,
+    primary_loaders: Sequence[BaseLoader],
+    prefixed: dict[str, BaseLoader],
+    fallback_paths: list[Path],
+    extra_filters: Mapping[str, Callable[..., Any]] | None = None,
+) -> Environment:
+    """Attach registered domain prefixes, shared fallbacks, JSON policy, and registered filters."""
+    _ensure_prompt_extensions_loaded()
+    with _EXTENSION_LOCK:
+        discover_fn = _DISCOVER_PREFIXES_FN
+        shared_dirs = _SHARED_FALLBACK_DIRS
+        registered_filters = dict(_REGISTERED_FILTERS)
+
+    if discover_fn is not None:
+        for prefix_name, prefix_dir in discover_fn().items():
+            if prefix_dir.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(prefix_dir):
+                _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(prefix_dir)
+                prefixed[prefix_name] = _SnapshotFileSystemLoader((prefix_dir,))
+    for shared_dir in shared_dirs:
+        if (
+            shared_dir.is_dir() or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(shared_dir)
+        ) and shared_dir not in fallback_paths:
+            _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(shared_dir)
+            fallback_paths.append(shared_dir)
+
+    loaders: list[BaseLoader] = [*primary_loaders]
+    if fallback_paths:
+        loaders.append(_SnapshotFileSystemLoader(fallback_paths))
+    if prefixed:
+        loaders.append(PrefixLoader(prefixed))
+    environment = Environment(
+        loader=ChoiceLoader(loaders),
+        undefined=StrictUndefined,
+        autoescape=False,
+        keep_trailing_newline=True,
+    )
+    environment.policies["json.dumps_kwargs"] = {
+        "default": prompt_json_default,
+        "ensure_ascii": False,
+    }
+    environment.filters.update(_DEFAULT_GENERIC_FILTERS)
+    environment.filters.update(registered_filters)
+    if extra_filters:
+        environment.filters.update(extra_filters)
+    return environment
+
+
+def build_prompt_environment(
+    search_dirs: Sequence[str | Path],
+    *,
+    extra_filters: Mapping[str, Callable[..., Any]] | None = None,
+) -> Environment:
+    """Build a `StrictUndefined` Jinja2 `Environment` backed solely by in-memory template snapshots."""
+    _ensure_prompt_extensions_loaded()
+    paths = [
+        safe_expanduser(directory).resolve()
+        for directory in search_dirs
+        if safe_expanduser(directory).is_dir()
+        or _TEMPLATE_SNAPSHOT_STORE.has_snapshot(safe_expanduser(directory))
+    ]
+    prefixed: dict[str, BaseLoader] = {}
+    for path in paths:
+        snapshot = _TEMPLATE_SNAPSHOT_STORE.snapshot_directory(path)
+        loader = _SnapshotFileSystemLoader((path,))
+        if path.parent.name:
+            prefixed[path.parent.name] = loader
+            prefixed[path.parent.name.replace("_", "-")] = loader
+        if snapshot.declared_workflow_name:
+            prefixed[snapshot.declared_workflow_name] = loader
+
+    return _build_environment_with_loaders(
+        primary_loaders=(),
+        prefixed=prefixed,
+        fallback_paths=list(paths),
+        extra_filters=extra_filters,
+    )
+
+
+def merge_prompts(prompts: Iterable[str]) -> str:
+    """Join non-empty rendered prompt blocks with `\\n\\n`, trimming surrounding whitespace."""
+    return "\n\n".join(prompt.strip() for prompt in prompts if prompt.strip())
 
 
 def prompt_json_default(value: object) -> object:

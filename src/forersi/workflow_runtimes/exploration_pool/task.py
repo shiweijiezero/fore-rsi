@@ -12,6 +12,7 @@ budget cap, or Checker-confirmed stop condition via `wait_for_stop()`.
 
 import asyncio
 import json
+import math
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -19,6 +20,7 @@ from subprocess import CalledProcessError
 from time import monotonic, time
 from typing import TYPE_CHECKING, Annotated, Any, Self
 
+from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
@@ -48,7 +50,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
-    DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS,
     REFERENCE_LANDMARKS_FILENAME,
     TASK_CADENCE_REVISIONS_FILENAME,
     TASK_DIR_NAME,
@@ -78,6 +79,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 DEFAULT_WATCHDOG_INTERVAL_SECONDS = 1800
+DEFAULT_CHECKER_SPOT_CHECK_INTERVAL_SECONDS = 1800
 MAX_ACTIVE_CLOCK_WINDOWS = 512
 _ACTIVE_CLOCK_COALESCE_TOLERANCE_SECONDS = 1.0
 
@@ -210,15 +212,6 @@ class TaskConstraints(BaseModel):
             "('agy' / 'antigravity', 'codex', 'claude', 'pi')."
         ),
     )
-    auto_resume_on_quota_reset: Annotated[bool, Field(strict=True)] | None = Field(
-        default=None,
-        description=(
-            "Optional override controlling whether the session automatically resumes from checkpoint "
-            "after a rolling provider/model quota window resets (defaults to workflow config "
-            "`--auto-resume-on-quota-reset`, `false` when omitted or null so reset quota is never "
-            "consumed unexpectedly)."
-        ),
-    )
     max_inflight_syntheses: Annotated[int, Field(strict=True, ge=0)] = Field(
         default=DEFAULT_MAX_INFLIGHT_SYNTHESES,
         description=(
@@ -267,14 +260,18 @@ class TaskConstraints(BaseModel):
             "check-ins active without extra strategic reflection overhead)."
         ),
     )
-    work_checkin_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
-        default=DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS,
+    checker_spot_check_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
+        default=DEFAULT_CHECKER_SPOT_CHECK_INTERVAL_SECONDS,
         description=(
-            "Initial prior seconds before delivering one non-preemptive, neutral two-sided "
-            "self-check nudge during an Explorer `WORK` stretch (defaults to `1800` = 30m; set "
-            "to `0` to disable). Smoothly transitions from this initial prior to the session's "
-            "own trimmed mean `WORK` duration as settled nodes accumulate, firing at most once "
-            "per continuous `WORK` stretch."
+            "Active node work seconds between independent cross-family `Checker` mid-flight "
+            "spot-checks (defaults to `1800` = 30m; set to `0` to disable)."
+        ),
+    )
+    work_checkin_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
+        default=DEFAULT_CHECKER_SPOT_CHECK_INTERVAL_SECONDS,
+        description=(
+            "Legacy alias for `checker_spot_check_interval_seconds` retained for saved revisions "
+            "(defaults to `1800` = 30m; set to `0` to disable)."
         ),
     )
 
@@ -560,7 +557,6 @@ class Task:
     def update_runtime_preferences(
         self,
         *,
-        auto_resume_on_quota_reset: bool | None = None,
         elastic_slots: bool | None = None,
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
@@ -587,11 +583,6 @@ class Task:
             explicit_cadence: list[str] = []
             current_constraints = current.task_submission.constraints
             active_policy = resolve_exploration_cadence_policy(self.session_directory)
-            if (
-                auto_resume_on_quota_reset is not None
-                and current_constraints.auto_resume_on_quota_reset != auto_resume_on_quota_reset
-            ):
-                constraint_updates["auto_resume_on_quota_reset"] = auto_resume_on_quota_reset
             if add_time_budget_seconds is not None:
                 delta_t = float(add_time_budget_seconds)
                 if delta_t <= 0.0:
@@ -1256,11 +1247,25 @@ class Task:
             )
         elapsed_path = self.directory / TASK_ELAPSED_FILENAME
         if elapsed_path.is_file():
-            data = json.loads(elapsed_path.read_text(encoding="utf-8"))
-            elapsed = data.get("elapsed_seconds", 0.0)
-            if isinstance(elapsed, (int, float)) and elapsed > 0:
-                self.base_elapsed_seconds = float(elapsed)
-            self.active_windows = parse_active_clock_windows(data.get("active_windows"))
+            try:
+                data = json.loads(elapsed_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+                logger.warning(
+                    "Ignoring unreadable or corrupt elapsed clock file {}: {}",
+                    elapsed_path,
+                    error,
+                )
+            else:
+                if isinstance(data, Mapping):
+                    elapsed = data.get("elapsed_seconds", 0.0)
+                    if (
+                        isinstance(elapsed, (int, float))
+                        and not isinstance(elapsed, bool)
+                        and math.isfinite(float(elapsed))
+                        and float(elapsed) > 0
+                    ):
+                        self.base_elapsed_seconds = float(elapsed)
+                    self.active_windows = parse_active_clock_windows(data.get("active_windows"))
         if self.auto_start_clock and self.task_revisions and self.recorded_stop is None:
             self.open_clock_window()
 
@@ -1387,6 +1392,7 @@ async def check_team_backends_ready(
             ISOLATED_PROFILE_HARNESSES,
             classify_harness_model_quota_family,
             describe_session_auth,
+            is_non_oauth_session_auth,
             summarize_session_oauth_pool_health,
         )
         from forersi.workflow_runtimes.handoffs.roster import is_opus_model
@@ -1423,7 +1429,9 @@ async def check_team_backends_ready(
                 f"Antigravity is running in GEMINI_API_KEY mode, which does not serve third-party "
                 f"Claude model {model!r}. Assign a healthy Gemini model instead."
             )
-        if target_harness in ISOLATED_PROFILE_HARNESSES and auth_snap.mode != "api_key":
+        if target_harness in ISOLATED_PROFILE_HARNESSES and not is_non_oauth_session_auth(
+            target_harness, workflow.session_directory, default_model=model
+        ):
             entry_family = classify_harness_model_quota_family(entry_harness, entry_model)
             if target_harness != entry_harness or target_family != entry_family:
                 pool_health = summarize_session_oauth_pool_health(

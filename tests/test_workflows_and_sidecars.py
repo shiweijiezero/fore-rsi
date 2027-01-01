@@ -47,7 +47,7 @@ from forersi.workflow_runtimes.monitoring.session_snapshot import (
     build_status_header,
     collect_session_telemetry_metrics,
 )
-from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
+from forersi.workflow_runtimes.workspaces.reclamation import archive_pool_item_workspace
 from forersi.workflows.rsi.default.tools import (
     SupervisorAgent,
     validate_candidate_workflow_directory,
@@ -188,12 +188,10 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            return\n\n"
         "        if 'submit_watchdog_audit' in tools:\n"
         "            assert 'Session `' in prompt\n"
-        "            if flag('--resume') or turn_index > 1:\n"
-        "                assert 'Task Requirements (`operator_intent.md`)' not in prompt\n"
-        "            else:\n"
-        "                assert 'Task Requirements (`operator_intent.md`)' in prompt\n"
-        "                assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
-        "            intent_file = SESS_DIR / 'operator_intent.md'\n"
+        "            intent_file = (SESS_DIR / 'operator_intent.md').resolve()\n"
+        "            assert 'Preserve fp16 numerical parity across all batch sizes.' not in prompt\n"
+        "            if not (flag('--resume') or turn_index > 1):\n"
+        "                assert str(intent_file) in prompt\n"
         "            res = await client.call_tool('submit_watchdog_audit', {\n"
         "                'inspected_paths': [str(intent_file)],\n"
         "                'next_check_after_seconds': 900,\n"
@@ -254,9 +252,9 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            assert not tool_err(res), res\n"
         "            return\n\n"
         "        if 'submit_publication_check' in tools:\n"
-        "            assert 'Session `' in prompt\n"
-        "            assert 'Task Requirements (`operator_intent.md`)' in prompt\n"
-        "            assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
+        "            assert 'exploration_map.md' in prompt\n"
+        "            assert str((SESS_DIR / 'operator_intent.md').resolve()) in prompt\n"
+        "            assert 'Preserve fp16 numerical parity across all batch sizes.' not in prompt\n"
         "            cand_m = re.search(r'#### Candidate #(\\d+):', prompt)\n"
         "            eid = cand_m.group(1) if cand_m else '0'\n"
         "            outcome_map = {'0': 'mature', '1': 'reference', '2': 'retire', '3': 'mature'}\n"
@@ -281,28 +279,28 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            assert not tool_err(res), res\n"
         "            return\n\n"
         "        if 'complete_study' in tools:\n"
-        "            step_m = re.search(r'step=`([^`]+)`', prompt)\n"
+        "            reg_file = (SESS_DIR / 'runtime' / 'registers' / 'explorers--explorer-1.md').resolve()\n"
+        "            reg_text = reg_file.read_text(encoding='utf-8') if reg_file.is_file() else ''\n"
+        "            step_m = re.search(r'step `([^`]+)`', reg_text)\n"
         "            step = step_m.group(1) if step_m else ''\n"
         "            ckpt_file = SESS_DIR / 'runtime' / 'workflow' / 'checkpoint.json'\n"
         "            ckpt = json.loads(ckpt_file.read_text(encoding='utf-8')) if ckpt_file.is_file() else {}\n"
         "            if step == 'study':\n"
         "                rounds = int(ckpt.get('study_rounds', 0))\n"
         "                if rounds == 0:\n"
-        "                    assert 'Task Requirements (`operator_intent.md`)' in prompt\n"
-        "                    assert 'Preserve fp16 numerical parity across all batch sizes.' in prompt\n"
+        "                    assert str((SESS_DIR / 'operator_intent.md').resolve()) in prompt\n"
+        "                    assert 'Preserve fp16 numerical parity across all batch sizes.' not in prompt\n"
         "                    res = await client.call_tool('complete_study', {\n"
         "                        'summary': 'Round 1 findings https://arxiv.org/abs/2502.00001',\n"
         "                        'next_step': 'study',\n"
         "                    })\n"
         "                    assert not tool_err(res), res\n"
         "                elif rounds == 1:\n"
-        "                    assert 'Task Requirements (`operator_intent.md`)' not in prompt\n"
         "                    assert 'Preserve fp16 numerical parity across all batch sizes.' not in prompt\n"
         "                    tp = SESS_DIR / 'target_profile.md'\n"
         "                    tp.parent.mkdir(parents=True, exist_ok=True)\n"
         "                    tp.write_text('# Target Profile\\n- HBM roof calibrated.\\n', encoding='utf-8')\n"
         "                    res = await client.call_tool('complete_study', {\n"
-        "                        'orthogonal_parallel_tracks': 1,\n"
         "                        'summary': 'Cold-start ceiling synthesized.',\n"
         "                        'no_external_benchmarks': True,\n"
         "                        'next_step': 'select_direction',\n"
@@ -349,7 +347,8 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    })\n"
         "                    assert not tool_err(res), res\n"
         "                    return\n"
-        "                assert 'Live Working Register' in prompt\n"
+        "                assert str(reg_file) in prompt\n"
+        "                assert 'Live Working Register' not in prompt\n"
         "                intent_doc = (SESS_DIR / 'operator_intent.md').resolve()\n"
         "                assert str(intent_doc) in prompt\n"
         "                assert 'Preserve fp16 numerical parity across all batch sizes.' not in prompt\n"
@@ -709,7 +708,9 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert int(metrics["baseline_settled"]) == 1
         telemetry_hdr = build_status_header(sess_dir)
         assert "Session `" in telemetry_hdr
-        assert "Key nodes:" in telemetry_hdr
+        assert "Global exploration map" in telemetry_hdr
+        assert "Session knowledge dir:" in telemetry_hdr
+        assert "Key nodes:" not in telemetry_hdr
 
         # 4. Verify parsimonious frontier ranking (`45L` outranks `420L` within `<= 1e-4` equivalence).
         ws_bloated = sess_dir / "workspaces" / "4-bloated-tie"
@@ -865,7 +866,7 @@ async def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     reclaimed_mature_id = pool.add(
         ExplorationItem(
             name="ReclaimedMature",
-            description="Mature node whose live checkout was archived to workspace.patch",
+            description="Mature node whose live checkout was archived to a native Git ref",
             parent_exploration_ids=["0"],
             code_workspace_path=str(ws3),
             status="mature",
@@ -883,15 +884,9 @@ async def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
         task_revision_number=1,
     )
 
-    archive_retired_workspace(
-        ws2,
-        pool.item_file(reclaimed_retired_id, "workspace.patch"),
-    )
+    assert archive_pool_item_workspace(pool, pool.get(reclaimed_retired_id)) is not None
     shutil.rmtree(ws2)
-    archive_retired_workspace(
-        ws3,
-        pool.item_file(reclaimed_mature_id, "workspace.patch"),
-    )
+    assert archive_pool_item_workspace(pool, pool.get(reclaimed_mature_id)) is not None
     shutil.rmtree(ws3)
     prior_wf.shared_cache.prune_worktrees()
     write_private_text(

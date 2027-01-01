@@ -12,7 +12,7 @@ import shutil
 import sys
 from collections.abc import Sequence
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -26,9 +26,9 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
+from forersi.agent_runtimes.account_profiles import inspect_paused_session_quota_state
 from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import UiLanguage, WorkflowConfig
-from forersi.sessions.controls import set_session_quota_auto_resume
 from forersi.ui.tui.work_progress import i18n as _i18n
 from forersi.ui.tui.work_progress.panels import detail_widgets as _dw
 from forersi.ui.tui.work_progress.session.subworkflows import (
@@ -46,7 +46,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     TaskStop,
     read_task_stop,
 )
-from forersi.workflow_runtimes.handoffs import quota_recovery as _qr
 from forersi.workflow_runtimes.monitoring import budget_pacing as _bp
 from forersi.workflow_runtimes.monitoring.member_snapshot import read_preserved_pause_member_states
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
@@ -70,7 +69,6 @@ __all__ = [
     "resolve_pause_alert_targets",
     "resolve_pause_detail_target",
     "resolve_sidebar_budget_attention",
-    "toggle_pause_alert_autoresume",
 ]
 
 
@@ -79,7 +77,6 @@ class PauseAlertTarget:
     session_directory: Path
     diagnostic: _i18n.PauseDiagnostic
     is_delegated: bool
-    auto_resume_enabled: bool = False
     exhausted_budget_axes: tuple[bool, bool] = (True, False)
     display_name: str = ""
 
@@ -96,7 +93,6 @@ class _PauseBarSpec:
     headline: str
     detail: str
     primary_label: str
-    autoresume_label: str | None
     settings_label: str | None
     details_label: str | None = None
 
@@ -118,7 +114,6 @@ def diagnose_session_pause(
     task_stop: TaskStop | None,
     workflow_signature: tuple[int, int] | None = None,
     language: UiLanguage,
-    auto_resume_enabled: bool = False,
     ssh_disconnect_error: str | None = None,
     operator_pause_state: _bp.OperatorPauseState | None = None,
 ) -> _i18n.PauseDiagnostic | None:
@@ -128,7 +123,7 @@ def diagnose_session_pause(
         and state_value in (None, "running", "unknown")
     ):
         return None
-    paused_at = _qr.read_saved_paused_at_epoch(session_directory) if session_directory else None
+    paused_at = _bp.read_saved_paused_at_epoch(session_directory) if session_directory else None
     if paused_at is None and workflow_signature is not None:
         paused_at = workflow_signature[0] / 1_000_000_000.0
     compact = " ".join(
@@ -136,16 +131,16 @@ def diagnose_session_pause(
     ).strip()
     low = compact.lower()
     q_insp: tuple[float | None, bool] | None = None
-    is_op = _qr.is_controlled_operator_stop_reason(compact)
+    is_op = _bp.is_controlled_operator_stop_reason(compact)
     if (
         session_directory
         and paused_at
         and paused_at > 0.0
         and "per-harness budget reached" not in low
         and not is_op
-        and any(kw in low for kw in _qr.ROLLING_QUOTA_KEYWORDS)
+        and any(kw in low for kw in _bp.ROLLING_QUOTA_KEYWORDS)
     ):
-        _, det, sw = _qr.inspect_paused_session_quota_state(
+        _, det, sw = inspect_paused_session_quota_state(
             session_directory, stop_reason=compact, paused_at=paused_at
         )
         q_insp = (det, sw)
@@ -165,7 +160,6 @@ def diagnose_session_pause(
         task_stop_evidence=task_stop.evidence if task_stop else None,
         language=language,
         paused_at_epoch=paused_at,
-        auto_resume_enabled=auto_resume_enabled,
         quota_inspection=q_insp,
         ssh_disconnect_error=ssh_disconnect_error,
         spend_checkpoint_pause=spend,
@@ -183,30 +177,12 @@ def resolve_pause_alert_targets(
     root_diagnostic: _i18n.PauseDiagnostic | None,
     inner_sessions: Sequence[InnerSessionSummary],
     language: UiLanguage,
-    viewed_auto_resume: bool | None = None,
-    root_auto_resume: bool | None = None,
     viewed_budgets: TaskBudgets | None = None,
     viewed_usage: SessionUsageSummary | None = None,
 ) -> PauseAlertResolution:
     v_res = viewed_directory.resolve()
-    r_auto = (
-        _qr.effective_quota_auto_resume_enabled(root_directory)
-        if root_auto_resume is None
-        else root_auto_resume
-    )
-    v_auto = (
-        viewed_auto_resume
-        if viewed_auto_resume is not None
-        else _qr.effective_quota_auto_resume_enabled(
-            viewed_directory,
-            fallback_enabled=r_auto
-            and any(c.managed and c.directory.resolve() == v_res for c in inner_sessions),
-        )
-    )
 
-    def _mk(
-        tdir: Path, diag: _i18n.PauseDiagnostic, delegated: bool, auto: bool
-    ) -> PauseAlertTarget:
+    def _mk(tdir: Path, diag: _i18n.PauseDiagnostic, delegated: bool) -> PauseAlertTarget:
         axes = (True, False)
         if diag.kind == "budget":
             if viewed_usage and viewed_budgets and tdir.resolve() == v_res:
@@ -218,17 +194,13 @@ def resolve_pause_alert_targets(
                     c.token_budget is not None and c.cost_budget is None,
                 )
         name = WorkflowRunner.display_session_name(tdir) if delegated else tdir.name
-        return PauseAlertTarget(tdir, diag, delegated, auto, axes, name)
+        return PauseAlertTarget(tdir, diag, delegated, axes, name)
 
     root_act = root_diagnostic is not None and root_diagnostic.kind in _ACTIONABLE
-    ch = (
-        _child_pause(root_directory, inner_sessions, language, r_auto)
-        if (root_live or root_act)
-        else None
-    )
-    child_tgt = _mk(ch[0], ch[1], True, ch[2]) if ch else None
+    ch = _child_pause(root_directory, inner_sessions, language) if (root_live or root_act) else None
+    child_tgt = _mk(ch[0], ch[1], True) if ch else None
     glob_tgt = (
-        _mk(root_directory, root_diagnostic, False, r_auto)
+        _mk(root_directory, root_diagnostic, False)
         if (not root_live and root_act and root_diagnostic)
         else (child_tgt if root_live else None)
     )
@@ -242,11 +214,11 @@ def resolve_pause_alert_targets(
         and (v_ent.actionable if v_ent else True)
     )
     if v_ok and not viewed_live and viewed_diagnostic and viewed_diagnostic.kind in _ACTIONABLE:
-        act_tgt: PauseAlertTarget | None = _mk(viewed_directory, viewed_diagnostic, False, v_auto)
+        act_tgt: PauseAlertTarget | None = _mk(viewed_directory, viewed_diagnostic, False)
     elif is_root_view:
         act_tgt = glob_tgt
     elif not root_live and root_act and root_diagnostic:
-        act_tgt = _mk(root_directory, root_diagnostic, True, r_auto)
+        act_tgt = _mk(root_directory, root_diagnostic, True)
     else:
         act_tgt = None
     return PauseAlertResolution(act_tgt, glob_tgt, child_tgt)
@@ -277,14 +249,9 @@ def build_pause_bar_spec(target: PauseAlertTarget, *, language: UiLanguage) -> _
         prim = "去登录 / 换号" if zh else "Sign in / Switch"
     else:
         prim = "▶ 恢复运行" if zh else "▶ Resume"
-    auto = (
-        f"{'✓' if target.auto_resume_enabled else '○'} {'自动续跑' if zh else 'Auto-resume'}"
-        if d.kind == "quota"
-        else None
-    )
     sett = ("账号与预算" if zh else "Accounts & budgets") if d.kind != "auth" else None
     det = ("详情" if zh else "Details") if (d.has_more_detail or target.is_delegated) else None
-    return _PauseBarSpec(head, detail, prim, auto, sett, det)
+    return _PauseBarSpec(head, detail, prim, sett, det)
 
 
 def resolve_sidebar_budget_attention(
@@ -334,8 +301,8 @@ def format_global_alert_metadata(
 
 
 def _child_pause(
-    root_dir: Path, inners: Sequence[InnerSessionSummary], lang: UiLanguage, root_auto: bool
-) -> tuple[Path, _i18n.PauseDiagnostic, bool] | None:
+    root_dir: Path, inners: Sequence[InnerSessionSummary], lang: UiLanguage
+) -> tuple[Path, _i18n.PauseDiagnostic] | None:
     sub_r = (root_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
     for ch in inners:
         if not ch.actionable:
@@ -349,9 +316,6 @@ def _child_pause(
         ):
             continue
         cwf = WorkflowRunner.read_workflow_session(cdir) or {}
-        cauto = _qr.effective_quota_auto_resume_enabled(
-            cdir, fallback_enabled=root_auto and ch.managed
-        )
         sig = file_stat_signature(
             WorkflowRunner.runtime_directory(cdir) / WorkflowConfig.SESSION_RECORD_NAME
         )
@@ -362,10 +326,9 @@ def _child_pause(
             task_stop=cstop,
             workflow_signature=sig,
             language=lang,
-            auto_resume_enabled=cauto,
         )
         if diag and diag.kind in _ACTIONABLE:
-            return (cdir, diag, cauto)
+            return (cdir, diag)
     return None
 
 
@@ -374,7 +337,6 @@ def resolve_pause_detail_target(
     *,
     viewed_directory: Path,
     viewed_diagnostic: _i18n.PauseDiagnostic | None,
-    viewed_auto_resume: bool,
 ) -> PauseAlertTarget | None:
     if resolution.active_bar_target is not None:
         return resolution.active_bar_target
@@ -385,7 +347,6 @@ def resolve_pause_detail_target(
             viewed_directory,
             viewed_diagnostic,
             False,
-            viewed_auto_resume,
             display_name=viewed_directory.name,
         )
     return None
@@ -402,35 +363,6 @@ async def build_pause_detail_modal(
 
 def build_pause_detail_copy_text(target: PauseAlertTarget, language: UiLanguage) -> str:
     return _format_copy_text(_load_detail_ctx(target), language)
-
-
-async def toggle_pause_alert_autoresume(
-    resolution: PauseAlertResolution, *, viewed_directory: Path, viewed_auto_resume: bool
-) -> tuple[Path, bool, PauseAlertResolution]:
-    tgt = resolution.active_bar_target
-    tdir = (tgt.session_directory if tgt else viewed_directory).resolve()
-    enabled = not (tgt.auto_resume_enabled if tgt else viewed_auto_resume)
-    await asyncio.to_thread(set_session_quota_auto_resume, tdir, enabled)
-    if tgt is None:
-        return (tdir, enabled, resolution)
-    upd = replace(tgt, auto_resume_enabled=enabled)
-
-    def _replace_if_matching(candidate: PauseAlertTarget | None) -> PauseAlertTarget | None:
-        return (
-            upd
-            if (candidate is not None and candidate.session_directory.resolve() == tdir)
-            else candidate
-        )
-
-    return (
-        tdir,
-        enabled,
-        PauseAlertResolution(
-            upd,
-            _replace_if_matching(resolution.global_alert_target),
-            _replace_if_matching(resolution.child_target),
-        ),
-    )
 
 
 def _load_detail_ctx(target: PauseAlertTarget) -> _PauseDetailContext:

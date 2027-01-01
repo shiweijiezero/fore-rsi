@@ -734,6 +734,11 @@ def _node_header_block(
     if item.name:
         hdr.append(f"  {item.name}", style="bold")
     hdr.append(f"   {vis.glyph} {vis.label}", style=st_s)
+    if vis.spot_checking:
+        spot_txt = f" · {tr('Spot-checking')}"
+        if vis.spot_checker:
+            spot_txt = f"{spot_txt} ({vis.spot_checker})"
+        hdr.append(spot_txt, style=f"bold {COLOR_SKY}")
 
     segs: list[str] = []
     if item.parent_exploration_ids:

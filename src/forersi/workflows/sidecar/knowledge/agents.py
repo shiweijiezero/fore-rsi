@@ -10,7 +10,6 @@ import hashlib
 import json
 import os
 import sqlite3
-import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -45,13 +44,18 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
+    is_unprobed_draft_retirement,
 )
+from forersi.workflow_runtimes.exploration_pool.git_lineage import resolve_node_snapshot_ref
 from forersi.workflow_runtimes.exploration_pool.record_markdown import (
     resolve_item_knowledge_refs,
 )
 from forersi.workflow_runtimes.exploration_pool.task import TaskSubmission
 from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
-from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
+from forersi.workflow_runtimes.handoffs.turn_errors import (
+    AgentQuotaExhaustedError,
+    AgentStepSubmissionError,
+)
 from forersi.workflow_runtimes.knowledge.resolver import (
     KnowledgeOutputScope,
     SnapshottedKnowledge,
@@ -213,16 +217,18 @@ class KnowledgeTurnOutcome(BaseModel):
     submission: KnowledgeTurnSubmission
     turn_diff: KnowledgeTurnDiff
     published: bool
+    active_agent: Any | None = None
 
 
 class _DraftWorkspaceMeta(BaseModel):
     """Metadata tracking an active private draft so restarts preserve unfinished edits."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     target_dir: str
     overlay_dir: str | None = None
     base_digest: str
+    draft_base_digest: str | None = None
     in_progress: bool = True
 
 
@@ -372,8 +378,14 @@ def collect_primary_node_coordinates(
     settled: list[ExplorationItem] = [
         it
         for it in items
-        if (it.exploration_id or "").strip() == BASELINE_ID
-        or it.status in ("mature", "reference", "retired")
+        if (
+            (it.exploration_id or "").strip() == BASELINE_ID
+            or (
+                it.status in ("mature", "reference", "retired")
+                and it.reused_from is None
+                and not is_unprobed_draft_retirement(it)
+            )
+        )
     ]
     baseline = [it for it in settled if (it.exploration_id or "").strip() == BASELINE_ID]
     others = [
@@ -413,13 +425,11 @@ def collect_primary_node_coordinates(
         coords: list[str] = []
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
             coords.append(f"workspace `{Path(item.code_workspace_path).resolve()}`")
-        for label, rel in (
-            ("patch", "workspace.patch"),
-            ("artifacts", "artifacts"),
-        ):
-            p = item_dir / rel
-            if p.exists():
-                coords.append(f"{label} `{p.resolve()}`")
+        elif snap := resolve_node_snapshot_ref(pool, eid):
+            coords.append(f"git_ref `{snap.ref_name}`")
+        artifacts_path = item_dir / "artifacts"
+        if artifacts_path.exists():
+            coords.append(f"artifacts `{artifacts_path.resolve()}`")
         disproved_cards = [
             card_path
             for card_path, is_disproved in resolve_item_knowledge_refs(item)
@@ -429,8 +439,6 @@ def collect_primary_node_coordinates(
             verdict_clause = ""
             if item.checker_conclusion and item.checker_conclusion.strip():
                 conc = " ".join(item.checker_conclusion.split())
-                if len(conc) > 280:
-                    conc = conc[:277].rstrip() + "..."
                 verdict_clause = f"; verified Checker conclusion: {conc}"
             disproof_clause = (
                 "; author claimed disproved knowledge card(s) (verify firsthand in raw code and "
@@ -448,6 +456,13 @@ def collect_primary_node_coordinates(
         rec_path = item_dir / item.exploration_record_path
         if rec_path.is_file():
             record_lines.append(f"- `#{eid}` `{item.name}` claim note: `{rec_path.resolve()}`")
+    omitted_settled = max(0, len(others) - len(selected_others))
+    if omitted_settled > 0:
+        primary_lines.append(
+            f"- (+{omitted_settled} earlier settled node(s) omitted here; inspect "
+            f"`{(resolved / EXPLORATIONS_DIR_NAME / 'exploration_map.md')}` and "
+            f"`{(resolved / EXPLORATIONS_DIR_NAME)}` for full history)"
+        )
     return primary_lines, record_lines
 
 
@@ -568,7 +583,8 @@ class KnowledgeAgent(BaseAgent):
         self.active_draft_before_stats: dict[str, tuple[int, int, int]] | None = None
         self.active_before_digest: str | None = None
         self.active_resumed_draft: bool = False
-        self._conflict_reported_at_ns: int | None = None
+        self._conflict_reported_draft_bytes: dict[str, bytes] | None = None
+        self._conflict_reported_draft_stats: dict[str, tuple[int, int, int]] | None = None
         self.pending_turn_submission: KnowledgeTurnSubmission | None = None
         self.pending_turn_diff: KnowledgeTurnDiff | None = None
         super().__init__(
@@ -754,10 +770,20 @@ class KnowledgeAgent(BaseAgent):
                             continue
                         if pub_conflict_bytes.get(rel) == draft_conflict_bytes.get(rel):
                             continue
-                        min_merge_ns = max(pub_meta[1], self._conflict_reported_at_ns or 0)
-                        if (
-                            draft_meta != baseline_for_conflict.get(rel)
-                            and draft_meta[1] >= min_merge_ns
+                        edited_after_report = self._conflict_reported_draft_stats is not None and (
+                            draft_meta != self._conflict_reported_draft_stats.get(rel)
+                            or (
+                                self._conflict_reported_draft_bytes is not None
+                                and draft_conflict_bytes.get(rel)
+                                != self._conflict_reported_draft_bytes.get(rel)
+                            )
+                        )
+                        if draft_meta != baseline_for_conflict.get(rel) and (
+                            edited_after_report
+                            or (
+                                self._conflict_reported_draft_stats is None
+                                and draft_meta[1] >= pub_meta[1]
+                            )
                         ):
                             continue
                         unreconciled.append(rel)
@@ -766,15 +792,16 @@ class KnowledgeAgent(BaseAgent):
                         if draft_meta is None:
                             continue
                         if (
-                            self._conflict_reported_at_ns is not None
+                            self._conflict_reported_draft_stats is not None
                             and draft_meta != baseline_for_conflict.get(rel)
-                            and draft_meta[1] >= self._conflict_reported_at_ns
+                            and draft_meta != self._conflict_reported_draft_stats.get(rel)
                         ):
                             continue
                         unreconciled.append(rel)
                     if unreconciled:
-                        if self._conflict_reported_at_ns is None:
-                            self._conflict_reported_at_ns = time.time_ns()
+                        if self._conflict_reported_draft_stats is None:
+                            self._conflict_reported_draft_stats = dict(draft_now_stats)
+                            self._conflict_reported_draft_bytes = dict(draft_conflict_bytes)
                         changed = ", ".join(f"`{p}`" for p in unreconciled[:6])
                         raise ToolError(
                             f"Published directory `{target_dir}` changed during this turn ({changed}). "
@@ -784,7 +811,8 @@ class KnowledgeAgent(BaseAgent):
                     reconciled_conflict_rels = conflicted_rels
                 self.active_before_stats = current_published_stats
                 self.active_before_digest = current_digest
-                self._conflict_reported_at_ns = None
+                self._conflict_reported_draft_stats = None
+                self._conflict_reported_draft_bytes = None
 
         if not draft_kb_dir.is_dir():
             await asyncio.to_thread(initialize_empty_knowledge_tree, draft_kb_dir)
@@ -1011,6 +1039,8 @@ class KnowledgeAgent(BaseAgent):
                 draft_kb_dir,
                 target_dir,
                 dirty_paths=effective_dirty if target_dir.is_dir() else None,
+                source=source_kind,
+                visibility=visibility,
             )
         if overlay_action == "mirror":
             assert draft_overlay_dir is not None and paired_overlay_dir is not None
@@ -1250,13 +1280,23 @@ class KnowledgeWorkflowBase[
         """Keep the synced draft warm across turns so future turns avoid re-copying the full tree."""
         draft_root = self.draft_root_directory()
         meta_path = draft_root / DRAFT_META_FILENAME
+        draft_kb_dir = draft_root / DRAFT_KNOWLEDGE_SUBDIR
+        draft_overlay_dir = (
+            draft_root / DRAFT_OVERLAY_SUBDIR if paired_overlay_dir is not None else None
+        )
         if not draft_root.is_dir():
             return
         after_stats = stat_knowledge_files(target_dir, overlay_root=paired_overlay_dir)
+        draft_stats = (
+            stat_knowledge_files(draft_kb_dir, overlay_root=draft_overlay_dir)
+            if draft_kb_dir.is_dir()
+            else {}
+        )
         meta = _DraftWorkspaceMeta(
             target_dir=str(target_dir),
             overlay_dir=str(paired_overlay_dir) if paired_overlay_dir is not None else None,
             base_digest=_compute_stat_digest(after_stats),
+            draft_base_digest=_compute_stat_digest(draft_stats),
             in_progress=False,
         )
         write_private_text(
@@ -1265,7 +1305,7 @@ class KnowledgeWorkflowBase[
         )
 
     def has_unfinished_draft(self) -> bool:
-        """Return `True` when a prior interrupted turn left an unpublished draft (`in_progress=True`)."""
+        """Return `True` only when an interrupted turn left actual unpublished edits in `draft/`."""
         draft_root = self.draft_root_directory()
         meta_path = draft_root / DRAFT_META_FILENAME
         draft_kb_dir = draft_root / DRAFT_KNOWLEDGE_SUBDIR
@@ -1273,7 +1313,34 @@ class KnowledgeWorkflowBase[
             return False
         with suppress(OSError, UnicodeError, ValidationError):
             meta = _DraftWorkspaceMeta.model_validate_json(meta_path.read_text(encoding="utf-8"))
-            return bool(meta.in_progress)
+            if not meta.in_progress:
+                return False
+            draft_overlay_dir = draft_root / DRAFT_OVERLAY_SUBDIR if meta.overlay_dir else None
+            draft_stats = stat_knowledge_files(draft_kb_dir, overlay_root=draft_overlay_dir)
+            if meta.draft_base_digest is not None:
+                if _compute_stat_digest(draft_stats) == meta.draft_base_digest:
+                    # Zero-edit interrupted turn: clear stale `in_progress` flag to prevent wake loops.
+                    cleared = meta.model_copy(update={"in_progress": False})
+                    write_private_text(
+                        meta_path,
+                        json.dumps(cleared.model_dump(mode="json"), ensure_ascii=False, indent=2)
+                        + "\n",
+                    )
+                    return False
+                return True
+            target_dir = Path(meta.target_dir)
+            paired_overlay = Path(meta.overlay_dir) if meta.overlay_dir else None
+            if target_dir.is_dir():
+                target_stats = stat_knowledge_files(target_dir, overlay_root=paired_overlay)
+                added, modified, removed = _diff_stat_maps(
+                    target_stats,
+                    draft_stats,
+                    compare_inode=False,
+                    include_auto_index=False,
+                )
+                if not (added or modified or removed):
+                    return False
+            return True
         return False
 
     def prepare_draft_workspace_sync(
@@ -1320,17 +1387,26 @@ class KnowledgeWorkflowBase[
                             draft_kb_dir,
                             overlay_root=draft_overlay_dir,
                         )
-                        return draft_kb_dir, draft_overlay_dir, before_stats, draft_stats, True
+                        has_edits = (
+                            meta.draft_base_digest is None
+                            or _compute_stat_digest(draft_stats) != meta.draft_base_digest
+                        )
+                        return draft_kb_dir, draft_overlay_dir, before_stats, draft_stats, has_edits
                     # Warm synced draft from previous published turn: reuse in O(1) without recopying!
-                    warm_meta = meta.model_copy(update={"in_progress": True})
+                    draft_stats = stat_knowledge_files(
+                        draft_kb_dir,
+                        overlay_root=draft_overlay_dir,
+                    )
+                    warm_meta = meta.model_copy(
+                        update={
+                            "draft_base_digest": _compute_stat_digest(draft_stats),
+                            "in_progress": True,
+                        }
+                    )
                     write_private_text(
                         meta_path,
                         json.dumps(warm_meta.model_dump(mode="json"), ensure_ascii=False, indent=2)
                         + "\n",
-                    )
-                    draft_stats = stat_knowledge_files(
-                        draft_kb_dir,
-                        overlay_root=draft_overlay_dir,
                     )
                     return draft_kb_dir, draft_overlay_dir, before_stats, draft_stats, False
 
@@ -1358,17 +1434,18 @@ class KnowledgeWorkflowBase[
         elif (stale_ov := draft_root / DRAFT_OVERLAY_SUBDIR).exists():
             remove_directory_tree(stale_ov, ignore_errors=True)
 
+        draft_stats = stat_knowledge_files(draft_kb_dir, overlay_root=draft_overlay_dir)
         meta = _DraftWorkspaceMeta(
             target_dir=str(target_dir),
             overlay_dir=expected_ov,
             base_digest=base_digest,
+            draft_base_digest=_compute_stat_digest(draft_stats),
             in_progress=True,
         )
         write_private_text(
             meta_path,
             json.dumps(meta.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
         )
-        draft_stats = stat_knowledge_files(draft_kb_dir, overlay_root=draft_overlay_dir)
         return draft_kb_dir, draft_overlay_dir, before_stats, draft_stats, False
 
     def explicitly_mounted_full_general_knowledge(self) -> bool:
@@ -1739,42 +1816,102 @@ class KnowledgeWorkflowBase[
         agent.active_draft_before_stats = draft_before_stats
         agent.active_before_digest = _compute_stat_digest(before_stats)
         agent.active_resumed_draft = resumed_draft
-        agent._conflict_reported_at_ns = None
+        agent._conflict_reported_draft_stats = None
+        agent._conflict_reported_draft_bytes = None
         agent.pending_turn_submission = None
         agent.pending_turn_diff = None
+        turn_submitted = False
         try:
-            ok = await agent.request_submission(
-                outbound_prompt,
-                active_gate,
-                retry_prompt=(
-                    "Your analysis and draft edits are already in context: ensure any link/path "
-                    "issue is resolved in the draft directory and call `submit_knowledge_turn` now."
-                ),
-            )
-            if not ok or agent.pending_turn_submission is None:
+            current_agent = agent
+            while True:
+                try:
+                    ok = await current_agent.request_submission(
+                        outbound_prompt,
+                        active_gate,
+                        retry_prompt=(
+                            "Your analysis and draft edits are already in context: ensure any link/path "
+                            "issue is resolved in the draft directory and call `submit_knowledge_turn` now."
+                        ),
+                    )
+                    break
+                except AgentQuotaExhaustedError as quota_error:
+                    failed_over = await self.failover_exhausted_agent(
+                        quota_error,
+                        required_roles=(type(current_agent),),
+                    )
+                    if self.attached_parent is not None:
+                        await self.attached_parent.agent_scheduler.sync_exhaustion_from(
+                            self.agent_scheduler
+                        )
+                    if not failed_over:
+                        raise
+                    ws_id = getattr(self, "active_workspace_id", "") or str(target_dir)
+                    current_agent = await self.ensure_lead_member(ws_id)
+                    current_agent.active_target_knowledge_dir = target_dir
+                    current_agent.active_paired_overlay_dir = paired_overlay_dir
+                    current_agent.active_draft_knowledge_dir = draft_kb_dir
+                    current_agent.active_draft_overlay_dir = draft_overlay_dir
+                    current_agent.active_before_stats = before_stats
+                    current_agent.active_draft_before_stats = draft_before_stats
+                    current_agent.active_before_digest = _compute_stat_digest(before_stats)
+                    current_agent.active_resumed_draft = resumed_draft
+                    current_agent._conflict_reported_draft_stats = None
+                    current_agent._conflict_reported_draft_bytes = None
+                    current_agent.pending_turn_submission = None
+                    current_agent.pending_turn_diff = None
+                    active_gate = expected_tools or current_agent.curation_tools
+                    outbound_prompt, feedback = await self._build_knowledge_step_prompt(
+                        current_agent,
+                        template_name=template_name,
+                        tool_name="submit_knowledge_turn",
+                        active_step=active_gate.step,
+                        target_dir=target_dir,
+                        draft_dir=draft_kb_dir,
+                        draft_overlay_dir=draft_overlay_dir,
+                        paired_overlay_dir=paired_overlay_dir,
+                        prompt_context={
+                            **prompt_context,
+                            "curation_turn_number": turn_num,
+                            "resumed_draft": resumed_draft,
+                        },
+                        section_title="Active Private Draft & Knowledge Target",
+                        section_lines=dynamic_kb_lines,
+                    )
+            if not ok or current_agent.pending_turn_submission is None:
                 raise AgentStepSubmissionError(
-                    f"{agent.get_full_name()} did not call `submit_knowledge_turn`.",
-                    agent=agent,
+                    f"{current_agent.get_full_name()} did not call `submit_knowledge_turn`.",
+                    agent=current_agent,
                     step=active_gate.step,
                 )
-            submission = agent.pending_turn_submission
-            turn_diff = agent.pending_turn_diff or KnowledgeTurnDiff((), (), (), 0, 0, 0, 0, "")
+            turn_submitted = True
+            submission = current_agent.pending_turn_submission
+            turn_diff = current_agent.pending_turn_diff or KnowledgeTurnDiff(
+                (), (), (), 0, 0, 0, 0, ""
+            )
             await self._consume_feedback_and_bump_turn(feedback, turn_num)
             return KnowledgeTurnOutcome(
                 submission=submission,
                 turn_diff=turn_diff,
                 published=turn_diff.has_changes,
+                active_agent=current_agent,
             )
         finally:
-            agent.active_target_knowledge_dir = None
-            agent.active_paired_overlay_dir = None
-            agent.active_draft_knowledge_dir = None
-            agent.active_draft_overlay_dir = None
-            agent.active_before_stats = None
-            agent.active_draft_before_stats = None
-            agent.active_before_digest = None
-            agent.active_resumed_draft = False
-            agent._conflict_reported_at_ns = None
+            if not turn_submitted:
+                # Clear `in_progress` if the interrupted/failed turn made zero draft edits so
+                # `has_unfinished_draft()` does not trigger an immediate wake spin loop.
+                with suppress(OSError):
+                    await asyncio.to_thread(self.has_unfinished_draft)
+            for target_agent in dict.fromkeys((agent, locals().get("current_agent", agent))):
+                target_agent.active_target_knowledge_dir = None
+                target_agent.active_paired_overlay_dir = None
+                target_agent.active_draft_knowledge_dir = None
+                target_agent.active_draft_overlay_dir = None
+                target_agent.active_before_stats = None
+                target_agent.active_draft_before_stats = None
+                target_agent.active_before_digest = None
+                target_agent.active_resumed_draft = False
+                target_agent._conflict_reported_draft_stats = None
+                target_agent._conflict_reported_draft_bytes = None
 
     def refresh_mounted_knowledge_stores(self) -> None:
         """Refresh session `KnowledgeStore` views and trigger `report.md` / `exploration_map.md` republish."""

@@ -39,9 +39,10 @@ from forersi.agent_runtimes.account_profiles import (
     resolve_profile_config_dir,
     write_active_profile_marker,
 )
+from forersi.agent_runtimes.ephemeral import spawn_headless_tree, write_headless_stdin
 from forersi.config import CanonicalHarness, ReasoningEffort, user_state_dir
 from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
+from forersi.utils.process import terminate_process_tree
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 __all__ = [
@@ -57,9 +58,11 @@ __all__ = [
     "default_harness_model",
     "detect_default_harness",
     "has_fast_local_harness_credentials",
+    "merge_process_environment",
     "normalize_and_validate_harness_model_effort",
     "prompt_login_choice",
     "prompt_secret",
+    "resolve_env_home",
     "role_tool_permission_flags",
     "run_auth_probe",
     "run_interactive_login",
@@ -101,7 +104,7 @@ _PROCESS_PROBE_CACHE_LOCK = threading.Lock()
 _AUTH_PROBE_RESULT_CACHE: OrderedDict[tuple[object, ...], tuple[float, tuple[int, str, str]]] = (
     OrderedDict()
 )
-_IN_FLIGHT_AUTH_PROBES: dict[tuple[int, tuple[object, ...]], _InFlightAuthProbe] = {}
+_IN_FLIGHT_AUTH_PROBES: dict[tuple[int, tuple[object, ...], float], _InFlightAuthProbe] = {}
 
 
 # -------------------------------------------------------------------------
@@ -404,6 +407,39 @@ def clear_auth_probe_cache() -> None:
         _AUTH_PROBE_RESULT_CACHE.clear()
 
 
+def merge_process_environment(environment: Mapping[str, str] | None) -> dict[str, str]:
+    """Merge `environment` over `os.environ` without duplicating Windows case-insensitive keys like `PATH`."""
+    if environment is None:
+        return dict(os.environ)
+    if any(key.upper() == "PATH" for key in environment):
+        return dict(environment)
+    merged = dict(os.environ)
+    if os.name == "nt":
+        existing_upper = {key.upper(): key for key in merged}
+        for key, value in environment.items():
+            prior_key = existing_upper.get(key.upper())
+            if prior_key is not None and prior_key != key:
+                merged.pop(prior_key, None)
+            merged[key] = value
+            existing_upper[key.upper()] = key
+    else:
+        merged.update(environment)
+    return merged
+
+
+def resolve_env_home(base_env: Mapping[str, str | None] | None) -> Path | None:
+    """Extract an explicit home directory override (`USERPROFILE` before `HOME` on Windows)."""
+    if base_env is None:
+        return None
+    if os.name == "nt":
+        raw_home = base_env.get("USERPROFILE") or base_env.get("HOME")
+    else:
+        raw_home = base_env.get("HOME") or base_env.get("USERPROFILE")
+    if raw_home and raw_home.strip():
+        return Path(raw_home.strip()).expanduser()
+    return None
+
+
 async def cached_account_auth_probe(
     harness: str,
     executable: Path,
@@ -415,10 +451,17 @@ async def cached_account_auth_probe(
     exec_mtime_ns = _stat_mtime_ns(resolved_exec)
     if exec_mtime_ns < 0:
         return await probe()
-    watched_mtimes = {
-        str(path.expanduser()): _stat_mtime_ns(path.expanduser()) for path in watched_paths
-    }
-    cache_key = f"{harness}:{resolved_exec}"
+    canonical_watched: list[str] = []
+    watched_mtimes: dict[str, int] = {}
+    for path in watched_paths:
+        expanded = path.expanduser()
+        with suppress(OSError):
+            expanded = expanded.resolve()
+        key_str = str(expanded)
+        canonical_watched.append(os.path.normcase(key_str))
+        watched_mtimes[key_str] = _stat_mtime_ns(expanded)
+    watched_digest = sha256("\0".join(sorted(canonical_watched)).encode("utf-8")).hexdigest()[:16]
+    cache_key = f"{harness}:{resolved_exec}:{watched_digest}"
     now = time.time()
 
     cache_file = user_state_dir() / AUTH_PROBE_CACHE_FILENAME
@@ -463,11 +506,7 @@ async def run_auth_probe(
     results for `_PROCESS_PROBE_TTL_SECONDS` (cleared on sign-in or profile changes) so startup
     never re-spawns identical CLI status probes back-to-back.
     """
-    merged_environment = (
-        dict(os.environ)
-        if environment is None
-        else (dict(environment) if "PATH" in environment else {**os.environ, **environment})
-    )
+    merged_environment = merge_process_environment(environment)
     if not use_cache or not command:
         return await _execute_auth_probe_subprocess(
             command,
@@ -492,31 +531,34 @@ async def run_auth_probe(
         if cached is not None:
             _AUTH_PROBE_RESULT_CACHE.pop(cache_key, None)
 
-    loop_key = (id(asyncio.get_running_loop()), cache_key)
-    in_flight = _IN_FLIGHT_AUTH_PROBES.get(loop_key)
-    if in_flight is None:
-        task = asyncio.create_task(
-            _execute_auth_probe_subprocess(
-                command,
-                environment=None if environment is None else merged_environment,
-                timeout_seconds=timeout_seconds,
+        loop_key = (id(asyncio.get_running_loop()), cache_key, round(float(timeout_seconds), 3))
+        in_flight = _IN_FLIGHT_AUTH_PROBES.get(loop_key)
+        if in_flight is None:
+            task = asyncio.create_task(
+                _execute_auth_probe_subprocess(
+                    command,
+                    environment=None if environment is None else merged_environment,
+                    timeout_seconds=timeout_seconds,
+                )
             )
-        )
-        in_flight = _InFlightAuthProbe(task=task)
-        _IN_FLIGHT_AUTH_PROBES[loop_key] = in_flight
+            in_flight = _InFlightAuthProbe(task=task)
+            _IN_FLIGHT_AUTH_PROBES[loop_key] = in_flight
+        in_flight.waiters += 1
 
-    in_flight.waiters += 1
     try:
         result = await asyncio.shield(in_flight.task)
     finally:
-        in_flight.waiters -= 1
-        if in_flight.waiters == 0:
-            if _IN_FLIGHT_AUTH_PROBES.get(loop_key) is in_flight:
-                _IN_FLIGHT_AUTH_PROBES.pop(loop_key, None)
-            if not in_flight.task.done():
-                in_flight.task.cancel()
-                with suppress(BaseException):
-                    await in_flight.task
+        should_cancel_task = False
+        with _PROCESS_PROBE_CACHE_LOCK:
+            in_flight.waiters -= 1
+            if in_flight.waiters == 0:
+                if _IN_FLIGHT_AUTH_PROBES.get(loop_key) is in_flight:
+                    _IN_FLIGHT_AUTH_PROBES.pop(loop_key, None)
+                should_cancel_task = not in_flight.task.done()
+        if should_cancel_task:
+            in_flight.task.cancel()
+            with suppress(BaseException):
+                await in_flight.task
 
     if result[0] == 0 or (
         "--offline" in command
@@ -538,11 +580,7 @@ async def run_interactive_login(
     stdin_text: str | None = None,
 ) -> int:
     """Run a backend's native login or trust command attached to the operator's terminal."""
-    merged_environment = (
-        None
-        if environment is None
-        else (dict(environment) if "PATH" in environment else {**os.environ, **environment})
-    )
+    merged_environment = None if environment is None else merge_process_environment(environment)
     process = await asyncio.create_subprocess_exec(
         *command,
         env=merged_environment,
@@ -550,10 +588,7 @@ async def run_interactive_login(
     )
     try:
         if stdin_text is not None:
-            assert process.stdin is not None
-            process.stdin.write(stdin_text.encode("utf-8"))
-            await process.stdin.drain()
-            process.stdin.close()
+            await write_headless_stdin(process, stdin_text)
         return await process.wait()
     except BaseException:
         if process.returncode is None:
@@ -672,19 +707,16 @@ async def run_isolated_or_default_sign_in(
 
 def _is_agy_api_key_mode(session_directory: Path | None = None) -> bool:
     """Return whether Antigravity is running in `GEMINI_API_KEY` mode for `session_directory`."""
-    if os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true":
+    from forersi.agent_runtimes.account_profiles import is_agy_adc_auth_enabled
+
+    if is_agy_adc_auth_enabled():
         return False
     return describe_session_auth("antigravity", session_directory).mode == "api_key"
 
 
 def _resolve_env_home(base_env: Mapping[str, str] | None) -> Path | None:
     """Extract an explicit home directory override from `base_env`, if present."""
-    if base_env is None:
-        return None
-    raw_home = (base_env.get("USERPROFILE") if os.name == "nt" else None) or base_env.get("HOME")
-    if raw_home and raw_home.strip():
-        return Path(raw_home.strip()).expanduser()
-    return None
+    return resolve_env_home(base_env)
 
 
 def _read_configured_cli_model(normalized_harness: str) -> str | None:
@@ -744,22 +776,25 @@ async def _execute_auth_probe_subprocess(
     environment: Mapping[str, str] | None,
     timeout_seconds: float,
 ) -> tuple[int, str, str]:
-    """Spawn one non-interactive probe subprocess with bounded wait and guaranteed reaping."""
-    process = await asyncio.create_subprocess_exec(
-        *command,
+    """Spawn one non-interactive probe subprocess with PGID/Job isolation and guaranteed reaping."""
+    process, job = await spawn_headless_tree(
+        command,
+        cwd=Path.cwd(),
         env=None if environment is None else dict(environment),
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
+        stdin_mode=asyncio.subprocess.DEVNULL,
+        stdout_mode=asyncio.subprocess.PIPE,
+        stderr_mode=asyncio.subprocess.PIPE,
     )
     try:
         async with asyncio.timeout(timeout_seconds):
             stdout, stderr = await process.communicate()
     except BaseException:
-        if process.returncode is None:
-            await terminate_process_tree(process, timeout=1.0)
+        await terminate_process_tree(process, timeout=1.0, job=job)
         raise
+    finally:
+        if job is not None:
+            with suppress(OSError):
+                job.close()
     assert process.returncode is not None
     return (
         process.returncode,

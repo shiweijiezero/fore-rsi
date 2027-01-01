@@ -48,7 +48,8 @@ _REFERENCE_ARTIFACT_CANDIDATES: tuple[str, ...] = (
     "report.md",
     "knowledge/index.md",
     "watchdog",
-    "subworkflows/watchdog/watchdog",
+    "subworkflows/sidecar-watchdog/watchdog",
+    "subworkflows/sidecar-checker/runtime/workflow/review_history",
     "runtime/harnesses",
     "runtime/workflow/heritage",
 )

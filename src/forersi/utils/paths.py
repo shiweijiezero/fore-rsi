@@ -5,6 +5,7 @@
 
 import errno
 import json
+import math
 import os
 import secrets
 import shutil
@@ -43,6 +44,7 @@ __all__ = [
     "unlink_link_or_junction",
     "unlock_file",
     "write_private_bytes",
+    "write_private_json",
     "write_private_text",
 ]
 
@@ -175,7 +177,41 @@ def write_private_text(
                 temporary_path.unlink(missing_ok=True)
 
 
-def write_private_bytes(path: Path, data: bytes, *, dir_mode: int = 0o700) -> None:
+def _sanitize_json_non_finite(value: object) -> object:
+    """Recursively replace non-finite `NaN`/`Inf` floats with `None` for strict RFC 8259 JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json_non_finite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_non_finite(v) for v in value]
+    if isinstance(value, tuple):
+        return [_sanitize_json_non_finite(v) for v in value]
+    return value
+
+
+def write_private_json(
+    path: Path,
+    payload: object,
+    *,
+    indent: int | None = 2,
+    ensure_ascii: bool = False,
+    sanitize_non_finite: bool = True,
+    dir_mode: int = 0o700,
+) -> None:
+    """Atomically write strict RFC 8259 JSON (`allow_nan=False`) to `path`."""
+    safe_payload = _sanitize_json_non_finite(payload) if sanitize_non_finite else payload
+    text = json.dumps(safe_payload, indent=indent, ensure_ascii=ensure_ascii, allow_nan=False)
+    write_private_text(path, f"{text}\n", dir_mode=dir_mode)
+
+
+def write_private_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    mode: int | None = None,
+    dir_mode: int = 0o700,
+) -> None:
     """Atomically write raw `data` bytes to `path` inside a `dir_mode` parent directory."""
     path.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
     temporary_path: Path | None = None
@@ -183,6 +219,8 @@ def write_private_bytes(path: Path, data: bytes, *, dir_mode: int = 0o700) -> No
         with NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as temporary:
             temporary_path = Path(temporary.name)
             temporary.write(data)
+        if os.name != "nt" and mode is not None:
+            temporary_path.chmod(mode)
         replace_path(temporary_path, path)
     finally:
         if temporary_path is not None:
@@ -375,9 +413,6 @@ def link_or_copy_shared_file(link_path: Path, source_file: Path) -> None:
     link_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp_link: Path | None = None
     try:
-        if not link_path.exists() and not link_path.is_symlink():
-            link_path.symlink_to(resolved_source)
-            return
         temp_link = link_path.parent / f".{link_path.name}.{secrets.token_hex(6)}.tmp"
         temp_link.symlink_to(resolved_source)
         replace_path(temp_link, link_path)
@@ -560,14 +595,17 @@ def merge_and_link_shared_subdir(profile_subdir: Path, canonical_dir: Path) -> N
 def _sync_staged_file(source_file: Path, destination_file: Path) -> None:
     """Atomically mirror raw bytes from `source_file` to `destination_file` and sync POSIX `+x`."""
     payload = source_file.read_bytes()
-    if not destination_file.is_file() or destination_file.read_bytes() != payload:
-        write_private_bytes(destination_file, payload)
+    desired_mode: int | None = None
     if os.name != "nt":
         source_executable = bool(stat.S_IMODE(source_file.stat().st_mode) & 0o111)
+        desired_mode = 0o700 if source_executable else 0o600
+    if not destination_file.is_file() or destination_file.read_bytes() != payload:
+        write_private_bytes(destination_file, payload, mode=desired_mode)
+    elif desired_mode is not None:
         dest_mode = stat.S_IMODE(destination_file.stat().st_mode)
-        desired_mode = (dest_mode | stat.S_IXUSR) if source_executable else (dest_mode & ~0o111)
-        if desired_mode != dest_mode:
-            destination_file.chmod(desired_mode)
+        target_mode = (dest_mode | stat.S_IXUSR) if (desired_mode & 0o111) else (dest_mode & ~0o111)
+        if target_mode != dest_mode:
+            destination_file.chmod(target_mode)
 
 
 def stage_runtime_asset(source: Path, namespace: str) -> Path:
@@ -737,6 +775,33 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
                 except OSError as retry_exc:
                     current = retry_exc
                     continue
+            if (
+                os.name != "nt"
+                and isinstance(current, OSError)
+                and current.errno in (errno.EBUSY, errno.ENOTEMPTY)
+            ):
+                base_name = os.path.basename(failed_path)
+                is_nfs_silly_rename = base_name.startswith(".nfs")
+                if not is_nfs_silly_rename and os.path.isdir(failed_path):
+                    with suppress(OSError):
+                        entries = os.listdir(failed_path)
+                        is_nfs_silly_rename = bool(entries) and all(
+                            entry.startswith(".nfs") for entry in entries
+                        )
+                if is_nfs_silly_rename:
+                    delay = next(sharing_delays, None)
+                    if delay is not None:
+                        time.sleep(delay)
+                        try:
+                            func(failed_path)
+                            return
+                        except FileNotFoundError:
+                            return
+                        except OSError as retry_exc:
+                            current = retry_exc
+                            continue
+                    # Transient NFS silly-rename file held open by a peer process; tolerate cleanly.
+                    return
             break
         if ignore_errors:
             return

@@ -17,7 +17,7 @@ from typing import ClassVar, Literal, cast
 from forersi.agent_runtimes.usage.summary import SessionUsageSummary, TokenUsage
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.sessions.host import HOST_STARTUP_TIMEOUT_SECONDS
+from forersi.sessions.host import HOST_STARTUP_TIMEOUT_SECONDS, spawn_detached_session_resume
 from forersi.sessions.location import read_session_workflow_record
 from forersi.sessions.manager import stop_session
 from forersi.utils.paths import (
@@ -35,11 +35,6 @@ from forersi.workflow_runtimes.coordinator_agent import (
 from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
 from forersi.workflow_runtimes.exploration_pool.task import Task
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
-from forersi.workflow_runtimes.handoffs.briefing import KickDirective, Turn1Briefing
-from forersi.workflow_runtimes.handoffs.quota_recovery import (
-    spawn_detached_session_resume,
-    stop_detached_recovery_helpers,
-)
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     UPSTREAM_ISSUES_FILENAME,
     resolve_session_brief_path,
@@ -50,6 +45,7 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
 )
 from forersi.workflow_runtimes.loader import (
     canonicalize_workflow_spec,
+    detect_active_session_workflow_spec,
     discover_builtin_workflows,
     load_workflow_class,
 )
@@ -278,7 +274,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             session_directory, reason=reason, retire=retire
         )
         for inner_dir in cls._managed_inner_dirs(session_directory):
-            stop_detached_recovery_helpers(inner_dir)
             rec = WorkflowRunner.read_workflow_session(inner_dir)
             state = str(rec.get("state") or "").strip().lower() if rec else ""
             if not rec or state == WorkflowState.COMPLETED.value:
@@ -296,7 +291,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         await super().finalize_paused_session_stop(session_directory, reason)
         for inner_dir in cls._managed_inner_dirs(session_directory):
             with suppress(OSError, ValueError, RuntimeError):
-                stop_detached_recovery_helpers(inner_dir)
                 rec = WorkflowRunner.read_workflow_session(inner_dir)
                 state = str(rec.get("state") or "").strip().lower() if rec else ""
                 if not rec or state == WorkflowState.COMPLETED.value:
@@ -342,6 +336,30 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             "task-inference"
             if re.search(r"\btask-inference\b", task_text)
             else WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
+        )
+
+    def resolve_live_coupled_inner_workflow_spec(self) -> str:
+        """Resolve the coupled inner Task-layer workflow spec using live outer task text and references."""
+        text_parts: list[str] = []
+        if (rev := self.task.current_task) is not None:
+            if goal := (rev.task_submission.goal or "").strip():
+                text_parts.append(goal)
+            for comment in rev.task_submission.task_comments:
+                if cleaned := str(comment or "").strip():
+                    text_parts.append(cleaned)
+        if self.config.task is not None and self.config.task.is_file():
+            with suppress(OSError, UnicodeDecodeError):
+                text_parts.append(self.config.task.read_text(encoding="utf-8", errors="replace"))
+        ref_specs: list[str] = []
+        for ref_dir in self.reference_session_directories():
+            if spec := detect_active_session_workflow_spec(ref_dir):
+                ref_specs.append(spec)
+        return (
+            self.resolve_coupled_inner_workflow_spec(
+                task_text="\n".join(text_parts),
+                reference_workflow_specs=tuple(ref_specs),
+            )
+            or WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
         )
 
     @classmethod
@@ -575,7 +593,9 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 self.session_directory,
                 resolved,
                 fallback_specs=self.config.account_profiles,
+                fallback_pool_specs=self.config.account_pools,
                 default_harness=self.config.harness_or_default,
+                account_concurrency_cap=None,
             )
             self.sync_outer_operator_intent_to_inner(resolved)
 
@@ -622,7 +642,13 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 else self.list_existing_managed_inner_directories()
             ):
                 inner_intent = operator_intent_file_path(target)
-                if not target.is_dir() or inner_intent.is_file():
+                if not target.is_dir():
+                    continue
+                existing_text = ""
+                if inner_intent.is_file():
+                    with suppress(OSError):
+                        existing_text = inner_intent.read_text(encoding="utf-8").strip()
+                if existing_text == outer_text:
                     continue
                 inner_intent.parent.mkdir(
                     mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
@@ -711,7 +737,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         clear_request_on_timeout=False,
                     )
                 else:
-                    stop_detached_recovery_helpers(inner_dir)
                     if state == WorkflowState.RUNNING.value or bool(rec.get("standby_live")):
                         await stop_session(inner_dir.name, inner_dir.parent, honor_binding=False)
                     if state not in (WorkflowState.RUNNING.value, WorkflowState.COMPLETED.value):
@@ -719,38 +744,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                             inner_dir,
                             reason=f"Outer RSI session {self.session_directory.name!r} concluded",
                         )
-
-    async def execute_watchdog_kick(
-        self,
-        target_member: str,
-        *,
-        briefing: Turn1Briefing,
-        reason: str,
-        requires_restudy: bool,
-        preserve_node: bool = False,
-        sender: str,
-    ) -> bool:
-        """Reset outer `Supervisor` cleanly when unified `Watchdog` flags drift or over-meddling."""
-        _ = requires_restudy, preserve_node
-        group, member, saved_short = self._resolve_lead_watchdog_kick_target(target_member)
-        if member is None:
-            if saved_short is None:
-                return False
-            self.checkpoint.pending_feedback = f"Watchdog requested a clean reset: {reason}"
-            self.checkpoint.pending_wake_reasons.append("watchdog_kick_respawn")
-            await self._retire_unspawned_lead_watchdog_kick(
-                group, saved_short, briefing=briefing, reason=reason
-            )
-            return True
-        if await member.kick_and_respawn(
-            KickDirective(reason=reason, sender=sender, briefing=briefing)
-        ):
-            self.checkpoint.pending_feedback = f"Watchdog requested a clean reset: {reason}"
-            self.checkpoint.pending_wake_reasons.append("watchdog_kick_respawn")
-            self.save_checkpoint()
-            self.operator_interrupt.set()
-            return True
-        return False
 
     async def execute_watchdog_pool_repair(
         self,

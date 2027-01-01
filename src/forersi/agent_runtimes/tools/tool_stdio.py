@@ -18,6 +18,28 @@ LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400.0
 _INITIALIZE_RETRY_SECONDS = 8.0
 _ROTATION_RETRY_SECONDS = 3.0
 _RETRYABLE_HTTP_STATUSES = frozenset({404, 502, 503, 504})
+_IDEMPOTENT_RPC_METHODS = frozenset(
+    {
+        "initialize",
+        "ping",
+        "tools/list",
+        "prompts/list",
+        "resources/list",
+        "resources/templates/list",
+    }
+)
+
+
+class _AddressReadError(OSError):
+    """Transient failure reading or parsing `.mcp-url` before sending any HTTP bytes."""
+
+
+class _PreSendConnectError(OSError):
+    """TCP connect failure before any request bytes were written to the loopback server."""
+
+
+class _PostSendTransportError(HTTPException):
+    """Socket/HTTP failure after request bytes were sent on the wire (unsafe to retry on mutations)."""
 
 
 class _HttpStatusError(HTTPException):
@@ -45,11 +67,22 @@ class LoopbackHttpKeepAlive:
         self.connection: HTTPConnection | None = None
         self.timeout = timeout
 
-    def post(self, address_file: Path, message: bytes, version: str | None) -> bytes:
-        """POST `message` over a pooled keep-alive socket, reconnecting once if idle-closed."""
-        address = urlsplit(address_file.read_text(encoding="utf-8").strip())
+    def post(
+        self,
+        address_file: Path,
+        message: bytes,
+        version: str | None,
+        *,
+        idempotent: bool = True,
+    ) -> bytes:
+        """POST `message` over a pooled keep-alive socket, never retrying non-idempotent post-send errors."""
+        try:
+            raw_address = address_file.read_text(encoding="utf-8").strip()
+        except (FileNotFoundError, PermissionError) as error:
+            raise _AddressReadError(str(error)) from error
+        address = urlsplit(raw_address)
         if address.scheme != "http" or address.hostname != "127.0.0.1" or address.port is None:
-            raise ValueError("ForeRSI tools require a local workflow address.")
+            raise _AddressReadError("ForeRSI tools require a local workflow address.")
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -58,16 +91,31 @@ class LoopbackHttpKeepAlive:
         if version:
             headers["MCP-Protocol-Version"] = version
 
-        for _ in range(2):
+        if not idempotent:
+            # Never send a non-idempotent mutation (`tools/call`) on a pooled socket that may have
+            # been half-closed by Uvicorn's 5s idle keep-alive timeout; opening a fresh loopback
+            # socket keeps pre-send connect failures retryable (`_PreSendConnectError`) while
+            # post-send mutation errors remain strictly non-retryable (`_PostSendTransportError`).
+            self.close()
+        max_attempts = 2 if idempotent else 1
+        for attempt in range(max_attempts):
             conn, reused = self.ensure_connection(address.port)
+            if not reused and conn.sock is None:
+                try:
+                    conn.connect()
+                except OSError as error:
+                    self.close()
+                    raise _PreSendConnectError(str(error)) from error
             try:
                 conn.request("POST", address.path, message, headers)
                 response = conn.getresponse()
                 body = response.read()
-            except (OSError, HTTPException):
+            except (OSError, HTTPException) as error:
                 self.close()
-                if reused:
+                if reused and idempotent and attempt + 1 < max_attempts:
                     continue
+                if not idempotent:
+                    raise _PostSendTransportError(str(error)) from error
                 raise
             if response.will_close:
                 self.close()
@@ -106,10 +154,28 @@ def _write_json_line(payload: dict[str, object]) -> bool:
     return True
 
 
-def _is_retryable_relay_error(error: Exception) -> bool:
-    """Return whether `error` is a transient `.mcp-url` rotation or startup connectivity error."""
+def _is_idempotent_rpc_message(message: dict[str, object]) -> bool:
+    """Return `True` for notifications or read-only/handshake RPC methods safe to retry post-send."""
+    if "id" not in message:
+        return True
+    method = message.get("method")
+    return isinstance(method, str) and (
+        method in _IDEMPOTENT_RPC_METHODS or method.startswith("notifications/")
+    )
+
+
+def _is_retryable_relay_error(error: Exception, *, idempotent: bool) -> bool:
+    """Return whether `error` is safe to retry (always blocking post-send retries on mutations)."""
+    if isinstance(error, (_AddressReadError, _PreSendConnectError)):
+        return True
+    if isinstance(error, _PostSendTransportError):
+        return False
     if isinstance(error, _HttpStatusError):
-        return error.status in _RETRYABLE_HTTP_STATUSES
+        return error.status in _RETRYABLE_HTTP_STATUSES and (
+            idempotent or error.status in {404, 502, 503}
+        )
+    if not idempotent:
+        return False
     return isinstance(error, (FileNotFoundError, ConnectionError, BadStatusLine))
 
 
@@ -165,6 +231,7 @@ def relay_mcp_messages(address_file: Path) -> None:
                 continue
             message = parsed
             is_initialize = message.get("method") == "initialize"
+            is_idempotent = _is_idempotent_rpc_message(message)
             retry_deadline = monotonic() + (
                 _INITIALIZE_RETRY_SECONDS if is_initialize else _ROTATION_RETRY_SECONDS
             )
@@ -172,7 +239,12 @@ def relay_mcp_messages(address_file: Path) -> None:
             last_error: Exception | None = None
             while True:
                 try:
-                    raw = transport.post(address_file, line, protocol_version)
+                    raw = transport.post(
+                        address_file,
+                        line,
+                        protocol_version,
+                        idempotent=is_idempotent,
+                    )
                     if raw:
                         decoded = json.loads(raw)
                         if not isinstance(decoded, dict):
@@ -192,7 +264,10 @@ def relay_mcp_messages(address_file: Path) -> None:
                     break
                 except (OSError, HTTPException, ValueError) as error:
                     last_error = error
-                    if _is_retryable_relay_error(error) and monotonic() < retry_deadline:
+                    if (
+                        _is_retryable_relay_error(error, idempotent=is_idempotent)
+                        and monotonic() < retry_deadline
+                    ):
                         sleep(0.1)
                         continue
                     break

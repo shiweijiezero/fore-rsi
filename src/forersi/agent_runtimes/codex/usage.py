@@ -496,8 +496,15 @@ def apply_codex_record(ledger: IncrementalFileLedger, parsed: dict[str, object])
     )
     total_usage = info.get("total_token_usage")
     if not isinstance(total_usage, dict):
-        if last_prompt_tokens > 0:
-            ledger.prompt_tracker.record_call(ledger.line_index, last_prompt_tokens)
+        if (
+            last_prompt_tokens > 0
+            and not ledger.prompt_tracker.explicit_compaction_pending
+            and ledger.prompt_tracker.active_call_id is not None
+        ):
+            ledger.prompt_tracker.record_call(
+                ledger.prompt_tracker.active_call_id,
+                last_prompt_tokens,
+            )
         return
 
     current_counts = (
@@ -512,23 +519,29 @@ def apply_codex_record(ledger: IncrementalFileLedger, parsed: dict[str, object])
         ledger.prev_counts = current_counts
         return
     ledger.seen_events.add(signature)
-    if current_counts[4] < ledger.prev_counts[4] and isinstance(last_usage, dict):
-        delta_input_raw = int_field(last_usage, "input_tokens")
-        delta_cache_read = int_field(last_usage, "cached_input_tokens")
-        delta_cache_write = int_field(last_usage, "cache_write_input_tokens")
-        delta_output = int_field(last_usage, "output_tokens")
+    if current_counts[4] < ledger.prev_counts[4]:
+        if isinstance(last_usage, dict):
+            delta_input_raw = int_field(last_usage, "input_tokens")
+            delta_cache_read = int_field(last_usage, "cached_input_tokens")
+            delta_cache_write = int_field(last_usage, "cache_write_input_tokens")
+            delta_output = int_field(last_usage, "output_tokens")
+        else:
+            delta_input_raw = current_counts[0]
+            delta_cache_read = current_counts[1]
+            delta_cache_write = current_counts[2]
+            delta_output = current_counts[3]
     elif current_counts[4] > ledger.prev_counts[4]:
         delta_input_raw = max(0, current_counts[0] - ledger.prev_counts[0])
         delta_cache_read = max(0, current_counts[1] - ledger.prev_counts[1])
         delta_cache_write = max(0, current_counts[2] - ledger.prev_counts[2])
         delta_output = max(0, current_counts[3] - ledger.prev_counts[3])
     else:
-        if last_prompt_tokens > 0:
-            active_id = ledger.prompt_tracker.active_call_id
-            ledger.prompt_tracker.record_call(
-                active_id if active_id is not None else ledger.line_index,
-                last_prompt_tokens,
-            )
+        if (
+            last_prompt_tokens > 0
+            and not ledger.prompt_tracker.explicit_compaction_pending
+            and (active_id := ledger.prompt_tracker.active_call_id) is not None
+        ):
+            ledger.prompt_tracker.record_call(active_id, last_prompt_tokens)
         return
     ledger.prev_counts = current_counts
     call_prompt_tokens = last_prompt_tokens if last_prompt_tokens > 0 else delta_input_raw

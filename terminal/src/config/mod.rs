@@ -38,10 +38,11 @@ pub use self::{
     window_title::{WindowTitlePart, WindowTitleTemplate, WindowTitleToken},
 };
 
+#[cfg(test)]
+pub(crate) use self::io::upsert_top_level_bool;
 pub(crate) use self::keybinds::parse_key_combo;
-pub(crate) use self::write::{update_file_at, write_edit, ConfigEdit};
+pub(crate) use self::write::{write_edit, ConfigEdit};
 pub(crate) use self::{
-    io::upsert_top_level_bool,
     tab_bar::{
         parse_tab_bar_datetime_format, tab_bar_right_diagnostics,
         MAX_TAB_BAR_COMMAND_INTERVAL_SECONDS, MAX_TAB_BAR_COMMAND_TIMEOUT_SECONDS,
@@ -90,11 +91,34 @@ pub(crate) fn test_config_env_lock() -> &'static std::sync::Mutex<()> {
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
-impl Config {
-    pub fn should_show_onboarding(&self) -> bool {
-        self.onboarding.unwrap_or(true)
-    }
+#[cfg(test)]
+pub(crate) struct TestEnvLock {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    #[cfg(windows)]
+    appdata: Option<std::ffi::OsString>,
+}
 
+#[cfg(all(test, windows))]
+impl Drop for TestEnvLock {
+    fn drop(&mut self) {
+        if let Some(appdata) = &self.appdata {
+            std::env::set_var("APPDATA", appdata);
+        } else {
+            std::env::remove_var("APPDATA");
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_env_lock() -> TestEnvLock {
+    TestEnvLock {
+        _guard: test_config_env_lock().lock().unwrap(),
+        #[cfg(windows)]
+        appdata: std::env::var_os("APPDATA"),
+    }
+}
+
+impl Config {
     pub fn kitty_graphics_enabled(&self) -> bool {
         self.terminal
             .kitty_graphics

@@ -10,9 +10,9 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from contextlib import suppress
-from typing import Protocol
+from typing import Any, Protocol
 
 import psutil
 
@@ -23,6 +23,7 @@ __all__ = [
     "iter_stream_lines",
     "process_create_time",
     "read_stream_line",
+    "shield_async_cleanup",
     "terminate_local_pid_tree_sync",
     "terminate_process_tree",
 ]
@@ -233,6 +234,28 @@ def terminate_local_pid_tree_sync(
     return not is_pid_alive(pid)
 
 
+async def shield_async_cleanup[T](coro: Coroutine[Any, Any, T]) -> T:
+    """Await `coro` to completion under native `asyncio.Task.cancel()`, re-raising once finished.
+
+    Unlike `anyio.CancelScope(shield=True)` (which is a no-op against native Python 3.13
+    `asyncio.Task.cancel()`), this wraps `coro` in an inner task and loops on `asyncio.shield`
+    until the cleanup task finishes, then re-raises `asyncio.CancelledError` if the caller was
+    cancelled while waiting.
+    """
+    cleanup_task: asyncio.Task[T] = asyncio.create_task(coro)
+    cancelled = False
+    while not cleanup_task.done():
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            cancelled = True
+    try:
+        return cleanup_task.result()
+    finally:
+        if cancelled:
+            raise asyncio.CancelledError
+
+
 async def _reap_process_shielded(
     process: asyncio.subprocess.Process,
     *,
@@ -327,48 +350,41 @@ async def terminate_process_tree(
                 async with asyncio.timeout(timeout):
                     await process.wait()
     finally:
-        snapshot_descendants()
-        if job is not None:
-            with suppress(OSError):
-                job.close()
-        cleanup_cancelled = False
-        if sys.platform == "win32":
-            if process.returncode is None or seen_children:
-                try:
-                    await _run_windows_taskkill_tree(pid, timeout=2.0)
-                except asyncio.CancelledError:
-                    cleanup_cancelled = True
-        else:
-            if is_pgrp_leader:
-                with suppress(ProcessLookupError, PermissionError, OSError):
-                    os.killpg(pid, signal.SIGKILL)
-            _signal_posix_groups([pid, *seen_children], signal.SIGKILL, host_pgid=host_pgid)
 
-        for child in seen_children.values():
-            with suppress(psutil.Error, OSError):
-                child.kill()
-        if process.returncode is None:
-            with suppress(ProcessLookupError, OSError):
-                process.kill()
-        try:
-            await _reap_process_shielded(process, timeout=5.0)
-        except asyncio.CancelledError:
-            cleanup_cancelled = True
-        if seen_children:
-            if not cleanup_cancelled:
+        async def _finish_kill_and_reap() -> None:
+            snapshot_descendants()
+            if job is not None:
+                with suppress(OSError):
+                    job.close()
+            if sys.platform == "win32":
+                if process.returncode is None or seen_children:
+                    with suppress(OSError, TimeoutError):
+                        await _run_windows_taskkill_tree(pid, timeout=2.0)
+            else:
+                if is_pgrp_leader:
+                    with suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(pid, signal.SIGKILL)
+                _signal_posix_groups([pid, *seen_children], signal.SIGKILL, host_pgid=host_pgid)
+
+            for child in seen_children.values():
                 with suppress(psutil.Error, OSError):
-                    try:
-                        await asyncio.to_thread(
-                            psutil.wait_procs,
-                            list(seen_children.values()),
-                            timeout=1.0,
-                        )
-                    except asyncio.CancelledError:
-                        cleanup_cancelled = True
-            for cid, child_proc in seen_children.items():
-                _reap_direct_posix_child(cid, proc=child_proc)
-        if cleanup_cancelled:
-            raise asyncio.CancelledError
+                    child.kill()
+            if process.returncode is None:
+                with suppress(ProcessLookupError, OSError):
+                    process.kill()
+            with suppress(OSError, TimeoutError):
+                await _reap_process_shielded(process, timeout=5.0)
+            if seen_children:
+                with suppress(psutil.Error, OSError):
+                    await asyncio.to_thread(
+                        psutil.wait_procs,
+                        list(seen_children.values()),
+                        timeout=1.0,
+                    )
+                for cid, child_proc in seen_children.items():
+                    _reap_direct_posix_child(cid, proc=child_proc)
+
+        await shield_async_cleanup(_finish_kill_and_reap())
 
 
 def process_create_time(process: psutil.Process) -> float:
@@ -480,6 +496,10 @@ async def iter_stream_lines(
             break
         buffer.extend(chunk)
         while (newline_index := buffer.find(b"\n")) != -1:
+            if max_line_bytes is not None and newline_index > max_line_bytes:
+                raise RuntimeError(
+                    f"Stream line exceeded {max_line_bytes} bytes before newline terminator."
+                )
             line = bytes(buffer[:newline_index])
             del buffer[: newline_index + 1]
             yield line
@@ -488,4 +508,6 @@ async def iter_stream_lines(
                 f"Stream line exceeded {max_line_bytes} bytes without newline terminator."
             )
     if buffer:
+        if max_line_bytes is not None and len(buffer) > max_line_bytes:
+            raise RuntimeError(f"Stream line exceeded {max_line_bytes} bytes before stream EOF.")
         yield bytes(buffer)

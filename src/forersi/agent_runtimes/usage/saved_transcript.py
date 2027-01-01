@@ -44,15 +44,13 @@ from forersi.agent_runtimes.usage.store import (
     workgroup_rank,
 )
 from forersi.agent_runtimes.usage.transcript_heritage import (
-    FORERSI_INJECTED_END,
-    FORERSI_INJECTED_START,
     TranscriptTurnRecord,
     inspect_transcript_principle_reads,
     is_synthetic_api_error_record,
     parse_transcript_turn_records,
     resolve_logical_seat_identity,
     strip_codex_synthetic_user_boilerplate,
-    strip_injected_prompt_wrappers,
+    strip_harness_user_boilerplate,
 )
 from forersi.agent_runtimes.usage.turn_attribution import (
     TurnAttributionIndex,
@@ -127,6 +125,7 @@ _SEGMENT_CACHE_LOCK = threading.Lock()
 _SEGMENT_CACHE: OrderedDict[tuple[object, ...], tuple[int, str]] = OrderedDict()
 _SEGMENT_CACHE_BYTES = 0
 TRANSIENT_CONTINUATION_PREFIXES: tuple[str, ...] = (
+    "Your previous turn was interrupted mid-flight by a transient API fault",
     "Your previous turn was interrupted by a transient API or connection error.",
     "The previous turn was interrupted by a transient API or connection error.",
 )
@@ -1496,12 +1495,10 @@ def _pick_user_turn_headline(lines: Sequence[str]) -> str:
     non_empty = [ln.strip() for ln in lines if ln.strip()]
     if not non_empty:
         return ""
-    stripped_body = strip_injected_prompt_wrappers("\n".join(lines))
+    stripped_body = strip_harness_user_boilerplate("\n".join(lines))
     candidate_lines = [ln.strip() for ln in stripped_body.splitlines() if ln.strip()]
     if not candidate_lines:
-        candidate_lines = [
-            ln for ln in non_empty if ln not in (FORERSI_INJECTED_START, FORERSI_INJECTED_END)
-        ]
+        candidate_lines = non_empty
     for stripped in candidate_lines:
         if stripped.startswith(("Read only the primary files", "Read only the task declaration")):
             continue
@@ -1899,9 +1896,23 @@ def coalesce_streaming_message_entries(
                         merged_entry["content"] = prev_text
                     if "response" in prev_entry:
                         merged_entry["response"] = prev_text
+                prev_thinking = str(prev_entry.get("thinking") or "")
+                new_thinking = str(entry.get("thinking") or "")
+                if prev_thinking and (
+                    not new_thinking
+                    or (
+                        len(prev_thinking) > len(new_thinking)
+                        and prev_thinking.startswith(new_thinking)
+                    )
+                ):
+                    merged_entry["thinking"] = prev_thinking
                 prev_calls = prev_entry.get("tool_calls")
                 new_calls = entry.get("tool_calls")
-                if isinstance(prev_calls, list) and not isinstance(new_calls, list):
+                if (
+                    isinstance(prev_calls, list)
+                    and prev_calls
+                    and not (isinstance(new_calls, list) and new_calls)
+                ):
                     merged_entry["tool_calls"] = prev_calls
                 result[existing_idx] = merged_entry
             continue
@@ -1997,7 +2008,10 @@ def merge_streaming_content_blocks(
         elif block_type == "thinking":
             new_thought = str(block.get("thinking") or "")
             replaced = False
-            for idx, existing in enumerate(merged):
+            for idx in range(len(merged) - 1, -1, -1):
+                existing = merged[idx]
+                if isinstance(existing, dict) and existing.get("type") in ("tool_use", "toolCall"):
+                    break
                 if isinstance(existing, dict) and existing.get("type") == "thinking":
                     old_thought = str(existing.get("thinking") or "")
                     if new_thought.startswith(old_thought) or old_thought.startswith(new_thought):
@@ -2009,7 +2023,10 @@ def merge_streaming_content_blocks(
         elif block_type in ("text", "output_text", "input_text"):
             new_text = str(block.get("text") or "")
             replaced = False
-            for idx, existing in enumerate(merged):
+            for idx in range(len(merged) - 1, -1, -1):
+                existing = merged[idx]
+                if isinstance(existing, dict) and existing.get("type") in ("tool_use", "toolCall"):
+                    break
                 if isinstance(existing, dict) and existing.get("type") == block_type:
                     old_text = str(existing.get("text") or "")
                     if new_text.startswith(old_text) or old_text.startswith(new_text):

@@ -6,6 +6,10 @@
 from pkgutil import resolve_name
 from typing import TYPE_CHECKING
 
+from forersi.workflow_runtimes.handoffs.prompt_filters import register_workflow_prompt_extensions
+
+register_workflow_prompt_extensions()
+
 if TYPE_CHECKING:
     from forersi.agent_runtimes.usage.summary import (
         MemberUsage,
@@ -54,11 +58,8 @@ if TYPE_CHECKING:
     )
     from forersi.workflow_runtimes.handoffs.briefing import (
         MAX_TURN1_BRIEFING_BYTES,
-        AttributionCategory,
         BriefingKind,
-        DeadEndAutopsy,
         HandoffSection,
-        KickDirective,
         Turn1Briefing,
         VerifiedFact,
     )
@@ -70,7 +71,6 @@ if TYPE_CHECKING:
         match_sensitive_principle_paths,
         working_register_path,
     )
-    from forersi.workflow_runtimes.handoffs.turn_errors import AgentKickedTurnError
     from forersi.workflow_runtimes.knowledge.resolver import (
         ResolvedKnowledge,
         SnapshottedKnowledge,
@@ -142,7 +142,6 @@ if TYPE_CHECKING:
     )
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
-    from forersi.workflow_runtimes.workspaces.change_summary import collect_workspace_numstat_lines
     from forersi.workflow_runtimes.workspaces.provisioning import (
         provision_workspace_checkout,
         prune_git_worktrees,
@@ -152,16 +151,13 @@ if TYPE_CHECKING:
 LAZY_EXPORTS = {
     "ACTIVE_EXPLORATION_STATUSES": "forersi.workflow_runtimes.exploration_pool:ACTIVE_EXPLORATION_STATUSES",
     "AgentAllocation": "forersi.workflow_runtimes.agent_scheduler:AgentAllocation",
-    "AgentKickedTurnError": "forersi.workflow_runtimes.handoffs.turn_errors:AgentKickedTurnError",
     "AgentScheduler": "forersi.workflow_runtimes.agent_scheduler:AgentScheduler",
     "AgentState": "forersi.workflow_runtimes.base_agent:AgentState",
-    "AttributionCategory": "forersi.workflow_runtimes.handoffs.briefing:AttributionCategory",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
     "BaseCoordinatorAgent": "forersi.workflow_runtimes.coordinator_agent:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
     "BriefingKind": "forersi.workflow_runtimes.handoffs.briefing:BriefingKind",
     "CompanionAsset": "forersi.workflow_runtimes.knowledge.store:CompanionAsset",
-    "DeadEndAutopsy": "forersi.workflow_runtimes.handoffs.briefing:DeadEndAutopsy",
     "ExecutionMode": "forersi.workflow_runtimes.evaluation.report:ExecutionMode",
     "ExpectedToolCalls": "forersi.workflow_runtimes.state_graph:ExpectedToolCalls",
     "ExperimentMetricResult": "forersi.workflow_runtimes.evaluation.report:ExperimentMetricResult",
@@ -171,7 +167,6 @@ LAZY_EXPORTS = {
     "ExplorationSubmission": "forersi.workflow_runtimes.exploration_pool:ExplorationSubmission",
     "HandoffSection": "forersi.workflow_runtimes.handoffs.briefing:HandoffSection",
     "InboxMessage": "forersi.workflow_runtimes.state_graph:InboxMessage",
-    "KickDirective": "forersi.workflow_runtimes.handoffs.briefing:KickDirective",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge.store:KnowledgeEntry",
     "KnowledgeStore": "forersi.workflow_runtimes.knowledge.store:KnowledgeStore",
     "KnowledgeTurnDiff": "forersi.workflow_runtimes.knowledge.store:KnowledgeTurnDiff",
@@ -228,7 +223,6 @@ LAZY_EXPORTS = {
     "capture_session_snapshot": "forersi.workflow_runtimes.monitoring.session_snapshot:capture_session_snapshot",
     "check_workflow_hygiene": "forersi.workflow_runtimes.workflow_check.hygiene:check_workflow_hygiene",
     "collect_session_usage": "forersi.agent_runtimes.usage.summary:collect_session_usage",
-    "collect_workspace_numstat_lines": "forersi.workflow_runtimes.workspaces.change_summary:collect_workspace_numstat_lines",
     "copy_knowledge_tree": "forersi.workflow_runtimes.knowledge.store:copy_knowledge_tree",
     "delegate_subagent": "forersi.workflow_runtimes.subworkflows:delegate_subagent",
     "diff_knowledge_snapshots": "forersi.workflow_runtimes.knowledge.store:diff_knowledge_snapshots",
@@ -265,16 +259,13 @@ __all__ = [
     "WORKGROUPS_SHARED_DIR_NAME",
     "WORKING_REGISTER_FILENAME",
     "AgentAllocation",
-    "AgentKickedTurnError",
     "AgentScheduler",
     "AgentState",
-    "AttributionCategory",
     "BaseAgent",
     "BaseCoordinatorAgent",
     "BaseWorkflow",
     "BriefingKind",
     "CompanionAsset",
-    "DeadEndAutopsy",
     "ExecutionMode",
     "ExpectedToolCalls",
     "ExperimentMetricResult",
@@ -284,7 +275,6 @@ __all__ = [
     "ExplorationSubmission",
     "HandoffSection",
     "InboxMessage",
-    "KickDirective",
     "KnowledgeEntry",
     "KnowledgeStore",
     "KnowledgeTurnDiff",
@@ -337,7 +327,6 @@ __all__ = [
     "capture_session_snapshot",
     "check_workflow_hygiene",
     "collect_session_usage",
-    "collect_workspace_numstat_lines",
     "copy_knowledge_tree",
     "delegate_subagent",
     "diff_knowledge_snapshots",

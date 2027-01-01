@@ -72,6 +72,7 @@ from forersi.workflow_runtimes._run_settlement import (
     _RunSettlement,
     drain_tasks_uncancelled,
     execute_workflow_run,
+    run_teardown_sequence,
 )
 from forersi.workflow_runtimes.base_agent import AgentState
 from forersi.workflow_runtimes.handoffs.briefing import (
@@ -260,7 +261,7 @@ class BaseWorkflow(ABC):
     companion_role_names: ClassVar[frozenset[str]] = frozenset()
     companion_role_activity_kinds: ClassVar[Mapping[str, RoleActivityKind]] = {}
     # Role names eligible for inbound `sidecar-watchdog` `preempt_and_steer` and
-    # `kick_and_respawn` actions. Read by `execute_watchdog_steers`, `execute_watchdog_kick`,
+    # `preempt_and_steer` actions. Read by `execute_watchdog_steers` and `sidecar-watchdog`.
     # `sidecar-watchdog` target validation, and `forersi check` orchestration IR extraction.
     watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset()
     workflow_package_dir: ClassVar[Path | None] = None
@@ -856,11 +857,19 @@ class BaseWorkflow(ABC):
     async def close_workflow(self) -> None:
         """Optional hook invoked as `run_workflow` exits, before awaiting `subflow_tasks`."""
         self._cancel_pending_subworkflow_usage_refresh()
-        task = self._subworkflow_usage_refresh_task
-        if task is not None and not task.done():
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+        pending_bg_tasks = (
+            *(
+                (self._subworkflow_usage_refresh_task,)
+                if self._subworkflow_usage_refresh_task is not None
+                else ()
+            ),
+            *self._entry_handoff_tasks.values(),
+            *self.auth_badge_sync_tasks,
+        )
+        self._entry_handoff_tasks.clear()
+        self.auth_badge_sync_tasks.clear()
+        if pending_bg_tasks:
+            await drain_tasks_uncancelled(pending_bg_tasks, cancel=True)
         self._subworkflow_usage_refresh_task = None
 
     def notify_host_cancellation(self) -> None:
@@ -1096,6 +1105,10 @@ class BaseWorkflow(ABC):
 
     def save_checkpoint(self) -> None:
         """Persist workflow-specific checkpoint state to disk (overridden by stateful subclasses)."""
+
+    async def save_checkpoint_async(self) -> None:
+        """Persist checkpoint safely from async code without mutating live state off the event loop."""
+        await asyncio.to_thread(self.save_checkpoint)
 
     @property
     def workers_paused_awaiting_resume(self) -> bool:
@@ -1587,18 +1600,14 @@ class BaseWorkflow(ABC):
         )
 
         def _update_record_on_disk() -> None:
-            record_path = (
-                WorkflowRunner.runtime_directory(session_directory)
-                / WorkflowConfig.SESSION_RECORD_NAME
+            WorkflowRunner.update_session_record_fields(
+                session_directory,
+                {
+                    "state": WorkflowState.STOPPED.value,
+                    "stop_reason": stop_reason,
+                },
+                preserve_mtime_when_not_running=False,
             )
-            try:
-                record = read_json_object(record_path)
-                if record is not None:
-                    record["state"] = WorkflowState.STOPPED.value
-                    record["stop_reason"] = stop_reason
-                    write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-            except OSError as error:
-                logger.warning("Failed to finalize workflow record at {}: {}", record_path, error)
 
         await asyncio.to_thread(_update_record_on_disk)
 
@@ -2681,7 +2690,7 @@ class BaseWorkflow(ABC):
                     "recipient": resolved_audience,
                 }
                 saved_workgroup.stash_saved_inbox(saved_name, [saved_notice])
-                await asyncio.to_thread(saved_wf.save_checkpoint)
+                await saved_wf.save_checkpoint_async()
             delivered_to.append(resolved_audience)
             saved_wf.notify_team_message_received(
                 direct=True,
@@ -2828,24 +2837,13 @@ class BaseWorkflow(ABC):
         """
         if self.standby or self.storage_abandoned:
             return
-        record_path = (
-            self.session_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.SESSION_RECORD_NAME
+        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+        WorkflowRunner.update_session_record_fields(
+            self.session_directory,
+            {"stopping_mode": mode},
+            require_state=WorkflowState.RUNNING,
         )
-        try:
-            record = read_json_object(record_path)
-            if (
-                record is not None
-                and record.get("state") == WorkflowState.RUNNING.value
-                and record.get("stopping_mode") != mode
-            ):
-                if mode == "pause" and record.get("stopping_mode") == "finish":
-                    return
-                record["stopping_mode"] = mode
-                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-        except OSError as error:
-            logger.warning("Failed to update stopping mode at {}: {}", record_path, error)
 
     async def resolve_quota_exhaustion(
         self,
@@ -3406,6 +3404,7 @@ class BaseWorkflow(ABC):
         self,
         *,
         include_saved: bool = False,
+        force_recount_saved: bool = False,
     ) -> bool:
         """Refresh `self.member_tool_call_counts` off the `asyncio` event loop for team and header views."""
         from forersi.agent_runtimes.usage.saved_transcript import (
@@ -3463,10 +3462,11 @@ class BaseWorkflow(ABC):
                 all_saved = known_saved_pairs | discover_saved_members(session_dir)
                 for wg_name, ag_name in all_saved - live_pairs:
                     member_key = f"{wg_name}/{ag_name}"
-                    if already_warmed and member_key in persisted_counts:
-                        continue
-                    if persisted_counts.get(member_key, 0) > 0:
-                        continue
+                    if not force_recount_saved:
+                        if already_warmed and member_key in persisted_counts:
+                            continue
+                        if persisted_counts.get(member_key, 0) > 0:
+                            continue
                     computed[wg_name, ag_name] = count_member_tool_calls(
                         session_dir,
                         wg_name,
@@ -3707,7 +3707,6 @@ class BaseWorkflow(ABC):
             entry_effort=effort if effort is not None else self.config.entry_effort,
             max_attempts=max_attempts if max_attempts is not None else self.config.max_attempts,
             elastic_slots=self.config.elastic_slots,
-            auto_resume_on_quota_reset=self.config.auto_resume_on_quota_reset,
         )
         if not self.storage_abandoned:
             self.runtime_directory.mkdir(parents=True, exist_ok=True)
@@ -3834,22 +3833,29 @@ class BaseWorkflow(ABC):
                 sub_dir,
                 fallback_reason=runner.workflow.stop_reason or "",
             )
-            if not runner.workflow.standby and not runner.workflow.storage_abandoned:
-                with suppress(OSError, ValueError):
-                    await asyncio.to_thread(runner.workflow.flush_usage, force=True)
-            if not self.storage_abandoned:
-                upsert_subworkflow_binding(
-                    self.session_directory,
-                    SubworkflowBinding(
-                        name=sub_name,
-                        workflow_name=workflow_cls.workflow_name,
-                        directory=sub_dir,
-                        node_id=clean_node_id,
-                        state=final_state.value,
-                        summary=summary,
-                    ),
-                )
-                self.refresh_from_subworkflow_usage()
+
+            async def _flush_subworkflow_usage() -> None:
+                if not runner.workflow.standby and not runner.workflow.storage_abandoned:
+                    with suppress(OSError, ValueError):
+                        await asyncio.to_thread(runner.workflow.flush_usage, force=True)
+
+            async def _record_subworkflow_binding() -> None:
+                if not self.storage_abandoned:
+                    await asyncio.to_thread(
+                        upsert_subworkflow_binding,
+                        self.session_directory,
+                        SubworkflowBinding(
+                            name=sub_name,
+                            workflow_name=workflow_cls.workflow_name,
+                            directory=sub_dir,
+                            node_id=clean_node_id,
+                            state=final_state.value,
+                            summary=summary,
+                        ),
+                    )
+                    self.refresh_from_subworkflow_usage()
+
+            await run_teardown_sequence(_flush_subworkflow_usage, _record_subworkflow_binding)
 
         return build_subworkflow_result(
             name=sub_name,

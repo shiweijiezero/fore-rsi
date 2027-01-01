@@ -54,6 +54,7 @@ from forersi.agent_runtimes.authentication import (
     cached_account_auth_probe,
     prompt_login_choice,
     prompt_secret,
+    resolve_env_home,
     run_auth_probe,
     run_interactive_login,
     run_isolated_or_default_sign_in,
@@ -126,7 +127,9 @@ async def ensure_agy_headless_auth(
             notified = authenticated
             on_auth_state_change(authenticated)
 
-    if environment.get("AGY_ADC_AUTH", "").lower() == "true" or environment.get("GEMINI_API_KEY"):
+    from forersi.agent_runtimes.account_profiles import is_agy_adc_auth_enabled
+
+    if is_agy_adc_auth_enabled(environment) or environment.get("GEMINI_API_KEY"):
         notify(True)
         return
     if has_fresh_agy_auth_stamp(executable, environment=environment):
@@ -414,8 +417,10 @@ async def can_open_agy_standby(
     """Return non-interactively whether `agy` is installed and authenticated for standby."""
     if (exe := find_installed_cli("agy", default_agy_installed_path())) is None:
         return False
+    from forersi.agent_runtimes.account_profiles import is_agy_adc_auth_enabled
+
     try:
-        if os.environ.get("AGY_ADC_AUTH", "").lower() == "true":
+        if is_agy_adc_auth_enabled():
             return await check_auth_method(exe, os.environ, method_id="agent-platform")
         if describe_session_auth("antigravity", session_dir, default_model=model).mode == "api_key":
             rep = await probe_session_api_key_pool(
@@ -437,7 +442,9 @@ async def ensure_agy_cli_authenticated(
     executable: Path, *, model: str | None = None, session_dir: Path | None = None
 ) -> None:
     """Verify Antigravity credentials on the foreground TTY before starting or resuming a session."""
-    if os.environ.get("AGY_ADC_AUTH", "").lower() == "true":
+    from forersi.agent_runtimes.account_profiles import is_agy_adc_auth_enabled
+
+    if is_agy_adc_auth_enabled():
         if not await check_auth_method(executable, os.environ, method_id="agent-platform"):
             if (gcloud := resolve_cli_executable("gcloud")) is None:
                 raise SystemExit("forersi: AGY_ADC_AUTH=true requires gcloud ADC login.")
@@ -664,10 +671,8 @@ def _read_auth_state(*, home: Path | None = None) -> dict[str, object]:
 
 
 def _resolve_cli_dir(environment: Mapping[str, str] | None) -> Path:
-    if environment is not None and (
-        rh := str(environment.get("HOME") or environment.get("USERPROFILE") or "").strip()
-    ):
-        cand = Path(rh).expanduser() / ".gemini" / "antigravity-cli"
+    if (env_home := resolve_env_home(environment)) is not None:
+        cand = env_home / ".gemini" / "antigravity-cli"
         with suppress(OSError):
             return cand.resolve()
         return cand

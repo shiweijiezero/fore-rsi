@@ -19,9 +19,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
-from forersi.utils.paths import read_json_object, replace_path, write_private_text
+from forersi.utils.paths import (
+    exclusive_file_lock,
+    read_json_object,
+    replace_path,
+    write_private_text,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -30,35 +35,47 @@ if TYPE_CHECKING:
 
 BRIEFINGS_DIR_NAME = "briefings"
 MAX_TURN1_BRIEFING_BYTES = 12_288
-MAX_KICK_TURN1_BRIEFING_BYTES = 24_576
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 FENCED_CODE_BLOCK_RE = re.compile(r"```")
 TURN1_DISK_VERIFICATION_CONTRACT = (
-    "Turn-1 disk reality check: read `operator_intent.md`, your seat working register, "
-    "full target modules, and raw `artifacts/` directly on disk before editing."
+    "Read `operator_intent.md`, your seat working register, full target modules, and raw "
+    "`artifacts/` directly on disk before editing."
 )
-CORE_HANDOFF_PRINCIPLES: tuple[str, ...] = (
-    "Verify primary files, full modules, and raw `artifacts/` on disk beyond `git diff`.",
-)
+_ATTRIBUTION_LABELS: dict[str, str] = {
+    "task_intent_ambiguity": "task intent ambiguity",
+    "cross_role_handoff_gap": "cross-role handoff gap",
+    "workflow_contract_defect": "workflow contract defect",
+    "stochastic_worker_drift": "worker drift",
+}
+
+
+def _humanize_rotation_reason(raw_reason: str) -> str:
+    """Translate internal rotation or reset tokens into plain English without raw snake_case."""
+    cleaned = raw_reason.strip()
+    if not cleaned:
+        return "scheduled context refresh"
+    if cleaned.startswith("explorer_reflect_fresh_brain"):
+        return "fresh reflection shift after repeated compactions"
+    if cleaned.startswith("post_compaction_ceiling_exceeded"):
+        return "context compaction ceiling reached"
+    if cleaned.startswith("post_compaction_55pct_watermark"):
+        return "post-4-compaction 55% context watermark reached"
+    if cleaned == "directional_reset":
+        return "directional reset"
+    if cleaned == "operator_confirmed_coordinator_rotation":
+        return "operator-confirmed conversation refresh"
+    return cleaned.replace("_", " ")
+
 
 type HandoffSection = tuple[str, tuple[str, ...]]
-type BriefingKind = Literal["boundary", "overflow", "kick"]
-type AttributionCategory = Literal[
-    "task_intent_ambiguity",
-    "cross_role_handoff_gap",
-    "workflow_contract_defect",
-    "stochastic_worker_drift",
-]
+type BriefingKind = Literal["boundary", "overflow"]
 
 __all__ = [
     "BRIEFINGS_DIR_NAME",
     "MAX_TURN1_BRIEFING_BYTES",
     "TURN1_DISK_VERIFICATION_CONTRACT",
-    "AttributionCategory",
     "BriefingKind",
-    "DeadEndAutopsy",
     "HandoffSection",
-    "KickDirective",
     "Turn1Briefing",
     "VerifiedFact",
     "archive_unspawned_member_retirement",
@@ -71,9 +88,7 @@ __all__ = [
     "has_pending_turn1_briefing",
     "observe_agent_prompt_tokens",
     "prepare_quota_failover_successor",
-    "read_kick_respawn_counts",
     "retire_agent_onto_successor_seat",
-    "retire_unspawned_member_onto_successor_seat",
     "utf8_clip",
     "write_pending_turn1_briefing",
 ]
@@ -96,44 +111,16 @@ class VerifiedFact(BaseModel):
         return cleaned
 
 
-class DeadEndAutopsy(BaseModel):
-    """Objective physical autopsy of one falsified predecessor dead end."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    attempted_route: str
-    physical_falsification: str
-    archived_patch_path: str | None = None
-
-    @field_validator("attempted_route")
-    @classmethod
-    def validate_route(cls, value: str) -> str:
-        cleaned = _reject_code_fence(value, field_label="attempted_route")
-        if not cleaned:
-            raise ValueError("`attempted_route` must be non-empty.")
-        return cleaned
-
-    @field_validator("physical_falsification")
-    @classmethod
-    def validate_falsification(cls, value: str) -> str:
-        cleaned = _reject_code_fence(value, field_label="physical_falsification")
-        if not cleaned:
-            raise ValueError("`physical_falsification` must be non-empty.")
-        return cleaned
-
-
 class Turn1Briefing(BaseModel):
-    """Structured Turn-1 briefing for clean-boundary rotations and directional kick respawns."""
+    """Structured Turn-1 briefing for clean-boundary rotations and context-overflow resets."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    kind: BriefingKind = "kick"
-    attribution_categories: tuple[AttributionCategory, ...] = ()
+    kind: BriefingKind = "boundary"
     clarified_stage_goal: str = ""
     applicable_principles: tuple[str, ...] = ()
     observed_defect_phenomena: tuple[str, ...] = ()
     verified_code_and_env_facts: tuple[VerifiedFact, ...] = ()
-    falsified_dead_ends: tuple[DeadEndAutopsy, ...] = ()
     invariants_and_acceptance: tuple[str, ...] = ()
 
     @field_validator("clarified_stage_goal")
@@ -164,42 +151,6 @@ class Turn1Briefing(BaseModel):
     def validate_invariants(cls, items: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(cleaned for entry in items if (cleaned := entry.strip()))
 
-    @model_validator(mode="after")
-    def validate_kick_requirements(self) -> Turn1Briefing:
-        if self.kind == "kick":
-            if not self.attribution_categories:
-                raise ValueError(
-                    "Directional `kick` Turn1Briefing requires at least one `attribution_categories` entry."
-                )
-            if not self.clarified_stage_goal:
-                raise ValueError(
-                    "Directional `kick` Turn1Briefing requires a non-empty `clarified_stage_goal`."
-                )
-        return self
-
-
-class KickDirective(BaseModel):
-    """Out-of-band mid-turn preemption and de-poisoned respawn specification for `BaseAgent`."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    reason: str
-    sender: str = "workflow"
-    briefing: Turn1Briefing = Field(default_factory=Turn1Briefing)
-    reset_workspace_path: str | None = None
-    snapshot_workspace_path: str | None = None
-    archive_patch_path: str | None = None
-    base_workspace_path: str | None = None
-    base_git_commit: str | None = None
-
-    @field_validator("reason")
-    @classmethod
-    def validate_reason(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("KickDirective `reason` must be non-empty.")
-        return cleaned
-
 
 def utf8_clip(text: str, budget: int) -> str:
     """Clamp `text` to `budget` UTF-8 bytes at a clean line or whitespace boundary."""
@@ -224,17 +175,13 @@ def render_turn1_briefing_markdown(
     refs: Sequence[Path],
     *,
     briefing: Turn1Briefing | None = None,
-    include_core_principles: bool = False,
     max_bytes: int | None = None,
 ) -> str:
     """Render a compact Turn-1 handoff pointing directly to raw on-disk archives (zero principle walls)."""
-    _ = include_core_principles
     blocks: list[str] = [headline.strip()]
 
     if briefing is not None:
         goal_rows: list[str] = []
-        if briefing.attribution_categories:
-            goal_rows.append("- Attribution: " + ", ".join(briefing.attribution_categories))
         if briefing.clarified_stage_goal:
             goal_rows.append(f"- Stage goal: {briefing.clarified_stage_goal}")
         goal_rows.extend(f"- Principle: {p}" for p in briefing.applicable_principles)
@@ -248,14 +195,6 @@ def render_turn1_briefing_markdown(
                     f"- `{e.source}`: {e.fact}" for e in briefing.verified_code_and_env_facts
                 )
             )
-        if briefing.falsified_dead_ends:
-            dead_rows = [
-                f"- {d.attempted_route}"
-                + (f" (`{d.archived_patch_path}`)" if d.archived_patch_path else "")
-                + f": {d.physical_falsification}"
-                for d in briefing.falsified_dead_ends
-            ]
-            blocks.append("### Falsified Predecessor Dead-End Autopsy\n" + "\n".join(dead_rows))
         if briefing.invariants_and_acceptance:
             blocks.append(
                 "### Invariants & Acceptance\n"
@@ -348,19 +287,26 @@ def observe_agent_prompt_tokens(
     clamped_tokens = max(0, current_prompt_tokens)
     name = agent.get_full_name()
     if conversation_key and conversation_key != agent.observed_conversation_key:
+        was_uninitialized = not agent.observed_conversation_key and (
+            agent.observed_compaction_events > 0
+            or agent.last_observed_prompt_tokens > 0
+            or agent.observed_call_count > 0
+        )
         agent.observed_conversation_key = conversation_key
-        if clamped_tokens > 0:
-            agent.last_observed_prompt_tokens = agent.peak_prompt_tokens = clamped_tokens
-        else:
-            agent.last_observed_prompt_tokens = agent.peak_prompt_tokens = 0
-        agent.observed_compaction_events = new_events = max(0, compaction_events or 0)
-        agent.last_reanchored_compaction_events = 0
-        agent.observed_call_count = max(0, call_count or 0)
-        if new_events > 0:
-            agent.compaction_detected_since_last_step = True
-            logger.info("Detected compaction on {} (events={}).", name, new_events)
-            return True
-        return False
+        if not was_uninitialized:
+            if clamped_tokens > 0:
+                agent.last_observed_prompt_tokens = agent.peak_prompt_tokens = clamped_tokens
+            else:
+                agent.last_observed_prompt_tokens = agent.peak_prompt_tokens = 0
+            agent.observed_compaction_events = new_events = max(0, compaction_events or 0)
+            agent.last_reanchored_compaction_events = 0
+            agent.last_inflight_reanchored_compaction_events = 0
+            agent.observed_call_count = max(0, call_count or 0)
+            if new_events > 0:
+                agent.compaction_detected_since_last_step = True
+                logger.info("Detected compaction on {} (events={}).", name, new_events)
+                return True
+            return False
 
     if call_count is not None:
         agent.observed_call_count = max(agent.observed_call_count, max(0, call_count))
@@ -401,10 +347,10 @@ def observe_agent_prompt_tokens(
 
 
 def check_boundary_rotation_due(agent: BaseAgent) -> str | None:
-    """Return the trigger reason when `agent` reaches the 2-compaction 55% watermark."""
+    """Return the trigger reason when a non-Explorer stateful role reaches the 4-compaction 55% watermark (force 5)."""
     rt = agent.agent_runtime
     if (
-        agent.role_name == "Checker"
+        agent.role_name in ("Checker", "Explorer")
         or rt.operator_chat_owned
         or rt.is_entry_pane
         or rt.closed
@@ -431,7 +377,10 @@ async def retire_agent_onto_successor_seat(
     (`runtime/eval/workers/<logical_seat>/`), and in-flight background experiments stay bound to
     the logical seat and are never reset, killed, or orphaned during shift rotation.
     """
-    from forersi.agent_runtimes.account_profiles import release_member_session_oauth_lease
+    from forersi.agent_runtimes.account_profiles import (
+        bind_member_session_oauth_lease,
+        release_member_session_oauth_lease,
+    )
     from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
     from forersi.workflow_runtimes.handoffs.history import (
         collect_agent_active_workspace_paths,
@@ -443,6 +392,8 @@ async def retire_agent_onto_successor_seat(
     prior_short = agent.agent_name
     prior_full = agent.get_full_name()
     logical_seat_full = agent.logical_seat_full_name
+    pending_acct_switch = agent.needs_boundary_seat_account_switch()
+    agent_cfg = agent.agent_runtime.agent_config
     active_node_ids = tuple(nid for nid in agent.resolved_active_work_node_ids() if nid)
     active_workspaces = tuple(str(p) for p in collect_agent_active_workspace_paths(agent))
     worker_dir = (
@@ -469,6 +420,16 @@ async def retire_agent_onto_successor_seat(
         wg.workgroup_name,
         prior_short,
     )
+    if pending_acct_switch:
+        resolved_model = agent.agent_runtime.model_selection()[0] or agent_cfg.model
+        await asyncio.to_thread(
+            bind_member_session_oauth_lease,
+            agent_cfg.harness,
+            workflow.session_directory,
+            wg.workgroup_name,
+            successor_name,
+            default_model=resolved_model,
+        )
     if (
         not workflow.owns_workgroup_member_names_externally(wg.workgroup_name)
         and successor_name not in wg.saved_member_names
@@ -647,88 +608,6 @@ async def finalize_quota_failover_handoff(
     workflow.save_checkpoint()
 
 
-def retire_unspawned_member_onto_successor_seat(
-    workflow: BaseWorkflow,
-    workgroup: Workgroup,
-    prior_short_name: str,
-    *,
-    role_name: str,
-    reason: str,
-    briefing: Turn1Briefing | None = None,
-    kind: BriefingKind = "kick",
-    force_advance: bool = False,
-) -> str:
-    """Archive an uninstantiated seat into `retired_records` and arm its monotone successor."""
-    from forersi.agent_runtimes import find_saved_member_harnesses
-    from forersi.agent_runtimes.usage.saved_transcript import (
-        discover_saved_members,
-        list_saved_member_transcript_files,
-    )
-
-    session_dir = workflow.session_directory
-    wg_name = workgroup.workgroup_name
-    prior_short = prior_short_name.strip()
-    prior_full = f"{wg_name}/{prior_short}"
-    files = tuple(list_saved_member_transcript_files(session_dir, wg_name, prior_short))
-    has_history = bool(files) or bool(
-        find_saved_member_harnesses(session_dir, wg_name, prior_short)
-    )
-    should_advance = force_advance or has_history or workgroup.is_member_retired(prior_short)
-
-    if should_advance:
-        archive_unspawned_member_retirement(workflow, workgroup, prior_short, explicit_files=files)
-        if workgroup.saved_agent_names.get(role_name) == prior_short:
-            workgroup.saved_agent_names.pop(role_name, None)
-        historical_wg_names = tuple(
-            ag_name
-            for disc_wg, ag_name in discover_saved_members(session_dir)
-            if disc_wg == wg_name
-        )
-        next_short = workgroup.allocate_successor_member_name(
-            prior_short,
-            historical_names=historical_wg_names,
-        )
-        if moved_inbox := workgroup.saved_inboxes.pop(prior_short, None):
-            workgroup.stash_saved_inbox(next_short, moved_inbox, prepend=True)
-    else:
-        next_short = prior_short
-
-    if not workflow.owns_workgroup_member_names_externally(wg_name):
-        if next_short not in workgroup.saved_member_names:
-            workgroup.saved_member_names.append(next_short)
-        if workgroup.saved_agent_names.get(role_name) in (None, prior_short):
-            workgroup.saved_agent_names[role_name] = next_short
-
-    if kind == "kick":
-        from forersi.workflow_runtimes.handoffs.register import archive_and_clear_seat_scratchpad
-
-        archive_and_clear_seat_scratchpad(session_dir, prior_full, reason=reason)
-
-    if role_name != "Checker":
-        write_pending_turn1_briefing(
-            workflow.workflow_runtime_directory,
-            f"{wg_name}/{next_short}",
-            kind=kind,
-            reason=reason,
-            role=role_name,
-            planned=(kind == "kick"),
-            slot_reserved=True,
-            briefing=briefing,
-            predecessor_member=prior_full if next_short != prior_short else None,
-            ledger_member=prior_full,
-        )
-    else:
-        append_rotation_record(
-            workflow.workflow_runtime_directory,
-            prior_full,
-            kind=kind,
-            reason=reason,
-            planned=(kind == "kick"),
-            target_member=f"{wg_name}/{next_short}",
-        )
-    return next_short
-
-
 def append_rotation_record(
     runtime_dir: Path,
     member: str,
@@ -738,22 +617,26 @@ def append_rotation_record(
     planned: bool = False,
     target_member: str | None = None,
 ) -> None:
-    """Append one rotation/kick event to `<runtime>/briefings/rotations.jsonl`."""
+    """Append one rotation event to `<runtime>/briefings/rotations.jsonl`."""
     briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
     briefings_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     ledger = briefings_dir / "rotations.jsonl"
-    prior = ledger.read_text(encoding="utf-8") if ledger.is_file() else ""
+    lock_path = briefings_dir / ".rotations.jsonl.lock"
     recorded_member = member.strip().strip("/")
     clean_target = (target_member or "").strip().strip("/")
     row: dict[str, object] = {
         "member": recorded_member,
         "kind": kind,
-        "planned": bool(planned or kind == "kick"),
+        "planned": bool(planned),
         "reason": reason,
     }
     if clean_target and clean_target != recorded_member:
         row["target_member"] = clean_target
-    write_private_text(ledger, f"{prior}{json.dumps(row, ensure_ascii=False)}\n")
+    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+        prior = ledger.read_text(encoding="utf-8") if ledger.is_file() else ""
+        write_private_text(
+            ledger, f"{prior}{json.dumps(row, ensure_ascii=False, allow_nan=False)}\n"
+        )
 
 
 def write_pending_turn1_briefing(
@@ -816,7 +699,7 @@ def write_pending_turn1_briefing(
         "reason": reason,
         "member": clean_member,
         "role": role,
-        "planned": bool(planned or kind == "kick"),
+        "planned": bool(planned),
     }
     if slot_reserved:
         payload["slot_reserved"] = True
@@ -905,8 +788,6 @@ def has_pending_turn1_briefing(agent: BaseAgent) -> bool:
 
 def consume_pending_turn1_briefing(
     agent: BaseAgent,
-    *,
-    include_core_principles: bool = False,
 ) -> str | None:
     """Render a Turn-1 handoff pointing directly to raw predecessor files when armed for `agent`."""
     runtime_dir = agent.base_workflow.workflow_runtime_directory
@@ -951,7 +832,7 @@ def consume_pending_turn1_briefing(
     parsed_briefing: Turn1Briefing | None = None
     if isinstance(payload := read_json_object(marker), dict):
         raw_kind = str(payload.get("kind") or "boundary")
-        if raw_kind in ("boundary", "overflow", "kick"):
+        if raw_kind in ("boundary", "overflow"):
             kind = raw_kind
         reason = str(payload.get("reason") or "")
         predecessor_member = str(payload.get("predecessor_member") or "").strip().strip("/")
@@ -965,27 +846,21 @@ def consume_pending_turn1_briefing(
             with suppress(ValueError):
                 parsed_briefing = Turn1Briefing.model_validate(raw_briefing)
 
+    human_reason = _humanize_rotation_reason(reason)
     if kind == "overflow":
         headline = (
-            "Context overflow reset: anchor first on the live on-disk files below, then use "
-            "`read_file` selectively across the full arc of the filtered text transcript in as "
-            "many passes as needed (never read only the tail), and open specific `[Lstart-Lend]` "
-            "ranges in the complete raw transcript only for tool calls, outputs, or state you "
-            "care about."
-        )
-    elif kind == "kick":
-        headline = (
-            f"Fresh restart after a mid-turn reset ({reason or 'directional_reset'}): "
-            "the previous turn was stopped to discard poisoned context."
+            "Your conversation restarted after a context overflow. Read the live files on disk "
+            "first, then skim across the full timeline of your filtered transcript view with "
+            "`read_file` and open specific `[Lstart-Lend]` ranges in the full transcript only "
+            "where you need exact tool calls or outputs."
         )
     else:
         headline = (
-            f"Clean-boundary shift handoff ({reason or 'post_compaction_55pct_watermark'}): "
-            "anchor first on the seat register and live workspace files below, then use "
-            "`read_file` selectively across the full arc of the filtered text transcript views in "
-            "as many passes as needed (never read only the tail), and open specific "
-            "`[Lstart-Lend]` ranges in the complete raw transcripts only for tool calls, outputs, "
-            "or state you care about before continuing."
+            f"You are continuing this seat in a fresh conversation ({human_reason}). "
+            "Read `operator_intent.md`, your seat register, `exploration_map.md`, and the "
+            "active workspace paths below first, then scan across the full arc of the filtered "
+            "transcript views with `read_file` (not just the tail) and check specific "
+            "`[Lstart-Lend]` ranges in the full transcripts when you need exact details."
         )
 
     seat_continuity_lines: list[str] = []
@@ -1014,7 +889,6 @@ def consume_pending_turn1_briefing(
         headline=headline,
         briefing=parsed_briefing,
         kind=kind,
-        include_core_principles=include_core_principles,
         predecessor_member=predecessor_member or None,
         extra_sections=(
             (("Logical Seat Continuity", tuple(seat_continuity_lines)),)
@@ -1024,11 +898,6 @@ def consume_pending_turn1_briefing(
     )
     with suppress(OSError):
         write_private_text(briefings_dir / f"{stem}.md", rendered.rstrip() + "\n")
-        if kind == "kick":
-            kick_seq = len(list(briefings_dir.glob(f"{stem}-kick-*.md"))) + 1
-            write_private_text(
-                briefings_dir / f"{stem}-kick-{kick_seq}.md", rendered.rstrip() + "\n"
-            )
     return rendered
 
 
@@ -1037,11 +906,6 @@ def clear_pending_turn1_briefing(runtime_dir: Path, member: str) -> None:
     stem = SAFE_BRIEFING_TOKEN_RE.sub("--", member.strip().strip("/")) or "member"
     with suppress(OSError):
         (runtime_dir / BRIEFINGS_DIR_NAME / f"{stem}.pending.json").unlink(missing_ok=True)
-
-
-def read_kick_respawn_counts(runtime_dir: Path) -> dict[str, int]:
-    """Return directional `kick_and_respawn` counts keyed by `<workgroup>/<agent>`."""
-    return _read_ledger_counts(runtime_dir, include_kinds={"kick"})
 
 
 def build_default_boundary_briefing(
@@ -1059,7 +923,6 @@ def build_default_boundary_briefing(
     return Turn1Briefing(
         kind=kind,
         clarified_stage_goal=" ".join(goal_parts),
-        applicable_principles=CORE_HANDOFF_PRINCIPLES,
         invariants_and_acceptance=(TURN1_DISK_VERIFICATION_CONTRACT,),
     )
 
@@ -1070,7 +933,6 @@ def _build_agent_turn1_briefing(
     headline: str,
     briefing: Turn1Briefing | None,
     kind: BriefingKind,
-    include_core_principles: bool,
     predecessor_member: str | None,
     extra_sections: Sequence[HandoffSection] = (),
 ) -> str:
@@ -1081,7 +943,6 @@ def _build_agent_turn1_briefing(
             (),
             (),
             briefing=briefing,
-            include_core_principles=include_core_principles,
         )
 
     from forersi.workflow_runtimes.handoffs.history import (
@@ -1107,37 +968,13 @@ def _build_agent_turn1_briefing(
         if reanchor not in refs:
             refs.append(reanchor)
 
-    max_bytes = MAX_KICK_TURN1_BRIEFING_BYTES if kind == "kick" else MAX_TURN1_BRIEFING_BYTES
     return render_turn1_briefing_markdown(
         full_headline,
         sections,
         tuple(refs[:8]),
         briefing=briefing,
-        include_core_principles=include_core_principles,
-        max_bytes=max_bytes,
+        max_bytes=MAX_TURN1_BRIEFING_BYTES,
     )
-
-
-def _read_ledger_counts(
-    runtime_dir: Path,
-    *,
-    include_kinds: set[str],
-    planned_only: bool = False,
-) -> dict[str, int]:
-    ledger = runtime_dir / BRIEFINGS_DIR_NAME / "rotations.jsonl"
-    counts: dict[str, int] = {}
-    if ledger.is_file():
-        with suppress(OSError):
-            for line in ledger.read_text(encoding="utf-8").splitlines():
-                with suppress(json.JSONDecodeError, TypeError):
-                    if isinstance(row := json.loads(line), dict) and (
-                        name := str(row.get("member") or "").strip()
-                    ):
-                        if planned_only and row.get("planned", True) is False:
-                            continue
-                        if str(row.get("kind") or "boundary") in include_kinds:
-                            counts[name] = counts.get(name, 0) + 1
-    return counts
 
 
 def _format_focus_headline(agent: BaseAgent, headline: str) -> str:

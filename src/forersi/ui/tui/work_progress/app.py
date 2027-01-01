@@ -106,7 +106,6 @@ from forersi.ui.tui.work_progress.session.pause_recovery import (
     copy_to_clipboard_nonblocking,
     resolve_pause_detail_target,
     resolve_sidebar_budget_attention,
-    toggle_pause_alert_autoresume,
 )
 from forersi.ui.tui.work_progress.session.read_model import (
     ClientSignalsSnapshot,
@@ -263,8 +262,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_stop_reason: str | None = None
         self.root_standby_live = False
         self.last_root_workflow_sig: tuple[int, int] | None = None
-        self.auto_resumed_quota_sigs: set[tuple[int, int]] = set()
-        self.auto_resumed_child_quota_sigs: set[tuple[str, tuple[int, int]]] = set()
         self.last_pause_toast_at = 0.0
         self.resuming_session = False
         self._opening_budget_modal = False
@@ -272,7 +269,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_stopping_mode: Literal["pause", "finish"] | None = None
         self.ssh_disconnect_error: str | None = None
         self.root_ssh_disconnect_error: str | None = None
-        self.root_auto_resume = False
         self.root_pause_diag: PauseDiagnostic | None = None
 
         self.language_path = ui_language_path()
@@ -593,7 +589,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 for bid, lbl, cls, vis in (
                     ("pause-btn-details", "Details", "pause-secondary-btn", False),
                     ("pause-btn-primary", "▶ Resume", "", True),
-                    ("pause-btn-autoresume", "○ Auto-resume", "pause-secondary-btn", True),
                     ("pause-btn-settings", "Accounts & budgets", "pause-secondary-btn", True),
                 ):
                     b = Button(Text(f"[{self.tr(lbl)}]"), id=bid, classes=cls)
@@ -685,7 +680,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self._live_clock = LiveActiveClock()
         self.node_inner_sessions: dict[str, tuple[NodeInnerSession, ...]] = {}
         self.reference_models: dict[str, str] = {}
-        self.viewed_auto_resume = False
         self.pause_diagnostic: PauseDiagnostic | None = None
         self.pause_alerts = PauseAlertResolution(None, None, None)
         self.pause_at_cost_usd: float | None = None
@@ -884,10 +878,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.ssh_disconnect_error = snap.ssh_disconnect_error
         self.root_ssh_disconnect_error = snap.root_ssh_disconnect_error
         self.reference_models = snap.reference_models
-        self.viewed_auto_resume, self.root_auto_resume = (
-            snap.viewed_auto_resume,
-            snap.root_auto_resume,
-        )
         self.pause_diagnostic = snap.pause_diagnostic
         self.root_pause_diag = snap.root_pause_diagnostic
         self.pause_alerts = snap.pause_alerts
@@ -959,20 +949,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.last_pause_toast_at = time.monotonic()
             self.notify(pd.toast, severity="warning", timeout=8.0)
 
-        rd = self.root_pause_diagnostic()
-        if (
-            rd is not None
-            and rd.auto_resume_ready
-            and snap.root_workflow_signature is not None
-            and snap.root_workflow_signature not in self.auto_resumed_quota_sigs
-            and self.can_resume_session
-            and not self.resuming_session
-            and self.stopping_mode is None
-            and inside_forersi_pane()
-        ):
-            self.auto_resumed_quota_sigs.add(snap.root_workflow_signature)
-            self.call_later(lambda: self._spawn_background_task(self.action_resume_session()))
-
         if (
             self.stopping_mode == "pause" and self.root_workflow_state != WorkflowState.RUNNING
         ) or (
@@ -997,12 +973,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.root_inner_sessions = snap.root_inner_sessions
             if self.is_root_view:
                 changed = True
-
-        if self.effective_stopping_mode is None and inside_forersi_pane():
-            for cname, cparent, dsig in snap.due_child_auto_resumes:
-                if (cname, dsig) not in self.auto_resumed_child_quota_sigs:
-                    self.auto_resumed_child_quota_sigs.add((cname, dsig))
-                    self._spawn_background_task(resume_child_session(cparent / cname))
 
         charts_shown = self.charts_tab.display and not self.charts_tab.has_class("-hidden")
         if self.charts_view.charts_tab_available() != charts_shown or (
@@ -1767,7 +1737,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 viewed_pause_diag=self.pause_diagnostic,
                 viewed_live_progress=self.show_live_progress,
                 team_snapshot=self.team_snapshot,
-                root_auto_resume=self.root_auto_resume,
             )
             self.push_screen(modal, self.on_budget_modal_closed)
         finally:
@@ -1843,7 +1812,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.pause_alerts,
             viewed_directory=self.session_directory,
             viewed_diagnostic=self.pause_diagnostic,
-            viewed_auto_resume=self.viewed_auto_resume,
         )
 
     @on(Button.Pressed, "#pause-btn-details")
@@ -1885,20 +1853,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     @on(Button.Pressed, "#pause-btn-primary")
     async def handle_pause_bar_primary(self) -> None:
         await self.execute_pause_recovery(self.pause_alerts.active_bar_target)
-
-    @on(Button.Pressed, "#pause-btn-autoresume")
-    async def handle_pause_bar_autoresume(self) -> None:
-        tdir, en, self.pause_alerts = await toggle_pause_alert_autoresume(
-            self.pause_alerts,
-            viewed_directory=self.session_directory,
-            viewed_auto_resume=self.viewed_auto_resume,
-        )
-        if tdir == self.session_directory:
-            self.viewed_auto_resume = en
-        if tdir == self.root_session_directory:
-            self.root_auto_resume = en
-        self.show_session_status()
-        self._schedule_refresh(0.05)
 
     @on(Button.Pressed, "#pause-btn-settings")
     async def handle_pause_bar_settings(self) -> None:

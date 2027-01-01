@@ -226,9 +226,15 @@ export default function serveIpc(pi: ExtensionAPI): void {
         return;
       }
       if (request.method === "POST" && request.url === "/complete-step") {
+        let force = false;
+        try {
+          force = await readCompleteStepForce(request);
+        } catch {
+          force = false;
+        }
         if (compacting) {
           sendJson(response, 200, { aborted_in_place: false, compacting: true });
-        } else if (!context.isIdle() && inFlightTools.size === 0) {
+        } else if (!context.isIdle() && (force || inFlightTools.size === 0)) {
           completedStepAbort = true;
           context.abort();
           sendJson(response, 200, { aborted_in_place: true, compacting: false });
@@ -323,6 +329,17 @@ async function readMessageRequest(request: IncomingMessage): Promise<MessageRequ
     throw new Error("message requests require non-empty message and queue or steer mode");
   }
   return { message: value.message, mode: value.mode };
+}
+
+async function readCompleteStepForce(request: IncomingMessage): Promise<boolean> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return false;
+  const parsed = JSON.parse(raw) as { force?: unknown };
+  return parsed.force === true;
 }
 
 async function readPreemptRequest(request: IncomingMessage): Promise<PreemptRequest> {

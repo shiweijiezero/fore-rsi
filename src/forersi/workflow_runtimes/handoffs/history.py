@@ -6,7 +6,8 @@
 Pairs each shift's mechanically filtered text view (zero LLM rewriting, ~90% smaller across
 `agy`, `codex`, `claude`, and `pi`, with exact `[Lstart-Lend]` pointers) with the complete raw
 JSONL transcript inside a single `<= 8 KB` rolling directory index:
-  - Cross-window rotation (2 compactions + 55% refill) and same-window compaction: anchor first on
+  - Cross-window rotation (`Explorer` entering `REFLECT` at `>= 3` compactions; other stateful
+    roles at `4` compactions + `55%` refill, force `5`) and same-window compaction: anchor first on
     live on-disk files (`operator_intent.md`, `exploration_map.md`, active workspace, and seat
     register), then use `read_file` selectively across the full arc of the filtered text view in
     as many passes as needed (never read only the tail), and jump to specific `[Lstart-Lend]`
@@ -62,7 +63,7 @@ __all__ = [
     "build_compaction_heritage_lines",
     "build_seat_heritage_handoff_lines",
     "collect_agent_active_workspace_paths",
-    "live_heritage_path",
+    "lineage_heritage_path",
     "persist_rotation_seat_heritage",
     "session_transcript_text_views_directory",
 ]
@@ -106,15 +107,6 @@ def lineage_heritage_path(
     return session_live_heritage_directory(session_directory) / f"{token}_index.md"
 
 
-def live_heritage_path(
-    session_directory: Path,
-    workgroup_name: str,
-    agent_name: str,
-) -> Path:
-    """Return the rolling index path (legacy `_live_heritage.md` duplication is retired)."""
-    return lineage_heritage_path(session_directory, workgroup_name, agent_name)
-
-
 def session_transcript_text_views_directory(session_directory: Path) -> Path:
     """Return `<session>/runtime/workflow/heritage/text` caching filtered text transcript views."""
     return session_live_heritage_directory(session_directory) / TEXT_VIEWS_DIR_NAME
@@ -126,7 +118,7 @@ def _format_transcript_pair_ref(
     text_views_dir: Path,
     stem_hint: str = "",
 ) -> str:
-    """Materialize and format a `(text_view -> complete_raw)` transcript reference pair."""
+    """Materialize and format a filtered text view and complete raw transcript reference pair."""
     text_view, full_raw = materialize_transcript_text_view(
         path,
         output_dir=text_views_dir,
@@ -135,8 +127,10 @@ def _format_transcript_pair_ref(
     full_stats = format_transcript_file_stats(full_raw)
     if text_view is not None and text_view.is_file():
         text_stats = format_transcript_file_stats(text_view)
-        return f"text=`{text_view}` {text_stats} -> full=`{full_raw}` {full_stats}"
-    return f"`{full_raw}` {full_stats}"
+        return (
+            f"filtered view `{text_view}` {text_stats}, full transcript `{full_raw}` {full_stats}"
+        )
+    return f"full transcript `{full_raw}` {full_stats}"
 
 
 def _collect_seat_raw_shifts(
@@ -251,9 +245,9 @@ def _render_raw_shift_directory_index(
         (
             "- Reading rule: anchor first on live on-disk files (`operator_intent.md`, "
             "`exploration_map.md`, active `record.md`, workspace code, and seat register). "
-            "Then use `read_file` selectively across the full arc of the filtered `text=` view "
+            "Then use `read_file` selectively across the full arc of the filtered transcript view "
             "in as many passes as needed (never read only the tail), and jump to specific "
-            "`[Lstart-Lend]` ranges in the complete `full=` transcript via `read_file` only for "
+            "`[Lstart-Lend]` ranges in the full raw transcript via `read_file` only for "
             "tool calls, outputs, or state you care about."
         ),
         "",
@@ -409,13 +403,7 @@ def build_seat_heritage_handoff_lines(
             for p in recent_files
         )
         file_note = f", {len(recent_files)} file(s)" if len(recent_files) != shown_shifts else ""
-        rows.append(
-            f"- Latest {shown_shifts} shift(s) transcripts{file_note} (use `read_file` "
-            "selectively across the full arc of the filtered `text=` view in as many passes as "
-            "needed—never read only the tail—then `read_file` specific `[Lstart-Lend]` ranges in "
-            f"the complete `full=` file only for tool calls, outputs, or state you care about): "
-            f"{refs}"
-        )
+        rows.append(f"- Latest {shown_shifts} shift(s) transcripts{file_note}: {refs}")
 
     if bundle.lineage_file is not None and bundle.lineage_file.is_file():
         older = max(0, bundle.generation_count - shown_shifts)
@@ -500,12 +488,7 @@ def build_compaction_heritage_lines(
             )
             for p in active_raw[-2:]
         )
-        rows.append(
-            "- Transcript of this shift (use `read_file` selectively across the full arc of the "
-            "filtered `text=` view in as many passes as needed—never read only the tail—then "
-            "`read_file` specific `[Lstart-Lend]` ranges in the complete `full=` file only for "
-            f"tool calls, outputs, or state you care about): {refs}"
-        )
+        rows.append(f"- Transcript of this shift: {refs}")
     if not omit_inlined_intent:
         from forersi.workflow_runtimes.knowledge.shared_docs import (
             OPERATOR_INTENT_FILENAME,

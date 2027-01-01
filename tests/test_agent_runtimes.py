@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import subprocess
 import sys
 import time
 from inspect import signature
@@ -41,21 +40,14 @@ from forersi.utils.process import (
 )
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-from forersi.workflow_runtimes.handoffs.briefing import (
-    DeadEndAutopsy,
-    KickDirective,
-    Turn1Briefing,
-    VerifiedFact,
-    read_kick_respawn_counts,
-)
-from forersi.workflow_runtimes.handoffs.turn_errors import AgentKickedTurnError
+from forersi.workflow_runtimes.handoffs.turn_errors import AgentTransientTurnError
 from forersi.workflow_runtimes.workgroup import Workgroup
 
 from .conftest import ForersiSandbox, scoped_environment, wait_until_async, write_cli_launcher
 
 __all__ = [
     "test_agent_runtime_entrypoints_and_agy_launcher_staging",
-    "test_base_agent_out_of_band_preempt_and_kick_across_live_clis",
+    "test_base_agent_out_of_band_preempt_and_timeout_abort_across_live_clis",
     "test_loopback_tool_mcp_host_publish_invoke_and_unpublish",
     "test_terminate_process_tree_reaps_grandchild_subprocesses",
 ]
@@ -192,10 +184,10 @@ async def test_terminate_process_tree_reaps_grandchild_subprocesses(
 
 
 @pytest.mark.asyncio
-async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
+async def test_base_agent_out_of_band_preempt_and_timeout_abort_across_live_clis(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Verify live `BaseAgent.preempt_and_steer` and `kick_and_respawn` out-of-band on real subprocesses."""
+    """Verify live `BaseAgent.preempt_and_steer` and wall-clock timeout `abort_and_archive_turn` on real subprocesses."""
     bin_dir = isolated_forersi_sandbox.root / "bin"
     bin_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     invocations_log = isolated_forersi_sandbox.root / "claude_invocations.json"
@@ -204,18 +196,6 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
     claude_cfg.mkdir(mode=0o700, parents=True, exist_ok=True)
     (claude_cfg / "settings.json").write_text("{}\n", encoding="utf-8")
 
-    ws_dir = isolated_forersi_sandbox.root / "candidate-ws"
-    ws_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    subprocess.run(["git", "-C", str(ws_dir), "init"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(ws_dir), "config", "user.email", "t@forersi.dev"], check=True)
-    subprocess.run(["git", "-C", str(ws_dir), "config", "user.name", "Tester"], check=True)
-    tracked_file = ws_dir / "kernel.py"
-    tracked_file.write_text("def run():\n    return 1\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(ws_dir), "add", "kernel.py"], check=True)
-    subprocess.run(
-        ["git", "-C", str(ws_dir), "commit", "-m", "baseline"], check=True, capture_output=True
-    )
-
     session_dir = isolated_forersi_sandbox.output_dir / "live-preempt-session"
     session_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     workflow = HarnessTestWorkflow(
@@ -223,12 +203,15 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
     )
     group = Workgroup("explorers")
 
+    class _TimeoutExplorer(HarnessTestExplorer):
+        turn_timeout_retry_limit = 0
+
     with scoped_environment(
         FORERSI_CLAUDE_EXECUTABLE=str(launcher),
         CLAUDE_CONFIG_DIR=str(claude_cfg),
     ):
         async with workflow.tool_mcp_host.serve():
-            agent = HarnessTestExplorer(
+            agent = _TimeoutExplorer(
                 "explorer-1",
                 group,
                 AgentConfig(harness="claude", model="claude-sonnet-4-6"),
@@ -278,84 +261,31 @@ async def test_base_agent_out_of_band_preempt_and_kick_across_live_clis(
                     for row in tx_rows
                 )
 
-                tracked_file.write_text(
-                    "def run():\n    # bad wrapper\n    return 999\n", encoding="utf-8"
-                )
-                untracked_glue = ws_dir / "bad_shim_glue.py"
-                untracked_glue.write_text("SHIM = True\n", encoding="utf-8")
-                patch_archive = session_dir / "explorations" / "1" / "attempts" / "attempt-1.patch"
-
-                poisoned_task = asyncio.create_task(
-                    agent.ask("SLOW_WAIT poisoned wrapper direction", SampleStepSubmission)
-                )
-                await wait_until_async(
-                    lambda: len(json.loads(invocations_log.read_text(encoding="utf-8"))) >= 3,
-                    timeout=5.0,
-                    description="poisoned turn started",
-                )
-
-                directive = KickDirective(
-                    reason="unprobed_wrapper_bloat",
-                    sender="sidecar-watchdog/watchdog-1",
-                    reset_workspace_path=str(ws_dir),
-                    archive_patch_path=str(patch_archive),
-                    briefing=Turn1Briefing(
-                        kind="kick",
-                        attribution_categories=("cross_role_handoff_gap",),
-                        clarified_stage_goal="Modify `kernel.py` directly and verify parity.",
-                        applicable_principles=(
-                            "Keep single-owner dispatch free of shim wrappers.",
+                # Verify wall-clock turn timeout cleanly aborts & archives the hung turn
+                # via `abort_and_archive_turn`, then opens a fresh conversation on the next turn.
+                with pytest.raises(AgentTransientTurnError):
+                    await asyncio.wait_for(
+                        agent.ask(
+                            "SLOW_WAIT hung turn for wall-clock timeout",
+                            SampleStepSubmission,
+                            turn_timeout_seconds=0.8,
                         ),
-                        verified_code_and_env_facts=(
-                            VerifiedFact(
-                                source="kernel.py:L1-L2", fact="Primary `run()` entry point."
-                            ),
-                        ),
-                        falsified_dead_ends=(
-                            DeadEndAutopsy(
-                                attempted_route="External `bad_shim_glue.py` wrapper",
-                                physical_falsification="Bypasses kernel invariants.",
-                                archived_patch_path=str(patch_archive),
-                            ),
-                        ),
-                        invariants_and_acceptance=("Return exact baseline value on probe.",),
-                    ),
-                )
-                kicked_ok = await agent.kick_and_respawn(directive)
-                assert kicked_ok is True
+                        timeout=8.0,
+                    )
 
-                with pytest.raises(AgentKickedTurnError) as exc_info:
-                    await asyncio.wait_for(poisoned_task, timeout=5.0)
-                assert exc_info.value.directive.reason == "unprobed_wrapper_bloat"
-
-                assert patch_archive.is_file()
-                patch_text = patch_archive.read_text(encoding="utf-8")
-                assert "bad wrapper" in patch_text
-                assert "bad_shim_glue.py" in patch_text
-                assert not untracked_glue.exists()
-                assert tracked_file.read_text(encoding="utf-8") == "def run():\n    return 1\n"
-
-                respawn_res = await asyncio.wait_for(
-                    agent.ask("Execute clean respawned Turn 1", SampleStepSubmission),
+                fresh_res = await asyncio.wait_for(
+                    agent.ask("Execute clean turn after timeout abort", SampleStepSubmission),
                     timeout=8.0,
                 )
                 calls_after = json.loads(invocations_log.read_text(encoding="utf-8"))
-                respawn_call = calls_after[-1]
-                assert respawn_call["cid"] != first_cid
-                assert respawn_call["pid"] != calls[0]["pid"]
-                assert respawn_call["is_resume"] is False
-                assert (
-                    "Fresh restart after a mid-turn reset (unprobed_wrapper_bloat):"
-                    in respawn_call["prompt"]
-                )
-                assert "[De-poisoned Turn-1 respawn" not in respawn_call["prompt"]
-                assert "### Falsified Predecessor Dead-End Autopsy" in respawn_call["prompt"]
-                assert respawn_call["cid"] in respawn_res.answer
+                fresh_call = calls_after[-1]
+                assert fresh_call["cid"] != first_cid
+                assert fresh_call["pid"] != calls[0]["pid"]
+                assert fresh_call["is_resume"] is False
+                assert fresh_call["cid"] in fresh_res.answer
 
-                kick_counts = read_kick_respawn_counts(workflow.workflow_runtime_directory)
-                assert kick_counts == {"explorers/explorer-1": 1}
                 total_usage = collect_session_usage(session_dir)
-                assert total_usage.total.total_tokens == 4 * 600
+                assert total_usage.total.total_tokens >= 3 * 600
                 dormant_view = format_dormant_member_transcript(
                     session_dir, "explorers", "explorer-1"
                 )

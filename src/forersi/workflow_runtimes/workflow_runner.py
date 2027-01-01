@@ -15,6 +15,7 @@ from contextlib import suppress
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, cast
+from uuid import uuid4
 
 import psutil
 from loguru import logger
@@ -97,8 +98,8 @@ class WorkflowRunner:
         shared_tool_mcp_host: "ToolMcpHost | None" = None,
         parent_node_id: str | None = None,
         override_references: bool = False,
-        auto_resume_configured: bool = False,
         elastic_slots_configured: bool = False,
+        drain_on_budget_configured: bool = False,
         cli_cost_budget: float | None = None,
         cli_time_budget: float | None = None,
     ) -> None:
@@ -111,9 +112,6 @@ class WorkflowRunner:
         self.resume = resume
         self.prior_state: WorkflowState | None = None
         self.workflow_spec = workflow_spec or workflow_config.workflow_name
-        self.auto_resume_configured = auto_resume_configured or bool(
-            workflow_config.auto_resume_on_quota_reset
-        )
         self.initial_record_written = False
         self._startup_snapshot_task: asyncio.Task[None] | None = None
         self.owns_mcp_host = shared_tool_mcp_host is None
@@ -150,16 +148,10 @@ class WorkflowRunner:
                 cache_dir=cache_dir,
             )
             record = json.loads(self.record_path.read_text(encoding="utf-8"))
-            if bool(record.get("auto_resume_configured")):
-                self.auto_resume_configured = True
-            if not auto_resume_configured and isinstance(
-                record.get("auto_resume_on_quota_reset"), bool
-            ):
-                workflow_config.auto_resume_on_quota_reset = bool(
-                    record["auto_resume_on_quota_reset"]
-                )
             if not elastic_slots_configured and isinstance(record.get("elastic_slots"), bool):
                 workflow_config.elastic_slots = bool(record["elastic_slots"])
+            if not drain_on_budget_configured and isinstance(record.get("drain_on_budget"), bool):
+                workflow_config.drain_on_budget = bool(record["drain_on_budget"])
             if override_references and workflow_config.references:
                 self.reference_sessions = self.resolve_reference_sessions(
                     workflow_config.references,
@@ -240,15 +232,6 @@ class WorkflowRunner:
 
             task_store = getattr(self.workflow, "task", None)
             if isinstance(task_store, Task) and task_store.current_task is not None:
-                sync_auto = (
-                    workflow_config.auto_resume_on_quota_reset
-                    if (
-                        auto_resume_configured
-                        or record.get("auto_resume_on_quota_reset")
-                        != workflow_config.auto_resume_on_quota_reset
-                    )
-                    else None
-                )
                 sync_elastic = (
                     workflow_config.elastic_slots
                     if (
@@ -257,11 +240,8 @@ class WorkflowRunner:
                     )
                     else None
                 )
-                if sync_auto is not None or sync_elastic is not None:
-                    task_store.update_runtime_preferences(
-                        auto_resume_on_quota_reset=sync_auto,
-                        elastic_slots=sync_elastic,
-                    )
+                if sync_elastic is not None:
+                    task_store.update_runtime_preferences(elastic_slots=sync_elastic)
         self.workflow.prior_state = self.prior_state
         if standby and isinstance(saved_reason, str) and saved_reason:
             self.workflow.stop_reason = saved_reason
@@ -334,102 +314,133 @@ class WorkflowRunner:
         """
         process = psutil.Process()
         self.host_process = process
+        if (foreign := live_foreign_host_heartbeat(self.session_dir)) is not None:
+            raise RuntimeError(
+                f"Session {self.session_name!r} is already running on host {foreign[0]!r} "
+                f"(pid={foreign[1]}); stop it there before starting another host."
+            )
+        process_created_at: float | None = None
+        with suppress(OSError, psutil.Error):
+            process_created_at = process_create_time(process)
+        lease_token = uuid4().hex
+        write_host_heartbeat(
+            self.session_dir,
+            pid=process.pid,
+            process_created_at=process_created_at,
+            lease_token=lease_token,
+        )
         stop_request = self.record_path.with_name(f".stop-{process.pid}")
         with suppress(OSError):
             stop_request.unlink(missing_ok=True)
 
-        # Stage: materialize isolated `session-cwds/<uuid>` only on actual launch (never in `__init__`)
-        # and drop stale resume/stop requests before publishing this host's identity.
-        await asyncio.to_thread(self.workflow.ensure_agent_working_directory)
         orphan_cleanup_task: asyncio.Task[int] | None = None
-        if not self.workflow.standby:
-            orphan_cleanup_task = asyncio.create_task(
-                asyncio.to_thread(
-                    self.workflow.cleanup_orphaned_session_cwds,
-                    self.workflow.session_uuid,
-                )
-            )
-        self.resume_request_path(self.session_dir).unlink(missing_ok=True)
-        self.stop_request_path(self.session_dir).unlink(missing_ok=True)
-        self.workflow.coordinator_rotate_request_path(self.session_dir).unlink(missing_ok=True)
-        if self.workflow.standby and self.prior_state is not None:
-            self.write_session_record(
-                self.prior_state,
-                process,
-                standby=True,
-                defer_portable_snapshot=True,
-            )
-        else:
-            self.write_session_record(
-                WorkflowState.RUNNING,
-                process,
-                defer_portable_snapshot=True,
-            )
-        await asyncio.to_thread(
-            snapshot_portable_session_assets,
-            self.session_dir,
-            task_path=self.workflow.config.task,
-            workflow_spec=self.workflow_spec,
-        )
         try:
-            if self.owns_mcp_host:
-                async with self.workflow.tool_mcp_host.serve():
+            # Stage: materialize isolated `session-cwds/<uuid>` only on actual launch (never in `__init__`)
+            # and drop stale resume/stop requests before publishing this host's identity.
+            await asyncio.to_thread(self.workflow.ensure_agent_working_directory)
+            if not self.workflow.standby:
+                orphan_cleanup_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        self.workflow.cleanup_orphaned_session_cwds,
+                        self.workflow.session_uuid,
+                    )
+                )
+            self.resume_request_path(self.session_dir).unlink(missing_ok=True)
+            self.stop_request_path(self.session_dir).unlink(missing_ok=True)
+            self.workflow.coordinator_rotate_request_path(self.session_dir).unlink(missing_ok=True)
+            if self.workflow.standby and self.prior_state is not None:
+                self.write_session_record(
+                    self.prior_state,
+                    process,
+                    standby=True,
+                    defer_portable_snapshot=True,
+                )
+            else:
+                self.write_session_record(
+                    WorkflowState.RUNNING,
+                    process,
+                    defer_portable_snapshot=True,
+                )
+            await asyncio.to_thread(
+                snapshot_portable_session_assets,
+                self.session_dir,
+                task_path=self.workflow.config.task,
+                workflow_spec=self.workflow_spec,
+            )
+            try:
+                if self.owns_mcp_host:
+                    async with self.workflow.tool_mcp_host.serve():
+                        if on_started is not None:
+                            on_started()
+                        outcome = await self.run_supervised_workflow(
+                            workspace_id,
+                            process,
+                            stop_request,
+                            lease_token=lease_token,
+                            process_created_at=process_created_at,
+                        )
+                else:
                     if on_started is not None:
                         on_started()
                     outcome = await self.run_supervised_workflow(
-                        workspace_id, process, stop_request
+                        workspace_id,
+                        process,
+                        stop_request,
+                        lease_token=lease_token,
+                        process_created_at=process_created_at,
                     )
+            except BaseException as error:
+                final_state, swallow = self.workflow._run_settlement.resolve_exception_state(
+                    self.workflow,
+                    error,
+                    stop_marker_exists=stop_request.is_file(),
+                )
+                # Invariant: never recreate `runtime/workflow.json` if the session directory was deleted
+                # or superseded by another host while this process was shutting down.
+                if not self.workflow.storage_abandoned and self.record_path.is_file():
+                    record_proc = None if self.workflow.standby else process
+                    self.write_session_record(
+                        final_state,
+                        record_proc,
+                        defer_portable_snapshot=True,
+                    )
+                    with suppress(OSError, ValueError):
+                        await asyncio.to_thread(
+                            snapshot_portable_session_assets,
+                            self.session_dir,
+                            task_path=self.workflow.config.task,
+                            workflow_spec=self.workflow_spec,
+                        )
+                if not swallow:
+                    raise
+                return final_state
             else:
-                if on_started is not None:
-                    on_started()
-                outcome = await self.run_supervised_workflow(workspace_id, process, stop_request)
-        except BaseException as error:
-            final_state, swallow = self.workflow._run_settlement.resolve_exception_state(
-                self.workflow,
-                error,
-                stop_marker_exists=stop_request.is_file(),
-            )
-            # Invariant: never recreate `runtime/workflow.json` if the session directory was deleted
-            # or superseded by another host while this process was shutting down.
-            if not self.workflow.storage_abandoned and self.record_path.is_file():
-                record_proc = None if self.workflow.standby else process
-                self.write_session_record(
-                    final_state,
-                    record_proc,
-                    defer_portable_snapshot=True,
+                final_state = self.workflow._run_settlement.apply_before_persistence(
+                    self.workflow,
+                    fallback_outcome=outcome,
+                    stop_marker_exists=stop_request.is_file(),
                 )
-                with suppress(OSError, ValueError):
-                    await asyncio.to_thread(
-                        snapshot_portable_session_assets,
-                        self.session_dir,
-                        task_path=self.workflow.config.task,
-                        workflow_spec=self.workflow_spec,
+                if not self.workflow.storage_abandoned and self.record_path.is_file():
+                    record_proc = None if self.workflow.standby else process
+                    self.write_session_record(
+                        final_state,
+                        record_proc,
+                        defer_portable_snapshot=True,
                     )
-            if not swallow:
-                raise
-            return final_state
-        else:
-            final_state = self.workflow._run_settlement.apply_before_persistence(
-                self.workflow,
-                fallback_outcome=outcome,
-                stop_marker_exists=stop_request.is_file(),
-            )
-            if not self.workflow.storage_abandoned and self.record_path.is_file():
-                record_proc = None if self.workflow.standby else process
-                self.write_session_record(
-                    final_state,
-                    record_proc,
-                    defer_portable_snapshot=True,
-                )
-                with suppress(OSError, ValueError):
-                    await asyncio.to_thread(
-                        snapshot_portable_session_assets,
-                        self.session_dir,
-                        task_path=self.workflow.config.task,
-                        workflow_spec=self.workflow_spec,
-                    )
-            return final_state
+                    with suppress(OSError, ValueError):
+                        await asyncio.to_thread(
+                            snapshot_portable_session_assets,
+                            self.session_dir,
+                            task_path=self.workflow.config.task,
+                            workflow_spec=self.workflow_spec,
+                        )
+                return final_state
         finally:
+            clear_host_heartbeat(
+                self.session_dir,
+                pid=process.pid,
+                lease_token=lease_token,
+            )
             if orphan_cleanup_task is not None and not orphan_cleanup_task.done():
                 orphan_cleanup_task.cancel()
             if orphan_cleanup_task is not None:
@@ -881,6 +892,11 @@ class WorkflowRunner:
         if relocated:
             session["standby_live"] = False
             return session
+        if WorkflowRunner.has_valid_process_identity(
+            record.get("pid"), record.get("process_created_at")
+        ):
+            session["pid"] = record["pid"]
+            session["process_created_at"] = record["process_created_at"]
         standby_pid = record.get("standby_pid")
         standby_created_at = record.get("standby_created_at")
         standby_live = False
@@ -1138,6 +1154,43 @@ class WorkflowRunner:
             else:
                 if not set(requested_kb_slugs).issubset(set(saved_kb_slugs)):
                     conflicts.append("--knowledge")
+        if "--account-pool" in supplied_options:
+            from forersi.agent_runtimes.account_profiles import (
+                describe_session_oauth_pool,
+                validate_cli_account_pool_specs,
+            )
+
+            effective_default_harness = requested.harness or str(
+                record.get("harness") or requested.harness_or_default
+            )
+            try:
+                requested_named_pools = validate_cli_account_pool_specs(
+                    requested.account_pools,
+                    default_harness=effective_default_harness,
+                )
+            except ValueError:
+                conflicts.append("--account-pool")
+            else:
+                for harness_name, (req_pool_order, req_ids) in requested_named_pools.items():
+                    saved_pool = describe_session_oauth_pool(harness_name, session_root)
+                    if req_pool_order == ("all",):
+                        if not saved_pool.explicit_all:
+                            conflicts.append("--account-pool")
+                            break
+                    else:
+                        saved_ids = tuple(p.profile_id for p in saved_pool.enabled_profiles)
+                        if saved_pool.pool_order != req_pool_order or saved_ids != req_ids:
+                            conflicts.append("--account-pool")
+                            break
+        if "--account-concurrency-cap" in supplied_options:
+            saved_cap = int(
+                record.get(
+                    "account_concurrency_cap",
+                    WorkflowConfig.DEFAULT_ACCOUNT_CONCURRENCY_CAP,
+                )
+            )
+            if requested.account_concurrency_cap != saved_cap:
+                conflicts.append("--account-concurrency-cap")
         if "--account-profile" in supplied_options:
             from forersi.agent_runtimes.account_profiles import (
                 describe_session_oauth_pool,
@@ -1159,13 +1212,7 @@ class WorkflowRunner:
                     saved_pool = describe_session_oauth_pool(harness_name, session_root)
                     saved_ids = [p.profile_id for p in saved_pool.enabled_profiles]
                     ids_conflict = bool(req_ids) and (
-                        (
-                            req_ids == ["all"]
-                            and (
-                                saved_pool.restrict_profiles
-                                or any(k not in req_assign for k in saved_pool.assignments)
-                            )
-                        )
+                        (req_ids == ["all"] and not saved_pool.explicit_all)
                         or (
                             req_ids != ["all"]
                             and (not saved_pool.restrict_profiles or req_ids != saved_ids)
@@ -1363,6 +1410,17 @@ class WorkflowRunner:
             account_profiles=(
                 overrides.account_profiles if "--account-profile" in supplied_options else ()
             ),
+            account_pools=(overrides.account_pools if "--account-pool" in supplied_options else ()),
+            account_concurrency_cap=(
+                overrides.account_concurrency_cap
+                if "--account-concurrency-cap" in supplied_options
+                else int(
+                    record.get(
+                        "account_concurrency_cap",
+                        overrides.account_concurrency_cap,
+                    )
+                )
+            ),
             harness=str(record.get("harness") or AgentConfig.harness),
             entry_model=(
                 overrides.entry_model
@@ -1392,16 +1450,16 @@ class WorkflowRunner:
                     )
                 )
             ),
-            auto_resume_on_quota_reset=(
-                overrides.auto_resume_on_quota_reset
+            drain_on_budget=(
+                overrides.drain_on_budget
                 if (
-                    "--auto-resume-on-quota-reset" in supplied_options
-                    or "--no-auto-resume-on-quota-reset" in supplied_options
+                    "--drain-on-budget" in supplied_options
+                    or "--no-drain-on-budget" in supplied_options
                 )
                 else bool(
                     record.get(
-                        "auto_resume_on_quota_reset",
-                        overrides.auto_resume_on_quota_reset,
+                        "drain_on_budget",
+                        overrides.drain_on_budget,
                     )
                 )
             ),
@@ -1469,9 +1527,12 @@ class WorkflowRunner:
             if best_effort:
                 return WorkflowState.STOPPED
             settled_state = WorkflowState.STOPPED if state == WorkflowState.RUNNING else state
-            with exclusive_file_lock(record_lock_path):
-                locked_record = read_json_object(record_path)
-                if locked_record is not None:
+
+            def _settle_relocated_record() -> None:
+                with exclusive_file_lock(record_lock_path):
+                    locked_record = read_json_object(record_path)
+                    if locked_record is None:
+                        return
                     record_mutated = False
                     if locked_record.get("session_name") != session_name:
                         locked_record["session_name"] = session_name
@@ -1491,12 +1552,13 @@ class WorkflowRunner:
                             locked_record.pop(field_name, None)
                             record_mutated = True
                     if record_mutated:
-                        write_private_text(record_path, json.dumps(locked_record, indent=2) + "\n")
+                        write_private_text(
+                            record_path,
+                            json.dumps(locked_record, indent=2, allow_nan=False) + "\n",
+                        )
+
+            await asyncio.to_thread(_settle_relocated_record)
             return settled_state
-
-        from forersi.workflow_runtimes.handoffs.quota_recovery import stop_detached_recovery_helpers
-
-        stop_detached_recovery_helpers(session_dir)
 
         standby_pid = record.get("standby_pid")
         standby_created_at = record.get("standby_created_at")
@@ -1588,10 +1650,9 @@ class WorkflowRunner:
                         WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, poll_interval * 1.8
                     )
 
-            stop_detached_recovery_helpers(session_dir)
-
             if best_effort:
-                try:
+
+                def _settle_best_effort_record() -> None:
                     with exclusive_file_lock(record_lock_path):
                         settled_record = read_json_object(record_path)
                         if settled_record is not None and (
@@ -1609,33 +1670,46 @@ class WorkflowRunner:
                             ):
                                 settled_record.pop(field_name, None)
                             write_private_text(
-                                record_path, json.dumps(settled_record, indent=2) + "\n"
+                                record_path,
+                                json.dumps(settled_record, indent=2, allow_nan=False) + "\n",
                             )
+
+                try:
+                    await asyncio.to_thread(_settle_best_effort_record)
                 except OSError as error:
                     logger.warning("Failed to persist stopped state to {}: {}", record_path, error)
                 return WorkflowState.STOPPED
 
-            with exclusive_file_lock(record_lock_path):
-                final_record = json.loads(record_path.read_text(encoding="utf-8"))
-                if not allow_relocated_record and final_record["session_name"] != session_name:
-                    raise RuntimeError(f"Workflow session {session_name!r} changed while stopping.")
-                final_state = WorkflowRunner.observe_workflow_state(
-                    WorkflowState(final_record["state"]),
-                    final_record.get("pid"),
-                    final_record.get("process_created_at"),
-                )
-                stale_standby = (
-                    "standby_pid" in final_record or "standby_created_at" in final_record
-                )
-                if final_state == WorkflowState.INTERRUPTED or stale_standby:
-                    if final_state == WorkflowState.INTERRUPTED:
-                        final_record["state"] = WorkflowState.STOPPED
-                        final_state = WorkflowState.STOPPED
-                        for field_name in ("pid", "process_created_at"):
+            def _finalize_stopped_record() -> tuple[WorkflowState, dict[str, object]]:
+                with exclusive_file_lock(record_lock_path):
+                    final_record = json.loads(record_path.read_text(encoding="utf-8"))
+                    if not allow_relocated_record and final_record["session_name"] != session_name:
+                        raise RuntimeError(
+                            f"Workflow session {session_name!r} changed while stopping."
+                        )
+                    final_state = WorkflowRunner.observe_workflow_state(
+                        WorkflowState(final_record["state"]),
+                        final_record.get("pid"),
+                        final_record.get("process_created_at"),
+                    )
+                    stale_standby = (
+                        "standby_pid" in final_record or "standby_created_at" in final_record
+                    )
+                    if final_state == WorkflowState.INTERRUPTED or stale_standby:
+                        if final_state == WorkflowState.INTERRUPTED:
+                            final_record["state"] = WorkflowState.STOPPED
+                            final_state = WorkflowState.STOPPED
+                            for field_name in ("pid", "process_created_at"):
+                                final_record.pop(field_name, None)
+                        for field_name in ("standby_pid", "standby_created_at"):
                             final_record.pop(field_name, None)
-                    for field_name in ("standby_pid", "standby_created_at"):
-                        final_record.pop(field_name, None)
-                    write_private_text(record_path, json.dumps(final_record, indent=2) + "\n")
+                        write_private_text(
+                            record_path,
+                            json.dumps(final_record, indent=2, allow_nan=False) + "\n",
+                        )
+                    return final_state, final_record
+
+            final_state, final_record = await asyncio.to_thread(_finalize_stopped_record)
         finally:
             for stop_marker in stop_markers:
                 with suppress(OSError):
@@ -1814,10 +1888,16 @@ class WorkflowRunner:
         *,
         output_dir: Path | None = None,
         preserve_mtime_when_not_running: bool = True,
+        require_state: WorkflowState | str | None = None,
     ) -> None:
         """Atomically update fields in `runtime/workflow.json` while preserving paused countdown `mtime`."""
         if not updates:
             return
+        required_state_val = (
+            require_state.value
+            if isinstance(require_state, WorkflowState)
+            else (str(require_state) if require_state is not None else None)
+        )
         candidates = [
             WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
         ]
@@ -1842,6 +1922,16 @@ class WorkflowRunner:
                     payload = json.loads(resolved_path.read_text(encoding="utf-8"))
                     if not isinstance(payload, dict):
                         continue
+                    if (
+                        required_state_val is not None
+                        and str(payload.get("state") or "") != required_state_val
+                    ):
+                        continue
+                    if (
+                        updates.get("stopping_mode") == "pause"
+                        and payload.get("stopping_mode") == "finish"
+                    ):
+                        continue
                     if all(payload.get(key) == value for key, value in updates.items()):
                         continue
                     preserve_mtime = preserve_mtime_when_not_running and (
@@ -1850,7 +1940,7 @@ class WorkflowRunner:
                     payload.update(updates)
                     write_private_text(
                         resolved_path,
-                        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
                     )
                     if preserve_mtime:
                         os.utime(
@@ -1865,6 +1955,9 @@ class WorkflowRunner:
         workspace_id: str,
         process: psutil.Process,
         stop_request: Path,
+        *,
+        lease_token: str | None = None,
+        process_created_at: float | None = None,
     ) -> WorkflowState:
         """Run `self.workflow.run` while monitoring cooperative stops, record ownership, and terminal liveness."""
         terminal_socket = terminal_socket_path(self.workflow.terminal_session_name)
@@ -1877,13 +1970,14 @@ class WorkflowRunner:
                 f"Session {self.session_name!r} is already running on host {foreign[0]!r} "
                 f"(pid={foreign[1]}); stop it there before starting another host."
             )
-        process_created_at: float | None = None
-        with suppress(OSError, psutil.Error):
-            process_created_at = process.create_time()
+        if process_created_at is None:
+            with suppress(OSError, psutil.Error):
+                process_created_at = process_create_time(process)
         write_host_heartbeat(
             session_directory,
             pid=host_pid,
             process_created_at=process_created_at,
+            lease_token=lease_token,
         )
         workflow = asyncio.create_task(self.workflow.run(workspace_id))
         workflow_cancel_sent = False
@@ -1921,6 +2015,7 @@ class WorkflowRunner:
                         session_directory,
                         pid=host_pid,
                         process_created_at=process_created_at,
+                        lease_token=lease_token,
                     )
                 if now < ownership_deadline:
                     continue
@@ -1978,7 +2073,7 @@ class WorkflowRunner:
                         self.workflow.mark_host_cancelled()
                     cancel_workflow_once()
             self.workflow._expected_terminal_socket = None
-            clear_host_heartbeat(session_directory, pid=host_pid)
+            clear_host_heartbeat(session_directory, pid=host_pid, lease_token=lease_token)
 
         workflow_error = None if workflow.cancelled() else workflow.exception()
         if workflow_error is not None:
@@ -2030,22 +2125,12 @@ class WorkflowRunner:
 
         workflow_config = self.workflow.config
         task_store = getattr(self.workflow, "task", None)
-        has_revision_auto_resume = False
         if isinstance(task_store, Task):
             task_store.reload_external_revisions()
             if (current_revision := task_store.current_task) is not None:
-                revision_auto_resume = (
-                    current_revision.task_submission.constraints.auto_resume_on_quota_reset
-                )
-                if revision_auto_resume is not None:
-                    workflow_config.auto_resume_on_quota_reset = bool(revision_auto_resume)
-                    has_revision_auto_resume = True
                 revision_elastic = current_revision.task_submission.agent_team.elastic_slots
                 if revision_elastic is not None:
                     workflow_config.elastic_slots = bool(revision_elastic)
-
-        if has_revision_auto_resume or workflow_config.auto_resume_on_quota_reset:
-            self.auto_resume_configured = True
 
         record_lock_path = (
             self.session_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow.json.lock"
@@ -2058,19 +2143,19 @@ class WorkflowRunner:
                     prior_stat = self.record_path.stat()
                     prior_raw = json.loads(self.record_path.read_text(encoding="utf-8"))
                     if isinstance(prior_raw, dict):
-                        prior_configured = bool(prior_raw.get("auto_resume_configured"))
-                        if prior_configured:
-                            self.auto_resume_configured = True
-                        if not has_revision_auto_resume and (
-                            standby
+                        if (
+                            self.initial_record_written
+                            or standby
                             or process is None
                             or self.workflow.standby
-                            or (self.initial_record_written and prior_configured)
-                            or (state != WorkflowState.RUNNING and prior_configured)
                         ):
-                            saved_auto_resume = prior_raw.get("auto_resume_on_quota_reset")
-                            if isinstance(saved_auto_resume, bool):
-                                workflow_config.auto_resume_on_quota_reset = saved_auto_resume
+                            saved_cap = prior_raw.get("account_concurrency_cap")
+                            if (
+                                isinstance(saved_cap, int)
+                                and not isinstance(saved_cap, bool)
+                                and saved_cap >= 1
+                            ):
+                                workflow_config.account_concurrency_cap = saved_cap
                         if (
                             state != WorkflowState.RUNNING
                             and str(prior_raw.get("state") or "") != WorkflowState.RUNNING.value
@@ -2086,6 +2171,19 @@ class WorkflowRunner:
                             else:
                                 prior_paused_at = prior_stat.st_mtime_ns / 1_000_000_000.0
 
+            elif (
+                not self.initial_record_written
+                and workflow_config.account_concurrency_cap
+                == WorkflowConfig.DEFAULT_ACCOUNT_CONCURRENCY_CAP
+            ):
+                from forersi.agent_runtimes.account_profiles import (
+                    effective_account_concurrency_cap,
+                )
+
+                inherited_cap = effective_account_concurrency_cap(self.session_dir)
+                if inherited_cap >= 1:
+                    workflow_config.account_concurrency_cap = inherited_cap
+
             record: dict[str, object] = {
                 "session_name": self.session_name,
                 "workflow_name": self.workflow.workflow_name,
@@ -2094,8 +2192,9 @@ class WorkflowRunner:
                 "entry_model": workflow_config.entry_model,
                 "entry_effort": workflow_config.entry_effort,
                 "max_attempts": workflow_config.max_attempts,
+                "account_concurrency_cap": workflow_config.account_concurrency_cap,
                 "elastic_slots": workflow_config.elastic_slots,
-                "auto_resume_on_quota_reset": workflow_config.auto_resume_on_quota_reset,
+                "drain_on_budget": workflow_config.drain_on_budget,
                 "supports_progress_charts": self.workflow.has_progress_charts(),
                 "task": str(workflow_config.task) if workflow_config.task is not None else None,
                 "session_uuid": self.workflow.session_uuid,
@@ -2107,8 +2206,6 @@ class WorkflowRunner:
                 "python_executable": sys.executable,
                 "state": state,
             }
-            if self.auto_resume_configured:
-                record["auto_resume_configured"] = True
             if self.parent_node_id is not None:
                 record["parent_node_id"] = self.parent_node_id
             if self.reference_sessions:
@@ -2150,17 +2247,6 @@ class WorkflowRunner:
                 task_path=workflow_config.task,
                 workflow_spec=self.workflow_spec,
             )
-        if state == WorkflowState.RUNNING and not standby and process is not None:
-            # Break import cycle with quota_recovery -> workflow_runtimes.
-            from forersi.workflow_runtimes.handoffs.quota_recovery import (
-                spawn_detached_host_guardian,
-                stop_detached_recovery_helpers,
-            )
-
-            if workflow_config.auto_resume_on_quota_reset:
-                spawn_detached_host_guardian(self.session_name, self.session_dir)
-            else:
-                stop_detached_recovery_helpers(self.session_dir)
 
 
 def parse_saved_reference_sessions(

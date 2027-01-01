@@ -171,18 +171,6 @@ fn read_server_shutdown_reason(bytes: Vec<u8>) -> Option<String> {
 }
 
 #[test]
-fn completed_handoff_disables_only_old_server_session_persistence() {
-    let mut server = test_headless_server();
-    server.app.policy = crate::app::AppPolicy::PRODUCTION;
-
-    server.finish_live_handoff_shutdown();
-
-    assert!(!server.app.policy.persist_session);
-    assert!(server.app.policy.restore_session);
-    assert!(server.app.policy.background_updates);
-}
-
-#[test]
 fn default_headless_size_is_effective_without_clients() {
     let server = test_headless_server();
 
@@ -252,7 +240,6 @@ fn headless_pane_list(server: &mut HeadlessServer) -> Vec<api::types::PaneInfo> 
             method: api::types::Method::PaneList(api::types::PaneListParams::default()),
         },
         respond_to,
-        response_write_complete: None,
     });
     let response: api::types::SuccessResponse =
         serde_json::from_str(&response_rx.recv().unwrap()).unwrap();
@@ -290,17 +277,24 @@ fn server_stop_interrupts_server_event_backlog() {
 #[test]
 fn headless_api_request_drains_all_pending_internal_events_before_reading_state() {
     let mut server = test_headless_server();
+    server.app.state.workspaces = vec![crate::workspace::Workspace::test_new("drain")];
+    server.app.state.ensure_test_terminals();
+    let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
+    let terminal_id = server.app.state.workspaces[0].tabs[0].panes[&pane_id]
+        .attached_terminal_id
+        .clone();
     for i in 0..=crate::app::APP_EVENT_DRAIN_LIMIT {
         server
             .app
             .event_tx
-            .try_send(AppEvent::AgentDetectionManifestsUpdated {
-                updated: Vec::new(),
-                activated: Vec::new(),
-                status: crate::detect::manifest_update::ManifestUpdateStatus {
-                    last_result: Some(format!("checked-{i}")),
-                    ..Default::default()
-                },
+            .try_send(AppEvent::HookStateReported {
+                pane_id,
+                source: "test".into(),
+                agent_label: "codex".into(),
+                state: crate::detect::AgentState::Working,
+                message: Some(format!("checked-{i}")),
+                seq: None,
+                session_ref: None,
             })
             .unwrap();
     }
@@ -313,7 +307,6 @@ fn headless_api_request_drains_all_pending_internal_events_before_reading_state(
                 method: api::types::Method::ServerStop(api::types::EmptyParams::default()),
             },
             respond_to,
-            response_write_complete: None,
         })
     );
     let response = response_rx
@@ -322,15 +315,13 @@ fn headless_api_request_drains_all_pending_internal_events_before_reading_state(
     let response: serde_json::Value = serde_json::from_str(&response).unwrap();
 
     assert_eq!(response["result"]["type"], "ok");
-    let expected_result = format!("checked-{}", crate::app::APP_EVENT_DRAIN_LIMIT);
+    let expected = format!("checked-{}", crate::app::APP_EVENT_DRAIN_LIMIT);
     assert_eq!(
-        server
-            .app
-            .state
-            .agent_manifest_update_status
-            .last_result
-            .as_deref(),
-        Some(expected_result.as_str())
+        server.app.state.terminals[&terminal_id]
+            .hook_authority
+            .as_ref()
+            .and_then(|h| h.message.as_deref()),
+        Some(expected.as_str())
     );
     assert!(server.app.event_rx.try_recv().is_err());
 }
@@ -843,12 +834,12 @@ async fn client_shell_endpoint_request_uses_the_selected_connection() {
     let boot_id = server.client_shell_boot_id.clone();
 
     assert!(
-        !server.handle_server_event(ServerEvent::ClientShellEndpointRequest {
+        server.handle_server_event(ServerEvent::ClientShellEndpointRequest {
             client_id,
             boot_id: boot_id.clone(),
             request: Box::new(api::types::Request {
                 id: "client-shell:1".into(),
-                method: api::types::Method::IntegrationList(api::types::EmptyParams::default(),),
+                method: api::types::Method::ServerReloadConfig(api::types::EmptyParams::default()),
             }),
         })
     );
@@ -860,7 +851,7 @@ async fn client_shell_endpoint_request_uses_the_selected_connection() {
             boot_id: boot_id.clone(),
             request: Box::new(api::types::Request {
                 id: "client-shell:busy".into(),
-                method: api::types::Method::IntegrationList(api::types::EmptyParams::default()),
+                method: api::types::Method::ServerReloadConfig(api::types::EmptyParams::default()),
             }),
         })
     );
@@ -897,7 +888,7 @@ async fn client_shell_endpoint_request_uses_the_selected_connection() {
             assert_eq!(response.id, "client-shell:1");
             assert!(matches!(
                 response.result,
-                api::types::ResponseResult::IntegrationList { .. }
+                api::types::ResponseResult::ConfigReload { .. }
             ));
         }
         other => panic!("expected client shell endpoint response, got {other:?}"),
@@ -1969,7 +1960,6 @@ async fn client_local_navigation_does_not_emit_global_focus_transitions() {
                 }),
             },
             respond_to,
-            response_write_complete: None,
         },
     );
     server.app.sync_focus_events();
@@ -2059,7 +2049,6 @@ async fn client_local_navigation_emits_pane_focused_only_when_that_client_moves(
                     method,
                 },
                 respond_to,
-                response_write_complete: None,
             },
         );
         let response = response_rx.recv().expect("navigation response");
@@ -2190,7 +2179,6 @@ async fn repeated_layout_action_reapplies_controller_geometry() {
                 ),
             },
             respond_to,
-            response_write_complete: None,
         },
     ));
 
@@ -2234,7 +2222,6 @@ async fn public_close_reapplies_controller_geometry() {
                 }),
             },
             respond_to,
-            response_write_complete: None,
         })
     );
 
@@ -2437,7 +2424,6 @@ async fn public_background_tab_create_preserves_client_locations() {
             }),
         },
         respond_to,
-        response_write_complete: None,
     });
 
     assert_eq!(
@@ -2482,7 +2468,6 @@ async fn public_workspace_focus_preserves_each_clients_remembered_tabs() {
             }),
         },
         respond_to,
-        response_write_complete: None,
     });
 
     let first_location = server.clients[&41].shell_location.as_ref().unwrap();
@@ -2562,7 +2547,6 @@ async fn public_agent_focus_replaces_a_diverged_client_shell_projection() {
             }),
         },
         respond_to,
-        response_write_complete: None,
     });
     let response: crate::api::types::SuccessResponse =
         serde_json::from_str(&response_rx.recv().expect("agent focus response")).unwrap();
@@ -2635,7 +2619,6 @@ async fn public_api_focus_replaces_every_client_shell_projection() {
             }),
         },
         respond_to,
-        response_write_complete: None,
     });
     assert_eq!(server.app.state.active, Some(1));
     server.render_and_stream();
@@ -4725,7 +4708,6 @@ fn windows_shutdown_probe_preserves_panes_and_agent_sessions() {
                         ),
                     },
                     respond_to,
-                    response_write_complete: None,
                 });
                 let response: api::types::ErrorResponse =
                     serde_json::from_str(&response_rx.recv().unwrap()).unwrap();
@@ -5716,16 +5698,6 @@ fn headless_scheduled_tasks_expire_agent_metadata() {
                     } if title.is_none()
                 )
         }));
-}
-
-#[test]
-fn headless_scheduled_tasks_clears_disabled_agent_manifest_update_deadline() {
-    let mut server = test_headless_server();
-    let now = Instant::now();
-    server.app.next_agent_manifest_update_check = Some(now - Duration::from_millis(1));
-
-    assert!(!server.handle_scheduled_tasks_headless(now, false));
-    assert_eq!(server.app.next_agent_manifest_update_check, None);
 }
 
 #[cfg(unix)]
@@ -7014,7 +6986,6 @@ fn notification_show_api_forwards_one_semantic_client_notification() {
             }),
         },
         respond_to,
-        response_write_complete: None,
     });
 
     assert!(changed);
@@ -7076,7 +7047,6 @@ fn notification_show_api_preserves_colon_in_forwarded_title() {
             }),
         },
         respond_to,
-        response_write_complete: None,
     });
 
     assert!(changed);
@@ -7121,7 +7091,6 @@ fn notification_show_api_validates_empty_title_before_disabled_delivery() {
             }),
         },
         respond_to,
-        response_write_complete: None,
     });
 
     assert!(changed);
@@ -7151,7 +7120,6 @@ fn notification_show_api_reports_no_foreground_client() {
             }),
         },
         respond_to,
-        response_write_complete: None,
     });
 
     assert!(changed);
@@ -7199,7 +7167,6 @@ fn notification_show_api_includes_sound_in_semantic_event() {
                 },),
             },
             respond_to,
-            response_write_complete: None,
         })
     );
 
@@ -7260,7 +7227,6 @@ fn completion_guard_api_report(server: &mut HeadlessServer, method: api::types::
             method,
         },
         respond_to,
-        response_write_complete: None,
     });
     let response = response_rx
         .recv_timeout(Duration::from_millis(100))
@@ -7319,7 +7285,6 @@ fn api_report_agent_stores_valid_resume_argv_and_rejects_invalid() {
             method: report(vec!["/opt/prime/prime-agent", "--resume", "01a0"]),
         },
         respond_to,
-        response_write_complete: None,
     });
     let response = response_rx
         .recv_timeout(Duration::from_millis(100))
@@ -7351,7 +7316,6 @@ fn api_report_agent_stores_valid_resume_argv_and_rejects_invalid() {
             ),
         },
         respond_to,
-        response_write_complete: None,
     });
     let response = response_rx
         .recv_timeout(Duration::from_millis(100))
@@ -7733,7 +7697,6 @@ fn stale_api_agent_report_does_not_forward_done_sound() {
             }),
         },
         respond_to,
-        response_write_complete: None,
     });
 
     assert!(changed);

@@ -215,7 +215,7 @@ At clean step boundaries, check `check_boundary_rotation_due(agent)` and retire 
 
 Rotation onto a `-2` or `-3` successor seat happens only after two auto-compactions fire and context usage rebounds to the 55% high-water mark. Rotation is decoupled from candidate non-adoption, keeping active nodes, worktrees, and in-flight experiments bound to the logical seat.
 
-Anchor turns (Turn 1, 55% boundary rotation, model-quota failover, and task updates) deliver a single-source Turn-1 briefing under 12 KB with stable prefix bytes. In-place credential switches and `preempt_steer` preserve the live session without re-injecting `Turn1Briefing`, `Checker` reviews stay zero-context, and `kick_and_respawn` isolates drifted reasoning:
+Anchor turns (Turn 1, 55% boundary rotation, model-quota failover, and task updates) deliver a single-source Turn-1 briefing under 12 KB with stable prefix bytes. In-place credential switches and `preempt_steer` preserve the live session without re-injecting `Turn1Briefing`, and `Checker` reviews stay zero-context:
 
 | Lifecycle transition | Persisted files under `<session>/runtime/` | What carries forward |
 | --- | --- | --- |

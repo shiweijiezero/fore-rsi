@@ -547,7 +547,6 @@ pub(super) fn write_fake_pong(
                 "version": version,
                 "protocol": protocol,
                 "capabilities": {
-                    "live_handoff": true,
                     "detached_server_daemon": true
                 }
             }

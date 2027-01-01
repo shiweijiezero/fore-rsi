@@ -81,16 +81,14 @@ Unpacking stacked pull-request parentheticals into clear causal sentences:
 Before:
 When a model hits its quota (402 or subscription cap), slots fail over to
 sibling models (or standby models configured with quota: 0), or pause cleanly
-until reset if --auto-resume-on-quota-reset (also toggleable in the Accounts
-modal or constraints.auto_resume_on_quota_reset, plus SIGKILL/OOM host
-recovery) is enabled.
+while preserving active leases (and keeping conversation history and member
+slots intact) until you resume or switch profiles in the Accounts modal.
 
 After:
 When a model hits its quota limit, ForeRSI moves active slots to another
 configured model for that role. If every model for a required role is
-exhausted, the session pauses and saves its checkpoint. Enable
-`--auto-resume-on-quota-reset` or turn on auto-resume in the Accounts panel
-to continue automatically once the provider window resets.
+exhausted, the session pauses and saves its checkpoint with active leases
+intact. Press `b` in `Work progress` to switch accounts or models and resume.
 ```
 
 Focusing on what the user runs and sees rather than internal skip checks:

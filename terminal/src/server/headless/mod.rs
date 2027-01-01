@@ -91,7 +91,6 @@ const EXTERNAL_EVENT_DRAIN_LIMIT: usize = 64;
 const SOCKET_OWNERSHIP_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 pub use bootstrap::run_server;
-use lifecycle::wait_for_live_handoff_response_write;
 
 use crate::protocol::MAX_GRAPHICS_FRAME_SIZE;
 
@@ -2369,7 +2368,6 @@ impl HeadlessServer {
                 }
                 self.sync_foreground_client_state();
                 self.claim_unowned_shell_tab_geometry(client_id, true);
-                self.nudge_handoff_panes_on_first_client_attach();
                 true
             }
             ServerEvent::GraphicsTransmissionResult {
@@ -3298,30 +3296,6 @@ impl HeadlessServer {
         };
 
         let metadata_expired = self.app.expire_due_metadata(Instant::now());
-        if let api::types::Method::ServerLiveHandoff(params) = &msg.request.method {
-            let handoff_result = self.perform_live_handoff(params.clone());
-            let handoff_succeeded = handoff_result.is_ok();
-            let response = match handoff_result {
-                Ok(()) => serde_json::to_string(&api::types::SuccessResponse {
-                    id: msg.request.id,
-                    result: api::types::ResponseResult::Ok {},
-                }),
-                Err(err) => serde_json::to_string(&api::types::ErrorResponse {
-                    id: msg.request.id,
-                    error: api::types::ErrorBody {
-                        code: "handoff_failed".into(),
-                        message: err.to_string(),
-                    },
-                }),
-            }
-            .unwrap_or_else(|_| "{}".to_string());
-            let _ = msg.respond_to.send(response);
-            if handoff_succeeded {
-                wait_for_live_handoff_response_write(msg.response_write_complete);
-                self.finish_live_handoff_shutdown();
-            }
-            return true;
-        }
 
         if let api::types::Method::NotificationShow(params) = &msg.request.method {
             let response =
@@ -3349,10 +3323,7 @@ impl HeadlessServer {
 
         let mut changed = metadata_expired | api::request_changes_ui(&msg.request);
         let skip_default_workspace = skip_default_workspace_for_request
-            || matches!(
-                &msg.request.method,
-                api::types::Method::ServerStop(_) | api::types::Method::ServerLiveHandoff(_)
-            );
+            || matches!(&msg.request.method, api::types::Method::ServerStop(_));
         changed |= self.drain_all_internal_events_with_forwarding();
         if self.host_shutdown_requested() {
             Self::reject_api_request_for_shutdown(msg);
@@ -3685,14 +3656,6 @@ impl HeadlessServer {
 
         if self.git_refresh_scheduled() {
             self.app.start_git_status_refresh_if_due(now);
-        }
-
-        if self
-            .app
-            .next_agent_manifest_update_check
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.app.run_agent_manifest_update_check();
         }
 
         if self

@@ -558,41 +558,63 @@ def _unique_parent_ids(item: ExplorationItem) -> tuple[str, ...]:
     )
 
 
-def _is_settled_mature_or_baseline_parent(
+def _is_settled_synthesis_anchor(
     parent_id: str,
     items_by_id: Mapping[str, ExplorationItem],
 ) -> bool:
-    """Return `True` when `parent_id` is a `mature` node or valid `#0` baseline anchor."""
-    parent_item = items_by_id.get(parent_id)
-    if parent_item is None:
+    """Return `True` when `parent_id` is a settled `mature` or `reference` synthesis anchor."""
+    if parent_id == BASELINE_ID:
         return False
-    return parent_item.status == "mature" or (
-        parent_id == BASELINE_ID
-        and not parent_item.cleanup_pending
-        and parent_item.status != "rejected"
-    )
+    parent_item = items_by_id.get(parent_id)
+    if parent_item is None or parent_item.cleanup_pending:
+        return False
+    return parent_item.status in ("mature", "reference")
+
+
+def _ancestor_set_for_id(
+    node_id: str,
+    items_by_id: Mapping[str, ExplorationItem],
+) -> set[str]:
+    """Return all strict ancestor IDs of `node_id` in `items_by_id`."""
+    ancestors: set[str] = set()
+    stack = list(_unique_parent_ids(items_by_id[node_id])) if node_id in items_by_id else []
+    while stack:
+        cur = stack.pop()
+        if cur in ancestors or cur == node_id:
+            continue
+        ancestors.add(cur)
+        if (anc_item := items_by_id.get(cur)) is not None:
+            stack.extend(_unique_parent_ids(anc_item))
+    return ancestors
 
 
 def is_multi_parent_synthesis(
     raw_parent_ids: Sequence[str],
     items_by_id: Mapping[str, ExplorationItem],
 ) -> bool:
-    """Return `True` when `raw_parent_ids` merges `>= 2` settled `mature` (or `#0` baseline) branches.
+    """Return `True` when `raw_parent_ids` merges `>= 2` non-redundant settled `mature`/`reference` anchors.
 
-    Single-anchor continuations pairing one `mature`/`#0` anchor with `retired` or imported
-    non-mature `--reference` snapshots (`['0', '2']` or `['12', '10']` where `#2`/`#10` is
-    `retired`) represent single-trunk inheritance plus historical salvage rather than a
-    multi-parent frontier synthesis.
+    Ignores universal baseline `#0` whenever any non-`#0` anchor is listed, and reduces redundant
+    ancestor/descendant pairs (`[#8, #5]` where `#5` is already an ancestor of `#8`) to their
+    minimal antichain before counting.
     """
-    unique_parents = dict.fromkeys(
-        cleaned
-        for raw in raw_parent_ids
-        if isinstance(raw, str) and (cleaned := raw.strip().lstrip("#"))
+    unique_parents = list(
+        dict.fromkeys(
+            cleaned
+            for raw in raw_parent_ids
+            if isinstance(raw, str) and (cleaned := raw.strip().lstrip("#"))
+        )
     )
-    mature_anchor_count = sum(
-        1 for pid in unique_parents if _is_settled_mature_or_baseline_parent(pid, items_by_id)
-    )
-    return mature_anchor_count >= 2
+    anchors = [pid for pid in unique_parents if _is_settled_synthesis_anchor(pid, items_by_id)]
+    if len(anchors) < 2:
+        return False
+    ancestors_by_anchor = {pid: _ancestor_set_for_id(pid, items_by_id) for pid in anchors}
+    minimal_antichain = [
+        pid
+        for pid in anchors
+        if not any(pid in ancestors_by_anchor[other] for other in anchors if other != pid)
+    ]
+    return len(minimal_antichain) >= 2
 
 
 def _is_superseded_zero_hw_draft(item: ExplorationItem) -> bool:
@@ -613,11 +635,13 @@ def summarize_synthesis_cadence(
     items_by_id = {eid: item for item in items if (eid := (item.exploration_id or "").strip())}
     active_merges: list[tuple[str, tuple[str, ...], str]] = []
     mature_merges: list[tuple[str, tuple[str, ...]]] = []
-    counted_session_nodes: list[tuple[str, bool]] = []
+    counted_session_nodes: list[tuple[tuple[float, int, str], str, bool]] = []
 
-    for item in items:
+    for idx, item in enumerate(items):
         eid = (item.exploration_id or "").strip()
         if not eid or eid == BASELINE_ID:
+            continue
+        if not item.direction_committed:
             continue
         parents = _unique_parent_ids(item)
         is_merge = is_multi_parent_synthesis(parents, items_by_id)
@@ -630,13 +654,24 @@ def summarize_synthesis_cadence(
             item.reused_from is not None
             or item.status == "rejected"
             or _is_superseded_zero_hw_draft(item)
+            or is_unprobed_draft_retirement(item)
         ):
             continue
-        counted_session_nodes.append((eid, is_merge))
+        order_ts = (
+            float(item.completed_at_seconds)
+            if item.completed_at_seconds is not None
+            else (
+                float(item.started_at_seconds)
+                if item.started_at_seconds is not None
+                else float("inf")
+            )
+        )
+        counted_session_nodes.append(((order_ts, idx, eid), eid, is_merge))
 
+    counted_session_nodes.sort(key=lambda entry: entry[0])
     last_merge_id: str | None = None
     non_merge_since_last = 0
-    for eid, is_merge in counted_session_nodes:
+    for _, eid, is_merge in counted_session_nodes:
         if is_merge:
             last_merge_id = eid
             non_merge_since_last = 0

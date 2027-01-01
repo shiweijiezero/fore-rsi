@@ -77,7 +77,6 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     knowledge_curation_interval_override: int | None = None
     watchdog_reflection_interval_override: int | None = None
     exploration_policy_revision: int = 0
-    suggested_orthogonal_tracks: int = 0
     requested_directions: list[str] = Field(default_factory=list)
     experimenter_env_ready: bool = False
     explorer_pool_agents: list[str] = Field(default_factory=list)
@@ -96,8 +95,6 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     pending_stop_condition: str | None = None
     pending_stop_evidence: str | None = None
     coordinator_settled_event_ids: list[str] = Field(default_factory=list)
-    coordinator_decision_log: list[str] = Field(default_factory=list)
-    coordinator_open_watchpoints: list[str] = Field(default_factory=list)
 
     @field_validator("queued_experiments", mode="before")
     @classmethod

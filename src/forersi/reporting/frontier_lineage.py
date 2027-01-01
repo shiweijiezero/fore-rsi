@@ -639,11 +639,40 @@ def format_mature_brief_metrics(
         return prefix + "; ".join(chosen)
     if nm and nm.headlines:
         return "; ".join(nm.headlines[:3])
+    if item.status == "reference":
+        ref_parts: list[str] = []
+        for m in item.measurements:
+            if m.status == "reference" and m.value is not None:
+                axis = (
+                    f"{m.condition}/{m.metric}"
+                    if (m.condition and m.metric)
+                    else (m.metric or m.condition)
+                )
+                unit_s = f" {m.unit}" if m.unit else ""
+                ref_parts.append(f"{axis}={format_landmark_number(m.value)}{unit_s} (reference)")
+                if len(ref_parts) >= 3:
+                    break
+        if not ref_parts:
+            for rec in item.experiment_results:
+                for mk, mv in rec.metrics.items():
+                    if isinstance(mv, int | float) and not isinstance(mv, bool):
+                        prefix = f"{rec.label}:" if rec.label else ""
+                        ref_parts.append(f"{prefix}{mk}={format_landmark_number(mv)} (reference)")
+                        if len(ref_parts) >= 3:
+                            break
+                if len(ref_parts) >= 3:
+                    break
+        if ref_parts:
+            return "; ".join(ref_parts)
     return (
         item.checker_conclusion
         or item.experiment_summary
         or item.branch_stop_reason
-        or ("非指标型里程碑" if is_zh else "unmeasured milestone")
+        or (
+            ("参考里程碑" if is_zh else "reference milestone")
+            if item.status == "reference"
+            else ("非指标型里程碑" if is_zh else "unmeasured milestone")
+        )
     )
 
 

@@ -18,7 +18,11 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
-from forersi.agent_runtimes.account_profiles import export_session_account_profile_specs
+from forersi.agent_runtimes.account_profiles import (
+    effective_account_concurrency_cap,
+    export_session_account_pool_specs,
+    export_session_account_profile_specs,
+)
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.manager import (
@@ -27,7 +31,7 @@ from forersi.sessions.manager import (
     stop_workflow_and_terminal,
     unbind_session_storage,
 )
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, remove_directory_tree, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.utils.terminal import run_terminal
 from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
@@ -40,8 +44,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
+from forersi.workflow_runtimes.handoffs.prompt_filters import format_human_metrics_summary
 from forersi.workflow_runtimes.handoffs.turn_errors import (
-    AgentKickedTurnError,
     AgentQuotaExhaustedError,
     is_closed_runtime_turn_race,
 )
@@ -53,11 +57,12 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     compute_proportional_pacing,
     ensure_inner_session_attachable,
     is_owned_by_outer_session,
+    parent_outer_session_path,
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     build_checker_header,
-    build_monitored_session_context,
     build_status_header,
+    collect_session_telemetry_metrics,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
@@ -151,11 +156,15 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         or workflow.checkpoint.pending_feedback
         or workflow.checkpoint.pending_closeout_due
     )
+    resumed_inner_elapsed = await asyncio.to_thread(
+        _read_inner_elapsed_seconds, _resolve_active_inner_dir(workflow)
+    )
     resumed_mid_sleep = (
         not workflow.exploration_pool.is_empty()
         and workflow.checkpoint.current_stage == RsiStep.SLEEP_MONITOR_INNER.value
         and workflow.checkpoint.sleep_started_elapsed_seconds is not None
-        and compute_remaining_sleep_seconds(workflow) > 0.5
+        and compute_remaining_sleep_seconds(workflow, inner_elapsed_seconds=resumed_inner_elapsed)
+        > 0.5
         and no_pending_interrupts
     )
     if bootstrap_mode == "sleep":
@@ -233,23 +242,10 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             continue
 
         supervisor = await workflow.ensure_lead_member(workspace_id)
+        if await workflow.rotate_lead_if_needed(supervisor):
+            supervisor = await workflow.ensure_lead_member(workspace_id)
         supervisor.refresh_system_prompt()
         inner_dir = _resolve_active_inner_dir(workflow)
-        inner_snap = (
-            await workflow.inner_monitor.snapshot_async(workflow.checkpoint.active_inner_session)
-            if workflow.checkpoint.active_inner_session
-            else None
-        )
-        inner_ctx = (
-            (
-                build_monitored_session_context(
-                    workflow.session_directory.parent.resolve(), str(inner_dir)
-                )
-                or {"session_directory": str(inner_dir)}
-            )
-            if inner_dir
-            else {}
-        )
         base_dir = workflow.baseline_workspace_path()
         live_inner_wf_raw = (
             await asyncio.to_thread(read_inner_workflow_dir, inner_dir) if inner_dir else None
@@ -307,8 +303,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             "compaction_reanchor_due": supervisor.compaction_reanchor_due,
             "principle_reanchor_paths": supervisor_principle_file_paths(),
             "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
-            "inner_snapshot": inner_snap.to_dict() if inner_snap else None,
-            "inner_context": inner_ctx,
             "inner_telemetry_header": await asyncio.to_thread(
                 build_status_header, inner_dir, wake_reasons=wake_reasons
             )
@@ -336,14 +330,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 validate=lambda item, sup=supervisor: commit_supervision_turn(sup, item),
                 retry_prompt=f"Call `{SupervisionTurnDecision.tool_name}` directly now.",
             )
-        except AgentKickedTurnError:
-            wake_reasons = _drain_wake_reasons(workflow, ("supervisor_kicked_respawn",))
-            feedback, workflow.checkpoint.pending_feedback = (
-                workflow.checkpoint.pending_feedback,
-                None,
-            )
-            workflow.save_checkpoint()
-            continue
         except AgentQuotaExhaustedError as quota_err:
             if await workflow.failover_exhausted_agent(
                 quota_err, required_roles=(SupervisorAgent,)
@@ -372,7 +358,26 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         workflow.checkpoint.last_review_elapsed_seconds = round(workflow.task.elapsed_seconds, 3)
         workflow.checkpoint.last_reviewed_issues_bytes = _inner_issues_bytes(inner_dir)
         if decision.first_lap_hypothesis is not None:
-            workflow.checkpoint.first_lap_hypothesis = decision.first_lap_hypothesis
+            new_hyp = decision.first_lap_hypothesis
+            if new_hyp.switched_at_elapsed <= 0.0:
+                prev_hyp = workflow.checkpoint.first_lap_hypothesis
+                preserved_elapsed: float | None = None
+                if (
+                    prev_hyp is not None
+                    and prev_hyp.switched_at_elapsed > 0.0
+                    and Path(prev_hyp.switched_workflow_dir).expanduser().resolve()
+                    == Path(new_hyp.switched_workflow_dir).expanduser().resolve()
+                ):
+                    preserved_elapsed = prev_hyp.switched_at_elapsed
+                else:
+                    preserved_elapsed = await asyncio.to_thread(
+                        _read_inner_elapsed_seconds, inner_dir
+                    )
+                if preserved_elapsed is not None and preserved_elapsed > 0.0:
+                    new_hyp = new_hyp.model_copy(
+                        update={"switched_at_elapsed": round(float(preserved_elapsed), 3)}
+                    )
+            workflow.checkpoint.first_lap_hypothesis = new_hyp
         if decision.observing_candidate_id is not None:
             workflow.checkpoint.observing_candidate_id = decision.observing_candidate_id
         active_hyp = workflow.checkpoint.first_lap_hypothesis
@@ -620,12 +625,48 @@ async def _apply_decision(
     reject_msg = f"Blind Checker rejected #{cid or '0'}: {verdict.reason}"
     if rb_note:
         reject_msg = f"{reject_msg}\n{rb_note}"
+    prior_fb_path = _prior_checker_feedback_path(workflow, cid)
+    await asyncio.to_thread(
+        _append_prior_checker_feedback,
+        prior_fb_path,
+        round_number=workflow.checkpoint.supervisor_review_number,
+        rejection_kind=verdict.rejection_kind or "local_defect",
+        reason=verdict.reason,
+    )
     return (
         False,
         _enter_stage(workflow, RsiStep.BLIND_CHECK, RsiStep.SUPERVISE),
         reject_msg,
         ["checker_rework_requested"],
     )
+
+
+def _prior_checker_feedback_path(workflow: RsiDefaultWorkflow, candidate_id: str | None) -> Path:
+    slug = f"candidate_{candidate_id}" if candidate_id else "finish_signoff"
+    return (
+        workflow.workflow_runtime_directory / "checker_claims" / f"prior_feedback_{slug}.md"
+    ).resolve()
+
+
+def _append_prior_checker_feedback(
+    path: Path,
+    *,
+    round_number: int,
+    rejection_kind: str,
+    reason: str,
+) -> None:
+    existing = ""
+    if path.is_file():
+        with suppress(OSError):
+            existing = path.read_text(encoding="utf-8")
+    header = (
+        "# Prior Blind Checker Rejection Feedback\n\n"
+        "Inspect firsthand candidate code, `v0` baseline, and raw inner session evidence "
+        "BEFORE opening this file.\n"
+    )
+    entry = f"\n## Review Round {round_number} Rejected (`{rejection_kind}`)\n\n{reason.strip()}\n"
+    content = (existing.rstrip() + "\n" + entry) if existing.strip() else (header + entry)
+    write_private_text(path, content, dir_mode=AGENT_ACCESSIBLE_DIR_MODE)
 
 
 async def _run_blind_checker(
@@ -655,20 +696,11 @@ async def _run_blind_checker(
         if inner_dir
         else "No active inner task session on disk."
     )
-    inner_ctx = (
-        (
-            build_monitored_session_context(
-                workflow.session_directory.parent.resolve(), str(inner_dir)
-            )
-            or {"session_directory": str(inner_dir)}
-        )
-        if inner_dir
-        else {}
-    )
     author_claim_path: Path | None = None
     cleaned_author_summary = (decision.analysis_summary or "").strip()
     cleaned_stop_claim = (decision.confirmed_stop_condition or "").strip()
-    if cleaned_author_summary or cleaned_stop_claim:
+    proposed_measurements = list(decision.measurements)
+    if cleaned_author_summary or cleaned_stop_claim or proposed_measurements:
         claim_dir = workflow.workflow_runtime_directory / "checker_claims"
         claim_slug = f"candidate_{cid}" if cid else "finish_signoff"
         author_claim_path = (claim_dir / f"{claim_slug}.md").resolve()
@@ -680,11 +712,25 @@ async def _run_blind_checker(
         ]
         if cleaned_stop_claim:
             claim_sections.extend(["", f"Claimed stop condition: `{cleaned_stop_claim}`"])
+        if proposed_measurements:
+            claim_sections.extend(
+                [
+                    "",
+                    "Proposed measurements (unverified author claims): "
+                    + format_human_metrics_summary(proposed_measurements),
+                ]
+            )
         if cleaned_author_summary:
             claim_sections.extend(["", cleaned_author_summary])
         await asyncio.to_thread(
-            write_private_text, author_claim_path, "\n".join(claim_sections) + "\n"
+            write_private_text,
+            author_claim_path,
+            "\n".join(claim_sections) + "\n",
+            dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
         )
+
+    prior_fb_candidate = _prior_checker_feedback_path(workflow, cid)
+    prior_checker_feedback_path = prior_fb_candidate if prior_fb_candidate.is_file() else None
 
     async def invoke(checker: CheckerAgent) -> WorkflowCheckDecision:
         checker.clear_pending_inbox()
@@ -709,9 +755,8 @@ async def _run_blind_checker(
                     ),
                     "active_inner_session": workflow.checkpoint.active_inner_session,
                     "output_directory": workflow.session_directory.parent.resolve(),
-                    "inner_context": inner_ctx,
-                    "proposed_measurements": list(decision.measurements),
                     "author_claim_path": author_claim_path,
+                    "prior_checker_feedback_path": prior_checker_feedback_path,
                     "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
                     "tool": WorkflowCheckDecision.tool_name,
                 },
@@ -752,8 +797,47 @@ def _default_outer_sleep_seconds(workflow: RsiDefaultWorkflow) -> float:
     )
 
 
-def compute_remaining_sleep_seconds(workflow: RsiDefaultWorkflow) -> float:
-    """Compute remaining sleep horizon preserving elapsed active time across pauses (#70)."""
+def _read_inner_elapsed_seconds(inner_dir: Path | None) -> float | None:
+    """Read the managed inner session's active `elapsed_seconds` clock (excluding inner quota pauses)."""
+    if inner_dir is None or not inner_dir.is_dir():
+        return None
+    with suppress(OSError, ValueError, RuntimeError):
+        raw = collect_session_telemetry_metrics(inner_dir).get("elapsed_seconds")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return max(0.0, float(raw))
+    return None
+
+
+def compute_remaining_sleep_seconds(
+    workflow: RsiDefaultWorkflow,
+    *,
+    inner_elapsed_seconds: float | None = None,
+) -> float:
+    """Compute remaining sleep horizon preserving elapsed active time across pauses (#70).
+
+    When an active `FirstLapHypothesis` is being verified on a managed inner session, its
+    `verification_horizon_sec` is measured against the inner session's `elapsed_seconds` clock so
+    inner quota pauses do not prematurely expire the hypothesis window.
+    """
+    hyp = workflow.checkpoint.first_lap_hypothesis
+    if hyp is not None and inner_elapsed_seconds is not None:
+        inner_since_switch = max(0.0, float(inner_elapsed_seconds) - float(hyp.switched_at_elapsed))
+        hyp_remaining = max(0.0, float(hyp.verification_horizon_sec) - inner_since_switch)
+        raw_configured = workflow.checkpoint.next_check_after_seconds
+        if raw_configured is None or int(raw_configured) >= int(hyp.verification_horizon_sec):
+            return hyp_remaining
+        if (started := workflow.checkpoint.sleep_started_elapsed_seconds) is None:
+            workflow.checkpoint.sleep_started_elapsed_seconds = round(
+                workflow.task.elapsed_seconds, 3
+            )
+            workflow.save_checkpoint()
+            return min(float(max(60, int(raw_configured))), hyp_remaining)
+        outer_rem = max(
+            0.0,
+            float(max(60, int(raw_configured)))
+            - max(0.0, workflow.task.elapsed_seconds - float(started)),
+        )
+        return min(outer_rem, hyp_remaining)
     raw_configured = workflow.checkpoint.next_check_after_seconds
     configured = (
         float(max(60, int(raw_configured)))
@@ -819,6 +903,10 @@ async def _sleep_until_macro_wakeup(
             if (
                 inner_dir
                 and snap.state in (WorkflowState.FAILED.value, WorkflowState.INTERRUPTED.value)
+                and not (
+                    workflow.is_in_inner_resume_grace_window()
+                    and snap.state == WorkflowState.INTERRUPTED.value
+                )
                 and await asyncio.to_thread(read_task_stop, inner_dir) is None
             ):
                 if hyp is not None:
@@ -876,6 +964,14 @@ async def _sleep_until_macro_wakeup(
             elif (
                 not was_running
                 and inner_dir is not None
+                and snap.state == WorkflowState.COMPLETED.value
+            ):
+                alert_key = (str(inner_dir), snap.state)
+                if alert_key != last_pre_paused_alert:
+                    return ["inner_session_completed"], None, alert_key
+            elif (
+                not was_running
+                and inner_dir is not None
                 and snap.state
                 in (
                     WorkflowState.STOPPED.value,
@@ -895,7 +991,20 @@ async def _sleep_until_macro_wakeup(
             await asyncio.to_thread(_settled_non_baseline_count, inner_dir) - pre_settled
         ) >= wave_target:
             return [f"inner_wave_settled(+{wave_target})"], None, last_pre_paused_alert
-        if (remaining := compute_remaining_sleep_seconds(workflow)) <= 0.5:
+        inner_elapsed = await asyncio.to_thread(_read_inner_elapsed_seconds, inner_dir)
+        active_hyp = workflow.checkpoint.first_lap_hypothesis
+        if (
+            active_hyp is not None
+            and inner_elapsed is not None
+            and (inner_elapsed - float(active_hyp.switched_at_elapsed))
+            >= float(active_hyp.verification_horizon_sec)
+        ):
+            return ["first_lap_hypothesis_horizon_reached"], None, last_pre_paused_alert
+        if (
+            remaining := compute_remaining_sleep_seconds(
+                workflow, inner_elapsed_seconds=inner_elapsed
+            )
+        ) <= 0.5:
             return ["scheduled_check_window"], None, last_pre_paused_alert
         with suppress(TimeoutError):
             await asyncio.wait_for(
@@ -994,7 +1103,7 @@ def _inner_launch_tokens(workflow: RsiDefaultWorkflow) -> list[str]:
         if (p := workflow.baseline_workspace_path())
         else (
             workflow.checkpoint.staged_inner_workflow
-            or workflow.resolve_coupled_inner_workflow_spec()
+            or workflow.resolve_live_coupled_inner_workflow_spec()
             or WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
         )
     )
@@ -1032,16 +1141,8 @@ def _inner_launch_tokens(workflow: RsiDefaultWorkflow) -> list[str]:
         if rev is not None and rev.task_submission.agent_team.elastic_slots is not None
         else workflow.config.elastic_slots
     )
-    effective_auto_resume = (
-        rev.task_submission.constraints.auto_resume_on_quota_reset
-        if rev is not None
-        and rev.task_submission.constraints.auto_resume_on_quota_reset is not None
-        else workflow.config.auto_resume_on_quota_reset
-    )
     if effective_elastic:
         tokens.append("--elastic-slots")
-    if effective_auto_resume:
-        tokens.append("--auto-resume-on-quota-reset")
     return tokens
 
 
@@ -1073,10 +1174,16 @@ async def _adopt_existing_inner_zero_token(
     """Adopt an existing mid-run Task-layer session cleanly into a fresh outer `rsi-default` session."""
     ckpt = workflow.checkpoint
     ws0_dir: Path | None = None
+    inner_dir: Path | None = None
+    parent_pointer_existed = False
+    prev_active_inner = ckpt.active_inner_session
+    prev_managed_inners = list(ckpt.managed_inner_sessions)
+    prev_candidate_inners = {k: list(v) for k, v in ckpt.candidate_inner_sessions.items()}
     try:
         inner_dir, inner_wf_name = await validate_non_recursive_inner_session(
             workflow, target_ref, require_existing_record=True
         )
+        parent_pointer_existed = parent_outer_session_path(inner_dir).is_file()
         if inner_dir.resolve() in workflow.reference_session_directories():
             raise ValueError(f"Refusing to adopt read-only `--reference` session `{target_ref}`.")
         ensure_inner_session_attachable(inner_dir, workflow.session_directory)
@@ -1138,6 +1245,12 @@ async def _adopt_existing_inner_zero_token(
         return "supervise" if has_midrun_history else "sleep"
     except Exception as error:
         logger.warning("Zero-token existing-inner adoption fell back to SUPERVISE: {}", error)
+        ckpt.active_inner_session = prev_active_inner
+        ckpt.managed_inner_sessions = prev_managed_inners
+        ckpt.candidate_inner_sessions = prev_candidate_inners
+        if inner_dir is not None and not parent_pointer_existed:
+            with suppress(OSError):
+                parent_outer_session_path(inner_dir).unlink(missing_ok=True)
         if (
             workflow.exploration_pool.remove_unsettled_baseline(allow_settled_bootstrap=True)
             and ws0_dir
@@ -1194,7 +1307,7 @@ async def _bootstrap_inner_zero_token(workflow: RsiDefaultWorkflow) -> str | Non
         try:
             source_wf = (
                 ckpt.staged_inner_workflow
-                or workflow.resolve_coupled_inner_workflow_spec()
+                or workflow.resolve_live_coupled_inner_workflow_spec()
                 or WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
             )
             seeded = await allocate_workflow_candidate(
@@ -1225,12 +1338,20 @@ async def _bootstrap_inner_zero_token(workflow: RsiDefaultWorkflow) -> str | Non
                 cmd.extend(["--task", dt])
             elif workflow.config.task and workflow.config.task.is_file():
                 cmd.extend(["--task", str(workflow.config.task.resolve())])
+            for spec in export_session_account_pool_specs(
+                workflow.session_directory,
+                fallback_specs=workflow.config.account_pools,
+            ):
+                cmd.extend(["--account-pool", spec])
             for spec in export_session_account_profile_specs(
                 workflow.session_directory,
                 fallback_specs=workflow.config.account_profiles,
                 include_assignments=False,
             ):
                 cmd.extend(["--account-profile", spec])
+            live_cap = effective_account_concurrency_cap(workflow.session_directory)
+            if live_cap != WorkflowConfig.DEFAULT_ACCOUNT_CONCURRENCY_CAP:
+                cmd.extend(["--account-concurrency-cap", str(live_cap)])
             ok, _ = await run_detached_inner_cli(inner_dir, cmd, cwd=workflow.working_directory)
             if not ok:
                 raise RuntimeError("Detached inner bootstrap did not reach RUNNING.")

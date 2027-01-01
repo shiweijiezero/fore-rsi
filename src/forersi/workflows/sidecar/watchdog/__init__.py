@@ -12,7 +12,6 @@ if TYPE_CHECKING:
     from .tools import (
         CoordinatorAgent,
         NodeInvalidation,
-        SeatRestart,
         WatchdogAgent,
         WatchdogDecision,
         WatchdogMessage,
@@ -30,7 +29,6 @@ __all__ = [
     "WATCHDOG_CAUSAL_RESET_FILENAME",
     "CoordinatorAgent",
     "NodeInvalidation",
-    "SeatRestart",
     "SidecarWatchdogCheckpoint",
     "SidecarWatchdogWorkflow",
     "WatchdogAgent",
@@ -58,7 +56,6 @@ def __getattr__(name: str) -> object:
     if name in (
         "CoordinatorAgent",
         "NodeInvalidation",
-        "SeatRestart",
         "WatchdogAgent",
         "WatchdogDecision",
         "WatchdogMessage",

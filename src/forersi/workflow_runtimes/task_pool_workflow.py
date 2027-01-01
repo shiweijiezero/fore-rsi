@@ -196,8 +196,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.coordinator: Any = None
         self.coordinator_wake_event = asyncio.Event()
         self.coordinator_settled_event_ids: list[str] = []
-        self.coordinator_decision_log: list[str] = []
-        self.coordinator_open_watchpoints: list[str] = []
         self.active_event = asyncio.Event()
         self.was_activated = False
         self.awaiting_operator_update = False
@@ -281,19 +279,10 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.knowledge_store.package_roots = (
                 self.effective_knowledge_roots() or self.knowledge_dirs
             )
-        record_path = (
-            WorkflowRunner.runtime_directory(self.session_directory)
-            / WorkflowConfig.SESSION_RECORD_NAME
+        WorkflowRunner.update_session_record_fields(
+            self.session_directory,
+            {"knowledge": [kb.slug for kb in self.session_knowledge]},
         )
-        try:
-            record = read_json_object(record_path)
-            if record is not None:
-                record["knowledge"] = [kb.slug for kb in self.session_knowledge]
-                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-        except OSError as error:
-            logger.warning(
-                "Failed to update session knowledge metadata at {}: {}", record_path, error
-            )
         if hasattr(self, "report_requested"):
             self.request_report_refresh()
 
@@ -515,8 +504,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                         and doc not in paths
                     ):
                         paths.append(doc)
-                        if len(paths) >= 6:
-                            break
         if self.exploration_map_path.is_file() and self.exploration_map_path not in paths:
             paths.append(self.exploration_map_path)
         return tuple(paths)
@@ -991,10 +978,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         )
         sub = revision.task_submission
         team = sub.agent_team
-        if sub.constraints.auto_resume_on_quota_reset is not None:
-            self.config.auto_resume_on_quota_reset = bool(
-                sub.constraints.auto_resume_on_quota_reset
-            )
         if team.elastic_slots is not None:
             self.config.elastic_slots = bool(team.elastic_slots)
         effective = await self.with_standby_harness_allocations(
@@ -1028,14 +1011,7 @@ class TaskPoolWorkflow(BaseWorkflow):
     async def on_external_task_revision(self, revision: TaskRevision) -> None:
         """Apply externally persisted `TaskRevision` updates (such as live UI budget/model edits)."""
         await self.apply_saved_task_quotas(revision)
-        has_revision_auto_resume = (
-            revision.task_submission.constraints.auto_resume_on_quota_reset is not None
-        )
-        sync_live_session_record_flags(
-            self,
-            sync_auto_resume=has_revision_auto_resume,
-            auto_resume_configured=has_revision_auto_resume,
-        )
+        sync_live_session_record_flags(self)
         self.request_report_refresh()
 
     def extra_prompt_context(self) -> dict[str, Any]:
@@ -1395,30 +1371,39 @@ class TaskPoolWorkflow(BaseWorkflow):
         persist_synthesis_fields: bool = False,
     ) -> dict[str, int]:
         """Validate Watchdog cadence values and persist supported `*_override` fields onto `self.checkpoint`."""
-        specs: tuple[tuple[str, int | None, int, bool], ...] = (
-            ("max_inflight_syntheses", max_inflight_syntheses, 0, persist_synthesis_fields),
+        specs: tuple[tuple[str, int | None, int, bool, bool], ...] = (
+            ("max_inflight_syntheses", max_inflight_syntheses, 0, persist_synthesis_fields, False),
             (
                 "min_non_merge_nodes_between_syntheses",
                 min_non_merge_nodes_between_syntheses,
                 0,
                 persist_synthesis_fields,
+                False,
             ),
             (
                 "max_concurrent_direction_selections",
                 max_concurrent_direction_selections,
                 1,
                 persist_synthesis_fields,
+                True,
             ),
-            ("knowledge_curation_interval", knowledge_curation_interval, 0, True),
-            ("watchdog_reflection_interval", watchdog_reflection_interval, 0, True),
+            ("knowledge_curation_interval", knowledge_curation_interval, 0, True, False),
+            ("watchdog_reflection_interval", watchdog_reflection_interval, 0, True, False),
         )
         applied: dict[str, int] = {}
         persisted_any = False
         ckpt: Any = getattr(self, "checkpoint", None)
-        for field_name, raw_val, floor, should_persist in specs:
+        for field_name, raw_val, floor, should_persist, zero_resets_override in specs:
             if raw_val is None:
                 continue
-            cleaned = max(floor, int(raw_val))
+            parsed = int(raw_val)
+            if zero_resets_override and parsed <= 0:
+                applied[field_name] = 0
+                if should_persist and ckpt is not None and hasattr(ckpt, f"{field_name}_override"):
+                    setattr(ckpt, f"{field_name}_override", None)
+                    persisted_any = True
+                continue
+            cleaned = max(floor, parsed)
             applied[field_name] = cleaned
             if should_persist and ckpt is not None and hasattr(ckpt, f"{field_name}_override"):
                 setattr(ckpt, f"{field_name}_override", cleaned)
@@ -1602,10 +1587,8 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     async def activate_from_coordinator(self) -> None:
         """Promote a standby or awaiting-update workflow into live `RUNNING` execution."""
-        if self.standby or self.stop_reason:
-            from forersi.workflow_runtimes.handoffs.quota_recovery import activate_due_quota_profile
-
-            activate_due_quota_profile(self.session_directory)
+        if self.shutting_down or self._run_settlement.is_latched:
+            return
         self.task.reload_external_revisions()
         if self.task.current_task is not None and not self.subworkflow_reparse_task:
             await self.apply_saved_task_quotas(self.task.current_task)
@@ -1737,18 +1720,21 @@ class TaskPoolWorkflow(BaseWorkflow):
 
         if combined_cost_usd is not None:
             observed_cost = float(combined_cost_usd)
-        elif owner_dir != resolved_self:
-            observed_cost = resolve_effective_session_budget_and_usage(
+        else:
+            eff = resolve_effective_session_budget_and_usage(
                 resolved_self,
                 own_usage=own_usage if own_usage is not None else self.cached_usage_summary,
                 active_seconds=self.task.elapsed_seconds,
-            ).combined_usage.total.cost_usd
-        else:
-            summary = own_usage if own_usage is not None else self.cached_usage_summary
-            observed_cost = max(
-                self.task.used_cost_usd,
-                summary.total.cost_usd if summary is not None else 0.0,
             )
+            if eff.is_coupled or owner_dir != resolved_self:
+                observed_cost = eff.combined_usage.total.cost_usd
+            else:
+                summary = own_usage if own_usage is not None else self.cached_usage_summary
+                observed_cost = max(
+                    self.task.used_cost_usd,
+                    summary.total.cost_usd if summary is not None else 0.0,
+                    eff.combined_usage.total.cost_usd,
+                )
         if observed_cost < state.target_cost_usd:
             return False
 
@@ -1863,7 +1849,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             )
 
     async def _drain_workspace_reclamation(self) -> None:
-        """Archive `workspace.patch` and reclaim eligible retired/historical checkouts off the event loop."""
+        """Snapshot Git lineage refs and reclaim eligible retired/historical checkouts off the event loop."""
         while (
             self._workspace_reclaim_dirty
             and not self.shutting_down
@@ -1878,6 +1864,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     self.exploration_pool,
                     self.workspaces_directory,
                     protected_parent_ids=protected,
+                    protected_ids_provider=self.live_protected_workspace_ids,
                     shared_cache=self.shared_cache,
                 )
             )
@@ -1904,8 +1891,17 @@ class TaskPoolWorkflow(BaseWorkflow):
                 now_mono = time.monotonic()
                 if (now_mono - last_budget_check_mono) >= 2.0:
                     last_budget_check_mono = now_mono
-                    self._check_coupled_session_budget_limit()
-                    if self._check_operator_pause_after_cost():
+                    eff = await asyncio.to_thread(
+                        resolve_effective_session_budget_and_usage,
+                        self.session_directory,
+                        own_usage=self.cached_usage_summary,
+                        active_seconds=self.task.elapsed_seconds,
+                    )
+                    self._check_coupled_session_budget_limit(effective=eff)
+                    if await asyncio.to_thread(
+                        self._check_operator_pause_after_cost,
+                        combined_cost_usd=eff.combined_usage.total.cost_usd,
+                    ):
                         return
             if not self.shutting_down:
                 if self.is_resident_coordinator_enabled():
@@ -1983,6 +1979,8 @@ class TaskPoolWorkflow(BaseWorkflow):
                     )
                     if can_auto_run:
                         problem = await check_team_backends_ready(self)
+                        if self.shutting_down or self._run_settlement.is_latched:
+                            return
                         if problem is None:
                             await self.activate_from_coordinator()
                             return
@@ -2116,6 +2114,8 @@ class TaskPoolWorkflow(BaseWorkflow):
     def _check_coupled_session_budget_limit(
         self,
         own_usage: SessionUsageSummary | None = None,
+        *,
+        effective: Any | None = None,
     ) -> None:
         """Enforce the authoritative outer `TaskRevision` budget across coupled outer+inner RSI processes."""
         if (
@@ -2124,10 +2124,14 @@ class TaskPoolWorkflow(BaseWorkflow):
             or self.task.recorded_stop is not None
         ):
             return
-        eff = resolve_effective_session_budget_and_usage(
-            self.session_directory,
-            own_usage=own_usage if own_usage is not None else self.cached_usage_summary,
-            active_seconds=self.task.elapsed_seconds,
+        eff = (
+            effective
+            if effective is not None
+            else resolve_effective_session_budget_and_usage(
+                self.session_directory,
+                own_usage=own_usage if own_usage is not None else self.cached_usage_summary,
+                active_seconds=self.task.elapsed_seconds,
+            )
         )
         if not eff.is_coupled:
             return
@@ -2239,8 +2243,10 @@ class TaskPoolWorkflow(BaseWorkflow):
                 completed=False,
                 report_outcome=self.stop_reason,
             )
+            self.mark_session_stopping_mode("pause")
             self.task.close_submissions()
             self.stop_requested.set()
+            self.coordinator_wake_event.set()
             self.active_event.set()
             self.report_requested.set()
             self.after_operator_stop(finish_task=False)
@@ -2487,17 +2493,14 @@ class TaskPoolWorkflow(BaseWorkflow):
         stop_reason: str,
     ) -> None:
         """Update `runtime/workflow.json`, reclaim retired checkouts, and render final `report.md`."""
-        record_path = (
-            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+        WorkflowRunner.update_session_record_fields(
+            session_directory,
+            {
+                "state": WorkflowState.STOPPED.value,
+                "stop_reason": stop_reason,
+            },
+            preserve_mtime_when_not_running=False,
         )
-        try:
-            record = read_json_object(record_path)
-            if record is not None:
-                record["state"] = WorkflowState.STOPPED.value
-                record["stop_reason"] = stop_reason
-                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-        except OSError as error:
-            logger.warning("Failed to finalize workflow record at {}: {}", record_path, error)
         with suppress(OSError):
             clear_coordinator_events(session_directory)
         with suppress(OSError):
@@ -2558,10 +2561,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 for eid in getattr(checkpoint, "coordinator_settled_event_ids", ())
                 if isinstance(eid, str)
             )
-        )
-        self.coordinator_decision_log = list(getattr(checkpoint, "coordinator_decision_log", ()))
-        self.coordinator_open_watchpoints = list(
-            getattr(checkpoint, "coordinator_open_watchpoints", ())
         )
         self.agent_scheduler.agent_name_counters.update(checkpoint.agent_name_counters)
         if checkpoint.coordinator_name:

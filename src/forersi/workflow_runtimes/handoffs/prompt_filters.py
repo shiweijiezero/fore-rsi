@@ -1,0 +1,317 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Workflow-domain Jinja2 natural-language prompt filters and workflow template prefix wiring."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from forersi.utils.prompt_renderer import (
+    format_human_kv,
+    format_human_list,
+    format_human_scalar,
+    normalize_prompt_value,
+    register_prompt_filters,
+    register_prompt_prefix_resolver,
+)
+
+__all__ = [
+    "PARENTHETICAL_WAKE_RE",
+    "WAKE_REASON_LABELS",
+    "format_human_budget_summary",
+    "format_human_kv",
+    "format_human_list",
+    "format_human_metrics_summary",
+    "format_human_scalar",
+    "format_human_wake_reasons",
+    "format_single_wake_reason",
+    "normalize_prompt_value",
+    "register_human_prompt_filters",
+    "register_workflow_prompt_extensions",
+]
+
+_WORKFLOW_RUNTIMES_ROOT = Path(__file__).resolve().parent.parent
+_EXTENSIONS_REGISTERED = False
+
+WAKE_REASON_LABELS: Mapping[str, str] = {
+    "cold_start_bootstrap": "initial session startup",
+    "scheduled_adaptive_checkin": "scheduled adaptive check-in",
+    "baseline_settled": "baseline #0 just settled",
+    "operator_task_update": "user updated the task requirements",
+    "frontier_stagnation": "frontier progress has stalled across recent settled nodes",
+    "inner_session_stopped": "the managed inner session stopped",
+    "periodic_supervision": "periodic supervision check-in",
+    "initial_curation": "initial knowledge curation pass",
+    "team_message_received": "a teammate sent a direct message to Watchdog",
+}
+PARENTHETICAL_WAKE_RE = re.compile(r"^([a-z0-9_]+)\((.*)\)$", re.IGNORECASE)
+
+
+def register_human_prompt_filters(environment: Any) -> None:
+    """Register natural-language Jinja2 formatting filters so prompts stay free of raw JSON dumps."""
+    environment.filters["human_list"] = format_human_list
+    environment.filters["human_wake_reasons"] = format_human_wake_reasons
+    environment.filters["human_budget"] = format_human_budget_summary
+    environment.filters["human_metrics"] = format_human_metrics_summary
+    environment.filters["human_kv"] = format_human_kv
+
+
+def _discover_workflow_prompt_prefixes() -> dict[str, Path]:
+    from forersi.workflow_runtimes.loader import discover_builtin_workflows
+
+    prefixes: dict[str, Path] = {}
+    for declaration in discover_builtin_workflows().values():
+        prefixes[declaration.workflow_name] = declaration.package_dir / "prompts"
+    prefixes["principles"] = _WORKFLOW_RUNTIMES_ROOT / "standards"
+    return prefixes
+
+
+def _scan_declared_workflow_name(prompts_dir: Path) -> str | None:
+    from forersi.workflow_runtimes.loader import scan_workflow_file_name
+
+    return scan_workflow_file_name(prompts_dir.parent / "workflow.py")
+
+
+def register_workflow_prompt_extensions() -> None:
+    """Register workflow prompt filters and built-in template prefix resolvers into `utils.prompt_renderer`."""
+    global _EXTENSIONS_REGISTERED
+    if _EXTENSIONS_REGISTERED:
+        return
+    _EXTENSIONS_REGISTERED = True
+    register_prompt_filters(
+        {
+            "human_list": format_human_list,
+            "human_wake_reasons": format_human_wake_reasons,
+            "human_budget": format_human_budget_summary,
+            "human_metrics": format_human_metrics_summary,
+            "human_kv": format_human_kv,
+        }
+    )
+    register_prompt_prefix_resolver(
+        discover_prefixes=_discover_workflow_prompt_prefixes,
+        scan_declared_name=_scan_declared_workflow_name,
+        shared_fallback_dirs=((_WORKFLOW_RUNTIMES_ROOT / "prompts").resolve(),),
+    )
+
+
+def format_single_wake_reason(raw_reason: str) -> str:
+    """Translate one internal trigger token into natural conversational English keeping exact IDs."""
+    cleaned = raw_reason.strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("inner_session(") and "): " in cleaned:
+        prefix, rest = cleaned.split("): ", 1)
+        inner_name = prefix[len("inner_session(") :].strip()
+        return f"from managed inner session `{inner_name}`, {format_single_wake_reason(rest)}"
+    if cleaned in WAKE_REASON_LABELS:
+        return WAKE_REASON_LABELS[cleaned]
+    match = PARENTHETICAL_WAKE_RE.match(cleaned)
+    if match:
+        head = match.group(1).lower()
+        detail = match.group(2).strip()
+        if head == "candidate_nodes_settled":
+            items_txt = [
+                f"{part.split(':', 1)[0].strip()} ({part.split(':', 1)[1].strip()})"
+                if ":" in part
+                else part.strip()
+                for part in detail.split(",")
+                if part.strip()
+            ]
+            return f"candidate node(s) {format_human_list(items_txt)} just settled"
+        if head == "inflight_zero_probe_high_spend":
+            return f"an in-flight worker piled up edits/tokens without running a probe ({detail})"
+        if head in ("inflight_tool_error_loop", "inflight_tool_error_streak"):
+            return f"an in-flight worker hit repeated tool errors ({detail})"
+        if head in ("inflight_multi_compaction_drift", "inflight_multi_compaction_degradation"):
+            return f"an in-flight worker went through multiple context compactions ({detail})"
+        if head == "inflight_unprobed_edits":
+            return f"an in-flight worker accumulated unprobed edits ({detail})"
+        if head == "inflight_step_churn_checkpoint":
+            return (
+                "an in-flight worker reached a high tool-call count within its current turn "
+                f"without settling ({detail})"
+            )
+        if head == "inflight_micro_slice_churn":
+            return (
+                "an in-flight worker accumulated repeated <=120-line micro-slice file reads "
+                f"within its current turn ({detail})"
+            )
+        if head == "inflight_idle_lease_churn":
+            return (
+                "an in-flight worker is holding idle leased evaluation units while running repeated "
+                f"read or slice-read calls in one turn ({detail})"
+            )
+        if head == "zero_hardware_local_self_retire_streak":
+            return (
+                "Explorers retired consecutive candidates locally without running a single "
+                f"hardware evaluation ({detail})"
+            )
+        if head in ("stagnant_frontier", "frontier_stall_streak"):
+            return f"the primary metric has not advanced ({detail})"
+        if head == "local_self_retire_without_promotion_streak":
+            return (
+                "Explorers keep retiring their own candidates without ever asking the blind "
+                f"Checker ({detail})"
+            )
+        if head == "closed_door_zero_external_ref_streak":
+            return (
+                "Explorers ran consecutive non-advancing candidates with zero external primary "
+                f"sources ({detail})"
+            )
+        if head == "idle_units_with_queued_experiments":
+            return (
+                "queued experiment candidates are waiting while evaluation units sit idle without "
+                f"an active launch ({detail})"
+            )
+        if head == "idle_units_with_inflight_explorer_grind":
+            return (
+                "evaluation units are sitting free with an empty queue while an Explorer seat "
+                f"accumulates long single-turn tool or micro-slice churn ({detail})"
+            )
+        if head == "idle_hardware_empty_queue_explorer_grind":
+            return (
+                "all evaluation units have been sitting idle with an empty queue after #0 while "
+                f"active Explorers remain mid-turn without submitting ({detail})"
+            )
+        if head == "experiment_queue_backlog_pressure":
+            return (
+                "the evaluation queue accumulated significant backlog pressure needing batch "
+                f"co-leasing or queue triage ({detail})"
+            )
+        if head in ("zero_eval_burn_imbalance", "inner_zero_eval_burn"):
+            return (
+                "significant time or budget burned with zero formal evaluations completed "
+                f"({detail})"
+            )
+        if head in ("off_node_idle_hardware_imbalance", "inner_process_imbalance"):
+            return (
+                "input-output structural imbalance detected (high off-node overhead or >90% "
+                f"evaluation hardware idle rate: {detail})"
+            )
+        if head == "low_host_disk_space":
+            return f"host free disk space dropped below the safe waterline ({detail})"
+        if head == "checker_turn_timeout":
+            return f"a blind Checker review hit its wall-clock timeout and wrote a diagnostic summary ({detail})"
+        readable_head = head.replace("_", " ")
+        return f"{readable_head} ({detail})" if detail else readable_head
+    if cleaned.startswith("<") and cleaned.endswith(">"):
+        return cleaned
+    return cleaned.replace("_", " ")
+
+
+def format_human_wake_reasons(value: object, empty: str = "routine check-in") -> str:
+    """Format a list of wake trigger strings into natural conversational English."""
+    val = normalize_prompt_value(value)
+    if isinstance(val, str):
+        translated = format_single_wake_reason(val)
+        return translated or empty
+    if isinstance(val, Sequence):
+        items = [format_single_wake_reason(str(item)) for item in val if str(item).strip()]
+        items = [it for it in items if it]
+        return format_human_list(items, empty=empty)
+    return empty
+
+
+def format_human_budget_summary(value: object) -> str:
+    """Format `budget_status` or `spend_telemetry` mappings into readable human prose."""
+    val = normalize_prompt_value(value)
+    if not isinstance(val, Mapping) or not val:
+        return "unbounded (no hard budget caps active)"
+
+    clauses: list[str] = []
+    if "combined_cost_usd" in val or "combined_tokens" in val:
+        c_usd = val.get("combined_cost_usd", 0.0)
+        c_tok = val.get("combined_tokens", 0)
+        usd_s = f"${c_usd:.4f}" if isinstance(c_usd, (int, float)) else str(c_usd)
+        tok_s = f"{c_tok:,}" if isinstance(c_tok, int) else str(c_tok)
+        clauses.append(f"combined spend {usd_s} ({tok_s} tokens)")
+    if "outer_cost_usd" in val or "managed_inner_cost_usd" in val:
+        o_usd = val.get("outer_cost_usd", 0.0)
+        i_usd = val.get("managed_inner_cost_usd", 0.0)
+        o_s = f"${o_usd:.4f}" if isinstance(o_usd, (int, float)) else str(o_usd)
+        i_s = f"${i_usd:.4f}" if isinstance(i_usd, (int, float)) else str(i_usd)
+        clauses.append(f"outer supervision {o_s} vs managed inner runs {i_s}")
+    if "workers_share_pct" in val and "oversight_share_pct" in val:
+        kb_pct = val.get("knowledge_share_pct")
+        if isinstance(kb_pct, (int, float)) and not isinstance(kb_pct, bool) and kb_pct > 0:
+            clauses.append(
+                f"work-vs-overhead split {val['workers_share_pct']}% workers / "
+                f"{val['oversight_share_pct']}% oversight / {kb_pct}% knowledge"
+            )
+        else:
+            clauses.append(
+                f"work-vs-oversight split {val['workers_share_pct']}% workers / "
+                f"{val['oversight_share_pct']}% oversight"
+            )
+    if "elapsed_seconds" in val and val.get("time_budget_seconds") is not None:
+        rem_s = val.get("remaining_seconds")
+        rem_clause = f" ({rem_s}s left)" if rem_s is not None else ""
+        clauses.append(
+            f"time {val['elapsed_seconds']}s / {val['time_budget_seconds']}s{rem_clause}"
+        )
+    if "used_tokens" in val and val.get("token_budget") is not None:
+        u_t = val["used_tokens"]
+        b_t = val["token_budget"]
+        r_t = val.get("remaining_tokens")
+        u_s = f"{u_t:,}" if isinstance(u_t, int) else str(u_t)
+        b_s = f"{b_t:,}" if isinstance(b_t, int) else str(b_t)
+        r_s = (
+            f" ({r_t:,} left)"
+            if isinstance(r_t, int)
+            else (f" ({r_t} left)" if r_t is not None else "")
+        )
+        clauses.append(f"tokens {u_s} / {b_s}{r_s}")
+    if val.get("cost_budget_usd") is not None:
+        b_c = val["cost_budget_usd"]
+        u_c = val.get("used_cost_usd")
+        r_c = val.get("remaining_cost_usd")
+        b_s = f"${b_c:.2f}" if isinstance(b_c, (int, float)) else str(b_c)
+        if u_c is not None and r_c is not None:
+            u_s = f"${u_c:.2f}" if isinstance(u_c, (int, float)) else str(u_c)
+            r_s = f"${r_c:.2f}" if isinstance(r_c, (int, float)) else str(r_c)
+            clauses.append(f"cost {u_s} / {b_s} ({r_s} left)")
+        else:
+            clauses.append(f"cost cap {b_s}")
+    if clauses:
+        return "; ".join(clauses)
+    return format_human_kv(val)
+
+
+def format_human_metrics_summary(value: object) -> str:
+    """Format `target_metrics` or `measurements` lists in natural human language."""
+    val = normalize_prompt_value(value)
+    if not val:
+        return "none recorded"
+    if isinstance(val, str):
+        return val
+    if not isinstance(val, Sequence):
+        return format_human_kv(val)
+
+    items: list[str] = []
+    for row in val:
+        if not isinstance(row, Mapping):
+            items.append(format_human_scalar(row))
+            continue
+        cond = row.get("condition", "default")
+        metric = row.get("metric", "metric")
+        unit = str(row.get("unit") or "").strip()
+        unit_s = f" {unit}" if unit else ""
+        if "expected_value" in row and row.get("expected_value") is not None:
+            exp_v = row.get("expected_value")
+            direction = row.get("direction", "")
+            dir_s = f", {direction} better" if direction else ""
+            rat = str(row.get("rationale") or "").strip()
+            rat_s = f" ({rat})" if rat else ""
+            items.append(f"`{cond} / {metric}` target {exp_v}{unit_s}{dir_s}{rat_s}")
+        else:
+            m_val = row.get("value")
+            status = row.get("status", "valid")
+            ev = str(row.get("evidence") or "").strip()
+            ev_s = f" [from {ev}]" if ev else ""
+            val_s = f"{m_val}{unit_s}" if m_val is not None else "null"
+            items.append(f"`{cond} / {metric}` = {val_s} ({status}){ev_s}")
+    return "; ".join(items)

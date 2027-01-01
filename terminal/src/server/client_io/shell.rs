@@ -3,17 +3,6 @@ use ratatui::layout::Rect;
 use crate::app;
 use crate::protocol::{self, FrameData};
 
-#[cfg(test)]
-pub(in crate::server) fn snapshot(
-    app: &app::App,
-    boot_id: &str,
-    revision: u64,
-    config_diagnostic: Option<&str>,
-    location: Option<&crate::server::client_io::clients::ClientShellLocation>,
-) -> protocol::ClientShellSnapshot {
-    snapshot_with_completions(app, boot_id, revision, config_diagnostic, location).0
-}
-
 pub(in crate::server) fn snapshot_with_completions(
     app: &app::App,
     boot_id: &str,
@@ -230,7 +219,6 @@ pub(in crate::server) fn snapshot_with_completions(
         revision,
         config_diagnostic: config_diagnostic.map(str::to_owned),
         server_keybindings_toml: app.client_shell_keybindings_profile().map(str::to_owned),
-        integration_updates_available: app.state.integration_updates_available(),
         focused_workspace_id,
         focused_tab_id,
         focused_pane_id,
@@ -730,33 +718,6 @@ mod tests {
             .terminal_runtimes
             .values()
             .all(|runtime| runtime.test_scroll_metrics_reads() == 1));
-    }
-
-    #[test]
-    fn snapshot_badges_only_outdated_integrations() {
-        let (_api_tx, api_rx) = crate::api::api_request_channel();
-        let mut app = crate::app::App::new(
-            &crate::config::Config::default(),
-            crate::app::AppPolicy::TEST,
-            None,
-            api_rx,
-            crate::api::EventHub::default(),
-        );
-        app.state.integration_recommendations =
-            vec![crate::integration::IntegrationRecommendation {
-                target: crate::api::types::IntegrationTarget::Claude,
-                label: "claude",
-                command: "claude",
-                available: true,
-                path: std::path::PathBuf::from("claude-hook"),
-                state: crate::integration::IntegrationStatusKind::NotInstalled,
-            }];
-
-        assert!(!snapshot(&app, "boot", 1, None, None).integration_updates_available);
-
-        app.state.integration_recommendations[0].state =
-            crate::integration::IntegrationStatusKind::Outdated;
-        assert!(snapshot(&app, "boot", 2, None, None).integration_updates_available);
     }
 
     #[test]

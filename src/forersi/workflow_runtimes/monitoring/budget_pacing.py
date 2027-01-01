@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -60,12 +61,12 @@ MAX_SIBLING_OUTER_SESSION_SCAN = 128
 REFERENCE_HORIZON_SECONDS = 3600.0
 _SPEND_CONFIDENCE_TOKENS = 200_000.0
 _MIN_PROACTIVE_KNOWLEDGE_CYCLES = 1.25
-_PROACTIVE_INFRA_PAYBACK_SECONDS = 180.0
-_LLM_ORCHESTRATION_OVERHEAD_SECONDS = 35.0
 
 __all__ = [
+    "AUTH_STOP_KEYWORDS",
     "DEFAULT_COMBINED_COST_BUDGET_USD",
     "PARENT_OUTER_SESSION_FILENAME",
+    "ROLLING_QUOTA_KEYWORDS",
     "EffectiveSessionBudgetSnapshot",
     "OperatorPauseState",
     "OversightSpendBreakdown",
@@ -80,15 +81,55 @@ __all__ = [
     "exhausted_budget_axes",
     "find_managed_inner_directories",
     "format_oversight_split_clause",
+    "is_controlled_operator_stop_reason",
     "is_outer_supervising_session",
     "is_owned_by_outer_session",
+    "is_parent_controlled_sidecar_stop_reason",
     "operator_pause_state_path",
     "parent_outer_session_path",
+    "parse_quota_stop_actor_and_model",
     "read_operator_pause_state",
     "read_parent_outer_session_dir",
+    "read_saved_paused_at_epoch",
     "resolve_effective_session_budget_and_usage",
     "write_parent_outer_session_pointer",
 ]
+
+ROLLING_QUOTA_KEYWORDS = (
+    "quota",
+    "allowance",
+    "billing limit",
+    "insufficient_quota",
+    "rate limit",
+    "usage limit",
+)
+AUTH_STOP_KEYWORDS = (
+    "not signed in",
+    "credentials",
+    "authenticate",
+    "authentication",
+    "sign in",
+    "login",
+    "unauthorized",
+)
+_PARENT_CONTROLLED_SIDECAR_STOP_REASONS = (
+    "parent session closing",
+    "parent session stopping",
+    "watchdog disabled on parent session",
+    "live knowledge curation interval set to 0",
+    "manual knowledge flush finished while automatic interval is 0",
+    "manual knowledge pass finished while automatic interval is 0",
+    "checker role disabled on parent session",
+    "knowledge role disabled on parent session",
+    "checker quota set to 0 on parent session",
+    "knowledge quota set to 0 on parent session",
+)
+_QUOTA_MEMBER_MODEL_RE = re.compile(
+    r"(?:Model quota or billing limit reached on\s+([^\s(:.,]+)(?:\s*\(([^)]+)\))?"
+    r"|Model quota or billing limit reached for all configured\s+([A-Za-z0-9_-]+)\s+models"
+    r"|Per-harness budget reached\s*\(([^)]+)\))",
+    flags=re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,55 +342,12 @@ class OversightSpendBreakdown:
 class ProportionalPacingSnapshot:
     """Continuous physical-ratio pacing parameters derived from task horizon, eval speed, and spend share."""
 
-    horizon_scale: float
-    time_budget_seconds: float | None
-    elapsed_seconds: float
-    remaining_time_seconds: float | None
-    remaining_time_ratio: float
-    estimated_node_cycle_seconds: float
-    estimated_remaining_cycles: float | None
-    spend_confidence: float
-    worker_share: float
-    oversight_share: float
-    knowledge_share: float
-    non_execution_share: float
-    outer_spend_share: float
-    target_non_execution_share: float
-    target_knowledge_share: float
-    target_outer_share: float
     overhead_dilation: float
-    knowledge_overhead_dilation: float
-    outer_overhead_dilation: float
     watchdog_fallback_seconds: int
-    cold_start_stall_seconds: int
     outer_min_review_gap_seconds: float
     outer_verification_horizon_seconds: int
     proactive_knowledge_scout_allowed: bool
-    knowledge_scope_max_cards: int
     default_knowledge_curation_interval: int
-    primary_study_target_sources: int
-    primary_study_target_leads: int
-
-    def is_proactive_infra_amortized(
-        self,
-        *,
-        eval_duration_p50_seconds: float,
-        startup_load_p50_seconds: float,
-        explorer_slots: int = 1,
-        include_deterministic_contract_savings: bool = False,
-    ) -> bool:
-        """Return `True` when expected remaining runs amortize an LLM eval-infra optimization turn."""
-        if self.estimated_remaining_cycles is None:
-            return True
-        if self.estimated_remaining_cycles <= 0.0:
-            return False
-        safe_load = _finite_non_negative(startup_load_p50_seconds)
-        safe_eval = _finite_non_negative(eval_duration_p50_seconds)
-        per_run_saveable = max(0.0, safe_load, 0.25 * safe_eval)
-        if include_deterministic_contract_savings:
-            per_run_saveable += _LLM_ORCHESTRATION_OVERHEAD_SECONDS
-        expected_remaining_runs = self.estimated_remaining_cycles * max(1, int(explorer_slots))
-        return (expected_remaining_runs * per_run_saveable) >= _PROACTIVE_INFRA_PAYBACK_SECONDS
 
 
 def _finite_non_negative(value: float | None, *, default: float = 0.0) -> float:
@@ -396,22 +394,6 @@ def _compute_overhead_dilation(
     return 1.0 + 4.0 * clamped_conf * (excess**1.5)
 
 
-def _compute_knowledge_overhead_dilation(
-    actual_share: float,
-    target_share: float,
-    *,
-    confidence: float,
-) -> float:
-    """Compute smooth `>= 1.0` knowledge-curation dilation from relative knowledge-share overrun."""
-    clamped_actual = min(1.0, _finite_non_negative(actual_share))
-    clamped_target = min(0.5, max(0.02, _finite_non_negative(target_share, default=0.05)))
-    clamped_conf = min(1.0, _finite_non_negative(confidence))
-    if clamped_actual <= clamped_target or clamped_conf <= 0.0:
-        return 1.0
-    overrun_ratio = (clamped_actual - clamped_target) / clamped_target
-    return 1.0 + clamped_conf * (overrun_ratio**1.2)
-
-
 def compute_proportional_pacing(
     *,
     time_budget_seconds: float | None,
@@ -428,16 +410,14 @@ def compute_proportional_pacing(
     configured_watchdog_default: int = 1800,
 ) -> ProportionalPacingSnapshot:
     """Derive cliff-free continuous pacing parameters from physical horizon, node cycle, and overhead shares."""
+    _ = worker_share
     valid_budget = _finite_positive(time_budget_seconds)
     safe_elapsed = _finite_non_negative(elapsed_seconds)
     h_scale = horizon_depth_scale(valid_budget)
 
-    if valid_budget is not None:
-        remaining_time: float | None = max(0.0, valid_budget - safe_elapsed)
-        remaining_ratio = remaining_time / valid_budget
-    else:
-        remaining_time = None
-        remaining_ratio = 1.0
+    remaining_time: float | None = (
+        max(0.0, valid_budget - safe_elapsed) if valid_budget is not None else None
+    )
 
     eval_p50 = _finite_positive(eval_duration_p50_seconds) or 0.0
     node_p50 = _finite_positive(node_duration_p50_seconds) or 0.0
@@ -452,7 +432,6 @@ def compute_proportional_pacing(
 
     safe_tokens = max(0, int(total_tokens))
     confidence = safe_tokens / (safe_tokens + _SPEND_CONFIDENCE_TOKENS) if safe_tokens > 0 else 0.0
-    clamped_worker = min(1.0, _finite_non_negative(worker_share))
     clamped_oversight = min(1.0, _finite_non_negative(oversight_share))
     clamped_knowledge = min(1.0, _finite_non_negative(knowledge_share))
     non_exec_share = min(1.0, clamped_oversight + clamped_knowledge)
@@ -464,11 +443,6 @@ def compute_proportional_pacing(
     target_outer = 0.14 * (0.55 + 0.45 * h_scale)
 
     dilation = _compute_overhead_dilation(non_exec_share, target_non_exec, confidence=confidence)
-    knowledge_dilation = _compute_knowledge_overhead_dilation(
-        clamped_knowledge,
-        target_knowledge,
-        confidence=confidence,
-    )
     outer_dilation = _compute_overhead_dilation(clamped_outer, target_outer, confidence=confidence)
 
     base_default = max(60, int(configured_watchdog_default))
@@ -481,14 +455,6 @@ def compute_proportional_pacing(
         base_wd = min(base_default, max(min(120, round(valid_budget * 0.45)), round(raw_wd)))
         max_wd = max(base_wd, min(base_default, round(valid_budget * 0.75)))
     wd_fallback = max(60, min(max_wd, round(base_wd * dilation)))
-
-    if valid_budget is None:
-        cold_stall = 600
-    else:
-        cold_stall = max(
-            min(240, round(valid_budget * 0.45)),
-            min(600, round(valid_budget * (0.45 - 0.15 * h_scale))),
-        )
 
     outer_base_gap = max(est_cycle, 180.0 + 420.0 * h_scale)
     outer_min_gap = outer_base_gap * outer_dilation
@@ -507,46 +473,19 @@ def compute_proportional_pacing(
     proactive_kb_allowed = bool(
         has_cycle_headroom and has_knowledge_headroom and has_combined_headroom
     )
-    kb_max_cards = max(1, min(3, round(1.0 + 2.0 * (h_scale**1.3) / dilation)))
     long_kb_interval = max(DEFAULT_KNOWLEDGE_CURATION_INTERVAL, max(1, int(explorer_slots)))
     default_kb_interval = max(
         2,
         round(1.5 + (long_kb_interval - 1.5) * (h_scale**1.25)),
     )
-    study_sources = max(1, round(1.0 + 13.0 * h_scale))
-    study_leads = max(3, round(3.0 + 27.0 * h_scale))
 
     return ProportionalPacingSnapshot(
-        horizon_scale=round(h_scale, 4),
-        time_budget_seconds=valid_budget,
-        elapsed_seconds=round(safe_elapsed, 1),
-        remaining_time_seconds=(round(remaining_time, 1) if remaining_time is not None else None),
-        remaining_time_ratio=round(remaining_ratio, 4),
-        estimated_node_cycle_seconds=round(est_cycle, 1),
-        estimated_remaining_cycles=(
-            round(est_remaining_cycles, 2) if est_remaining_cycles is not None else None
-        ),
-        spend_confidence=round(confidence, 4),
-        worker_share=round(clamped_worker, 4),
-        oversight_share=round(clamped_oversight, 4),
-        knowledge_share=round(clamped_knowledge, 4),
-        non_execution_share=round(non_exec_share, 4),
-        outer_spend_share=round(clamped_outer, 4),
-        target_non_execution_share=round(target_non_exec, 4),
-        target_knowledge_share=round(target_knowledge, 4),
-        target_outer_share=round(target_outer, 4),
         overhead_dilation=round(dilation, 3),
-        knowledge_overhead_dilation=round(knowledge_dilation, 3),
-        outer_overhead_dilation=round(outer_dilation, 3),
         watchdog_fallback_seconds=int(wd_fallback),
-        cold_start_stall_seconds=int(cold_stall),
         outer_min_review_gap_seconds=round(outer_min_gap, 1),
         outer_verification_horizon_seconds=int(outer_verif_horizon),
         proactive_knowledge_scout_allowed=proactive_kb_allowed,
-        knowledge_scope_max_cards=kb_max_cards,
         default_knowledge_curation_interval=default_kb_interval,
-        primary_study_target_sources=study_sources,
-        primary_study_target_leads=study_leads,
     )
 
 
@@ -1045,13 +984,12 @@ def find_outer_supervisor_directory(
         if sandbox_sibling_outputs.is_dir() and sandbox_sibling_outputs not in search_roots:
             search_roots.append(sandbox_sibling_outputs)
 
-    inner_name = inner_resolved.name
-    inner_resolved_str = str(inner_resolved)
     scanned = 0
     for root_dir in search_roots:
         with suppress(OSError):
             for candidate in sorted(root_dir.iterdir(), key=lambda entry: entry.name):
                 if scanned >= MAX_SIBLING_OUTER_SESSION_SCAN:
+                    _OUTER_SUPERVISOR_NEGATIVE_CACHE[inner_resolved] = now_mono
                     return None
                 if not candidate.is_dir() or candidate.resolve() == inner_resolved:
                     continue
@@ -1070,13 +1008,16 @@ def find_outer_supervisor_directory(
                     )
                 if not refs:
                     continue
+                candidate_resolved = candidate.resolve()
                 for ref in refs:
-                    if ref in (inner_name, inner_resolved_str) or Path(ref).name == inner_name:
-                        return candidate.resolve()
                     target_dir = _resolve_session_reference_directory(candidate.parent, ref)
-                    if target_dir is not None and target_dir == inner_resolved:
+                    if (
+                        target_dir is not None
+                        and target_dir == inner_resolved
+                        and is_owned_by_outer_session(inner_resolved, candidate_resolved)
+                    ):
                         _OUTER_SUPERVISOR_NEGATIVE_CACHE.pop(inner_resolved, None)
-                        return candidate.resolve()
+                        return candidate_resolved
     _OUTER_SUPERVISOR_NEGATIVE_CACHE[inner_resolved] = now_mono
     return None
 
@@ -1250,3 +1191,71 @@ def read_checkpoint_json(session_dir: Path) -> dict[str, object]:
         if isinstance(raw, dict):
             return {str(k): v for k, v in raw.items()}
     return {}
+
+
+def is_parent_controlled_sidecar_stop_reason(stop_reason: str | None) -> bool:
+    """Return whether `stop_reason` records a parent session disabling or closing a companion sidecar."""
+    if not stop_reason:
+        return False
+    lower = " ".join(stop_reason.split()).strip().lower()
+    for prefix in ("paused by user request:", "paused by operator:", "stopped by operator:"):
+        if lower.startswith(prefix):
+            lower = lower.removeprefix(prefix).strip()
+            break
+    return lower.rstrip(".") in _PARENT_CONTROLLED_SIDECAR_STOP_REASONS
+
+
+def is_controlled_operator_stop_reason(stop_reason: str | None) -> bool:
+    """Return whether `stop_reason` is a deliberate operator pause/stop or parent-controlled sidecar stop."""
+    if stop_reason is None:
+        return False
+    lower = " ".join(stop_reason.split()).strip().lower()
+    if not lower:
+        return True
+    if is_parent_controlled_sidecar_stop_reason(lower):
+        return True
+    return lower in (
+        "paused from ui",
+        "stopped from ui",
+        "paused by user",
+        "stopped by user",
+    ) or lower.startswith(
+        (
+            "paused by ",
+            "stopped by user",
+            "paused from ui",
+            "stopped from ui",
+        )
+    )
+
+
+def parse_quota_stop_actor_and_model(raw_reason: str) -> tuple[str, str]:
+    """Extract `(member_label, model_or_harness)` from a canonical quota or harness-cap stop string."""
+    match = _QUOTA_MEMBER_MODEL_RE.search(raw_reason)
+    if match is None:
+        return ("", "")
+    member = (match.group(1) or match.group(3) or "").strip()
+    model = (match.group(2) or match.group(4) or "").strip()
+    return (member, model)
+
+
+def read_saved_paused_at_epoch(session_directory: Path) -> float | None:
+    """Return explicit `paused_at` epoch seconds from `runtime/workflow.json`, or `mtime` fallback."""
+    record_path = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    try:
+        record_stat = record_path.stat()
+        raw_record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if isinstance(raw_record, dict):
+        saved_paused_at = raw_record.get("paused_at")
+        if (
+            isinstance(saved_paused_at, int | float)
+            and not isinstance(saved_paused_at, bool)
+            and math.isfinite(float(saved_paused_at))
+            and float(saved_paused_at) > 0.0
+        ):
+            return float(saved_paused_at)
+    return record_stat.st_mtime_ns / 1_000_000_000.0

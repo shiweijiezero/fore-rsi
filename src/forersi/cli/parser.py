@@ -28,8 +28,8 @@ _NO_VALUE_FLAGS: frozenset[str] = frozenset(
         "--allow-risk",
         "--elastic-slots",
         "--no-elastic-slots",
-        "--auto-resume-on-quota-reset",
-        "--no-auto-resume-on-quota-reset",
+        "--drain-on-budget",
+        "--no-drain-on-budget",
     }
 )
 
@@ -82,6 +82,7 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
     arguments = coalesce_repeated_option(arguments, "--skill")
     arguments = coalesce_repeated_option(arguments, "--knowledge")
     arguments = coalesce_repeated_option(arguments, "--account-profile", join_separator=";")
+    arguments = coalesce_repeated_option(arguments, "--account-pool", join_separator=";")
     if arguments == ["--version"]:
         print(f"forersi {_forersi_version()}")
         raise SystemExit(0)
@@ -254,7 +255,7 @@ def coalesce_repeated_option(
                     break
                 index += 1
             values = arguments[start + 1 : index]
-        if not any(part.strip() for value in values for part in value.split(",")):
+        if not any(part.strip() for value in values for part in value.split(join_separator)):
             target_noun = "session name" if normalized_target == "--reference" else "value"
             print(f"forersi: {option_name} requires at least one {target_noun}.", file=sys.stderr)
             raise SystemExit(2)
@@ -271,7 +272,13 @@ def coalesce_repeated_option(
     while cursor < limit:
         if cursor in span_by_start:
             if cursor == first_start:
-                result.append(f"{option_name}={join_separator.join(merged_values)}")
+                if any(value.startswith("-") for value in merged_values) and not any(
+                    join_separator in value for value in merged_values
+                ):
+                    result.append(f"{option_name}={join_separator.join(merged_values)}")
+                else:
+                    result.append(option_name)
+                    result.extend(merged_values)
             cursor = span_by_start[cursor]
         else:
             result.append(arguments[cursor])

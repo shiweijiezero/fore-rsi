@@ -40,7 +40,7 @@ from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_text
 from forersi.agent_runtimes.usage.pricing import estimate_call_cost, load_pricing_overrides
 from forersi.agent_runtimes.usage.summary import TokenUsage
 from forersi.config import ReasoningEffort, WorkflowConfig
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import exclusive_file_lock, remove_directory_tree, write_private_text
 from forersi.workflow_runtimes.types import RequiredText, WorkflowState
 
 if TYPE_CHECKING:
@@ -301,30 +301,35 @@ def upsert_subworkflow_binding(
 ) -> None:
     """Insert or update `binding` by `name` inside `<session>/runtime/subworkflows.json`."""
     record_file = subworkflows_record_path(session_directory)
-    existing = list(read_subworkflow_bindings(session_directory))
-    replaced = False
-    for idx, item in enumerate(existing):
-        if item.name == binding.name:
-            existing[idx] = binding
-            replaced = True
-            break
-    if not replaced:
-        existing.append(binding)
-    serialized = {
-        "subworkflows": [
-            {
-                "name": item.name,
-                "workflow_name": item.workflow_name,
-                "directory": str(item.directory),
-                "node_id": item.node_id,
-                "state": item.state,
-                "summary": item.summary,
-            }
-            for item in existing
-        ]
-    }
     record_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(record_file, json.dumps(serialized, ensure_ascii=False, indent=2) + "\n")
+    lock_path = record_file.parent / f".{record_file.name}.lock"
+    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+        existing = list(read_subworkflow_bindings(session_directory))
+        replaced = False
+        for idx, item in enumerate(existing):
+            if item.name == binding.name:
+                existing[idx] = binding
+                replaced = True
+                break
+        if not replaced:
+            existing.append(binding)
+        serialized = {
+            "subworkflows": [
+                {
+                    "name": item.name,
+                    "workflow_name": item.workflow_name,
+                    "directory": str(item.directory),
+                    "node_id": item.node_id,
+                    "state": item.state,
+                    "summary": item.summary,
+                }
+                for item in existing
+            ]
+        }
+        write_private_text(
+            record_file,
+            json.dumps(serialized, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        )
 
 
 def remove_subworkflow_binding(session_directory: Path, name: str) -> None:
@@ -333,29 +338,36 @@ def remove_subworkflow_binding(session_directory: Path, name: str) -> None:
     if not clean_name:
         return
     record_file = subworkflows_record_path(session_directory)
-    if not record_file.is_file():
+    if not record_file.parent.is_dir():
         return
-    remaining = [
-        item for item in read_subworkflow_bindings(session_directory) if item.name != clean_name
-    ]
-    if not remaining:
-        with suppress(OSError):
-            record_file.unlink(missing_ok=True)
-        return
-    serialized = {
-        "subworkflows": [
-            {
-                "name": item.name,
-                "workflow_name": item.workflow_name,
-                "directory": str(item.directory),
-                "node_id": item.node_id,
-                "state": item.state,
-                "summary": item.summary,
-            }
-            for item in remaining
+    lock_path = record_file.parent / f".{record_file.name}.lock"
+    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+        if not record_file.is_file():
+            return
+        remaining = [
+            item for item in read_subworkflow_bindings(session_directory) if item.name != clean_name
         ]
-    }
-    write_private_text(record_file, json.dumps(serialized, ensure_ascii=False, indent=2) + "\n")
+        if not remaining:
+            with suppress(OSError):
+                record_file.unlink(missing_ok=True)
+            return
+        serialized = {
+            "subworkflows": [
+                {
+                    "name": item.name,
+                    "workflow_name": item.workflow_name,
+                    "directory": str(item.directory),
+                    "node_id": item.node_id,
+                    "state": item.state,
+                    "summary": item.summary,
+                }
+                for item in remaining
+            ]
+        }
+        write_private_text(
+            record_file,
+            json.dumps(serialized, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        )
 
 
 def subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:

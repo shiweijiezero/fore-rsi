@@ -18,6 +18,7 @@ from pydantic import Field
 
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
+from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -30,6 +31,7 @@ from forersi.workflow_runtimes.exploration_pool.record_markdown import (
     resolve_item_knowledge_refs,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import resolve_effective_time_budget
+from forersi.workflow_runtimes.handoffs.prompt_filters import format_single_wake_reason
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     TARGET_PROFILE_FILENAME,
     probe_network_reachability,
@@ -38,7 +40,6 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
 from forersi.workflow_runtimes.monitoring.budget_pacing import compute_proportional_pacing
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     read_pool_items_safe,
-    summarize_external_landmarks,
 )
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -61,12 +62,15 @@ __all__ = [
     "LiveWakeEvaluation",
     "SidecarKnowledgeLiveCheckpoint",
     "SidecarKnowledgeLiveWorkflow",
+    "count_mature_settled_nodes",
     "count_positive_settled_nodes",
+    "count_recent_consecutive_non_mature",
     "count_recent_consecutive_retirements",
     "count_settled_nodes",
     "evaluate_live_wake",
     "has_settled_baseline",
     "normalize_focus_note",
+    "resolve_last_mature_settled_count",
     "resolve_last_positive_settled_count",
     "resolve_live_pacing_params",
     "resolve_live_wake_reason",
@@ -87,6 +91,7 @@ class SidecarKnowledgeLiveCheckpoint(KnowledgeCheckpointBase):
     opening_pioneer_done: bool = False
     last_seen_settled_count: int = 0
     last_positive_settled_count: int | None = None
+    last_mature_settled_count: int | None = None
     last_turn_epoch: float = 0.0
     pending_focuses: list[str] = Field(default_factory=list)
     seen_disproved_node_ids: list[str] = Field(default_factory=list)
@@ -106,6 +111,8 @@ class LiveWakeEvaluation:
     is_stagnation_scouting_turn: bool
     disproof_due: bool = False
     pending_disproved_node_ids: tuple[str, ...] = ()
+    mature_settled_count: int = 0
+    recent_consecutive_non_mature: int = 0
 
 
 def normalize_focus_note(raw_focus: str | None) -> str:
@@ -116,14 +123,18 @@ def normalize_focus_note(raw_focus: str | None) -> str:
 
 
 def has_settled_baseline(items: Sequence[ExplorationItem]) -> bool:
-    """Return `True` once `#0` baseline has settled, recorded a clean experiment result, or valid/reference measurements."""
+    """Return `True` once `#0` baseline produced in the active session has settled or recorded valid/reference results."""
     for item in items:
-        if (item.exploration_id or "").strip() == BASELINE_ID and (
-            item.status in SETTLED_EXPLORATION_STATUSES
-            or item.has_clean_experiment_result()
-            or any(
-                m.status in ("valid", "reference") and m.value is not None
-                for m in item.measurements
+        if (
+            (item.exploration_id or "").strip() == BASELINE_ID
+            and item.reused_from is None
+            and (
+                item.status in SETTLED_EXPLORATION_STATUSES
+                or item.has_clean_experiment_result()
+                or any(
+                    m.status in ("valid", "reference") and m.value is not None
+                    for m in item.measurements
+                )
             )
         ):
             return True
@@ -164,6 +175,11 @@ def count_settled_nodes(items: Sequence[ExplorationItem]) -> int:
     return len(_active_session_settled_items(items))
 
 
+def count_mature_settled_nodes(items: Sequence[ExplorationItem]) -> int:
+    """Count non-baseline `mature` promotions produced in the active session."""
+    return sum(1 for item in _active_session_settled_items(items) if item.status == "mature")
+
+
 def count_positive_settled_nodes(items: Sequence[ExplorationItem]) -> int:
     """Count non-baseline `mature` and `reference` nodes produced in the active session."""
     return sum(
@@ -171,6 +187,18 @@ def count_positive_settled_nodes(items: Sequence[ExplorationItem]) -> int:
         for item in _active_session_settled_items(items)
         if item.status in _POSITIVE_SETTLED_STATUSES
     )
+
+
+def count_recent_consecutive_non_mature(items: Sequence[ExplorationItem]) -> int:
+    """Count trailing consecutive non-`mature` nodes (`retired` or `reference`) at the chronological tail."""
+    ordered = _order_by_settlement_time(_active_session_settled_items(items))
+    streak = 0
+    for item in reversed(ordered):
+        if item.status != "mature":
+            streak += 1
+        else:
+            break
+    return streak
 
 
 def count_recent_consecutive_retirements(items: Sequence[ExplorationItem]) -> int:
@@ -183,6 +211,22 @@ def count_recent_consecutive_retirements(items: Sequence[ExplorationItem]) -> in
         else:
             break
     return streak
+
+
+def resolve_last_mature_settled_count(
+    checkpoint: SidecarKnowledgeLiveCheckpoint,
+    items: Sequence[ExplorationItem],
+) -> tuple[int, bool]:
+    """Resolve `last_mature_settled_count`, migrating legacy checkpoints cleanly on first read."""
+    if checkpoint.last_mature_settled_count is not None:
+        return max(0, checkpoint.last_mature_settled_count), False
+    if not checkpoint.opening_pioneer_done and checkpoint.last_seen_settled_count <= 0:
+        return 0, False
+    ordered = _order_by_settlement_time(_active_session_settled_items(items))
+    seen_prefix = ordered[: max(0, checkpoint.last_seen_settled_count)]
+    inferred = sum(1 for item in seen_prefix if item.status == "mature")
+    checkpoint.last_mature_settled_count = inferred
+    return inferred, True
 
 
 def resolve_last_positive_settled_count(
@@ -252,23 +296,17 @@ def resolve_live_pacing_params(
         explorer_slots=max(1, int(explorer_slots)),
         configured_watchdog_default=int(max(60.0, base_interval_seconds)),
     )
-    kb_dilation = max(1.0, float(pacing.knowledge_overhead_dilation))
     if effective_budget is None:
-        eff_interval = max(60.0, float(base_interval_seconds)) * kb_dilation
-        eff_retired_cooldown = max(
-            eff_interval, DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS * kb_dilation
-        )
+        eff_interval = max(60.0, float(base_interval_seconds))
+        eff_retired_cooldown = max(eff_interval, DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS)
     else:
-        eff_interval = (
-            max(
-                120.0,
-                min(float(base_interval_seconds), float(pacing.watchdog_fallback_seconds)),
-            )
-            * kb_dilation
+        eff_interval = max(
+            120.0,
+            min(float(base_interval_seconds), float(pacing.watchdog_fallback_seconds)),
         )
         eff_retired_cooldown = max(
             eff_interval,
-            min(DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS * kb_dilation, eff_interval * 2.0),
+            min(DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS, eff_interval * 2.0),
         )
     proactive_allowed = bool(allow_proactive_scouting and pacing.proactive_knowledge_scout_allowed)
     return eff_interval, eff_retired_cooldown, proactive_allowed
@@ -279,6 +317,7 @@ def evaluate_live_wake(
     *,
     last_seen_settled_count: int,
     last_positive_settled_count: int,
+    last_mature_settled_count: int | None = None,
     last_turn_epoch: float,
     opening_pioneer_done: bool,
     interval_seconds: float = DEFAULT_LIVE_KNOWLEDGE_INTERVAL_SECONDS,
@@ -322,10 +361,22 @@ def evaluate_live_wake(
     positive_settled_count = sum(
         1 for item in settled_ordered if item.status in _POSITIVE_SETTLED_STATUSES
     )
+    mature_settled_count = sum(1 for item in settled_ordered if item.status == "mature")
+    baseline_mature = (
+        max(0, last_mature_settled_count)
+        if last_mature_settled_count is not None
+        else sum(
+            1
+            for item in settled_ordered[: max(0, last_seen_settled_count)]
+            if item.status == "mature"
+        )
+    )
     settled_delta = max(0, settled_count - max(0, last_seen_settled_count))
     positive_delta = max(0, positive_settled_count - max(0, last_positive_settled_count))
-    retired_delta = max(0, settled_delta - positive_delta)
+    mature_delta = max(0, mature_settled_count - baseline_mature)
+    non_mature_delta = max(0, settled_delta - mature_delta)
     recent_retirements = count_recent_consecutive_retirements(items)
+    recent_non_mature = count_recent_consecutive_non_mature(items)
 
     periodic_enabled = kb_interval is None or kb_interval > 0
     current_epoch = time.time() if now is None else now
@@ -348,8 +399,9 @@ def evaluate_live_wake(
     is_stagnation_scouting_turn = (
         allow_proactive_scouting
         and opening_pioneer_done
-        and positive_delta == 0
-        and retired_delta >= STAGNATION_RETIREMENT_STREAK_THRESHOLD
+        and mature_delta == 0
+        and settled_delta > 0
+        and max(non_mature_delta, recent_non_mature) >= STAGNATION_RETIREMENT_STREAK_THRESHOLD
     )
 
     periodic_due = False
@@ -360,12 +412,26 @@ def evaluate_live_wake(
         if positive_delta > 0:
             interval_elapsed = elapsed >= interval_seconds
             if kb_interval is not None and kb_interval > 0:
-                positive_ready = positive_delta >= kb_interval
+                min_positive_cooldown = min(
+                    float(interval_seconds),
+                    max(60.0, float(interval_seconds) * 0.5),
+                )
+                cooldown_ok = last_turn_epoch <= 0.0 or elapsed >= min_positive_cooldown
+                positive_ready = positive_delta >= kb_interval and cooldown_ok
             else:
+                min_positive_cooldown = float(interval_seconds)
                 positive_ready = not require_interval_for_positive_when_unbounded
             periodic_due = positive_ready or interval_elapsed
             if not periodic_due:
-                wait_interval_seconds = float(interval_seconds)
+                wait_interval_seconds = (
+                    min_positive_cooldown
+                    if (
+                        kb_interval is not None
+                        and kb_interval > 0
+                        and positive_delta >= kb_interval
+                    )
+                    else float(interval_seconds)
+                )
         elif settled_delta > 0:
             effective_batch_threshold = (
                 min(retired_batch_threshold, STAGNATION_RETIREMENT_STREAK_THRESHOLD)
@@ -397,6 +463,8 @@ def evaluate_live_wake(
         is_stagnation_scouting_turn=is_stagnation_scouting_turn,
         disproof_due=disproof_due,
         pending_disproved_node_ids=pending_disproved_node_ids,
+        mature_settled_count=mature_settled_count,
+        recent_consecutive_non_mature=recent_non_mature,
     )
 
 
@@ -440,7 +508,7 @@ class SidecarKnowledgeLiveWorkflow(
             --> inspect primary workspaces/`artifacts/`/transcripts/`cache/` first, scout external
                 blind spots, send 1-line tips to relevant explorers when warranted, edit private
                 `draft/` workspace (merge/rewrite/retire first), atomically publish & clear shadows
-            --> unified 2-compaction 55% lossless rotation via `rotate_lead_if_needed`
+            --> unified 4-compaction 55% (force 5) lossless rotation via `rotate_lead_if_needed`
     """
 
     workflow_name = "sidecar-knowledge-live"
@@ -538,7 +606,11 @@ class SidecarKnowledgeLiveWorkflow(
                 self.checkpoint,
                 items,
             )
-            if migrated:
+            baseline_mature, migrated_mature = resolve_last_mature_settled_count(
+                self.checkpoint,
+                items,
+            )
+            if migrated or migrated_mature:
                 self.save_checkpoint()
             eff_interval, eff_retired_cooldown, eff_proactive = await asyncio.to_thread(
                 resolve_live_pacing_params,
@@ -552,6 +624,7 @@ class SidecarKnowledgeLiveWorkflow(
                 items,
                 last_seen_settled_count=self.checkpoint.last_seen_settled_count,
                 last_positive_settled_count=baseline_positive,
+                last_mature_settled_count=baseline_mature,
                 last_turn_epoch=self.checkpoint.last_turn_epoch,
                 opening_pioneer_done=self.checkpoint.opening_pioneer_done,
                 interval_seconds=eff_interval,
@@ -596,6 +669,7 @@ class SidecarKnowledgeLiveWorkflow(
                     focuses=tuple(self.checkpoint.pending_focuses),
                     settled_count=wake_eval.settled_count,
                     positive_settled_count=wake_eval.positive_settled_count,
+                    mature_settled_count=wake_eval.mature_settled_count,
                     is_stagnation_scouting_turn=wake_eval.is_stagnation_scouting_turn,
                     baseline_settled=baseline_settled,
                     disproved_node_ids=wake_eval.pending_disproved_node_ids,
@@ -613,6 +687,7 @@ class SidecarKnowledgeLiveWorkflow(
                     focuses=tuple(self.checkpoint.pending_focuses),
                     settled_count=wake_eval.settled_count,
                     positive_settled_count=wake_eval.positive_settled_count,
+                    mature_settled_count=wake_eval.mature_settled_count,
                     is_stagnation_scouting_turn=False,
                     baseline_settled=baseline_settled,
                 )
@@ -635,6 +710,7 @@ class SidecarKnowledgeLiveWorkflow(
         focuses: Sequence[str] = (),
         settled_count: int = 0,
         positive_settled_count: int = 0,
+        mature_settled_count: int | None = None,
         is_stagnation_scouting_turn: bool = False,
         network_reachability: str | None = None,
         baseline_settled: bool | None = None,
@@ -655,10 +731,12 @@ class SidecarKnowledgeLiveWorkflow(
             collect_primary_node_coordinates,
             target_session,
         )
-        external_landmark_lines, has_unbeaten_external_landmarks = await asyncio.to_thread(
-            summarize_external_landmarks,
-            target_session,
-        )
+        exploration_map_path = (
+            target_session / EXPLORATIONS_DIR_NAME / EXPLORATION_MAP_FILENAME
+        ).resolve()
+        reference_landmarks_path = resolve_session_brief_path(
+            target_session, "reference_landmarks.json"
+        ).resolve()
         teammates = self.active_teammate_names()
         clean_focuses = [foc for raw in focuses if (foc := normalize_focus_note(raw))]
 
@@ -667,13 +745,14 @@ class SidecarKnowledgeLiveWorkflow(
             agent = await self.ensure_lead_member(workspace_id)
         consumed_wake_reasons = set(self.checkpoint.pending_wake_reasons)
         prev_positive = self.checkpoint.last_positive_settled_count or 0
+        human_wake_reason = format_single_wake_reason(wake_reason) or wake_reason.replace("_", " ")
 
         register_lines = [
-            f"- Wake reason: `{wake_reason}`",
+            f"- Wake trigger: {human_wake_reason}",
             (
-                f"- Settled empirical nodes seen: `{settled_count}` "
-                f"(previous turn: `{self.checkpoint.last_seen_settled_count}`; "
-                f"positive mature/reference: `{positive_settled_count}`, previous: `{prev_positive}`)"
+                f"- Settled empirical nodes seen: {settled_count} "
+                f"(previous turn: {self.checkpoint.last_seen_settled_count}; "
+                f"positive mature/reference: {positive_settled_count}, previous: {prev_positive})"
             ),
             f"- Raw transcripts directory: `{(target_session / 'runtime' / 'harnesses').resolve()}`",
         ]
@@ -685,15 +764,15 @@ class SidecarKnowledgeLiveWorkflow(
             template_name="knowledge/curate_batch.j2",
             prompt_context={
                 "wake_reason": wake_reason,
-                "is_opening_pioneer": wake_reason == "opening_pioneer_after_baseline",
-                "is_stagnation_scouting_turn": is_stagnation_scouting_turn,
                 "focus_notes": clean_focuses,
                 "network_reachability": net_state,
                 "transcripts_dir": (target_session / "runtime" / "harnesses").resolve(),
+                "exploration_map_path": exploration_map_path,
+                "reference_landmarks_path": (
+                    reference_landmarks_path if reference_landmarks_path.is_file() else None
+                ),
                 "primary_node_lines": primary_lines,
                 "record_claim_lines": record_lines,
-                "external_landmark_lines": list(external_landmark_lines),
-                "has_unbeaten_external_landmarks": has_unbeaten_external_landmarks,
                 "active_teammates": teammates,
                 "target_profile_exists": resolve_session_brief_path(
                     target_session, TARGET_PROFILE_FILENAME
@@ -702,17 +781,20 @@ class SidecarKnowledgeLiveWorkflow(
             register_lines=tuple(register_lines),
         )
 
+        live_agent = (
+            outcome.active_agent if isinstance(outcome.active_agent, KnowledgeAgent) else agent
+        )
         async with self._steering_lock:
             self.checkpoint.pending_wake_reasons = [
                 r for r in self.checkpoint.pending_wake_reasons if r not in consumed_wake_reasons
             ]
             # Keep wakeup armed if a teammate/Watchdog message arrived in inbox mid-turn.
             if (
-                self.has_pending_lead_wakeup(agent)
+                self.has_pending_lead_wakeup(live_agent)
                 and "team_message_received" not in self.checkpoint.pending_wake_reasons
             ):
                 lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-                if agent.inbox or (lead_group is not None and lead_group.saved_inboxes):
+                if live_agent.inbox or (lead_group is not None and lead_group.saved_inboxes):
                     self.checkpoint.pending_wake_reasons.append("team_message_received")
             if baseline_ready:
                 self.checkpoint.opening_pioneer_done = True
@@ -729,6 +811,11 @@ class SidecarKnowledgeLiveWorkflow(
                 self.checkpoint.last_positive_settled_count or 0,
                 positive_settled_count,
             )
+            if mature_settled_count is not None:
+                self.checkpoint.last_mature_settled_count = max(
+                    self.checkpoint.last_mature_settled_count or 0,
+                    mature_settled_count,
+                )
             self.checkpoint.last_turn_epoch = time.time()
             if clean_focuses:
                 consumed = set(clean_focuses)
@@ -739,5 +826,5 @@ class SidecarKnowledgeLiveWorkflow(
                 ]
             self.save_checkpoint()
 
-        await self.rotate_lead_if_needed(agent)
+        await self.rotate_lead_if_needed(live_agent)
         return outcome

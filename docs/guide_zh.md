@@ -334,27 +334,29 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 - 按成员槽位固定分流：填入多把以逗号或空格分隔的密钥时（`pi` 后端可写 `deepseek:sk-...`），每个成员槽位跨轮次固定绑定同一把密钥，既保留提示词缓存，又成倍放大单把密钥的速率上限。
 - 1-Token 生成验活与限流隔离：保存密钥或预检时并发向每把密钥发 1-Token 最小生成请求。遇到 `401` 或 `403` 会拦截并提示原因；部分密钥触发 `429` 月度封顶而其余正常时，自动将触顶密钥移入 `disabled_keys` 隔离。
 
-### 多订阅账号按席位并发分流
+### 多订阅账号按有序池瀑布消耗与并发溢出
 
-当前会话启用两个及以上已保存 OAuth 账号时，ForeRSI 会将并发席位分配到不同账号，并把租约记录在 `<session>/runtime/harnesses/<harness>/account_profiles.json`。同一基础席位（`explorer-1` 及其 `-2`、`-3` 继任成员）在连续对话期间固定在同一健康账号上，保护本地连续性与云端提示词缓存。
+当前会话启用两个及以上已保存 OAuth 账号时，ForeRSI 按你指定的账号池顺序（`--account-pool`）依次消耗，并在同一账号池内按 `min(周重置时间, 会员到期日)` 瀑布排空单个账号直到达到 `--account-concurrency-cap`（默认每号 `25` 个加权席位，控制席位按 `0.25` 计权）后再溢出到下一个健康账号。租约保存在 `<session>/runtime/harnesses/<harness>/account_profiles.json`，同一基础席位（`explorer-1` 及其 `-2`、`-3` 继任成员）在连续对话期间保持固定，保护本地历史与云端提示词缓存。
 
-单个账号触发 `429` 限流时，系统只冷却对应模型家族配额桶（如 Antigravity 的 Gemini Pro、Gemini Flash 与 Claude 独立冷却），并将受影响席位原地切到池内健康账号，保持原席位名与会话 ID 不变。若整个账号的 OAuth 凭证过期，该账号下跨模型家族的全部席位会一并切到健康备用账号，重新登录后恢复。
+单个账号触发 `429` 额度耗尽时，系统只冷却对应模型家族配额桶（例如 Antigravity 的 Gemini 与第三方 Claude/OpenAI 桶独立冷却），并将受影响席位原地切到池内健康账号，保持原席位名与会话 ID 不变。短时每分钟突发 `429` 限流会记录短暂突发冷却并即时切换到健康兄弟账号，不会污染长周期额度耗尽状态。若整个账号的 OAuth 凭证过期，该账号下跨模型家族的全部席位会一并切到健康备用账号，重新登录后恢复。
 
 开启 `-2` 继任席位并注入首轮简报的代际换班，仅用于上下文达到高水位的干净节点边界，或当前模型在全部已启用账号上均耗尽而切换后备模型的场景。
 
 点击账号与预算面板上的 `[✓ 并发池]` 可在线增减启用的账号。当某后端已保存两个及以上账号且存在团队席位时，下方会展开按席位分配列表，涵盖单层会话、`rsi-default` 受管内层会话与活跃伴随子工作流的全部逻辑席位。
 
-点击任意行的 `[⇄ 换号]` 可在自动最优分流与已保存账号间切换，点击 `[全部恢复自动分流]` 清空固定绑定。空闲席位立即切换；有在途节点的席位先做完当前节点、礼让终端输入，并在下一个干净边界保留上下文原地重连。
+点击任意行的 `[⇄ 换号]` 可在自动分流与已保存账号间切换，点击 `[全部恢复自动分流]` 清空固定绑定。空闲席位立即切换；有在途节点的席位先做完当前节点、礼让终端输入，并在下一个干净边界保留上下文原地重连。
 
-外层 `rsi-default` 与受管内层会话共享已启用账号池，同时各自独立保存按席位绑号。你也可以在启动或 `forersi resume` 时通过 `--account-profile` 预设：
+外层 `rsi-default` 与受管内层会话共享已启用账号池与并发上限，同时各自独立保存按席位绑号。你也可以在启动或 `forersi resume` 时通过 `--account-pool`、`--account-concurrency-cap` 与正交的 `--account-profile` 席位绑定预设：
 
 ```bash
 forersi --session multi-acct --harness agy \
+  --account-pool agy:primary \
+  --account-concurrency-cap 25 \
   --account-profile agy:explorers/explorer-1=alice@example.com \
   --account-profile codex:default,bob@example.com
 ```
 
-在自动分流模式下为新对话选号时，调度器优先消耗更早到期重置的临期账号额度。某个账号跨过 7 天周重置启动新周期后，正在节点中途对话的成员会平稳做完当前对话，到下次开启新对话的边界再让位给更早到期的账号。
+在自动分流模式下为新对话选号时，调度器严格按用户指定的账号池顺序并在同池内优先消耗更早到期重置或会员临期的账号额度。正在进行中的热对话会保留在当前健康账号上保护提示词缓存（除非触发并发软上限溢出），到下次开启新对话的边界再切回更靠前的账号池或临期账号。
 
 ### 后台启动、重连面板与开启弹性槽位
 
@@ -391,16 +393,13 @@ forersi --session nightly-run
 | `[后台运行]`（英文 `detach`） | 仅关闭当前终端查看窗口，让工作流留在后台继续运行 |
 | `[+2h 并恢复]`、`[+$80 并恢复]`、`[+500M 并恢复]` | 遇到时长、美元或 Token 预算上限暂停时，一键追加额度并立即续跑 |
 | `[去登录 / 换号]` | 登录态失效或单账号限流时，直接打开账号面板完成登录或切换备选账号 |
-| `[○ 自动续跑]` | 开启后在服务商返回的确定性额度重置时刻到期后自动恢复，与命令行 `--auto-resume-on-quota-reset` 对应 |
 | `[详情]`（或点击顶部告警文字） | 按需展开未截断的完整暂停或异常原因、日志尾部摘录、报错成员定位与一键复制面板 |
 
 点击 `[|| 暂停]`（或因预算、额度上限暂停）时，系统只停止新模型回合，不触发 `runtime/eval/workers/<seat>/cleanup.sh` 强杀健康的后台压测；恢复后 `Experimenter` 直接检查原进程与 `artifacts/`。执行 `forersi stop`、`forersi delete`、连按两次 `Ctrl+C` 或点 `[■ 终止]` 则会立即终止本地与远端实验进程，释放加速卡。
 
-会话触达活跃时长、美元（默认 `$80`）或 Token 预算上限暂停后，打开 `forersi --session nightly-run` 点击顶栏一键追加按钮（或按 `b` 修改上限）即可续跑。也可以在 `forersi resume` 传入 `--budget`、`--timeout` 或对智能体不可见的 `--pause-after-cost`，或在聊天窗让 Coordinator 上调预算。
+会话触达活跃时长、美元（默认 `$80`）或 Token 预算上限暂停后，打开 `forersi --session nightly-run` 点击顶栏一键追加按钮（或按 `b` 修改上限）即可续跑。也可以在 `forersi resume` 传入 `--budget`、`--timeout`、`--drain-on-budget`（默认关闭，显式开启后触达预算上限时等待在途回合自然收尾再暂停）或对智能体不可见的 `--pause-after-cost`，或在聊天窗让 Coordinator 上调预算。
 
 当后端账号触发额度上限或 OAuth 授权到期时，ForeRSI 先把受影响席位切到池内健康账号，池内耗尽再递补后备模型。若无可用账号或模型，会话保留各成员原名称、对话历史与在途租约原地暂停，恢复后在原槽位继续。
-
-自动续跑默认关闭。开启 `--auto-resume-on-quota-reset` 或面板开关后，系统在重置时刻加随机抖动宽限期后自动恢复，并可在宿主进程意外强杀后从断点拉起，但不会误重启手动暂停或 `forersi stop` 停下的会话。
 
 在本机桌面从不支持 Kitty 内联 PNG 图表的终端启动交互会话时，若系统装有 Ghostty、Kitty 或 WezTerm（Windows 下为 WezTerm），ForeRSI 会自动切到该图形终端以支持顺滑鼠标操作与内联图表；希望留在当前终端时，启动前设置 `FORERSI_HOST_TERMINAL=current`。
 
@@ -440,9 +439,8 @@ forersi resume --session /data/runs/sglang-round1
 
 已启用的伴随子工作流（`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live`）在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，各自保存运行状态与轨迹，其中 `sidecar-knowledge-live` 将九小节知识卡片原子发布到 `<session>/knowledge/`：
 
-- Watchdog 增量熔断：运行平稳时零 Token 休眠。常规唤醒核对代码差异、退出码、待测队列积压、算力空置下的干磨以及预期对比测量轨迹，健康回合保持 `normal` 免打扰，偏航回合即时纠偏或重开。
+- Watchdog 增量熔断：运行平稳时零 Token 休眠。常规唤醒核对代码差异、退出码、待测队列积压、算力空置下的干磨以及预期对比测量轨迹，健康回合保持 `normal` 免打扰，偏航回合即时同步客观事实纠偏并修正无效池记录。
 - Watchdog 周期反思：每满 `watchdog_reflection_interval` 周期（默认 5 轮，0 为关闭，可动态调整并同步至 `rsi-default` 内层会话），对照头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比做全局反思。
-- 自适应 `WORK` 单次中性自检：每段连续 Explorer `WORK` 到达 `work_checkin_interval_seconds` 时仅发一次不中断进程的双向中性自检提醒（默认初始先验 `1800` 秒，随已结算节点数增加平滑过渡到当前会话自身的截尾均值，设为 `0` 可关闭），既保护稳步推进的模型训练或深度开发，也提示盲搜空转及时止损。
 - 实时知识整理：`sidecar-knowledge-live` 在 `#0` 结算后运行首轮整理，随后按新进展定时唤醒或响应队友消息。`knowledge-1` 在隔离的私有草稿目录（`runtime/workflow/draft/`）内修订卡片，校验路径与相对链接并重建各级 `index.md`，再原子发布到 `<session>/knowledge/`，由 `Watchdog` 异步对照原始证据抽查已发布卡片。
 - 非阻塞盲区拓荒：`#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后触发一次有界首轮拓荒（自包含或极短任务保持休眠），并在前沿停滞、探针连续证伪或收到 Coordinator / Watchdog 请求时再次拓荒（`rsi-default` 外层请求路由至 `<inner_session>/knowledge/`，未全量评测先验在第 5、6 节注明）。
 - 外部独立运行：可用 `sidecar-watchdog --reference` 体检任意会话，用 `sidecar-knowledge-distill` 提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文。

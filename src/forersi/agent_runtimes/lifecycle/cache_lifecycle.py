@@ -1,56 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Unified single-rule conversation window lifecycle (`2` compactions + `55%` refill watermark).
+"""Unified conversation window lifecycle rules across roles (zero TTL cuts).
 
-Single repository-wide owner for conversation window rotation across all roles (`Coordinator`,
-`Explorer`, `Experimenter`, `Supervisor`, `Watchdog`, `Knowledge`, `Maintainer`) and layers:
-
+Single repository-wide owner for conversation window rotation:
+- `Explorer` (which owns an explicit `REFLECT` step):
+  - Never mechanically rotated on winning streaks or mid-`STUDY`/`SELECT_DIRECTION`/`WORK`.
+  - Proactively opens a fresh seat ONLY when entering `ExplorerStep.REFLECT` AND
+    `compaction_events >= 3` (`evaluate_explorer_reflect_lifecycle`).
+- All other stateful roles without `REFLECT` (`Coordinator`, `Experimenter`, `Supervisor`,
+  `Watchdog`, `Knowledge`, `Maintainer`):
     `evaluate_window_lifecycle(latest_prompt_tokens, compaction_events, auto_compact_tokens)`
-        +-- `compaction_events < 2`                 --> retain active conversation (never cut on TTL)
-        +-- `compaction_events == 2` & `< 55%`      --> retain active conversation
-        +-- `compaction_events == 2` & `>= 55%`     --> recycle at clean boundary (lossless raw handoff)
-        +-- `compaction_events >= 3`                --> recycle immediately at clean boundary (no deadlock)
+        +-- `compaction_events < 4`                 --> retain active conversation (never cut on TTL)
+        +-- `compaction_events == 4` & `< 55%`      --> retain active conversation
+        +-- `compaction_events == 4` & `>= 55%`     --> recycle at clean boundary (slim path handoff)
+        +-- `compaction_events >= 5`                --> recycle immediately at clean boundary (no deadlock)
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
-
-type CacheRetentionMechanism = Literal[
-    "ephemeral_ttl",
-    "auto_prefix_ttl",
-    "server_implicit",
-    "distributed_disk_prefix",
-    "vram_eviction_pool",
-]
 
 __all__ = [
-    "CacheRetentionMechanism",
-    "VendorCacheProfile",
+    "EXPLORER_REFLECT_ROTATION_COMPACTIONS",
     "WindowLifecycleDecision",
+    "evaluate_explorer_reflect_lifecycle",
     "evaluate_window_lifecycle",
-    "resolve_vendor_cache_profile",
 ]
 
-_MIN_COMPACTIONS_FOR_ROTATION = 2
-_FORCE_ROTATION_COMPACTIONS = 3
+EXPLORER_REFLECT_ROTATION_COMPACTIONS = 3
+_MIN_COMPACTIONS_FOR_ROTATION = 4
+_FORCE_ROTATION_COMPACTIONS = 5
 _POST_COMPACTION_ROTATION_RATIO = 0.55
-
-
-@dataclass(frozen=True, slots=True)
-class VendorCacheProfile:
-    """Minimal vendor metadata kept for backward-compatible telemetry signatures."""
-
-    vendor_family: str
-    mechanism: CacheRetentionMechanism
-    nominal_horizon_seconds: float
-    min_horizon_seconds: float
-    max_horizon_seconds: float
-    pressure_sensitive: bool
-    default_cached_read_discount: float
-    write_surcharge_ratio: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,36 +40,25 @@ class WindowLifecycleDecision:
 
     should_recycle: bool
     reason: str | None
-    effective_horizon_seconds: float
 
 
-_DEFAULT_PROFILE = VendorCacheProfile(
-    vendor_family="default",
-    mechanism="server_implicit",
-    nominal_horizon_seconds=900.0,
-    min_horizon_seconds=300.0,
-    max_horizon_seconds=86_400.0,
-    pressure_sensitive=False,
-    default_cached_read_discount=0.10,
-)
+def evaluate_explorer_reflect_lifecycle(
+    *,
+    compaction_events: int,
+) -> WindowLifecycleDecision:
+    """Decide fresh-brain seat opening for `Explorer` strictly when entering `REFLECT`.
 
-
-def resolve_vendor_cache_profile(
-    harness: str,
-    model: str | None = None,
-) -> VendorCacheProfile:
-    """Return a neutral vendor profile (TTL mid-window switching is permanently retired)."""
-    clean_harness = harness.strip().lower()
-    raw_model = (model or "").strip().lower()
-    if clean_harness in ("agy", "antigravity") or "gemini" in raw_model:
-        return VendorCacheProfile(
-            "google", "server_implicit", 1_800.0, 300.0, 86_400.0, False, 0.25
+    Called by `ExplorerPoolDriver` right before running `ExplorerStep.REFLECT`. Never rotates on
+    winning streaks or mid-`STUDY`/`SELECT_DIRECTION`/`WORK`; opens a fresh Explorer seat only once
+    `compaction_events >= 3`.
+    """
+    compactions = max(0, int(compaction_events))
+    if compactions >= EXPLORER_REFLECT_ROTATION_COMPACTIONS:
+        return WindowLifecycleDecision(
+            should_recycle=True,
+            reason=f"explorer_reflect_fresh_brain(compactions={compactions})",
         )
-    if clean_harness in ("claude", "claude_code") or "claude" in raw_model:
-        return VendorCacheProfile(
-            "anthropic", "ephemeral_ttl", 300.0, 300.0, 3_600.0, False, 0.10, 0.25
-        )
-    return _DEFAULT_PROFILE
+    return WindowLifecycleDecision(should_recycle=False, reason=None)
 
 
 def evaluate_window_lifecycle(
@@ -96,19 +66,16 @@ def evaluate_window_lifecycle(
     latest_prompt_tokens: int,
     compaction_events: int,
     auto_compact_tokens: int,
-    profile: VendorCacheProfile | None = None,
 ) -> WindowLifecycleDecision:
-    """Decide window rotation strictly on the single 2-compaction `55%` watermark (zero TTL cuts).
+    """Decide window rotation on the 4-compaction `55%` watermark (force 5; zero TTL cuts).
 
-    Rules across all roles (`Coordinator`, `Explorer`, `Experimenter`, `Watchdog`, `Supervisor`,
-    `Knowledge`, `Maintainer`):
-      - `compaction_events < 2`: never rotate mid-window; keep warm KV cache intact.
-      - `compaction_events == 2`: rotate once `latest_prompt_tokens >= 55%` of `auto_compact_tokens`.
-      - `compaction_events >= 3`: rotate immediately at the current step boundary so a mid-turn
-        3rd compaction dropping prompt tokens below `55%` can never deadlock rotation.
+    Rules for stateful roles without `REFLECT` (`Coordinator`, `Experimenter`, `Watchdog`,
+    `Supervisor`, `Knowledge`, `Maintainer`):
+      - `compaction_events < 4`: never rotate mid-window; keep warm KV cache intact.
+      - `compaction_events == 4`: rotate once `latest_prompt_tokens >= 55%` of `auto_compact_tokens`.
+      - `compaction_events >= 5`: rotate immediately at the current clean boundary so a mid-turn
+        5th compaction dropping prompt tokens below `55%` can never deadlock rotation.
     """
-    eff_profile = profile or _DEFAULT_PROFILE
-    horizon = eff_profile.nominal_horizon_seconds
     cur_tokens = max(0, int(latest_prompt_tokens))
     compactions = max(0, int(compaction_events))
 
@@ -119,7 +86,6 @@ def evaluate_window_lifecycle(
                 f"post_compaction_ceiling_exceeded(compactions={compactions},"
                 f"prompt_tokens={cur_tokens}/{max(0, int(auto_compact_tokens))})"
             ),
-            effective_horizon_seconds=horizon,
         )
 
     if auto_compact_tokens > 0 and compactions >= _MIN_COMPACTIONS_FOR_ROTATION:
@@ -134,11 +100,9 @@ def evaluate_window_lifecycle(
                     f"post_compaction_55pct_watermark(compactions={compactions},"
                     f"prompt_tokens={cur_tokens}/{auto_compact_tokens})"
                 ),
-                effective_horizon_seconds=horizon,
             )
 
     return WindowLifecycleDecision(
         should_recycle=False,
         reason=None,
-        effective_horizon_seconds=horizon,
     )

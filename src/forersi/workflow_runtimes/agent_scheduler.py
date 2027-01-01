@@ -20,6 +20,7 @@ from forersi.agent_runtimes import canonical_harness_name, find_saved_member_har
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
+    clear_profile_burst_cooldown,
     clear_profile_quota_exhaustion,
     extract_quota_reset_hint,
     extract_quota_reset_timestamp,
@@ -27,11 +28,14 @@ from forersi.agent_runtimes.account_profiles import (
     harness_model_matches_quota_key,
     has_healthy_session_oauth_profile,
     inspect_local_harness_account,
+    is_burst_rate_limit_fault,
+    is_non_oauth_auth_mode,
+    is_non_oauth_session_auth,
     is_profile_model_exhausted,
-    list_session_enabled_profiles,
-    needs_post_ignition_quota_refresh,
+    parse_burst_retry_delay_seconds,
     profile_exhausted_models,
     reconcile_seat_oauth_lease_after_turn,
+    record_profile_burst_cooldown,
     record_profile_quota_exhausted,
     release_member_session_oauth_lease,
     resolve_effective_harness_model,
@@ -40,7 +44,6 @@ from forersi.agent_runtimes.account_profiles import (
 from forersi.agent_runtimes.authentication import default_effort_for_harness_model
 from forersi.agent_runtimes.quota_monitor import (
     query_depleted_profile_reset_at,
-    schedule_session_pool_quota_probe,
 )
 from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
 from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
@@ -715,6 +718,54 @@ class AgentScheduler:
                         and startup_transient_failures + 1 < startup_retry_limit
                     ):
                         startup_transient_failures += 1
+                        detail_text = str(error)
+                        if is_burst_rate_limit_fault(detail_text):
+                            burst_harness = canonical_harness_name(
+                                agent.agent_runtime.agent_config.harness
+                            )
+                            burst_auth = agent.agent_runtime.session_auth_mode()
+                            if (
+                                burst_harness in ISOLATED_PROFILE_HARNESSES
+                                and not is_non_oauth_auth_mode(burst_auth, burst_harness)
+                            ):
+                                burst_launched = agent.agent_runtime.launched_profile_stamp
+                                burst_profile = (
+                                    burst_launched[0]
+                                    if (
+                                        burst_launched is not None
+                                        and burst_launched[0]
+                                        and burst_launched[0] != SIGNED_OUT_PROFILE_ID
+                                    )
+                                    else agent.agent_runtime.resolve_member_oauth_profile_id()
+                                )
+                                if burst_profile != SIGNED_OUT_PROFILE_ID:
+                                    burst_model = (
+                                        agent.agent_runtime.model_selection()[0]
+                                        or agent.agent_runtime.agent_config.model
+                                    )
+                                    await asyncio.to_thread(
+                                        record_profile_burst_cooldown,
+                                        burst_harness,
+                                        burst_profile,
+                                        model=burst_model,
+                                        reason=detail_text,
+                                        retry_after_seconds=parse_burst_retry_delay_seconds(
+                                            detail_text
+                                        ),
+                                    )
+                                    backup = await asyncio.to_thread(
+                                        failover_member_oauth_profile,
+                                        burst_harness,
+                                        self.session_directory
+                                        or agent.agent_runtime.workflow_directory,
+                                        agent.workgroup.workgroup_name,
+                                        agent.agent_name,
+                                        exhausted_profile_id=burst_profile,
+                                        model=burst_model,
+                                    )
+                                    if backup is not None:
+                                        agent.agent_runtime.sync_profile_reload_if_needed()
+                                        continue
                         effective_base = max(1.0, retry_delay)
                         delay = min(
                             45.0, effective_base * (2 ** (startup_transient_failures - 1))
@@ -1133,26 +1184,14 @@ class AgentScheduler:
         turn_started_at: float | None = None,
         profile_id: str | None = None,
     ) -> None:
-        """Clear pre-turn exhaustion off-loop, schedule post-ignition refresh, and reconcile yield.
-
-        Called by `BaseAgent` after a successful turn completes. Clears any pre-turn
-        `quota_state.json` exhaustion older than `turn_started_at`, schedules a non-blocking
-        background quota refresh if this turn ignited a crossed 7-day cycle, and reconciles
-        `SeatProfileLease` anchors (yielding immediately only when no active conversation is saved,
-        and deferring yield until the seat's next fresh-conversation boundary otherwise).
-
-        Post-turn health reconciliation flow:
-            resolve `resolved_profile` (`profile_id` | `launched_profile_stamp[0]` | seat lookup)
-              --> `asyncio.to_thread(clear_profile_quota_exhaustion, ..., max_exhausted_at=turn_started_at)`
-              --> [isolated harness]:
-                    `needs_post_ignition_quota_refresh`?
-                      +-- True --> `schedule_session_pool_quota_probe(..., min_checked_at=completed_at)`
-                    `reconcile_seat_oauth_lease_after_turn(..., allow_conversation_switch=not has_saved_conversation())`
-                      +-- yielded to tighter profile --> `runtime.sync_profile_reload_if_needed()`
-        """
+        """Clear pre-turn exhaustion/burst cooldowns off-loop and reconcile OAuth seat lease state."""
         runtime = agent.agent_runtime
         agent_config = runtime.agent_config
         harness = canonical_harness_name(agent_config.harness)
+        auth_mode = runtime.session_auth_mode()
+        # Strict non-OAuth isolation: never write OAuth occupancy or clear host OAuth ledger for `api_key` or ambient env keys.
+        if is_non_oauth_auth_mode(auth_mode, harness):
+            return
         if harness not in ISOLATED_PROFILE_HARNESSES:
             resolved_profile = "default"
         elif profile_id:
@@ -1175,32 +1214,15 @@ class AgentScheduler:
                 model=clear_model,
                 max_exhausted_at=turn_started_at,
             )
+            await asyncio.to_thread(
+                clear_profile_burst_cooldown,
+                harness,
+                resolved_profile,
+                model=clear_model,
+                max_recorded_at=turn_started_at,
+            )
             if harness in ISOLATED_PROFILE_HARNESSES:
                 completed_at = time.time()
-                should_refresh = await asyncio.to_thread(
-                    needs_post_ignition_quota_refresh,
-                    harness,
-                    runtime.workflow_directory,
-                    agent.workgroup.workgroup_name,
-                    agent.agent_name,
-                    profile_id=resolved_profile,
-                    model=healthy_model,
-                    turn_completed_at=completed_at,
-                )
-                if should_refresh:
-                    enabled = await asyncio.to_thread(
-                        list_session_enabled_profiles,
-                        harness,
-                        runtime.workflow_directory,
-                    )
-                    schedule_session_pool_quota_probe(
-                        runtime.workflow_directory,
-                        harness,
-                        enabled,
-                        model=healthy_model,
-                        only_profile_ids=(resolved_profile,),
-                        min_checked_at=completed_at,
-                    )
                 allow_switch = not runtime.has_saved_conversation()
                 yielded_to = await asyncio.to_thread(
                     reconcile_seat_oauth_lease_after_turn,
@@ -1215,9 +1237,9 @@ class AgentScheduler:
                 )
                 if yielded_to is not None and yielded_to != resolved_profile:
                     runtime.sync_profile_reload_if_needed()
-                    boundary = "fresh-conversation" if allow_switch else "earlier-deadline turn"
+                    boundary = "fresh-conversation" if allow_switch else "concurrency-cap"
                     logger.info(
-                        "Yielded {} seat {} from {} to {} at {} boundary to prioritize tighter quota window",
+                        "Yielded {} seat {} from {} to {} at {} boundary",
                         harness,
                         agent.get_full_name(),
                         resolved_profile,
@@ -1233,6 +1255,9 @@ class AgentScheduler:
         if pair not in self.exhausted_models:
             return False
         if pair in self.quota_tracked_pairs:
+            # Strict non-OAuth isolation: never clear an exhausted explicit or ambient API-key pair because host OAuth is healthy.
+            if is_non_oauth_session_auth(harness, self.session_directory, default_model=model):
+                return True
             if harness in ISOLATED_PROFILE_HARNESSES:
                 recovered = has_healthy_session_oauth_profile(
                     harness,
@@ -1560,8 +1585,13 @@ class AgentScheduler:
             cfg = agent.agent_runtime.agent_config
             exhausted_harness, exhausted_model = canonical_harness_name(cfg.harness), cfg.model
         runtime_model = agent.agent_runtime.model_selection()[0]
+        is_non_oauth = is_non_oauth_auth_mode(
+            agent.agent_runtime.session_auth_mode(), exhausted_harness
+        )
         launched_stamp = agent.agent_runtime.launched_profile_stamp
-        if exhausted_harness in ISOLATED_PROFILE_HARNESSES:
+        if is_non_oauth:
+            current_profile_id = SIGNED_OUT_PROFILE_ID
+        elif exhausted_harness in ISOLATED_PROFILE_HARNESSES:
             current_profile_id = (
                 launched_stamp[0]
                 if (
@@ -1598,6 +1628,7 @@ class AgentScheduler:
         conversation ID, or `None` when every enabled account in the session pool is depleted for
         that model bucket.
         """
+        # Strict non-OAuth isolation: check BEFORE probing OAuth CLI or writing host `quota_state.json`.
         raw_reason = (reason or "").strip()
         (
             exhausted_harness,
@@ -1605,6 +1636,8 @@ class AgentScheduler:
             runtime_model,
             exhausted_quota_key,
         ) = self._resolve_agent_exhaustion_target(agent, raw_reason=raw_reason)
+        if is_non_oauth_auth_mode(agent.agent_runtime.session_auth_mode(), exhausted_harness):
+            return None
         exhausted_pair = (exhausted_harness, exhausted_model)
         target_model_check = (
             runtime_model
@@ -1668,7 +1701,6 @@ class AgentScheduler:
         if (
             exhausted_harness not in ISOLATED_PROFILE_HARNESSES
             or current_profile_id == SIGNED_OUT_PROFILE_ID
-            or agent.agent_runtime.session_auth_mode() == "api_key"
         ):
             return None
 
@@ -1732,8 +1764,13 @@ class AgentScheduler:
             _,
         ) = self._resolve_agent_exhaustion_target(agent, raw_reason=raw_reason)
         exhausted_pair = (exhausted_harness, exhausted_model)
+        is_non_oauth = is_non_oauth_auth_mode(
+            agent.agent_runtime.session_auth_mode(), exhausted_harness
+        )
         launched_stamp = agent.agent_runtime.launched_profile_stamp
-        if exhausted_harness in ISOLATED_PROFILE_HARNESSES:
+        if is_non_oauth:
+            current_profile_id = SIGNED_OUT_PROFILE_ID
+        elif exhausted_harness in ISOLATED_PROFILE_HARNESSES:
             current_profile_id = (
                 launched_stamp[0]
                 if (
