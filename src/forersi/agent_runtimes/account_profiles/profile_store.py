@@ -34,7 +34,6 @@ from typing import Any
 
 from forersi.agent_runtimes.installation import find_installed_cli, resolve_cli_executable
 from forersi.agent_runtimes.isolation import (
-    _CLAUDE_CLOUD_PROVIDER_ENV_VARS,
     CLAUDE_SECRET_ENV_KEYS,
     PI_AMBIENT_KEY_ENV_VARS,
     build_isolated_harness_env,
@@ -1093,6 +1092,8 @@ def read_profile_exhausted_tuples(
         for model_key in sorted(bucket)
         if include_auth_expired or bucket[model_key].get("auth_expired") is not True
     )
+
+
 def _merge_exhausted_models(
     *groups: tuple[tuple[str, float | None], ...],
 ) -> tuple[tuple[str, float | None], ...]:
@@ -1112,7 +1113,6 @@ def list_account_profiles(
     harness_key: str, *, home: Path | None = None, now: float | None = None
 ) -> tuple[SavedAccountProfile, ...]:
     """List deduplicated promoted profiles (`default` + isolated) lock-free for `harness_key`."""
-    from .quota_ledger import profile_exhausted_models
 
     normalized = normalize_budget_harness_key(harness_key)
     base_now = time.time() if now is None else now

@@ -54,7 +54,10 @@ from forersi.agent_runtimes.ephemeral import (
     unpriced_budget_model_error,
 )
 from forersi.agent_runtimes.installation import find_installed_cli, get_or_install_cli
-from forersi.agent_runtimes.isolation import isolated_harness_cli_flags
+from forersi.agent_runtimes.isolation import (
+    build_isolated_harness_env,
+    isolated_harness_cli_flags,
+)
 from forersi.agent_runtimes.pi.ephemeral import PiEphemeralStreamAccumulator
 from forersi.agent_runtimes.pi.usage import resolve_active_pi_transcript
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
@@ -1831,10 +1834,10 @@ class PiAgentRuntime(AgentRuntime):
                 "pi",
                 mode="default",
                 base_env=apply_harness_profile_environment(
-                "pi",
-                profile_id=effective_profile,
-                extra_overrides={CONTEXT_SCOPE_ROOT_ENV: str(scope_root), **key_overrides},
-                isolation_mode="default",
+                    "pi",
+                    profile_id=effective_profile,
+                    extra_overrides={CONTEXT_SCOPE_ROOT_ENV: str(scope_root), **key_overrides},
+                ),
             )
             effective_model = adapt_pi_google_model_provider(model, environment=environment)
             if effective_model is not None:

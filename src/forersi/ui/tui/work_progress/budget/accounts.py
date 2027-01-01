@@ -39,8 +39,6 @@ from forersi.agent_runtimes.account_profiles import (
     describe_session_oauth_pool,
     format_seat_model_family,
     harness_model_matches_quota_key,
-    has_explicit_env_credentials,
-    import_desktop_agy_account,
     infer_paused_session_harnesses,
     inspect_desktop_agy_account,
     inspect_paused_session_quota_state,

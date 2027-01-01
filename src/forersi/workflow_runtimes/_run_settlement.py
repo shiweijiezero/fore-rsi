@@ -557,14 +557,13 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                     logger.warning("Final member state publication failed during shutdown: {}", exc)
                 await _mount_post_run_transcript_panes(workflow, workspace_id, paused=final_paused)
             settlement_ctl.apply_before_persistence(workflow, fallback_outcome=raw_outcome)
-            if not workflow.standby:
-                try:
-                    await asyncio.to_thread(
-                        unlink_process_oauth_leases,
-                        workflow.session_directory,
-                    )
-                except OSError as exc:
-                    logger.debug("Failed to unlink process OAuth leases on exit: {}", exc)
+            try:
+                await asyncio.to_thread(
+                    unlink_process_oauth_leases,
+                    workflow.session_directory,
+                )
+            except OSError as exc:
+                logger.debug("Failed to unlink process OAuth leases on exit: {}", exc)
             await workflow.after_run_teardown()
 
         teardown_task = asyncio.create_task(_complete_run_teardown())

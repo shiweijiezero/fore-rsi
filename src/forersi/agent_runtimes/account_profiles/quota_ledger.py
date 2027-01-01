@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import socket
 import time
@@ -28,7 +29,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from hashlib import sha256
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field
@@ -36,7 +37,6 @@ from pydantic import BaseModel, Field
 from forersi.agent_runtimes.model_catalog import (
     GOOGLE_AI_ULTRA_MODELS as _GOOGLE_AI_ULTRA_MODELS,
 )
-from forersi.config import WorkflowConfig
 from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
 from forersi.utils.process import is_pid_alive
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
@@ -53,8 +53,10 @@ from .adapters import (
     word_tokens,
 )
 from .profile_store import (
+    ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     SavedAccountProfile,
+    _load_pruned_quota_ledger,
     account_key,
     account_profile_lock_path,
     active_account_profile_id,
@@ -68,7 +70,6 @@ from .profile_store import (
     is_promoted_profile_dir,
     isolated_profiles_directory,
     list_account_profiles,
-    normalize_member_base_seat,
     pi_profile_model_tier,
     profile_credential_mtime_ns,
     quota_state_path,

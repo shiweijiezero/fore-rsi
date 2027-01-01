@@ -25,6 +25,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes.account_profiles import (
     API_KEY_FORBIDDEN_RE,
+    ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     CredentialMode,
     SessionApiKeyEntry,
@@ -54,9 +55,6 @@ from forersi.agent_runtimes.account_profiles import (
     select_member_session_api_key,
     session_key_launch_overrides,
     session_member_credential_tag,
-)
-from forersi.agent_runtimes.account_profiles.thinking_scrubber import (
-    sanitize_cross_org_thinking_signatures,
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,

@@ -28,9 +28,6 @@ from typing import Any, Literal
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from forersi.agent_runtimes.model_catalog import (
-    QUOTA_FAMILY_MODEL_SLUGS as _FAMILY_SLUGS,
-)
 from forersi.config import WorkflowConfig
 from forersi.sessions.location import owns_native_harness_storage
 from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
@@ -62,6 +59,7 @@ from .account_pool import (
     set_session_seat_assignment,
 )
 from .profile_store import (
+    ISOLATED_PROFILE_HARNESSES,
     SavedAccountProfile,
     activate_account_profile,
     delete_account_profile,
@@ -627,12 +625,12 @@ def apply_account_pool_action(
             if pool.restrict_profiles and all(
                 p.profile_id != imported.profile_id for p in pool.enabled_profiles
             ):
-                pool = _set_session_profile_enabled(
+                pool = set_session_profile_enabled(
                     "antigravity", owning_dir, imported.profile_id, enabled=True
                 )
             return (True, False, len(pool.enabled_profiles))
         if add_to_pool:
-            pool = _set_session_profile_enabled(
+            pool = set_session_profile_enabled(
                 "antigravity", owning_dir, imported.profile_id, enabled=True
             )
             return (True, False, len(pool.enabled_profiles))
@@ -1418,9 +1416,9 @@ def _discover_session_seat_bindings(
         )
         for profile_id in saved_by_id
     }
-    pools_by_dir: dict[Path, _SessionOAuthPoolSnapshot] = {owning_dir: pool}
+    pools_by_dir: dict[Path, SessionOAuthPoolSnapshot] = {owning_dir: pool}
 
-    def _pool_for_dir(target_dir: Path) -> _SessionOAuthPoolSnapshot:
+    def _pool_for_dir(target_dir: Path) -> SessionOAuthPoolSnapshot:
         resolved = target_dir.expanduser().resolve()
         if resolved not in pools_by_dir:
             pools_by_dir[resolved] = describe_session_oauth_pool(
@@ -1546,7 +1544,7 @@ def _resolve_seat_action_target_dir(
     seat_session_name: str = "",
 ) -> Path:
     """Resolve the exact owning/sidecar session directory for a `set_seat_assignment` control action."""
-    coupled = _coupled_session_dirs(owning_dir)
+    coupled = coupled_session_dirs(owning_dir)
     valid_dirs: set[Path] = set()
     for base_dir in coupled:
         for companion in _iter_active_companion_state_dirs(base_dir):

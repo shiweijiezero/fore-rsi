@@ -28,6 +28,7 @@ from pydantic import BaseModel
 
 from forersi.agent_runtimes import AgentTool, canonical_harness_name, create_agent_runtime
 from forersi.agent_runtimes.account_profiles import (
+    ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     bind_member_session_oauth_lease,
     classify_profile_quota_or_auth_fault,

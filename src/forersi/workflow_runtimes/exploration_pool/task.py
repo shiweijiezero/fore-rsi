@@ -1244,6 +1244,7 @@ async def check_team_backends_ready(
             return (runtime_class.harness_name, False, None)
 
         from forersi.agent_runtimes.account_profiles import (
+            ISOLATED_PROFILE_HARNESSES,
             classify_harness_model_quota_family,
             describe_session_auth,
             is_non_oauth_session_auth,

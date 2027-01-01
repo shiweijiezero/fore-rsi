@@ -13,6 +13,7 @@ Keeps authentication checks strictly off the per-turn hot path:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -79,6 +80,7 @@ _AGY_SESSION_AUTH_ERROR_RE = re.compile(
 _MODELS_ROW_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._/-]*)(?:\t|\s{2,})(.+?)\s*$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _HEADER_TOKENS: frozenset[str] = frozenset({"id", "model", "models", "name", "display"})
+
 
 def invalidate_agy_headless_auth(
     executable: Path | None = None,
