@@ -489,15 +489,25 @@ def commit_maintenance_turn(
             raise ToolError(
                 "Promote at least one verified candidate to `mature` before calling `finish`."
             )
-        cand = (
-            require_maintenance_candidate_item(wf, cid)
-            if (
-                cid
-                and cid != BASELINE_ID
-                and require_maintenance_candidate_item(wf, cid).status == "mature"
-            )
-            else mature[-1]
+        explicit_cid = (
+            decision.candidate_id.strip().lstrip("#")
+            if decision.candidate_id and decision.candidate_id.strip()
+            else None
         )
+        if explicit_cid is not None:
+            if explicit_cid == BASELINE_ID:
+                raise ToolError(
+                    "`finish` cannot target baseline `#0`; pass a promoted `mature` candidate `#1+`."
+                )
+            cand = require_maintenance_candidate_item(wf, explicit_cid)
+            if cand.status != "mature":
+                raise ToolError(
+                    f"Cannot call `finish` on candidate #{explicit_cid} because its status is "
+                    f"`{cand.status}` rather than `mature`; promote it first (`promote_candidate`, "
+                    "optionally with `finalize_session=True`) or pass an already-`mature` candidate ID."
+                )
+        else:
+            cand = mature[-1]
         cid = cand.exploration_id
         if cand.verified_workspace_fingerprint:
             if not cand.code_workspace_path or not Path(cand.code_workspace_path).is_dir():
@@ -546,13 +556,20 @@ def validate_maintenance_check(
             p if (p.is_absolute() or base_directory is None) else (base_directory / p)
         ).exists():
             raise ToolError(f"`inspected_files` entry `{raw}` does not exist.")
+    if not decision.approved and decision.rejection_kind not in (
+        "premise_or_bloat",
+        "local_defect",
+    ):
+        raise ToolError(
+            "When `approved=False`, set `rejection_kind` to `'premise_or_bloat'` (hard-resets and "
+            "wipes the candidate worktree back to base) or `'local_defect'` (preserves the candidate "
+            "worktree for in-place fixes)."
+        )
     if decision.approved and base_directory and base_directory.is_dir():
         enforce_worktree_cleanliness(base_directory)
     return decision.model_copy(
         update={
-            "rejection_kind": None
-            if decision.approved
-            else (decision.rejection_kind or "local_defect"),
+            "rejection_kind": None if decision.approved else decision.rejection_kind,
             "reason": decision.reason.strip(),
             "followup_notes": [n.strip() for n in decision.followup_notes if n and n.strip()],
             "confirmed_stop_condition": _validate_stop_condition(

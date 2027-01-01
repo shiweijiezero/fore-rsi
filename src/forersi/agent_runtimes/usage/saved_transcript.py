@@ -50,7 +50,7 @@ from forersi.agent_runtimes.usage.transcript_heritage import (
     parse_transcript_turn_records,
     resolve_logical_seat_identity,
     strip_codex_synthetic_user_boilerplate,
-    strip_injected_prompt_wrappers,
+    strip_harness_user_boilerplate,
 )
 from forersi.agent_runtimes.usage.turn_attribution import (
     TurnAttributionIndex,
@@ -125,6 +125,7 @@ _SEGMENT_CACHE_LOCK = threading.Lock()
 _SEGMENT_CACHE: OrderedDict[tuple[object, ...], tuple[int, str]] = OrderedDict()
 _SEGMENT_CACHE_BYTES = 0
 TRANSIENT_CONTINUATION_PREFIXES: tuple[str, ...] = (
+    "Your previous turn was interrupted mid-flight by a transient API fault",
     "Your previous turn was interrupted by a transient API or connection error.",
     "The previous turn was interrupted by a transient API or connection error.",
 )
@@ -1494,8 +1495,10 @@ def _pick_user_turn_headline(lines: Sequence[str]) -> str:
     non_empty = [ln.strip() for ln in lines if ln.strip()]
     if not non_empty:
         return ""
-    stripped_body = strip_injected_prompt_wrappers("\n".join(lines))
-    candidate_lines = [ln.strip() for ln in stripped_body.splitlines() if ln.strip()] or non_empty
+    stripped_body = strip_harness_user_boilerplate("\n".join(lines))
+    candidate_lines = [ln.strip() for ln in stripped_body.splitlines() if ln.strip()]
+    if not candidate_lines:
+        candidate_lines = non_empty
     for stripped in candidate_lines:
         if stripped.startswith(("Read only the primary files", "Read only the task declaration")):
             continue
@@ -1897,13 +1900,18 @@ def coalesce_streaming_message_entries(
                 new_thinking = str(entry.get("thinking") or "")
                 if prev_thinking and (
                     not new_thinking
-                    or (len(prev_thinking) > len(new_thinking) and prev_thinking.startswith(new_thinking))
+                    or (
+                        len(prev_thinking) > len(new_thinking)
+                        and prev_thinking.startswith(new_thinking)
+                    )
                 ):
                     merged_entry["thinking"] = prev_thinking
                 prev_calls = prev_entry.get("tool_calls")
                 new_calls = entry.get("tool_calls")
-                if isinstance(prev_calls, list) and prev_calls and (
-                    not isinstance(new_calls, list) or not new_calls
+                if (
+                    isinstance(prev_calls, list)
+                    and prev_calls
+                    and not (isinstance(new_calls, list) and new_calls)
                 ):
                     merged_entry["tool_calls"] = prev_calls
                 result[existing_idx] = merged_entry

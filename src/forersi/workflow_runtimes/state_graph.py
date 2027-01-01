@@ -532,24 +532,38 @@ def format_bounded_inbox_notes(
 
     # Independent high-priority channel: pack Watchdog (tier 2) first, then other oversight/operator
     # (tier 1), then routine workflow/system/peer notes (tier 0), preserving chronological order.
+    def render_with_omission(indices: Sequence[int]) -> str:
+        body = render_entries([public_entries[i] for i in indices])
+        omitted_n = len(public_entries) - len(indices)
+        if omitted_n > 0:
+            notice = f"(+{omitted_n} earlier inbox message(s) omitted)"
+            return f"{notice}\n\n{body}" if body else notice
+        return body
+
     kept_indices: list[int] = []
     for tier in (2, 1, 0):
         tier_indices = [idx for idx, (_, _, _, prio) in enumerate(public_entries) if prio == tier]
         for idx in reversed(tier_indices):
             trial = sorted([idx, *kept_indices])
-            if len(render_entries([public_entries[i] for i in trial]).encode("utf-8")) <= max_bytes:
+            if len(render_with_omission(trial).encode("utf-8")) <= max_bytes:
                 kept_indices = trial
 
     if kept_indices:
-        return render_entries([public_entries[i] for i in kept_indices])
+        return render_with_omission(kept_indices)
 
     highest_tier = max(prio for _, _, _, prio in public_entries)
     priority_entry = next(entry for entry in reversed(public_entries) if entry[3] == highest_tier)
     newest_sender, newest_msg, newest_omit, newest_prio = priority_entry
+    omitted_others = max(0, len(public_entries) - 1)
+    omitted_prefix = (
+        f"(+{omitted_others} earlier inbox message(s) omitted)\n\n" if omitted_others > 0 else ""
+    )
 
     def render_clipped(prefix_len: int) -> str:
         clipped_msg = newest_msg[:prefix_len].rstrip() + "..."
-        return render_entries([(newest_sender, clipped_msg, newest_omit, newest_prio)])
+        return omitted_prefix + render_entries(
+            [(newest_sender, clipped_msg, newest_omit, newest_prio)]
+        )
 
     lo, hi = 0, len(newest_msg)
     best = render_clipped(0)

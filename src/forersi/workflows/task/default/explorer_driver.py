@@ -46,7 +46,6 @@ from .state_machine import (
     PendingCheckSubmission,
     collect_peer_slot_activities,
     compute_desired_active_explorers,
-    summarize_lineage_concentration,
 )
 from .tools import ExplorerAgent
 
@@ -1245,8 +1244,6 @@ class ExplorerPoolDriver:
         ctx: dict[str, Any] = {
             "feedback": slot.feedback,
             **agent.seat_prompt_knowledge_context(wf.knowledge_store),
-            "comparison_catalog": wf.comparison_catalog_summary(),
-            "lineage_concentration": summarize_lineage_concentration(items),
             "peer_slot_activities": collect_peer_slot_activities(
                 self.slots, items, viewer_slot_index=slot.slot_index
             ),

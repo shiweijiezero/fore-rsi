@@ -9,7 +9,7 @@ Direct note:
 {{ steering_feedback }}
 
 {% endif -%}
-Phase 1 (`SURVEY_AND_SCREEN`): survey primary multi-source evidence for `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %} (standalone intent: `{{ local_operator_intent_path }}`){% endif %} targeting `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`{% if paired_overlay_dir %}; paired local overlay: `{{ paired_overlay_dir }}`{% endif %}).
+Phase 1 (`survey_and_screen`): survey primary multi-source evidence for `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %} (standalone intent: `{{ local_operator_intent_path }}`){% endif %} targeting `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`{% if paired_overlay_dir %}; paired local overlay: `{{ paired_overlay_dir }}`{% endif %}).
 
 1. Open mounted `general/research-and-learning` cards alongside `{{ operator_intent_path }}`, `{{ target_index_path }}`, and matching `<category>/index.md` files (or `rg` across `{{ target_knowledge_dir }}`) to see existing coverage and stale claims needing fresh verification.
 2. Run the three-source primary survey from your system prompt into `{{ literature_cache_dir }}` and `{{ repos_cache_dir }}` via native search and shell tools.

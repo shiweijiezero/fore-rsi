@@ -83,17 +83,15 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.handoffs.history import (
-    live_heritage_path,
+    lineage_heritage_path,
     persist_rotation_seat_heritage,
 )
 from forersi.workflow_runtimes.handoffs.register import (
-    SEAT_SCRATCHPAD_HEADING,
     append_working_register_reminder,
     clear_operator_intent_delivery,
     format_operator_intent_context_block,
     format_operator_intent_delta_block,
     persist_operator_intent_delivery,
-    read_active_operator_intent_lines,
     read_operator_intent_block_signatures,
     read_operator_intent_snapshot,
     restore_operator_intent_delivery,
@@ -689,7 +687,7 @@ class BaseAgent:
         """Return `<session>/runtime/workflow/heritage/<workgroup>--<seat_base>_index.md` for non-blind roles."""
         if self.role_name == "Checker":
             return None
-        return live_heritage_path(
+        return lineage_heritage_path(
             self.base_workflow.session_directory,
             self.workgroup.workgroup_name,
             self.agent_name,
@@ -756,29 +754,24 @@ class BaseAgent:
         is_fresh_turn1: bool = False,
         omit_compaction_note: bool = False,
     ) -> str:
-        """Assemble `message` with on-disk anchor context; same-window compaction notes append at tail."""
+        """Assemble `message` with concise natural-language path pointers (never 10-24 KB dumps)."""
         composed = message
-        if pending_handoff:
-            composed = f"{pending_handoff.strip()}\n\n{composed}"
         if intent_context_block and intent_context_block not in composed:
-            composed = f"{composed.rstrip()}\n\n{intent_context_block.strip()}"
+            composed = f"{intent_context_block}\n\n{composed}"
+        if pending_handoff:
+            composed = f"{pending_handoff}\n\n{composed}"
 
-        inlined_full_register = False
         is_reanchor_or_handoff = bool(pending_handoff is not None or reanchor_triggered)
         is_anchor_turn = bool(is_fresh_turn1 or is_reanchor_or_handoff)
         if is_anchor_turn and self.role_name != "Checker":
             if self.agent_runtime.operator_chat_owned or self.role_name == "Coordinator":
                 coord_reg = self.persistent_register_path()
-                if coord_reg is not None and coord_reg.is_file():
-                    with suppress(OSError, UnicodeDecodeError):
-                        reg_text = coord_reg.read_text(encoding="utf-8", errors="replace").strip()
-                        if reg_text:
-                            if reg_text not in composed:
-                                composed = f"{composed.rstrip()}\n\n{reg_text}"
-                            inlined_full_register = True
-            elif (
-                reanchor_triggered or self.workflow_config.WORKING_REGISTER_HEADING not in composed
-            ):
+                if coord_reg is not None and coord_reg.is_file() and str(coord_reg) not in composed:
+                    composed = (
+                        f"{composed.rstrip()}\n\nYour Coordinator register is at `{coord_reg}`; "
+                        "read it directly with `read_file` whenever you need to check open threads."
+                    )
+            else:
                 composed = append_working_register_reminder(
                     composed,
                     self.base_workflow.session_directory,
@@ -789,15 +782,9 @@ class BaseAgent:
                     compaction_reanchor_due=bool(reanchor_triggered),
                 )
         if not pending_handoff and reanchor_triggered and not omit_compaction_note:
-            inlined_full_register = (
-                inlined_full_register
-                or SEAT_SCRATCHPAD_HEADING in composed
-                or "\n## 1. Task Goal, Requirements & Invariants" in composed
-            )
             reanchor_note = build_agent_compaction_note(
                 self,
                 omit_inlined_intent=bool(intent_context_block),
-                omit_inlined_register=inlined_full_register,
             ).strip()
             if reanchor_note and reanchor_note not in composed:
                 composed = f"{composed.rstrip()}\n\n{reanchor_note}"
@@ -1667,7 +1654,6 @@ class BaseAgent:
                     pending_handoff = await asyncio.to_thread(
                         consume_pending_turn1_briefing,
                         self,
-                        include_core_principles=False,
                     )
                 reanchor_triggered = (
                     self.consume_compaction_notice()
@@ -1685,16 +1671,6 @@ class BaseAgent:
                     read_operator_intent_snapshot,
                     intent_session_dir,
                 )
-                active_intent_lines = (
-                    await asyncio.to_thread(read_active_operator_intent_lines, intent_path.parent)
-                    if current_digest
-                    else []
-                )
-                expected_intent_body = (
-                    "\n".join(active_intent_lines).strip()
-                    if active_intent_lines
-                    else full_intent_text
-                )
                 is_fresh_turn1 = (
                     self._turns_settled_in_window == 0
                     and not self.delivered_operator_intent_digest
@@ -1711,9 +1687,9 @@ class BaseAgent:
                     and previous_dispatched_intent_digest == current_digest
                     and has_saved_conversation
                 )
-                payload_carries_full_intent = bool(expected_intent_body) and (
-                    expected_intent_body in message
-                    or (pending_handoff is not None and expected_intent_body in pending_handoff)
+                payload_carries_intent_path = bool(current_digest) and (
+                    str(intent_path) in message
+                    or (pending_handoff is not None and str(intent_path) in pending_handoff)
                 )
                 current_intent_blocks = (
                     read_operator_intent_block_signatures(full_intent_text)
@@ -1726,8 +1702,9 @@ class BaseAgent:
                 if (
                     current_digest
                     and not intent_already_in_transcript
-                    and not payload_carries_full_intent
-                    and (needs_full_intent or revision_changed)
+                    and (
+                        revision_changed or (needs_full_intent and not payload_carries_intent_path)
+                    )
                 ):
                     if not needs_full_intent and self.delivered_operator_intent_digest:
                         (
@@ -1747,7 +1724,7 @@ class BaseAgent:
                     self.last_dispatched_operator_intent_digest = current_digest
                     self.last_dispatched_operator_intent_blocks = current_intent_blocks
                 elif current_digest and (
-                    intent_already_in_transcript or payload_carries_full_intent
+                    intent_already_in_transcript or payload_carries_intent_path
                 ):
                     self.last_dispatched_operator_intent_digest = current_digest
                     self.last_dispatched_operator_intent_blocks = current_intent_blocks
@@ -1780,6 +1757,7 @@ class BaseAgent:
                 composed = f"{composed.rstrip()}\n\n{queued_prompt_delta.strip()}"
             resolved_sender = self.sender_label(sender)
             attribution_sender = resolved_sender
+            attribution_step_text = message
             if pending:
                 inbox_notes = format_bounded_inbox_notes(
                     pending,
@@ -1790,6 +1768,7 @@ class BaseAgent:
                     first_inbox_sender = str(pending[0].get("sender") or "").strip()
                     if first_inbox_sender and attribution_sender == "workflow":
                         attribution_sender = first_inbox_sender
+                        attribution_step_text = inbox_notes
             if not self.base_workflow.storage_abandoned:
                 await asyncio.to_thread(
                     record_dispatched_turn_sender,
@@ -1798,7 +1777,7 @@ class BaseAgent:
                     self.agent_name,
                     composed,
                     attribution_sender,
-                    step_text=message,
+                    step_text=attribution_step_text,
                 )
             await self.agent_runtime.send_message(
                 composed,
@@ -1925,6 +1904,15 @@ class BaseAgent:
                 return
             ephemeral_workflow_steers.add(cleaned_wrapup)
             try:
+                if not self.base_workflow.storage_abandoned:
+                    await asyncio.to_thread(
+                        record_dispatched_turn_sender,
+                        self.base_workflow.session_directory,
+                        self.workgroup.workgroup_name,
+                        self.agent_name,
+                        cleaned_wrapup,
+                        "workflow",
+                    )
                 await self.agent_runtime.send_message(
                     cleaned_wrapup,
                     mode="steer",
@@ -2154,6 +2142,15 @@ class BaseAgent:
                     if reanchor_notice:
                         if ephemeral_steers is not None:
                             ephemeral_steers.add(reanchor_notice)
+                        if not self.base_workflow.storage_abandoned:
+                            await asyncio.to_thread(
+                                record_dispatched_turn_sender,
+                                self.base_workflow.session_directory,
+                                self.workgroup.workgroup_name,
+                                self.agent_name,
+                                reanchor_notice,
+                                "workflow",
+                            )
                         with suppress(*TURN_RUNTIME_EXCEPTIONS):
                             await self.agent_runtime.send_message(
                                 reanchor_notice,
@@ -2164,6 +2161,8 @@ class BaseAgent:
                             self.last_inflight_reanchored_compaction_events = (
                                 self.observed_compaction_events
                             )
+                            self.last_reanchored_compaction_events = self.observed_compaction_events
+                            self.compaction_detected_since_last_step = False
             if (
                 not watermark_wrapup_steered
                 and not self.agent_runtime.operator_chat_owned
@@ -2178,21 +2177,28 @@ class BaseAgent:
                 if lifecycle.should_recycle:
                     watermark_wrapup_steered = True
                     wrapup_msg = (
-                        "Context window watermark reached after 2 compactions ("
-                        f"{lifecycle.reason or 'post-2-compaction 55% watermark'}). "
-                        "Finish your current verification check and submit the active review "
-                        "tool now."
+                        "This conversation reached its context rotation threshold after repeated "
+                        "compactions. Finish your current verification check and submit the active "
+                        "review tool now."
                         if self.role_name == "Checker"
                         else (
-                            "Context window reached the post-2-compaction 55% watermark ("
-                            f"{lifecycle.reason or '55% watermark'}). Finish stabilizing your "
-                            "current probe or edit, flush your live working register on disk, "
-                            "and submit/checkpoint the active step tool now so we can continue "
-                            "losslessly in a fresh successor conversation window."
+                            "This conversation reached its context rotation threshold after "
+                            "repeated compactions. Finish stabilizing your current probe or edit, "
+                            "update your seat register on disk if needed, and submit the active "
+                            "step tool now so we can continue cleanly in a fresh conversation window."
                         )
                     )
                     if ephemeral_steers is not None:
                         ephemeral_steers.add(wrapup_msg)
+                    if not self.base_workflow.storage_abandoned:
+                        await asyncio.to_thread(
+                            record_dispatched_turn_sender,
+                            self.base_workflow.session_directory,
+                            self.workgroup.workgroup_name,
+                            self.agent_name,
+                            wrapup_msg,
+                            "workflow",
+                        )
                     with suppress(*TURN_RUNTIME_EXCEPTIONS):
                         await self.agent_runtime.send_message(
                             wrapup_msg,
@@ -4056,24 +4062,22 @@ class BaseAgent:
         return calls.outcome
 
     def _build_interactive_compaction_reanchor_payload(self) -> str:
-        """Assemble uncapped 4D re-anchor context (`operator_intent.md`, heritage, register) for interactive `Coordinator`."""
+        """Assemble concise natural-language disk pointers (`operator_intent.md`, heritage, register) for interactive `Coordinator`."""
         intent_session_dir = self.resolve_operator_intent_session_dir()
         _, current_digest, _, full_intent_text = read_operator_intent_snapshot(intent_session_dir)
-        intent_block = ""
+        intent_pointer = ""
         if current_digest:
-            intent_block, _ = format_operator_intent_context_block(intent_session_dir)
+            intent_pointer, _ = format_operator_intent_context_block(intent_session_dir)
             self.last_dispatched_operator_intent_digest = current_digest
             self.last_dispatched_operator_intent_blocks = read_operator_intent_block_signatures(
                 full_intent_text
             )
             self._commit_delivered_operator_intent()
-        compaction_note = build_agent_compaction_note(self).strip()
-        reg_text = ""
-        reg_path = self.persistent_register_path()
-        if reg_path is not None and reg_path.is_file():
-            with suppress(OSError, UnicodeDecodeError):
-                reg_text = reg_path.read_text(encoding="utf-8", errors="replace").strip()
-        return "\n\n".join(part for part in (intent_block, compaction_note, reg_text) if part)
+        compaction_note = build_agent_compaction_note(
+            self,
+            omit_inlined_intent=bool(intent_pointer),
+        ).strip()
+        return "\n\n".join(part for part in (intent_pointer, compaction_note) if part)
 
     @staticmethod
     def _tool_accepts_string_notice_keys(tool: AgentTool) -> bool:
@@ -4260,15 +4264,20 @@ class BaseAgent:
                     if rotation_reason is not None and not getattr(
                         self, "operator_rotation_requested", False
                     ):
+                        threshold_phrase = (
+                            "passed the 3-compaction ceiling"
+                            if rotation_reason.startswith("post_compaction_ceiling_exceeded")
+                            else "reached the post-2-compaction 55% context watermark"
+                        )
                         folded_result = {
                             **folded_result,
                             "context_rotation_notice": (
-                                f"Heads-up ({rotation_reason}): your Coordinator conversation has "
-                                "reached the post-2-compaction 55% context watermark. After answering "
-                                "the user's current request, ask naturally in one plain sentence "
-                                "whether they would like to refresh the Coordinator conversation now "
-                                "(preserving all verbatim user prompts, recent visible dialogue, and "
-                                "live ledgers), and call `rotate_coordinator_session` once they agree."
+                                f"Heads-up: your Coordinator conversation has {threshold_phrase}. "
+                                "After answering the user's current request, ask naturally in one "
+                                "plain sentence whether they would like to refresh the Coordinator "
+                                "conversation now (preserving all verbatim user prompts, recent "
+                                "visible dialogue, and live ledgers), and call "
+                                "`rotate_coordinator_session` once they agree."
                             ),
                         }
             return folded_result

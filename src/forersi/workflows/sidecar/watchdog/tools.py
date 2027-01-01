@@ -187,14 +187,15 @@ class NodeInvalidation(BaseModel):
 
 
 class WatchdogRoleQuota(BaseModel):
-    """Adjust seat concurrency (scale up or down, or `quota=0` to halt a sidecar) across any role."""
+    """Scale any role concurrency up or down (or `quota=0` to halt a low-ROI sidecar) based on firsthand evidence."""
 
     model_config = ConfigDict(extra="forbid")
 
     role: SingleLineText = Field(
         description=(
             "Target role name (`Explorer`, `Experimenter`, `Checker`, `Knowledge`, etc.). "
-            "Watchdog has full authority to scale any role up or down based on firsthand evidence."
+            "Watchdog holds full authority to scale role concurrency up or down (or `0` to halt "
+            "a role/sidecar) when firsthand session evidence warrants it."
         )
     )
     quota: NonNegativeInt | Literal["unlimited"] = Field(
@@ -242,8 +243,8 @@ class WatchdogDecision(BaseModel):
     role_quotas: list[WatchdogRoleQuota] = Field(
         default_factory=list,
         description=(
-            "Adjust seat quotas up or down for any role (`Explorer`, `Experimenter`, `Checker`, "
-            "`Knowledge`, etc.), including `quota=0` to halt a low-ROI sidecar."
+            "Scale any role's concurrency up or down (or set `quota=0` to halt a low-ROI sidecar) "
+            "when firsthand evidence shows capacity mismatch or waste."
         ),
     )
     max_concurrent_direction_selections: int | None = Field(

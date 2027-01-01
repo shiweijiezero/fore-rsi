@@ -315,7 +315,10 @@ def reset_maintenance_worktree_to_base(
         and rp != resolved_wt
         and (not (resolved_wt / ".git").exists() or is_git_working_tree_dirty(rp))
     ):
-        provision_workspace_checkout(rp, resolved_wt, overwrite_non_empty=True)
+        if not provision_workspace_checkout(rp, resolved_wt, overwrite_non_empty=True):
+            raise RuntimeError(
+                f"Failed to reset maintenance worktree `{resolved_wt}` from clean parent `{rp}`."
+            )
         return
     if (resolved_wt / ".git").exists():
         reset_proc = _run_git(resolved_wt, ["reset", "--hard", (git_base or "").strip() or "HEAD"])

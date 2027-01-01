@@ -456,10 +456,12 @@ def collect_primary_node_coordinates(
         rec_path = item_dir / item.exploration_record_path
         if rec_path.is_file():
             record_lines.append(f"- `#{eid}` `{item.name}` claim note: `{rec_path.resolve()}`")
-    omitted_others = max(0, len(others) - len(selected_others))
-    if omitted_others > 0:
+    omitted_settled = max(0, len(others) - len(selected_others))
+    if omitted_settled > 0:
         primary_lines.append(
-            f"- (+{omitted_others} earlier settled nodes; see exploration_map.md)"
+            f"- (+{omitted_settled} earlier settled node(s) omitted here; inspect "
+            f"`{(resolved / EXPLORATIONS_DIR_NAME / 'exploration_map.md')}` and "
+            f"`{(resolved / EXPLORATIONS_DIR_NAME)}` for full history)"
         )
     return primary_lines, record_lines
 

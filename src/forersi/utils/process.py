@@ -472,6 +472,10 @@ async def iter_stream_lines(
             break
         buffer.extend(chunk)
         while (newline_index := buffer.find(b"\n")) != -1:
+            if max_line_bytes is not None and newline_index > max_line_bytes:
+                raise RuntimeError(
+                    f"Stream line exceeded {max_line_bytes} bytes before newline terminator."
+                )
             line = bytes(buffer[:newline_index])
             del buffer[: newline_index + 1]
             yield line
@@ -480,4 +484,6 @@ async def iter_stream_lines(
                 f"Stream line exceeded {max_line_bytes} bytes without newline terminator."
             )
     if buffer:
+        if max_line_bytes is not None and len(buffer) > max_line_bytes:
+            raise RuntimeError(f"Stream line exceeded {max_line_bytes} bytes before stream EOF.")
         yield bytes(buffer)

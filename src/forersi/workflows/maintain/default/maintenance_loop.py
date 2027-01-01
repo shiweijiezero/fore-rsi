@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -137,7 +137,7 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
             workflow.checkpoint.pending_wake_reasons.clear()
         feedback, workflow.checkpoint.pending_feedback = workflow.checkpoint.pending_feedback, None
         workflow.operator_interrupt.clear()
-        completed_turn = False
+        feedback_consumed = False
         try:
             maintainer.refresh_system_prompt()
             repo_root = Path(workflow.checkpoint.repository_root or str(Path.cwd())).resolve()
@@ -170,6 +170,7 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
                 ),
                 retry_prompt=f"Call `{MaintenanceTurnDecision.tool_name}` directly now.",
             )
+            feedback_consumed = True
             workflow.checkpoint.review_number += 1
             workflow.save_checkpoint()
             workflow.request_report_refresh()
@@ -181,7 +182,6 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
                 maintainer=maintainer,
             )
             transient_failures = 0
-            completed_turn = True
         except AgentTransientTurnError as err:
             transient_failures += 1
             if transient_failures >= workflow.config.max_attempts:
@@ -217,7 +217,7 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
                 continue
             raise
         finally:
-            if not completed_turn and feedback:
+            if not feedback_consumed and feedback:
                 workflow.checkpoint.pending_feedback = (
                     f"{feedback}\n\n{workflow.checkpoint.pending_feedback}"
                     if workflow.checkpoint.pending_feedback
@@ -451,7 +451,9 @@ async def run_blind_check(
 ) -> MaintenanceCheckDecision:
     """Execute one fresh zero-history blind review with First-Screen Physical Inversion."""
     workflow = checker.workflow
+    checker.clear_pending_inbox()
     await checker.reset_conversation()
+    checker.clear_pending_inbox()
     checker.active_candidate_id = candidate.exploration_id
     workflow.publish_agent_states()
     try:
@@ -486,7 +488,10 @@ async def run_blind_check(
             if cleaned_summary:
                 claim_sections.extend(["", cleaned_summary])
             await asyncio.to_thread(
-                write_private_text, author_claim_path, "\n".join(claim_sections) + "\n"
+                write_private_text,
+                author_claim_path,
+                "\n".join(claim_sections) + "\n",
+                dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
             )
         ctx = {
             **_shared_prompt_ctx(workflow, revision, principle_root=audit_base),

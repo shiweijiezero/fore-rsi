@@ -3,4 +3,5 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Read `{{ startup_task_file }}` in full, explain plainly how you are scoping the knowledge target and 5-tier output directory (`output_dir` / `output_scope` when specified), and invoke `submit_task` in this same turn. Allocate `Knowledge` (`quota: 1`) in `agent_team.roles` and preserve every topic boundary, `--reference` path, output target, and quality constraint across `goal`, `constraints`, and `task_comments`.
+{% include "coordinator/_startup_intake_header.j2" %}
+- Specify the 5-tier output directory (`output_dir` / `output_scope`) when requested, and preserve every topic boundary, `--reference` path, output target, and quality constraint across `goal`, `constraints`, and `task_comments`.

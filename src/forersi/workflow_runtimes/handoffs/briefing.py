@@ -33,12 +33,32 @@ MAX_TURN1_BRIEFING_BYTES = 12_288
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 FENCED_CODE_BLOCK_RE = re.compile(r"```")
 TURN1_DISK_VERIFICATION_CONTRACT = (
-    "Turn-1 disk reality check: read `operator_intent.md`, your seat working register, "
-    "full target modules, and raw `artifacts/` directly on disk before editing."
+    "Read `operator_intent.md`, your seat working register, full target modules, and raw "
+    "`artifacts/` directly on disk before editing."
 )
-CORE_HANDOFF_PRINCIPLES: tuple[str, ...] = (
-    "Verify primary files, full modules, and raw `artifacts/` on disk beyond `git diff`.",
-)
+_ATTRIBUTION_LABELS: dict[str, str] = {
+    "task_intent_ambiguity": "task intent ambiguity",
+    "cross_role_handoff_gap": "cross-role handoff gap",
+    "workflow_contract_defect": "workflow contract defect",
+    "stochastic_worker_drift": "worker drift",
+}
+
+
+def _humanize_rotation_reason(raw_reason: str) -> str:
+    """Translate internal rotation or reset tokens into plain English without raw snake_case."""
+    cleaned = raw_reason.strip()
+    if not cleaned:
+        return "scheduled context refresh"
+    if cleaned.startswith("post_compaction_ceiling_exceeded"):
+        return "context compaction ceiling reached"
+    if cleaned.startswith("post_compaction_55pct_watermark"):
+        return "post-2-compaction 55% context watermark reached"
+    if cleaned == "directional_reset":
+        return "directional reset"
+    if cleaned == "operator_confirmed_coordinator_rotation":
+        return "operator-confirmed conversation refresh"
+    return cleaned.replace("_", " ")
+
 
 type HandoffSection = tuple[str, tuple[str, ...]]
 type BriefingKind = Literal["boundary", "overflow"]
@@ -148,11 +168,9 @@ def render_turn1_briefing_markdown(
     refs: Sequence[Path],
     *,
     briefing: Turn1Briefing | None = None,
-    include_core_principles: bool = False,
     max_bytes: int | None = None,
 ) -> str:
     """Render a compact Turn-1 handoff pointing directly to raw on-disk archives (zero principle walls)."""
-    _ = include_core_principles
     blocks: list[str] = [headline.strip()]
 
     if briefing is not None:
@@ -758,8 +776,6 @@ def has_pending_turn1_briefing(agent: BaseAgent) -> bool:
 
 def consume_pending_turn1_briefing(
     agent: BaseAgent,
-    *,
-    include_core_principles: bool = False,
 ) -> str | None:
     """Render a Turn-1 handoff pointing directly to raw predecessor files when armed for `agent`."""
     runtime_dir = agent.base_workflow.workflow_runtime_directory
@@ -818,22 +834,21 @@ def consume_pending_turn1_briefing(
             with suppress(ValueError):
                 parsed_briefing = Turn1Briefing.model_validate(raw_briefing)
 
+    human_reason = _humanize_rotation_reason(reason)
     if kind == "overflow":
         headline = (
-            "Context overflow reset: anchor first on the live on-disk files below, then use "
-            "`read_file` selectively across the full arc of the filtered text transcript in as "
-            "many passes as needed (never read only the tail), and open specific `[Lstart-Lend]` "
-            "ranges in the complete raw transcript only for tool calls, outputs, or state you "
-            "care about."
+            "Your conversation restarted after a context overflow. Read the live files on disk "
+            "first, then skim across the full timeline of your filtered transcript view with "
+            "`read_file` and open specific `[Lstart-Lend]` ranges in the full transcript only "
+            "where you need exact tool calls or outputs."
         )
     else:
         headline = (
-            f"Clean-boundary shift handoff ({reason or 'post_compaction_55pct_watermark'}): "
-            "anchor first on the seat register and live workspace files below, then use "
-            "`read_file` selectively across the full arc of the filtered text transcript views in "
-            "as many passes as needed (never read only the tail), and open specific "
-            "`[Lstart-Lend]` ranges in the complete raw transcripts only for tool calls, outputs, "
-            "or state you care about before continuing."
+            f"You are continuing this seat in a fresh conversation ({human_reason}). "
+            "Read `operator_intent.md`, your seat register, `exploration_map.md`, and the "
+            "active workspace paths below first, then scan across the full arc of the filtered "
+            "transcript views with `read_file` (not just the tail) and check specific "
+            "`[Lstart-Lend]` ranges in the full transcripts when you need exact details."
         )
 
     seat_continuity_lines: list[str] = []
@@ -862,7 +877,6 @@ def consume_pending_turn1_briefing(
         headline=headline,
         briefing=parsed_briefing,
         kind=kind,
-        include_core_principles=include_core_principles,
         predecessor_member=predecessor_member or None,
         extra_sections=(
             (("Logical Seat Continuity", tuple(seat_continuity_lines)),)
@@ -897,7 +911,6 @@ def build_default_boundary_briefing(
     return Turn1Briefing(
         kind=kind,
         clarified_stage_goal=" ".join(goal_parts),
-        applicable_principles=CORE_HANDOFF_PRINCIPLES,
         invariants_and_acceptance=(TURN1_DISK_VERIFICATION_CONTRACT,),
     )
 
@@ -908,7 +921,6 @@ def _build_agent_turn1_briefing(
     headline: str,
     briefing: Turn1Briefing | None,
     kind: BriefingKind,
-    include_core_principles: bool,
     predecessor_member: str | None,
     extra_sections: Sequence[HandoffSection] = (),
 ) -> str:
@@ -919,7 +931,6 @@ def _build_agent_turn1_briefing(
             (),
             (),
             briefing=briefing,
-            include_core_principles=include_core_principles,
         )
 
     from forersi.workflow_runtimes.handoffs.history import (
@@ -950,7 +961,6 @@ def _build_agent_turn1_briefing(
         sections,
         tuple(refs[:8]),
         briefing=briefing,
-        include_core_principles=include_core_principles,
         max_bytes=MAX_TURN1_BRIEFING_BYTES,
     )
 

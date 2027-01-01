@@ -603,9 +603,10 @@ class CheckerAgent(BaseAgent):
                 {
                     "exploration_id": spec.exploration_id,
                     "name": item.name,
+                    "is_baseline": bool(spec.is_baseline),
+                    "direction_committed": bool(item.direction_committed),
                     "review_kind_label": review_kind_label,
                     "direction_stage": "committed" if item.direction_committed else "pre-commit",
-                    "is_baseline": bool(spec.is_baseline),
                     "checkout_path": checkout,
                     "is_isolated_checkout": spec.verification_workspace is not None,
                     "is_zero_code_diff": bool(spec.is_zero_code_diff and not spec.is_baseline),

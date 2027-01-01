@@ -69,9 +69,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     NETWORK_REACHABILITY_ENV_VAR,
 )
-from forersi.workflow_runtimes.monitoring.budget_pacing import (
-    resolve_effective_session_budget_and_usage,
-)
 from forersi.workflow_runtimes.monitoring.member_snapshot import build_saved_member_state_entry
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.task_pool_workflow import (
@@ -131,6 +128,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     knowledge: ClassVar[tuple[str | Path, ...]] = ("general",)
     knowledge_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_DIR,)
     uses_resident_coordinator: ClassVar[bool] = True
+    supports_task_pool_controls: ClassVar[bool] = True
     explorer_quota_cap: int | None = None
     companion_role_names: ClassVar[frozenset[str]] = frozenset({"Checker", "Watchdog", "Knowledge"})
     required_team_role_names: ClassVar[tuple[str, ...]] = ("Explorer", "Checker")
@@ -1111,158 +1109,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             meta["pool_queues"] = {"checkers": pending_reviews}
         return meta
 
-    def pace_telemetry(self) -> dict[str, object] | None:
-        """Return O(1) session budgets, runtime, queue depth, and spend telemetry."""
-        rev = self.task.current_task
-        if rev is None:
-            return None
-        eff = resolve_effective_session_budget_and_usage(
-            self.session_directory,
-            own_usage=self.cached_usage_summary,
-            active_seconds=self.task.elapsed_seconds,
-        )
-        budgets = eff.budgets
-        combined = eff.combined_usage.total
-        return {
-            "elapsed_seconds": round(eff.effective_elapsed_seconds, 1),
-            "time_budget_seconds": budgets.time_budget,
-            "used_tokens": combined.total_tokens if eff.is_coupled else self.task.used_tokens,
-            "token_budget": budgets.token_budget,
-            "used_cost_usd": round(
-                combined.cost_usd if eff.is_coupled else self.task.used_cost_usd,
-                4,
-            ),
-            "cost_budget_usd": budgets.cost_budget,
-            "experiment_queue_depth": len(self.experiments.fifo_queue),
-            "desired_active_explorers": self.explorers.desired_active_slots(),
-        }
-
-    def comparison_catalog_summary(self, *, max_inline_series: int = 16) -> list[dict[str, object]]:
-        """Build compact `#0` baseline, frontier, and external reference-frame rows for role prompts."""
-        catalog_rows = self.exploration_pool.comparison_catalog()
-        if not catalog_rows:
-            return []
-        items = self.exploration_pool.list()
-        primary_pairs: set[tuple[str, str]] = set()
-        mature_conds: set[str] = set()
-        for it in items:
-            if it.status in (
-                "selecting",
-                "exploring",
-                "queued_for_experiment",
-                "experimenting",
-                "mature",
-                "reference",
-            ):
-                for tm in it.target_metrics:
-                    primary_pairs.add((tm.condition, tm.metric))
-            if it.status == "mature":
-                for m in it.measurements:
-                    if m.status == "valid" and m.value is not None:
-                        mature_conds.add(m.condition)
-
-        ranked: list[tuple[tuple[int, int, int], dict[str, object]]] = []
-        unmatched_rows: list[dict[str, object]] = []
-        mature_seen: dict[str, int] = {}
-        for idx, entry in enumerate(catalog_rows):
-            if "unmatched_external_landmarks" in entry:
-                unmatched_rows.append(dict(entry))
-                continue
-            best_val = entry.get("best_value")
-            best_src = entry.get("best_source")
-            best_is_reference = False
-            if best_val is None:
-                ref_v = entry.get("best_reference_value")
-                base_v = entry.get("baseline_value")
-                if ref_v is not None:
-                    best_val = ref_v
-                    raw_ref_src = entry.get("best_reference_source")
-                    ref_id = (
-                        str(raw_ref_src).strip().lstrip("#")
-                        if raw_ref_src is not None
-                        else BASELINE_ID
-                    )
-                    best_src = f"#{ref_id} (reference)"
-                    best_is_reference = True
-                elif base_v is not None:
-                    best_val = base_v
-                    best_src = entry.get("baseline_source") or f"#{BASELINE_ID}"
-                    best_is_reference = "(reference)" in str(best_src)
-                else:
-                    continue
-            best_item_id = (
-                str(best_src).strip().lstrip("#").split()[0]
-                if best_src is not None
-                else BASELINE_ID
-            )
-            condition = str(entry.get("condition") or "")
-            metric = str(entry.get("metric") or "")
-            row: dict[str, object] = {
-                "condition": condition,
-                "metric": metric,
-                "unit": str(entry.get("unit") or ""),
-                "direction": str(entry.get("direction") or "higher"),
-                "baseline_value": entry.get("baseline_value"),
-                "baseline_settled": bool(entry.get("baseline_settled")),
-                "best_value": best_val,
-                "best_item_id": best_item_id,
-                "best_source": str(best_src) if best_src is not None else f"#{best_item_id}",
-                "best_is_reference": best_is_reference,
-            }
-            if entry.get("best_reference_value") is not None:
-                row["best_reference_value"] = entry.get("best_reference_value")
-                row["best_reference_source"] = entry.get("best_reference_source")
-            if raw_landmarks := entry.get("landmarks"):
-                row["landmarks"] = raw_landmarks
-            if strongest_floor := entry.get("strongest_floor"):
-                row["strongest_floor"] = strongest_floor
-                vs_floor = entry.get("best_vs_floor")
-                fl_pct = (
-                    vs_floor.get("relative_vs_anchor_pct")
-                    if isinstance(vs_floor, Mapping)
-                    else None
-                )
-                row["best_vs_floor_pct"] = (
-                    round(float(fl_pct), 2) if isinstance(fl_pct, (int, float)) else None
-                )
-            if strongest_target := entry.get("strongest_target"):
-                row["strongest_target"] = strongest_target
-                vs_target = entry.get("best_vs_target")
-                tg_pct = (
-                    vs_target.get("relative_vs_anchor_pct")
-                    if isinstance(vs_target, Mapping)
-                    else None
-                )
-                row["best_vs_target_pct"] = (
-                    round(float(tg_pct), 2) if isinstance(tg_pct, (int, float)) else None
-                )
-            is_mature_lead = False
-            if condition in mature_conds and mature_seen.get(condition, 0) < 2:
-                mature_seen[condition] = mature_seen.get(condition, 0) + 1
-                is_mature_lead = True
-            if row.get("landmarks") or (condition, metric) in primary_pairs or is_mature_lead:
-                tier = 0
-            elif entry.get("baseline_value") is not None:
-                tier = 1
-            else:
-                tier = 2
-            advanced_rank = 0 if best_item_id != BASELINE_ID else 1
-            ranked.append(((tier, advanced_rank, idx), row))
-
-        if max_inline_series > 0 and len(ranked) > max_inline_series:
-            selected = sorted(ranked, key=lambda r: r[0])[:max_inline_series]
-            selected.sort(key=lambda r: r[0][2])
-            catalog = [r for _, r in selected]
-            catalog.append(
-                {
-                    "omitted_diagnostic_series": len(ranked) - len(selected),
-                    "exploration_map_path": str(self.exploration_map_path),
-                }
-            )
-            catalog.extend(unmatched_rows)
-            return catalog
-        return [r for _, r in ranked] + unmatched_rows
-
     def active_workflow_source(self) -> str:
         """Return active workflow spec governing newly created nodes."""
         return str(self.config.workflow_name)
@@ -2203,8 +2049,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             ):
                 raise WorkflowValidationError(
                     f"Cannot promote `#{item.exploration_id}` to `mature` when recorded "
-                    "measurements contain no canonical `status=\"valid\"` values (diagnostic / "
-                    "`fast_screen` / scoped `reference` measurements can only settle as `reference`)."
+                    "measurements contain only diagnostic/`reference`, failed, or empty values; "
+                    "settle as `reference` or send back with `revise` for a full canonical evaluation."
                 )
             if has_results:
                 if all(
@@ -2221,10 +2067,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         latest_by_canonical_label[rec.label] = rec
                 if not latest_by_canonical_label:
                     raise WorkflowValidationError(
-                        f"Cannot promote `#{item.exploration_id}` to `mature` with only diagnostic "
-                        "/ `fast_screen` / early-stop experiment results; at least one canonical "
-                        "non-diagnostic passing evaluation is required (diagnostic-only results may "
-                        "settle as `reference`)."
+                        f"Cannot promote `#{item.exploration_id}` to `mature` with only "
+                        "diagnostic/fast-screen/early-stop experiment results; settle as `reference` "
+                        "or send back with `revise` for a passing canonical `full` evaluation."
                     )
                 failed_canonical = [
                     label

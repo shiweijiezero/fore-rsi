@@ -516,9 +516,9 @@ class BaseCoordinatorAgent(BaseAgent):
             clarified_stage_goal=(
                 "Seamless operator-confirmed Coordinator session continuation. Anchor first on "
                 "`operator_intent.md` and `coordinator_register.md`, then selectively inspect "
-                "the filtered `text=` transcript view(s), complete `full=` raw transcript ranges, "
-                "and `_index.md` shift directory index listed below so completed earlier requests "
-                "are distinguished from active open threads."
+                "the filtered transcript view(s), complete raw transcript ranges, and `_index.md` "
+                "shift directory index listed below so completed earlier requests are "
+                "distinguished from active open threads."
             ),
             applicable_principles=(
                 "Preserve natural partnership continuity and exact user preferences without "
@@ -570,11 +570,10 @@ class BaseCoordinatorAgent(BaseAgent):
             await self.run_unstructured_turn(
                 "Your Coordinator conversation was refreshed on user confirmation. Anchor first "
                 "on `operator_intent.md` and your Coordinator register on disk, then use "
-                "`read_file` selectively across the full arc of the filtered `text=` transcript "
-                "view(s) listed in your Turn-1 briefing (jumping to `[Lstart-Lend]` ranges in the "
-                "complete `full=` transcript or the `_index.md` shift directory index as needed), "
-                "and post one short natural sentence letting the user know the refreshed window "
-                "is ready.",
+                "`read_file` selectively across the full arc of the filtered transcript view(s) "
+                "listed above (jumping to `[Lstart-Lend]` ranges in the full raw transcript or "
+                "the `_index.md` shift directory index as needed), and post one short natural "
+                "sentence letting the user know the refreshed window is ready.",
                 step="coordinator_handoff",
             )
             self.workflow.publish_agent_states()
@@ -984,6 +983,12 @@ def _build_startup_intake_context(
                             fence,
                         ]
                     )
+            else:
+                lines.append(
+                    f"- Task file `{resolved_task}` is {len(raw_bytes):,} bytes (above the "
+                    f"{_MAX_INLINE_STARTUP_TASK_BYTES:,}-byte inline limit); read it directly "
+                    "with `read_file`."
+                )
     return "\n".join(lines)
 
 

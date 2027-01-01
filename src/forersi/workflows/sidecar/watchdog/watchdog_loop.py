@@ -734,7 +734,7 @@ async def _maybe_rotate_or_reset_watchdog(
         archive_and_clear_seat_scratchpad(
             workflow.session_directory,
             watchdog.get_full_name(),
-            reason="causal_watchdog_reset",
+            reason="causal watchdog reset",
         )
         await watchdog.reset_conversation(preserve_heritage=False)
         if note:
@@ -802,7 +802,7 @@ async def _apply_watchdog_decision(
                     review_number=review_number,
                     kind="urgent_message" if msg_entry.urgent else "message",
                     target=msg_entry.target,
-                    summary=plain_text[:140],
+                    summary=plain_text,
                     layer="inner" if effective_layer == "inner" else "outer",
                     baseline_step=m_snap.step if m_snap is not None else "",
                     baseline_tool_calls=m_snap.tool_calls if m_snap is not None else 0,
@@ -897,7 +897,7 @@ async def _apply_watchdog_decision(
                     target=f"{target_layer}:#{nid}"
                     if resolved_inner_dir is not None
                     else f"#{nid}",
-                    summary=entry.evidence[:140],
+                    summary=entry.evidence,
                     layer=target_layer,
                 )
             )

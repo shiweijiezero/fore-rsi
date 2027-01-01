@@ -12,6 +12,7 @@ Candidate under closeout check:
 {% endif %}
 
 {{ situation_snapshot }}
+{% include "principles/periodic_principles_refresh.j2" %}
 
 Re-read `operator_intent.md` in full and check every deliverable, target condition, and quality bar directly against files and raw `artifacts/` on disk:
 1. Confirm every requested deliverable exists, runs cleanly without proxy shortcuts or debug clutter, and has verified visuals (`1440px`/`375px`) and natural prose whenever UI or bilingual docs are in scope.

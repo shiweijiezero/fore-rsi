@@ -38,10 +38,8 @@ __all__ = [
     "resolve_heritage_transcript_paths",
     "resolve_logical_seat_identity",
     "strip_codex_synthetic_user_boilerplate",
-    "strip_injected_prompt_wrappers",
+    "strip_harness_user_boilerplate",
 ]
-
-_FOCUS_PREFIX_RE = re.compile(r"^\[Focus:[^\]]*\]\s*")
 SYSTEM_REMINDER_BLOCK_RE = re.compile(
     r"<system-reminder>(?:[^<]++|<(?!/system-reminder>|system-reminder>))*+</system-reminder>",
     flags=re.DOTALL | re.IGNORECASE,
@@ -64,48 +62,15 @@ _CODEX_ENV_CONTEXT_RE = re.compile(
     r"<environment_context>(?:[^<]++|<(?!/environment_context>|environment_context>))*+</environment_context>",
     flags=re.DOTALL | re.IGNORECASE,
 )
-_INJECTED_TURN1_OR_COMPACTION_PREFIXES = (
-    "Clean-boundary conversation rotation (",
-    "Clean-boundary shift handoff (",
-    "Context overflow reset:",
-    "Fresh restart after a mid-turn reset (",
-    "Your earlier conversation context was just compacted.",
-    "Your conversation just compacted at ",
+_FAST_SKIP_ENVELOPE_PREFIXES = (
+    '{"type":"GENERIC"',
+    '{"type": "GENERIC"',
+    '{"type":"SYSTEM_MESSAGE"',
+    '{"type": "SYSTEM_MESSAGE"',
+    '{"type":"file-history-snapshot"',
+    '{"type": "file-history-snapshot"',
 )
-_INJECTED_HANDOFF_END_MARKERS = (
-    "Turn-1 mandatory reread (`operator_intent.md` + session reference files on disk):",
-    "Re-read `operator_intent.md` and raw primary files directly in full from the paths given in your step prompt before acting.",
-    "Mandatory post-compaction re-anchor rule:",
-    "Session reference files on disk (open as needed):",
-    "Reference files on disk:",
-    "- Earlier shifts raw directory index:",
-)
-_INJECTED_PROMPT_TAIL_MARKERS = (
-    "\n# Live Working Register",
-    "\n# Active Task Requirements",
-    "\n# Task Requirements Update",
-    "\n## Task Requirements (`operator_intent.md`)",
-    "\n# Resident Coordinator Register (",
-    "\nUpdated guidance for this session:",
-    "\nYour earlier conversation context was just compacted.",
-    "\nYour conversation just compacted at ",
-    "\nContext window watermark reached after 2 compactions (",
-    "\nContext window reached the post-2-compaction 55% watermark (",
-)
-FAST_SKIP_LINE_MARKERS = (
-    '"type":"GENERIC"',
-    '"type": "GENERIC"',
-    '"type":"SYSTEM_MESSAGE"',
-    '"type": "SYSTEM_MESSAGE"',
-    '"type":"file-history-snapshot"',
-    '"type": "file-history-snapshot"',
-    '"type":"tool_result"',
-    '"type": "tool_result"',
-    '"function_call_output"',
-    '"custom_tool_call_output"',
-    '"role":"toolResult"',
-    '"role": "toolResult"',
-)
+_FAST_SKIP_LARGE_LINE_BYTES = 65_536
 AUTOMATED_COORDINATOR_STARTUP_PREFIXES = (
     "Read only the task declaration",
     "Using the task declaration you already read",
@@ -161,10 +126,13 @@ STRUCTURED_SUBMISSION_TOOLS = frozenset(
         "submit_scope_and_design_plan",
         "submit_slice_execution",
         "submit_maintenance_turn",
+        "submit_maintenance_check",
+        "submit_publication_check",
         "submit_supervision_diagnosis",
         "submit_supervision_turn",
-        "submit_curation_turn",
-        "submit_curation_batch",
+        "submit_workflow_check",
+        "submit_knowledge_turn",
+        "complete_survey_screening",
         "submit_direction",
         "submit_exploration",
         "submit_conclusion",
@@ -182,6 +150,9 @@ STRUCTURED_SUBMISSION_TOOLS = frozenset(
 HIGH_SIGNAL_SUBMISSION_KEYS = (
     "action",
     "intent",
+    "outcome",
+    "approved",
+    "rejection_kind",
     "next_step",
     "label",
     "expected_outcome",
@@ -192,6 +163,9 @@ HIGH_SIGNAL_SUBMISSION_KEYS = (
     "publish",
     "candidate_id",
     "exploration_id",
+    "target",
+    "verdicts",
+    "metrics",
     "name",
     "description",
     "parent_exploration_ids",
@@ -210,6 +184,8 @@ HIGH_SIGNAL_SUBMISSION_KEYS = (
     "experiment_summary",
     "disproof_summary",
     "summary",
+    "reason",
+    "feedback",
     "expected_delta_evidence",
     "target_members",
     "target_bottleneck_summary",
@@ -251,50 +227,12 @@ def strip_codex_synthetic_user_boilerplate(raw_text: str) -> str:
     return _CODEX_ENV_CONTEXT_RE.sub("", without_agents).strip()
 
 
-def strip_injected_prompt_wrappers(raw_text: str) -> str:
-    """Remove `<USER_REQUEST>`, `<system-reminder>`, Codex synthetic boilerplate, and injected blocks."""
+def strip_harness_user_boilerplate(raw_text: str) -> str:
+    """Remove harness-native `<USER_REQUEST>`, `<system-reminder>`, Claude command tags, and Codex boilerplate."""
     unwrapped = extract_user_request(raw_text)
     without_reminders = SYSTEM_REMINDER_BLOCK_RE.sub("", unwrapped)
     without_tags = CLAUDE_LOCAL_COMMAND_TAG_RE.sub("", without_reminders)
-    cleaned = strip_codex_synthetic_user_boilerplate(without_tags)
-    while True:
-        probe = _FOCUS_PREFIX_RE.sub("", cleaned, count=1)
-        if not probe.startswith(_INJECTED_TURN1_OR_COMPACTION_PREFIXES):
-            break
-        cleaned = probe
-        cut_after = -1
-        for marker in _INJECTED_HANDOFF_END_MARKERS:
-            pos = cleaned.find(marker)
-            if pos >= 0:
-                line_end = cleaned.find("\n", pos)
-                cand_end = len(cleaned) if line_end < 0 else line_end
-                # Also skip any immediately following `- ...` bullet list under the marker.
-                while cand_end < len(cleaned):
-                    next_nl = cleaned.find("\n", cand_end + 1)
-                    next_line = (
-                        cleaned[cand_end + 1 :]
-                        if next_nl < 0
-                        else cleaned[cand_end + 1 : next_nl]
-                    )
-                    if next_line.lstrip().startswith("- "):
-                        cand_end = len(cleaned) if next_nl < 0 else next_nl
-                    else:
-                        break
-                cut_after = max(cut_after, cand_end)
-        if cut_after >= 0:
-            cleaned = cleaned[cut_after:].strip()
-            continue
-        split_parts = cleaned.split("\n\n", 1)
-        if len(split_parts) == 2 and "### " not in split_parts[0]:
-            cleaned = split_parts[1].strip()
-        break
-    for tail_marker in _INJECTED_PROMPT_TAIL_MARKERS:
-        if tail_marker in cleaned:
-            cleaned = cleaned.split(tail_marker, 1)[0].strip()
-        bare_head = tail_marker.lstrip("\n")
-        if cleaned.startswith(bare_head):
-            return ""
-    return cleaned
+    return strip_codex_synthetic_user_boilerplate(without_tags)
 
 
 def resolve_logical_seat_identity(
@@ -487,7 +425,7 @@ def parse_transcript_turn_records(path: Path) -> list[TranscriptTurnRecord]:
         turn_last_line = 0
 
     def push_user(raw_user: str, start_ln: int, end_ln: int) -> None:
-        cleaned = strip_injected_prompt_wrappers(raw_user)
+        cleaned = strip_harness_user_boilerplate(raw_user)
         if not cleaned:
             return
         if assistant_parts or submissions:
@@ -794,21 +732,71 @@ def resolve_heritage_transcript_paths(paths: Iterable[Path]) -> list[Path]:
     return result
 
 
+def _is_pure_tool_output_record(parsed: Mapping[str, object]) -> bool:
+    """Return `True` when a parsed JSONL row is purely a tool output or non-dialogue envelope."""
+    rtype = parsed.get("type")
+    if rtype in ("GENERIC", "SYSTEM_MESSAGE", "file-history-snapshot"):
+        return True
+    if (
+        rtype == "response_item"
+        and isinstance(payload := parsed.get("payload"), Mapping)
+        and payload.get("type") in ("function_call_output", "custom_tool_call_output")
+    ):
+        return True
+    msg = raw_msg if isinstance(raw_msg := parsed.get("message"), Mapping) else parsed
+    role = msg.get("role") or rtype
+    if role == "toolResult":
+        return True
+    if role == "user":
+        raw_content = msg.get("content")
+        if (
+            isinstance(raw_content, list)
+            and raw_content
+            and all(
+                isinstance(b, Mapping)
+                and b.get("type") in ("tool_result", "mcp_tool_result", "toolResult")
+                for b in raw_content
+            )
+        ):
+            return True
+    return False
+
+
 def _load_non_tool_output_records_with_lines(path: Path) -> tuple[list[dict[str, object]], int]:
-    """Load JSONL dict rows with 1-indexed source line numbers, skipping tool-output lines."""
+    """Load JSONL dict rows with 1-indexed source line numbers, skipping pure tool-output rows safely."""
     records: list[dict[str, object]] = []
     total_lines = 0
     with suppress(OSError), path.open("r", encoding="utf-8", errors="replace") as handle:
         for lineno, raw_line in enumerate(handle, start=1):
             total_lines = lineno
             stripped = raw_line.strip()
-            if not stripped.startswith("{") or any(
-                marker in stripped for marker in FAST_SKIP_LINE_MARKERS
-            ):
+            if not stripped.startswith("{"):
                 continue
+            if stripped.startswith(_FAST_SKIP_ENVELOPE_PREFIXES):
+                continue
+            if len(stripped) > _FAST_SKIP_LARGE_LINE_BYTES:
+                if (
+                    stripped.startswith(('{"type":"user"', '{"type": "user"', '{"parentUuid":'))
+                    and ('"type":"tool_result"' in stripped or '"type": "tool_result"' in stripped)
+                    and '"type":"text"' not in stripped
+                    and '"type": "text"' not in stripped
+                ):
+                    continue
+                if (
+                    stripped.startswith(('{"type":"response_item"', '{"type": "response_item"'))
+                    and (
+                        '"type":"function_call_output"' in stripped
+                        or '"type": "function_call_output"' in stripped
+                        or '"type":"custom_tool_call_output"' in stripped
+                        or '"type": "custom_tool_call_output"' in stripped
+                    )
+                    and '"type":"message"' not in stripped
+                    and '"type": "message"' not in stripped
+                ):
+                    continue
             with suppress(ValueError):
                 parsed = json.loads(stripped)
-                if isinstance(parsed, dict):
+                if isinstance(parsed, dict) and not _is_pure_tool_output_record(parsed):
                     parsed[_SOURCE_LINE_KEY] = lineno
                     records.append(parsed)
     return records, total_lines

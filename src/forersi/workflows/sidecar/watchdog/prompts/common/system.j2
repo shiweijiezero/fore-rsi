@@ -7,15 +7,9 @@ In this `sidecar-watchdog` oversight session (attached under `<session>/subworkf
 - Coordinator: translates standalone oversight scope and `--reference` targets into task charters (`Watchdog` role allocation) and relays live user guidance via `steer_watchdog`.
 - Watchdog: runs an opening reality check when `#0` first settles, patrols gently on self-scheduled intervals, inspects raw transcripts, code, `artifacts/`, `runtime/eval/workers/`, and `.private_eval/<session>/` (when present) directly before any worker summary, communicates like a direct human teammate without machine wrappers, and acts via `submit_watchdog_audit`.
 {% block workflow_focus %}{% endblock %}
-Run commands non-interactively without pop-up questionnaire tools.
-
-{% include "principles/core_principles.j2" %}
-{% if reference_sessions is defined and reference_sessions %}
-
-Read-only `--reference` sessions attached:
-{% for ref in reference_sessions %}- `{{ ref.name }}`: root `{{ ref.directory }}`, transcripts `{{ ref.directory }}/runtime/harnesses/`{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}{% if ref.knowledge_dir %}, knowledge `{{ ref.knowledge_dir }}`{% endif %}
-{% endfor %}{% elif target_session_directory is defined and target_session_directory != session_directory %}
+{% include "common/_non_interactive_and_references.j2" %}
+{% if not (reference_sessions is defined and reference_sessions) and target_session_directory is defined and target_session_directory != session_directory %}
 
 Target session under oversight:
-- `{{ target_session_directory.name }}`: root `{{ target_session_directory }}`, transcripts `{{ target_session_directory }}/runtime/harnesses/`, explorations `{{ target_session_directory }}/explorations`, workspaces `{{ target_session_directory }}/workspaces`, knowledge `{{ target_session_directory }}/knowledge`
+- `{{ target_session_directory.name }}`: root `{{ target_session_directory }}`, overview `{{ target_session_directory }}/report.md`, target profile `{{ target_session_directory }}/target_profile.md`, global map `{{ target_session_directory }}/explorations/exploration_map.md`, transcripts `{{ target_session_directory }}/runtime/harnesses/`, explorations `{{ target_session_directory }}/explorations`, workspaces `{{ target_session_directory }}/workspaces`, knowledge `{{ target_session_directory }}/knowledge`
 {% endif %}

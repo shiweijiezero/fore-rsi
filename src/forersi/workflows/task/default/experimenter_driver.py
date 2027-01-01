@@ -2820,16 +2820,12 @@ class ExperimenterDriver:
                     else ((first_unclaimed,) if first_unclaimed is not None else ())
                 )
                 agent.reset_turn_tracking(fallback_candidate_ids=fallback_ids)
-                comparison_catalog = await asyncio.to_thread(
-                    self.workflow.comparison_catalog_summary
-                )
                 prompt = await self._build_prompt(
                     agent,
                     "experimenter/run_experiment.j2",
                     {
                         "queue_entries": queue_snapshot,
                         "checkin_note": pending_checkin_note,
-                        "comparison_catalog": comparison_catalog,
                     },
                     step=ExperimenterStep.RUN_EXPERIMENT,
                 )

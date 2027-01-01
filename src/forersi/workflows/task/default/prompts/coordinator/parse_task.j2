@@ -2,27 +2,11 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
-{% if global_situation_snapshot is defined and global_situation_snapshot %}
-{{ global_situation_snapshot }}
-
-{% endif %}Use the verbatim contents of `{{ startup_task_file }}` inlined below (only call `read_file` on `{{ startup_task_file }}` if it was not inlined), state the goal and evaluation criteria plainly in visible prose, and publish `{{ operator_intent_path }}` via `submit_task` in this same turn.
-
+{% include "coordinator/_startup_intake_header.j2" %}
 Keep intake fast and direct:
-- Skip exploratory codebase or host shell commands during intake when `{{ startup_task_file }}` is self-contained; leave codebase and environment setup to `Explorer` and `Experimenter`. CLI `--budget` / `--timeout`, the active backend, and the healthy cross-family default role skeleton are pre-filled at 0 tokens (pass `agent_team.roles={}` and omit `effort` and cadence overrides unless the user explicitly requested custom models, slot counts, or fixed intervals).
-- Preserve every user requirement verbatim across one deduplicated charter (`goal` + `task_comments`) without prescribing code patches. Clarify four things cleanly:
+- Skip exploratory codebase or host shell commands during intake when `{{ startup_task_file }}` is self-contained; leave codebase and environment setup to `Explorer` and `Experimenter` (mount evaluation/profiling skills on `Experimenter` and subsystem skills on matching `Explorer` seats when applicable).
+- Preserve every user requirement verbatim across one deduplicated charter (`goal` + `task_comments`) without prescribing code patches, clarifying four things cleanly:
   1. Genuine victory criteria, net evaluation against parent and `#0`, `mature` vs preserved `reference` stepping stones, and tempting fake-compliance traps. When populating `reference_benchmarks`, match `(condition, metric)` to the declared evaluation schema (or mark external-split targets clearly so local calibration reconciles them).
   2. Key input paths, datasets, evaluation rules, and whether an isolated hidden holdout split is needed (stored outside `<session>` under `.private_eval/<session>/` via `Experimenter`'s `private_eval_dir`) to guard against overfitting.
-  3. Practical budgets: keep USD budget figures strictly inside `constraints.cost_budget` (omit to inherit the host default on priced models when `--budget` is omitted, never inside worker-visible `goal` or `task_comments`), and set objective `experiment_resources.units` to match available compute without artificial score caps (leave `elastic_slots: null` unless requested).
-  4. Hard isolation, data leakage boundaries, and any visual or documentation parity requirements.{% if (session_skills is defined and session_skills) or (discoverable_skills is defined and discoverable_skills) %}
-- Skill pool (`AgentAllocation.skills` snapshots slugs; mount evaluation/profiling skills on `Experimenter` and subsystem skills on matching `Explorer` seats):
-{% if session_skills is defined and session_skills %}  Snapshotted (`{{ session_skills_directory }}`):
-{% for skill in session_skills %}  - `{{ skill.slug }}`{% if skill.description %}: {{ skill.description }}{% endif %}
-{% endfor %}{% endif %}{% if discoverable_skills is defined and discoverable_skills %}  Discoverable in `local/skills/` and `skills/`:
-{% for skill in discoverable_skills %}  - `{{ skill.slug }}`{% if skill.description %}: {{ skill.description }}{% endif %}
-{% endfor %}{% endif %}{% endif %}{% if (session_knowledge is defined and session_knowledge) or (discoverable_knowledge is defined and discoverable_knowledge) %}
-- Knowledge pool (`extra_knowledge` and `AgentAllocation.knowledge` snapshot `<pkg>` or `<pkg>/<category>` slices):
-{% if session_knowledge is defined and session_knowledge %}  Snapshotted (`{{ session_knowledge_directory }}`):
-{% for kb in session_knowledge %}  - `{{ kb.slug }}` [{{ kb.origin }}]{% if kb.description %}: {{ kb.description }}{% endif %}
-{% endfor %}{% endif %}{% if discoverable_knowledge is defined and discoverable_knowledge %}  Discoverable in `local/knowledge/`, `knowledge/`, and `~/.config/forersi/knowledge/`:
-{% for kb in discoverable_knowledge %}  - `{{ kb.slug }}` [{{ kb.origin }}]{% if kb.description %}: {{ kb.description }}{% endif %}
-{% endfor %}{% endif %}{% endif %}
+  3. Objective `experiment_resources.units` matching available compute without artificial score caps.
+  4. Hard isolation, data leakage boundaries, and any visual or documentation parity requirements.

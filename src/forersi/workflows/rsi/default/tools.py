@@ -241,6 +241,18 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         clean_wf = inner_workflow.strip() if inner_workflow and inner_workflow.strip() else None
         if clean_wf is not None:
             _reject_disallowed_inner_workflow_spec(clean_wf, field_name="inner_workflow")
+        clean_inner_task_file = (
+            inner_task_file.strip() if inner_task_file and inner_task_file.strip() else None
+        )
+        if inner_roles and clean_inner_task_file is not None:
+            raise ToolError(
+                "`inner_roles` cannot be combined with `inner_task_file` in `submit_task`: "
+                "`inner_roles` pre-builds `<inner>/runtime/task/revision_1.json` directly from "
+                "`task_submission` for 0-token launch (which would bypass `inner_task_file`), "
+                "whereas `inner_task_file` is parsed by the inner session's own Coordinator. "
+                "Omit `inner_task_file` to pre-stage `inner_roles` at 0 tokens, or omit "
+                "`inner_roles` so the inner Coordinator parses `inner_task_file` directly."
+            )
         raw_attach = (
             attach_inner_session.strip()
             if attach_inner_session and attach_inner_session.strip()
@@ -313,8 +325,10 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             workflow.checkpoint.staged_inner_workflow = clean_wf
         if normalized_roles:
             workflow.checkpoint.staged_inner_roles = normalized_roles
-        if inner_task_file and inner_task_file.strip():
-            workflow.checkpoint.staged_inner_task_file = inner_task_file.strip()
+            workflow.checkpoint.staged_inner_task_file = None
+        if clean_inner_task_file is not None:
+            workflow.checkpoint.staged_inner_task_file = clean_inner_task_file
+            workflow.checkpoint.staged_inner_roles = {}
         if auto_launch_inner_session is not None:
             workflow.checkpoint.auto_launch_inner_session = bool(auto_launch_inner_session)
         workflow.save_checkpoint()
@@ -694,6 +708,15 @@ def validate_workflow_check(
     for raw in decision.inspected_files:
         if not Path(raw.strip()).expanduser().exists():
             raise ToolError(f"`inspected_files` entry `{raw}` does not exist on disk.")
+    if not decision.approved and decision.rejection_kind not in (
+        "premise_or_bloat",
+        "local_defect",
+    ):
+        raise ToolError(
+            "When `approved=False`, set `rejection_kind` to `'premise_or_bloat'` (auto-rolls back "
+            "the inner workflow and retires the candidate) or `'local_defect'` (keeps the candidate "
+            "live for rework); `'none'` or omitting `rejection_kind` is not allowed."
+        )
     if decision.approved and audit_candidate_dir and audit_candidate_dir.is_dir():
         validate_candidate_workflow_directory(
             audit_candidate_dir, label="Audited workflow candidate"
@@ -1200,6 +1223,20 @@ async def stage_managed_inner_session_files(
         )
         if not explicit_task.is_file():
             raise ToolError(f"`inner_task_file` does not exist: {explicit_task}")
+    has_explicit_submission = inner_task_submission is not None or bool(
+        submission_file and submission_file.strip()
+    )
+    if (
+        explicit_task is not None
+        and not has_explicit_submission
+        and workflow.checkpoint.staged_inner_roles
+    ):
+        raise ToolError(
+            "`inner_task_file` cannot be staged alongside `staged_inner_roles` without "
+            "`inner_task_submission` or `submission_file`: pre-staged `inner_roles` would "
+            "either be dropped or overwrite `inner_task_file`. Pass `inner_task_submission` "
+            "or `submission_file` alongside `inner_task_file`, or omit `inner_task_file`."
+        )
     inner_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     pointer = write_parent_outer_session_pointer(inner_dir, workflow.session_directory)
     with suppress(OSError, ValueError):
@@ -1214,11 +1251,11 @@ async def stage_managed_inner_session_files(
         )
 
     base_sub: TaskSubmission | None = None
-    if inner_task_submission is not None or bool(submission_file and submission_file.strip()):
+    if has_explicit_submission:
         base_sub = resolve_coordinator_task_submission(
             inner_task_submission, submission_file, session_directory=workflow.session_directory
         )
-    elif explicit_task is None or bool(workflow.checkpoint.staged_inner_roles):
+    elif explicit_task is None:
         outer_sub = outer_rev.task_submission
         harness = canonical_harness_name(
             (fallback_cfg.harness if fallback_cfg else None)
@@ -1399,12 +1436,13 @@ async def validate_non_recursive_inner_session(
             f"Inner session `{resolved.name}` is recursive `rsi-default` and was stopped."
         )
     if raw_rec is not None:
+        saved_cls: type[object] | None = None
         with suppress(Exception):
             saved_cls = WorkflowRunner.resolve_saved_workflow_class(resolved, raw_rec)
-            if is_disallowed_inner_workflow_class(saved_cls):
-                saved_name = str(getattr(saved_cls, "workflow_name", "") or inferred or raw_spec)
-                raise ToolError(
-                    f"Inner session `{resolved.name}` uses non-Task workflow `{saved_name}`; "
-                    "attach a Task-layer session instead."
-                )
+        if saved_cls is not None and is_disallowed_inner_workflow_class(saved_cls):
+            saved_name = str(getattr(saved_cls, "workflow_name", "") or inferred or raw_spec)
+            raise ToolError(
+                f"Inner session `{resolved.name}` uses non-Task workflow `{saved_name}`; "
+                "attach a Task-layer session instead."
+            )
     return resolved, (inferred or WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK)

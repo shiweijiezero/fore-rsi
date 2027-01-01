@@ -147,7 +147,7 @@ class WorkflowConfig:
         if type(self.account_concurrency_cap) is not int or self.account_concurrency_cap < 1:
             raise ValueError("--account-concurrency-cap must be at least 1.")
         if self.attach_inner is not None:
-            self.attach_inner = self.attach_inner.strip() or None
+            self.attach_inner = self.attach_inner.strip()
         normalized_refs: list[str] = []
         for entry in self.references:
             parts = (

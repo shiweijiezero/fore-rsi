@@ -1,0 +1,20 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% if global_situation_snapshot is defined and global_situation_snapshot %}
+{{ global_situation_snapshot }}
+
+{% endif %}Use the verbatim contents of `{{ startup_task_file }}` inlined below (only call `read_file` on `{{ startup_task_file }}` if it was not inlined), explain your framing plainly in visible prose, and publish the charter via `submit_task` in this same turn:
+- CLI `--budget` / `--timeout`, the active backend, and the pre-filled cross-family role skeleton are already populated at 0 tokens: pass `agent_team.roles={}` and omit `effort` unless the user explicitly requested custom models or seat counts, keep USD dollar figures strictly in `constraints.cost_budget` (never inside worker-visible `goal` or `task_comments`), and keep `elastic_slots: null` unless requested.
+{% if (session_skills is defined and session_skills) or (discoverable_skills is defined and discoverable_skills) %}- Skill pool (`AgentAllocation.skills` snapshots slugs):
+{% if session_skills is defined and session_skills %}  Snapshotted (`{{ session_skills_directory }}`):
+{% for skill in session_skills %}  - `{{ skill.slug }}`{% if skill.description %}: {{ skill.description }}{% endif %}
+{% endfor %}{% endif %}{% if discoverable_skills is defined and discoverable_skills %}  Discoverable in `local/skills/` and `skills/`:
+{% for skill in discoverable_skills %}  - `{{ skill.slug }}`{% if skill.description %}: {{ skill.description }}{% endif %}
+{% endfor %}{% endif %}{% endif %}{% if (session_knowledge is defined and session_knowledge) or (discoverable_knowledge is defined and discoverable_knowledge) %}- Knowledge pool (`extra_knowledge` and `AgentAllocation.knowledge` snapshot `<pkg>` or `<pkg>/<category>` slices):
+{% if session_knowledge is defined and session_knowledge %}  Snapshotted (`{{ session_knowledge_directory }}`):
+{% for kb in session_knowledge %}  - `{{ kb.slug }}` [{{ kb.origin }}]{% if kb.description %}: {{ kb.description }}{% endif %}
+{% endfor %}{% endif %}{% if discoverable_knowledge is defined and discoverable_knowledge %}  Discoverable in `local/knowledge/`, `knowledge/`, and `~/.config/forersi/knowledge/`:
+{% for kb in discoverable_knowledge %}  - `{{ kb.slug }}` [{{ kb.origin }}]{% if kb.description %}: {{ kb.description }}{% endif %}
+{% endfor %}{% endif %}{% endif %}

@@ -38,11 +38,11 @@ from forersi.workflow_runtimes.loader import (
 __all__ = [
     "build_prompt_environment",
     "format_human_budget_summary",
-    "format_human_catalog_summary",
     "format_human_kv",
     "format_human_list",
     "format_human_metrics_summary",
     "format_human_wake_reasons",
+    "format_single_wake_reason",
     "invalidate_prompt_template_snapshots",
     "merge_prompts",
     "prompt_json_default",
@@ -418,7 +418,6 @@ def register_human_prompt_filters(environment: Any) -> None:
     environment.filters["human_list"] = format_human_list
     environment.filters["human_wake_reasons"] = format_human_wake_reasons
     environment.filters["human_budget"] = format_human_budget_summary
-    environment.filters["human_catalog"] = format_human_catalog_summary
     environment.filters["human_metrics"] = format_human_metrics_summary
     environment.filters["human_kv"] = format_human_kv
 
@@ -706,113 +705,6 @@ def format_human_budget_summary(value: object) -> str:
     if clauses:
         return "; ".join(clauses)
     return format_human_kv(val)
-
-
-def format_human_catalog_summary(value: object) -> str:
-    """Render `comparison_catalog` rows into clear natural-language metric comparisons."""
-    val = normalize_prompt_value(value)
-    if not val:
-        return "no comparable measurements recorded yet"
-    if isinstance(val, str):
-        return val
-    if not isinstance(val, Sequence):
-        return format_human_kv(val)
-
-    summaries: list[str] = []
-    for entry in val:
-        if not isinstance(entry, Mapping):
-            summaries.append(format_human_scalar(entry))
-            continue
-        if isinstance(omitted_n := entry.get("omitted_diagnostic_series"), int) and omitted_n > 0:
-            brief_path = str(
-                entry.get("exploration_map_path") or "explorations/exploration_map.md"
-            ).strip()
-            summaries.append(f"+{omitted_n} diagnostic series in `{brief_path}`")
-            continue
-        if isinstance(
-            raw_unmatched := entry.get("unmatched_external_landmarks"), Sequence
-        ) and not isinstance(raw_unmatched, str | bytes):
-            lm_parts: list[str] = []
-            for lm in raw_unmatched:
-                if not isinstance(lm, Mapping):
-                    continue
-                lbl = str(lm.get("label") or "external").strip()
-                cond = str(lm.get("condition") or "default").strip() or "default"
-                met = str(lm.get("metric") or "metric").strip() or "metric"
-                val_v = lm.get("value")
-                u = str(lm.get("unit") or "").strip()
-                u_s = f" {u}" if u else ""
-                direction = str(lm.get("direction") or "").strip()
-                dir_s = f", {direction} is better" if direction else ""
-                kind = str(lm.get("kind") or "").strip()
-                kind_s = f", {kind}" if kind else ""
-                lm_parts.append(f"{lbl} (`{cond} / {met}`={val_v}{u_s}{dir_s}{kind_s})")
-            if lm_parts:
-                summaries.append(
-                    f"External landmarks (unmatched condition/metric): {'; '.join(lm_parts)}"
-                )
-            continue
-        cond = entry.get("condition", "default")
-        metric = entry.get("metric", "metric")
-        unit = str(entry.get("unit") or "").strip()
-        unit_s = f" {unit}" if unit else ""
-        direction = entry.get("direction", "higher")
-        base_v = entry.get("baseline_value")
-        best_v = entry.get("best_value")
-        raw_best_source = entry.get("best_source") or entry.get("best_item_id")
-        if raw_best_source:
-            src_s = str(raw_best_source).strip()
-            best_source_label = src_s if src_s.startswith("#") else f"#{src_s}"
-        else:
-            best_source_label = "#?"
-        if base_v is not None:
-            base_clause = f"#0 baseline {base_v}{unit_s}"
-        elif entry.get("baseline_settled"):
-            base_clause = "not measured on #0"
-        else:
-            base_clause = "pending #0"
-        best_clause = f"current best {best_v}{unit_s} on {best_source_label}"
-        ref_v = entry.get("best_reference_value")
-        ref_src = entry.get("best_reference_source")
-        if (
-            ref_v is not None
-            and not entry.get("best_is_reference")
-            and ref_src is not None
-            and str(ref_src).strip().lstrip("#") != best_source_label.lstrip("#").split()[0]
-        ):
-            ref_s = str(ref_src).strip()
-            ref_lbl = ref_s if ref_s.startswith("#") else f"#{ref_s}"
-            best_clause = f"{best_clause} (best reference {ref_v}{unit_s} on {ref_lbl})"
-        extras: list[str] = []
-        floor = entry.get("strongest_floor")
-        if isinstance(floor, Mapping):
-            fl_label = floor.get("label", "external floor")
-            fl_val = floor.get("value")
-            fl_cmp = entry.get("best_vs_floor")
-            fl_gap = (
-                fl_cmp.get("relative_vs_anchor_pct")
-                if isinstance(fl_cmp, Mapping)
-                else entry.get("best_vs_floor_pct")
-            )
-            gap_s = f" ({fl_gap:+.1f}% vs floor)" if isinstance(fl_gap, (int, float)) else ""
-            extras.append(f"external floor {fl_label}={fl_val}{unit_s}{gap_s}")
-        target = entry.get("strongest_target")
-        if isinstance(target, Mapping):
-            tg_label = target.get("label", "target")
-            tg_val = target.get("value")
-            tg_cmp = entry.get("best_vs_target")
-            tg_gap = (
-                tg_cmp.get("relative_vs_anchor_pct")
-                if isinstance(tg_cmp, Mapping)
-                else entry.get("best_vs_target_pct")
-            )
-            gap_s = f" ({tg_gap:+.1f}% vs target)" if isinstance(tg_gap, (int, float)) else ""
-            extras.append(f"target {tg_label}={tg_val}{unit_s}{gap_s}")
-        tail = f"; {', '.join(extras)}" if extras else ""
-        summaries.append(
-            f"`{cond} / {metric}` ({direction} is better): {base_clause}, {best_clause}{tail}"
-        )
-    return " | ".join(summaries)
 
 
 def format_human_metrics_summary(value: object) -> str:

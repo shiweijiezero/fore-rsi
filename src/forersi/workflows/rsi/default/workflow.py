@@ -45,6 +45,7 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
 )
 from forersi.workflow_runtimes.loader import (
     canonicalize_workflow_spec,
+    detect_active_session_workflow_spec,
     discover_builtin_workflows,
     load_workflow_class,
 )
@@ -335,6 +336,30 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             "task-inference"
             if re.search(r"\btask-inference\b", task_text)
             else WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
+        )
+
+    def resolve_live_coupled_inner_workflow_spec(self) -> str:
+        """Resolve the coupled inner Task-layer workflow spec using live outer task text and references."""
+        text_parts: list[str] = []
+        if (rev := self.task.current_task) is not None:
+            if goal := (rev.task_submission.goal or "").strip():
+                text_parts.append(goal)
+            for comment in rev.task_submission.task_comments:
+                if cleaned := str(comment or "").strip():
+                    text_parts.append(cleaned)
+        if self.config.task is not None and self.config.task.is_file():
+            with suppress(OSError, UnicodeDecodeError):
+                text_parts.append(self.config.task.read_text(encoding="utf-8", errors="replace"))
+        ref_specs: list[str] = []
+        for ref_dir in self.reference_session_directories():
+            if spec := detect_active_session_workflow_spec(ref_dir):
+                ref_specs.append(spec)
+        return (
+            self.resolve_coupled_inner_workflow_spec(
+                task_text="\n".join(text_parts),
+                reference_workflow_specs=tuple(ref_specs),
+            )
+            or WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
         )
 
     @classmethod

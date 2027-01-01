@@ -2097,7 +2097,8 @@ class LeadCheckerPoolWorkflow[
         workgroup = agent.workgroup
         successor_name = await retire_agent_onto_successor_seat(
             agent,
-            reason=effective_reason or f"{agent.observed_compaction_events} context compactions",
+            reason=effective_reason
+            or f"after {agent.observed_compaction_events} context compaction(s)",
             briefing=relay_briefing,
         )
         if successor_name not in workgroup.saved_member_names:
