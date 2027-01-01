@@ -60,7 +60,6 @@ from .checkpoint import (
     MAX_PATROL_INTERVAL_SECONDS,
     MIN_PATROL_INTERVAL_SECONDS,
     WATCHDOG_CAUSAL_RESET_FILENAME,
-    InvalidatedNodeBackup,
     WatchdogActionKind,
     format_watchdog_self_telemetry,
 )
@@ -179,7 +178,7 @@ async def _wait_for_watchdog_patrol(
 
     `#0` opening reality check wakes immediately on `#0`'s first settled result via WAL-token-cached
     SQLite checks, while NEVER blocking Phase-2 scheduled patrol if `#0` stalls or the target
-    workflow (`rsi-default`, `forersi-maintain`) has no `#0` exploration baseline.
+    workflow (`rsi-default`) has no `#0` exploration baseline.
     """
     parent = workflow.attached_parent
     ckpt = workflow.checkpoint
@@ -461,11 +460,9 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "operator_intent_exists": intent_path.is_file(),
                     "raw_task_declaration_path": raw_decl_path,
                     "wake_reasons": wake_reasons,
-                    "reversible_invalidations": [
-                        (f"{rec.layer}:#{rec.node_id}" if inner_target_dir is not None else nid)
-                        for nid, rec in workflow.checkpoint.invalidated_nodes.items()
-                        if not rec.restored
-                    ],
+                    "reversible_invalidations": _collect_active_invalidation_labels(
+                        workflow.attached_parent, inner_target_dir
+                    ),
                     "principle_paths": standards,
                 },
             )
@@ -691,7 +688,6 @@ async def _apply_watchdog_decision(
 
     # 2. Reversible invalidation of cheating / fake-artifact nodes with firsthand evidence.
     if decision.invalidate_nodes and parent is not None:
-        now_iso = datetime.now(UTC).isoformat()
         outer_ids: list[str] = []
         outer_reasons: list[str] = []
         inner_ids: list[str] = []
@@ -710,50 +706,27 @@ async def _apply_watchdog_decision(
                 "inner" if (entry.layer == "inner" and resolved_inner_dir is not None) else "outer"
             )
             source_pool = inner_pool_ro if target_layer == "inner" else outer_pool
-            backup_key = f"{target_layer}:{nid}" if resolved_inner_dir is not None else nid
             if source_pool is None:
                 logger.warning(
-                    "Skipping Watchdog invalidation of {}:{} because its pool is unavailable for reversible backup.",
+                    "Skipping Watchdog invalidation of {}:{} because its pool is unavailable.",
                     target_layer,
                     nid,
                 )
                 report_lines.append(
-                    f"- Skipped invalidating {target_layer}:#{nid} (reversible backup unavailable): {entry.evidence}"
+                    f"- Skipped invalidating {target_layer}:#{nid} (pool unavailable): {entry.evidence}"
                 )
                 continue
             try:
-                item = source_pool.get(nid, viewer="watchdog")
-                workflow.checkpoint.invalidated_nodes[backup_key] = InvalidatedNodeBackup(
-                    node_id=nid,
-                    layer=target_layer,
-                    review_number=review_number,
-                    timestamp_utc=now_iso,
-                    evidence=entry.evidence,
-                    inspected_paths=list(decision.inspected_paths),
-                    prior_status=item.status,
-                    prior_measurements=[m.model_dump(mode="json") for m in item.measurements],
-                    prior_experiment_results=[
-                        r.model_dump(mode="json") for r in item.experiment_results
-                    ],
-                    prior_experiment_result=item.experiment_result,
-                    prior_analysis_summary=item.analysis_summary,
-                    prior_causal_notes=item.causal_notes,
-                    prior_experiment_summary=item.experiment_summary,
-                    prior_reusable_contributions=list(item.reusable_contributions),
-                    prior_checker_conclusion=item.checker_conclusion,
-                    prior_verified_workspace_fingerprint=item.verified_workspace_fingerprint,
-                    prior_branch_stop_reason=item.branch_stop_reason,
-                    prior_completed_at_seconds=item.completed_at_seconds,
-                )
-            except (OSError, sqlite3.Error, ValueError) as backup_err:
+                source_pool.get(nid, viewer="watchdog")
+            except (OSError, sqlite3.Error, ValueError) as lookup_err:
                 logger.warning(
-                    "Aborting Watchdog invalidation of {}:{} because reversible backup capture failed: {}",
+                    "Aborting Watchdog invalidation of {}:{} because node lookup failed: {}",
                     target_layer,
                     nid,
-                    backup_err,
+                    lookup_err,
                 )
                 report_lines.append(
-                    f"- Aborted invalidating {target_layer}:#{nid} (reversible backup capture failed: {backup_err})"
+                    f"- Aborted invalidating {target_layer}:#{nid} (node lookup failed: {lookup_err})"
                 )
                 continue
             if target_layer == "inner":
@@ -775,8 +748,15 @@ async def _apply_watchdog_decision(
             elif outer_pool is not None:
                 for nid in outer_ids:
                     with suppress(OSError, sqlite3.Error, ValueError):
-                        outer_pool.invalidate_measurements(nid, reason_text, retire=True)
-            report_lines.append(f"- Invalidated nodes (reversible backup saved): {reason_text}")
+                        outer_pool.invalidate_measurements(
+                            nid,
+                            reason_text,
+                            retire=True,
+                            invalidated_by=watchdog.get_full_name(),
+                        )
+            report_lines.append(
+                f"- Invalidated nodes (reversible SQLite backup saved): {reason_text}"
+            )
         if inner_ids and resolved_inner_dir is not None:
             reason_text = "; ".join(inner_reasons)
             inner_rec = WorkflowRunner.read_workflow_session(resolved_inner_dir)
@@ -799,19 +779,29 @@ async def _apply_watchdog_decision(
                 inner_pool_rw = ExplorationPool(resolved_inner_dir)
                 for nid in inner_ids:
                     with suppress(OSError, sqlite3.Error, ValueError):
-                        inner_pool_rw.invalidate_measurements(nid, reason_text, retire=True)
+                        inner_pool_rw.invalidate_measurements(
+                            nid,
+                            reason_text,
+                            retire=True,
+                            invalidated_by=watchdog.get_full_name(),
+                        )
             report_lines.append(
-                f"- Invalidated inner nodes (reversible backup saved): {reason_text}"
+                f"- Invalidated inner nodes (reversible SQLite backup saved): {reason_text}"
             )
 
-    # 3. Reversible restoration of any falsely invalidated node.
+    # 3. Reversible restoration of any falsely invalidated node from SQLite `invalidated_node_backups`.
     if decision.restore_node_ids and parent is not None:
         outer_pool = getattr(parent, "exploration_pool", None)
+        restore_reason = f"Reversed Watchdog invalidation at check-in #{review_number}."
         for backup_key in decision.restore_node_ids:
-            backup = workflow.checkpoint.invalidated_nodes.get(backup_key)
-            if backup is None or backup.restored:
+            if ":" in backup_key:
+                layer_name, nid = backup_key.split(":", 1)
+            else:
+                layer_name, nid = "outer", backup_key
+            nid = nid.strip().lstrip("#")
+            if not nid:
                 continue
-            if backup.layer == "inner" and resolved_inner_dir is not None:
+            if layer_name == "inner" and resolved_inner_dir is not None:
                 inner_rec = WorkflowRunner.read_workflow_session(resolved_inner_dir)
                 inner_running = (
                     isinstance(inner_rec, dict)
@@ -825,28 +815,27 @@ async def _apply_watchdog_decision(
                         {
                             "action": "restore_node",
                             "sender": watchdog.get_full_name(),
-                            "backup": backup.model_dump(mode="json"),
+                            "node_id": nid,
+                            "reason": restore_reason,
                         },
                     )
                     restored_ok = True
                 else:
                     restored_ok = await asyncio.to_thread(
-                        _restore_node_in_pool,
-                        ExplorationPool(resolved_inner_dir),
-                        backup,
+                        ExplorationPool(resolved_inner_dir).restore_node,
+                        nid,
+                        reason=restore_reason,
                     )
                 if restored_ok:
-                    backup.restored = True
-                    report_lines.append(
-                        f"- Restored inner node `#{backup.node_id}` to prior status `{backup.prior_status}`."
-                    )
+                    report_lines.append(f"- Restored inner node `#{nid}` from SQLite backup.")
             elif outer_pool is not None:
-                restored_ok = await asyncio.to_thread(_restore_node_in_pool, outer_pool, backup)
+                restored_ok = await asyncio.to_thread(
+                    outer_pool.restore_node,
+                    nid,
+                    reason=restore_reason,
+                )
                 if restored_ok:
-                    backup.restored = True
-                    report_lines.append(
-                        f"- Restored node `#{backup.node_id}` to prior status `{backup.prior_status}`."
-                    )
+                    report_lines.append(f"- Restored node `#{nid}` from SQLite backup.")
 
     # 4. Adjust role quotas / halt low-ROI sidecars.
     if decision.role_quotas and parent is not None:
@@ -1289,13 +1278,18 @@ async def _execute_cross_process_watchdog_action(
             return False
 
     if action == "restore_node":
-        raw_backup = payload.get("backup")
         pool = getattr(parent, "exploration_pool", None)
-        if not isinstance(raw_backup, dict) or pool is None:
+        raw_nid = str(payload.get("node_id") or "").strip().lstrip("#")
+        raw_backup = payload.get("backup")
+        if not raw_nid and isinstance(raw_backup, dict):
+            raw_nid = str(raw_backup.get("node_id") or "").strip().lstrip("#")
+        reason = str(
+            payload.get("reason") or "Restored prior node state after invalidation reversal."
+        ).strip()
+        if not raw_nid or pool is None:
             return False
         try:
-            backup = InvalidatedNodeBackup.model_validate(raw_backup)
-            if await asyncio.to_thread(_restore_node_in_pool, pool, backup):
+            if await asyncio.to_thread(pool.restore_node, raw_nid, reason=reason):
                 parent.request_report_refresh()
                 if callable(save_fn := getattr(parent, "save_checkpoint", None)):
                     save_fn()
@@ -1415,30 +1409,20 @@ async def _deliver_watchdog_message(
     return False
 
 
-def _restore_node_in_pool(pool: object, backup: InvalidatedNodeBackup) -> bool:
-    """Delegate node restoration to single-owner `ExplorationPool.restore_node_snapshot`."""
-    restore_fn = getattr(pool, "restore_node_snapshot", None)
-    if not callable(restore_fn):
-        return False
-    try:
-        return bool(
-            restore_fn(
-                backup.node_id,
-                status=backup.prior_status,
-                measurements=backup.prior_measurements,
-                experiment_results=backup.prior_experiment_results,
-                experiment_result=backup.prior_experiment_result,
-                analysis_summary=backup.prior_analysis_summary,
-                causal_notes=backup.prior_causal_notes,
-                experiment_summary=backup.prior_experiment_summary,
-                reusable_contributions=backup.prior_reusable_contributions,
-                checker_conclusion=backup.prior_checker_conclusion,
-                verified_workspace_fingerprint=backup.prior_verified_workspace_fingerprint,
-                branch_stop_reason=backup.prior_branch_stop_reason,
-                completed_at_seconds=backup.prior_completed_at_seconds,
-                reason=f"Reversed Watchdog invalidation from check-in #{backup.review_number}.",
-            )
-        )
-    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
-        logger.opt(exception=True).warning("Failed to restore node #{}: {}", backup.node_id, exc)
-        return False
+def _collect_active_invalidation_labels(
+    parent: object | None,
+    inner_target_dir: Path | None,
+) -> list[str]:
+    """List active reversible invalidation labels from outer and optional inner SQLite pools."""
+    labels: list[str] = []
+    outer_pool = getattr(parent, "exploration_pool", None) if parent is not None else None
+    if outer_pool is not None:
+        for entry in outer_pool.list_active_invalidation_backups():
+            nid = str(entry["exploration_id"])
+            labels.append(f"outer:#{nid}" if inner_target_dir is not None else nid)
+    if inner_target_dir is not None and inner_target_dir.is_dir():
+        for entry in ExplorationPool(
+            inner_target_dir, read_only=True
+        ).list_active_invalidation_backups():
+            labels.append(f"inner:#{entry['exploration_id']}")
+    return labels

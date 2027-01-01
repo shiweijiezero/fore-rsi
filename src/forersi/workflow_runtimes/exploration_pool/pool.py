@@ -25,9 +25,9 @@ from urllib.parse import quote
 
 from loguru import logger
 
+from forersi.sessions.location import rebase_workspace_path_string
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, remove_directory_tree, write_private_text
 from forersi.workflow_runtimes.evaluation.report import (
-    ExperimentMetricResult,
     ExperimentResultRecord,
     ResultVisibilityRole,
     format_explorer_result_block,
@@ -1220,31 +1220,6 @@ class ExplorationPool:
             remove_directory_tree(removed_dir, ignore_errors=True)
         return True
 
-    def invalidate_node(
-        self,
-        exploration_id: str,
-        reason: str,
-        *,
-        conditions: Collection[str] | None = None,
-        retire: bool = True,
-        invalidated_by: str = "",
-        checker_name: str | None = None,
-        checker_model: str | None = None,
-        checker_conclusion: str | None = None,
-    ) -> builtins.list[str]:
-        """Reversibly invalidate `exploration_id`, persisting a crash-safe SQLite snapshot before mutation."""
-        return self.invalidate_measurements(
-            exploration_id,
-            reason,
-            conditions=conditions,
-            retire=retire,
-            checker_name=checker_name,
-            checker_model=checker_model,
-            checker_conclusion=checker_conclusion,
-            save_backup=True,
-            invalidated_by=invalidated_by,
-        )
-
     def invalidate_measurements(
         self,
         exploration_id: str,
@@ -1555,6 +1530,7 @@ class ExplorationPool:
     ) -> bool:
         """Atomically restore `exploration_id` from its active SQLite `invalidated_node_backups` row."""
         clean_reason = " ".join(reason.split()).strip() or "Restored prior node state."
+        session_root = self.directory.parent
         with self.write_transaction() as (database, _undo):
             row = database.execute(
                 "SELECT snapshot_json FROM invalidated_node_backups "
@@ -1564,12 +1540,54 @@ class ExplorationPool:
             if row is None:
                 return False
             current_item = self.fetch_item(database, exploration_id)
-            snapshot_payload = json.loads(row["snapshot_json"])
+            raw_payload = json.loads(row["snapshot_json"])
+            if not isinstance(raw_payload, dict):
+                return False
+            allowed_fields = set(ExplorationItem.model_fields)
+            snapshot_payload = {k: v for k, v in raw_payload.items() if k in allowed_fields}
             snapshot_payload["exploration_id"] = exploration_id
+
+            raw_ws = snapshot_payload.get("code_workspace_path")
+            if isinstance(raw_ws, str) and raw_ws.strip():
+                rebased_ws = rebase_workspace_path_string(
+                    raw_ws,
+                    session_root,
+                    exploration_id=exploration_id,
+                )
+                if (
+                    current_item.code_workspace_path
+                    and (not rebased_ws or not Path(rebased_ws).is_dir())
+                    and Path(current_item.code_workspace_path).is_dir()
+                ):
+                    snapshot_payload["code_workspace_path"] = current_item.code_workspace_path
+                elif rebased_ws:
+                    snapshot_payload["code_workspace_path"] = rebased_ws
+            elif current_item.code_workspace_path:
+                snapshot_payload["code_workspace_path"] = current_item.code_workspace_path
+
+            snapshot_payload["active_work_started_at_seconds"] = None
+            raw_restored_work = snapshot_payload.get("active_work_seconds")
+            restored_work_val = (
+                float(raw_restored_work)
+                if isinstance(raw_restored_work, int | float)
+                and not isinstance(raw_restored_work, bool)
+                else None
+            )
+            if current_item.active_work_seconds is not None or restored_work_val is not None:
+                snapshot_payload["active_work_seconds"] = round(
+                    max(
+                        float(current_item.active_work_seconds or 0.0),
+                        float(restored_work_val or 0.0),
+                    ),
+                    3,
+                )
+
             restored = ExplorationItem.model_validate(
                 snapshot_payload,
                 context={"from_storage": True},
             )
+            if restored.parent_exploration_ids != current_item.parent_exploration_ids:
+                validate_parent_links(database, exploration_id, restored.parent_exploration_ids)
             database.execute(UPDATE_EXPLORATION_SQL, row_values(restored))
             database.execute(
                 "UPDATE invalidated_node_backups SET restored = 1 WHERE exploration_id = ?",
@@ -1610,119 +1628,6 @@ class ExplorationPool:
                 )
             return out
         return []
-
-    def restore_node_snapshot(
-        self,
-        exploration_id: str,
-        *,
-        status: str,
-        measurements: Sequence[Mapping[str, object]],
-        experiment_results: Sequence[Mapping[str, object]] | None = None,
-        experiment_result: str | None = None,
-        analysis_summary: str | None = None,
-        causal_notes: str | None = None,
-        experiment_summary: str | None = None,
-        reusable_contributions: Sequence[str] | None = None,
-        checker_conclusion: str | None = None,
-        verified_workspace_fingerprint: str | None = None,
-        branch_stop_reason: str | None = None,
-        completed_at_seconds: float | None = None,
-        reason: str = "Restored prior node state after invalidation reversal.",
-    ) -> bool:
-        """Atomically restore an invalidated node's status, measurements, metadata, and archived workspace."""
-        clean_reason = " ".join(reason.split()).strip() or "Restored prior node state."
-        restored_measurements = [ExperimentMetricResult.model_validate(m) for m in measurements]
-        restored_results = (
-            [
-                ExperimentResultRecord.model_validate(r, context={"from_storage": True})
-                for r in experiment_results
-            ]
-            if experiment_results is not None
-            else None
-        )
-        with self.write_transaction() as (database, _undo):
-            item = self.fetch_item(database, exploration_id)
-            restored = ExplorationItem.model_validate(
-                {
-                    **item.model_dump(),
-                    "exploration_id": exploration_id,
-                    "status": status,
-                    "measurements": restored_measurements,
-                    "experiment_results": (
-                        restored_results
-                        if restored_results is not None
-                        else item.experiment_results
-                    ),
-                    "experiment_result": (
-                        experiment_result
-                        if experiment_result is not None
-                        else (
-                            "\n\n".join(format_explorer_result_block(r) for r in restored_results)
-                            if restored_results
-                            else item.experiment_result
-                        )
-                    ),
-                    "analysis_summary": (
-                        analysis_summary if analysis_summary is not None else item.analysis_summary
-                    ),
-                    "causal_notes": (
-                        causal_notes if causal_notes is not None else item.causal_notes
-                    ),
-                    "experiment_summary": (
-                        experiment_summary
-                        if experiment_summary is not None
-                        else item.experiment_summary
-                    ),
-                    "reusable_contributions": (
-                        []
-                        if status in ("retired", "rejected")
-                        else (
-                            list(reusable_contributions)
-                            if reusable_contributions is not None
-                            else list(item.reusable_contributions)
-                        )
-                    ),
-                    "checker_conclusion": (
-                        checker_conclusion
-                        if checker_conclusion is not None
-                        else item.checker_conclusion
-                    ),
-                    "verified_workspace_fingerprint": (
-                        verified_workspace_fingerprint
-                        if verified_workspace_fingerprint is not None
-                        else item.verified_workspace_fingerprint
-                    ),
-                    "branch_stop_reason": (
-                        None if status in ("mature", "reference") else branch_stop_reason
-                    ),
-                    "completed_at_seconds": (
-                        (
-                            completed_at_seconds
-                            if completed_at_seconds is not None
-                            else item.completed_at_seconds
-                        )
-                        if status in SETTLED_EXPLORATION_STATUSES
-                        else None
-                    ),
-                },
-                context={"from_storage": True},
-            )
-            database.execute(
-                UPDATE_EXPLORATION_SQL,
-                row_values(restored, session_directory=self.workspace),
-            )
-            with suppress(sqlite3.OperationalError):
-                database.execute(
-                    "UPDATE invalidated_node_backups SET restored = 1 WHERE exploration_id = ?",
-                    (exploration_id,),
-                )
-        self._sync_node_record_file(
-            exploration_id,
-            fallback_before=item,
-            extra_entry=clean_reason,
-        )
-        self._maybe_restore_reclaimed_workspace(restored)
-        return True
 
     def _maybe_restore_reclaimed_workspace(self, restored: ExplorationItem) -> None:
         """Rematerialize `restored`'s archived Git snapshot if its non-retired checkout was reclaimed."""

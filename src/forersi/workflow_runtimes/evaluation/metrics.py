@@ -252,7 +252,6 @@ def compute_ancestors_map(items: Sequence[ExplorationItem]) -> dict[str, frozens
 def group_measurements(
     items: list[ExplorationItem],
     *,
-    include_stage_history: bool = False,
     current_elapsed_seconds: float | None = None,
 ) -> tuple[int | None, dict[ComparisonKey, list[Observation]]]:
     """Partition `items`'s measurements by `(condition, metric, unit, direction)`."""
@@ -267,7 +266,6 @@ def group_measurements(
             baseline_index = index
         ancestors = ancestors_by_id[exploration_id]
         node_duration = item.node_duration_seconds(current_elapsed_seconds)
-        _ = include_stage_history
         total_units = item.total_experiment_unit_seconds()
         final_unit_seconds = total_units if total_units > 0 else None
 

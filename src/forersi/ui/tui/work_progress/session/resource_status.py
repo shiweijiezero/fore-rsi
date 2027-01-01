@@ -258,7 +258,7 @@ def build_inner_experiment_pulse(
     if not inner_items:
         return None
     items_l = list(inner_items)
-    base_idx, comp = build_report_comparison_groups(items_l, include_stage_history=True)
+    base_idx, comp = build_report_comparison_groups(items_l)
     bases = {
         k: b
         for k, obs in comp.items()

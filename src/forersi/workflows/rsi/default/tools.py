@@ -75,8 +75,8 @@ from forersi.workflow_runtimes.loader import (
     copy_workflow_tree,
     detect_active_session_workflow_spec,
     discover_builtin_workflows,
-    load_workflow_class_from_directory,
     resolve_local_workflow_directory,
+    scan_workflow_file_name,
     validate_candidate_workflow_subprocess,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
@@ -150,14 +150,24 @@ def _reject_disallowed_inner_workflow_spec(spec: str, *, field_name: str) -> Non
     if is_disallowed_inner_workflow_name(spec):
         raise ToolError(f"`{field_name}` must be a Task-layer workflow, never `{spec}`.")
     candidate_path = Path(spec).expanduser()
-    if candidate_path.is_dir():
+    if (
+        candidate_path.is_dir()
+        and (workflow_py := candidate_path.resolve() / "workflow.py").is_file()
+    ):
+        scanned_name = scan_workflow_file_name(workflow_py)
+        if scanned_name and is_disallowed_inner_workflow_name(scanned_name):
+            raise ToolError(
+                f"`{field_name}` must be a Task-layer workflow, never `{scanned_name}`."
+            )
         try:
-            loaded_cls = load_workflow_class_from_directory(candidate_path.resolve())
-        except Exception:
-            return
-        if is_disallowed_inner_workflow_class(loaded_cls):
-            wf_name = str(getattr(loaded_cls, "workflow_name", "") or spec).strip()
-            raise ToolError(f"`{field_name}` must be a Task-layer workflow, never `{wf_name}`.")
+            validate_candidate_workflow_subprocess(
+                candidate_path.resolve(),
+                label=f"`{field_name}`",
+                require_task_layer=True,
+            )
+        except ValueError as error:
+            if "must be a Task-layer workflow" in str(error):
+                raise ToolError(str(error)) from error
 
 
 class InnerRoleAllocation(BaseModel):

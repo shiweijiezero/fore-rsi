@@ -127,7 +127,7 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
     """Supervise `<session>/subworkflows/sidecar-watchdog/` whenever `parent` allocates `Watchdog` quota.
 
     Called as a background coroutine by `TaskDefaultWorkflow.run_workflow` and
-    `ForersiMaintainWorkflow.run_lead_subflow`. Sleeps at zero tokens whenever `Watchdog` quota is
+    `LeadCheckerPoolWorkflow.run_lead_subflow`. Sleeps at zero tokens whenever `Watchdog` quota is
     `0` and stops the attached subworkflow cleanly when the parent session pauses or concludes:
 
         build_watchdog_sidecar_submission(parent, revision)

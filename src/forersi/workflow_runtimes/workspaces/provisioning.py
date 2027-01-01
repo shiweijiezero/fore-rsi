@@ -79,6 +79,7 @@ IGNORED_OVERLAY_PARTS = frozenset(
 )
 MAX_FINGERPRINT_FILE_BYTES = 16 * 1024 * 1024
 LARGE_FILE_SAMPLE_BYTES = 64 * 1024
+MAX_FINGERPRINT_FILES = 10_000
 FINGERPRINT_IGNORED_SUFFIXES = (
     ".pyc",
     ".pyo",
@@ -137,8 +138,8 @@ def provision_workspace_checkout(
     Provisioning flow:
         validate `source_workspace` & `dest_workspace` (non-overlapping; empty unless `overwrite_non_empty`)
             +-- `(src / ".git").exists()` --> `clone_git_worktree_with_overlay` (locked per `common_dir`)
-            +-- plain directory / fallback --> APFS `cp -cR` / Linux `cp --reflink=always` CoW clone
-                                               --> fallback `shutil.copytree` (excluding `.git`/caches)
+            +-- plain directory / fallback --> `shutil.copytree` (excluding `.git`/caches)
+                                               + `ensure_git_repo_initialized`
     """
     return materialize_workspace_checkout(
         source_workspace,
@@ -1241,6 +1242,15 @@ def compute_git_workspace_fingerprint(resolved: Path, head_rev: str) -> str | No
 
     if not dirty_paths:
         return f"git:{head_rev[:12]}"
+    if len(dirty_paths) > MAX_FINGERPRINT_FILES:
+        logger.warning(
+            "Workspace fingerprint skipped for {}: {} dirty/untracked files exceed MAX_FINGERPRINT_FILES ({}); "
+            "add generated outputs or caches to `.gitignore`.",
+            resolved,
+            len(dirty_paths),
+            MAX_FINGERPRINT_FILES,
+        )
+        return None
     digest = _digest_workspace_paths(resolved, sorted(dirty_paths), seed=head_rev.encode("ascii"))
     return f"git:{head_rev[:12]}+{digest[:16]}"
 
@@ -1251,9 +1261,17 @@ def compute_tree_workspace_fingerprint(resolved: Path) -> str | None:
         resolved,
         skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
         ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+        max_files=MAX_FINGERPRINT_FILES + 1,
         use_git_ls_files=False,
         skip_egg_info=True,
     )
+    if len(rel_paths) > MAX_FINGERPRINT_FILES:
+        logger.warning(
+            "Workspace fingerprint skipped for {}: more than MAX_FINGERPRINT_FILES ({}) files found.",
+            resolved,
+            MAX_FINGERPRINT_FILES,
+        )
+        return None
     return f"tree:{_digest_workspace_paths(resolved, rel_paths)[:16]}"
 
 
@@ -1295,7 +1313,7 @@ def _digest_workspace_paths(
                     hasher.update(stream.read(LARGE_FILE_SAMPLE_BYTES))
                 else:
                     hasher.update(b"F" + executable + b"\x00")
-                    hasher.update(hashlib.file_digest(stream, "sha256").digest())
+                    hashlib.file_digest(stream, lambda: hasher)
             hasher.update(b"\x00")
         except OSError:
             hasher.update(b"E\x00")

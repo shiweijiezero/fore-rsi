@@ -510,7 +510,6 @@ def build_chart_session_meta(
     usage: SessionUsageSummary | None = None,
     baseline_name: str = "",
     reference_lines: Sequence[tuple[str, float]] = (),
-    include_stage_history: bool = True,
     session_directory: Path | None = None,
     outer_session_directory: Path | None = None,
     dark_theme: bool = False,
@@ -557,9 +556,7 @@ def build_chart_session_meta(
         active_seconds=resolved_active,
         baseline_name=baseline_name,
         reference_lines=tuple((str(lbl), float(val)) for lbl, val in reference_lines),
-        resource_ledger=build_resource_ledger(
-            items, usage, include_stage_history=include_stage_history
-        ),
+        resource_ledger=build_resource_ledger(items, usage),
         activity_timeline=timeline if (timeline is not None and timeline.has_lanes) else None,
     )
 
@@ -942,8 +939,6 @@ def humanize_identifier(raw: str) -> str:
 def build_resource_ledger(
     items: Sequence[ExplorationItem],
     usage: SessionUsageSummary | None,
-    *,
-    include_stage_history: bool = True,
 ) -> tuple[NodeResourceEntry, ...]:
     live_elapsed = (
         usage.active_seconds
@@ -958,7 +953,6 @@ def build_resource_ledger(
         ncost, nturns, ntoks = (
             (float(nu.cost_usd), int(nu.turns), int(nu.total_tokens)) if nu else (0.0, 0, 0)
         )
-        _ = include_stage_history
         settled = item.status in ("mature", "reference", "retired", "rejected")
         disqualified = item.status in ("retired", "rejected")
         placed = bool(

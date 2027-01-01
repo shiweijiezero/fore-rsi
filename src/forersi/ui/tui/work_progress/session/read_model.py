@@ -462,7 +462,6 @@ class SessionReadModel:
                 }
                 baseline_index, groups = build_report_comparison_groups(
                     self.items,
-                    include_stage_history=True,
                     current_elapsed_seconds=self.usage_summary.active_seconds,
                 )
                 self.comparable_groups = groups

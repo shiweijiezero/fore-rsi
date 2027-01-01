@@ -4,11 +4,11 @@
 """Shared 3-role (`Coordinator` + `Lead` + blind `Checker`) workflow runtime and checkpointing.
 
 Workflows built around one continuous warm lead role paired with an independent blind `Checker`
-(such as `RsiDefaultWorkflow` with `Supervisor` + `Checker` and `ForersiMaintainWorkflow` with
-`Maintainer` + `Checker`) share the same standby/resume lifecycle, cross-vendor model diversification, quota
-failover, steering inbox buffering, and crash-safe `checkpoint.json` persistence on top of
-`TaskPoolWorkflow`. `LeadCheckerPoolWorkflow` owns those mechanics in one workflow-neutral base
-class so concrete workflows only implement their domain tools, prompts, and subflow decisions.
+(such as `RsiDefaultWorkflow` with `Supervisor` + `Checker`) share the same standby/resume lifecycle,
+cross-vendor model diversification, quota failover, steering inbox buffering, and crash-safe
+`checkpoint.json` persistence on top of `TaskPoolWorkflow`. `LeadCheckerPoolWorkflow` owns those
+mechanics in one workflow-neutral base class so concrete workflows only implement their domain
+tools, prompts, and subflow decisions.
 """
 
 from __future__ import annotations

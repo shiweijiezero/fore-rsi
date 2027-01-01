@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -45,7 +45,6 @@ __all__ = [
     "MIN_PATROL_INTERVAL_SECONDS",
     "WATCHDOGS_WORKGROUP_NAME",
     "WATCHDOG_CAUSAL_RESET_FILENAME",
-    "InvalidatedNodeBackup",
     "SidecarWatchdogCheckpoint",
     "WatchdogActionKind",
     "format_watchdog_self_telemetry",
@@ -61,30 +60,6 @@ def normalize_watchdog_member_key(raw_key: str) -> str:
     return cleaned.strip("'\"` \t\r\n")
 
 
-class InvalidatedNodeBackup(BaseModel):
-    """Reversible pre-invalidation snapshot of one exploration node backed by firsthand evidence."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    node_id: str
-    layer: Literal["inner", "outer"] = "outer"
-    review_number: int
-    timestamp_utc: str
-    evidence: str
-    inspected_paths: list[str] = Field(default_factory=list)
-    prior_status: str
-    prior_measurements: list[dict[str, Any]] = Field(default_factory=list)
-    prior_experiment_results: list[dict[str, Any]] = Field(default_factory=list)
-    prior_experiment_result: str | None = None
-    prior_analysis_summary: str | None = None
-    prior_causal_notes: str = ""
-    prior_experiment_summary: str | None = None
-    prior_reusable_contributions: list[str] = Field(default_factory=list)
-    prior_checker_conclusion: str | None = None
-    prior_verified_workspace_fingerprint: str | None = None
-    prior_branch_stop_reason: str | None = None
-    prior_completed_at_seconds: float | None = None
-    restored: bool = False
 
 
 class WatchdogCheckinSample(BaseModel):
@@ -130,7 +105,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     last_summary: str = ""
     last_action_kind: WatchdogActionKind = "observe"
     observed_node_ids: list[str] = Field(default_factory=list)
-    invalidated_nodes: dict[str, InvalidatedNodeBackup] = Field(default_factory=dict)
     reflection_count: int = 0
     last_reflection_review_number: int = 0
     checkin_history: list[WatchdogCheckinSample] = Field(default_factory=list)

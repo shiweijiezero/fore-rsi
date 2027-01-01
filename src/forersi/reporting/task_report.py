@@ -148,7 +148,7 @@ def _write_task_report_with_status(
         usage = collect_session_usage(directory, items=items)
 
     baseline_index, groups = build_report_comparison_groups(
-        items, include_stage_history=True, current_elapsed_seconds=usage.active_seconds
+        items, current_elapsed_seconds=usage.active_seconds
     )
     is_zh = contains_cjk(goal)
     paused = bool(outcome)
@@ -332,14 +332,12 @@ def format_report_metric_value(value: object) -> str:
 def build_report_comparison_groups(
     items: Sequence[ExplorationItem],
     *,
-    include_stage_history: bool = True,
     current_elapsed_seconds: float | None = None,
 ) -> tuple[int | None, dict[ComparisonKey, list[Observation]]]:
     """Group measurements, keep comparable series, and drop duplicate `#0`-only reference rows."""
     item_list = list(items)
     baseline_index, raw_groups = group_measurements(
         item_list,
-        include_stage_history=include_stage_history,
         current_elapsed_seconds=current_elapsed_seconds,
     )
     return baseline_index, _filter_report_groups(comparable_groups(item_list, raw_groups))
@@ -505,7 +503,6 @@ def _render_comparisons(
             items=items,
             usage=usage,
             baseline_name=baseline_name,
-            include_stage_history=True,
             session_directory=session_directory,
         )
         if staging is not None

@@ -163,7 +163,7 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 | Code | Meaning |
 | --- | --- |
 | `0` | Clean command completion, `--help`, `--version`, or `forersi check` with zero Layer 1 violations and all three pillars `READY` (or `RISK` acknowledged with `--allow-risk`) |
-| `1` | Cancelled login, failed `forersi check` verification (a Layer 1 contract violation, any `BLOCKED` pillar, an incomplete three-pillar verdict table, a check timeout, a reached `--budget` cap, or a backend/model that cannot enforce `--budget`), or runtime workflow error |
+| `1` | Cancelled login, failed `forersi check` verification (a Layer 1 contract violation, any `BLOCKED` pillar, an incomplete three-pillar verdict, a check timeout, a reached `--budget` cap, or a backend/model that cannot enforce `--budget`), or runtime workflow error |
 | `2` | Invalid CLI syntax, rejected flag combination, missing, invalid, or ambiguous `--skill`, `--knowledge`, `--account-profile`, `--account-pool`, or `--account-concurrency-cap` target, or invalid session target |
 | `3` | `forersi check` completed with zero `BLOCKED` pillars while one or more pillars reported `RISK` without `--allow-risk` |
 | `128 + signal` | Process terminated by OS signal: `129` (`SIGHUP`), `130` (`SIGINT` / `Ctrl+C`), or `143` (`SIGTERM`) |
