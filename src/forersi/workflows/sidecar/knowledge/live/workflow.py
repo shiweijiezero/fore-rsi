@@ -116,14 +116,18 @@ def normalize_focus_note(raw_focus: str | None) -> str:
 
 
 def has_settled_baseline(items: Sequence[ExplorationItem]) -> bool:
-    """Return `True` once `#0` baseline has settled, recorded a clean experiment result, or valid/reference measurements."""
+    """Return `True` once `#0` baseline produced in the active session has settled or recorded valid/reference results."""
     for item in items:
-        if (item.exploration_id or "").strip() == BASELINE_ID and (
-            item.status in SETTLED_EXPLORATION_STATUSES
-            or item.has_clean_experiment_result()
-            or any(
-                m.status in ("valid", "reference") and m.value is not None
-                for m in item.measurements
+        if (
+            (item.exploration_id or "").strip() == BASELINE_ID
+            and item.reused_from is None
+            and (
+                item.status in SETTLED_EXPLORATION_STATUSES
+                or item.has_clean_experiment_result()
+                or any(
+                    m.status in ("valid", "reference") and m.value is not None
+                    for m in item.measurements
+                )
             )
         ):
             return True
@@ -360,12 +364,22 @@ def evaluate_live_wake(
         if positive_delta > 0:
             interval_elapsed = elapsed >= interval_seconds
             if kb_interval is not None and kb_interval > 0:
-                positive_ready = positive_delta >= kb_interval
+                min_positive_cooldown = min(
+                    float(interval_seconds),
+                    max(60.0, float(interval_seconds) * 0.5),
+                )
+                cooldown_ok = last_turn_epoch <= 0.0 or elapsed >= min_positive_cooldown
+                positive_ready = positive_delta >= kb_interval and cooldown_ok
             else:
+                min_positive_cooldown = float(interval_seconds)
                 positive_ready = not require_interval_for_positive_when_unbounded
             periodic_due = positive_ready or interval_elapsed
             if not periodic_due:
-                wait_interval_seconds = float(interval_seconds)
+                wait_interval_seconds = (
+                    min_positive_cooldown
+                    if (kb_interval is not None and kb_interval > 0 and positive_delta >= kb_interval)
+                    else float(interval_seconds)
+                )
         elif settled_delta > 0:
             effective_batch_threshold = (
                 min(retired_batch_threshold, STAGNATION_RETIREMENT_STREAK_THRESHOLD)
@@ -702,17 +716,18 @@ class SidecarKnowledgeLiveWorkflow(
             register_lines=tuple(register_lines),
         )
 
+        live_agent = outcome.active_agent if isinstance(outcome.active_agent, KnowledgeAgent) else agent
         async with self._steering_lock:
             self.checkpoint.pending_wake_reasons = [
                 r for r in self.checkpoint.pending_wake_reasons if r not in consumed_wake_reasons
             ]
             # Keep wakeup armed if a teammate/Watchdog message arrived in inbox mid-turn.
             if (
-                self.has_pending_lead_wakeup(agent)
+                self.has_pending_lead_wakeup(live_agent)
                 and "team_message_received" not in self.checkpoint.pending_wake_reasons
             ):
                 lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
-                if agent.inbox or (lead_group is not None and lead_group.saved_inboxes):
+                if live_agent.inbox or (lead_group is not None and lead_group.saved_inboxes):
                     self.checkpoint.pending_wake_reasons.append("team_message_received")
             if baseline_ready:
                 self.checkpoint.opening_pioneer_done = True
@@ -739,5 +754,5 @@ class SidecarKnowledgeLiveWorkflow(
                 ]
             self.save_checkpoint()
 
-        await self.rotate_lead_if_needed(agent)
+        await self.rotate_lead_if_needed(live_agent)
         return outcome

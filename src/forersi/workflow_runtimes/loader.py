@@ -65,7 +65,6 @@ __all__ = [
     "copy_workflow_tree",
     "create_workflow_runner",
     "discover_builtin_workflows",
-    "evict_dynamic_workflow_package",
     "load_workflow_class",
     "load_workflow_class_from_directory",
     "read_active_workflow_state",
@@ -522,16 +521,20 @@ def load_workflow_class_from_file(
             pkg_module.__spec__ = pkg_spec
             sys.modules[pkg_name] = pkg_module
 
-        file_spec = importlib.util.spec_from_file_location(mod_name, resolved_file)
-        if file_spec is None or file_spec.loader is None:
-            raise ValueError(f"Cannot load Python module from {resolved_file}.")
-        module = importlib.util.module_from_spec(file_spec)
-        module.__package__ = pkg_name
-        sys.modules[mod_name] = module
-        try:
-            file_spec.loader.exec_module(module)
-        except Exception as error:
-            raise ValueError(f"Cannot import workflow file {resolved_file}: {error}") from error
+        existing_mod = sys.modules.get(mod_name)
+        if existing_mod is not None:
+            module = existing_mod
+        else:
+            file_spec = importlib.util.spec_from_file_location(mod_name, resolved_file)
+            if file_spec is None or file_spec.loader is None:
+                raise ValueError(f"Cannot load Python module from {resolved_file}.")
+            module = importlib.util.module_from_spec(file_spec)
+            module.__package__ = pkg_name
+            sys.modules[mod_name] = module
+            try:
+                file_spec.loader.exec_module(module)
+            except Exception as error:
+                raise ValueError(f"Cannot import workflow file {resolved_file}: {error}") from error
 
         if class_name:
             target = getattr(module, class_name, None)
@@ -699,7 +702,6 @@ def is_dynamic_workflow_package_referenced(
 
     internal_frames = {
         "is_dynamic_workflow_package_referenced",
-        "evict_dynamic_workflow_package",
         "evict_unreferenced_dynamic_workflow_packages",
         "_has_external_referrers",
     }
@@ -816,25 +818,6 @@ def pop_dynamic_package_modules(pkg_name: str) -> int:
 
             invalidate_prompt_template_snapshots(stale_dirs)
     return removed_count
-
-
-def evict_dynamic_workflow_package(
-    workflow_cls: type[BaseWorkflow],
-    *,
-    force: bool = False,
-    ignore_referrers: Collection[object] = (),
-) -> int:
-    """Evict `workflow_cls`'s synthetic `forersi_workflow_pkg_*` modules from `sys.modules` when unused."""
-    pkg_name = dynamic_package_name_for_class(workflow_cls)
-    if pkg_name is None:
-        return 0
-    if not force and is_dynamic_workflow_package_referenced(
-        pkg_name,
-        workflow_cls,
-        ignore_referrers=ignore_referrers,
-    ):
-        return 0
-    return pop_dynamic_package_modules(pkg_name)
 
 
 def evict_unreferenced_dynamic_workflow_packages() -> int:

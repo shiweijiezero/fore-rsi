@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import psutil
 from loguru import logger
 from pydantic import ValidationError
 
@@ -103,7 +104,10 @@ def _is_baseline_settled_lightweight(target_dir: Path) -> bool:
         return (
             item.status in SETTLED_EXPLORATION_STATUSES
             or item.has_clean_experiment_result()
-            or any(m.status == "valid" and m.value is not None for m in item.measurements)
+            or any(
+                m.status in ("valid", "reference") and m.value is not None
+                for m in item.measurements
+            )
         )
     return False
 
@@ -680,13 +684,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
             ckpt.next_check_at_epoch = now_wall + float(next_interval)
             ckpt.fault_backoff_until_epoch = None
             ckpt.last_summary = decision.summary.strip()[:240]
-            ckpt.pending_interventions = [*still_open, *new_interventions][-8:]
-            for node in snapshot.nodes:
-                if (
-                    node.exploration_id != BASELINE_ID
-                    and node.exploration_id not in ckpt.observed_node_ids
-                ):
-                    ckpt.observed_node_ids.append(node.exploration_id)
+            ckpt.pending_interventions = [*still_open, *new_interventions][-16:]
             if dispatched_feedback and ckpt.pending_feedback == dispatched_feedback:
                 ckpt.pending_feedback = None
             ckpt.record_checkin(
@@ -804,23 +802,24 @@ async def _apply_watchdog_decision(
             layer=msg_entry.layer,
             inner_dir=resolved_inner_dir,
         )
-        m_snap = (
-            inner_members.get(msg_entry.target)
-            if effective_layer == "inner"
-            else (outer_members.get(msg_entry.target) or inner_members.get(msg_entry.target))
-        )
-        interventions.append(
-            WatchdogInterventionRecord(
-                review_number=review_number,
-                kind="urgent_message" if msg_entry.urgent else "message",
-                target=msg_entry.target,
-                summary=plain_text[:140],
-                layer="inner" if effective_layer == "inner" else "outer",
-                baseline_step=m_snap.step if m_snap is not None else "",
-                baseline_tool_calls=m_snap.tool_calls if m_snap is not None else 0,
-                baseline_turn_started_at=m_snap.turn_started_at_seconds if m_snap else None,
+        if delivered:
+            m_snap = (
+                inner_members.get(msg_entry.target)
+                if effective_layer == "inner"
+                else (outer_members.get(msg_entry.target) or inner_members.get(msg_entry.target))
             )
-        )
+            interventions.append(
+                WatchdogInterventionRecord(
+                    review_number=review_number,
+                    kind="urgent_message" if msg_entry.urgent else "message",
+                    target=msg_entry.target,
+                    summary=plain_text[:140],
+                    layer="inner" if effective_layer == "inner" else "outer",
+                    baseline_step=m_snap.step if m_snap is not None else "",
+                    baseline_tool_calls=m_snap.tool_calls if m_snap is not None else 0,
+                    baseline_turn_started_at=m_snap.turn_started_at_seconds if m_snap else None,
+                )
+            )
         mode_lbl = "urgent interrupt" if msg_entry.urgent else "queued note"
         report_lines.append(
             f"- Sent {mode_lbl} to `{msg_entry.target}` (delivered={delivered}): {plain_text}"
@@ -1079,24 +1078,25 @@ async def _apply_watchdog_decision(
                     )
                     restarted_ok = True
                     is_inner_restart = True
-            restart_layer = "inner" if is_inner_restart else "outer"
-            m_snap = (
-                inner_members.get(restart.target)
-                if restart_layer == "inner"
-                else (outer_members.get(restart.target) or inner_members.get(restart.target))
-            )
-            interventions.append(
-                WatchdogInterventionRecord(
-                    review_number=review_number,
-                    kind="restart",
-                    target=restart.target,
-                    summary=restart.reason[:140],
-                    layer="inner" if is_inner_restart else "outer",
-                    baseline_step=m_snap.step if m_snap is not None else "",
-                    baseline_tool_calls=m_snap.tool_calls if m_snap is not None else 0,
-                    baseline_turn_started_at=m_snap.turn_started_at_seconds if m_snap else None,
+            if restarted_ok:
+                restart_layer = "inner" if is_inner_restart else "outer"
+                m_snap = (
+                    inner_members.get(restart.target)
+                    if restart_layer == "inner"
+                    else (outer_members.get(restart.target) or inner_members.get(restart.target))
                 )
-            )
+                interventions.append(
+                    WatchdogInterventionRecord(
+                        review_number=review_number,
+                        kind="restart",
+                        target=restart.target,
+                        summary=restart.reason[:140],
+                        layer="inner" if is_inner_restart else "outer",
+                        baseline_step=m_snap.step if m_snap is not None else "",
+                        baseline_tool_calls=m_snap.tool_calls if m_snap is not None else 0,
+                        baseline_turn_started_at=m_snap.turn_started_at_seconds if m_snap else None,
+                    )
+                )
             report_lines.append(
                 f"- Restarted `{restart.target}` (applied={restarted_ok}, "
                 f"preserve_node={restart.preserve_node}): {restart.reason}"
@@ -1125,6 +1125,15 @@ async def _apply_watchdog_decision(
                     reason=quota_reason,
                 )
             report_lines.append(f"- Adjusted role quotas: {outer_quotas}")
+            interventions.append(
+                WatchdogInterventionRecord(
+                    review_number=review_number,
+                    kind="role_quotas",
+                    target=", ".join(f"{r}={q}" for r, q in outer_quotas.items()),
+                    summary=quota_reason[:140],
+                    layer="outer",
+                )
+            )
         if inner_quotas and resolved_inner_dir is not None:
             await asyncio.to_thread(
                 _enqueue_cross_process_watchdog_action,
@@ -1137,10 +1146,20 @@ async def _apply_watchdog_decision(
                 },
             )
             report_lines.append(f"- Adjusted inner role quotas: {inner_quotas}")
+            interventions.append(
+                WatchdogInterventionRecord(
+                    review_number=review_number,
+                    kind="role_quotas",
+                    target=", ".join(f"{r}={q}" for r, q in inner_quotas.items()),
+                    summary=quota_reason[:140],
+                    layer="inner",
+                )
+            )
 
-    # 5b. Dynamically tune Explorer SELECT_DIRECTION concurrency (default 2) when requested.
+    # 5b. Dynamically tune Explorer SELECT_DIRECTION concurrency (default 2; 0 resets override) when requested.
     if decision.max_concurrent_direction_selections is not None and parent is not None:
         new_dir_cap = int(decision.max_concurrent_direction_selections)
+        cap_desc = "default (reset)" if new_dir_cap == 0 else str(new_dir_cap)
         if resolved_inner_dir is not None:
             await asyncio.to_thread(
                 _enqueue_cross_process_watchdog_action,
@@ -1152,14 +1171,32 @@ async def _apply_watchdog_decision(
                 },
             )
             report_lines.append(
-                f"- Queued inner `max_concurrent_direction_selections={new_dir_cap}`."
+                f"- Queued inner `max_concurrent_direction_selections={cap_desc}`."
+            )
+            interventions.append(
+                WatchdogInterventionRecord(
+                    review_number=review_number,
+                    kind="direction_concurrency",
+                    target=f"max_concurrent_direction_selections={cap_desc}",
+                    summary=decision.summary.strip()[:140] or "Watchdog cadence override",
+                    layer="inner",
+                )
             )
         else:
             cadence_hook = getattr(parent, "apply_watchdog_exploration_policy", None)
             if callable(cadence_hook):
                 cadence_hook(max_concurrent_direction_selections=new_dir_cap)
                 report_lines.append(
-                    f"- Updated `max_concurrent_direction_selections={new_dir_cap}`."
+                    f"- Updated `max_concurrent_direction_selections={cap_desc}`."
+                )
+                interventions.append(
+                    WatchdogInterventionRecord(
+                        review_number=review_number,
+                        kind="direction_concurrency",
+                        target=f"max_concurrent_direction_selections={cap_desc}",
+                        summary=decision.summary.strip()[:140] or "Watchdog cadence override",
+                        layer="outer",
+                    )
                 )
 
     # 6. Record verified platform issues into `<session>/upstream_issues.md`.
@@ -1251,8 +1288,8 @@ async def _deliver_watchdog_message_on_workflow(
         parent.notify_intent_ambiguity(plain_text, source=sender)
         return True
 
-    # Knowledge live sidecar always routes through `enqueue_watchdog_note` so `wake_event` and
-    # `pending_wake_reasons` are set even when `knowledge-1` is already warm and sleeping.
+    # Attached Checker & Knowledge sidecars always route through `enqueue_watchdog_note` FIRST so
+    # wake/steering state stays consistent whether seats are busy, sleeping, or not yet started.
     wg_prefix, _, _ = target.partition("/")
     kb_sidecar = getattr(parent, "knowledge_live_sidecar", None)
     kb_wf = getattr(kb_sidecar, "subworkflow", None) if kb_sidecar is not None else None
@@ -1261,6 +1298,18 @@ async def _deliver_watchdog_message_on_workflow(
         if callable(enqueue_fn):
             return bool(await enqueue_fn(plain_text, urgent=urgent, sender=sender))
         if kb_wf is not None and callable(wake_fn := getattr(kb_wf, "wake_lead_member", None)):
+            await wake_fn("watchdog_guidance", plain_text, steer=urgent, sender=sender)
+            return True
+
+    checker_sidecar = getattr(parent, "checker_sidecar", None)
+    checker_wf = getattr(checker_sidecar, "subworkflow", None) if checker_sidecar is not None else None
+    if wg_prefix == "checkers" or short.startswith("checker"):
+        enqueue_fn = getattr(checker_sidecar, "enqueue_watchdog_note", None)
+        if callable(enqueue_fn):
+            return bool(await enqueue_fn(plain_text, urgent=urgent, sender=sender))
+        if checker_wf is not None and callable(
+            wake_fn := getattr(checker_wf, "wake_lead_member", None)
+        ):
             await wake_fn("watchdog_guidance", plain_text, steer=urgent, sender=sender)
             return True
 
@@ -1393,19 +1442,71 @@ async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
         / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         / _WATCHDOG_INBOX_FILENAME
     )
-    if not inbox_path.is_file():
-        return 0
-    processing_path = inbox_path.with_name(
-        f"{_WATCHDOG_INBOX_FILENAME}.processing.{os.getpid()}.{time.time_ns()}"
-    )
-    try:
-        os.replace(inbox_path, processing_path)
-    except FileNotFoundError:
-        return 0
-    except OSError as exc:
-        logger.warning("Failed to claim cross-process watchdog inbox {}: {}", inbox_path, exc)
+    processing_prefix = f"{_WATCHDOG_INBOX_FILENAME}.processing."
+    candidate_files: list[Path] = []
+
+    # Recover orphaned `.processing.<pid>.<ns>` files left behind by crashed processes.
+    if inbox_path.parent.is_dir():
+        now_s = time.time()
+        with suppress(OSError):
+            for entry in sorted(inbox_path.parent.iterdir()):
+                if not entry.name.startswith(processing_prefix) or not entry.is_file():
+                    continue
+                tail = entry.name[len(processing_prefix) :]
+                pid_str, _, _ = tail.partition(".")
+                owner_alive = False
+                if pid_str.isdigit():
+                    old_pid = int(pid_str)
+                    if old_pid == os.getpid():
+                        owner_alive = True
+                    else:
+                        with suppress(OSError, ValueError):
+                            owner_alive = bool(psutil.pid_exists(old_pid))
+                try:
+                    age_s = now_s - entry.stat().st_mtime
+                except OSError:
+                    continue
+                if not owner_alive or age_s > 60.0:
+                    recovered = inbox_path.with_name(
+                        f"{processing_prefix}{os.getpid()}.{time.time_ns()}"
+                    )
+                    try:
+                        os.replace(entry, recovered)
+                        candidate_files.append(recovered)
+                    except OSError:
+                        continue
+
+    if inbox_path.is_file():
+        processing_path = inbox_path.with_name(
+            f"{processing_prefix}{os.getpid()}.{time.time_ns()}"
+        )
+        try:
+            os.replace(inbox_path, processing_path)
+            candidate_files.append(processing_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning("Failed to claim cross-process watchdog inbox {}: {}", inbox_path, exc)
+
+    if not candidate_files:
         return 0
 
+    total_delivered = 0
+    for processing_path in candidate_files:
+        total_delivered += await _drain_claimed_watchdog_inbox_file(
+            parent,
+            inbox_path=inbox_path,
+            processing_path=processing_path,
+        )
+    return total_delivered
+
+
+async def _drain_claimed_watchdog_inbox_file(
+    parent: TaskPoolWorkflow,
+    *,
+    inbox_path: Path,
+    processing_path: Path,
+) -> int:
     try:
         raw_text = await asyncio.to_thread(
             processing_path.read_text,
@@ -1554,7 +1655,7 @@ async def _execute_cross_process_watchdog_action(
         if (
             isinstance(raw_cap, int)
             and not isinstance(raw_cap, bool)
-            and raw_cap >= 1
+            and raw_cap >= 0
             and callable(cadence_hook)
         ):
             try:

@@ -142,7 +142,6 @@ if TYPE_CHECKING:
     )
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
-    from forersi.workflow_runtimes.workspaces.change_summary import collect_workspace_numstat_lines
     from forersi.workflow_runtimes.workspaces.provisioning import (
         provision_workspace_checkout,
         prune_git_worktrees,
@@ -228,7 +227,6 @@ LAZY_EXPORTS = {
     "capture_session_snapshot": "forersi.workflow_runtimes.monitoring.session_snapshot:capture_session_snapshot",
     "check_workflow_hygiene": "forersi.workflow_runtimes.workflow_check.hygiene:check_workflow_hygiene",
     "collect_session_usage": "forersi.agent_runtimes.usage.summary:collect_session_usage",
-    "collect_workspace_numstat_lines": "forersi.workflow_runtimes.workspaces.change_summary:collect_workspace_numstat_lines",
     "copy_knowledge_tree": "forersi.workflow_runtimes.knowledge.store:copy_knowledge_tree",
     "delegate_subagent": "forersi.workflow_runtimes.subworkflows:delegate_subagent",
     "diff_knowledge_snapshots": "forersi.workflow_runtimes.knowledge.store:diff_knowledge_snapshots",
@@ -337,7 +335,6 @@ __all__ = [
     "capture_session_snapshot",
     "check_workflow_hygiene",
     "collect_session_usage",
-    "collect_workspace_numstat_lines",
     "copy_knowledge_tree",
     "delegate_subagent",
     "diff_knowledge_snapshots",

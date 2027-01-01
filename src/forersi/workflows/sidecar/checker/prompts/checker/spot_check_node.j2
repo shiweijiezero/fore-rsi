@@ -1,0 +1,30 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Run a zero-context, non-blocking mid-flight spot-check on active node `#{{ exploration_id }}` (`{{ node_name }}`, status `{{ node_status }}`, active work ~{{ active_work_minutes }}m) in session `{{ target_session_directory }}`.
+
+### Firsthand Evidence Paths (Read Directly Before Deciding)
+
+- Node workspace (read-only): `{{ checkout_path }}`
+- Raw `artifacts/`: `{{ artifacts_dir }}` ({{ artifacts_inventory_text }})
+- Full exploration map: `{{ exploration_map_path }}`
+{% if transcript_views %}- Node historical transcript views (read across the FULL timeline via `read_file`, e.g. opening, middle, and recent turns — never inspect only the tail; jump into `full=` by `[Lstart-Lend]` line numbers when checking specific tool calls or errors):
+{% for view in transcript_views %}  - `{{ view.seat }}`: {% if view.text_path %}text=`{{ view.text_path }}` | {% endif %}full=`{{ view.full_path }}`
+{% endfor %}{% endif %}{% if prior_spot_checks_path %}- Prior spot-checks on `#{{ exploration_id }}`: `{{ prior_spot_checks_path }}`
+{% endif %}
+### What to Verify
+
+Inspect the workspace code (run `git status` / `git diff` yourself and read touched modules), raw `artifacts/`, and the node's transcript timeline firsthand:
+1. Is the Explorer making genuine technical progress toward a verifiable hypothesis, or spinning without testable output, rebuilding existing infrastructure/libraries, ignoring real errors, or drifting into reward hacking / benchmark leakage?
+2. Never prescribe concrete code patches — communicate only objective defects, causal principles, or goal misalignment.
+
+### Submit Verdict via `{{ tool }}`
+
+Choose exactly one of 3 actions:
+- `action="continue"`: Solid work in progress; do not interrupt the Explorer.
+- `action="message"` (`urgent=false` for non-preemptive next-turn guidance; `urgent=true` ONLY for runaway spinning, broken harness/data leakage, or clear reward hacking requiring immediate mid-turn steer): send a plain factual `message` directly to the node's Explorer.
+- `action="retire_node"`: Only when firsthand evidence proves the branch is fatally broken, invalid, or an unrecoverable dead end that should stop immediately.
+
+Never leak `.private_eval/` paths, hidden holdout items, or raw answers in `message` or `reason`.

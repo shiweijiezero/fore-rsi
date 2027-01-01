@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import exclusive_file_lock, write_private_text
 
 __all__ = [
     "MESSAGES_DIR_NAME",
@@ -204,13 +204,16 @@ class SharedDocs:
             heading = f"# Direct Messages ({audience})\n"
             target_label = f"member:{audience}"
 
-        existing = (
-            channel_path.read_text(encoding="utf-8", errors="replace").rstrip()
-            if channel_path.is_file()
-            else heading.rstrip()
-        )
-        block = f"\n\n### [{stamp}] `{sender}` -> `{target_label}`\n\n{message.strip()}\n"
-        write_private_text(channel_path, existing + block)
+        channel_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_path = channel_path.parent / f".{channel_path.name}.lock"
+        with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+            existing = (
+                channel_path.read_text(encoding="utf-8", errors="replace").rstrip()
+                if channel_path.is_file()
+                else heading.rstrip()
+            )
+            block = f"\n\n### [{stamp}] `{sender}` -> `{target_label}`\n\n{message.strip()}\n"
+            write_private_text(channel_path, existing + block)
         return channel_path.resolve()
 
     def list_entries(

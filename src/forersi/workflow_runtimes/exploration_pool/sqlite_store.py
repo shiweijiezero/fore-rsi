@@ -433,7 +433,12 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "experiment_result": item.experiment_result,
         "experiment_summary": item.experiment_summary,
         "experiment_results": json.dumps(
-            [record.model_dump(mode="json") for record in item.experiment_results],
+            [
+                record.model_copy(update={"hidden_detail_paths": []}).model_dump(mode="json")
+                if record.hidden_detail_paths
+                else record.model_dump(mode="json")
+                for record in item.experiment_results
+            ],
             ensure_ascii=False,
         ),
         "measurements": json.dumps(

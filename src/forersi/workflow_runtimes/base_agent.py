@@ -310,6 +310,7 @@ class BaseAgent:
         self.preempt_lock = asyncio.Lock()
         self.turn_attempt_generation: int = 0
         self.pending_kick: tuple[int, KickDirective] | None = None
+        self.last_kick_armed_mid_turn: bool = False
         self._pending_preempt_steer: tuple[int, str, str] | None = None
         self._last_attempt_dispatched: bool = False
         self.post_submission_quota_error: AgentQuotaExhaustedError | None = None
@@ -2376,7 +2377,9 @@ class BaseAgent:
                 return False
             self.pending_tool_refresh = False
             self._pending_preempt_steer = None
-            if self.foreground_turn_lock.locked() or self.agent_runtime.turn_active:
+            armed_mid_turn = self.foreground_turn_lock.locked() or self.agent_runtime.turn_active
+            self.last_kick_armed_mid_turn = armed_mid_turn
+            if armed_mid_turn:
                 self.pending_kick = (self.turn_attempt_generation, directive)
             try:
                 await self.agent_runtime.kick_and_archive_conversation()

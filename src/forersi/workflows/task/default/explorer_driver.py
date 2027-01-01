@@ -35,6 +35,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reacha
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.workspaces import reclamation as _reclaim
+from forersi.workflow_runtimes.workspaces.provisioning import ensure_git_repo_initialized
 from forersi.workflows.sidecar.checker.checker import PublicationCandidateSpec
 
 from .checkpoint import EXPLORERS_WORKGROUP_NAME, PendingCheckCheckpoint
@@ -154,6 +155,8 @@ class ExplorerPoolDriver:
             )
             ws = (wf.workspaces_directory / str(eid)).resolve()
             ws.mkdir(mode=0o755, parents=True, exist_ok=True)
+            if is_base:
+                await asyncio.to_thread(ensure_git_repo_initialized, ws)
             wf.exploration_pool.update(
                 eid,
                 name="Baseline #0" if is_base else f"Node #{eid}",
@@ -371,13 +374,56 @@ class ExplorerPoolDriver:
             return None
         return agent
 
+    def _release_slot_if_active_item_settled(
+        self,
+        slot: ExplorerSlot,
+        *,
+        default_feedback: str | None = None,
+    ) -> bool:
+        """Release `slot` cleanly to `default_reset_origin()` if its bound node was settled externally."""
+        eid = slot.active_item_id
+        if not eid:
+            return False
+        live_item: ExplorationItem | None = None
+        with suppress(FileNotFoundError):
+            live_item = self.workflow.exploration_pool.get(eid)
+        if live_item is not None and live_item.status not in SETTLED_EXPLORATION_STATUSES:
+            return False
+        reason = (
+            (live_item.branch_stop_reason or live_item.checker_conclusion or "").strip()
+            if live_item is not None
+            else ""
+        ) or (default_feedback or "").strip()
+        slot.active_item_id = None
+        slot.pending_check = None
+        slot.experiment_return_step = None
+        slot.clear_active_node_tracking()
+        if reason:
+            slot.feedback = reason
+        slot.state = self.default_reset_origin()
+        self.workflow.save_checkpoint()
+        self.wake_all()
+        return True
+
     async def _run_llm_step_turn(
         self, slot: ExplorerSlot, agent: ExplorerAgent, *, fault_guard: _te.MemberTurnFaultGuard
     ) -> None:
         """Execute one `STUDY`, `SELECT_DIRECTION`, or `WORK` turn and validate its state transition."""
-        wf, spec = self.workflow, EXPLORER_STATE_GRAPH.get(slot.state)
+        if self._release_slot_if_active_item_settled(slot):
+            fault_guard.reset()
+            return
+        initial_state, initial_eid = slot.state, slot.active_item_id
+
+        def _slot_invalidated_externally() -> bool:
+            return (
+                slot.state != initial_state
+                or (initial_eid is not None and slot.active_item_id != initial_eid)
+                or self._release_slot_if_active_item_settled(slot)
+            )
+
+        wf, spec = self.workflow, EXPLORER_STATE_GRAPH.get(initial_state)
         assert spec.template is not None
-        agent.refresh_system_prompt(exploration_id=slot.active_item_id)
+        agent.refresh_system_prompt(exploration_id=initial_eid)
         try:
             if (
                 agent.state == AgentState.SLEEPING
@@ -389,12 +435,18 @@ class ExplorerPoolDriver:
             if slot.agent is not agent or agent.agent_runtime.closed or agent.state.is_terminal:
                 slot.agent = None if slot.agent is agent else slot.agent
                 return
+            if _slot_invalidated_externally():
+                fault_guard.reset()
+                return
             prior_bound, eid = agent.temporary_bound_node_ids, slot.active_item_id
             agent.temporary_bound_node_ids = (eid,) if (eid and eid != BASELINE_ID) else ()
             try:
                 submitted = await agent.request_submission(prompt, spec.expected_tool_calls())
             finally:
                 agent.temporary_bound_node_ids = prior_bound
+            if _slot_invalidated_externally():
+                fault_guard.reset()
+                return
             if not submitted or agent.step_next_state is None:
                 msg = f"{agent.get_full_name()} did not call {sorted(spec.exit_tools)} in `{slot.state}`."
                 raise _te.AgentStepSubmissionError(msg, agent=agent, step=str(slot.state))
@@ -417,6 +469,9 @@ class ExplorerPoolDriver:
             )
             wf.save_checkpoint()
         except _te.AgentTransientTurnError as err:
+            if _slot_invalidated_externally():
+                fault_guard.reset()
+                return
             if fault_guard.should_backoff_transient(max_attempts=wf.config.max_attempts):
                 await asyncio.sleep(1.0)
                 return
@@ -430,6 +485,9 @@ class ExplorerPoolDriver:
         except _te.AgentQuotaExhaustedError as err:
             await self.handle_explorer_quota_failover(slot, agent, err)
         except _te.AgentTurnError as err:
+            if _slot_invalidated_externally():
+                fault_guard.reset()
+                return
             if not _te.is_conversation_local_turn_fault(
                 err, model_verified=agent.ensure_model_verified_from_history()
             ):
@@ -664,7 +722,6 @@ class ExplorerPoolDriver:
             if live_item is not None:
                 if live_status == "retired":
                     await asyncio.to_thread(_reclaim.archive_pool_item_workspace, pool, live_item)
-                pool.update(eid, meta)
                 existing_stop = (live_item.branch_stop_reason or "").strip()
                 if existing_stop and existing_stop not in feedback:
                     feedback = f"{existing_stop} | {feedback}".strip(" |")
@@ -829,6 +886,14 @@ class ExplorerPoolDriver:
                     str(ExplorerStep.REFLECT),
                 ):
                     step = ExplorerStep(saved_step)
+                elif (
+                    saved_ret := (wf.checkpoint.experiment_return_steps or {}).get(eid)
+                ) in (
+                    str(ExplorerStep.STUDY),
+                    str(ExplorerStep.SELECT_DIRECTION),
+                    str(ExplorerStep.REFLECT),
+                ):
+                    step = ExplorerStep(saved_ret)
                 else:
                     step = (
                         ExplorerStep.STUDY
@@ -867,15 +932,34 @@ class ExplorerPoolDriver:
             step: ExplorerStep,
             restored_pending: PendingCheckSubmission | None,
             restored_return_step: ExplorerStep | None,
+            *,
+            claimed_logical_seats: set[str] | None = None,
         ) -> None:
             target.active_item_id = item.exploration_id
             target.state = step
             target.pending_check = restored_pending
             target.experiment_return_step = restored_return_step
             if not target.saved_agent_name:
+                preferred = item.explorer_name
+                if preferred and claimed_logical_seats is not None:
+                    pref_logical = _logical_seat(preferred)
+                    if pref_logical and pref_logical in claimed_logical_seats:
+                        preferred = None
                 target.saved_agent_name = self.resolve_slot_seat_name(
-                    target.slot_index, item.explorer_name
+                    target.slot_index, preferred
                 )
+            if (
+                claimed_logical_seats is not None
+                and target.saved_agent_name
+                and (seat_key := _logical_seat(target.saved_agent_name))
+            ):
+                claimed_logical_seats.add(seat_key)
+
+        claimed_logical_seats: set[str] = {
+            seat_key
+            for s in self.slots
+            if s.saved_agent_name and (seat_key := _logical_seat(s.saved_agent_name))
+        }
 
         # Tier 1: exact generation seat name match.
         unassigned: list[
@@ -899,7 +983,14 @@ class ExplorerPoolDriver:
                 None,
             )
             if exact is not None:
-                _bind_to_slot(exact, item, step, restored_pending, restored_return_step)
+                _bind_to_slot(
+                    exact,
+                    item,
+                    step,
+                    restored_pending,
+                    restored_return_step,
+                    claimed_logical_seats=claimed_logical_seats,
+                )
             else:
                 unassigned.append(entry)
 
@@ -932,17 +1023,47 @@ class ExplorerPoolDriver:
                 else None
             )
             if logical_match is not None:
-                _bind_to_slot(logical_match, item, step, restored_pending, restored_return_step)
+                _bind_to_slot(
+                    logical_match,
+                    item,
+                    step,
+                    restored_pending,
+                    restored_return_step,
+                    claimed_logical_seats=claimed_logical_seats,
+                )
             else:
                 orphans.append(entry)
 
         # Tier 3: fallback only for genuinely orphaned items (e.g. shrunk slot quota).
         for item, step, restored_pending, restored_return_step in orphans:
-            target = next((s for s in self.slots if s.active_item_id is None), None)
+            item_logical = _logical_seat(item.explorer_name)
+            target = (
+                next(
+                    (
+                        s
+                        for s in self.slots
+                        if s.active_item_id is None
+                        and _logical_seat(self.resolve_slot_seat_name(s.slot_index, None))
+                        == item_logical
+                    ),
+                    None,
+                )
+                if item_logical
+                else None
+            )
+            if target is None:
+                target = next((s for s in self.slots if s.active_item_id is None), None)
             if target is None:
                 target = ExplorerSlot(slot_index=len(self.slots), state=step)
                 self.slots.append(target)
-            _bind_to_slot(target, item, step, restored_pending, restored_return_step)
+            _bind_to_slot(
+                target,
+                item,
+                step,
+                restored_pending,
+                restored_return_step,
+                claimed_logical_seats=claimed_logical_seats,
+            )
 
         self._trim_idle_slots(wf.authorized_explorer_slots())
 
@@ -1016,13 +1137,17 @@ class ExplorerPoolDriver:
         return out
 
     def snapshot_agent_names(self) -> list[str]:
-        """Serialize ordered Explorer seat names for `checkpoint.json` (zero shadow slot state)."""
+        """Serialize ordered Explorer seat names preserving positional indices (trim trailing empties only)."""
         out: list[str] = []
         for s in self.slots:
             if s.agent and not s.agent.state.is_terminal:
                 out.append(s.agent.agent_name)
             elif s.saved_agent_name or s.active_item_id is not None:
                 out.append(s.saved_agent_name or self.resolve_slot_seat_name(s.slot_index))
+            else:
+                out.append("")
+        while out and not out[-1]:
+            out.pop()
         return out
 
     def desired_active_slots(self) -> int:

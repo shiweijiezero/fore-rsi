@@ -38,13 +38,8 @@ from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     collect_validated_extra_paths,
 )
 from forersi.workflow_runtimes.handoffs.briefing import KickDirective
-from forersi.workflow_runtimes.workspaces.patches import (
-    assemble_and_write_patch,
-    collect_directory_fallback_diff,
-)
 from forersi.workflow_runtimes.workspaces.provisioning import (
     clean_git_subprocess_env,
-    is_populated_checkout_directory,
     resolve_git_head,
     run_git,
 )
@@ -631,33 +626,7 @@ def snapshot_git_workspace_patch(
     archive_target = archive_patch_path.expanduser().resolve()
 
     if not (resolved / ".git").exists():
-        checkout_populated = is_populated_checkout_directory(resolved)
-        if base_checkout is not None and base_checkout.expanduser().is_dir():
-            status_hdr, diff_blocks, added_paths = collect_directory_fallback_diff(
-                resolved,
-                valid_base_checkout=base_checkout.expanduser().resolve(),
-                base_parent_id=base_parent_id,
-                checkout_is_populated=checkout_populated,
-            )
-        else:
-            with tempfile.TemporaryDirectory(prefix="forersi-empty-base-") as empty_dir:
-                status_hdr, diff_blocks, added_paths = collect_directory_fallback_diff(
-                    resolved,
-                    valid_base_checkout=Path(empty_dir).resolve(),
-                    base_parent_id=base_parent_id,
-                    checkout_is_populated=checkout_populated,
-                )
-        if not diff_blocks and not added_paths:
-            return False
-        archive_target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
-        assemble_and_write_patch(
-            resolved,
-            archive_target,
-            status_header=status_hdr,
-            diff_blocks=diff_blocks,
-            untracked_rel_paths=added_paths,
-        )
-        return archive_target.is_file()
+        return False
 
     base_env = clean_git_subprocess_env()
     head_rev = resolve_git_head(resolved)

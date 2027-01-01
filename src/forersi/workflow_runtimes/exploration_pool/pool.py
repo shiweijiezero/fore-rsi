@@ -813,9 +813,10 @@ class ExplorationPool:
             "analysis_summary": None,
         }
         if mode == "retry":
-            changes["causal_notes"] = ""
             # Only wipe measurements when retrying changed code; `mode="advance"` runs an additional
             # condition/stage on the unchanged workspace and must keep earlier conditions visible.
+            # Preserve `causal_notes` across retries so failure observations and disproved card
+            # citations are never silently erased.
             changes["measurements"] = []
 
         duration_secs = item.current_experiment_seconds()
@@ -830,23 +831,35 @@ class ExplorationPool:
             changes["expected_duration_seconds"] = None
             if had_evaluation:
                 history = item.prior_stage_evaluations
+                already_archived_keys = {
+                    (m.condition, m.metric, m.value, m.status, m.evidence)
+                    for prior in history
+                    for m in prior.measurements
+                }
+                unarchived_measurements = [
+                    m
+                    for m in item.measurements
+                    if (m.condition, m.metric, m.value, m.status, m.evidence)
+                    not in already_archived_keys
+                ]
                 stage_number = history[-1].stage + 1 if history else 1
-                stage = StageEvaluationRecord(
-                    stage=stage_number,
-                    duration_seconds=duration_secs,
-                    unit_seconds=unit_secs,
-                    expected_duration_seconds=item.expected_duration_seconds,
-                    estimated_seconds=item.estimated_seconds,
-                    measured_at_seconds=item.measured_at_seconds,
-                    evaluation_step=item.evaluation_step,
-                    execution_mode=item.execution_mode,
-                    topology_key=item.topology_key or "default",
-                    startup_load_seconds=item.startup_load_seconds,
-                    active_eval_seconds=item.active_eval_seconds,
-                    profile_paths=list(item.profile_paths),
-                    measurements=list(item.measurements),
-                )
-                changes["prior_stage_evaluations"] = [*history, stage]
+                if unarchived_measurements or duration_secs > 0 or item.measured_at_seconds is not None:
+                    stage = StageEvaluationRecord(
+                        stage=stage_number,
+                        duration_seconds=duration_secs,
+                        unit_seconds=unit_secs,
+                        expected_duration_seconds=item.expected_duration_seconds,
+                        estimated_seconds=item.estimated_seconds,
+                        measured_at_seconds=item.measured_at_seconds,
+                        evaluation_step=item.evaluation_step,
+                        execution_mode=item.execution_mode,
+                        topology_key=item.topology_key or "default",
+                        startup_load_seconds=item.startup_load_seconds,
+                        active_eval_seconds=item.active_eval_seconds,
+                        profile_paths=list(item.profile_paths),
+                        measurements=unarchived_measurements,
+                    )
+                    changes["prior_stage_evaluations"] = [*history, stage]
         elif mode == "retry":
             changes["experiment_results"] = []
             changes["prior_stage_evaluations"] = []
@@ -1569,12 +1582,14 @@ class ExplorationPool:
         )
         restored_ws_raw = restored.code_workspace_path
         if restored_ws_raw and status != "retired" and not Path(restored_ws_raw).is_dir():
-            patch_path = self.item_directory(exploration_id) / "workspace.patch"
-            if patch_path.is_file():
-                from forersi.workflow_runtimes.workspaces.reclamation import (
-                    provision_workspace_from_parent,
-                )
+            from forersi.workflow_runtimes.exploration_pool.git_lineage import (
+                resolve_node_snapshot_ref,
+            )
+            from forersi.workflow_runtimes.workspaces.reclamation import (
+                provision_workspace_from_parent,
+            )
 
+            if resolve_node_snapshot_ref(self, exploration_id) is not None:
                 with suppress(OSError, ValueError, RuntimeError):
                     provision_workspace_from_parent(
                         self,
@@ -1681,7 +1696,6 @@ class ExplorationPool:
                         if exploration_id != BASELINE_ID
                         and item.status in SETTLED_EXPLORATION_STATUSES
                         and item.completed_at_seconds is not None
-                        and float(item.completed_at_seconds) >= float(span_start)
                         else now
                     )
                     delta = max(0.0, end_cap - float(span_start))
@@ -1705,6 +1719,8 @@ class ExplorationPool:
             if started_at_elapsed is not None
             else self.sample_elapsed_seconds()
         )
+        if start_ts is None or not math.isfinite(start_ts):
+            return
         with self.cache_lock:
             previous_count = self.active_work_span_counts.get(exploration_id, 0)
             if previous_count > 0:
@@ -1822,9 +1838,22 @@ class ExplorationPool:
         requested_start = round(max(0.0, float(started_at_elapsed)), 3)
         with suppress(FileNotFoundError), self.write_transaction(notify=False) as (database, undo):
             item = self.fetch_item(database, exploration_id)
-            if (
-                not allow_settled and item.status in SETTLED_EXPLORATION_STATUSES
-            ) or item.active_work_started_at_seconds is None:
+            if not allow_settled and item.status in SETTLED_EXPLORATION_STATUSES:
+                return
+            if item.active_work_started_at_seconds is None:
+                updates_init: dict[str, object] = {
+                    "active_work_started_at_seconds": requested_start,
+                }
+                if (backdated := self.backdated_started_at(item, requested_start)) is not None:
+                    updates_init["started_at_seconds"] = backdated
+                self.persist_active_work_updates(
+                    database,
+                    undo,
+                    exploration_id,
+                    item,
+                    updates_init,
+                    sync_progress=False,
+                )
                 return
             current_open = float(item.active_work_started_at_seconds)
             if requested_start >= current_open:

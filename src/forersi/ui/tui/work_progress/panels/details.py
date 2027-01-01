@@ -680,6 +680,8 @@ class ProgressDetails(Vertical):
             w,
             item,
             vis.label,
+            vis.spot_checking,
+            vis.spot_checker,
             tsig,
             bsig,
             psig,

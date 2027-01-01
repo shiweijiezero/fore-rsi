@@ -263,14 +263,18 @@ class TaskConstraints(BaseModel):
             "check-ins active without extra strategic reflection overhead)."
         ),
     )
+    checker_spot_check_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
+        default=DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS,
+        description=(
+            "Active node work seconds between independent cross-family `Checker` mid-flight "
+            "spot-checks (defaults to `1800` = 30m; set to `0` to disable)."
+        ),
+    )
     work_checkin_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
         default=DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS,
         description=(
-            "Initial prior seconds before delivering one non-preemptive, neutral two-sided "
-            "self-check nudge during an Explorer `WORK` stretch (defaults to `1800` = 30m; set "
-            "to `0` to disable). Smoothly transitions from this initial prior to the session's "
-            "own trimmed mean `WORK` duration as settled nodes accumulate, firing at most once "
-            "per continuous `WORK` stretch."
+            "Legacy alias for `checker_spot_check_interval_seconds` retained for saved revisions "
+            "(defaults to `1800` = 30m; set to `0` to disable)."
         ),
     )
 

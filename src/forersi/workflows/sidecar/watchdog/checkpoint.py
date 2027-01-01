@@ -183,7 +183,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     last_inner_activity_settled_count: int | None = None
     last_inner_activity_submitted_count: int | None = None
     last_summary: str = ""
-    observed_node_ids: list[str] = Field(default_factory=list)
     pending_interventions: list[WatchdogInterventionRecord] = Field(default_factory=list)
     invalidated_nodes: dict[str, InvalidatedNodeBackup] = Field(default_factory=dict)
     reflection_count: int = 0
@@ -224,7 +223,6 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
 
     def reset_for_causal_replacement(self) -> None:
         """Clear prior observation and pending-intervention state on causal replacement."""
-        self.observed_node_ids.clear()
         self.pending_interventions.clear()
         self.pending_wake_reasons.clear()
         self.fault_backoff_until_epoch = None
@@ -265,15 +263,27 @@ def reconcile_pending_interventions(
                 )
                 continue
             same_turn = (
-                rec.kind == "message"
-                and member.state == "running"
+                member.state == "running"
                 and member.step == rec.baseline_step
+                and member.turn_started_at_seconds == rec.baseline_turn_started_at
+            )
+            still_dormant = (
+                rec.kind in ("message", "urgent_message")
+                and member.state in ("sleeping", "waiting", "idle")
+                and member.tool_calls == rec.baseline_tool_calls
                 and member.turn_started_at_seconds == rec.baseline_turn_started_at
             )
             if same_turn:
                 followups.append(
-                    f"Check-in #{rec.review_number} queued note to {rec.target} ({rec.summary}): "
-                    f"still inside prior {member.step or 'active'} turn; awaiting step boundary."
+                    f"Check-in #{rec.review_number} ({rec.kind} -> {rec.target}: {rec.summary}): "
+                    f"still inside prior {member.step or 'active'} turn; awaiting delivery/step boundary."
+                )
+                still_open.append(rec)
+                continue
+            if still_dormant:
+                followups.append(
+                    f"Check-in #{rec.review_number} ({rec.kind} -> {rec.target}: {rec.summary}): "
+                    f"seat is still {member.state} (unconsumed); keeping follow-up open."
                 )
                 still_open.append(rec)
                 continue
@@ -289,10 +299,17 @@ def reconcile_pending_interventions(
             node = node_map.get(nid)
             status = node.status if node is not None else "missing"
             layer_tag = f"{rec.layer} " if inner_snapshot is not None else ""
-            followups.append(
-                f"Check-in #{rec.review_number} invalidation of {layer_tag}#{nid} "
-                f"({rec.summary}): current status={status}."
-            )
+            if node is not None and status not in ("retired", "rejected"):
+                followups.append(
+                    f"Check-in #{rec.review_number} invalidation of {layer_tag}#{nid} "
+                    f"({rec.summary}): still pending on disk (current status={status})."
+                )
+                still_open.append(rec)
+            else:
+                followups.append(
+                    f"Check-in #{rec.review_number} invalidation of {layer_tag}#{nid} "
+                    f"({rec.summary}): current status={status}."
+                )
         else:
             followups.append(
                 f"Check-in #{rec.review_number} ({rec.kind} -> {rec.target}): {rec.summary}."

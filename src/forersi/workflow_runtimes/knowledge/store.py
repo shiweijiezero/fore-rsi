@@ -43,6 +43,7 @@ from typing import Literal
 
 from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import (
+    exclusive_file_lock,
     remove_directory_tree,
     replace_path,
     write_private_bytes,
@@ -1207,100 +1208,137 @@ def validate_knowledge_tree(
     pkg_name = (manifest_name or resolved_root.name) if source == "builtin" else ""
 
     if dirty_paths is not None:
-        affected_dirs, normalized_dirty = _normalize_dirty_paths(resolved_root, dirty_paths)
-        affected_dirs.add(resolved_root)
-        dir_headings: dict[Path, str] = {}
-        dir_cards: dict[Path, dict[str, tuple[str, str]]] = {}
-        for directory in sorted(affected_dirs, key=lambda p: (len(p.parts), str(p))):
-            if not directory.exists():
-                continue
-            heading, _, indexed_cards = _validate_single_dir_index_strict(
-                directory,
-                resolved_root=resolved_root,
-            )
-            dir_headings[directory] = heading
-            dir_cards[directory] = indexed_cards
+        raw_root_index = _HTML_COMMENT_RE.sub(
+            "",
+            index_path.read_text(encoding="utf-8").lstrip("\ufeff"),
+        )
+        is_legacy_flat = any(
+            _LEGACY_FLAT_BULLET_RE.match(raw_line) for raw_line in raw_root_index.splitlines()
+        )
+        if not is_legacy_flat:
+            affected_dirs, normalized_dirty = _normalize_dirty_paths(resolved_root, dirty_paths)
+            affected_dirs.add(resolved_root)
+            dir_headings: dict[Path, str] = {}
+            dir_cards: dict[Path, dict[str, tuple[str, str]]] = {}
+            for directory in sorted(affected_dirs, key=lambda p: (len(p.parts), str(p))):
+                if not directory.exists():
+                    continue
+                heading, _, indexed_cards = _validate_single_dir_index_strict(
+                    directory,
+                    resolved_root=resolved_root,
+                )
+                dir_headings[directory] = heading
+                dir_cards[directory] = indexed_cards
 
-        dirty_cards: set[Path] = set()
-        deleted_rels: set[str] = set()
-        for cand in normalized_dirty:
-            if cand.is_symlink():
-                raise ValueError(f"Symlink {cand} is not permitted inside {resolved_root}.")
-            owner_card = find_enclosing_companion_card(cand, resolved_root)
-            if owner_card is not None:
-                dirty_cards.add(owner_card)
+            dirty_cards: set[Path] = set()
+            deleted_rels: set[str] = set()
+            for cand in normalized_dirty:
+                if cand.is_symlink():
+                    raise ValueError(f"Symlink {cand} is not permitted inside {resolved_root}.")
+                owner_card = find_enclosing_companion_card(cand, resolved_root)
+                if owner_card is not None:
+                    dirty_cards.add(owner_card)
+                    if not cand.exists():
+                        rel = cand.relative_to(resolved_root).as_posix()
+                        if not _is_auto_index_rel(rel):
+                            deleted_rels.add(rel)
+                    continue
                 if not cand.exists():
                     rel = cand.relative_to(resolved_root).as_posix()
-                    if not _is_auto_index_rel(rel):
+                    if rel and rel != "." and not _is_auto_index_rel(rel):
                         deleted_rels.add(rel)
-                continue
-            if not cand.exists():
-                rel = cand.relative_to(resolved_root).as_posix()
-                if rel and rel != "." and not _is_auto_index_rel(rel):
-                    deleted_rels.add(rel)
-                continue
-            if cand.is_file() and cand.suffix == ".md" and cand.name != INDEX_FILENAME:
-                dirty_cards.add(cand.resolve(strict=True))
+                    continue
+                if cand.is_dir():
+                    for walk_root_str, walk_dirs, walk_files in os.walk(cand, followlinks=False):
+                        walk_root = Path(walk_root_str)
+                        walk_dirs[:] = [
+                            d
+                            for d in sorted(walk_dirs)
+                            if d not in IGNORED_KNOWLEDGE_ASSET_NAMES
+                            and not (walk_root / d).is_symlink()
+                        ]
+                        for fname in sorted(walk_files):
+                            if not fname.endswith(".md") or fname == INDEX_FILENAME:
+                                continue
+                            child_path = walk_root / fname
+                            if child_path.is_symlink():
+                                raise ValueError(
+                                    f"Symlink {child_path} is not permitted inside {resolved_root}."
+                                )
+                            enclosing_card = find_enclosing_companion_card(
+                                child_path,
+                                resolved_root,
+                            )
+                            if enclosing_card is not None:
+                                dirty_cards.add(enclosing_card)
+                            elif child_path.is_file():
+                                dirty_cards.add(child_path.resolve(strict=True))
+                elif cand.is_file() and cand.suffix == ".md" and cand.name != INDEX_FILENAME:
+                    dirty_cards.add(cand.resolve(strict=True))
 
-        validated_entries: list[KnowledgeEntry] = []
-        for card_path in sorted(dirty_cards):
-            if card_path.is_symlink() or not card_path.is_file():
-                continue
-            rel_dir = card_path.parent.relative_to(resolved_root).as_posix()
-            slug = card_path.stem
-            _validate_category_and_slug(rel_dir, slug, root=resolved_root)
-            raw_article = card_path.read_text(encoding="utf-8")
-            actual_title, extracted_summary = validate_knowledge_markdown(
-                raw_article,
-                source_label=str(card_path),
-            )
-            _validate_article_relative_links(card_path, raw_article, resolved_root=resolved_root)
-            if effective_visibility == "public":
-                _validate_public_no_local_path_leaks(card_path, raw_article)
-            assets_dir = card_path.with_suffix("")
-            validated_assets = _validate_entry_assets_directory(assets_dir)
-            if effective_visibility == "public":
-                for asset_path in validated_assets:
-                    if asset_path.relative_to(resolved_root).as_posix() not in manifest_overlays:
-                        _validate_public_companion_file_no_leaks(asset_path)
-            card_prefix = f"{rel_dir}/{slug}/"
-            card_overlay_rels = frozenset(
-                ov[len(card_prefix) :] for ov in manifest_overlays if ov.startswith(card_prefix)
-            )
-            indexed_meta = dir_cards.get(card_path.parent, {}).get(card_path.name)
-            raw_summary = indexed_meta[1] if indexed_meta is not None else ""
-            cat_title = dir_headings.get(card_path.parent) or _humanize_category_slug(
-                card_path.parent.name
-            )
-            validated_entries.append(
-                KnowledgeEntry(
-                    category=rel_dir,
-                    category_title=cat_title,
-                    slug=slug,
-                    title=actual_title,
-                    summary=" ".join(raw_summary.split()) or extracted_summary,
-                    path=card_path,
-                    source=source,
-                    package_name=pkg_name,
-                    package_origin=pkg_origin,
-                    companion_assets=_collect_companion_assets(
-                        article_path=card_path,
-                        containment_root=resolved_root,
-                        source=source,
-                        package_origin=pkg_origin,
-                        overlay_assets_directory=None,
-                        local_overlay_relpaths=card_overlay_rels,
-                    ),
+            validated_entries: list[KnowledgeEntry] = []
+            for card_path in sorted(dirty_cards):
+                if card_path.is_symlink() or not card_path.is_file():
+                    continue
+                rel_dir = card_path.parent.relative_to(resolved_root).as_posix()
+                slug = card_path.stem
+                _validate_category_and_slug(rel_dir, slug, root=resolved_root)
+                raw_article = card_path.read_text(encoding="utf-8")
+                actual_title, extracted_summary = validate_knowledge_markdown(
+                    raw_article,
+                    source_label=str(card_path),
                 )
-            )
+                _validate_article_relative_links(
+                    card_path, raw_article, resolved_root=resolved_root
+                )
+                if effective_visibility == "public":
+                    _validate_public_no_local_path_leaks(card_path, raw_article)
+                assets_dir = card_path.with_suffix("")
+                validated_assets = _validate_entry_assets_directory(assets_dir)
+                if effective_visibility == "public":
+                    for asset_path in validated_assets:
+                        if asset_path.relative_to(resolved_root).as_posix() not in manifest_overlays:
+                            _validate_public_companion_file_no_leaks(asset_path)
+                card_prefix = f"{rel_dir}/{slug}/"
+                card_overlay_rels = frozenset(
+                    ov[len(card_prefix) :]
+                    for ov in manifest_overlays
+                    if ov.startswith(card_prefix)
+                )
+                indexed_meta = dir_cards.get(card_path.parent, {}).get(card_path.name)
+                raw_summary = indexed_meta[1] if indexed_meta is not None else ""
+                cat_title = dir_headings.get(card_path.parent) or _humanize_category_slug(
+                    card_path.parent.name
+                )
+                validated_entries.append(
+                    KnowledgeEntry(
+                        category=rel_dir,
+                        category_title=cat_title,
+                        slug=slug,
+                        title=actual_title,
+                        summary=" ".join(raw_summary.split()) or extracted_summary,
+                        path=card_path,
+                        source=source,
+                        package_name=pkg_name,
+                        package_origin=pkg_origin,
+                        companion_assets=_collect_companion_assets(
+                            article_path=card_path,
+                            containment_root=resolved_root,
+                            source=source,
+                            package_origin=pkg_origin,
+                            overlay_assets_directory=None,
+                            local_overlay_relpaths=card_overlay_rels,
+                        ),
+                    )
+                )
 
-        if deleted_rels:
-            _validate_reverse_links_for_deletions(
-                resolved_root,
-                deleted_rels,
-                already_validated=dirty_cards,
-            )
-        return validated_entries
+            if deleted_rels:
+                _validate_reverse_links_for_deletions(
+                    resolved_root,
+                    deleted_rels,
+                    already_validated=dirty_cards,
+                )
+            return validated_entries
 
     allowed_index_files: set[Path] = {index_path.resolve(strict=True)}
     entries: list[KnowledgeEntry] = []
@@ -2166,7 +2204,8 @@ def list_knowledge_companion_files(root: Path, *, category: str | None = None) -
 
 def _atomic_swap_directory(staging: Path, dst: Path) -> Path:
     """Swap validated `staging` directory into `dst` atomically with rollback on failure."""
-    backup = dst.parent / f".{dst.name}.backup-{os.getpid()}"
+    nonce = secrets.token_hex(6)
+    backup = dst.parent / f".{dst.name}.backup-{os.getpid()}-{nonce}"
     if backup.exists():
         remove_directory_tree(backup)
     had_existing = dst.exists()
@@ -2191,6 +2230,8 @@ def mirror_knowledge_tree(
     target_dir: Path,
     *,
     dirty_paths: Iterable[Path | str] | None = None,
+    source: Literal["session", "builtin"] = "builtin",
+    visibility: _KnowledgeTreeVisibility = "auto",
 ) -> Path:
     """Validate `source_dir` and incrementally publish changes into `target_dir` with atomic per-file swaps.
 
@@ -2200,19 +2241,80 @@ def mirror_knowledge_tree(
     hardlinked source inode in place).
     """
     src, dst = source_dir.expanduser().resolve(), target_dir.expanduser().resolve()
+    effective_visibility: _KnowledgeTreeVisibility = (
+        infer_knowledge_tree_visibility(dst, source=source) if visibility == "auto" else visibility
+    )
     if src == dst:
-        validate_knowledge_tree(src, source="builtin", dirty_paths=dirty_paths)
+        validate_knowledge_tree(
+            src,
+            source=source,
+            visibility=effective_visibility,
+            dirty_paths=dirty_paths,
+        )
         return dst
     dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    lock_path = dst.parent / f".{dst.name}.publish.lock"
 
-    if dst.is_dir() and not dst.is_symlink():
-        dst_dev: int | None = None
-        with suppress(OSError):
-            dst_dev = dst.stat().st_dev
-        if dirty_paths is not None:
-            validate_knowledge_tree(src, source="builtin", dirty_paths=dirty_paths)
-            content_upd, index_upd, removed = _collect_dirty_sync_relpaths(src, dst, dirty_paths)
-            for rel in content_upd:
+    with exclusive_file_lock(lock_path, timeout_seconds=30.0):
+        if dst.is_dir() and not dst.is_symlink():
+            dst_dev: int | None = None
+            with suppress(OSError):
+                dst_dev = dst.stat().st_dev
+            if dirty_paths is not None:
+                validate_knowledge_tree(
+                    src,
+                    source=source,
+                    visibility=effective_visibility,
+                    dirty_paths=dirty_paths,
+                )
+                content_upd, index_upd, removed = _collect_dirty_sync_relpaths(
+                    src, dst, dirty_paths
+                )
+                for rel in content_upd:
+                    _copy_file_cow(
+                        src / rel,
+                        dst / rel,
+                        prefer_reflink=True,
+                        allow_hardlink=False,
+                        dst_dev=dst_dev,
+                    )
+                for rel in index_upd:
+                    _copy_file_cow(
+                        src / rel,
+                        dst / rel,
+                        prefer_reflink=True,
+                        allow_hardlink=False,
+                        dst_dev=dst_dev,
+                    )
+                for rel in removed:
+                    target_f = dst / rel
+                    if target_f.is_symlink() or target_f.is_file():
+                        target_f.unlink(missing_ok=True)
+                    elif target_f.is_dir():
+                        remove_directory_tree(target_f, ignore_errors=True)
+                    _prune_empty_dirs_upward(target_f.parent, stop_root=dst)
+                return dst
+
+            validate_knowledge_tree(src, source=source, visibility=effective_visibility)
+            same_dev: bool | None = None
+            with suppress(OSError):
+                same_dev = src.stat().st_dev == dst.stat().st_dev
+            src_stats = stat_knowledge_files(src)
+            dst_stats = stat_knowledge_files(dst)
+            changed_content: list[str] = []
+            changed_indexes: list[str] = []
+            for rel, (s_size, s_mtime, s_ino) in sorted(src_stats.items()):
+                d_meta = dst_stats.get(rel)
+                if d_meta is not None:
+                    d_size, d_mtime, d_ino = d_meta
+                    if (same_dev and s_ino == d_ino) or (s_size == d_size and s_mtime == d_mtime):
+                        continue
+                if _is_auto_index_rel(rel):
+                    changed_indexes.append(rel)
+                else:
+                    changed_content.append(rel)
+            changed_indexes.sort(key=lambda r: (-r.count("/"), r))
+            for rel in changed_content:
                 _copy_file_cow(
                     src / rel,
                     dst / rel,
@@ -2220,7 +2322,7 @@ def mirror_knowledge_tree(
                     allow_hardlink=False,
                     dst_dev=dst_dev,
                 )
-            for rel in index_upd:
+            for rel in changed_indexes:
                 _copy_file_cow(
                     src / rel,
                     dst / rel,
@@ -2228,67 +2330,23 @@ def mirror_knowledge_tree(
                     allow_hardlink=False,
                     dst_dev=dst_dev,
                 )
-            for rel in removed:
+            for rel in sorted(set(dst_stats) - set(src_stats)):
                 target_f = dst / rel
-                if target_f.is_symlink() or target_f.is_file():
-                    target_f.unlink(missing_ok=True)
-                elif target_f.is_dir():
-                    remove_directory_tree(target_f, ignore_errors=True)
+                target_f.unlink(missing_ok=True)
                 _prune_empty_dirs_upward(target_f.parent, stop_root=dst)
             return dst
 
-        validate_knowledge_tree(src, source="builtin")
-        same_dev: bool | None = None
-        with suppress(OSError):
-            same_dev = src.stat().st_dev == dst.stat().st_dev
-        src_stats = stat_knowledge_files(src)
-        dst_stats = stat_knowledge_files(dst)
-        changed_content: list[str] = []
-        changed_indexes: list[str] = []
-        for rel, (s_size, s_mtime, s_ino) in sorted(src_stats.items()):
-            d_meta = dst_stats.get(rel)
-            if d_meta is not None:
-                d_size, d_mtime, d_ino = d_meta
-                if (same_dev and s_ino == d_ino) or (s_size == d_size and s_mtime == d_mtime):
-                    continue
-            if _is_auto_index_rel(rel):
-                changed_indexes.append(rel)
-            else:
-                changed_content.append(rel)
-        changed_indexes.sort(key=lambda r: (-r.count("/"), r))
-        for rel in changed_content:
-            _copy_file_cow(
-                src / rel,
-                dst / rel,
-                prefer_reflink=True,
-                allow_hardlink=False,
-                dst_dev=dst_dev,
-            )
-        for rel in changed_indexes:
-            _copy_file_cow(
-                src / rel,
-                dst / rel,
-                prefer_reflink=True,
-                allow_hardlink=False,
-                dst_dev=dst_dev,
-            )
-        for rel in sorted(set(dst_stats) - set(src_stats)):
-            target_f = dst / rel
-            target_f.unlink(missing_ok=True)
-            _prune_empty_dirs_upward(target_f.parent, stop_root=dst)
-        return dst
-
-    validate_knowledge_tree(src, source="builtin")
-    staging = dst.parent / f".{dst.name}.staging-{os.getpid()}"
-    if staging.exists():
-        remove_directory_tree(staging)
-    try:
-        copy_knowledge_tree(src, staging, prefer_reflink=True, allow_hardlink=False)
-        return _atomic_swap_directory(staging, dst)
-    except BaseException:
+        validate_knowledge_tree(src, source=source, visibility=effective_visibility)
+        staging = dst.parent / f".{dst.name}.staging-{os.getpid()}-{secrets.token_hex(6)}"
         if staging.exists():
             remove_directory_tree(staging)
-        raise
+        try:
+            copy_knowledge_tree(src, staging, prefer_reflink=True, allow_hardlink=False)
+            return _atomic_swap_directory(staging, dst)
+        except BaseException:
+            if staging.exists():
+                remove_directory_tree(staging)
+            raise
 
 
 def mirror_companion_overlay_tree(
@@ -2297,33 +2355,63 @@ def mirror_companion_overlay_tree(
     *,
     base_package_root: Path,
 ) -> Path | None:
-    """Prune orphan card overlays and atomically swap `source_overlay_dir` into `target_overlay_dir`."""
+    """Prune orphan card overlays and atomically publish `source_overlay_dir` into `target_overlay_dir`."""
     dst = Path(os.path.abspath(target_overlay_dir.expanduser()))
     src = Path(os.path.abspath(source_overlay_dir.expanduser()))
     valid_pairs = {
         (e.category, e.slug) for e in validate_knowledge_tree(base_package_root, source="builtin")
     }
-    if not prune_orphan_companion_overlays(src, valid_pairs):
-        if dst.is_symlink():
-            dst.unlink(missing_ok=True)
-        elif dst.is_dir():
-            remove_directory_tree(dst, ignore_errors=True)
-        return None
-    validate_companion_overlay_tree(src, base_package_root=base_package_root)
-    if src == dst:
-        return dst
     dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    staging = dst.parent / f".{dst.name}.staging-{os.getpid()}"
-    if staging.exists():
-        remove_directory_tree(staging)
-    try:
-        shutil.copytree(src, staging, symlinks=False, ignore=_ignore_knowledge_noise)
-        validate_companion_overlay_tree(staging, base_package_root=base_package_root)
-        return _atomic_swap_directory(staging, dst)
-    except BaseException:
+    lock_path = dst.parent / f".{dst.name}.publish.lock"
+    with exclusive_file_lock(lock_path, timeout_seconds=30.0):
+        if not prune_orphan_companion_overlays(src, valid_pairs):
+            if dst.is_symlink():
+                dst.unlink(missing_ok=True)
+            elif dst.is_dir():
+                remove_directory_tree(dst, ignore_errors=True)
+            return None
+        validate_companion_overlay_tree(src, base_package_root=base_package_root)
+        if src == dst:
+            return dst
+        if dst.is_dir() and not dst.is_symlink():
+            dst_dev: int | None = None
+            with suppress(OSError):
+                dst_dev = dst.stat().st_dev
+            same_dev: bool | None = None
+            with suppress(OSError):
+                same_dev = src.stat().st_dev == dst.stat().st_dev
+            src_stats = stat_knowledge_files(src)
+            dst_stats = stat_knowledge_files(dst)
+            for rel, (s_size, s_mtime, s_ino) in sorted(src_stats.items()):
+                d_meta = dst_stats.get(rel)
+                if d_meta is not None:
+                    d_size, d_mtime, d_ino = d_meta
+                    if (same_dev and s_ino == d_ino) or (s_size == d_size and s_mtime == d_mtime):
+                        continue
+                _copy_file_cow(
+                    src / rel,
+                    dst / rel,
+                    prefer_reflink=True,
+                    allow_hardlink=False,
+                    dst_dev=dst_dev,
+                )
+            for rel in sorted(set(dst_stats) - set(src_stats)):
+                target_f = dst / rel
+                target_f.unlink(missing_ok=True)
+                _prune_empty_dirs_upward(target_f.parent, stop_root=dst)
+            return dst
+
+        staging = dst.parent / f".{dst.name}.staging-{os.getpid()}-{secrets.token_hex(6)}"
         if staging.exists():
             remove_directory_tree(staging)
-        raise
+        try:
+            shutil.copytree(src, staging, symlinks=False, ignore=_ignore_knowledge_noise)
+            validate_companion_overlay_tree(staging, base_package_root=base_package_root)
+            return _atomic_swap_directory(staging, dst)
+        except BaseException:
+            if staging.exists():
+                remove_directory_tree(staging)
+            raise
 
 
 def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:

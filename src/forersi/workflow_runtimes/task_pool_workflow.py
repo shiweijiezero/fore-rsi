@@ -1395,30 +1395,39 @@ class TaskPoolWorkflow(BaseWorkflow):
         persist_synthesis_fields: bool = False,
     ) -> dict[str, int]:
         """Validate Watchdog cadence values and persist supported `*_override` fields onto `self.checkpoint`."""
-        specs: tuple[tuple[str, int | None, int, bool], ...] = (
-            ("max_inflight_syntheses", max_inflight_syntheses, 0, persist_synthesis_fields),
+        specs: tuple[tuple[str, int | None, int, bool, bool], ...] = (
+            ("max_inflight_syntheses", max_inflight_syntheses, 0, persist_synthesis_fields, False),
             (
                 "min_non_merge_nodes_between_syntheses",
                 min_non_merge_nodes_between_syntheses,
                 0,
                 persist_synthesis_fields,
+                False,
             ),
             (
                 "max_concurrent_direction_selections",
                 max_concurrent_direction_selections,
                 1,
                 persist_synthesis_fields,
+                True,
             ),
-            ("knowledge_curation_interval", knowledge_curation_interval, 0, True),
-            ("watchdog_reflection_interval", watchdog_reflection_interval, 0, True),
+            ("knowledge_curation_interval", knowledge_curation_interval, 0, True, False),
+            ("watchdog_reflection_interval", watchdog_reflection_interval, 0, True, False),
         )
         applied: dict[str, int] = {}
         persisted_any = False
         ckpt: Any = getattr(self, "checkpoint", None)
-        for field_name, raw_val, floor, should_persist in specs:
+        for field_name, raw_val, floor, should_persist, zero_resets_override in specs:
             if raw_val is None:
                 continue
-            cleaned = max(floor, int(raw_val))
+            parsed = int(raw_val)
+            if zero_resets_override and parsed <= 0:
+                applied[field_name] = 0
+                if should_persist and ckpt is not None and hasattr(ckpt, f"{field_name}_override"):
+                    setattr(ckpt, f"{field_name}_override", None)
+                    persisted_any = True
+                continue
+            cleaned = max(floor, parsed)
             applied[field_name] = cleaned
             if should_persist and ckpt is not None and hasattr(ckpt, f"{field_name}_override"):
                 setattr(ckpt, f"{field_name}_override", cleaned)
@@ -1602,6 +1611,8 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     async def activate_from_coordinator(self) -> None:
         """Promote a standby or awaiting-update workflow into live `RUNNING` execution."""
+        if self.shutting_down or self._run_settlement.is_latched:
+            return
         if self.standby or self.stop_reason:
             from forersi.workflow_runtimes.handoffs.quota_recovery import activate_due_quota_profile
 
@@ -1737,18 +1748,21 @@ class TaskPoolWorkflow(BaseWorkflow):
 
         if combined_cost_usd is not None:
             observed_cost = float(combined_cost_usd)
-        elif owner_dir != resolved_self:
-            observed_cost = resolve_effective_session_budget_and_usage(
+        else:
+            eff = resolve_effective_session_budget_and_usage(
                 resolved_self,
                 own_usage=own_usage if own_usage is not None else self.cached_usage_summary,
                 active_seconds=self.task.elapsed_seconds,
-            ).combined_usage.total.cost_usd
-        else:
-            summary = own_usage if own_usage is not None else self.cached_usage_summary
-            observed_cost = max(
-                self.task.used_cost_usd,
-                summary.total.cost_usd if summary is not None else 0.0,
             )
+            if eff.is_coupled or owner_dir != resolved_self:
+                observed_cost = eff.combined_usage.total.cost_usd
+            else:
+                summary = own_usage if own_usage is not None else self.cached_usage_summary
+                observed_cost = max(
+                    self.task.used_cost_usd,
+                    summary.total.cost_usd if summary is not None else 0.0,
+                    eff.combined_usage.total.cost_usd,
+                )
         if observed_cost < state.target_cost_usd:
             return False
 
@@ -1863,7 +1877,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             )
 
     async def _drain_workspace_reclamation(self) -> None:
-        """Archive `workspace.patch` and reclaim eligible retired/historical checkouts off the event loop."""
+        """Snapshot Git lineage refs and reclaim eligible retired/historical checkouts off the event loop."""
         while (
             self._workspace_reclaim_dirty
             and not self.shutting_down
@@ -1878,6 +1892,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     self.exploration_pool,
                     self.workspaces_directory,
                     protected_parent_ids=protected,
+                    protected_ids_provider=self.live_protected_workspace_ids,
                     shared_cache=self.shared_cache,
                 )
             )
@@ -1904,8 +1919,17 @@ class TaskPoolWorkflow(BaseWorkflow):
                 now_mono = time.monotonic()
                 if (now_mono - last_budget_check_mono) >= 2.0:
                     last_budget_check_mono = now_mono
-                    self._check_coupled_session_budget_limit()
-                    if self._check_operator_pause_after_cost():
+                    eff = await asyncio.to_thread(
+                        resolve_effective_session_budget_and_usage,
+                        self.session_directory,
+                        own_usage=self.cached_usage_summary,
+                        active_seconds=self.task.elapsed_seconds,
+                    )
+                    self._check_coupled_session_budget_limit(effective=eff)
+                    if await asyncio.to_thread(
+                        self._check_operator_pause_after_cost,
+                        combined_cost_usd=eff.combined_usage.total.cost_usd,
+                    ):
                         return
             if not self.shutting_down:
                 if self.is_resident_coordinator_enabled():
@@ -1983,6 +2007,8 @@ class TaskPoolWorkflow(BaseWorkflow):
                     )
                     if can_auto_run:
                         problem = await check_team_backends_ready(self)
+                        if self.shutting_down or self._run_settlement.is_latched:
+                            return
                         if problem is None:
                             await self.activate_from_coordinator()
                             return
@@ -2116,6 +2142,8 @@ class TaskPoolWorkflow(BaseWorkflow):
     def _check_coupled_session_budget_limit(
         self,
         own_usage: SessionUsageSummary | None = None,
+        *,
+        effective: Any | None = None,
     ) -> None:
         """Enforce the authoritative outer `TaskRevision` budget across coupled outer+inner RSI processes."""
         if (
@@ -2124,10 +2152,14 @@ class TaskPoolWorkflow(BaseWorkflow):
             or self.task.recorded_stop is not None
         ):
             return
-        eff = resolve_effective_session_budget_and_usage(
-            self.session_directory,
-            own_usage=own_usage if own_usage is not None else self.cached_usage_summary,
-            active_seconds=self.task.elapsed_seconds,
+        eff = (
+            effective
+            if effective is not None
+            else resolve_effective_session_budget_and_usage(
+                self.session_directory,
+                own_usage=own_usage if own_usage is not None else self.cached_usage_summary,
+                active_seconds=self.task.elapsed_seconds,
+            )
         )
         if not eff.is_coupled:
             return
@@ -2239,8 +2271,10 @@ class TaskPoolWorkflow(BaseWorkflow):
                 completed=False,
                 report_outcome=self.stop_reason,
             )
+            self.mark_session_stopping_mode("pause")
             self.task.close_submissions()
             self.stop_requested.set()
+            self.coordinator_wake_event.set()
             self.active_event.set()
             self.report_requested.set()
             self.after_operator_stop(finish_task=False)

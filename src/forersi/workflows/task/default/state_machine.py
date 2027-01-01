@@ -26,10 +26,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
-    SETTLED_EXPLORATION_STATUSES,
     ExplorationItem,
     resolve_top_level_root_map,
 )
@@ -49,7 +47,6 @@ __all__ = [
     "choose_exploration_lens",
     "collect_peer_slot_activities",
     "compute_desired_active_explorers",
-    "compute_smoothed_work_checkin_threshold",
     "summarize_lineage_concentration",
 ]
 
@@ -366,17 +363,11 @@ class ExplorerSlot:
     preferred_settings: Any = None
     preferred_profile: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None
     pending_check: PendingCheckSubmission | None = None
-    work_stretch_key: tuple[str, int] | None = None
-    work_stretch_started_at: float | None = None
-    work_checkin_sent_key: tuple[str, int] | None = None
     exploration_lens_item_id: str | None = None
     exploration_lens_key: str | None = None
 
     def clear_active_node_tracking(self) -> None:
-        """Reset transient per-node `WORK` check-in and lens tracking when a node clears."""
-        self.work_stretch_key = None
-        self.work_stretch_started_at = None
-        self.work_checkin_sent_key = None
+        """Reset transient per-node lens tracking when a node clears."""
         self.exploration_lens_item_id = None
         self.exploration_lens_key = None
 
@@ -611,47 +602,6 @@ def collect_peer_slot_activities(
             )
         )
     return activities
-
-
-def compute_smoothed_work_checkin_threshold(
-    items: Sequence[ExplorationItem],
-    *,
-    initial_seconds: float,
-    prior_decay_samples: int = 6,
-) -> tuple[float, float | None, int]:
-    """Smoothly transition the one-shot `WORK` self-check threshold from `initial_seconds` to the session average.
-
-    Returns `(threshold_seconds, empirical_average_seconds, sample_count)`. As settled non-baseline
-    nodes accumulate (`0 -> prior_decay_samples`), the weight on `initial_seconds` decays linearly
-    to `0`, leaving a pure trimmed empirical session average once `sample_count >= prior_decay_samples`.
-    """
-    prior = float(initial_seconds)
-    if prior <= 0.0:
-        return 0.0, None, 0
-    samples = sorted(
-        float(work_s)
-        for item in items
-        if item.exploration_id != BASELINE_ID
-        and item.status in SETTLED_EXPLORATION_STATUSES
-        and (work_s := item.active_work_seconds) is not None
-        and work_s >= 30.0
-    )
-    sample_count = len(samples)
-    if sample_count == 0:
-        return prior, None, 0
-    if sample_count >= 4:
-        trim = max(1, sample_count // 10)
-        core = samples[trim : sample_count - trim] or samples
-        empirical = sum(core) / len(core)
-    elif sample_count == 3:
-        empirical = samples[1]
-    else:
-        empirical = sum(samples) / sample_count
-    decay = max(1, int(prior_decay_samples))
-    prior_weight = max(0.0, (decay - sample_count) / float(decay))
-    smoothed = prior_weight * prior + (1.0 - prior_weight) * empirical
-    floor = min(300.0, prior)
-    return max(floor, smoothed), empirical, sample_count
 
 
 def choose_exploration_lens(

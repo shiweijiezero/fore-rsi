@@ -1045,13 +1045,12 @@ def find_outer_supervisor_directory(
         if sandbox_sibling_outputs.is_dir() and sandbox_sibling_outputs not in search_roots:
             search_roots.append(sandbox_sibling_outputs)
 
-    inner_name = inner_resolved.name
-    inner_resolved_str = str(inner_resolved)
     scanned = 0
     for root_dir in search_roots:
         with suppress(OSError):
             for candidate in sorted(root_dir.iterdir(), key=lambda entry: entry.name):
                 if scanned >= MAX_SIBLING_OUTER_SESSION_SCAN:
+                    _OUTER_SUPERVISOR_NEGATIVE_CACHE[inner_resolved] = now_mono
                     return None
                 if not candidate.is_dir() or candidate.resolve() == inner_resolved:
                     continue
@@ -1070,13 +1069,16 @@ def find_outer_supervisor_directory(
                     )
                 if not refs:
                     continue
+                candidate_resolved = candidate.resolve()
                 for ref in refs:
-                    if ref in (inner_name, inner_resolved_str) or Path(ref).name == inner_name:
-                        return candidate.resolve()
                     target_dir = _resolve_session_reference_directory(candidate.parent, ref)
-                    if target_dir is not None and target_dir == inner_resolved:
+                    if (
+                        target_dir is not None
+                        and target_dir == inner_resolved
+                        and is_owned_by_outer_session(inner_resolved, candidate_resolved)
+                    ):
                         _OUTER_SUPERVISOR_NEGATIVE_CACHE.pop(inner_resolved, None)
-                        return candidate.resolve()
+                        return candidate_resolved
     _OUTER_SUPERVISOR_NEGATIVE_CACHE[inner_resolved] = now_mono
     return None
 

@@ -91,7 +91,6 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 )
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workspaces.change_summary import (
-    collect_workspace_numstat_lines,
     resolve_clean_parent_git_commit,
 )
 from forersi.workflow_runtimes.workspaces.provisioning import (
@@ -352,6 +351,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if not self.should_stop_execution():
                 self.spawn_pool_worker_task(run_attached_watchdog_sidecar(self))
                 self.spawn_pool_worker_task(self.knowledge_live_sidecar.run())
+                self.spawn_pool_worker_task(self.checker_sidecar.run_spot_check_scheduler())
                 for extra_coro in self.extra_subflow_workers(workspace_id, revision):
                     self.spawn_pool_worker_task(extra_coro)
 
@@ -1152,15 +1152,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             best_src = entry.get("best_source")
             best_is_reference = False
             if best_val is None:
+                ref_v = entry.get("best_reference_value")
                 base_v = entry.get("baseline_value")
-                if base_v is not None:
-                    best_val = base_v
-                    best_src = entry.get("baseline_source") or f"#{BASELINE_ID}"
-                    best_is_reference = "(reference)" in str(best_src)
-                else:
-                    ref_v = entry.get("best_reference_value")
-                    if ref_v is None:
-                        continue
+                if ref_v is not None:
                     best_val = ref_v
                     raw_ref_src = entry.get("best_reference_source")
                     ref_id = (
@@ -1168,8 +1162,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         if raw_ref_src is not None
                         else BASELINE_ID
                     )
-                    best_src = f"#{ref_id} (reference only)"
+                    best_src = f"#{ref_id} (reference)"
                     best_is_reference = True
+                elif base_v is not None:
+                    best_val = base_v
+                    best_src = entry.get("baseline_source") or f"#{BASELINE_ID}"
+                    best_is_reference = "(reference)" in str(best_src)
+                else:
+                    continue
             best_item_id = (
                 str(best_src).strip().lstrip("#").split()[0]
                 if best_src is not None
@@ -1275,12 +1275,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     # ------------------------------------------------------------------
 
     def live_protected_workspace_ids(self) -> set[str]:
-        """Protect bound Explorer slots and queued evaluations."""
+        """Protect bound Explorer slots, active/queued Experimenter evaluations, and active Checker reviews."""
         protected = super().live_protected_workspace_ids()
         for slot in tuple(self.explorers.slots):
             if slot.active_item_id:
                 protected.add(slot.active_item_id)
-        protected.update(tuple(self.experiments.fifo_queue))
+        protected.update(self.experiments.active_claimed_workspace_ids())
+        checker_sidecar = getattr(self, "checker_sidecar", None)
+        if checker_sidecar is not None and hasattr(checker_sidecar, "active_review_node_ids"):
+            protected.update(checker_sidecar.active_review_node_ids())
         return protected
 
     def resolve_saved_member_agent_config(
@@ -1398,11 +1401,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             knowledge=prof[2] if prof is not None else (base_cfg.knowledge if base_cfg else ()),
         )
 
-    def save_checkpoint(self) -> None:
-        """Atomically persist `<session>/runtime/workflow/checkpoint.json`."""
+    def snapshot_checkpoint_for_save(self) -> TaskDefaultWorkflowCheckpoint | None:
+        """Capture `self.checkpoint` in memory from live pool/coordinator state on the event loop."""
         if self.standby or self.storage_abandoned:
-            return
-        self.task.flush_elapsed()
+            return None
         retired_records = self._collect_checkpoint_retired_records(self.checkpoint.retired_records)
         self.checkpoint = self.checkpoint.model_copy(
             update={
@@ -1431,7 +1433,26 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "coordinator_open_watchpoints": list(self.coordinator_open_watchpoints),
             }
         )
-        save_checkpoint(self.session_directory, self.checkpoint)
+        return self.checkpoint
+
+    def flush_checkpoint_snapshot(self, snapshot: TaskDefaultWorkflowCheckpoint) -> None:
+        """Persist `snapshot` and active elapsed time atomically to disk."""
+        if self.standby or self.storage_abandoned:
+            return
+        self.task.flush_elapsed()
+        save_checkpoint(self.session_directory, snapshot)
+
+    def save_checkpoint(self) -> None:
+        """Atomically persist `<session>/runtime/workflow/checkpoint.json`."""
+        snapshot = self.snapshot_checkpoint_for_save()
+        if snapshot is not None:
+            self.flush_checkpoint_snapshot(snapshot)
+
+    async def save_checkpoint_async(self) -> None:
+        """Capture `self.checkpoint` on the event loop and flush to disk off-loop."""
+        snapshot = self.snapshot_checkpoint_for_save()
+        if snapshot is not None:
+            await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
 
     def has_pending_closeout_request(self) -> bool:
         """Return `True` when a promoted candidate is awaiting `VERIFY_CLOSEOUT` sign-off."""
@@ -2005,11 +2026,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             with suppress(FileNotFoundError):
                 item = self.exploration_pool.get(slot.active_item_id)
                 item_dir = self.exploration_pool.item_directory(slot.active_item_id)
-                ws_block = ""
-                if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                    ws_lines = collect_workspace_numstat_lines(Path(item.code_workspace_path))
-                    if ws_lines:
-                        ws_block = "\n" + "\n".join(ws_lines)
                 patch_note = f" | safety_patch=`{archive_patch}`" if archive_patch else ""
                 facts.append(
                     VerifiedFact(
@@ -2017,7 +2033,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         fact=(
                             f"Preserved candidate `#{slot.active_item_id}` (`{item.name}`) in step "
                             f"`{slot.state}` (workspace=`{item.code_workspace_path}`{patch_note}). "
-                            f"Inspect existing edits before modifying or submitting.{ws_block}"
+                            "Inspect existing edits directly in the workspace before modifying or submitting."
                         ),
                     )
                 )
@@ -2041,7 +2057,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             # BEFORE removing from the experiment queue or signaling `item_events[active_eid]` so a
             # woken `AWAIT_EXPERIMENT` slot can never allocate and immediately retire `#N+1`.
             async with self.explorers._slot_lock(slot.slot_index):
-                if slot.state in (ExplorerStep.BLIND_CHECK, ExplorerStep.AWAIT_EXPERIMENT):
+                if slot.state in (ExplorerStep.BLIND_CHECK, ExplorerStep.AWAIT_EXPERIMENT) or (
+                    slot.agent is not None
+                    and slot.agent.step_next_state
+                    in (ExplorerStep.BLIND_CHECK, ExplorerStep.AWAIT_EXPERIMENT)
+                ):
                     return False
 
                 slot_short_name = (
@@ -2066,6 +2086,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 if active_eid:
                     with suppress(FileNotFoundError):
                         item = self.exploration_pool.get(active_eid)
+                        if item.status in (
+                            "queued_for_experiment",
+                            "experimenting",
+                            "pending_confirmation",
+                        ):
+                            return False
                         base_ws, base_commit = await asyncio.to_thread(
                             self._resolve_item_patch_base,
                             item,
@@ -2085,7 +2111,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                             else:
                                 reset_ws = item.code_workspace_path
 
-                if slot.state in (ExplorerStep.BLIND_CHECK, ExplorerStep.AWAIT_EXPERIMENT):
+                if slot.state in (ExplorerStep.BLIND_CHECK, ExplorerStep.AWAIT_EXPERIMENT) or (
+                    slot.agent is not None
+                    and slot.agent.step_next_state
+                    in (ExplorerStep.BLIND_CHECK, ExplorerStep.AWAIT_EXPERIMENT)
+                ):
                     return False
 
                 if effective_preserve:
@@ -2153,13 +2183,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         base_workspace_path=base_ws,
                         base_git_commit=base_commit,
                     )
-                    was_mid_turn = (
-                        live_agent.foreground_turn_lock.locked()
-                        or live_agent.agent_runtime.turn_active
-                    )
                     kicked = await live_agent.kick_and_respawn(directive)
                     if kicked or slot.agent is not None:
-                        if kicked and not was_mid_turn:
+                        if kicked and not live_agent.last_kick_armed_mid_turn:
                             self.explorers.apply_kick_transition(
                                 slot,
                                 preserve=effective_preserve,
@@ -2347,6 +2373,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         and live_agent.state in (AgentState.RUNNING, AgentState.QUEUED)
                     ):
                         slot.feedback = notice
+                        if live_agent.state == AgentState.QUEUED:
+                            slot.active_item_id = None
                         await self.deliver_agent_notice(
                             live_agent,
                             notice,
@@ -2519,11 +2547,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     "measurements or objective experiment results from `Experimenter`."
                 )
             if has_measurements and not any(
-                m.status != "failed" and m.value is not None for m in item.measurements
+                m.status == "valid" and m.value is not None for m in item.measurements
             ):
                 raise WorkflowValidationError(
                     f"Cannot promote `#{item.exploration_id}` to `mature` when recorded "
-                    "measurements contain only failed or empty values."
+                    "measurements contain no canonical `status=\"valid\"` values (diagnostic / "
+                    "`fast_screen` / scoped `reference` measurements can only settle as `reference`)."
                 )
             if has_results:
                 if all(
@@ -2538,6 +2567,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 for rec in item.experiment_results:
                     if not _is_diagnostic_or_early_stop_label(rec.label):
                         latest_by_canonical_label[rec.label] = rec
+                if not latest_by_canonical_label:
+                    raise WorkflowValidationError(
+                        f"Cannot promote `#{item.exploration_id}` to `mature` with only diagnostic "
+                        "/ `fast_screen` / early-stop experiment results; at least one canonical "
+                        "non-diagnostic passing evaluation is required (diagnostic-only results may "
+                        "settle as `reference`)."
+                    )
                 failed_canonical = [
                     label
                     for label, rec in latest_by_canonical_label.items()
