@@ -30,6 +30,7 @@ from forersi.agent_runtimes.authentication import resolve_env_home
 from forersi.agent_runtimes.base_runtime import (
     LOOPBACK_MCP_TIMEOUT_SECONDS,
     AgentRuntime,
+    DeliveryMode,
     MessageDeliveryMode,
     append_preempt_process_recovery_notice,
     resolve_ephemeral_subagent_auth,
@@ -208,7 +209,6 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.workflow_turn_active = False
         self.awaiting_turn_start = False
         self.awaiting_start_deadline: float | None = None
-        self.awaiting_background_tasks = False
         self.background_wait_deadline: float | None = None
         self.background_wait_started_wall = 0.0
         self.background_wait_started_mono = 0.0
@@ -221,7 +221,6 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.launched_directories: tuple[Path, ...] = self.accessible_directories()
         self.launched_skill_directories: tuple[Path, ...] = self.skill_directories
         self.has_mounted_skills = False
-        self.config_restart_pending = False
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job: WindowsProcessJob | None = None
         self.headless_in_flight_steps: set[str] = set()
@@ -229,7 +228,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_stop_error: str | None = None
         self.headless_awaiting_background = False
         self.headless_steer_preempted = False
-        self.kick_in_progress = False
+        self.abort_in_progress = False
         self.tui_preempt_cancelled = False
         self.active_process_started_wall: float = 0.0
         self._last_inflight_conv_sync_mono: float = 0.0
@@ -412,10 +411,12 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.agent_config.model,
             target=self.agent_config.auto_compact_tokens,
         )
-        adc_auth = os.environ.get("AGY_ADC_AUTH", "").strip()
+        from forersi.agent_runtimes.account_profiles import is_agy_adc_auth_enabled
+
+        adc_enabled = is_agy_adc_auth_enabled()
         profile_overrides = (
             {}
-            if adc_auth.lower() == "true"
+            if adc_enabled
             else harness_launch_environment_overrides(
                 "antigravity",
                 profile_id=self.resolve_member_oauth_profile_id(),
@@ -439,7 +440,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             **profile_overrides,
             **isolated_home_overrides,
             **self.member_session_key_overrides(),
-            "AGY_ADC_AUTH": adc_auth or None,
+            "AGY_ADC_AUTH": "true" if adc_enabled else None,
             "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
                 "AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens)
             ),
@@ -759,24 +760,13 @@ class AntigravityAgentRuntime(AgentRuntime):
         self._clear_active_id_state(self.conversation_files())
         return had_binding or purged_dir
 
-    async def preempt_and_steer(
+    async def _preempt_active_turn(
         self,
         message: str,
         *,
         sender: str = "workflow",
-        preempt_background_wait: bool = True,
-    ) -> bool:
+    ) -> None:
         """Preempt active `agy` foreground tools/subagents (headless or TUI) and inject `message`."""
-        if not message.strip():
-            raise ValueError("Antigravity preempt_and_steer requires a non-empty message.")
-        if not preempt_background_wait:
-            await self.send_message(
-                message,
-                mode="steer",
-                sender=sender,
-                preempt_background_wait=False,
-            )
-            return True
         async with self.preempt_lock:
             preempt_proc: asyncio.subprocess.Process | None = None
             preempt_job: WindowsProcessJob | None = None
@@ -830,7 +820,6 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.changed.notify_all()
             if preempt_proc is not None and preempt_proc.returncode is None:
                 await terminate_ephemeral_tree(preempt_proc, preempt_job)
-            return True
 
     async def abort_and_archive_turn(self) -> bool:
         """Kill any hung `agy` process tree out-of-band on turn timeout, archive `.id`, and reset pane/permits atomically."""
@@ -845,7 +834,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             current_id = self.native_session_id()
             finalized = False
             async with self.changed:
-                self.kick_in_progress = True
+                self.abort_in_progress = True
             try:
                 if (
                     self.headless_active
@@ -860,14 +849,14 @@ class AntigravityAgentRuntime(AgentRuntime):
                     with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
                         await self.stop_agent_runtime(fast=True)
                 archived = self.archive_active_id_file(current_id)
-                await self.finalize_kicked_pane_and_permits()
+                await self.finalize_aborted_pane_and_permits()
                 finalized = True
                 return archived
             finally:
                 if not finalized:
-                    await self.finalize_kicked_pane_and_permits()
+                    await self.finalize_aborted_pane_and_permits()
                 async with self.changed:
-                    self.kick_in_progress = False
+                    self.abort_in_progress = False
                     self.failure = (
                         "Antigravity workflow turn terminated by wall-clock turn timeout abort."
                         if had_in_flight_turn
@@ -912,20 +901,18 @@ class AntigravityAgentRuntime(AgentRuntime):
             or self.pending_input_count > 0
         )
 
-    async def send_message(
+    async def _deliver_message(
         self,
         message: str,
-        mode: MessageDeliveryMode = "queue",
+        delivery: DeliveryMode,
         *,
         sender: str = "workflow",
-        preempt_background_wait: bool = False,
     ) -> None:
-        """Enqueue `message` for `"queue"` (idle-only) or `"steer"` (mid-turn) native delivery."""
-        if mode not in ("queue", "steer") or not message.strip():
-            raise ValueError("Expected a nonempty queue or steer message.")
-        if mode == "steer" and preempt_background_wait:
-            await self.preempt_and_steer(message, sender=sender, preempt_background_wait=True)
+        """Enqueue `message` for idle queue / advisory steer, or preempt the active turn."""
+        if delivery is DeliveryMode.STEER_PREEMPT:
+            await self._preempt_active_turn(message, sender=sender)
             return
+        mode: MessageDeliveryMode = "queue" if delivery is DeliveryMode.QUEUE else "steer"
         if mode == "queue":
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
@@ -989,7 +976,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 if not self.headless_active:
                     sync_agy_status_from_disk(self)
                 async with self.changed:
-                    if self.kick_in_progress:
+                    if self.abort_in_progress:
                         await self.changed.wait()
                         continue
                     if self.failure is not None:

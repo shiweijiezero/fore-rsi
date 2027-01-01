@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Opt-in 5-state resident `Coordinator` event loop, cross-process event bus, and live register.
+"""Opt-in 4-state resident `Coordinator` event loop, cross-process event bus, and live register.
 
 Drives the single continuous operator-facing `Coordinator` conversation (`operator_chat_owned=True`)
 for workflows declaring `uses_resident_coordinator = True` (when `attached_parent is None`):
@@ -10,15 +10,14 @@ for workflows declaring `uses_resident_coordinator = True` (when `attached_paren
         --> RESIDENT_WATCH (0-token sleep on in-process `asyncio.Event` + cross-process `coordinator_events.jsonl`)
             +-- intent_notice ---------> mirror to Coordinator inbox & relay to active team (0 LLM tokens)
             +-- escalation_request ----> ARBITRATE_ESCALATION (`complete_escalation_arbitration`)
-            +-- checkpoint_review -----> REVIEW_CHECKPOINT (`complete_checkpoint_review`)
             +-- closeout_request ------> VERIFY_CLOSEOUT (`complete_closeout_verification`)
             +-- 60s operator-idle + post-compaction high-water --> lossless `Turn1Briefing` auto-rotation
 
 Courtesy yield invariant:
-    Before dispatching any background `ARBITRATE_ESCALATION`, `REVIEW_CHECKPOINT`, or
-    `VERIFY_CLOSEOUT` turn, checks optional `is_operator_turn_busy()` and terminal pane
-    `last_input_unix_ms` (yielding until `>= 25s` of operator input quietude) so background turns
-    never collide with live human typing in the Coordinator pane.
+    Before dispatching any background `ARBITRATE_ESCALATION` or `VERIFY_CLOSEOUT` turn, checks
+    optional `is_operator_turn_busy()` and terminal pane `last_input_unix_ms` (yielding until
+    `>= 25s` of operator input quietude) so background turns never collide with live human typing
+    in the Coordinator pane.
 """
 
 from __future__ import annotations
@@ -80,18 +79,16 @@ _MAX_CLOSEOUT_TURN_RETRIES = 3
 type CoordinatorEventKind = Literal[
     "intent_notice",
     "escalation_request",
-    "checkpoint_review",
     "closeout_request",
 ]
 
 
 class CoordinatorStep(StrEnum):
-    """5-state resident `Coordinator` lifecycle anchored on zero-token `RESIDENT_WATCH`."""
+    """4-state resident `Coordinator` lifecycle anchored on zero-token `RESIDENT_WATCH`."""
 
     PARSE_TASK = "parse_task"
     RESIDENT_WATCH = "resident_watch"
     ARBITRATE_ESCALATION = "arbitrate_escalation"
-    REVIEW_CHECKPOINT = "review_checkpoint"
     VERIFY_CLOSEOUT = "verify_closeout"
 
 
@@ -116,7 +113,7 @@ class CoordinatorEvent(BaseModel):
 def build_coordinator_state_graph(
     workflow_name: str = "workflow",
 ) -> StateGraph[CoordinatorStep]:
-    """Build the 5-state WF-net `StateGraph` for workflows opting into `uses_resident_coordinator`."""
+    """Build the 4-state WF-net `StateGraph` for workflows opting into `uses_resident_coordinator`."""
     prefix = workflow_name.strip() or "workflow"
     return StateGraph(
         f"{prefix}/coordinator",
@@ -137,7 +134,6 @@ def build_coordinator_state_graph(
                     {
                         CoordinatorStep.RESIDENT_WATCH,
                         CoordinatorStep.ARBITRATE_ESCALATION,
-                        CoordinatorStep.REVIEW_CHECKPOINT,
                         CoordinatorStep.VERIFY_CLOSEOUT,
                     }
                 ),
@@ -147,18 +143,6 @@ def build_coordinator_state_graph(
                 purpose="Arbitrate a genuine user-intent ambiguity or cross-layer escalation against primary evidence.",
                 template="coordinator/arbitrate_escalation.j2",
                 exit_tools=frozenset({"complete_escalation_arbitration"}),
-                allowed_next=frozenset(
-                    {
-                        CoordinatorStep.RESIDENT_WATCH,
-                        CoordinatorStep.VERIFY_CLOSEOUT,
-                    }
-                ),
-            ),
-            StepSpec(
-                state=CoordinatorStep.REVIEW_CHECKPOINT,
-                purpose="Audit stage foundation or frontier promotion alignment against original user intent and budget.",
-                template="coordinator/review_checkpoint.j2",
-                exit_tools=frozenset({"complete_checkpoint_review"}),
                 allowed_next=frozenset(
                     {
                         CoordinatorStep.RESIDENT_WATCH,
@@ -182,9 +166,6 @@ _COORDINATOR_STATE_GRAPH: StateGraph[CoordinatorStep] = build_coordinator_state_
 
 _ARBITRATE_ESCALATION_TOOLS = _COORDINATOR_STATE_GRAPH.get(
     CoordinatorStep.ARBITRATE_ESCALATION
-).expected_tool_calls()
-_REVIEW_CHECKPOINT_TOOLS = _COORDINATOR_STATE_GRAPH.get(
-    CoordinatorStep.REVIEW_CHECKPOINT
 ).expected_tool_calls()
 _VERIFY_CLOSEOUT_TOOLS = _COORDINATOR_STATE_GRAPH.get(
     CoordinatorStep.VERIFY_CLOSEOUT
@@ -722,7 +703,6 @@ async def run_resident_coordinator_loop(
         priority_kinds: tuple[CoordinatorEventKind, ...] = (
             "closeout_request",
             "escalation_request",
-            "checkpoint_review",
         )
         for priority_kind in priority_kinds:
             if any(ev.kind == priority_kind for ev in pending_events):
@@ -737,7 +717,7 @@ async def run_resident_coordinator_loop(
                 await asyncio.sleep(1.0)
                 continue
 
-            coalesce_batch = next_kind in ("checkpoint_review", "closeout_request")
+            coalesce_batch = next_kind == "closeout_request"
             batch = await asyncio.to_thread(
                 peek_coordinator_events,
                 workflow.session_directory,
@@ -766,11 +746,7 @@ async def run_resident_coordinator_loop(
             target_state = (
                 CoordinatorStep.VERIFY_CLOSEOUT
                 if next_kind == "closeout_request"
-                else (
-                    CoordinatorStep.ARBITRATE_ESCALATION
-                    if next_kind == "escalation_request"
-                    else CoordinatorStep.REVIEW_CHECKPOINT
-                )
+                else CoordinatorStep.ARBITRATE_ESCALATION
             )
             state = graph.validate_transition(
                 state,
@@ -945,17 +921,12 @@ async def _dispatch_coordinator_event_turn(
     step: CoordinatorStep,
     events: Sequence[CoordinatorEvent],
 ) -> None:
-    """Render and execute one resident `Coordinator` state-graph step (`ARBITRATE`, `CHECKPOINT`, `CLOSEOUT`)."""
+    """Render and execute one resident `Coordinator` state-graph step (`ARBITRATE`, `CLOSEOUT`)."""
     template_map: dict[CoordinatorStep, tuple[str, ExpectedToolCalls, str]] = {
         CoordinatorStep.ARBITRATE_ESCALATION: (
             "coordinator/arbitrate_escalation.j2",
             _ARBITRATE_ESCALATION_TOOLS,
             "Submit your arbitration decision via `complete_escalation_arbitration`.",
-        ),
-        CoordinatorStep.REVIEW_CHECKPOINT: (
-            "coordinator/review_checkpoint.j2",
-            _REVIEW_CHECKPOINT_TOOLS,
-            "Submit your stage checkpoint assessment via `complete_checkpoint_review`.",
         ),
         CoordinatorStep.VERIFY_CLOSEOUT: (
             "coordinator/verify_closeout.j2",
@@ -1039,7 +1010,7 @@ async def _maybe_auto_rotate_idle_coordinator(
     *,
     idle_since_monotonic: float = 0.0,
 ) -> None:
-    """Losslessly rotate `Coordinator` at the post-2-compaction 55% watermark during 60s operator idle."""
+    """Losslessly rotate `Coordinator` at the post-4-compaction 55% watermark (force 5) during 60s operator idle."""
     if _is_coordinator_dispatch_blocked(coordinator) or coordinator.agent_runtime.turn_active:
         return
     recent_activity_at = max(

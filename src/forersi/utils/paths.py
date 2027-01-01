@@ -5,6 +5,7 @@
 
 import errno
 import json
+import math
 import os
 import secrets
 import shutil
@@ -41,6 +42,7 @@ __all__ = [
     "unlink_link_or_junction",
     "unlock_file",
     "write_private_bytes",
+    "write_private_json",
     "write_private_text",
 ]
 
@@ -170,6 +172,34 @@ def write_private_text(
         if temporary_path is not None:
             with suppress(OSError):
                 temporary_path.unlink(missing_ok=True)
+
+
+def _sanitize_json_non_finite(value: object) -> object:
+    """Recursively replace non-finite `NaN`/`Inf` floats with `None` for strict RFC 8259 JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_json_non_finite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_non_finite(v) for v in value]
+    if isinstance(value, tuple):
+        return [_sanitize_json_non_finite(v) for v in value]
+    return value
+
+
+def write_private_json(
+    path: Path,
+    payload: object,
+    *,
+    indent: int | None = 2,
+    ensure_ascii: bool = False,
+    sanitize_non_finite: bool = True,
+    dir_mode: int = 0o700,
+) -> None:
+    """Atomically write strict RFC 8259 JSON (`allow_nan=False`) to `path`."""
+    safe_payload = _sanitize_json_non_finite(payload) if sanitize_non_finite else payload
+    text = json.dumps(safe_payload, indent=indent, ensure_ascii=ensure_ascii, allow_nan=False)
+    write_private_text(path, f"{text}\n", dir_mode=dir_mode)
 
 
 def write_private_bytes(
@@ -630,6 +660,33 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
                 except OSError as retry_exc:
                     current = retry_exc
                     continue
+            if (
+                os.name != "nt"
+                and isinstance(current, OSError)
+                and current.errno in (errno.EBUSY, errno.ENOTEMPTY)
+            ):
+                base_name = os.path.basename(failed_path)
+                is_nfs_silly_rename = base_name.startswith(".nfs")
+                if not is_nfs_silly_rename and os.path.isdir(failed_path):
+                    with suppress(OSError):
+                        entries = os.listdir(failed_path)
+                        is_nfs_silly_rename = bool(entries) and all(
+                            entry.startswith(".nfs") for entry in entries
+                        )
+                if is_nfs_silly_rename:
+                    delay = next(sharing_delays, None)
+                    if delay is not None:
+                        time.sleep(delay)
+                        try:
+                            func(failed_path)
+                            return
+                        except FileNotFoundError:
+                            return
+                        except OSError as retry_exc:
+                            current = retry_exc
+                            continue
+                    # Transient NFS silly-rename file held open by a peer process; tolerate cleanly.
+                    return
             break
         if ignore_errors:
             return

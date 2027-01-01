@@ -31,7 +31,6 @@ from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
-from forersi.utils.prompt_renderer import format_human_list
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
 from forersi.workflow_runtimes.coordinator_agent import (
     BaseCoordinatorAgent,
@@ -46,6 +45,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.exploration_pool.git_lineage import resolve_node_snapshot_ref
 from forersi.workflow_runtimes.handoffs.history import session_transcript_text_views_directory
+from forersi.workflow_runtimes.handoffs.prompt_filters import format_human_list
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
 from forersi.workflow_runtimes.knowledge.shared_docs import REFERENCE_LANDMARKS_FILENAME
 from forersi.workflow_runtimes.lead_checker_workflow import (
@@ -1182,7 +1182,11 @@ def _count_active_conversation_tool_calls(
     for name, _ in iter_transcript_tool_calls(transcript_paths):
         total += 1
         low = name.strip().lower()
-        if not low.startswith("mcp__") and "submit_publication_check" not in low and "submit_spot_check" not in low:
+        if (
+            not low.startswith("mcp__")
+            and "submit_publication_check" not in low
+            and "submit_spot_check" not in low
+        ):
             non_mcp += 1
     return total, non_mcp
 

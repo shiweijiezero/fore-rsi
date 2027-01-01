@@ -12,6 +12,7 @@ budget cap, or Checker-confirmed stop condition via `wait_for_stop()`.
 
 import asyncio
 import json
+import math
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -19,6 +20,7 @@ from subprocess import CalledProcessError
 from time import monotonic, time
 from typing import TYPE_CHECKING, Annotated, Any, Self
 
+from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PositiveInt
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
@@ -1241,11 +1243,25 @@ class Task:
             )
         elapsed_path = self.directory / TASK_ELAPSED_FILENAME
         if elapsed_path.is_file():
-            data = json.loads(elapsed_path.read_text(encoding="utf-8"))
-            elapsed = data.get("elapsed_seconds", 0.0)
-            if isinstance(elapsed, (int, float)) and elapsed > 0:
-                self.base_elapsed_seconds = float(elapsed)
-            self.active_windows = parse_active_clock_windows(data.get("active_windows"))
+            try:
+                data = json.loads(elapsed_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+                logger.warning(
+                    "Ignoring unreadable or corrupt elapsed clock file {}: {}",
+                    elapsed_path,
+                    error,
+                )
+            else:
+                if isinstance(data, Mapping):
+                    elapsed = data.get("elapsed_seconds", 0.0)
+                    if (
+                        isinstance(elapsed, (int, float))
+                        and not isinstance(elapsed, bool)
+                        and math.isfinite(float(elapsed))
+                        and float(elapsed) > 0
+                    ):
+                        self.base_elapsed_seconds = float(elapsed)
+                    self.active_windows = parse_active_clock_windows(data.get("active_windows"))
         if self.auto_start_clock and self.task_revisions and self.recorded_stop is None:
             self.open_clock_window()
 
@@ -1372,6 +1388,7 @@ async def check_team_backends_ready(
             ISOLATED_PROFILE_HARNESSES,
             classify_harness_model_quota_family,
             describe_session_auth,
+            is_non_oauth_session_auth,
             summarize_session_oauth_pool_health,
         )
         from forersi.workflow_runtimes.handoffs.roster import is_opus_model
@@ -1408,7 +1425,9 @@ async def check_team_backends_ready(
                 f"Antigravity is running in GEMINI_API_KEY mode, which does not serve third-party "
                 f"Claude model {model!r}. Assign a healthy Gemini model instead."
             )
-        if target_harness in ISOLATED_PROFILE_HARNESSES and auth_snap.mode != "api_key":
+        if target_harness in ISOLATED_PROFILE_HARNESSES and not is_non_oauth_session_auth(
+            target_harness, workflow.session_directory, default_model=model
+        ):
             entry_family = classify_harness_model_quota_family(entry_harness, entry_model)
             if target_harness != entry_harness or target_family != entry_family:
                 pool_health = summarize_session_oauth_pool_health(

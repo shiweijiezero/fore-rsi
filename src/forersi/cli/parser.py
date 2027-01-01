@@ -28,6 +28,8 @@ _NO_VALUE_FLAGS: frozenset[str] = frozenset(
         "--allow-risk",
         "--elastic-slots",
         "--no-elastic-slots",
+        "--drain-on-budget",
+        "--no-drain-on-budget",
     }
 )
 

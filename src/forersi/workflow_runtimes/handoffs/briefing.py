@@ -21,7 +21,12 @@ from typing import TYPE_CHECKING, Literal
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, field_validator
 
-from forersi.utils.paths import read_json_object, replace_path, write_private_text
+from forersi.utils.paths import (
+    exclusive_file_lock,
+    read_json_object,
+    replace_path,
+    write_private_text,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -49,10 +54,12 @@ def _humanize_rotation_reason(raw_reason: str) -> str:
     cleaned = raw_reason.strip()
     if not cleaned:
         return "scheduled context refresh"
+    if cleaned.startswith("explorer_reflect_fresh_brain"):
+        return "fresh reflection shift after repeated compactions"
     if cleaned.startswith("post_compaction_ceiling_exceeded"):
         return "context compaction ceiling reached"
     if cleaned.startswith("post_compaction_55pct_watermark"):
-        return "post-2-compaction 55% context watermark reached"
+        return "post-4-compaction 55% context watermark reached"
     if cleaned == "directional_reset":
         return "directional reset"
     if cleaned == "operator_confirmed_coordinator_rotation":
@@ -340,7 +347,7 @@ def observe_agent_prompt_tokens(
 
 
 def check_boundary_rotation_due(agent: BaseAgent) -> str | None:
-    """Return the trigger reason when `agent` reaches the 2-compaction 55% watermark."""
+    """Return the trigger reason when a non-Explorer stateful role reaches the 4-compaction 55% watermark (force 5)."""
     rt = agent.agent_runtime
     if (
         agent.role_name == "Checker"
@@ -414,13 +421,14 @@ async def retire_agent_onto_successor_seat(
         prior_short,
     )
     if pending_acct_switch:
+        resolved_model = agent.agent_runtime.model_selection()[0] or agent_cfg.model
         await asyncio.to_thread(
             bind_member_session_oauth_lease,
             agent_cfg.harness,
             workflow.session_directory,
             wg.workgroup_name,
             successor_name,
-            default_model=agent_cfg.model,
+            default_model=resolved_model,
         )
     if (
         not workflow.owns_workgroup_member_names_externally(wg.workgroup_name)
@@ -613,7 +621,7 @@ def append_rotation_record(
     briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
     briefings_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     ledger = briefings_dir / "rotations.jsonl"
-    prior = ledger.read_text(encoding="utf-8") if ledger.is_file() else ""
+    lock_path = briefings_dir / ".rotations.jsonl.lock"
     recorded_member = member.strip().strip("/")
     clean_target = (target_member or "").strip().strip("/")
     row: dict[str, object] = {
@@ -624,7 +632,11 @@ def append_rotation_record(
     }
     if clean_target and clean_target != recorded_member:
         row["target_member"] = clean_target
-    write_private_text(ledger, f"{prior}{json.dumps(row, ensure_ascii=False)}\n")
+    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+        prior = ledger.read_text(encoding="utf-8") if ledger.is_file() else ""
+        write_private_text(
+            ledger, f"{prior}{json.dumps(row, ensure_ascii=False, allow_nan=False)}\n"
+        )
 
 
 def write_pending_turn1_briefing(

@@ -93,7 +93,6 @@ STRUCTURED_SUBMISSION_TOOLS = frozenset(
         "submit_task",
         "rotate_coordinator_session",
         "complete_escalation_arbitration",
-        "complete_checkpoint_review",
         "complete_closeout_verification",
         "complete_study",
         "enter_study",

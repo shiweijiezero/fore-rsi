@@ -48,29 +48,29 @@ from .profile_store import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     SavedAccountProfile,
-    _current_default_profile_identity,
-    _is_promoted_profile_dir,
-    _pi_profile_model_tier,
-    _profile_credential_mtime_ns,
-    _quota_state_path,
-    _read_profile_exhausted_tuples,
-    _resolve_effective_profile_id,
-    _write_quota_state_payload,
     account_key,
     account_profile_lock_path,
     active_account_profile_id,
     adapt_pi_google_model_provider,
     configured_pi_providers,
+    current_default_profile_identity,
     default_harness_config_dir,
     harness_profiles_root,
     inspect_profile_directory,
     invalidate_stat_cached_json,
+    is_promoted_profile_dir,
     isolated_profiles_directory,
     list_account_profiles,
     normalize_member_base_seat,
+    pi_profile_model_tier,
+    profile_credential_mtime_ns,
+    quota_state_path,
+    read_profile_exhausted_tuples,
     read_stat_cached_json,
+    resolve_effective_profile_id,
     resolve_profile_config_dir,
     state_root_for_home,
+    write_quota_state_payload,
 )
 
 __all__ = [
@@ -426,7 +426,7 @@ def extract_quota_reset_hint(reason: str, *, now: float | None = None) -> str | 
 # -------------------------------------------------------------------------
 
 
-def _normalize_quota_model_key(model: str | None) -> str:
+def normalize_quota_model_key(model: str | None) -> str:
     return normalize_model_token(model)
 
 
@@ -462,11 +462,11 @@ def _readonly_profile_dir(
         return expanded, is_def
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return None, bool(is_default_profile)
-    effective = _resolve_effective_profile_id(normalized, profile_id, home)
+    effective = resolve_effective_profile_id(normalized, profile_id, home)
     if effective == SIGNED_OUT_PROFILE_ID:
         return None, False
     iso_dir = isolated_profiles_directory(normalized, home=home) / effective
-    if effective != "default" and _is_promoted_profile_dir(iso_dir):
+    if effective != "default" and is_promoted_profile_dir(iso_dir):
         return iso_dir, (False if is_default_profile is None else is_default_profile)
     return default_dir, (
         effective == "default" if is_default_profile is None else is_default_profile
@@ -483,7 +483,7 @@ def resolve_effective_harness_model(
     home: Path | None = None,
 ) -> str:
     normalized = normalize_budget_harness_key(harness_key)
-    cleaned = _normalize_quota_model_key(model)
+    cleaned = normalize_quota_model_key(model)
     config_dir, is_default = _readonly_profile_dir(
         normalized,
         profile_id=profile_id,
@@ -499,7 +499,7 @@ def resolve_effective_harness_model(
                 adapted := adapt_pi_google_model_provider(cleaned, config_dir=config_dir, home=home)
             )
         ):
-            return _normalize_quota_model_key(adapted)
+            return normalize_quota_model_key(adapted)
         return cleaned
     if canonical_harness_or_none(normalized) is None:
         return normalized
@@ -530,7 +530,7 @@ def resolve_effective_harness_model(
             settings=settings,
         )
         if "/" in raw_default and not raw_default.endswith("/*"):
-            return _normalize_quota_model_key(
+            return normalize_quota_model_key(
                 adapt_pi_google_model_provider(raw_default, config_dir=config_dir, home=home)
                 or raw_default
             )
@@ -564,8 +564,8 @@ def resolve_quota_exhaustion_key(
     if auth_expired or (bool(reason.strip()) and classify_profile_quota_or_auth_fault(reason)[1]):
         return _WILD_MODEL_KEY
     normalized = normalize_budget_harness_key(harness_key)
-    configured = _normalize_quota_model_key(model)
-    live = _normalize_quota_model_key(runtime_model) if runtime_model else ""
+    configured = normalize_quota_model_key(model)
+    live = normalize_quota_model_key(runtime_model) if runtime_model else ""
     if (
         configured == _WILD_MODEL_KEY
         and not reason.strip()
@@ -705,8 +705,8 @@ def _pool_key_matches(pool_key: str, model_key: str) -> bool:
 
 def models_match_quota_key(configured_model: str | None, recorded_key: str) -> bool:
     recorded, configured = (
-        _normalize_quota_model_key(recorded_key),
-        _normalize_quota_model_key(configured_model),
+        normalize_quota_model_key(recorded_key),
+        normalize_quota_model_key(configured_model),
     )
     if recorded == _WILD_MODEL_KEY or configured == recorded:
         return True
@@ -743,7 +743,7 @@ def harness_model_matches_quota_key(
 ) -> bool:
     normalized, recorded = (
         normalize_budget_harness_key(harness_key),
-        _normalize_quota_model_key(recorded_key),
+        normalize_quota_model_key(recorded_key),
     )
     if recorded == _WILD_MODEL_KEY:
         return True
@@ -913,7 +913,7 @@ def _load_locked_quota_ledger(
     bool,
 ]:
     """Read and prune both `profiles` and `burst_cooldowns` in `quota_state.json` under lock."""
-    raw = read_json_object(_quota_state_path(normalized, home=home))
+    raw = read_json_object(quota_state_path(normalized, home=home))
     if not isinstance(raw, Mapping):
         return {}, {}, False
     profiles_map = raw.get("profiles")
@@ -947,7 +947,7 @@ def _load_locked_quota_ledger(
                     entry.get("auth_expired") is True
                     and isinstance(rec_mtime, int)
                     and not isinstance(rec_mtime, bool)
-                    and _profile_credential_mtime_ns(normalized, profile_id, home=home) > rec_mtime
+                    and profile_credential_mtime_ns(normalized, profile_id, home=home) > rec_mtime
                 ):
                     mutated = True
                     continue
@@ -955,7 +955,7 @@ def _load_locked_quota_ledger(
                     recorded_id := str(entry.get("identity") or "").strip().lower()
                 ):
                     if live_default is None:
-                        live_default = _current_default_profile_identity(normalized, home=home)
+                        live_default = current_default_profile_identity(normalized, home=home)
                     if live_default and live_default != recorded_id:
                         mutated = True
                         continue
@@ -995,7 +995,7 @@ def _persist_quota_state(
     *,
     home: Path | None = None,
 ) -> None:
-    _write_quota_state_payload(
+    write_quota_state_payload(
         normalized,
         profiles_map=profiles_map,
         burst_cooldowns=burst_cooldowns,
@@ -1067,7 +1067,7 @@ def clear_profile_burst_cooldown(
     normalized = normalize_budget_harness_key(harness_key)
     clean_id = profile_id.strip() or "default"
     base_now = time.time() if now is None else now
-    if not _quota_state_path(normalized, home=home).is_file():
+    if not quota_state_path(normalized, home=home).is_file():
         return
     with exclusive_file_lock(
         account_profile_lock_path(normalized, "quota_state", scope="ledger", home=home)
@@ -1110,7 +1110,7 @@ def profile_burst_cooldown_until(
     normalized = normalize_budget_harness_key(harness_key)
     clean_id = profile_id.strip() or "default"
     base_now = time.time() if now is None else now
-    raw = read_stat_cached_json(_quota_state_path(normalized, home=home))
+    raw = read_stat_cached_json(quota_state_path(normalized, home=home))
     burst_raw = raw.get("burst_cooldowns") if isinstance(raw, Mapping) else None
     bucket = burst_raw.get(clean_id) if isinstance(burst_raw, Mapping) else None
     if not isinstance(bucket, Mapping):
@@ -1160,7 +1160,7 @@ def record_profile_quota_exhausted(
             identity.strip().lower()
             if identity is not None
             else (
-                _current_default_profile_identity(normalized, home=home)
+                current_default_profile_identity(normalized, home=home)
                 if clean_id == "default"
                 else ""
             )
@@ -1192,7 +1192,7 @@ def record_profile_quota_exhausted(
         }
         if auth_expired:
             entry["auth_expired"] = True
-            entry["cred_mtime_ns"] = _profile_credential_mtime_ns(normalized, clean_id, home=home)
+            entry["cred_mtime_ns"] = profile_credential_mtime_ns(normalized, clean_id, home=home)
         if recorded_id:
             entry["identity"] = recorded_id
         bucket[model_key] = entry
@@ -1203,7 +1203,7 @@ def record_profile_quota_exhausted(
                 normalized, model, model_key, profile_id=clean_id, home=home
             )
         ):
-            bucket[_normalize_quota_model_key(model)] = dict(entry)
+            bucket[normalize_quota_model_key(model)] = dict(entry)
         _persist_quota_state(normalized, state, burst_map, home=home)
     return valid_reset
 
@@ -1249,7 +1249,7 @@ def clear_profile_quota_exhaustion(
                         if other_id == "default"
                         else isolated_profiles_directory(normalized, home=home) / other_id
                     )
-                    if other_id != "default" and not _is_promoted_profile_dir(other_dir):
+                    if other_id != "default" and not is_promoted_profile_dir(other_dir):
                         continue
                     other_fp = inspect_profile_directory(
                         normalized,
@@ -1304,7 +1304,7 @@ def profile_exhausted_models(
     now: float | None = None,
     home: Path | None = None,
 ) -> tuple[tuple[str, float | None], ...]:
-    return _read_profile_exhausted_tuples(
+    return read_profile_exhausted_tuples(
         harness_key, profile_id, include_auth_expired=include_auth_expired, now=now, home=home
     )
 
@@ -1608,7 +1608,7 @@ def _overlay_recorded_exhaustion(
     home: Path | None = None,
     now: float,
 ) -> AccountQuota:
-    effective_id = _resolve_effective_profile_id(normalized, profile_id, home)
+    effective_id = resolve_effective_profile_id(normalized, profile_id, home)
     if not snapshot.readings or effective_id == SIGNED_OUT_PROFILE_ID:
         return snapshot
     exhausted = profile_exhausted_models(normalized, effective_id, now=now, home=home)
@@ -1927,7 +1927,7 @@ def evaluate_profile_runway_slack(
         is not None
     ):
         return None
-    if (pi_tier := _pi_profile_model_tier(profile, model) if normalized == "pi" else 0) is None:
+    if (pi_tier := pi_profile_model_tier(profile, model) if normalized == "pi" else 0) is None:
         return None
 
     raw_snap = _read_raw_cached_account_quota(
@@ -1990,7 +1990,7 @@ def evaluate_profile_runway_slack(
 def _reconcile_quota_state_from_readings(
     normalized: str, profile_id: str | None, quota: AccountQuota, *, home: Path | None = None
 ) -> None:
-    effective_id = _resolve_effective_profile_id(normalized, profile_id, home)
+    effective_id = resolve_effective_profile_id(normalized, profile_id, home)
     if not quota.readings or effective_id == SIGNED_OUT_PROFILE_ID:
         return
     target_ids = [effective_id]
@@ -2046,11 +2046,11 @@ _NON_OCCUPYING_MEMBER_STATES = frozenset(
 )
 
 
-def _active_occupancy_path(harness_key: str, *, home: Path | None = None) -> Path:
+def active_occupancy_path(harness_key: str, *, home: Path | None = None) -> Path:
     return harness_profiles_root(harness_key, home=home) / _ACTIVE_OCCUPANCY_FILENAME
 
 
-def _occupancy_entry_is_live(entry: Mapping[str, object], *, now: float) -> bool:
+def occupancy_entry_is_live(entry: Mapping[str, object], *, now: float) -> bool:
     """Validate occupancy against PID liveness, real `workflow.json` (`state`), and `agent_states.json`."""
     updated_at = _valid_epoch(entry.get("updated_at"), after=-1.0)
     if updated_at is None or now - updated_at > _OCCUPANCY_TTL_SECONDS:
@@ -2101,12 +2101,12 @@ def _occupancy_entry_is_live(entry: Mapping[str, object], *, now: float) -> bool
     return True
 
 
-def _read_live_occupancy_entries(
+def read_live_occupancy_entries(
     harness_key: str, *, home: Path | None = None, now: float | None = None
 ) -> dict[str, Mapping[str, object]]:
     normalized = normalize_budget_harness_key(harness_key)
     base_now = time.time() if now is None else now
-    raw = read_stat_cached_json(_active_occupancy_path(normalized, home=home))
+    raw = read_stat_cached_json(active_occupancy_path(normalized, home=home))
     entries = raw.get("entries") if isinstance(raw, Mapping) else None
     if not isinstance(entries, Mapping):
         return {}
@@ -2115,7 +2115,7 @@ def _read_live_occupancy_entries(
         for key, entry in entries.items()
         if isinstance(key, str)
         and isinstance(entry, Mapping)
-        and _occupancy_entry_is_live(entry, now=base_now)
+        and occupancy_entry_is_live(entry, now=base_now)
     }
 
 
@@ -2124,7 +2124,7 @@ def active_profile_weighted_loads(
 ) -> dict[str, float]:
     """Return `{profile_id: weighted_seat_load}` from live `active_occupancy.json` entries."""
     loads: dict[str, float] = {}
-    for entry in _read_live_occupancy_entries(harness_key, home=home).values():
+    for entry in read_live_occupancy_entries(harness_key, home=home).values():
         if not (profile_id := str(entry.get("profile_id") or "").strip()):
             continue
         raw_weight = entry.get("weight")

@@ -38,6 +38,7 @@ from forersi.agent_runtimes.authentication import (
 )
 from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
+    DeliveryMode,
     MessageDeliveryMode,
     append_preempt_process_recovery_notice,
     resolve_ephemeral_subagent_auth,
@@ -146,10 +147,10 @@ class PiAgentRuntime(AgentRuntime):
         self.headless_job = None
         self.preempt_restart_event: asyncio.Event | None = None
         self.ipc_generation: int = 0
-        self.kick_in_progress = False
-        self.kick_done_event = asyncio.Event()
-        self.kick_done_event.set()
-        self.kicked_in_flight = False
+        self.abort_in_progress = False
+        self.abort_done_event = asyncio.Event()
+        self.abort_done_event.set()
+        self.aborted_in_flight = False
         self.remote_compacting = False
         self.remote_idle = True
         self.remote_active_tools = 0
@@ -561,24 +562,14 @@ class PiAgentRuntime(AgentRuntime):
         record.unlink(missing_ok=True)
         return existed
 
-    async def preempt_and_steer(
+    async def _preempt_active_turn(
         self,
         message: str,
         *,
         sender: str = "workflow",
-        preempt_background_wait: bool = True,
-    ) -> bool:
+    ) -> None:
         """Abort Pi's active mid-turn stream/tool in place (or restart RPC on same `.jsonl`) and steer."""
-        if not message.strip():
-            raise ValueError("Pi preempt_and_steer requires a non-empty message.")
-        if not preempt_background_wait:
-            await self.send_message(
-                message,
-                mode="steer",
-                sender=sender,
-                preempt_background_wait=False,
-            )
-            return True
+        _ = sender
         async with self.preempt_lock:
             if self.closed or self.dormant or self.pending_settled_seq is None:
                 raise RuntimeError("Pi member has no active workflow turn to preempt.")
@@ -599,7 +590,7 @@ class PiAgentRuntime(AgentRuntime):
                                     if preempted is False
                                     else max(self.pending_settled_seq, after)
                                 )
-                        return True
+                        return
                 except (OSError, TimeoutError, httpx2.HTTPError):
                     if self.closed:
                         raise RuntimeError("Pi member closed during preemption.") from None
@@ -639,14 +630,13 @@ class PiAgentRuntime(AgentRuntime):
             finally:
                 self.preempt_restart_event = None
                 restart_gate.set()
-            return True
 
     async def abort_and_archive_turn(self) -> bool:
         """Kill any hung Pi process tree out-of-band on turn timeout and archive `session.jsonl`."""
         async with self.preempt_lock:
-            self.kick_in_progress = True
-            self.kick_done_event.clear()
-            self.kicked_in_flight = self.turn_in_progress or self.pending_settled_seq is not None
+            self.abort_in_progress = True
+            self.abort_done_event.clear()
+            self.aborted_in_flight = self.turn_in_progress or self.pending_settled_seq is not None
             self.pending_settled_seq = None
             try:
                 if self.headless_active or self.headless_process is not None:
@@ -659,10 +649,10 @@ class PiAgentRuntime(AgentRuntime):
                 return await self.archive_active_conversation()
             finally:
                 try:
-                    await self.finalize_kicked_pane_and_permits()
+                    await self.finalize_aborted_pane_and_permits()
                 finally:
-                    self.kick_in_progress = False
-                    self.kick_done_event.set()
+                    self.abort_in_progress = False
+                    self.abort_done_event.set()
 
     def on_session_credentials_updated(self) -> None:
         """Clear cached Pi compaction budget when dormant credentials change."""
@@ -816,28 +806,22 @@ class PiAgentRuntime(AgentRuntime):
                 raise last_error from error
             raise
 
-    async def send_message(
+    async def _deliver_message(
         self,
         message: str,
-        mode: MessageDeliveryMode = "queue",
+        delivery: DeliveryMode,
         *,
         sender: str = "workflow",
-        preempt_background_wait: bool = False,
     ) -> None:
-        """POST `message` (`"queue"` or `"steer"`) to `ipc.ts` and record its settlement sequence.
-
-        Called by `BaseAgent.send_message`. Re-verifies transcript identity via `bind_live_session`
-        under `self.message_lock` before dispatching so prompts never land on a switched session.
-        """
-        if mode not in {"queue", "steer"}:
-            raise ValueError(f"Unsupported Pi message delivery mode: {mode!r}")
-        if mode == "steer" and preempt_background_wait:
-            await self.preempt_and_steer(message, sender=sender, preempt_background_wait=True)
+        """POST `message` to `ipc.ts` or preempt the active Pi turn."""
+        if delivery is DeliveryMode.STEER_PREEMPT:
+            await self._preempt_active_turn(message, sender=sender)
             return
+        mode: MessageDeliveryMode = "queue" if delivery is DeliveryMode.QUEUE else "steer"
         if self.dormant and mode == "steer":
             raise RuntimeError("Pi member has no active workflow turn to steer.")
         if mode == "queue":
-            self.kicked_in_flight = False
+            self.aborted_in_flight = False
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         async with self.message_lock:
@@ -875,16 +859,16 @@ class PiAgentRuntime(AgentRuntime):
         upon accepting `/settled` (bounded by `readiness_timeout_seconds`) and streams the JSON
         body only when `agent_settled` fires, so long tool calls or benchmarks never time out.
         """
-        if self.kick_in_progress:
-            await self.kick_done_event.wait()
+        if self.abort_in_progress:
+            await self.abort_done_event.wait()
         if self.pending_settled_seq is None:
-            if self.kicked_in_flight:
-                self.kicked_in_flight = False
+            if self.aborted_in_flight:
+                self.aborted_in_flight = False
                 raise RuntimeError("Pi workflow turn terminated by wall-clock turn timeout abort.")
             raise RuntimeError("Submit a Pi message before waiting for settle.")
         while (after := self.pending_settled_seq) is not None:
-            if self.kick_in_progress:
-                await self.kick_done_event.wait()
+            if self.abort_in_progress:
+                await self.abort_done_event.wait()
                 continue
             restart_gate = self.preempt_restart_event
             if restart_gate is not None:
@@ -906,24 +890,24 @@ class PiAgentRuntime(AgentRuntime):
                     finally:
                         await response.aclose()
             except (OSError, httpx2.HTTPError) as error:
-                if self.kick_in_progress:
-                    await self.kick_done_event.wait()
+                if self.abort_in_progress:
+                    await self.abort_done_event.wait()
                 if self.preempt_restart_event is not None:
                     await self.preempt_restart_event.wait()
                     continue
                 if self.ipc_generation != gen:
                     continue
-                if self.kicked_in_flight:
-                    self.kicked_in_flight = False
+                if self.aborted_in_flight:
+                    self.aborted_in_flight = False
                     raise RuntimeError(
                         "Pi workflow turn terminated by wall-clock turn timeout abort."
                     ) from error
                 raise
-            if self.kick_in_progress:
-                await self.kick_done_event.wait()
+            if self.abort_in_progress:
+                await self.abort_done_event.wait()
             async with self.message_lock:
-                if self.kicked_in_flight:
-                    self.kicked_in_flight = False
+                if self.aborted_in_flight:
+                    self.aborted_in_flight = False
                     self.pending_settled_seq = None
                     raise RuntimeError(
                         "Pi workflow turn terminated by wall-clock turn timeout abort."

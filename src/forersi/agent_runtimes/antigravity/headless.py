@@ -156,9 +156,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     if runtime.steers:
                         if dispatched_mode == "queue":
                             steered_notes = "\n\n".join(
-                                entry["message"]
-                                for entry in runtime.steers
-                                if entry.get("message")
+                                entry["message"] for entry in runtime.steers if entry.get("message")
                             )
                             runtime.clear_steers()
                             if steered_notes:
@@ -169,14 +167,10 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                         elif len(runtime.steers) > 1:
                             first_sender = runtime.steers[0]["sender"]
                             merged_steer = "\n\n".join(
-                                entry["message"]
-                                for entry in runtime.steers
-                                if entry.get("message")
+                                entry["message"] for entry in runtime.steers if entry.get("message")
                             )
                             runtime.steers.clear()
-                            runtime.steers.append(
-                                {"sender": first_sender, "message": merged_steer}
-                            )
+                            runtime.steers.append({"sender": first_sender, "message": merged_steer})
                             prompt = merged_steer
                             stdin_payload = format_agy_stream_user_input(
                                 sanitize_composer_prompt(prompt)
@@ -590,9 +584,7 @@ async def _handle_headless_turn_result_stdin(
             )
         except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
             await asyncio.to_thread(runtime.sync_owned_conversations)
-            await asyncio.to_thread(
-                write_agy_auth_stamp, executable, status="ok", environment=env
-            )
+            await asyncio.to_thread(write_agy_auth_stamp, executable, status="ok", environment=env)
             async with runtime.changed:
                 runtime.pending_delivery = None
                 runtime.awaiting_turn_start = False

@@ -26,10 +26,10 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
+from forersi.agent_runtimes.account_profiles import inspect_paused_session_quota_state
 from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import UiLanguage, WorkflowConfig
 from forersi.ui.tui.work_progress import i18n as _i18n
-from forersi.ui.tui.work_progress.budget.accounts import inspect_paused_session_quota_state
 from forersi.ui.tui.work_progress.panels import detail_widgets as _dw
 from forersi.ui.tui.work_progress.session.subworkflows import (
     InnerSessionSummary,

@@ -15,6 +15,7 @@ from contextlib import suppress
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, cast
+from uuid import uuid4
 
 import psutil
 from loguru import logger
@@ -313,6 +314,21 @@ class WorkflowRunner:
         """
         process = psutil.Process()
         self.host_process = process
+        if (foreign := live_foreign_host_heartbeat(self.session_dir)) is not None:
+            raise RuntimeError(
+                f"Session {self.session_name!r} is already running on host {foreign[0]!r} "
+                f"(pid={foreign[1]}); stop it there before starting another host."
+            )
+        process_created_at: float | None = None
+        with suppress(OSError, psutil.Error):
+            process_created_at = process_create_time(process)
+        lease_token = uuid4().hex
+        write_host_heartbeat(
+            self.session_dir,
+            pid=process.pid,
+            process_created_at=process_created_at,
+            lease_token=lease_token,
+        )
         stop_request = self.record_path.with_name(f".stop-{process.pid}")
         with suppress(OSError):
             stop_request.unlink(missing_ok=True)
@@ -356,7 +372,11 @@ class WorkflowRunner:
                     if on_started is not None:
                         on_started()
                     outcome = await self.run_supervised_workflow(
-                        workspace_id, process, stop_request
+                        workspace_id,
+                        process,
+                        stop_request,
+                        lease_token=lease_token,
+                        process_created_at=process_created_at,
                     )
             else:
                 if on_started is not None:
@@ -810,6 +830,11 @@ class WorkflowRunner:
         if relocated:
             session["standby_live"] = False
             return session
+        if WorkflowRunner.has_valid_process_identity(
+            record.get("pid"), record.get("process_created_at")
+        ):
+            session["pid"] = record["pid"]
+            session["process_created_at"] = record["process_created_at"]
         standby_pid = record.get("standby_pid")
         standby_created_at = record.get("standby_created_at")
         standby_live = False
@@ -1440,9 +1465,12 @@ class WorkflowRunner:
             if best_effort:
                 return WorkflowState.STOPPED
             settled_state = WorkflowState.STOPPED if state == WorkflowState.RUNNING else state
-            with exclusive_file_lock(record_lock_path):
-                locked_record = read_json_object(record_path)
-                if locked_record is not None:
+
+            def _settle_relocated_record() -> None:
+                with exclusive_file_lock(record_lock_path):
+                    locked_record = read_json_object(record_path)
+                    if locked_record is None:
+                        return
                     record_mutated = False
                     if locked_record.get("session_name") != session_name:
                         locked_record["session_name"] = session_name
@@ -1462,7 +1490,12 @@ class WorkflowRunner:
                             locked_record.pop(field_name, None)
                             record_mutated = True
                     if record_mutated:
-                        write_private_text(record_path, json.dumps(locked_record, indent=2) + "\n")
+                        write_private_text(
+                            record_path,
+                            json.dumps(locked_record, indent=2, allow_nan=False) + "\n",
+                        )
+
+            await asyncio.to_thread(_settle_relocated_record)
             return settled_state
 
         standby_pid = record.get("standby_pid")
@@ -1556,7 +1589,8 @@ class WorkflowRunner:
                     )
 
             if best_effort:
-                try:
+
+                def _settle_best_effort_record() -> None:
                     with exclusive_file_lock(record_lock_path):
                         settled_record = read_json_object(record_path)
                         if settled_record is not None and (
@@ -1574,33 +1608,46 @@ class WorkflowRunner:
                             ):
                                 settled_record.pop(field_name, None)
                             write_private_text(
-                                record_path, json.dumps(settled_record, indent=2) + "\n"
+                                record_path,
+                                json.dumps(settled_record, indent=2, allow_nan=False) + "\n",
                             )
+
+                try:
+                    await asyncio.to_thread(_settle_best_effort_record)
                 except OSError as error:
                     logger.warning("Failed to persist stopped state to {}: {}", record_path, error)
                 return WorkflowState.STOPPED
 
-            with exclusive_file_lock(record_lock_path):
-                final_record = json.loads(record_path.read_text(encoding="utf-8"))
-                if not allow_relocated_record and final_record["session_name"] != session_name:
-                    raise RuntimeError(f"Workflow session {session_name!r} changed while stopping.")
-                final_state = WorkflowRunner.observe_workflow_state(
-                    WorkflowState(final_record["state"]),
-                    final_record.get("pid"),
-                    final_record.get("process_created_at"),
-                )
-                stale_standby = (
-                    "standby_pid" in final_record or "standby_created_at" in final_record
-                )
-                if final_state == WorkflowState.INTERRUPTED or stale_standby:
-                    if final_state == WorkflowState.INTERRUPTED:
-                        final_record["state"] = WorkflowState.STOPPED
-                        final_state = WorkflowState.STOPPED
-                        for field_name in ("pid", "process_created_at"):
+            def _finalize_stopped_record() -> tuple[WorkflowState, dict[str, object]]:
+                with exclusive_file_lock(record_lock_path):
+                    final_record = json.loads(record_path.read_text(encoding="utf-8"))
+                    if not allow_relocated_record and final_record["session_name"] != session_name:
+                        raise RuntimeError(
+                            f"Workflow session {session_name!r} changed while stopping."
+                        )
+                    final_state = WorkflowRunner.observe_workflow_state(
+                        WorkflowState(final_record["state"]),
+                        final_record.get("pid"),
+                        final_record.get("process_created_at"),
+                    )
+                    stale_standby = (
+                        "standby_pid" in final_record or "standby_created_at" in final_record
+                    )
+                    if final_state == WorkflowState.INTERRUPTED or stale_standby:
+                        if final_state == WorkflowState.INTERRUPTED:
+                            final_record["state"] = WorkflowState.STOPPED
+                            final_state = WorkflowState.STOPPED
+                            for field_name in ("pid", "process_created_at"):
+                                final_record.pop(field_name, None)
+                        for field_name in ("standby_pid", "standby_created_at"):
                             final_record.pop(field_name, None)
-                    for field_name in ("standby_pid", "standby_created_at"):
-                        final_record.pop(field_name, None)
-                    write_private_text(record_path, json.dumps(final_record, indent=2) + "\n")
+                        write_private_text(
+                            record_path,
+                            json.dumps(final_record, indent=2, allow_nan=False) + "\n",
+                        )
+                    return final_state, final_record
+
+            final_state, final_record = await asyncio.to_thread(_finalize_stopped_record)
         finally:
             for stop_marker in stop_markers:
                 with suppress(OSError):
@@ -1779,10 +1826,16 @@ class WorkflowRunner:
         *,
         output_dir: Path | None = None,
         preserve_mtime_when_not_running: bool = True,
+        require_state: WorkflowState | str | None = None,
     ) -> None:
         """Atomically update fields in `runtime/workflow.json` while preserving paused countdown `mtime`."""
         if not updates:
             return
+        required_state_val = (
+            require_state.value
+            if isinstance(require_state, WorkflowState)
+            else (str(require_state) if require_state is not None else None)
+        )
         candidates = [
             WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
         ]
@@ -1807,6 +1860,16 @@ class WorkflowRunner:
                     payload = json.loads(resolved_path.read_text(encoding="utf-8"))
                     if not isinstance(payload, dict):
                         continue
+                    if (
+                        required_state_val is not None
+                        and str(payload.get("state") or "") != required_state_val
+                    ):
+                        continue
+                    if (
+                        updates.get("stopping_mode") == "pause"
+                        and payload.get("stopping_mode") == "finish"
+                    ):
+                        continue
                     if all(payload.get(key) == value for key, value in updates.items()):
                         continue
                     preserve_mtime = preserve_mtime_when_not_running and (
@@ -1815,7 +1878,7 @@ class WorkflowRunner:
                     payload.update(updates)
                     write_private_text(
                         resolved_path,
-                        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
                     )
                     if preserve_mtime:
                         os.utime(
@@ -1830,6 +1893,9 @@ class WorkflowRunner:
         workspace_id: str,
         process: psutil.Process,
         stop_request: Path,
+        *,
+        lease_token: str | None = None,
+        process_created_at: float | None = None,
     ) -> WorkflowState:
         """Run `self.workflow.run` while monitoring cooperative stops, record ownership, and terminal liveness."""
         terminal_socket = terminal_socket_path(self.workflow.terminal_session_name)
@@ -1842,13 +1908,14 @@ class WorkflowRunner:
                 f"Session {self.session_name!r} is already running on host {foreign[0]!r} "
                 f"(pid={foreign[1]}); stop it there before starting another host."
             )
-        process_created_at: float | None = None
-        with suppress(OSError, psutil.Error):
-            process_created_at = process.create_time()
+        if process_created_at is None:
+            with suppress(OSError, psutil.Error):
+                process_created_at = process_create_time(process)
         write_host_heartbeat(
             session_directory,
             pid=host_pid,
             process_created_at=process_created_at,
+            lease_token=lease_token,
         )
         workflow = asyncio.create_task(self.workflow.run(workspace_id))
         workflow_cancel_sent = False
@@ -1886,6 +1953,7 @@ class WorkflowRunner:
                         session_directory,
                         pid=host_pid,
                         process_created_at=process_created_at,
+                        lease_token=lease_token,
                     )
                 if now < ownership_deadline:
                     continue
@@ -1943,7 +2011,7 @@ class WorkflowRunner:
                         self.workflow.mark_host_cancelled()
                     cancel_workflow_once()
             self.workflow._expected_terminal_socket = None
-            clear_host_heartbeat(session_directory, pid=host_pid)
+            clear_host_heartbeat(session_directory, pid=host_pid, lease_token=lease_token)
 
         workflow_error = None if workflow.cancelled() else workflow.exception()
         if workflow_error is not None:

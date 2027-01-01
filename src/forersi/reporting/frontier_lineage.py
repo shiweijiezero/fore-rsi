@@ -643,7 +643,11 @@ def format_mature_brief_metrics(
         ref_parts: list[str] = []
         for m in item.measurements:
             if m.status == "reference" and m.value is not None:
-                axis = f"{m.condition}/{m.metric}" if (m.condition and m.metric) else (m.metric or m.condition)
+                axis = (
+                    f"{m.condition}/{m.metric}"
+                    if (m.condition and m.metric)
+                    else (m.metric or m.condition)
+                )
                 unit_s = f" {m.unit}" if m.unit else ""
                 ref_parts.append(f"{axis}={format_landmark_number(m.value)}{unit_s} (reference)")
                 if len(ref_parts) >= 3:

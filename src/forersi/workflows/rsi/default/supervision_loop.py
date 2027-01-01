@@ -32,7 +32,7 @@ from forersi.sessions.manager import (
     unbind_session_storage,
 )
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, remove_directory_tree, write_private_text
-from forersi.utils.prompt_renderer import format_human_metrics_summary, merge_prompts
+from forersi.utils.prompt_renderer import merge_prompts
 from forersi.utils.terminal import run_terminal
 from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
 from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
@@ -44,6 +44,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
+from forersi.workflow_runtimes.handoffs.prompt_filters import format_human_metrics_summary
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentQuotaExhaustedError,
     is_closed_runtime_turn_race,
@@ -61,6 +62,7 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     build_checker_header,
     build_status_header,
+    collect_session_telemetry_metrics,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
@@ -154,11 +156,15 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         or workflow.checkpoint.pending_feedback
         or workflow.checkpoint.pending_closeout_due
     )
+    resumed_inner_elapsed = await asyncio.to_thread(
+        _read_inner_elapsed_seconds, _resolve_active_inner_dir(workflow)
+    )
     resumed_mid_sleep = (
         not workflow.exploration_pool.is_empty()
         and workflow.checkpoint.current_stage == RsiStep.SLEEP_MONITOR_INNER.value
         and workflow.checkpoint.sleep_started_elapsed_seconds is not None
-        and compute_remaining_sleep_seconds(workflow) > 0.5
+        and compute_remaining_sleep_seconds(workflow, inner_elapsed_seconds=resumed_inner_elapsed)
+        > 0.5
         and no_pending_interrupts
     )
     if bootstrap_mode == "sleep":
@@ -236,6 +242,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             continue
 
         supervisor = await workflow.ensure_lead_member(workspace_id)
+        if await workflow.rotate_lead_if_needed(supervisor):
+            supervisor = await workflow.ensure_lead_member(workspace_id)
         supervisor.refresh_system_prompt()
         inner_dir = _resolve_active_inner_dir(workflow)
         base_dir = workflow.baseline_workspace_path()
@@ -598,12 +606,48 @@ async def _apply_decision(
     reject_msg = f"Blind Checker rejected #{cid or '0'}: {verdict.reason}"
     if rb_note:
         reject_msg = f"{reject_msg}\n{rb_note}"
+    prior_fb_path = _prior_checker_feedback_path(workflow, cid)
+    await asyncio.to_thread(
+        _append_prior_checker_feedback,
+        prior_fb_path,
+        round_number=workflow.checkpoint.supervisor_review_number,
+        rejection_kind=verdict.rejection_kind or "local_defect",
+        reason=verdict.reason,
+    )
     return (
         False,
         _enter_stage(workflow, RsiStep.BLIND_CHECK, RsiStep.SUPERVISE),
         reject_msg,
         ["checker_rework_requested"],
     )
+
+
+def _prior_checker_feedback_path(workflow: RsiDefaultWorkflow, candidate_id: str | None) -> Path:
+    slug = f"candidate_{candidate_id}" if candidate_id else "finish_signoff"
+    return (
+        workflow.workflow_runtime_directory / "checker_claims" / f"prior_feedback_{slug}.md"
+    ).resolve()
+
+
+def _append_prior_checker_feedback(
+    path: Path,
+    *,
+    round_number: int,
+    rejection_kind: str,
+    reason: str,
+) -> None:
+    existing = ""
+    if path.is_file():
+        with suppress(OSError):
+            existing = path.read_text(encoding="utf-8")
+    header = (
+        "# Prior Blind Checker Rejection Feedback\n\n"
+        "Inspect firsthand candidate code, `v0` baseline, and raw inner session evidence "
+        "BEFORE opening this file.\n"
+    )
+    entry = f"\n## Review Round {round_number} Rejected (`{rejection_kind}`)\n\n{reason.strip()}\n"
+    content = (existing.rstrip() + "\n" + entry) if existing.strip() else (header + entry)
+    write_private_text(path, content, dir_mode=AGENT_ACCESSIBLE_DIR_MODE)
 
 
 async def _run_blind_checker(
@@ -666,6 +710,9 @@ async def _run_blind_checker(
             dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
         )
 
+    prior_fb_candidate = _prior_checker_feedback_path(workflow, cid)
+    prior_checker_feedback_path = prior_fb_candidate if prior_fb_candidate.is_file() else None
+
     async def invoke(checker: CheckerAgent) -> WorkflowCheckDecision:
         checker.clear_pending_inbox()
         await checker.reset_conversation()
@@ -690,6 +737,7 @@ async def _run_blind_checker(
                     "active_inner_session": workflow.checkpoint.active_inner_session,
                     "output_directory": workflow.session_directory.parent.resolve(),
                     "author_claim_path": author_claim_path,
+                    "prior_checker_feedback_path": prior_checker_feedback_path,
                     "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
                     "tool": WorkflowCheckDecision.tool_name,
                 },
@@ -730,8 +778,47 @@ def _default_outer_sleep_seconds(workflow: RsiDefaultWorkflow) -> float:
     )
 
 
-def compute_remaining_sleep_seconds(workflow: RsiDefaultWorkflow) -> float:
-    """Compute remaining sleep horizon preserving elapsed active time across pauses (#70)."""
+def _read_inner_elapsed_seconds(inner_dir: Path | None) -> float | None:
+    """Read the managed inner session's active `elapsed_seconds` clock (excluding inner quota pauses)."""
+    if inner_dir is None or not inner_dir.is_dir():
+        return None
+    with suppress(OSError, ValueError, RuntimeError):
+        raw = collect_session_telemetry_metrics(inner_dir).get("elapsed_seconds")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return max(0.0, float(raw))
+    return None
+
+
+def compute_remaining_sleep_seconds(
+    workflow: RsiDefaultWorkflow,
+    *,
+    inner_elapsed_seconds: float | None = None,
+) -> float:
+    """Compute remaining sleep horizon preserving elapsed active time across pauses (#70).
+
+    When an active `FirstLapHypothesis` is being verified on a managed inner session, its
+    `verification_horizon_sec` is measured against the inner session's `elapsed_seconds` clock so
+    inner quota pauses do not prematurely expire the hypothesis window.
+    """
+    hyp = workflow.checkpoint.first_lap_hypothesis
+    if hyp is not None and inner_elapsed_seconds is not None:
+        inner_since_switch = max(0.0, float(inner_elapsed_seconds) - float(hyp.switched_at_elapsed))
+        hyp_remaining = max(0.0, float(hyp.verification_horizon_sec) - inner_since_switch)
+        raw_configured = workflow.checkpoint.next_check_after_seconds
+        if raw_configured is None or int(raw_configured) >= int(hyp.verification_horizon_sec):
+            return hyp_remaining
+        if (started := workflow.checkpoint.sleep_started_elapsed_seconds) is None:
+            workflow.checkpoint.sleep_started_elapsed_seconds = round(
+                workflow.task.elapsed_seconds, 3
+            )
+            workflow.save_checkpoint()
+            return min(float(max(60, int(raw_configured))), hyp_remaining)
+        outer_rem = max(
+            0.0,
+            float(max(60, int(raw_configured)))
+            - max(0.0, workflow.task.elapsed_seconds - float(started)),
+        )
+        return min(outer_rem, hyp_remaining)
     raw_configured = workflow.checkpoint.next_check_after_seconds
     configured = (
         float(max(60, int(raw_configured)))
@@ -858,6 +945,14 @@ async def _sleep_until_macro_wakeup(
             elif (
                 not was_running
                 and inner_dir is not None
+                and snap.state == WorkflowState.COMPLETED.value
+            ):
+                alert_key = (str(inner_dir), snap.state)
+                if alert_key != last_pre_paused_alert:
+                    return ["inner_session_completed"], None, alert_key
+            elif (
+                not was_running
+                and inner_dir is not None
                 and snap.state
                 in (
                     WorkflowState.STOPPED.value,
@@ -877,7 +972,20 @@ async def _sleep_until_macro_wakeup(
             await asyncio.to_thread(_settled_non_baseline_count, inner_dir) - pre_settled
         ) >= wave_target:
             return [f"inner_wave_settled(+{wave_target})"], None, last_pre_paused_alert
-        if (remaining := compute_remaining_sleep_seconds(workflow)) <= 0.5:
+        inner_elapsed = await asyncio.to_thread(_read_inner_elapsed_seconds, inner_dir)
+        active_hyp = workflow.checkpoint.first_lap_hypothesis
+        if (
+            active_hyp is not None
+            and inner_elapsed is not None
+            and (inner_elapsed - float(active_hyp.switched_at_elapsed))
+            >= float(active_hyp.verification_horizon_sec)
+        ):
+            return ["first_lap_hypothesis_horizon_reached"], None, last_pre_paused_alert
+        if (
+            remaining := compute_remaining_sleep_seconds(
+                workflow, inner_elapsed_seconds=inner_elapsed
+            )
+        ) <= 0.5:
             return ["scheduled_check_window"], None, last_pre_paused_alert
         with suppress(TimeoutError):
             await asyncio.wait_for(

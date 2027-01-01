@@ -1297,13 +1297,14 @@ def validate_knowledge_tree(
                 validated_assets = _validate_entry_assets_directory(assets_dir)
                 if effective_visibility == "public":
                     for asset_path in validated_assets:
-                        if asset_path.relative_to(resolved_root).as_posix() not in manifest_overlays:
+                        if (
+                            asset_path.relative_to(resolved_root).as_posix()
+                            not in manifest_overlays
+                        ):
                             _validate_public_companion_file_no_leaks(asset_path)
                 card_prefix = f"{rel_dir}/{slug}/"
                 card_overlay_rels = frozenset(
-                    ov[len(card_prefix) :]
-                    for ov in manifest_overlays
-                    if ov.startswith(card_prefix)
+                    ov[len(card_prefix) :] for ov in manifest_overlays if ov.startswith(card_prefix)
                 )
                 indexed_meta = dir_cards.get(card_path.parent, {}).get(card_path.name)
                 raw_summary = indexed_meta[1] if indexed_meta is not None else ""

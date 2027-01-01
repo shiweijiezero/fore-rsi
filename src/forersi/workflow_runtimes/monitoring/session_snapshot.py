@@ -849,7 +849,7 @@ def format_session_snapshot(
     if spot_checks_dir.is_dir():
         lines.append(f"Checker spot-check history directory: `{spot_checks_dir}`")
     if snapshot.session_knowledge_dir is not None:
-        lines.append(f"Session knowledge directory: `{snapshot.session_knowledge_dir}`")
+        lines.append(f"Session knowledge dir: `{snapshot.session_knowledge_dir}`")
 
     live_members = [m for m in snapshot.members if m.state not in ("retired", "failed")]
     if live_members:
@@ -906,7 +906,9 @@ def format_session_snapshot(
 
     focus_set = {cid.strip().lstrip("#") for cid in focus_node_ids if cid.strip()}
     if focus_set or verification_workspaces:
-        target_ids = focus_set | set(verification_workspaces.keys() if verification_workspaces else ())
+        target_ids = focus_set | set(
+            verification_workspaces.keys() if verification_workspaces else ()
+        )
         focus_nodes = [n for n in snapshot.nodes if n.exploration_id in target_ids]
         if focus_nodes:
             lines.append("Focus nodes (inspect firsthand files directly):")

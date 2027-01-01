@@ -6,6 +6,10 @@
 from pkgutil import resolve_name
 from typing import TYPE_CHECKING
 
+from forersi.workflow_runtimes.handoffs.prompt_filters import register_workflow_prompt_extensions
+
+register_workflow_prompt_extensions()
+
 if TYPE_CHECKING:
     from forersi.agent_runtimes.usage.summary import (
         MemberUsage,

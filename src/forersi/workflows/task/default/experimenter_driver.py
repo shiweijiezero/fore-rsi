@@ -1109,7 +1109,89 @@ class ExperimenterDriver:
             self._queue_epoch += 1
         self._signal_item_event(eid)
         self.workflow.save_checkpoint()
+        if self.workflow.authorized_experimenter_slots() == 0:
+            self.drain_queue_when_zero_experimenter_quota()
+            return
         self.notify_queue()
+
+    def drain_queue_when_zero_experimenter_quota(self) -> list[str]:
+        """Auto-return queued/in-flight candidates when Experimenter quota drops to 0 so Explorers never deadlock."""
+        if self.workflow.authorized_experimenter_slots() > 0:
+            return []
+        reason = (
+            "Experimenter quota reduced to 0; run or verify this candidate locally in WORK "
+            "or wait until Experimenter capacity is restored."
+        )
+        returned_summary = f"Returned: {reason}"[:240]
+        items_by_id = {
+            item.exploration_id: item
+            for item in self.workflow.exploration_pool.list()
+            if item.exploration_id
+        }
+        with self._state_lock:
+            target_ids = list(
+                dict.fromkeys(
+                    [
+                        *self.fifo_queue,
+                        *(
+                            eid
+                            for eid, item in items_by_id.items()
+                            if item.status in _ACTIVE_EVAL_STATUSES
+                        ),
+                    ]
+                )
+            )
+            cleared_any = bool(target_ids or self._checkin_timers)
+            for slot in self._slots.values():
+                if (
+                    slot.claimed_ids
+                    or slot.turn_claimed_ids
+                    or slot.keep_queued_ids
+                    or slot.keep_queued_unscheduled
+                    or slot.explicit_checkin_ids
+                ):
+                    cleared_any = True
+                slot.claimed_ids.clear()
+                slot.turn_claimed_ids.clear()
+                slot.keep_queued_ids.clear()
+                slot.keep_queued_unscheduled.clear()
+                slot.explicit_checkin_ids = None
+            self._checkin_timers.clear()
+            self.workflow.checkpoint.experimenter_checkins.clear()
+            for eid in target_ids:
+                with suppress(ValueError):
+                    self.fifo_queue.remove(eid)
+                self.queued_modes.pop(eid, None)
+                self._queued_run_dirs.pop(eid, None)
+                self._experiment_started_at_elapsed.pop(eid, None)
+                self._returned_reasons[eid] = reason
+            if cleared_any:
+                self._queue_epoch += 1
+
+        drained: list[str] = []
+        for eid in target_ids:
+            item = items_by_id.get(eid)
+            if item is not None and item.status in _ACTIVE_EVAL_STATUSES:
+                restore_status = "exploring" if item.direction_committed else "selecting"
+                preserved_result = (
+                    "\n\n".join(format_explorer_result_block(r) for r in item.experiment_results)
+                    if item.experiment_results
+                    else None
+                )
+                self.workflow.exploration_pool.update(
+                    eid,
+                    status=restore_status,
+                    experiment_result=preserved_result,
+                    experiment_summary=returned_summary,
+                )
+                drained.append(eid)
+            self._signal_item_event(eid)
+        if cleared_any or drained:
+            self.workflow.request_report_refresh()
+            self.workflow.save_checkpoint()
+            self.notify_queue()
+            self.workflow.explorers.wake_all()
+        return drained
 
     def remove_from_queue(self, exploration_id: str) -> None:
         """Remove `exploration_id` from the pending queue, clear claims, and wake waiting workers."""
@@ -1520,9 +1602,7 @@ class ExperimenterDriver:
             )
             anchor_parts: list[str] = []
             for pid in dict.fromkeys(
-                [*(item.parent_exploration_ids or ()), BASELINE_ID]
-                if eid != BASELINE_ID
-                else []
+                [*(item.parent_exploration_ids or ()), BASELINE_ID] if eid != BASELINE_ID else []
             ):
                 p_item = by_id.get(pid)
                 if p_item is None:
@@ -2564,6 +2644,8 @@ class ExperimenterDriver:
                         self.workflow.request_report_refresh()
                     self.workflow.save_checkpoint()
                     self.notify_queue()
+                if desired == 0:
+                    await asyncio.to_thread(self.drain_queue_when_zero_experimenter_quota)
                 if agent is not None and self.workflow.agent_scheduler.is_agent_over_quota(agent):
                     async with slot.lock:
                         if await self._retire_worker_if_over_quota(
@@ -3018,6 +3100,8 @@ class ExperimenterDriver:
                     retired_any = True
         if self._trim_unspawned_over_quota_saved_names(desired):
             retired_any = True
+        if desired == 0:
+            await asyncio.to_thread(self.drain_queue_when_zero_experimenter_quota)
         if retired_any:
             self.workflow.save_checkpoint()
             self.workflow.publish_agent_states()
@@ -3315,10 +3399,17 @@ class ExperimenterDriver:
         worker_index: int,
         agent: ExperimenterAgent,
     ) -> ExperimenterAgent | None:
+        """Rotate `Experimenter` ONLY at clean idle batch boundaries (zero claimed items)."""
+        worker_slot = self._slot(worker_index)
+        with self._state_lock:
+            if worker_slot.claimed_ids or worker_slot.turn_claimed_ids:
+                return agent
         if (reason := check_boundary_rotation_due(agent)) is None:
             return agent
-        worker_slot = self._slot(worker_index)
         async with worker_slot.lock:
+            with self._state_lock:
+                if worker_slot.claimed_ids or worker_slot.turn_claimed_ids:
+                    return agent
             if agent.state.is_terminal:
                 return None
             cfg = agent.agent_runtime.agent_config

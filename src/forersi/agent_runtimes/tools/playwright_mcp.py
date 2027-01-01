@@ -229,6 +229,7 @@ class SharedPlaywrightMcpServer:
             max_launch_attempts = 3
             last_exit_code: int | None = None
             last_stderr_snippet = ""
+
             async def _drain_stderr(stream: asyncio.StreamReader, buf: bytearray) -> None:
                 with suppress(OSError, asyncio.CancelledError):
                     while chunk := await stream.read(4096):

@@ -1055,9 +1055,7 @@ async def _apply_watchdog_decision(
                     "max_concurrent_direction_selections": new_dir_cap,
                 },
             )
-            report_lines.append(
-                f"- Queued inner `max_concurrent_direction_selections={cap_desc}`."
-            )
+            report_lines.append(f"- Queued inner `max_concurrent_direction_selections={cap_desc}`.")
             interventions.append(
                 WatchdogInterventionRecord(
                     review_number=review_number,
@@ -1071,9 +1069,7 @@ async def _apply_watchdog_decision(
             cadence_hook = getattr(parent, "apply_watchdog_exploration_policy", None)
             if callable(cadence_hook):
                 cadence_hook(max_concurrent_direction_selections=new_dir_cap)
-                report_lines.append(
-                    f"- Updated `max_concurrent_direction_selections={cap_desc}`."
-                )
+                report_lines.append(f"- Updated `max_concurrent_direction_selections={cap_desc}`.")
                 interventions.append(
                     WatchdogInterventionRecord(
                         review_number=review_number,
@@ -1187,7 +1183,9 @@ async def _deliver_watchdog_message_on_workflow(
             return True
 
     checker_sidecar = getattr(parent, "checker_sidecar", None)
-    checker_wf = getattr(checker_sidecar, "subworkflow", None) if checker_sidecar is not None else None
+    checker_wf = (
+        getattr(checker_sidecar, "subworkflow", None) if checker_sidecar is not None else None
+    )
     if wg_prefix == "checkers" or short.startswith("checker"):
         enqueue_fn = getattr(checker_sidecar, "enqueue_watchdog_note", None)
         if callable(enqueue_fn):
@@ -1210,7 +1208,7 @@ async def _deliver_watchdog_message_on_workflow(
     matched_owner = parent
     for owner in search_workflows:
         for wg in tuple(owner.workgroups.values()):
-            if owner is parent and wg.workgroup_name == "checkers":
+            if owner is parent and checker_sidecar is not None and wg.workgroup_name == "checkers":
                 continue
             for member in tuple(wg.agents.values()):
                 if member.agent_runtime.closed or member.state in (
@@ -1218,7 +1216,11 @@ async def _deliver_watchdog_message_on_workflow(
                     AgentState.FAILED,
                 ):
                     continue
-                if owner is parent and member.role_name == "Checker":
+                if (
+                    owner is parent
+                    and checker_sidecar is not None
+                    and member.role_name == "Checker"
+                ):
                     continue
                 if member.get_full_name() == target or member.agent_name == target:
                     matched_agent = member
@@ -1362,9 +1364,7 @@ async def consume_cross_process_watchdog_inbox(parent: TaskPoolWorkflow) -> int:
                         continue
 
     if inbox_path.is_file():
-        processing_path = inbox_path.with_name(
-            f"{processing_prefix}{os.getpid()}.{time.time_ns()}"
-        )
+        processing_path = inbox_path.with_name(f"{processing_prefix}{os.getpid()}.{time.time_ns()}")
         try:
             os.replace(inbox_path, processing_path)
             candidate_files.append(processing_path)

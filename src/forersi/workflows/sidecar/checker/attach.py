@@ -572,7 +572,9 @@ class AttachedCheckerSidecar:
                 workspace_id=sub_wf.active_workspace_id or "",
                 author_family=author_family,
                 priority="spot_check",
-                is_stopping=lambda: self._is_stopping() or exploration_id in self._active_review_ids,
+                is_stopping=lambda: (
+                    self._is_stopping() or exploration_id in self._active_review_ids
+                ),
             )
             try:
                 live_item = pool.get(exploration_id)

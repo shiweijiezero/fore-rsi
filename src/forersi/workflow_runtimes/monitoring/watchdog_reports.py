@@ -9,7 +9,7 @@ import builtins
 import json
 from pathlib import Path
 
-from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
+from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, exclusive_file_lock, write_private_text
 
 __all__ = [
     "WatchdogReports",
@@ -92,21 +92,27 @@ class WatchdogReports:
         if not path.read_text(encoding="utf-8").strip():
             raise ValueError("Write the review findings before submitting an empty report.")
 
-        # Stage 2: Append the relative POSIX path once to `published.json` (and `interventions.json`).
-        names = self.published_names()
-        name = path.relative_to(self.directory).as_posix()
-        if name in names:
-            raise ValueError("This report has already been published.")
-        names.append(name)
-        write_private_text(self.index, json.dumps(names, ensure_ascii=False, indent=2) + "\n")
-        if is_intervention:
-            interventions = self.intervention_names()
-            if name not in interventions:
-                interventions.append(name)
-                write_private_text(
-                    self.interventions_index,
-                    json.dumps(interventions, ensure_ascii=False, indent=2) + "\n",
-                )
+        # Stage 2: Append the relative POSIX path once to `published.json` (and `interventions.json`) under lock.
+        lock_path = self.directory / ".published.json.lock"
+        with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+            names = self.published_names()
+            name = path.relative_to(self.directory).as_posix()
+            if name in names:
+                raise ValueError("This report has already been published.")
+            names.append(name)
+            write_private_text(
+                self.index,
+                json.dumps(names, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            )
+            if is_intervention:
+                interventions = self.intervention_names()
+                if name not in interventions:
+                    interventions.append(name)
+                    write_private_text(
+                        self.interventions_index,
+                        json.dumps(interventions, ensure_ascii=False, indent=2, allow_nan=False)
+                        + "\n",
+                    )
         return path
 
     def list(self, *, member_prefix: str | None = None) -> builtins.list[Path]:

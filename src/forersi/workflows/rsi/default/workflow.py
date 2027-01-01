@@ -642,7 +642,13 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 else self.list_existing_managed_inner_directories()
             ):
                 inner_intent = operator_intent_file_path(target)
-                if not target.is_dir() or inner_intent.is_file():
+                if not target.is_dir():
+                    continue
+                existing_text = ""
+                if inner_intent.is_file():
+                    with suppress(OSError):
+                        existing_text = inner_intent.read_text(encoding="utf-8").strip()
+                if existing_text == outer_text:
                     continue
                 inner_intent.parent.mkdir(
                     mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True

@@ -361,9 +361,7 @@ def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
     out_val = _non_negative_finite_float(entry.get("output"))
     if inp_val is None or out_val is None:
         return None
-    cache_read, cr_ok = _optional_non_negative_float(
-        entry, "cache_read", "cacheRead", default=None
-    )
+    cache_read, cr_ok = _optional_non_negative_float(entry, "cache_read", "cacheRead", default=None)
     cache_write_opt, cw_ok = _optional_non_negative_float(
         entry, "cache_write", "cacheWrite", default=0.0
     )

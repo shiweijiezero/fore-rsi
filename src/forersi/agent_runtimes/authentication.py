@@ -695,7 +695,9 @@ async def run_isolated_or_default_sign_in(
 
 def _is_agy_api_key_mode(session_directory: Path | None = None) -> bool:
     """Return whether Antigravity is running in `GEMINI_API_KEY` mode for `session_directory`."""
-    if os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true":
+    from forersi.agent_runtimes.account_profiles import is_agy_adc_auth_enabled
+
+    if is_agy_adc_auth_enabled():
         return False
     return describe_session_auth("antigravity", session_directory).mode == "api_key"
 

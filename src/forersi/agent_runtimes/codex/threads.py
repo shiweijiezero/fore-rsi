@@ -224,7 +224,7 @@ def sanitize_codex_thread_encrypted_content(
 
     stripped_files = 0
     for rollout_file in candidate_files:
-        lock_path = rollout_file.parent / f".{rollout_file.name}.forersi.lock"
+        lock_path = rollout_file.parent / ".forersi-rollouts.lock"
         with suppress(OSError, TimeoutError), exclusive_file_lock(lock_path):
             raw_text = rollout_file.read_text(encoding="utf-8", errors="replace")
             if "encrypted_content" not in raw_text:
@@ -281,7 +281,7 @@ def sanitize_codex_thread_encrypted_content(
 
 
 def member_thread_id(workflow: Path, record: Path) -> str | None:
-    """Return the bound Codex `thread_id` when both `open_thread_index()` and `record` agree."""
+    """Return the bound Codex `thread_id`, auto-reconciling mid-write crashes between SQLite and `.id`."""
     with (
         open_thread_index() as index,
         closing(
@@ -293,10 +293,57 @@ def member_thread_id(workflow: Path, record: Path) -> str | None:
     ):
         row = cursor.fetchone()
     registered = row[0] if row else None
-    saved = record.read_text(encoding="utf-8").strip() if record.is_file() else None
-    if saved != registered:
-        raise ValueError(f"Codex member binding does not match the registered workflow: {record}")
-    return registered
+    saved = (
+        (record.read_text(encoding="utf-8", errors="replace").strip() or None)
+        if record.is_file()
+        else None
+    )
+    if saved == registered:
+        return registered
+
+    sessions_dir = record.parent / "sessions"
+    if registered is not None:
+        # `codex_threads` SQLite row is transactional; heal missing or stale `<member>.id` unless
+        # `saved` is the only ID with a live local mirrored rollout.
+        saved_has_rollout = bool(
+            saved and sessions_dir.is_dir() and find_mirrored_codex_rollouts(sessions_dir, (saved,))
+        )
+        reg_has_rollout = bool(
+            sessions_dir.is_dir() and find_mirrored_codex_rollouts(sessions_dir, (registered,))
+        )
+        if saved is not None and saved_has_rollout and not reg_has_rollout:
+            logger.warning(
+                "Reconciling Codex thread mismatch for {} (updating SQLite {} -> .id {}).",
+                record.name,
+                registered,
+                saved,
+            )
+            with suppress(OSError, sqlite3.Error), open_thread_index() as index:
+                index.execute(
+                    "UPDATE codex_threads SET thread_id = ? WHERE workflow = ? AND member = ?",
+                    (saved, str(workflow), record.name),
+                )
+            return saved
+        logger.warning(
+            "Reconciling Codex thread mismatch for {} (healing .id {} -> SQLite {}).",
+            record.name,
+            saved,
+            registered,
+        )
+        with suppress(OSError):
+            write_private_text(record, f"{registered}\n")
+        return registered
+
+    # `registered is None` while `<member>.id` exists (e.g. crash before SQLite write or after archive):
+    # clean up the orphaned `.id` file so resume opens cleanly instead of deadlocking.
+    logger.warning(
+        "Removing orphaned Codex .id file {} (thread {} absent from codex_threads).",
+        record,
+        saved,
+    )
+    with suppress(OSError):
+        record.unlink(missing_ok=True)
+    return None
 
 
 def _prune_thread_ids_from_history_file(path: Path, remove_ids: Collection[str]) -> None:

@@ -47,8 +47,7 @@ from forersi.utils.paths import (
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .profile_store import (
-    _SINGLETON_PREFIXES,
-    _sync_isolated_profile_links,
+    SINGLETON_PREFIXES,
     default_agy_installed_path,
     default_harness_config_dir,
     find_claude_cli,
@@ -61,6 +60,7 @@ from .profile_store import (
     resolve_runtime_endpoint_hints,
     split_member_reference,
     state_root_for_home,
+    sync_isolated_profile_links,
 )
 from .quota_ledger import (
     INVALID_API_KEY_RE,
@@ -76,13 +76,13 @@ __all__ = [
     "ApiKeyProbeError",
     "CredentialMode",
     "SessionApiKeyEntry",
-    "SessionAuthMode",
     "clear_session_auth_override",
     "configure_session_api_keys",
     "configure_session_oauth_mode",
     "describe_session_auth",
     "has_explicit_env_credentials",
     "infer_enclosing_session_dir",
+    "is_agy_adc_auth_enabled",
     "is_non_oauth_auth_mode",
     "is_non_oauth_session_auth",
     "is_offline_verification_sandbox",
@@ -109,7 +109,12 @@ class CredentialMode(StrEnum):
     API_KEY = "api_key"
 
 
-type SessionAuthMode = Literal["default", "oauth", "api_key"]
+def is_agy_adc_auth_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return `True` only when `AGY_ADC_AUTH` is explicitly `'true'` (case-insensitive)."""
+    source = os.environ if env is None else env
+    return str(source.get("AGY_ADC_AUTH") or "").strip().lower() == "true"
+
+
 _EXPLICIT_OAUTH_POLICY_KEYS: frozenset[str] = frozenset(
     {"enabled_profiles", "pool_order", "pool_name", "explicit_all", "assignments"}
 )
@@ -209,7 +214,7 @@ class _DisabledKeyRecord:
 @dataclass(frozen=True, slots=True)
 class _SessionAuthSnapshot:
     harness: str
-    mode: SessionAuthMode
+    mode: CredentialMode
     all_keys: tuple[SessionApiKeyEntry, ...]
     healthy_keys: tuple[SessionApiKeyEntry, ...]
     disabled_keys: dict[str, _DisabledKeyRecord]
@@ -306,16 +311,17 @@ def mutate_locked_private_json(
                 f"File lock timeout acquiring {target_file.name}"
             ) from None
         before = dict(read_json_object(target_file) or {})
-        payload = json.loads(json.dumps(before))
+        payload = json.loads(json.dumps(before, allow_nan=False))
         yield payload
         if payload != before or not target_file.is_file():
             write_private_text(
-                target_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+                target_file,
+                json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
             )
             invalidate_stat_cached_json(target_file)
 
 
-def _session_harness_dir(harness_key: str, session_directory: Path) -> Path:
+def session_harness_dir(harness_key: str, session_directory: Path) -> Path:
     subdir = _HARNESS_SUBDIR[normalize_budget_harness_key(harness_key)]
     return (
         session_directory
@@ -372,7 +378,7 @@ def _coupled_outer_session(session_dir: Path) -> Path | None:
     return None
 
 
-def _candidate_session_harness_dirs(
+def candidate_session_harness_dirs(
     normalized_harness: str, workflow_directory: Path | None
 ) -> list[Path]:
     candidates: list[Path] = []
@@ -381,7 +387,7 @@ def _candidate_session_harness_dirs(
     with suppress(OSError):
         current = workflow_directory.expanduser().resolve()
         for _ in range(4):
-            harness_dir = _session_harness_dir(normalized_harness, current)
+            harness_dir = session_harness_dir(normalized_harness, current)
             if harness_dir not in candidates:
                 candidates.append(harness_dir)
             if current.parent.name != WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
@@ -389,20 +395,20 @@ def _candidate_session_harness_dirs(
             current = current.parent.parent
         outer = _coupled_outer_session(current)
         if outer is not None:
-            outer_dir = _session_harness_dir(normalized_harness, outer)
+            outer_dir = session_harness_dir(normalized_harness, outer)
             if outer_dir not in candidates:
                 candidates.append(outer_dir)
     return candidates
 
 
-def _resolve_owning_pool_session_dir(
+def resolve_owning_pool_session_dir(
     normalized_harness: str,
     session_directory: Path,
     *,
     filenames: Sequence[str] = (SESSION_API_KEYS_FILENAME, SESSION_SINGLE_API_KEY_FILENAME),
     prefer_enclosing_root: bool = False,
 ) -> Path:
-    candidates = _candidate_session_harness_dirs(normalized_harness, session_directory)
+    candidates = candidate_session_harness_dirs(normalized_harness, session_directory)
     order = tuple(reversed(candidates)) if prefer_enclosing_root else tuple(candidates)
     for harness_dir in order:
         if any((harness_dir / filename).is_file() for filename in filenames):
@@ -415,9 +421,9 @@ def _resolve_owning_pool_session_dir(
 def _deterministic_member_slot_index(clean_group: str, base_agent: str) -> int:
     offset = _GROUP_SLOT_OFFSETS.get(clean_group, zlib.crc32(clean_group.encode()))
     _, seat_num, _ = parse_member_seat_and_generation(base_agent)
-    if seat_num > 0 and base_agent not in _SINGLETON_PREFIXES:
+    if seat_num > 0 and base_agent not in SINGLETON_PREFIXES:
         return offset + max(0, seat_num - 1)
-    return offset if base_agent in _SINGLETON_PREFIXES else offset + zlib.crc32(base_agent.encode())
+    return offset if base_agent in SINGLETON_PREFIXES else offset + zlib.crc32(base_agent.encode())
 
 
 def match_seat_assignment[T](
@@ -455,7 +461,7 @@ def match_seat_assignment[T](
 
 def has_explicit_env_credentials(harness_key: str) -> bool:
     normalized = normalize_budget_harness_key(harness_key)
-    if normalized == "antigravity" and os.environ.get("AGY_ADC_AUTH", "").strip():
+    if normalized == "antigravity" and is_agy_adc_auth_enabled():
         return True
     return any(
         bool(os.environ.get(var, "").strip())
@@ -464,7 +470,7 @@ def has_explicit_env_credentials(harness_key: str) -> bool:
 
 
 def is_non_oauth_auth_mode(
-    mode: SessionAuthMode | CredentialMode,
+    mode: CredentialMode | str,
     harness_key: str,
 ) -> bool:
     """Single-owner check: `True` for explicit `API_KEY` or ambient singular env API keys (`DEFAULT` + env)."""
@@ -510,10 +516,10 @@ def _parse_api_keys_input(
 
 def configure_session_oauth_mode(harness_key: str, session_directory: Path) -> None:
     normalized = normalize_budget_harness_key(harness_key)
-    owning = _resolve_owning_pool_session_dir(
+    owning = resolve_owning_pool_session_dir(
         normalized, session_directory, prefer_enclosing_root=True
     )
-    target_dir = _session_harness_dir(normalized, owning)
+    target_dir = session_harness_dir(normalized, owning)
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     pool_file = target_dir / SESSION_API_KEYS_FILENAME
     lock_file = target_dir / f".{SESSION_API_KEYS_FILENAME}.lock"
@@ -528,7 +534,7 @@ def configure_session_oauth_mode(harness_key: str, session_directory: Path) -> N
 
 def clear_session_auth_override(harness_key: str, session_directory: Path) -> None:
     normalized = normalize_budget_harness_key(harness_key)
-    candidates = _candidate_session_harness_dirs(normalized, session_directory)
+    candidates = candidate_session_harness_dirs(normalized, session_directory)
     for harness_dir in candidates:
         if not harness_dir.is_dir():
             continue
@@ -562,10 +568,10 @@ def _serialize_disabled_keys(
 
 def _env_disabled_keys_path(normalized: str, session_directory: Path | None) -> Path:
     if session_directory is not None:
-        owning = _resolve_owning_pool_session_dir(
+        owning = resolve_owning_pool_session_dir(
             normalized, session_directory, prefer_enclosing_root=True
         )
-        return _session_harness_dir(normalized, owning) / _ENV_DISABLED_KEYS_FILENAME
+        return session_harness_dir(normalized, owning) / _ENV_DISABLED_KEYS_FILENAME
     return state_root_for_home() / "account_profiles" / normalized / _ENV_DISABLED_KEYS_FILENAME
 
 
@@ -598,26 +604,22 @@ def _update_file_disabled_keys(
     *,
     default_model: str | None = None,
 ) -> None:
-    owning = _resolve_owning_pool_session_dir(normalized, session_directory)
-    target_dir = _session_harness_dir(normalized, owning)
+    owning = resolve_owning_pool_session_dir(normalized, session_directory)
+    target_dir = session_harness_dir(normalized, owning)
     pool_file = target_dir / SESSION_API_KEYS_FILENAME
     if not pool_file.is_file():
         return
-    lock_file = target_dir / f".{SESSION_API_KEYS_FILENAME}.lock"
     pi_provider = _infer_pi_provider(default_model, owning) if normalized == "pi" else ""
-    with exclusive_file_lock(lock_file):
-        raw = read_json_object(pool_file)
-        if not isinstance(raw, dict):
+    with mutate_locked_private_json(pool_file) as payload:
+        if not payload or str(payload.get("mode") or "").strip().lower() in ("oauth", "profile"):
             return
-        if str(raw.get("mode") or "").strip().lower() in ("oauth", "profile"):
-            return
-        raw_keys = raw.get("keys")
+        raw_keys = payload.get("keys")
         entries = (
             _parse_key_list(normalized, raw_keys, pi_provider=pi_provider)
             if isinstance(raw_keys, list)
             else ()
         )
-        assignments = _normalize_assignments(raw.get("assignments"))
+        assignments = _normalize_assignments(payload.get("assignments"))
         valid_fps = {entry.fingerprint for entry in entries}
         for target_val in assignments.values():
             if isinstance(target_val, str) and not target_val.isdigit():
@@ -627,13 +629,10 @@ def _update_file_disabled_keys(
                 if parsed_target is not None:
                     valid_fps.add(parsed_target.fingerprint)
         serialized = _serialize_disabled_keys(disabled_keys, valid_fps=valid_fps)
-        updated = dict(raw)
         if serialized:
-            updated["disabled_keys"] = serialized
+            payload["disabled_keys"] = serialized
         else:
-            updated.pop("disabled_keys", None)
-        write_private_text(pool_file, json.dumps(updated, ensure_ascii=False, indent=2) + "\n")
-        invalidate_stat_cached_json(pool_file)
+            payload.pop("disabled_keys", None)
 
 
 def configure_session_api_keys(
@@ -646,7 +645,7 @@ def configure_session_api_keys(
     default_model: str | None = None,
 ) -> tuple[SessionApiKeyEntry, ...]:
     normalized = normalize_budget_harness_key(harness_key)
-    owning = _resolve_owning_pool_session_dir(
+    owning = resolve_owning_pool_session_dir(
         normalized, session_directory, prefer_enclosing_root=True
     )
     raw = " ".join(
@@ -656,7 +655,7 @@ def configure_session_api_keys(
     parsed = _parse_api_keys_input(
         normalized, raw, default_model=default_model, session_directory=owning
     )
-    target_dir = _session_harness_dir(normalized, owning)
+    target_dir = session_harness_dir(normalized, owning)
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     pool_file = target_dir / SESSION_API_KEYS_FILENAME
     lock_file = target_dir / f".{SESSION_API_KEYS_FILENAME}.lock"
@@ -699,11 +698,11 @@ def describe_session_auth(
     default_model: str | None = None,
 ) -> _SessionAuthSnapshot:
     normalized = normalize_budget_harness_key(harness_key)
-    if normalized == "antigravity" and os.environ.get("AGY_ADC_AUTH", "").strip().lower() == "true":
-        return _SessionAuthSnapshot(normalized, "default", (), (), {}, {}, "none")
+    if normalized == "antigravity" and is_agy_adc_auth_enabled():
+        return _SessionAuthSnapshot(normalized, CredentialMode.DEFAULT, (), (), {}, {}, "none")
     pi_provider = _infer_pi_provider(default_model, session_directory) if normalized == "pi" else ""
 
-    candidates = _candidate_session_harness_dirs(normalized, session_directory)
+    candidates = candidate_session_harness_dirs(normalized, session_directory)
     for harness_dir in candidates:
         pool_file = harness_dir / SESSION_API_KEYS_FILENAME
         if pool_file.is_file():
@@ -712,11 +711,13 @@ def describe_session_auth(
             if isinstance(raw, list):
                 if entries := _parse_key_list(normalized, raw, pi_provider=pi_provider):
                     return _SessionAuthSnapshot(
-                        normalized, "api_key", entries, entries, {}, {}, "file"
+                        normalized, CredentialMode.API_KEY, entries, entries, {}, {}, "file"
                     )
             elif isinstance(raw, dict):
                 if str(raw.get("mode") or "").strip().lower() in ("oauth", "profile"):
-                    return _SessionAuthSnapshot(normalized, "oauth", (), (), {}, {}, "file")
+                    return _SessionAuthSnapshot(
+                        normalized, CredentialMode.OAUTH_SUBSCRIPTION, (), (), {}, {}, "file"
+                    )
                 raw_keys = raw.get("keys")
                 entries = (
                     _parse_key_list(normalized, raw_keys, pi_provider=pi_provider)
@@ -741,7 +742,13 @@ def describe_session_auth(
                 healthy = tuple(entry for entry in all_entries if entry.fingerprint not in disabled)
                 if all_entries:
                     return _SessionAuthSnapshot(
-                        normalized, "api_key", all_entries, healthy, disabled, assignments, "file"
+                        normalized,
+                        CredentialMode.API_KEY,
+                        all_entries,
+                        healthy,
+                        disabled,
+                        assignments,
+                        "file",
                     )
 
         single_file = harness_dir / SESSION_SINGLE_API_KEY_FILENAME
@@ -756,7 +763,13 @@ def describe_session_auth(
                         )
                         if entry is not None:
                             return _SessionAuthSnapshot(
-                                normalized, "api_key", (entry,), (entry,), {}, {}, "file"
+                                normalized,
+                                CredentialMode.API_KEY,
+                                (entry,),
+                                (entry,),
+                                {},
+                                {},
+                                "file",
                             )
 
     if any(
@@ -767,7 +780,9 @@ def describe_session_auth(
         and any(key in raw_oauth for key in _EXPLICIT_OAUTH_POLICY_KEYS)
         for harness_dir in candidates
     ):
-        return _SessionAuthSnapshot(normalized, "oauth", (), (), {}, {}, "file")
+        return _SessionAuthSnapshot(
+            normalized, CredentialMode.OAUTH_SUBSCRIPTION, (), (), {}, {}, "file"
+        )
 
     if env_entries := _load_env_keys(normalized, pi_provider=pi_provider):
         env_disabled_file = _env_disabled_keys_path(normalized, session_directory)
@@ -782,9 +797,9 @@ def describe_session_auth(
         )
         healthy = tuple(entry for entry in env_entries if entry.fingerprint not in disabled)
         return _SessionAuthSnapshot(
-            normalized, "api_key", env_entries, healthy, disabled, {}, "env"
+            normalized, CredentialMode.API_KEY, env_entries, healthy, disabled, {}, "env"
         )
-    return _SessionAuthSnapshot(normalized, "default", (), (), {}, {}, "none")
+    return _SessionAuthSnapshot(normalized, CredentialMode.DEFAULT, (), (), {}, {}, "none")
 
 
 def select_member_session_api_key(
@@ -817,6 +832,7 @@ def select_member_session_api_key(
             chosen = next((e for e in snap.all_keys if target in (e.raw_token, e.secret)), None)
         if chosen is not None and chosen.fingerprint not in snap.disabled_keys:
             return chosen
+        return None
     if len(snap.all_keys) == 1:
         return snap.healthy_keys[0]
     slot_hash = _deterministic_member_slot_index(clean_group, base_agent)
@@ -832,13 +848,13 @@ def select_ephemeral_session_api_key(
     *,
     shard_seed: str,
     default_model: str | None = None,
-) -> tuple[SessionAuthMode, SessionApiKeyEntry | None, Path | None]:
+) -> tuple[CredentialMode, SessionApiKeyEntry | None, Path | None]:
     session_dir = infer_enclosing_session_dir(candidate_paths)
     snap = describe_session_auth(harness_key, session_dir, default_model=default_model)
-    if snap.mode != "api_key" or not snap.healthy_keys:
+    if snap.mode != CredentialMode.API_KEY or not snap.healthy_keys:
         return snap.mode, None, session_dir
     chosen = snap.healthy_keys[zlib.crc32(shard_seed.encode()) % len(snap.healthy_keys)]
-    return ("api_key", chosen, session_dir)
+    return (CredentialMode.API_KEY, chosen, session_dir)
 
 
 def session_member_credential_tag(
@@ -865,7 +881,7 @@ def materialize_session_key_home(
     if normalized not in ("codex", "pi"):
         raise ValueError(f"Harness {harness_key!r} does not use a key-slot directory.")
     base_dir = (
-        _session_harness_dir(normalized, session_directory)
+        session_harness_dir(normalized, session_directory)
         if session_directory is not None
         else (state_root_for_home() / "account_profiles" / normalized / "ephemeral-key-slots")
     )
@@ -873,14 +889,14 @@ def materialize_session_key_home(
     slot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     default_dir = default_harness_config_dir(normalized)
     if normalized == "codex":
-        _sync_isolated_profile_links("codex", slot_dir, default_dir)
+        sync_isolated_profile_links("codex", slot_dir, default_dir)
         config_toml = slot_dir / "config.toml"
         if not config_toml.is_file():
             write_private_text(config_toml, 'cli_auth_credentials_store = "file"\n')
         desired = json.dumps({"OPENAI_API_KEY": entry.secret}, indent=2) + "\n"
     else:
         source_dir = resolve_profile_config_dir("pi")
-        _sync_isolated_profile_links(
+        sync_isolated_profile_links(
             "pi", slot_dir, source_dir if source_dir.is_dir() else default_dir
         )
         provider_key = "moonshotai" if entry.provider == "moonshot" else entry.provider
@@ -906,7 +922,7 @@ def session_key_launch_overrides(
     session_directory: Path | None,
     *,
     entry: SessionApiKeyEntry | None,
-    auth_mode: SessionAuthMode,
+    auth_mode: CredentialMode,
 ) -> dict[str, str | None]:
     normalized = normalize_budget_harness_key(harness_key)
     effective_mode = "api_key" if entry is not None else auth_mode

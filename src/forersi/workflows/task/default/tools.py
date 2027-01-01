@@ -719,10 +719,10 @@ class ExplorerAgent(BaseAgent):
             with suppress(FileNotFoundError):
                 existing_item = self.workflow.exploration_pool.get(existing_eid)
             if existing_item is not None:
-                if (
-                    existing_item.status in SETTLED_EXPLORATION_STATUSES
-                    or existing_item.status
-                    in ("queued_for_experiment", "experimenting", "pending_confirmation")
+                if existing_item.status in SETTLED_EXPLORATION_STATUSES or existing_item.status in (
+                    "queued_for_experiment",
+                    "experimenting",
+                    "pending_confirmation",
                 ):
                     raise ToolError(
                         f"Node `#{existing_eid}` is in status `{existing_item.status}` and cannot "

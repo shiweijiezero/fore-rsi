@@ -737,11 +737,7 @@ class SidecarCheckerWorkflow(
                         m.agent_name,
                     ),
                 )
-                if (
-                    priority == "final"
-                    and self._pending_baseline_waiters > 0
-                    and len(idle) <= 1
-                ):
+                if priority == "final" and self._pending_baseline_waiters > 0 and len(idle) <= 1:
                     # Avoid head-of-line blocking only when >1 idle seat exists; otherwise yield to `#0`.
                     await self._pool_condition.wait()
                     continue

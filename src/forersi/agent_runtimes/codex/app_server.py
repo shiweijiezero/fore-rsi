@@ -629,8 +629,10 @@ class CodexAppServer:
             if turn_id in self.completed_step_turns:
                 reconcile = True
                 continue
-            if self.pending_inputs != pending or self.compacting or (
-                not force and self.in_flight_items
+            if (
+                self.pending_inputs != pending
+                or self.compacting
+                or (not force and self.in_flight_items)
             ):
                 return
             self.completed_step_turns.add(turn_id)

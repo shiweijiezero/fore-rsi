@@ -171,9 +171,7 @@ class ExperimentResultRecord(BaseModel):
 
     @field_validator("summary")
     @classmethod
-    def _reject_private_eval_in_summary(
-        cls, value: str, info: ValidationInfo
-    ) -> str:
+    def _reject_private_eval_in_summary(cls, value: str, info: ValidationInfo) -> str:
         stripped = value.strip()
         if isinstance(info.context, Mapping) and info.context.get("from_storage"):
             return stripped

@@ -53,6 +53,7 @@ from forersi.agent_runtimes.base_runtime import (
 )
 from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
     WindowLifecycleDecision,
+    evaluate_explorer_reflect_lifecycle,
     evaluate_window_lifecycle,
 )
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
@@ -1749,9 +1750,7 @@ class BaseAgent:
                 reanchor_triggered=reanchor_triggered,
                 intent_context_block=intent_context_block,
                 is_fresh_turn1=(is_fresh_turn1 and self.role_name != "Checker"),
-                omit_compaction_note=(
-                    mode == "queue" and already_steered_inflight_compaction
-                ),
+                omit_compaction_note=(mode == "queue" and already_steered_inflight_compaction),
             )
             if queued_prompt_delta:
                 composed = f"{composed.rstrip()}\n\n{queued_prompt_delta.strip()}"
@@ -1979,51 +1978,60 @@ class BaseAgent:
                             with suppress(asyncio.CancelledError):
                                 await disarm_task
                 except TimeoutError as exc:
-                    if turn_deadline.expired() and not self.agent_runtime.step_completed:
+                    if turn_deadline.expired():
                         timed_out = True
-                        calls = self.active_step_calls
-                        step_label = (
-                            calls.expected.step
-                            if calls is not None
-                            else (self.active_step_name or "unscoped")
-                        )
-                        elapsed_on_timeout = time.monotonic() - started
-                        try:
-                            diagnostic_path = await asyncio.to_thread(
-                                self.record_turn_timeout_diagnostic,
-                                step=step_label,
-                                elapsed_seconds=elapsed_on_timeout,
-                                timeout_seconds=effective_timeout,
-                                soft_wrapup_sent=soft_wrapup_sent,
-                            )
-                        except Exception as diag_error:
+                        if self.agent_runtime.step_completed:
                             logger.warning(
-                                "Failed to persist timeout diagnostic for {} during `{}`: {}",
+                                "{} CLI process failed to settle within {:.0f}s post-exit grace "
+                                "after step submission; aborting hung process tree and releasing permits.",
                                 self.get_full_name(),
-                                step_label,
-                                diag_error,
+                                self.POST_EXIT_SETTLE_GRACE_SECONDS,
                             )
                         else:
+                            calls = self.active_step_calls
+                            step_label = (
+                                calls.expected.step
+                                if calls is not None
+                                else (self.active_step_name or "unscoped")
+                            )
+                            elapsed_on_timeout = time.monotonic() - started
                             try:
-                                self.on_turn_timeout_diagnostic_recorded(
+                                diagnostic_path = await asyncio.to_thread(
+                                    self.record_turn_timeout_diagnostic,
                                     step=step_label,
                                     elapsed_seconds=elapsed_on_timeout,
                                     timeout_seconds=effective_timeout,
-                                    diagnostic_path=diagnostic_path,
+                                    soft_wrapup_sent=soft_wrapup_sent,
                                 )
-                            except Exception as notify_error:
+                            except Exception as diag_error:
                                 logger.warning(
-                                    "Failed to notify timeout diagnostic for {} during `{}`: {}",
+                                    "Failed to persist timeout diagnostic for {} during `{}`: {}",
                                     self.get_full_name(),
                                     step_label,
-                                    notify_error,
+                                    diag_error,
                                 )
-                        raise _TurnWallClockTimeoutError(
-                            f"{self.get_full_name()} exceeded unattended turn wall-clock timeout "
-                            f"({effective_timeout:.0f}s) during `{step_label}`; terminated hung "
-                            "runtime process tree."
-                        ) from exc
-                    raise
+                            else:
+                                try:
+                                    self.on_turn_timeout_diagnostic_recorded(
+                                        step=step_label,
+                                        elapsed_seconds=elapsed_on_timeout,
+                                        timeout_seconds=effective_timeout,
+                                        diagnostic_path=diagnostic_path,
+                                    )
+                                except Exception as notify_error:
+                                    logger.warning(
+                                        "Failed to notify timeout diagnostic for {} during `{}`: {}",
+                                        self.get_full_name(),
+                                        step_label,
+                                        notify_error,
+                                    )
+                            raise _TurnWallClockTimeoutError(
+                                f"{self.get_full_name()} exceeded unattended turn wall-clock timeout "
+                                f"({effective_timeout:.0f}s) during `{step_label}`; terminated hung "
+                                "runtime process tree."
+                            ) from exc
+                    else:
+                        raise
             else:
                 await self.agent_runtime.wait_for_settle()
             settled_cleanly = True
@@ -2165,6 +2173,7 @@ class BaseAgent:
                             self.compaction_detected_since_last_step = False
             if (
                 not watermark_wrapup_steered
+                and self.role_name != "Explorer"
                 and not self.agent_runtime.operator_chat_owned
                 and not self.agent_runtime.step_completed
                 and self.agent_runtime.has_live_headless_process()
@@ -3401,20 +3410,30 @@ class BaseAgent:
         self.compaction_detected_since_last_step = False
         return was_compacted
 
-    def evaluate_window_lifecycle_decision(self) -> WindowLifecycleDecision:
-        """Evaluate the unified post-2-compaction 55% rotation rule for this conversation window."""
-        rt = self.agent_runtime
+    def _hydrate_prompt_trace_if_unobserved(self) -> None:
+        """Hydrate persisted prompt-token and compaction counts from disk once on resumed seats."""
         if (
             self.last_observed_prompt_tokens == 0
             and self.observed_compaction_events == 0
             and self.observed_call_count == 0
-            and rt.has_saved_conversation()
+            and self.agent_runtime.has_saved_conversation()
         ):
             self.base_workflow.hydrate_member_prompt_trace(self)
+
+    def evaluate_window_lifecycle_decision(self) -> WindowLifecycleDecision:
+        """Evaluate the 4-compaction 55% (force 5) rotation rule for stateful non-Explorer roles."""
+        self._hydrate_prompt_trace_if_unobserved()
         return evaluate_window_lifecycle(
             latest_prompt_tokens=self.last_observed_prompt_tokens,
             compaction_events=self.observed_compaction_events,
-            auto_compact_tokens=rt.effective_auto_compact_tokens(),
+            auto_compact_tokens=self.agent_runtime.effective_auto_compact_tokens(),
+        )
+
+    def evaluate_explorer_reflect_rotation_decision(self) -> WindowLifecycleDecision:
+        """Evaluate Explorer's `REFLECT`-entry fresh-brain rule (`compaction_events >= 3`)."""
+        self._hydrate_prompt_trace_if_unobserved()
+        return evaluate_explorer_reflect_lifecycle(
+            compaction_events=self.observed_compaction_events,
         )
 
     def can_retire_if_over_quota(self) -> bool:
@@ -4265,9 +4284,9 @@ class BaseAgent:
                         self, "operator_rotation_requested", False
                     ):
                         threshold_phrase = (
-                            "passed the 3-compaction ceiling"
+                            "passed the 5-compaction ceiling"
                             if rotation_reason.startswith("post_compaction_ceiling_exceeded")
-                            else "reached the post-2-compaction 55% context watermark"
+                            else "reached the post-4-compaction 55% context watermark"
                         )
                         folded_result = {
                             **folded_result,

@@ -19,7 +19,7 @@ from forersi.utils.paths import read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 from .profile_store import SavedAccountProfile
-from .session_keys import _session_harness_dir, normalize_member_base_seat
+from .session_keys import normalize_member_base_seat, session_harness_dir
 
 __all__ = [
     "sanitize_cross_org_thinking_signatures",
@@ -55,7 +55,7 @@ def sanitize_cross_org_thinking_signatures(
     if not stems:
         return 0
 
-    harness_dir = _session_harness_dir(normalized, workflow_directory.expanduser().resolve())
+    harness_dir = session_harness_dir(normalized, workflow_directory.expanduser().resolve())
     if normalized == "pi":
         targets = [
             candidate

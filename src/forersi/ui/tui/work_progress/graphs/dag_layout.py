@@ -1499,7 +1499,10 @@ def _format_status_row(card: RenderedCard, spinner: str | None) -> Text:
             else ("bold" if card.selected else ""),
             no_wrap=True,
         )
-        if spot_suffix is not None and head.cell_len + spot_suffix.cell_len + 2 + tot.cell_len <= ml:
+        if (
+            spot_suffix is not None
+            and head.cell_len + spot_suffix.cell_len + 2 + tot.cell_len <= ml
+        ):
             left = Text.assemble(head, spot_suffix, "  ", tot)
         elif head.cell_len + 2 + tot.cell_len <= ml:
             left = Text.assemble(head, "  ", tot)

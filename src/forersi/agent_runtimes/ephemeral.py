@@ -336,9 +336,10 @@ async def run_headless_cli(
                     async with asyncio.timeout(HEADLESS_DRAIN_TIMEOUT_SECONDS):
                         await process.wait()
         finally:
-            import anyio
+            from forersi.utils.process import shield_async_cleanup
 
-            with anyio.CancelScope(shield=True):
+            async def _cleanup_headless_command() -> None:
+                nonlocal terminated
                 if not terminated:
                     try:
                         await terminate_and_unblock(discard_stdout=True, discard_stderr=True)
@@ -357,6 +358,8 @@ async def run_headless_cli(
                     if task is not None and task.done() and not task.cancelled():
                         with suppress(BaseException):
                             task.exception()
+
+            await shield_async_cleanup(_cleanup_headless_command())
     return (
         out_bytes.decode("utf-8", errors="replace"),
         err_bytes.decode("utf-8", errors="replace"),

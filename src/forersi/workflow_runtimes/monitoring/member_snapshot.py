@@ -199,11 +199,18 @@ def build_live_member_state_entry(
         workflow.member_tool_call_counts.get(member_key, runtime.desired_pane_tool_calls),
     )
     state_val = resolve_effective_member_state(workflow, agent)
-    rotation_due = (not inactive_all) and (
-        agent.evaluate_window_lifecycle_decision().should_recycle
-        if runtime.operator_chat_owned
-        else (check_boundary_rotation_due(agent) is not None)
-    )
+    if inactive_all:
+        rotation_due = False
+    elif runtime.operator_chat_owned:
+        rotation_due = agent.evaluate_window_lifecycle_decision().should_recycle
+    elif agent.role_name == "Explorer":
+        slot_state = str(getattr(getattr(agent, "bound_slot", None), "state", "") or "").lower()
+        rotation_due = (
+            slot_state == "reflect"
+            and agent.evaluate_explorer_reflect_rotation_decision().should_recycle
+        )
+    else:
+        rotation_due = check_boundary_rotation_due(agent) is not None
     tracker = agent.active_turn_work
     turn_started = (
         round(float(tracker.activity_slice_start), 3)

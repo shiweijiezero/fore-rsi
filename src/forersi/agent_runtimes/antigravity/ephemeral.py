@@ -167,9 +167,10 @@ async def run_agy_ephemeral_subagent(
         else:
             tool_matcher = "|".join(denied_tools)
 
+        from forersi.agent_runtimes.account_profiles import is_agy_adc_auth_enabled
+
         use_gemini_key = bool(
-            environment.get("GEMINI_API_KEY")
-            and environment.get("AGY_ADC_AUTH", "").lower() != "true"
+            environment.get("GEMINI_API_KEY") and not is_agy_adc_auth_enabled(environment)
         )
         has_mounted_skills, skill_parent_dirs = materialize_agy_ephemeral_workspace(
             ephemeral_workspace=ephemeral_ws,
@@ -190,7 +191,7 @@ async def run_agy_ephemeral_subagent(
             for key, value in environment.items()
             if not key.startswith("FORERSI_AGY_") and key != "FORERSI_MCP_ADDRESS_FILE"
         }
-        adc_enabled = filtered_env.get("AGY_ADC_AUTH", "").strip().lower() == "true"
+        adc_enabled = is_agy_adc_auth_enabled(filtered_env)
         if use_gemini_key:
             env = build_isolated_harness_env(
                 "antigravity",
@@ -230,9 +231,7 @@ async def run_agy_ephemeral_subagent(
                 )
 
             use_ephemeral_ws_cwd = (
-                read_only
-                or is_isolated_session_cwd(cwd)
-                or cwd_has_repo_local_skills(cwd)
+                read_only or is_isolated_session_cwd(cwd) or cwd_has_repo_local_skills(cwd)
             )
             add_dir_candidates = (
                 (ephemeral_ws.resolve(), cwd.resolve(), *resolved_extra_dirs)

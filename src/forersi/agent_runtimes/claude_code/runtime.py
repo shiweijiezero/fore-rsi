@@ -42,6 +42,7 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.base_runtime import (
     LOOPBACK_MCP_TIMEOUT_SECONDS,
     AgentRuntime,
+    DeliveryMode,
     MessageDeliveryMode,
     PromptStartTimeout,
     append_preempt_process_recovery_notice,
@@ -166,7 +167,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.launched_tool_names: tuple[str, ...] = tuple(tool.__name__ for tool in self.tools)
         self.launched_directories: tuple[Path, ...] = self.accessible_directories()
         self.launched_skill_directories: tuple[Path, ...] = self.skill_directories
-        self.config_restart_pending = False
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
         self.headless_process: asyncio.subprocess.Process | None = None
@@ -176,7 +176,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.headless_compacting = False
         self.interactive_subagent_turns: set[tuple[str, str]] = set()
         self.headless_preempt_requested = False
-        self.kick_in_progress = False
+        self.abort_in_progress = False
         self._headless_stdin_lock = asyncio.Lock()
         self._headless_turn_result_seq: int = 0
         self._headless_control_error_ids: set[str] = set()
@@ -1311,24 +1311,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.conversation_id = None
         return had_session
 
-    async def preempt_and_steer(
+    async def _preempt_active_turn(
         self,
         message: str,
         *,
         sender: str = "workflow",
-        preempt_background_wait: bool = True,
-    ) -> bool:
+    ) -> None:
         """Interrupt Claude's active headless turn via `control_request`/tree-kill (or TUI preempt) and inject `message`."""
-        if not message.strip():
-            raise ValueError("Claude Code preempt_and_steer requires a non-empty message.")
-        if not preempt_background_wait:
-            await self.send_message(
-                message,
-                mode="steer",
-                sender=sender,
-                preempt_background_wait=False,
-            )
-            return True
         async with self.preempt_lock:
             if not self.headless_active:
                 async with self.changed:
@@ -1345,7 +1334,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         )
                     self.enqueue_prompt(message, "steer", sender, preempt=True)
                     self.changed.notify_all()
-                return True
+                return
             process: asyncio.subprocess.Process | None = None
             job = None
             target_turn_id: str | None = None
@@ -1389,7 +1378,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     target_result_seq=target_result_seq,
                     annotate_tree_kill=True,
                 )
-            return True
 
     async def abort_and_archive_turn(self) -> bool:
         """Kill any hung Claude process tree out-of-band on turn timeout and archive `.session` to history."""
@@ -1406,7 +1394,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             )
             finalized = False
             async with self.changed:
-                self.kick_in_progress = True
+                self.abort_in_progress = True
             try:
                 if self.headless_active or self.headless_process is not None:
                     await self.stop_headless_turn()
@@ -1422,12 +1410,12 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     with suppress(OSError):
                         await asyncio.to_thread(self.snapshot_active_transcript, profile_dir)
                 had_session = self.archive_active_session_file()
-                await self.finalize_kicked_pane_and_permits()
+                await self.finalize_aborted_pane_and_permits()
                 finalized = True
                 return had_session
             finally:
                 if not finalized:
-                    await self.finalize_kicked_pane_and_permits()
+                    await self.finalize_aborted_pane_and_permits()
                 async with self.changed:
                     self.failure = (
                         "Claude Code workflow turn terminated by wall-clock turn timeout abort."
@@ -1438,7 +1426,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.workflow_turn = None
                     self.pending_delivery = None
                     self.awaiting_start_deadline = None
-                    self.kick_in_progress = False
+                    self.abort_in_progress = False
                     self.changed.notify_all()
 
     def refresh_agent_config(self) -> None:
@@ -1504,24 +1492,18 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if not self.connected:
             raise RuntimeError(self.failure)
 
-    async def send_message(
+    async def _deliver_message(
         self,
         message: str,
-        mode: MessageDeliveryMode = "queue",
+        delivery: DeliveryMode,
         *,
         sender: str = "workflow",
-        preempt_background_wait: bool = False,
     ) -> None:
-        """Enqueue `message` on `self.steers` (`"steer"`) or `self.queue` (`"queue"`).
-
-        Called by `BaseAgent.send_message`. Buffers prompts for the connected `open_inputs` stream
-        in interactive mode or starts `run_headless_turn_loop` in PTY-less headless mode.
-        """
-        if mode not in {"queue", "steer"} or not message.strip():
-            raise ValueError("Claude Code requires a nonempty queue or steer message.")
-        if mode == "steer" and preempt_background_wait:
-            await self.preempt_and_steer(message, sender=sender, preempt_background_wait=True)
+        """Enqueue `message` on `self.steers` or `self.queue`, or preempt an active turn."""
+        if delivery is DeliveryMode.STEER_PREEMPT:
+            await self._preempt_active_turn(message, sender=sender)
             return
+        mode: MessageDeliveryMode = "queue" if delivery is DeliveryMode.QUEUE else "steer"
         if mode == "queue":
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
@@ -1568,7 +1550,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         """
         async with self.changed:
             while True:
-                if self.kick_in_progress:
+                if self.abort_in_progress:
                     await self.changed.wait()
                     continue
                 if self.failure is not None:

@@ -10,9 +10,9 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from contextlib import suppress
-from typing import Protocol
+from typing import Any, Protocol
 
 import psutil
 
@@ -23,6 +23,7 @@ __all__ = [
     "iter_stream_lines",
     "process_create_time",
     "read_stream_line",
+    "shield_async_cleanup",
     "terminate_local_pid_tree_sync",
     "terminate_process_tree",
 ]
@@ -233,6 +234,28 @@ def terminate_local_pid_tree_sync(
     return not is_pid_alive(pid)
 
 
+async def shield_async_cleanup[T](coro: Coroutine[Any, Any, T]) -> T:
+    """Await `coro` to completion under native `asyncio.Task.cancel()`, re-raising once finished.
+
+    Unlike `anyio.CancelScope(shield=True)` (which is a no-op against native Python 3.13
+    `asyncio.Task.cancel()`), this wraps `coro` in an inner task and loops on `asyncio.shield`
+    until the cleanup task finishes, then re-raises `asyncio.CancelledError` if the caller was
+    cancelled while waiting.
+    """
+    cleanup_task: asyncio.Task[T] = asyncio.create_task(coro)
+    cancelled = False
+    while not cleanup_task.done():
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            cancelled = True
+    try:
+        return cleanup_task.result()
+    finally:
+        if cancelled:
+            raise asyncio.CancelledError
+
+
 async def _reap_process_shielded(
     process: asyncio.subprocess.Process,
     *,
@@ -327,9 +350,8 @@ async def terminate_process_tree(
                 async with asyncio.timeout(timeout):
                     await process.wait()
     finally:
-        import anyio
 
-        with anyio.CancelScope(shield=True):
+        async def _finish_kill_and_reap() -> None:
             snapshot_descendants()
             if job is not None:
                 with suppress(OSError):
@@ -361,6 +383,8 @@ async def terminate_process_tree(
                     )
                 for cid, child_proc in seen_children.items():
                     _reap_direct_posix_child(cid, proc=child_proc)
+
+        await shield_async_cleanup(_finish_kill_and_reap())
 
 
 def process_create_time(process: psutil.Process) -> float:

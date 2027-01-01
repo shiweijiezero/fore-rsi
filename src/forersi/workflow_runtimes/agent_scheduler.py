@@ -1646,13 +1646,8 @@ class AgentScheduler:
         )
         now = time.time()
         deterministic_reset = extract_quota_reset_timestamp(raw_reason, now=now)
-        is_non_oauth = is_non_oauth_auth_mode(
-            agent.agent_runtime.session_auth_mode(), exhausted_harness
-        )
         launched_stamp = agent.agent_runtime.launched_profile_stamp
-        if is_non_oauth:
-            current_profile_id = SIGNED_OUT_PROFILE_ID
-        elif exhausted_harness in ISOLATED_PROFILE_HARNESSES:
+        if exhausted_harness in ISOLATED_PROFILE_HARNESSES:
             current_profile_id = (
                 launched_stamp[0]
                 if (

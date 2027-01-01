@@ -326,7 +326,10 @@ def upsert_subworkflow_binding(
                 for item in existing
             ]
         }
-        write_private_text(record_file, json.dumps(serialized, ensure_ascii=False, indent=2) + "\n")
+        write_private_text(
+            record_file,
+            json.dumps(serialized, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        )
 
 
 def remove_subworkflow_binding(session_directory: Path, name: str) -> None:
@@ -361,7 +364,10 @@ def remove_subworkflow_binding(session_directory: Path, name: str) -> None:
                 for item in remaining
             ]
         }
-        write_private_text(record_file, json.dumps(serialized, ensure_ascii=False, indent=2) + "\n")
+        write_private_text(
+            record_file,
+            json.dumps(serialized, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        )
 
 
 def subworkflow_has_recorded_history(subworkflow_directory: Path) -> bool:

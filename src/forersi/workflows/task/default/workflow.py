@@ -377,7 +377,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 if active_workers:
                     operator_stop = asyncio.create_task(self.stop_requested.wait())
                     try:
-                        while active_workers and not self.shutting_down and not self.stop_requested.is_set():
+                        while (
+                            active_workers
+                            and not self.shutting_down
+                            and not self.stop_requested.is_set()
+                        ):
                             done, _ = await asyncio.wait(
                                 {*active_workers, operator_stop},
                                 return_when=asyncio.FIRST_COMPLETED,
@@ -1873,11 +1877,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         slot.feedback = notice
                         if live_agent.state == AgentState.QUEUED:
                             slot.active_item_id = None
-                        await self.deliver_agent_notice(
-                            live_agent,
+                        await live_agent.preempt_and_steer(
                             notice,
                             sender="watchdogs/watchdog",
-                            steer=True,
                         )
                         continue
                     slot.active_item_id = None

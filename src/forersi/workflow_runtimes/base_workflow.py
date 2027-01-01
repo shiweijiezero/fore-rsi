@@ -1532,18 +1532,14 @@ class BaseWorkflow(ABC):
         )
 
         def _update_record_on_disk() -> None:
-            record_path = (
-                WorkflowRunner.runtime_directory(session_directory)
-                / WorkflowConfig.SESSION_RECORD_NAME
+            WorkflowRunner.update_session_record_fields(
+                session_directory,
+                {
+                    "state": WorkflowState.STOPPED.value,
+                    "stop_reason": stop_reason,
+                },
+                preserve_mtime_when_not_running=False,
             )
-            try:
-                record = read_json_object(record_path)
-                if record is not None:
-                    record["state"] = WorkflowState.STOPPED.value
-                    record["stop_reason"] = stop_reason
-                    write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-            except OSError as error:
-                logger.warning("Failed to finalize workflow record at {}: {}", record_path, error)
 
         await asyncio.to_thread(_update_record_on_disk)
 
@@ -2773,24 +2769,13 @@ class BaseWorkflow(ABC):
         """
         if self.standby or self.storage_abandoned:
             return
-        record_path = (
-            self.session_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.SESSION_RECORD_NAME
+        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+        WorkflowRunner.update_session_record_fields(
+            self.session_directory,
+            {"stopping_mode": mode},
+            require_state=WorkflowState.RUNNING,
         )
-        try:
-            record = read_json_object(record_path)
-            if (
-                record is not None
-                and record.get("state") == WorkflowState.RUNNING.value
-                and record.get("stopping_mode") != mode
-            ):
-                if mode == "pause" and record.get("stopping_mode") == "finish":
-                    return
-                record["stopping_mode"] = mode
-                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-        except OSError as error:
-            logger.warning("Failed to update stopping mode at {}: {}", record_path, error)
 
     async def resolve_quota_exhaustion(
         self,

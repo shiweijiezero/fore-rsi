@@ -18,8 +18,8 @@ from forersi.agent_runtimes.usage.store import encode_member_stem
 from forersi.agent_runtimes.usage.transcript_heritage import resolve_logical_seat_identity
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
-from forersi.utils.prompt_renderer import format_human_kv, format_human_list
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, task_state
+from forersi.workflow_runtimes.handoffs.prompt_filters import format_human_kv, format_human_list
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     OPERATOR_INTENT_FILENAME,
     extract_operator_intent_headings,

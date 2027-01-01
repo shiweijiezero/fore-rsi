@@ -240,7 +240,7 @@ class ExplorerPoolDriver:
                     continue
                 if (agent := await self._acquire_runnable_agent(slot, workspace_id)) is None:
                     continue
-                if slot.state != ExplorerStep.BLIND_CHECK and await self._rotate_slot_agent_if_needed(
+                if slot.state == ExplorerStep.REFLECT and await self._rotate_slot_agent_if_needed(
                     slot, agent
                 ):
                     continue
@@ -250,7 +250,6 @@ class ExplorerPoolDriver:
                     await self.execute_blind_check_step(slot, agent)
                     wf.save_checkpoint()
                     wf.publish_agent_states()
-                    await self._rotate_slot_agent_if_needed(slot, agent)
                 elif slot.state == ExplorerStep.SELECT_DIRECTION:
                     if not await self._acquire_direction_selection_slot(slot, agent):
                         break
@@ -399,7 +398,6 @@ class ExplorerPoolDriver:
         slot.active_item_id = None
         slot.pending_check = None
         slot.experiment_return_step = None
-        slot.clear_active_node_tracking()
         if reason:
             slot.feedback = reason
         slot.state = self.default_reset_origin()
@@ -463,8 +461,6 @@ class ExplorerPoolDriver:
             if (post_err := agent.post_submission_quota_error) is not None:
                 agent.post_submission_quota_error = None
                 await self.handle_explorer_quota_failover(slot, agent, post_err)
-            elif nxt != ExplorerStep.BLIND_CHECK:
-                await self._rotate_slot_agent_if_needed(slot, agent)
         except _te.AgentTransientTurnError as err:
             if _slot_invalidated_externally():
                 fault_guard.reset()
@@ -569,8 +565,6 @@ class ExplorerPoolDriver:
             wf.save_checkpoint()
             if settled_externally:
                 self.wake_all()
-        if slot.agent:
-            await self._rotate_slot_agent_if_needed(slot, slot.agent)
 
     # Unique BLIND_CHECK exit gate (Checker decides SELECT_DIRECTION | WORK | STUDY)
 
@@ -870,9 +864,7 @@ class ExplorerPoolDriver:
                     str(ExplorerStep.REFLECT),
                 ):
                     step = ExplorerStep(saved_step)
-                elif (
-                    saved_ret := (wf.checkpoint.experiment_return_steps or {}).get(eid)
-                ) in (
+                elif (saved_ret := (wf.checkpoint.experiment_return_steps or {}).get(eid)) in (
                     str(ExplorerStep.STUDY),
                     str(ExplorerStep.SELECT_DIRECTION),
                     str(ExplorerStep.REFLECT),
@@ -929,9 +921,7 @@ class ExplorerPoolDriver:
                     pref_logical = _logical_seat(preferred)
                     if pref_logical and pref_logical in claimed_logical_seats:
                         preferred = None
-                target.saved_agent_name = self.resolve_slot_seat_name(
-                    target.slot_index, preferred
-                )
+                target.saved_agent_name = self.resolve_slot_seat_name(target.slot_index, preferred)
             if (
                 claimed_logical_seats is not None
                 and target.saved_agent_name
@@ -1594,12 +1584,28 @@ class ExplorerPoolDriver:
         return True
 
     async def _rotate_slot_agent_if_needed(self, slot: ExplorerSlot, agent: ExplorerAgent) -> bool:
-        """Rotate `agent` onto its successor seat only on the unified 2x 512K compaction 55% watermark."""
-        if (reason := _br.check_boundary_rotation_due(agent)) is None:
+        """Open a fresh Explorer seat ONLY when entering `REFLECT` with `compactions >= 3`.
+
+        Never mechanically rotates a winning Explorer between nodes or mid-`STUDY`/`SELECT_DIRECTION`/`WORK`.
+        """
+        if slot.state != ExplorerStep.REFLECT:
             return False
+        if agent.agent_runtime.closed or agent.state.is_terminal:
+            return False
+        decision = agent.evaluate_explorer_reflect_rotation_decision()
+        if not decision.should_recycle:
+            return False
+        reason = (
+            decision.reason
+            or f"explorer_reflect_fresh_brain(compactions={agent.observed_compaction_events})"
+        )
         wf = self.workflow
         async with self._slot_lock(slot.slot_index):
-            if slot.agent is not agent or agent.state.is_terminal:
+            if (
+                slot.agent is not agent
+                or agent.state.is_terminal
+                or slot.state != ExplorerStep.REFLECT
+            ):
                 return False
             cfg = agent.agent_runtime.agent_config
             active = wf.agent_scheduler.active_agents.get(agent)
@@ -1609,7 +1615,5 @@ class ExplorerPoolDriver:
             doc = await asyncio.to_thread(
                 _br.build_default_boundary_briefing, agent, kind="boundary"
             )
-            await self._handoff_slot_seat(
-                slot, agent, reason=reason, briefing=doc, planned=True
-            )
+            await self._handoff_slot_seat(slot, agent, reason=reason, briefing=doc, planned=True)
             return True

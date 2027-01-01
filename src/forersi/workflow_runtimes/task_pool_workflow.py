@@ -279,19 +279,10 @@ class TaskPoolWorkflow(BaseWorkflow):
             self.knowledge_store.package_roots = (
                 self.effective_knowledge_roots() or self.knowledge_dirs
             )
-        record_path = (
-            WorkflowRunner.runtime_directory(self.session_directory)
-            / WorkflowConfig.SESSION_RECORD_NAME
+        WorkflowRunner.update_session_record_fields(
+            self.session_directory,
+            {"knowledge": [kb.slug for kb in self.session_knowledge]},
         )
-        try:
-            record = read_json_object(record_path)
-            if record is not None:
-                record["knowledge"] = [kb.slug for kb in self.session_knowledge]
-                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-        except OSError as error:
-            logger.warning(
-                "Failed to update session knowledge metadata at {}: {}", record_path, error
-            )
         if hasattr(self, "report_requested"):
             self.request_report_refresh()
 
@@ -2502,17 +2493,14 @@ class TaskPoolWorkflow(BaseWorkflow):
         stop_reason: str,
     ) -> None:
         """Update `runtime/workflow.json`, reclaim retired checkouts, and render final `report.md`."""
-        record_path = (
-            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+        WorkflowRunner.update_session_record_fields(
+            session_directory,
+            {
+                "state": WorkflowState.STOPPED.value,
+                "stop_reason": stop_reason,
+            },
+            preserve_mtime_when_not_running=False,
         )
-        try:
-            record = read_json_object(record_path)
-            if record is not None:
-                record["state"] = WorkflowState.STOPPED.value
-                record["stop_reason"] = stop_reason
-                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
-        except OSError as error:
-            logger.warning("Failed to finalize workflow record at {}: {}", record_path, error)
         with suppress(OSError):
             clear_coordinator_events(session_directory)
         with suppress(OSError):

@@ -39,6 +39,7 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.base_runtime import (
     LOOPBACK_MCP_TIMEOUT_SECONDS,
     AgentRuntime,
+    DeliveryMode,
     MessageDeliveryMode,
     resolve_ephemeral_subagent_auth,
 )
@@ -165,10 +166,9 @@ class CodexAgentRuntime(AgentRuntime):
         self.launched_system_prompt: str | None = None
         self.launched_directories: tuple[Path, ...] = self.accessible_directories()
         self.launched_skill_directories: tuple[Path, ...] = self.skill_directories
-        self.config_restart_pending = False
-        self.kick_in_progress = False
-        self.kick_done_event = asyncio.Event()
-        self.kick_done_event.set()
+        self.abort_in_progress = False
+        self.abort_done_event = asyncio.Event()
+        self.abort_done_event.set()
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation and interactive authentication
@@ -661,36 +661,11 @@ class CodexAgentRuntime(AgentRuntime):
         self._clear_thread_handles()
         return removed
 
-    async def preempt_and_steer(
-        self,
-        message: str,
-        *,
-        sender: str = "workflow",
-        preempt_background_wait: bool = True,
-    ) -> bool:
-        """Interrupt active Codex foreground tools/subagents over RPC and start a steered turn."""
-        if not message.strip():
-            raise ValueError("Codex preempt_and_steer requires a non-empty message.")
-        if not preempt_background_wait:
-            await self.send_message(
-                message,
-                mode="steer",
-                sender=sender,
-                preempt_background_wait=False,
-            )
-            return True
-        async with self.preempt_lock:
-            server = self.app_server
-            if self.closed or self.dormant or server is None or not self.turn_active:
-                raise RuntimeError("Codex member has no active workflow turn to preempt.")
-            await server.preempt_and_steer_turn(message)
-            return True
-
     async def abort_and_archive_turn(self) -> bool:
         """Kill `codex app-server` and its child tool/subagent tree out-of-band on turn timeout and archive thread."""
         async with self.preempt_lock:
-            self.kick_in_progress = True
-            self.kick_done_event.clear()
+            self.abort_in_progress = True
+            self.abort_done_event.clear()
             try:
                 with suppress(OSError):
                     await asyncio.to_thread(self.snapshot_active_thread)
@@ -701,25 +676,27 @@ class CodexAgentRuntime(AgentRuntime):
                 return await self.archive_active_conversation()
             finally:
                 try:
-                    await self.finalize_kicked_pane_and_permits()
+                    await self.finalize_aborted_pane_and_permits()
                 finally:
-                    self.kick_in_progress = False
-                    self.kick_done_event.set()
+                    self.abort_in_progress = False
+                    self.abort_done_event.set()
 
-    async def send_message(
+    async def _deliver_message(
         self,
         message: str,
-        mode: MessageDeliveryMode = "queue",
+        delivery: DeliveryMode,
         *,
         sender: str = "workflow",
-        preempt_background_wait: bool = False,
     ) -> None:
-        """Register and submit a `"queue"` or `"steer"` message over `self.app_server`."""
-        if mode not in {"queue", "steer"}:
-            raise ValueError(f"Unsupported Codex message delivery mode: {mode!r}")
-        if mode == "steer" and preempt_background_wait:
-            await self.preempt_and_steer(message, sender=sender, preempt_background_wait=True)
+        """Register and submit a queue, advisory steer, or preemptive steer over `self.app_server`."""
+        if delivery is DeliveryMode.STEER_PREEMPT:
+            async with self.preempt_lock:
+                server = self.app_server
+                if self.closed or self.dormant or server is None or not self.turn_active:
+                    raise RuntimeError("Codex member has no active workflow turn to preempt.")
+                await server.preempt_and_steer_turn(message)
             return
+        mode: MessageDeliveryMode = "queue" if delivery is DeliveryMode.QUEUE else "steer"
         if self.dormant and mode == "steer":
             raise RuntimeError("Codex member has no active workflow turn to steer.")
         if mode == "queue":
@@ -802,8 +779,8 @@ class CodexAgentRuntime(AgentRuntime):
 
     async def wait_for_settle(self) -> None:
         """Wait until `self.app_server` observes completion of all registered workflow inputs."""
-        if self.kick_in_progress:
-            await self.kick_done_event.wait()
+        if self.abort_in_progress:
+            await self.abort_done_event.wait()
         server = self.app_server
         if server is None:
             raise RuntimeError("Submit a Codex message before waiting for settle.")
@@ -814,8 +791,8 @@ class CodexAgentRuntime(AgentRuntime):
                 await asyncio.shield(self._sanitize_active_thread_after_encrypted_content_error())
             raise
         finally:
-            if self.kick_in_progress:
-                await self.kick_done_event.wait()
+            if self.abort_in_progress:
+                await self.abort_done_event.wait()
             with suppress(OSError):
                 await asyncio.to_thread(self.snapshot_active_thread)
             if self.headless_active and (

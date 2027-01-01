@@ -130,6 +130,8 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
         revision := workflow.task.current_task
     ):
         maintainer = await workflow.ensure_lead_member(workspace_id)
+        if await workflow.rotate_lead_if_needed(maintainer):
+            maintainer = await workflow.ensure_lead_member(workspace_id)
         if maintainer.active_candidate_id != workflow.checkpoint.active_candidate_id:
             maintainer.active_candidate_id = workflow.checkpoint.active_candidate_id
         if queued := tuple(workflow.checkpoint.pending_wake_reasons):
@@ -409,6 +411,18 @@ async def execute_maintenance_decision(
         workflow.checkpoint.pending_feedback = (
             f"Blind Checker rejected #{target_cid}: {verdict.reason}"
         )
+        prior_fb_path = _prior_checker_feedback_path(
+            workflow,
+            target_cid,
+            is_finish=decision.action == "finish",
+        )
+        await asyncio.to_thread(
+            _append_prior_checker_feedback,
+            prior_fb_path,
+            round_number=workflow.checkpoint.review_number,
+            rejection_kind=verdict.rejection_kind or "local_defect",
+            reason=verdict.reason,
+        )
         return False, ("checker_rework_requested",)
 
     if decision.action == "promote_candidate":
@@ -440,6 +454,39 @@ async def execute_maintenance_decision(
         )
         return (True, ()) if approved_closeout else (False, ("coordinator_closeout_rejected",))
     return False, ("candidate_promoted_continue",)
+
+
+def _prior_checker_feedback_path(
+    workflow: ForersiMaintainWorkflow,
+    candidate_id: str | None,
+    *,
+    is_finish: bool = False,
+) -> Path:
+    slug = "finish_signoff" if (is_finish or not candidate_id) else f"candidate_{candidate_id}"
+    return (
+        workflow.workflow_runtime_directory / "checker_claims" / f"prior_feedback_{slug}.md"
+    ).resolve()
+
+
+def _append_prior_checker_feedback(
+    path: Path,
+    *,
+    round_number: int,
+    rejection_kind: str,
+    reason: str,
+) -> None:
+    existing = ""
+    if path.is_file():
+        with suppress(OSError):
+            existing = path.read_text(encoding="utf-8")
+    header = (
+        "# Prior Blind Checker Rejection Feedback\n\n"
+        "Inspect the candidate worktree, complete modules, and verification evidence "
+        "BEFORE opening this file.\n"
+    )
+    entry = f"\n## Review Round {round_number} Rejected (`{rejection_kind}`)\n\n{reason.strip()}\n"
+    content = (existing.rstrip() + "\n" + entry) if existing.strip() else (header + entry)
+    write_private_text(path, content, dir_mode=AGENT_ACCESSIBLE_DIR_MODE)
 
 
 async def run_blind_check(
@@ -493,6 +540,11 @@ async def run_blind_check(
                 "\n".join(claim_sections) + "\n",
                 dir_mode=AGENT_ACCESSIBLE_DIR_MODE,
             )
+        prior_fb_candidate = _prior_checker_feedback_path(
+            workflow,
+            candidate.exploration_id,
+            is_finish=decision.action == "finish",
+        )
         ctx = {
             **_shared_prompt_ctx(workflow, revision, principle_root=audit_base),
             "change_ledger_headline": ledger.format_headline(),
@@ -500,6 +552,9 @@ async def run_blind_check(
             "worktree_path": str(audit_base),
             "is_finish": decision.action == "finish",
             "author_claim_path": author_claim_path,
+            "prior_checker_feedback_path": (
+                prior_fb_candidate if prior_fb_candidate.is_file() else None
+            ),
             "tool": MaintenanceCheckDecision.tool_name,
         }
         return await checker.ask(

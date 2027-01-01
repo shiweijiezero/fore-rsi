@@ -1374,15 +1374,49 @@ def sweep_orphaned_switch_temp_dirs(workspaces_root: Path) -> set[Path]:
     return affected_common_dirs
 
 
+_GIT_GC_AUTO_INTERVAL_SECONDS = 1800.0
+_GIT_GC_LAST_RUN_GUARD = threading.Lock()
+_GIT_GC_LAST_RUN_MONO: dict[Path, float] = {}
+
+
+def _maybe_run_git_gc_auto(common_dir: Path) -> None:
+    """Trigger bounded non-fatal `git gc --auto` at most once per `_GIT_GC_AUTO_INTERVAL_SECONDS`."""
+    import subprocess
+    import time
+
+    from forersi.workflow_runtimes.workspaces.provisioning import (
+        clean_git_subprocess_env,
+        run_git,
+    )
+
+    resolved = common_dir.resolve()
+    now = time.monotonic()
+    with _GIT_GC_LAST_RUN_GUARD:
+        last_run = _GIT_GC_LAST_RUN_MONO.get(resolved)
+        if last_run is not None and (now - last_run) < _GIT_GC_AUTO_INTERVAL_SECONDS:
+            return
+        _GIT_GC_LAST_RUN_MONO[resolved] = now
+    if not resolved.is_dir():
+        return
+    with suppress(OSError, subprocess.SubprocessError):
+        run_git(
+            resolved,
+            ["--git-dir", str(resolved), "gc", "--auto", "--quiet"],
+            env=clean_git_subprocess_env(),
+            timeout=60,
+        )
+
+
 def prune_affected_git_repositories(
     common_dirs: Collection[Path],
     *,
     shared_cache: SharedCache | None = None,
 ) -> None:
-    """Prune stale Git worktree admin directories for each affected `common_dir` and `shared_cache`."""
+    """Prune stale Git worktree admin directories and trigger periodic `git gc --auto`."""
     if not common_dirs:
         return
     for common_dir in dict.fromkeys(path.resolve() for path in common_dirs):
         prune_git_common_dir(common_dir)
+        _maybe_run_git_gc_auto(common_dir)
     if shared_cache is not None:
         shared_cache.prune_worktrees()

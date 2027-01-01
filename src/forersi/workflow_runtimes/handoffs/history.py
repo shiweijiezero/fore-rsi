@@ -6,7 +6,8 @@
 Pairs each shift's mechanically filtered text view (zero LLM rewriting, ~90% smaller across
 `agy`, `codex`, `claude`, and `pi`, with exact `[Lstart-Lend]` pointers) with the complete raw
 JSONL transcript inside a single `<= 8 KB` rolling directory index:
-  - Cross-window rotation (2 compactions + 55% refill) and same-window compaction: anchor first on
+  - Cross-window rotation (`Explorer` entering `REFLECT` at `>= 3` compactions; other stateful
+    roles at `4` compactions + `55%` refill, force `5`) and same-window compaction: anchor first on
     live on-disk files (`operator_intent.md`, `exploration_map.md`, active workspace, and seat
     register), then use `read_file` selectively across the full arc of the filtered text view in
     as many passes as needed (never read only the tail), and jump to specific `[Lstart-Lend]`

@@ -843,7 +843,11 @@ class ExplorationPool:
                     not in already_archived_keys
                 ]
                 stage_number = history[-1].stage + 1 if history else 1
-                if unarchived_measurements or duration_secs > 0 or item.measured_at_seconds is not None:
+                if (
+                    unarchived_measurements
+                    or duration_secs > 0
+                    or item.measured_at_seconds is not None
+                ):
                     stage = StageEvaluationRecord(
                         stage=stage_number,
                         duration_seconds=duration_secs,

@@ -182,7 +182,6 @@ class BaseCoordinatorAgent(BaseAgent):
             tools.extend(
                 [
                     register_agent_tool(self.complete_escalation_arbitration),
-                    register_agent_tool(self.complete_checkpoint_review),
                     register_agent_tool(self.complete_closeout_verification),
                 ]
             )
@@ -286,30 +285,6 @@ class BaseCoordinatorAgent(BaseAgent):
             )
         self._finalize_coordinator_settlement(CoordinatorStep.ARBITRATE_ESCALATION)
         return {"arbitrated": True, "summary": cleaned_summary}
-
-    async def complete_checkpoint_review(
-        self,
-        summary: str,
-        *,
-        aligned_with_user_intent: bool = True,
-        followup_directions: list[str] | None = None,
-    ) -> dict[str, object]:
-        """Settle `REVIEW_CHECKPOINT` after auditing stage alignment against original user intent and budget."""
-        cleaned_summary, cleaned_directions = self._prepare_coordinator_settlement(
-            "complete_checkpoint_review", summary, followup_directions
-        )
-        if not aligned_with_user_intent or cleaned_directions:
-            if cleaned_directions:
-                self.workflow.enqueue_coordinator_followup_directions(
-                    cleaned_directions,
-                    source_summary=cleaned_summary,
-                )
-            await self.workflow.relay_operator_intent_update(
-                cleaned_summary,
-                sender=self.get_full_name(),
-            )
-        self._finalize_coordinator_settlement(CoordinatorStep.REVIEW_CHECKPOINT)
-        return {"reviewed": True, "aligned_with_user_intent": bool(aligned_with_user_intent)}
 
     async def complete_closeout_verification(
         self,
@@ -1634,13 +1609,20 @@ def coordinator_transcript_paths(session_directory: Path) -> list[str]:
 
 
 def bump_operator_intent_revision(session_directory: Path) -> int:
-    """Increment and persist `<session>/runtime/.operator-intent-revision.json`."""
-    next_revision = read_operator_intent_revision(session_directory) + 1
+    """Increment and persist `<session>/runtime/.operator-intent-revision.json` under a cross-process lock."""
+    from forersi.utils.paths import exclusive_file_lock
+
     state_path = (
         WorkflowRunner.runtime_directory(session_directory) / OPERATOR_INTENT_STATE_FILENAME
     )
     state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(state_path, json.dumps({"revision": next_revision}) + "\n")
+    lock_path = state_path.with_name(f".{OPERATOR_INTENT_STATE_FILENAME}.lock")
+    with exclusive_file_lock(lock_path, timeout_seconds=10.0):
+        next_revision = read_operator_intent_revision(session_directory) + 1
+        write_private_text(
+            state_path,
+            json.dumps({"revision": next_revision}, allow_nan=False) + "\n",
+        )
     return next_revision
 
 

@@ -770,15 +770,12 @@ class KnowledgeAgent(BaseAgent):
                             continue
                         if pub_conflict_bytes.get(rel) == draft_conflict_bytes.get(rel):
                             continue
-                        edited_after_report = (
-                            self._conflict_reported_draft_stats is not None
-                            and (
-                                draft_meta != self._conflict_reported_draft_stats.get(rel)
-                                or (
-                                    self._conflict_reported_draft_bytes is not None
-                                    and draft_conflict_bytes.get(rel)
-                                    != self._conflict_reported_draft_bytes.get(rel)
-                                )
+                        edited_after_report = self._conflict_reported_draft_stats is not None and (
+                            draft_meta != self._conflict_reported_draft_stats.get(rel)
+                            or (
+                                self._conflict_reported_draft_bytes is not None
+                                and draft_conflict_bytes.get(rel)
+                                != self._conflict_reported_draft_bytes.get(rel)
                             )
                         )
                         if draft_meta != baseline_for_conflict.get(rel) and (

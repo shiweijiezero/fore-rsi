@@ -15,6 +15,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import replace
+from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar, Literal, NotRequired, Protocol, TypedDict, cast
 from urllib.parse import quote, unquote
@@ -27,7 +28,6 @@ from forersi.agent_runtimes.account_profiles import (
     SIGNED_OUT_PROFILE_ID,
     CredentialMode,
     SessionApiKeyEntry,
-    SessionAuthMode,
     active_account_profile_stamp,
     bind_member_session_oauth_lease,
     classify_profile_quota_or_auth_fault,
@@ -94,6 +94,34 @@ from forersi.utils.terminal import (
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 
 type MessageDeliveryMode = Literal["queue", "steer"]
+
+
+class DeliveryMode(StrEnum):
+    """Explicit message delivery mode unifying idle queue, advisory steer, and preemptive steer."""
+
+    QUEUE = "queue"
+    STEER_ADVISORY = "steer_advisory"
+    STEER_PREEMPT = "steer_preempt"
+
+
+def resolve_delivery_mode(
+    mode: MessageDeliveryMode | DeliveryMode,
+    *,
+    preempt_background_wait: bool = False,
+) -> DeliveryMode:
+    """Normalize `(mode, preempt_background_wait)` into one explicit `DeliveryMode`."""
+    if isinstance(mode, DeliveryMode):
+        if mode is DeliveryMode.STEER_ADVISORY and preempt_background_wait:
+            return DeliveryMode.STEER_PREEMPT
+        return mode
+    if mode == "queue":
+        return DeliveryMode.QUEUE
+    if mode == "steer":
+        return (
+            DeliveryMode.STEER_PREEMPT if preempt_background_wait else DeliveryMode.STEER_ADVISORY
+        )
+    raise ValueError(f"Unsupported message delivery mode: {mode!r}")
+
 
 AGENT_STATE_METADATA_KEY = "forersi_state"
 AGENT_WAIT_TARGET_METADATA_KEY = "forersi_wait_target"
@@ -179,6 +207,7 @@ __all__ = [
     "RESUMABLE_PAUSED_WORKFLOW_TOKENS",
     "TERMINAL_PANE_STATES",
     "AgentRuntime",
+    "DeliveryMode",
     "InboxMessage",
     "MessageDeliveryMode",
     "PromptStartTimeout",
@@ -186,6 +215,7 @@ __all__ = [
     "append_preempt_process_recovery_notice",
     "member_pane_key",
     "parse_member_pane_key",
+    "resolve_delivery_mode",
     "resolve_ephemeral_subagent_auth",
     "resolve_inactive_member_state",
 ]
@@ -1032,12 +1062,10 @@ class AgentRuntime(ABC):
         Preserves the active native session/thread/conversation ID so the running `wait_for_settle()`
         absorbs the mid-turn interruption and continues waiting for the steered continuation turn.
         """
-        await self.send_message(
-            message,
-            mode="steer",
-            sender=sender,
-            preempt_background_wait=preempt_background_wait,
+        delivery = (
+            DeliveryMode.STEER_PREEMPT if preempt_background_wait else DeliveryMode.STEER_ADVISORY
         )
+        await self.send_message(message, mode=delivery, sender=sender)
         return True
 
     async def abort_and_archive_turn(self) -> bool:
@@ -1050,7 +1078,7 @@ class AgentRuntime(ABC):
         """
         return await self.reset_conversation()
 
-    async def finalize_kicked_pane_and_permits(self) -> None:
+    async def finalize_aborted_pane_and_permits(self) -> None:
         """Release turn permits, clear buffered prompts/steers, and refresh the dormant pane view."""
         self._cancel_headless_keepalive_timer()
         await self._cancel_headless_preview_task()
@@ -1086,22 +1114,34 @@ class AgentRuntime(ABC):
         if self.current_pane_state not in TERMINAL_PANE_STATES:
             await self.ensure_turn_ready()
 
-    @abstractmethod
     async def send_message(
         self,
         message: str,
-        mode: MessageDeliveryMode = "queue",
+        mode: MessageDeliveryMode | DeliveryMode = "queue",
         *,
         sender: str = "workflow",
         preempt_background_wait: bool = False,
     ) -> None:
-        """Deliver `message` to the native conversation via `"queue"` or `"steer"` mode.
+        """Deliver `message` to the native conversation via `DeliveryMode` (`queue` / advisory / preempt).
 
-        Called by `BaseAgent.send_message` after prepending queued workflow notices. Implementations
-        must deliver `message` through a private control channel without clobbering any human draft
-        in the interactive prompt editor. When `preempt_background_wait=False`, steering must remain
-        strictly advisory and never terminate active background waits or subprocess trees.
+        Called by `BaseAgent.send_message` after prepending queued workflow notices. Validates
+        non-empty input and normalizes `(mode, preempt_background_wait)` once before delegating to
+        each harness's `_deliver_message(message, delivery, sender=sender)`.
         """
+        delivery = resolve_delivery_mode(mode, preempt_background_wait=preempt_background_wait)
+        if not message.strip():
+            raise ValueError(f"{self.harness_name} requires a non-empty {delivery.value} message.")
+        await self._deliver_message(message, delivery, sender=sender)
+
+    @abstractmethod
+    async def _deliver_message(
+        self,
+        message: str,
+        delivery: DeliveryMode,
+        *,
+        sender: str = "workflow",
+    ) -> None:
+        """Harness-specific delivery for `DeliveryMode.{QUEUE,STEER_ADVISORY,STEER_PREEMPT}`."""
 
     def enqueue_prompt(
         self,
@@ -1478,7 +1518,7 @@ class AgentRuntime(ABC):
             default_model=self.agent_config.model,
         )
 
-    def session_auth_mode(self) -> SessionAuthMode:
+    def session_auth_mode(self) -> CredentialMode:
         """Return `'api_key'`, `'oauth'`, or `'default'` for this member's enclosing session."""
         return describe_session_auth(
             self.harness_name,

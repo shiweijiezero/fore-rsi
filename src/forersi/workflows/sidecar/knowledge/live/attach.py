@@ -7,7 +7,7 @@ Wakeup lifecycle (zero idle polling, zero online Checker loop):
     1. `#0` baseline settles --> async opening pioneer turn (`opening_pioneer_done=True`).
     2. Afterward, sleep at 0 CPU / 0 tokens until either a direct teammate/`Watchdog`/`Coordinator`
        message arrives OR new settled nodes exist and the gentle periodic interval has elapsed.
-    3. Unified 2-compaction 55% lossless rotation via `rotate_lead_if_needed`.
+    3. Unified 4-compaction 55% (force 5) lossless rotation via `rotate_lead_if_needed`.
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ from .workflow import (
     evaluate_live_wake,
     has_settled_baseline,
     normalize_focus_note,
+    resolve_last_mature_settled_count,
     resolve_last_positive_settled_count,
     resolve_live_pacing_params,
     resolve_live_wake_reason,
@@ -372,7 +373,11 @@ class AttachedKnowledgeLiveSidecar:
                 sub_wf.checkpoint,
                 items,
             )
-            if migrated:
+            baseline_mature, migrated_mature = resolve_last_mature_settled_count(
+                sub_wf.checkpoint,
+                items,
+            )
+            if migrated or migrated_mature:
                 sub_wf.save_checkpoint()
 
             policy_fn = getattr(self.parent, "effective_exploration_policy", None)
@@ -403,6 +408,7 @@ class AttachedKnowledgeLiveSidecar:
                 items,
                 last_seen_settled_count=sub_wf.checkpoint.last_seen_settled_count,
                 last_positive_settled_count=baseline_positive,
+                last_mature_settled_count=baseline_mature,
                 last_turn_epoch=sub_wf.checkpoint.last_turn_epoch,
                 opening_pioneer_done=sub_wf.checkpoint.opening_pioneer_done,
                 interval_seconds=eff_interval,
@@ -477,6 +483,7 @@ class AttachedKnowledgeLiveSidecar:
                 focuses=tuple(sub_wf.checkpoint.pending_focuses),
                 settled_count=wake_eval.settled_count,
                 positive_settled_count=wake_eval.positive_settled_count,
+                mature_settled_count=wake_eval.mature_settled_count,
                 is_stagnation_scouting_turn=wake_eval.is_stagnation_scouting_turn,
                 network_reachability=net_state,
                 baseline_settled=baseline_settled,

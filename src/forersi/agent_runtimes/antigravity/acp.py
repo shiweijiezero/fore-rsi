@@ -98,17 +98,20 @@ async def check_auth_method(
     except (OSError, EOFError, RequestError, TimeoutError, RuntimeError):
         return False
     finally:
-        import anyio
+        from forersi.utils.process import shield_async_cleanup
 
-        with anyio.CancelScope(shield=True):
+        async def _cleanup_acp_probe() -> None:
             try:
                 with suppress(Exception):
                     await connection.close()
                 with suppress(OSError, TimeoutError, RuntimeError):
-                    process.stdin.close()
-                    await asyncio.wait_for(process.stdin.wait_closed(), timeout=2.0)
+                    if (stdin := process.stdin) is not None:
+                        stdin.close()
+                        await asyncio.wait_for(stdin.wait_closed(), timeout=2.0)
             finally:
                 await terminate_process_tree(process, timeout=2.0, job=job)
+
+        await shield_async_cleanup(_cleanup_acp_probe())
 
 
 def extract_user_request(content: str) -> str:

@@ -152,12 +152,15 @@ def fold_oversized_text(
 
     folded = "\n".join(sections)
     if len(folded.encode("utf-8", errors="replace")) > max_inline_bytes:
-        folded = (
-            folded.encode("utf-8", errors="replace")[: max(64, max_inline_bytes - 4)]
-            .decode("utf-8", errors="ignore")
-            .rstrip()
-            + "\n..."
-        )
+        encoded = folded.encode("utf-8", errors="replace")
+        if max_inline_bytes >= 4:
+            folded = (
+                encoded[: max_inline_bytes - 3].decode("utf-8", errors="ignore").rstrip() + "..."
+            )
+            while len(folded.encode("utf-8", errors="replace")) > max_inline_bytes:
+                folded = folded[:-4] + "..." if len(folded) > 4 else folded[:max_inline_bytes]
+        else:
+            folded = encoded[:max_inline_bytes].decode("utf-8", errors="ignore")
     return folded, spill_path
 
 
@@ -199,12 +202,16 @@ def fold_oversized_mcp_result(
         if sz <= fair_share:
             remaining_budget -= sz
         else:
-            for cap_key, _ in ordered[idx:]:
-                field_caps[cap_key] = max(256, fair_share)
+            remainder = remaining_budget - fair_share * remaining_count
+            for offset, (cap_key, _) in enumerate(ordered[idx:]):
+                field_caps[cap_key] = max(0, fair_share + (1 if offset < remainder else 0))
             break
 
     updated = dict(result)
     for key, cap in field_caps.items():
+        if cap <= 0:
+            updated[key] = ""
+            continue
         folded_val, _ = fold_oversized_text(
             updated[key],
             log_directory=log_directory,
