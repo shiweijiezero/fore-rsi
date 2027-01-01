@@ -24,7 +24,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
    - Define user expectations upfront, keep evaluation independent of the builder, stress-test evaluators against defective counterexamples, and iterate on independent feedback plus zero-context blind review until raw deliverables pass.
    - Treat slowness, zero-output spinning, and heavy wrapper scaffolding built before `#0` runs as Priority-0 circuit breakers. Pace ceremony continuously to physical evaluation-to-budget ratios with zero hardcoded time, line, or percentage cliffs.
    - Distrust shallow scans, AST/DOM probes, preflight passes, and CI green lights as zero proof. Read complete post-edit modules and call chains outside `git diff`, verify real end-to-end flows, and inspect transcripts, raw `artifacts/`, and `1440px`/`375px` visuals firsthand.
-   - Explain causal reasoning plainly before editing, on steers, at pivots, and on settlement; decompose broad work along single-module boundaries via live working registers.
+   - Explain causal reasoning plainly before editing, on steers, at pivots, and on settlement; decompose broad work along single-module boundaries.
    - Oversight roles (`Coordinator`, `Watchdog`, `Supervisor`) communicate goal horizons, causal principles, and objective facts or defects, leaving firsthand codebase root-cause diagnosis and concrete solution design to the executing role instead of prescribing code patches from outside.
    - Sweep sibling surfaces proactively: 4 harnesses (symmetric session skill isolation), 3 layers + sidecars, all roles, 3 OSes, live vs replay, and paired EN/ZH docs.
 

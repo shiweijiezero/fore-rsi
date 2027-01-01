@@ -82,7 +82,6 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
     is_conversation_local_turn_fault,
     isolate_local_worker_fault,
 )
-from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.workspaces.provisioning import compute_workspace_fingerprint
 
 from .checkpoint import EXPERIMENTERS_WORKGROUP_NAME, EvaluationMode
@@ -1503,21 +1502,12 @@ class ExperimenterDriver:
                 "viewer_member": agent.get_full_name(),
             },
         )
-        agent.dispatched_step_turns += 1
-        reanchor = [
-            wf.operator_intent_path,
-            *resolve_principle_paths(("eval", "oversight", "code_style", "ui_copy")),
-        ]
-        if wf.reference_landmarks_path.is_file():
-            reanchor.insert(1, wf.reference_landmarks_path)
         wdir = self.worker_dir(agent.agent_name)
         base_ctx: dict[str, object] = {
             "eval_worker_dir": wdir,
             "eval_workers_root": self.eval_workers_root(),
             "private_eval_dir": self.private_eval_dir(),
             "peer_experimenters": self.peer_worker_dirs(agent.agent_name),
-            "compaction_reanchor_due": compaction_due,
-            "principle_reanchor_paths": reanchor,
             **extra,
         }
         body = wf.render_role_prompt(template, base_ctx)

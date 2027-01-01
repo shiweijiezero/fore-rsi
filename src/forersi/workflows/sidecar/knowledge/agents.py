@@ -73,6 +73,7 @@ from forersi.workflow_runtimes.knowledge.store import (
     _is_auto_index_rel,
     _is_card_rel,
     cleanup_knowledge_bytecode_artifacts,
+    find_enclosing_companion_card,
     initialize_empty_knowledge_tree,
     is_companion_overlay_only_dir,
     knowledge_template_path,
@@ -214,16 +215,20 @@ def _find_oversized_knowledge_cards(
     max_bytes: int = MAX_KNOWLEDGE_CARD_UTF8_BYTES,
 ) -> list[tuple[str, int]]:
     """Return `(rel_path, utf8_bytes)` for any touched non-index card `.md` exceeding `max_bytes`."""
+    resolved_root = kb_dir.expanduser().resolve()
     oversized: list[tuple[str, int]] = []
     for rel in dirty_kb_rels:
         if not rel.endswith(".md") or _is_auto_index_rel(rel):
             continue
-        candidate = kb_dir / rel
+        candidate = resolved_root / rel
         if not candidate.is_file():
             continue
-        # Companion Markdown docs inside `<category>/<slug>/` (when `<category>/<slug>.md` exists)
-        # hold long code coordinates or reference extracts and are exempt from the 25 KiB card cap.
-        if candidate.parent != kb_dir and candidate.parent.with_suffix(".md").is_file():
+        # Companion Markdown docs at any depth under `<category>/<slug>/` hold long code
+        # coordinates or reference extracts and are exempt from the 25 KiB card cap.
+        if (
+            find_enclosing_companion_card(candidate.resolve(strict=False), resolved_root)
+            is not None
+        ):
             continue
         size = candidate.stat().st_size
         if size > max_bytes:
@@ -1197,11 +1202,6 @@ class KnowledgeWorkflowBase[
             "article_template_path": knowledge_template_path(language="en"),
             "article_zh_template_path": knowledge_template_path(language="zh"),
             "principle_paths": standards,
-            "principle_reanchor_paths": [
-                *([str(local_intent)] if local_intent is not None else []),
-                str(operator_intent_file_path(target_session)),
-                *standards,
-            ],
         }
 
     def render_role_prompt(

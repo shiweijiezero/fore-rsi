@@ -80,7 +80,7 @@ The same `<slug>.md` and `<slug>/` layout covers five visibility scenarios witho
 
 `validate_knowledge_tree` and `validate_companion_overlay_tree` verify path safety, reject symlinks and unindexed files, check intra-package relative links, and confirm every companion or overlay folder matches an indexed card.
 
-During live, distill, and survey turns, `submit_knowledge_turn` edits inside an isolated private draft workspace (`runtime/workflow/draft/`), cleans bytecode, rebuilds affected recursive `index.md` files, verifies touched paths and links, and publishes atomically. `Watchdog` spot-checks published cards asynchronously against primary evidence.
+During live, distill, and survey turns, `knowledge-1` edits the target `knowledge/` directory directly and calls `submit_knowledge_turn` to clean bytecode, enforce symlink/link/25 KB bounds, rebuild affected recursive `index.md` files atomically, and sync SQLite FTS5. `Watchdog` spot-checks cards asynchronously against primary evidence.
 
 ## Mount packages and subtopic slices
 

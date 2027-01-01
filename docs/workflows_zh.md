@@ -217,8 +217,8 @@ super().__init__(
 
 | 切换时机 | `<session>/runtime/` 下的持久化档案 | 自动继承内容 |
 | --- | --- | --- |
-| 同窗自动压缩（未满 2 次或回涨不足 55%） | `harnesses/` 下本班完整原始记录 + `workflow/heritage/<workgroup>--<seat_base>_index.md` | 不改系统前缀、保留 KV 缓存；下回合队尾自然语言提示其重读本班一手原文、`operator_intent.md` 与当前工作记录 |
-| 满 2 次压缩后 55% 水位换班与跨模型配额切换 | `harnesses/` 下最近 3 班原始记录、`workflow/heritage/<workgroup>--<seat_base>_index.md`、`registers/<seat>.md` | 直读最近 3 班完整无损原始对话档案，按目录索引翻阅更早班次，配合完整席位工作记录（含底部受保护持久手记）与小于 12 KB 的现场指针 |
+| 同窗自动压缩（未达换班水位） | `harnesses/` 下本班完整原始记录 + `workflow/heritage/<workgroup>--<seat_base>_index.md` | 不改系统前缀、保留 KV 缓存；下回合队尾单一自然语言提示其重读过滤纯文字视图、本班完整原文、`operator_intent.md` 与现场工作区路径 |
+| 干净边界换班与跨模型配额切换 | `harnesses/` 下最近 3 班原始记录 + `workflow/heritage/<workgroup>--<seat_base>_index.md` | 直读最近 3 班过滤视图与完整无损原始对话档案，按目录索引翻阅更早班次，配合单一去重且小于 12 KB 的现场磁盘锚点 |
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 
@@ -279,7 +279,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/work.j2" %}`（或 `study.j2` / `reflect.j2`）覆盖指定模板块。
 
-内置首轮简报与热索引汇总前沿节点相对 `#0` 的增删行数、最大修改模块体量、实验周转耗时比与 `TaskConstraints` 合流参数，同时列出在途候选预期净增幅、待合流垫脚石、头号未闭合瓶颈占比及已证伪死路三元组。
+内置交接块与热索引汇总前沿节点相对 `#0` 的增删行数、最大修改模块体量、实验周转耗时比与 `TaskConstraints` 合流参数，同时列出在途候选预期净增幅、待合流垫脚石、头号未闭合瓶颈占比及已证伪死路三元组。
 
 ### 评测编排与垫脚石晋级
 

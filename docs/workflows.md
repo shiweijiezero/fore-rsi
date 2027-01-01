@@ -219,8 +219,8 @@ Anchor turns (Turn 1, boundary rotation, model-quota failover, and task updates)
 
 | Lifecycle transition | Persisted files under `<session>/runtime/` | What carries forward |
 | --- | --- | --- |
-| Same-window auto-compaction (`< 2` compactions or `< 55%` refill) | Active raw transcript under `harnesses/` + `workflow/heritage/<workgroup>--<seat_base>_index.md` | System KV prefix stays untouched; a plain-language tail note points to the full raw transcript, active `operator_intent.md`, and working register so the agent re-reads firsthand context |
-| Post-2-compaction 55% boundary rotation or model-quota failover | Latest 3 shifts' raw transcripts under `harnesses/`, `workflow/heritage/<workgroup>--<seat_base>_index.md`, `registers/<seat>.md` | Direct full-read paths to the latest 3 shifts' lossless raw transcripts, a chronological index for earlier shifts on demand, complete seat register (with protected bottom scratchpad), and `< 12 KB` live pointers |
+| Same-window auto-compaction (below rotation watermark) | Active raw transcript under `harnesses/` + `workflow/heritage/<workgroup>--<seat_base>_index.md` | System KV prefix stays untouched; a single plain-language tail note points to the filtered text transcript, full raw transcript, active `operator_intent.md`, and live workspace anchors so the agent re-reads firsthand context |
+| Clean boundary rotation or model-quota failover | Latest 3 shifts' raw transcripts under `harnesses/` + `workflow/heritage/<workgroup>--<seat_base>_index.md` | Direct full-read paths to the latest 3 shifts' filtered and lossless raw transcripts, a chronological index for earlier shifts on demand, and one deduplicated `< 12 KB` handoff block of live disk anchors |
 
 ## Extend `TaskDefaultWorkflow`
 
@@ -283,7 +283,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 Templates in `PACKAGE_DIR / "prompts"` override named blocks from `task-default` via `{% extends "task-default/explorer/work.j2" %}` (or `study.j2` / `reflect.j2`).
 
-Built-in Turn-1 briefings and hot indexes summarize frontier line-count deltas against `#0`, largest modified modules, evaluation turnaround ratios, and `TaskConstraints` cadence settings. They also surface expected gains over strongest parents, unabsorbed stepping stones, top unclosed bottlenecks, and verified dead-end triples.
+Built-in handoff blocks and hot indexes summarize frontier line-count deltas against `#0`, largest modified modules, evaluation turnaround ratios, and `TaskConstraints` cadence settings. They also surface expected gains over strongest parents, unabsorbed stepping stones, top unclosed bottlenecks, and verified dead-end triples.
 
 ### Evaluation orchestration and stepping stones
 

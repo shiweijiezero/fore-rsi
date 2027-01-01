@@ -32,7 +32,6 @@ from forersi.workflow_runtimes.handoffs import briefing as _br
 from forersi.workflow_runtimes.handoffs import turn_errors as _te
 from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
-from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.workspaces import reclamation as _reclaim
 from forersi.workflows.sidecar.checker.checker import PublicationCandidateSpec
 
@@ -1068,12 +1067,6 @@ class ExplorerPoolDriver:
             "viewer_member": agent.get_full_name(),
         }
         user_hdr = wf.render_role_prompt("common/user.j2", hdr, exploration_id=slot.active_item_id)
-        agent.dispatched_step_turns += 1
-        reanchor = [
-            *resolve_principle_paths(("eval", "oversight", "code_style")),
-        ]
-        if wf.reference_landmarks_path.is_file():
-            reanchor.insert(0, wf.reference_landmarks_path)
         active = next((i for i in items if i.exploration_id == slot.active_item_id), None)
         is_opening_baseline = not wf.has_baseline_item()
         ctx: dict[str, Any] = {
@@ -1085,7 +1078,6 @@ class ExplorerPoolDriver:
             "reference_directories": [str(r.directory.resolve()) for r in wf.reference_sessions],
             "time_budget_seconds": _ts.resolve_effective_time_budget(wf.session_directory),
             "has_baseline": not is_opening_baseline,
-            "principle_reanchor_paths": reanchor,
         }
         ws_str = active.code_workspace_path if active else ""
         ws = Path(ws_str).resolve() if (ws_str and Path(ws_str).is_dir()) else None

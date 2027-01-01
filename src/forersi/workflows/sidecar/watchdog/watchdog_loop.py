@@ -467,7 +467,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                         if not rec.restored
                     ],
                     "principle_paths": standards,
-                    "compaction_reanchor_due": watchdog.compaction_reanchor_due,
                 },
             )
             user_hdr = workflow.render_role_prompt(

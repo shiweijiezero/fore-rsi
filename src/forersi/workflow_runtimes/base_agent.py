@@ -269,7 +269,6 @@ class BaseAgent:
         self._stream_compactions_in_turn: int = 0
         self._in_workflow_turn_wait: bool = False
         self.observed_call_count: int = 0
-        self.dispatched_step_turns: int = 0
         self.observed_conversation_key: str = ""
         self._turns_settled_in_window: int = 0
         self.compaction_detected_since_last_step: bool = False
@@ -731,16 +730,6 @@ class BaseAgent:
         if pending_handoff:
             composed = f"{pending_handoff}\n\n{composed}"
 
-        is_anchor_turn = bool(is_fresh_turn1 or pending_handoff is not None or reanchor_triggered)
-        if is_anchor_turn and (
-            self.agent_runtime.operator_chat_owned or self.role_name == "Coordinator"
-        ):
-            coord_reg = self.persistent_register_path()
-            if coord_reg is not None and coord_reg.is_file() and str(coord_reg) not in composed:
-                composed = (
-                    f"{composed.rstrip()}\n\nYour Coordinator register is at `{coord_reg}`; "
-                    "read it directly with `read_file` whenever you need to check open threads."
-                )
         if not pending_handoff and reanchor_triggered and not omit_compaction_note:
             intent_path = resolve_session_brief_path(
                 self.resolve_operator_intent_session_dir(), OPERATOR_INTENT_FILENAME
@@ -751,6 +740,17 @@ class BaseAgent:
             ).strip()
             if reanchor_note and reanchor_note not in composed:
                 composed = f"{composed.rstrip()}\n\n{reanchor_note}"
+
+        is_anchor_turn = bool(is_fresh_turn1 or pending_handoff is not None or reanchor_triggered)
+        if is_anchor_turn and (
+            self.agent_runtime.operator_chat_owned or self.role_name == "Coordinator"
+        ):
+            coord_reg = self.persistent_register_path()
+            if coord_reg is not None and coord_reg.is_file() and str(coord_reg) not in composed:
+                composed = (
+                    f"{composed.rstrip()}\n\nYour Coordinator register is at `{coord_reg}`; "
+                    "read it directly with `read_file` whenever you need to check open threads."
+                )
         return composed
 
     def pending_inbox(self) -> list[InboxMessage]:
@@ -1596,16 +1596,22 @@ class BaseAgent:
                 needs_full_intent = (
                     is_fresh_turn1 or pending_handoff is not None or reanchor_triggered
                 )
+                mid_session_update = revision_changed and self.delivered_operator_intent_rev >= 0
                 if (
                     current_rev >= 0
                     and not intent_already_in_transcript
-                    and not payload_carries_intent_path
-                    and (revision_changed or needs_full_intent)
+                    and (
+                        mid_session_update
+                        or (
+                            (revision_changed or needs_full_intent)
+                            and not payload_carries_intent_path
+                        )
+                    )
                 ):
                     intent_context_block, _ = await asyncio.to_thread(
                         format_operator_intent_pointer,
                         intent_session_dir,
-                        updated=(not needs_full_intent and self.delivered_operator_intent_rev >= 0),
+                        updated=(mid_session_update and not needs_full_intent),
                     )
                     self.last_dispatched_operator_intent_rev = current_rev
                 elif current_rev >= 0 and (
@@ -3339,7 +3345,6 @@ class BaseAgent:
         self._turn_compaction_baseline = 0
         self._stream_compactions_in_turn = 0
         self.observed_call_count = 0
-        self.dispatched_step_turns = 0
         self.observed_conversation_key = ""
         self._turns_settled_in_window = 0
         self.compaction_detected_since_last_step = False
@@ -3519,8 +3524,8 @@ class BaseAgent:
             await self.run_unstructured_turn(
                 "Your Coordinator seat opened a fresh conversation window after local session "
                 "store recovery. Read the latest raw shift transcript slices from beginning to "
-                "end (do not skim only the tail) and check the shift directory index listed at "
-                "the top of your Turn-1 briefing via `read_file`, verify `operator_intent.md`, "
+                "end (do not skim only the tail) and check the shift directory index listed in "
+                "the handoff block above via `read_file`, verify `operator_intent.md`, "
                 "`explorations/exploration_map.md` (when present), and any Coordinator register "
                 "on disk, then post one short natural sentence letting the user know the window "
                 "is ready.",

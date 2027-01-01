@@ -1190,7 +1190,7 @@ class LeadCheckerPoolWorkflow[
         *,
         persist_checkpoint: bool = True,
     ) -> bool:
-        """Retire an idle over-quota lead or checker member, preserving 4D handoff onto `-2/-3` when lead quota remains."""
+        """Retire an idle over-quota lead or checker member, preserving lossless handoff onto `-2/-3` when lead quota remains."""
         if not member.can_retire_if_over_quota():
             return False
         prior_name = member.agent_name
@@ -1354,7 +1354,7 @@ class LeadCheckerPoolWorkflow[
         fallback_agent: BaseAgent | None = None,
         sync_target_scheduler: Any | None = None,
     ) -> bool:
-        """Mark the exhausted agent's model depleted; replace onto `-2/-3` with 4D heritage when backup quota exists."""
+        """Mark the exhausted agent's model depleted; replace onto `-2/-3` with lossless shift heritage when backup quota exists."""
         exhausted_agent = error.agent or fallback_agent
         prior_name = exhausted_agent.agent_name if exhausted_agent is not None else ""
         prior_full = exhausted_agent.get_full_name() if exhausted_agent is not None else ""

@@ -284,8 +284,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             "upstream_issues_path": workflow.upstream_issues_path(),
             "operator_intent_path": operator_intent_file_path(workflow.session_directory),
             "principle_paths": supervisor_principle_file_paths(),
-            "compaction_reanchor_due": supervisor.compaction_reanchor_due,
-            "principle_reanchor_paths": supervisor_principle_file_paths(),
             "stop_conditions": list(rev.task_submission.constraints.stop_conditions),
             "inner_telemetry_header": await asyncio.to_thread(
                 build_status_header, inner_dir, wake_reasons=wake_reasons

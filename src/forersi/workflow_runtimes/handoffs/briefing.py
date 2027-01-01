@@ -3,8 +3,8 @@
 
 """Flat pending seat handoffs, lossless raw-archive rotation, and compaction watermark tracking.
 
-Replaces structured Turn-1 briefing wrappers with a tiny flat pending-handoff record
-(`PendingHandoff`) and ONE deduplicated on-disk anchor block per rotation or compaction.
+Persists a flat pending-handoff record (`PendingHandoff`) and renders ONE deduplicated on-disk
+anchor block per rotation or compaction.
 """
 
 from __future__ import annotations
@@ -684,7 +684,16 @@ def consume_pending_turn1_briefing(agent: BaseAgent) -> str | None:
         carried_workspaces=pending.active_workspaces,
         worker_dir=pending.worker_dir,
     )
-    seen_path_strs = {str(p) for p in seen_paths}
+    from forersi.workflow_runtimes.knowledge.shared_docs import (
+        OPERATOR_INTENT_FILENAME,
+        resolve_session_brief_path,
+    )
+
+    intent_path = resolve_session_brief_path(
+        agent.resolve_operator_intent_session_dir(), OPERATOR_INTENT_FILENAME
+    ).resolve()
+    intent_already_anchored = intent_path in seen_paths
+    intent_path_str = str(intent_path)
 
     rows: list[str] = list(anchor_lines)
     if pending.active_node_ids:
@@ -697,15 +706,17 @@ def consume_pending_turn1_briefing(agent: BaseAgent) -> str | None:
             cleaned = raw_line.rstrip()
             if not cleaned.strip():
                 continue
-            if any(p_str in cleaned for p_str in seen_path_strs):
+            if (
+                intent_already_anchored
+                and cleaned.startswith("- Task requirements are in ")
+                and intent_path_str in cleaned
+            ):
                 continue
             if cleaned not in rows:
                 rows.append(cleaned)
     for raw_line in agent.handoff_state_lines():
         cleaned = raw_line.rstrip()
         if not cleaned.strip():
-            continue
-        if any(p_str in cleaned for p_str in seen_path_strs):
             continue
         if cleaned not in rows:
             rows.append(cleaned)
