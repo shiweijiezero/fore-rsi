@@ -11,7 +11,7 @@ for workflows declaring `uses_resident_coordinator = True` (when `attached_paren
             +-- intent_notice ---------> mirror to Coordinator inbox & relay to active team (0 LLM tokens)
             +-- escalation_request ----> ARBITRATE_ESCALATION (`complete_escalation_arbitration`)
             +-- closeout_request ------> VERIFY_CLOSEOUT (`complete_closeout_verification`)
-            +-- 60s operator-idle + post-compaction high-water --> lossless `Turn1Briefing` auto-rotation
+            +-- 60s operator-idle + post-compaction high-water --> lossless flat handoff auto-rotation
 
 Courtesy yield invariant:
     Before dispatching any background `ARBITRATE_ESCALATION` or `VERIFY_CLOSEOUT` turn, checks

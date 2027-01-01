@@ -378,7 +378,6 @@ class AttachedKnowledgeLiveSidecar:
             has_message = sub_wf.has_pending_explicit_signal()
             opening_due = allow_proactive_scouting and wake_eval.opening_due
             periodic_due = allow_proactive_scouting and wake_eval.periodic_due
-            resumed_draft_due = sub_wf.has_unfinished_draft()
             closeout_due = (
                 not allow_proactive_scouting and explicit_flush and wake_eval.settled_delta > 0
             )
@@ -386,7 +385,6 @@ class AttachedKnowledgeLiveSidecar:
             if not (
                 has_message
                 or explicit_flush
-                or resumed_draft_due
                 or opening_due
                 or periodic_due
                 or closeout_due
@@ -397,7 +395,6 @@ class AttachedKnowledgeLiveSidecar:
                 not allow_proactive_scouting
                 and not closeout_due
                 and not has_message
-                and not resumed_draft_due
             ):
                 self._periodic_wait_interval_seconds = None
                 return False
@@ -405,7 +402,6 @@ class AttachedKnowledgeLiveSidecar:
             self._periodic_wait_interval_seconds = None
             wake_reason = resolve_live_wake_reason(
                 has_message=has_message,
-                resumed_draft_due=resumed_draft_due,
                 opening_due=opening_due,
                 closeout_due=closeout_due,
                 explicit_flush=explicit_flush,

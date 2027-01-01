@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Unified Turn-1 briefings, lossless raw-archive seat rotation, and compaction watermark tracking.
+"""Flat pending seat handoffs, lossless raw-archive rotation, and compaction watermark tracking.
 
-Replaces lossy predecessor handoff writers and repeated principle walls with direct raw-archive
-pointers (latest 3 shifts' original files + `<= 8 KB` rolling directory index) while preserving
-monotone generational naming and `predecessor_member` across account switches.
+Replaces structured Turn-1 briefing wrappers with a tiny flat pending-handoff record
+(`PendingHandoff`) and ONE deduplicated on-disk anchor block per rotation or compaction.
 """
 
 from __future__ import annotations
@@ -15,16 +14,15 @@ import json
 import re
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, field_validator
 
 from forersi.utils.paths import (
     exclusive_file_lock,
     read_json_object,
-    replace_path,
     write_private_text,
 )
 
@@ -36,17 +34,41 @@ if TYPE_CHECKING:
 BRIEFINGS_DIR_NAME = "briefings"
 MAX_TURN1_BRIEFING_BYTES = 12_288
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
-FENCED_CODE_BLOCK_RE = re.compile(r"```")
-TURN1_DISK_VERIFICATION_CONTRACT = (
-    "Read `operator_intent.md`, your seat working register, full target modules, and raw "
-    "`artifacts/` directly on disk before editing."
-)
-_ATTRIBUTION_LABELS: dict[str, str] = {
-    "task_intent_ambiguity": "task intent ambiguity",
-    "cross_role_handoff_gap": "cross-role handoff gap",
-    "workflow_contract_defect": "workflow contract defect",
-    "stochastic_worker_drift": "worker drift",
-}
+
+type HandoffSection = tuple[str, tuple[str, ...]]
+type BriefingKind = Literal["boundary", "overflow"]
+
+__all__ = [
+    "BRIEFINGS_DIR_NAME",
+    "MAX_TURN1_BRIEFING_BYTES",
+    "BriefingKind",
+    "HandoffSection",
+    "PendingHandoff",
+    "archive_unspawned_member_retirement",
+    "build_agent_compaction_note",
+    "check_boundary_rotation_due",
+    "clear_pending_turn1_briefing",
+    "consume_pending_turn1_briefing",
+    "finalize_quota_failover_handoff",
+    "has_pending_turn1_briefing",
+    "observe_agent_prompt_tokens",
+    "prepare_quota_failover_successor",
+    "retire_agent_onto_successor_seat",
+    "utf8_clip",
+    "write_pending_turn1_briefing",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class PendingHandoff:
+    """Flat pending-handoff payload persisted at `<runtime>/briefings/<stem>.pending.json`."""
+
+    reason: str = ""
+    note: str = ""
+    predecessor_member: str = ""
+    active_node_ids: tuple[str, ...] = ()
+    active_workspaces: tuple[str, ...] = ()
+    worker_dir: str = ""
 
 
 def _humanize_rotation_reason(raw_reason: str) -> str:
@@ -67,91 +89,6 @@ def _humanize_rotation_reason(raw_reason: str) -> str:
     return cleaned.replace("_", " ")
 
 
-type HandoffSection = tuple[str, tuple[str, ...]]
-type BriefingKind = Literal["boundary", "overflow"]
-
-__all__ = [
-    "BRIEFINGS_DIR_NAME",
-    "MAX_TURN1_BRIEFING_BYTES",
-    "TURN1_DISK_VERIFICATION_CONTRACT",
-    "BriefingKind",
-    "HandoffSection",
-    "Turn1Briefing",
-    "VerifiedFact",
-    "archive_unspawned_member_retirement",
-    "build_agent_compaction_note",
-    "build_default_boundary_briefing",
-    "check_boundary_rotation_due",
-    "clear_pending_turn1_briefing",
-    "consume_pending_turn1_briefing",
-    "finalize_quota_failover_handoff",
-    "has_pending_turn1_briefing",
-    "observe_agent_prompt_tokens",
-    "prepare_quota_failover_successor",
-    "retire_agent_onto_successor_seat",
-    "utf8_clip",
-    "write_pending_turn1_briefing",
-]
-
-
-class VerifiedFact(BaseModel):
-    """One verified primary code-map entry, interface signature, or environment fact."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    source: str
-    fact: str
-
-    @field_validator("source", "fact")
-    @classmethod
-    def validate_non_empty(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("VerifiedFact `source` and `fact` must be non-empty.")
-        return cleaned
-
-
-class Turn1Briefing(BaseModel):
-    """Structured Turn-1 briefing for clean-boundary rotations and context-overflow resets."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    kind: BriefingKind = "boundary"
-    clarified_stage_goal: str = ""
-    applicable_principles: tuple[str, ...] = ()
-    observed_defect_phenomena: tuple[str, ...] = ()
-    verified_code_and_env_facts: tuple[VerifiedFact, ...] = ()
-    invariants_and_acceptance: tuple[str, ...] = ()
-
-    @field_validator("clarified_stage_goal")
-    @classmethod
-    def validate_goal(cls, value: str) -> str:
-        return _reject_code_fence(value, field_label="clarified_stage_goal")
-
-    @field_validator("applicable_principles")
-    @classmethod
-    def validate_principles(cls, items: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(
-            cleaned
-            for entry in items
-            if (cleaned := _reject_code_fence(entry, field_label="applicable_principles"))
-        )
-
-    @field_validator("observed_defect_phenomena")
-    @classmethod
-    def validate_phenomena(cls, items: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(
-            cleaned
-            for entry in items
-            if (cleaned := _reject_code_fence(entry, field_label="observed_defect_phenomena"))
-        )
-
-    @field_validator("invariants_and_acceptance")
-    @classmethod
-    def validate_invariants(cls, items: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(cleaned for entry in items if (cleaned := entry.strip()))
-
-
 def utf8_clip(text: str, budget: int) -> str:
     """Clamp `text` to `budget` UTF-8 bytes at a clean line or whitespace boundary."""
     raw = text.encode("utf-8")
@@ -169,61 +106,13 @@ def utf8_clip(text: str, budget: int) -> str:
     return prefix.rstrip() + "..."
 
 
-def render_turn1_briefing_markdown(
-    headline: str,
-    sections: Sequence[tuple[str, Sequence[str]]],
-    refs: Sequence[Path],
-    *,
-    briefing: Turn1Briefing | None = None,
-    max_bytes: int | None = None,
-) -> str:
-    """Render a compact Turn-1 handoff pointing directly to raw on-disk archives (zero principle walls)."""
-    blocks: list[str] = [headline.strip()]
-
-    if briefing is not None:
-        goal_rows: list[str] = []
-        if briefing.clarified_stage_goal:
-            goal_rows.append(f"- Stage goal: {briefing.clarified_stage_goal}")
-        goal_rows.extend(f"- Principle: {p}" for p in briefing.applicable_principles)
-        goal_rows.extend(f"- Observed defect: {d}" for d in briefing.observed_defect_phenomena)
-        if goal_rows:
-            blocks.append("### Stage Goal & Principles\n" + "\n".join(goal_rows))
-        if briefing.verified_code_and_env_facts:
-            blocks.append(
-                "### Verified Code & Environment Facts\n"
-                + "\n".join(
-                    f"- `{e.source}`: {e.fact}" for e in briefing.verified_code_and_env_facts
-                )
-            )
-        if briefing.invariants_and_acceptance:
-            blocks.append(
-                "### Invariants & Acceptance\n"
-                + "\n".join(f"- {item}" for item in briefing.invariants_and_acceptance)
-            )
-
-    for raw_title, raw_lines in sections:
-        title = raw_title.strip()
-        rows = [row.rstrip() for row in raw_lines if row and row.strip()]
-        if title and rows:
-            blocks.append(f"### {title}\n" + "\n".join(rows))
-
-    if refs:
-        blocks.append("Reference files on disk: " + ", ".join(f"`{p}`" for p in refs))
-
-    combined = "\n\n".join(b for b in blocks if b).strip()
-    if max_bytes is not None and max_bytes > 0 and len(combined.encode("utf-8")) > max_bytes:
-        return utf8_clip(combined, max_bytes)
-    return combined
-
-
 def build_agent_compaction_note(
     agent: BaseAgent,
     *,
     max_bytes: int | None = None,
     omit_inlined_intent: bool = False,
-    omit_inlined_register: bool = False,
 ) -> str:
-    """Build a natural-language tail reminder to selectively re-ground via filtered text + raw transcript."""
+    """Build ONE concise tail reminder to selectively re-ground via filtered text + raw transcript."""
     if agent.role_name == "Checker":
         return ""
     from forersi.workflow_runtimes.handoffs.history import build_compaction_heritage_lines
@@ -260,7 +149,6 @@ def build_agent_compaction_note(
     rows = build_compaction_heritage_lines(
         agent,
         omit_inlined_intent=omit_inlined_intent,
-        omit_inlined_register=omit_inlined_register,
     )
     blocks = [_format_focus_headline(agent, msg)]
     if rows:
@@ -277,7 +165,7 @@ def observe_agent_prompt_tokens(
     call_count: int | None = None,
     conversation_key: str | None = None,
 ) -> bool:
-    """Update prompt-token watermarks strictly from real native compaction events (zero 0.65 heuristics)."""
+    """Update prompt-token watermarks strictly from real native compaction events."""
     if (
         current_prompt_tokens <= 0
         and not (compaction_events and compaction_events > 0)
@@ -328,9 +216,6 @@ def observe_agent_prompt_tokens(
                 clamped_tokens,
             )
         else:
-            # Transition state right after explicit compaction marker before next LLM call:
-            # clear stale pre-compaction watermarks so compaction #2 never triggers immediate
-            # premature rotation before post-compaction context actually regrows past 55%.
             agent.last_observed_prompt_tokens = 0
             agent.peak_prompt_tokens = 0
             logger.info(
@@ -372,10 +257,10 @@ async def retire_agent_onto_successor_seat(
     agent: BaseAgent,
     *,
     reason: str,
-    briefing: Turn1Briefing | None = None,
+    note: str = "",
     planned: bool = True,
 ) -> str:
-    """Archive `agent` as `RETIRED` and arm a lossless raw-archive handoff onto its monotone successor seat.
+    """Archive `agent` as `RETIRED` and arm a flat pending handoff onto its monotone successor seat.
 
     Logical-seat ownership invariant: retiring a generation (`explorer-1 -> explorer-1-2`,
     `experimenter-1 -> experimenter-1-2`) archives only the predecessor's conversation process.
@@ -388,22 +273,18 @@ async def retire_agent_onto_successor_seat(
         release_member_session_oauth_lease,
     )
     from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
-    from forersi.workflow_runtimes.handoffs.history import (
-        collect_agent_active_workspace_paths,
-        persist_rotation_seat_heritage,
-    )
+    from forersi.workflow_runtimes.handoffs.history import collect_agent_active_workspace_paths
 
     wg = agent.workgroup
     workflow = agent.base_workflow
     prior_short = agent.agent_name
     prior_full = agent.get_full_name()
-    logical_seat_full = agent.logical_seat_full_name
     pending_acct_switch = agent.needs_boundary_seat_account_switch()
     agent_cfg = agent.agent_runtime.agent_config
     active_node_ids = tuple(nid for nid in agent.resolved_active_work_node_ids() if nid)
     active_workspaces = tuple(str(p) for p in collect_agent_active_workspace_paths(agent))
     worker_dir = (
-        str(agent.seat_eval_worker_directory()) if agent.role_name == "Experimenter" else None
+        str(agent.seat_eval_worker_directory()) if agent.role_name == "Experimenter" else ""
     )
     role_name = agent.role_name
     is_non_blind = role_name != "Checker"
@@ -445,27 +326,19 @@ async def retire_agent_onto_successor_seat(
     if is_non_blind:
         if moved_inbox := wg.saved_inboxes.pop(prior_short, None):
             wg.stash_saved_inbox(successor_name, moved_inbox, prepend=True)
-        await asyncio.to_thread(
-            persist_rotation_seat_heritage,
-            agent,
-            predecessor_member=prior_full,
-            target_agent_name=successor_name,
-        )
         write_pending_turn1_briefing(
             runtime_dir,
             successor_full,
             kind="boundary",
             reason=reason,
+            note=note,
             role=role_name,
             planned=planned,
-            slot_reserved=True,
-            briefing=briefing,
             predecessor_member=prior_full,
             ledger_member=prior_full,
-            logical_seat=logical_seat_full,
             active_node_ids=active_node_ids,
-            active_workspace_paths=active_workspaces,
-            worker_directory=worker_dir,
+            active_workspaces=active_workspaces,
+            worker_dir=worker_dir,
         )
     else:
         append_rotation_record(
@@ -584,32 +457,33 @@ async def finalize_quota_failover_handoff(
     prior_full: str,
     successor_short: str,
     error: BaseException,
-    briefing: Turn1Briefing | None,
+    note: str = "",
 ) -> None:
-    """Transfer inbox, refresh raw shift index, and arm Turn-1 handoff preserving `predecessor_member`."""
-    from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage
+    """Transfer inbox and arm flat Turn-1 handoff preserving `predecessor_member`."""
+    from forersi.workflow_runtimes.handoffs.history import collect_agent_active_workspace_paths
 
     if not (prior_short and successor_short and successor_short != prior_short):
         return
     workgroup = agent.workgroup
     if moved_inbox := workgroup.saved_inboxes.pop(prior_short, None):
         workgroup.stash_saved_inbox(successor_short, moved_inbox, prepend=True)
-    await asyncio.to_thread(
-        persist_rotation_seat_heritage,
-        agent,
-        predecessor_member=prior_full,
-        target_agent_name=successor_short,
+    active_node_ids = tuple(nid for nid in agent.resolved_active_work_node_ids() if nid)
+    active_workspaces = tuple(str(p) for p in collect_agent_active_workspace_paths(agent))
+    worker_dir = (
+        str(agent.seat_eval_worker_directory()) if agent.role_name == "Experimenter" else ""
     )
     write_pending_turn1_briefing(
         workflow.workflow_runtime_directory,
         f"{workgroup.workgroup_name}/{successor_short}",
         kind="boundary",
         reason=f"Quota failover from {prior_full}: {error}",
+        note=note,
         role=agent.role_name,
-        slot_reserved=True,
-        briefing=briefing,
         predecessor_member=prior_full,
         ledger_member=prior_full,
+        active_node_ids=active_node_ids,
+        active_workspaces=active_workspaces,
+        worker_dir=worker_dir,
     )
     workflow.save_checkpoint()
 
@@ -651,18 +525,16 @@ def write_pending_turn1_briefing(
     *,
     kind: BriefingKind = "boundary",
     reason: str = "",
+    note: str = "",
     role: str = "",
     planned: bool = False,
-    slot_reserved: bool = False,
-    briefing: Turn1Briefing | None = None,
     predecessor_member: str | None = None,
     ledger_member: str | None = None,
-    logical_seat: str | None = None,
     active_node_ids: Sequence[str] = (),
-    active_workspace_paths: Sequence[str] = (),
-    worker_directory: str | None = None,
+    active_workspaces: Sequence[str] = (),
+    worker_dir: str = "",
 ) -> Path:
-    """Persist a crash-safe pending Turn-1 marker preserving `predecessor_member` and logical seat bindings."""
+    """Persist a crash-safe flat pending Turn-1 handoff marker for `member`."""
     clean_member = member.strip().strip("/")
     recorded_member = (ledger_member or clean_member).strip().strip("/")
     stem = SAFE_BRIEFING_TOKEN_RE.sub("--", clean_member) or "member"
@@ -672,18 +544,21 @@ def write_pending_turn1_briefing(
 
     already_logged = False
     inherited_predecessor = ""
-    inherited_logical_seat = ""
     inherited_nodes: list[str] = []
     inherited_workspaces: list[str] = []
     inherited_worker_dir = ""
     if isinstance(existing := read_json_object(marker), dict):
         inherited_predecessor = str(existing.get("predecessor_member") or "").strip().strip("/")
-        inherited_logical_seat = str(existing.get("logical_seat") or "").strip().strip("/")
         if isinstance(raw_nodes := existing.get("active_node_ids"), list):
             inherited_nodes = [str(n).strip() for n in raw_nodes if str(n).strip()]
-        if isinstance(raw_ws := existing.get("active_workspace_paths"), list):
+        if isinstance(
+            raw_ws := existing.get("active_workspaces") or existing.get("active_workspace_paths"),
+            list,
+        ):
             inherited_workspaces = [str(p).strip() for p in raw_ws if str(p).strip()]
-        inherited_worker_dir = str(existing.get("worker_directory") or "").strip()
+        inherited_worker_dir = str(
+            existing.get("worker_dir") or existing.get("worker_directory") or ""
+        ).strip()
         prev_ledger = str(existing.get("predecessor_member") or existing.get("member") or "").strip(
             "/"
         )
@@ -694,33 +569,27 @@ def write_pending_turn1_briefing(
         )
 
     effective_predecessor = (predecessor_member or "").strip().strip("/") or inherited_predecessor
-    effective_logical_seat = (logical_seat or "").strip().strip("/") or inherited_logical_seat
     effective_nodes = [str(n).strip() for n in active_node_ids if str(n).strip()] or inherited_nodes
     effective_workspaces = [
-        str(p).strip() for p in active_workspace_paths if str(p).strip()
+        str(p).strip() for p in active_workspaces if str(p).strip()
     ] or inherited_workspaces
-    effective_worker_dir = (worker_directory or "").strip() or inherited_worker_dir
+    effective_worker_dir = worker_dir.strip() or inherited_worker_dir
+    clean_note = note.strip()
+
     payload: dict[str, object] = {
         "kind": kind,
         "reason": reason,
+        "note": clean_note,
         "member": clean_member,
         "role": role,
         "planned": bool(planned),
+        "predecessor_member": (
+            effective_predecessor if effective_predecessor != clean_member else ""
+        ),
+        "active_node_ids": effective_nodes,
+        "active_workspaces": effective_workspaces,
+        "worker_dir": effective_worker_dir,
     }
-    if slot_reserved:
-        payload["slot_reserved"] = True
-    if effective_predecessor and effective_predecessor != clean_member:
-        payload["predecessor_member"] = effective_predecessor
-    if effective_logical_seat:
-        payload["logical_seat"] = effective_logical_seat
-    if effective_nodes:
-        payload["active_node_ids"] = effective_nodes
-    if effective_workspaces:
-        payload["active_workspace_paths"] = effective_workspaces
-    if effective_worker_dir:
-        payload["worker_directory"] = effective_worker_dir
-    if briefing is not None:
-        payload["briefing"] = briefing.model_dump(mode="json")
     write_private_text(marker, json.dumps(payload, ensure_ascii=False) + "\n")
     if not already_logged:
         append_rotation_record(
@@ -734,44 +603,6 @@ def write_pending_turn1_briefing(
     return marker
 
 
-def _find_rebindable_pending_marker(
-    agent: BaseAgent,
-    briefings_dir: Path,
-) -> tuple[Path, dict[str, object]] | None:
-    """Find an unreserved `.pending.json` marker for a retired same-role seat in `agent.workgroup`."""
-    wg = agent.workgroup
-    wg_prefix = SAFE_BRIEFING_TOKEN_RE.sub("--", wg.workgroup_name.strip("/")) + "--"
-    retained = {
-        *wg.agents,
-        *wg.saved_member_names,
-        *wg.saved_agent_names.values(),
-        *(
-            name
-            for grp, name in agent.base_workflow.paused_checkpoint_members()
-            if grp == wg.workgroup_name
-        ),
-    }
-    for cand in sorted(briefings_dir.glob("*.pending.json")):
-        raw = read_json_object(cand)
-        if not isinstance(raw, dict) or raw.get("slot_reserved"):
-            continue
-        old_member = str(raw.get("member") or "").strip("/")
-        if "/" in old_member:
-            old_wg, _, old_agent = old_member.partition("/")
-        elif cand.name.startswith(wg_prefix):
-            old_wg, old_agent = wg.workgroup_name, cand.name[len(wg_prefix) : -13]
-        else:
-            continue
-        old_role = str(raw.get("role") or old_agent.split("-", 1)[0]).lower()
-        if (
-            old_wg == wg.workgroup_name
-            and old_role == agent.role_name.lower()
-            and old_agent not in retained
-        ):
-            return cand, raw
-    return None
-
-
 def has_pending_turn1_briefing(agent: BaseAgent) -> bool:
     """Return `True` when a `.pending.json` Turn-1 handoff marker is armed for `agent`."""
     if agent.role_name == "Checker":
@@ -780,128 +611,114 @@ def has_pending_turn1_briefing(agent: BaseAgent) -> bool:
     if not briefings_dir.is_dir():
         return False
     stem = SAFE_BRIEFING_TOKEN_RE.sub("--", agent.get_full_name().strip().strip("/")) or "member"
-    if (briefings_dir / f"{stem}.pending.json").is_file():
-        return True
-    if (
-        agent.agent_runtime.operator_chat_owned
-        or agent.model_verified
-        or agent.last_observed_prompt_tokens > 0
-        or agent.observed_compaction_events > 0
-    ):
-        return False
-    return _find_rebindable_pending_marker(agent, briefings_dir) is not None
+    return (briefings_dir / f"{stem}.pending.json").is_file()
 
 
-def consume_pending_turn1_briefing(
-    agent: BaseAgent,
-) -> str | None:
-    """Render a Turn-1 handoff pointing directly to raw predecessor files when armed for `agent`."""
+def consume_pending_turn1_briefing(agent: BaseAgent) -> str | None:
+    """Render ONE concise deduplicated Turn-1 handoff block pointing to live disk anchors and transcripts."""
+    if agent.role_name == "Checker":
+        return None
     runtime_dir = agent.base_workflow.workflow_runtime_directory
     briefings_dir = runtime_dir / BRIEFINGS_DIR_NAME
     clean_self = agent.get_full_name().strip().strip("/")
     stem = SAFE_BRIEFING_TOKEN_RE.sub("--", clean_self) or "member"
     marker = briefings_dir / f"{stem}.pending.json"
-
-    is_fresh_non_blind = (
-        not marker.is_file()
-        and briefings_dir.is_dir()
-        and agent.role_name != "Checker"
-        and not agent.agent_runtime.operator_chat_owned
-        and not agent.model_verified
-        and agent.last_observed_prompt_tokens == 0
-        and agent.observed_compaction_events == 0
-    )
-    if is_fresh_non_blind and agent.agent_runtime.has_saved_conversation():
-        agent.base_workflow.hydrate_member_prompt_trace(agent)
-        is_fresh_non_blind = (
-            agent.last_observed_prompt_tokens == 0 and agent.observed_compaction_events == 0
-        )
-    if is_fresh_non_blind and (rebind_hit := _find_rebindable_pending_marker(agent, briefings_dir)):
-        cand, raw = rebind_hit
-        old_member = str(raw.get("member") or "").strip().strip("/")
-        if old_member and old_member != clean_self and not raw.get("predecessor_member"):
-            raw["predecessor_member"] = old_member
-        raw["member"] = clean_self
-        with suppress(OSError):
-            write_private_text(cand, json.dumps(raw, ensure_ascii=False) + "\n")
-            replace_path(cand, marker)
     if not marker.is_file():
         return None
 
     kind: BriefingKind = "boundary"
-    reason = ""
-    predecessor_member = ""
-    logical_seat = ""
-    active_node_ids: tuple[str, ...] = ()
-    active_workspace_paths: tuple[str, ...] = ()
-    worker_directory = ""
-    parsed_briefing: Turn1Briefing | None = None
+    pending = PendingHandoff()
     if isinstance(payload := read_json_object(marker), dict):
         raw_kind = str(payload.get("kind") or "boundary")
         if raw_kind in ("boundary", "overflow"):
             kind = raw_kind
-        reason = str(payload.get("reason") or "")
-        predecessor_member = str(payload.get("predecessor_member") or "").strip().strip("/")
-        logical_seat = str(payload.get("logical_seat") or "").strip().strip("/")
-        if isinstance(raw_nodes := payload.get("active_node_ids"), list):
-            active_node_ids = tuple(str(n).strip() for n in raw_nodes if str(n).strip())
-        if isinstance(raw_ws := payload.get("active_workspace_paths"), list):
-            active_workspace_paths = tuple(str(p).strip() for p in raw_ws if str(p).strip())
-        worker_directory = str(payload.get("worker_directory") or "").strip()
-        if isinstance(raw_briefing := payload.get("briefing"), dict):
-            with suppress(ValueError):
-                parsed_briefing = Turn1Briefing.model_validate(raw_briefing)
+        raw_nodes = payload.get("active_node_ids")
+        raw_ws = payload.get("active_workspaces") or payload.get("active_workspace_paths")
+        pending = PendingHandoff(
+            reason=str(payload.get("reason") or ""),
+            note=str(payload.get("note") or "").strip(),
+            predecessor_member=str(payload.get("predecessor_member") or "").strip().strip("/"),
+            active_node_ids=(
+                tuple(str(n).strip() for n in raw_nodes if str(n).strip())
+                if isinstance(raw_nodes, list)
+                else ()
+            ),
+            active_workspaces=(
+                tuple(str(p).strip() for p in raw_ws if str(p).strip())
+                if isinstance(raw_ws, list)
+                else ()
+            ),
+            worker_dir=str(
+                payload.get("worker_dir") or payload.get("worker_directory") or ""
+            ).strip(),
+        )
 
-    human_reason = _humanize_rotation_reason(reason)
+    human_reason = _humanize_rotation_reason(pending.reason)
     if kind == "overflow":
         headline = (
-            "Your conversation restarted after a context overflow. Read the live files on disk "
-            "first, then skim across the full timeline of your filtered transcript view with "
+            "Your conversation restarted after a context overflow. Read the live on-disk files "
+            "below first, then scan across the full arc of the filtered transcript view with "
             "`read_file` and open specific `[Lstart-Lend]` ranges in the full transcript only "
             "where you need exact tool calls or outputs."
         )
     else:
         headline = (
             f"You are continuing this seat in a fresh conversation ({human_reason}). "
-            "Read `operator_intent.md`, your seat register, `exploration_map.md`, and the "
-            "active workspace paths below first, then scan across the full arc of the filtered "
-            "transcript views with `read_file` (not just the tail) and check specific "
+            "Anchor first on the live on-disk files below, then scan across the full arc of the "
+            "filtered transcript view(s) with `read_file` (not just the tail) and check specific "
             "`[Lstart-Lend]` ranges in the full transcripts when you need exact details."
         )
 
-    seat_continuity_lines: list[str] = []
-    if kind in ("boundary", "overflow"):
-        eff_seat = logical_seat or agent.logical_seat_full_name
-        seat_continuity_lines.append(
-            f"- Logical seat `{eff_seat}` owns active nodes, uncommitted worktrees, worker "
-            "directories, and any running background experiments continuously across shifts."
-        )
-        if active_node_ids:
-            seat_continuity_lines.append(
-                "- Carried active node(s): " + ", ".join(f"`#{nid}`" for nid in active_node_ids)
-            )
-        if active_workspace_paths:
-            seat_continuity_lines.append(
-                "- Carried worktree / workspace path(s) (intact on disk, never reset on rotation): "
-                + ", ".join(f"`{p}`" for p in active_workspace_paths)
-            )
-        if worker_directory:
-            seat_continuity_lines.append(
-                f"- Carried logical-seat worker directory (in-flight experiments untouched): `{worker_directory}`"
-            )
-
-    rendered = _build_agent_turn1_briefing(
-        agent,
-        headline=headline,
-        briefing=parsed_briefing,
-        kind=kind,
-        predecessor_member=predecessor_member or None,
-        extra_sections=(
-            (("Logical Seat Continuity", tuple(seat_continuity_lines)),)
-            if seat_continuity_lines
-            else ()
-        ),
+    from forersi.workflow_runtimes.handoffs.history import (
+        build_seat_heritage_handoff_lines,
+        persist_rotation_seat_heritage,
     )
+
+    bundle = persist_rotation_seat_heritage(
+        agent,
+        predecessor_member=pending.predecessor_member or None,
+    )
+    anchor_lines, seen_paths = build_seat_heritage_handoff_lines(
+        bundle,
+        agent=agent,
+        carried_workspaces=pending.active_workspaces,
+        worker_dir=pending.worker_dir,
+    )
+    seen_path_strs = {str(p) for p in seen_paths}
+
+    rows: list[str] = list(anchor_lines)
+    if pending.active_node_ids:
+        rows.append(
+            f"- Carried active node(s) (logical seat `{agent.logical_seat_full_name}`): "
+            + ", ".join(f"`#{nid}`" for nid in pending.active_node_ids)
+        )
+    for _, section_lines in agent.base_workflow.handoff_sections(agent):
+        for raw_line in section_lines:
+            cleaned = raw_line.rstrip()
+            if not cleaned.strip():
+                continue
+            if any(p_str in cleaned for p_str in seen_path_strs):
+                continue
+            if cleaned not in rows:
+                rows.append(cleaned)
+    for raw_line in agent.handoff_state_lines():
+        cleaned = raw_line.rstrip()
+        if not cleaned.strip():
+            continue
+        if any(p_str in cleaned for p_str in seen_path_strs):
+            continue
+        if cleaned not in rows:
+            rows.append(cleaned)
+
+    blocks: list[str] = [_format_focus_headline(agent, headline)]
+    if pending.note:
+        blocks.append(pending.note)
+    if rows:
+        blocks.append("\n".join(rows))
+
+    rendered = "\n\n".join(b for b in blocks if b).strip()
+    if len(rendered.encode("utf-8")) > MAX_TURN1_BRIEFING_BYTES:
+        rendered = utf8_clip(rendered, MAX_TURN1_BRIEFING_BYTES)
     with suppress(OSError):
         write_private_text(briefings_dir / f"{stem}.md", rendered.rstrip() + "\n")
     return rendered
@@ -912,75 +729,6 @@ def clear_pending_turn1_briefing(runtime_dir: Path, member: str) -> None:
     stem = SAFE_BRIEFING_TOKEN_RE.sub("--", member.strip().strip("/")) or "member"
     with suppress(OSError):
         (runtime_dir / BRIEFINGS_DIR_NAME / f"{stem}.pending.json").unlink(missing_ok=True)
-
-
-def build_default_boundary_briefing(
-    agent: BaseAgent,
-    *,
-    kind: BriefingKind = "boundary",
-) -> Turn1Briefing:
-    """Build a minimal typed `Turn1Briefing` anchor for callers requesting a structured briefing."""
-    session_dir = agent.base_workflow.session_directory.expanduser().resolve()
-    goal_parts = [f"Role `{agent.role_name}` continuing session `{session_dir.name}`"]
-    if agent.active_step_name:
-        goal_parts.append(f"at step `{agent.active_step_name}`")
-    if bound_nodes := tuple(nid for nid in agent.active_usage_node_ids() if nid):
-        goal_parts.append("on " + ", ".join(f"`#{nid}`" for nid in bound_nodes))
-    return Turn1Briefing(
-        kind=kind,
-        clarified_stage_goal=" ".join(goal_parts),
-        invariants_and_acceptance=(TURN1_DISK_VERIFICATION_CONTRACT,),
-    )
-
-
-def _build_agent_turn1_briefing(
-    agent: BaseAgent,
-    *,
-    headline: str,
-    briefing: Turn1Briefing | None,
-    kind: BriefingKind,
-    predecessor_member: str | None,
-    extra_sections: Sequence[HandoffSection] = (),
-) -> str:
-    full_headline = _format_focus_headline(agent, headline)
-    if agent.role_name == "Checker":
-        return render_turn1_briefing_markdown(
-            full_headline,
-            (),
-            (),
-            briefing=briefing,
-        )
-
-    from forersi.workflow_runtimes.handoffs.history import (
-        build_seat_heritage_handoff_lines,
-        persist_rotation_seat_heritage,
-    )
-
-    sections: list[HandoffSection] = []
-    refs: list[Path] = []
-    if kind in ("boundary", "overflow"):
-        bundle = persist_rotation_seat_heritage(agent, predecessor_member=predecessor_member)
-        if handoff_lines := build_seat_heritage_handoff_lines(bundle, agent=agent):
-            sections.append(("Lossless Raw Shift Archives & Index on Disk", handoff_lines))
-        for cand in (bundle.lineage_file, bundle.register_file):
-            if cand is not None and cand not in refs:
-                refs.append(cand)
-
-    sections.extend(extra_sections)
-    sections.extend(agent.base_workflow.handoff_sections(agent))
-    if role_lines := agent.handoff_state_lines():
-        sections.append(("Live Role State", role_lines))
-    for reanchor in agent.compaction_reanchor_paths():
-        if reanchor not in refs:
-            refs.append(reanchor)
-
-    return render_turn1_briefing_markdown(
-        full_headline,
-        sections,
-        tuple(refs[:8]),
-        briefing=briefing,
-        max_bytes=MAX_TURN1_BRIEFING_BYTES,
-    )
 
 
 def _format_focus_headline(agent: BaseAgent, headline: str) -> str:
@@ -994,12 +742,3 @@ def _format_focus_headline(agent: BaseAgent, headline: str) -> str:
     if nodes := tuple(nid for nid in agent.active_usage_node_ids() if nid):
         bits.append("active node(s) " + ", ".join(f"#{nid}" for nid in nodes[:4]))
     return f"{headline.strip()}\nCurrent focus: {'; '.join(bits)}." if bits else headline.strip()
-
-
-def _reject_code_fence(value: str, *, field_label: str) -> str:
-    cleaned = value.strip()
-    if FENCED_CODE_BLOCK_RE.search(cleaned):
-        raise ValueError(
-            f"`{field_label}` must state causal principles or objective facts without fenced code patches."
-        )
-    return cleaned

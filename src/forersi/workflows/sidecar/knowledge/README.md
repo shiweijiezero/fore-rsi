@@ -19,5 +19,5 @@ ForeRSI's three knowledge sidecars share one sole writer (`knowledge-1`) and pur
 
 - Recursive directory tree: Packages store cards at any topic depth (`<category>/<slug>.md` or deeper subdirectories) with optional `<slug>/` companion folders. `rebuild_knowledge_index()` maintains a compact `index.md` in every non-companion directory, splitting topics cleanly past 30 to 50 cards.
 - Public and private isolation: Public `knowledge/<pkg>/` packages and private `local/knowledge/<pkg>/` overlays stay cleanly separated. Session outputs under `<session>/knowledge/` never auto-inject into new tasks.
-- Private draft publishing: `knowledge-1` edits inside `runtime/workflow/draft/` across turns and calls `submit_knowledge_turn` to rebuild affected ancestor `index.md` files, verify path and relative-link safety, and publish atomically.
+- Direct atomic index publishing: `knowledge-1` edits the target `knowledge/` directory directly and calls `submit_knowledge_turn` to enforce symlink/link/25 KB bounds, rebuild affected `index.md` files atomically via `replace_path`, and sync SQLite FTS5.
 - Local search and oversight: A derived SQLite FTS5 cache outside Git powers the read-only `search_knowledge` tool for fast deduplication and lookup. `Watchdog` spot-checks published cards asynchronously against primary evidence.

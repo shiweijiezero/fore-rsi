@@ -239,8 +239,8 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            assert not tool_err(res), res\n"
         "            return\n\n"
         "        if 'submit_knowledge_turn' in tools:\n"
-        "            draft_dir = SESS_DIR / 'subworkflows' / 'sidecar-knowledge-live' / 'runtime' / 'workflow' / 'draft' / 'knowledge'\n"
-        "            card_file = draft_dir / 'kernels' / 'tiled-sm80-ceiling.md'\n"
+        "            kb_target_dir = SESS_DIR / 'knowledge'\n"
+        "            card_file = kb_target_dir / 'kernels' / 'tiled-sm80-ceiling.md'\n"
         "            card_file.parent.mkdir(parents=True, exist_ok=True)\n"
         "            card_file.write_text(KB_BODY, encoding='utf-8')\n"
         "            pool = ExplorationPool(SESS_DIR, read_only=True)\n"
@@ -281,10 +281,16 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "            assert not tool_err(res), res\n"
         "            return\n\n"
         "        if 'complete_study' in tools:\n"
-        "            reg_file = (SESS_DIR / 'runtime' / 'registers' / 'explorers--explorer-1.md').resolve()\n"
-        "            reg_text = reg_file.read_text(encoding='utf-8') if reg_file.is_file() else ''\n"
-        "            step_m = re.search(r'step `([^`]+)`', reg_text)\n"
-        "            step = step_m.group(1) if step_m else ''\n"
+        "            if 'Study step (' in prompt:\n"
+        "                step = 'study'\n"
+        "            elif 'Select our next exploration direction' in prompt:\n"
+        "                step = 'select_direction'\n"
+        "            elif 'Reflection step' in prompt:\n"
+        "                step = 'reflect'\n"
+        "            elif 'Work on node ' in prompt:\n"
+        "                step = 'work'\n"
+        "            else:\n"
+        "                step = ''\n"
         "            ckpt_file = SESS_DIR / 'runtime' / 'workflow' / 'checkpoint.json'\n"
         "            ckpt = json.loads(ckpt_file.read_text(encoding='utf-8')) if ckpt_file.is_file() else {}\n"
         "            if step == 'study':\n"
@@ -341,7 +347,8 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    })\n"
         "                    assert not tool_err(res), res\n"
         "                else:\n"
-        "                    assert str(reg_file) in prompt\n"
+        "                    assert not (SESS_DIR / 'runtime' / 'registers').exists()\n"
+        "                    assert not (SESS_DIR / 'runtime' / 'intent_delivery').exists()\n"
         "                    assert 'Live Working Register' not in prompt\n"
         "                    intent_doc = (SESS_DIR / 'operator_intent.md').resolve()\n"
         "                    assert str(intent_doc) in prompt\n"
@@ -641,6 +648,9 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert (sess_dir / "explorations" / "exploration_map.md").is_file()
 
         kb_dir = sess_dir / "knowledge"
+        assert not (
+            sess_dir / "subworkflows" / "sidecar-knowledge-live" / "runtime" / "workflow" / "draft"
+        ).exists()
         assert (kb_dir / "index.md").is_file()
         assert (kb_dir / "kernels" / "index.md").is_file()
         assert (kb_dir / "kernels" / "tiled-sm80-ceiling.md").is_file()

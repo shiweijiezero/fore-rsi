@@ -20,10 +20,6 @@ import forersi
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.handoffs.register import (
-    build_and_persist_working_register,
-    working_register_path,
-)
 from forersi.workflow_runtimes.loader import discover_builtin_workflows
 from forersi.workflow_runtimes.workflow_check import (
     build_source_walkthrough_prompt,
@@ -519,20 +515,17 @@ async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
         )
         assert anchored_res["provisioned_from_parent_id"] == "0"
 
-        # 5. Verify fast `verify_local.py --pulse` against a real persisted working register.
+        # 5. Verify fast `verify_local.py --pulse` against a real persisted register file.
         forersi_root = Path(__file__).resolve().parents[1]
+        intent_file = (sess_dir / "operator_intent.md").resolve()
         write_private_text(
-            sess_dir / "operator_intent.md",
+            intent_file,
             "# Operator Charter\n- Preserve cross-platform invariants.\n",
         )
-        reg_file = working_register_path(sess_dir, "maintainers/maintainer-1")
-        build_and_persist_working_register(
-            sess_dir,
-            active_step="settle_turn",
-            active_member="maintainers/maintainer-1",
-            dynamic_sections=(
-                ("Pending Slices", ["- [DONE] slice-1", "- [PENDING] slice-2: verify pulse"]),
-            ),
+        reg_file = (sess_dir / "runtime" / "workflow" / "coordinator_register.md").resolve()
+        write_private_text(
+            reg_file,
+            f"# Coordinator Register\n- Task charter: `{intent_file}`\n- Pending: verify pulse\n",
         )
 
         started = time.perf_counter()

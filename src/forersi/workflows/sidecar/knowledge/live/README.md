@@ -26,7 +26,7 @@ Omit `--task` to describe curation priorities directly in Coordinator chat.
 ```text
 Wake (`#0` baseline ready | periodic timer with new progress | teammate or Watchdog message)
   --> inspect raw workspaces, `artifacts/`, transcripts, and `runtime/research/` before `record.md`
-  --> edit private `runtime/workflow/draft/` (merge, revise, or retire cards first)
+  --> edit target `knowledge/` directly (merge, revise, or retire cards first)
   --> `submit_knowledge_turn` updates recursive `index.md`, checks links, and publishes atomically
 ```
 

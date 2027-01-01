@@ -17,8 +17,6 @@ from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionEr
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
 
 from ..agents import (
-    DRAFT_KNOWLEDGE_SUBDIR,
-    DRAFT_OVERLAY_SUBDIR,
     KnowledgeCheckpointBase,
     KnowledgeCoordinatorAgent,
     KnowledgeWorkflowBase,
@@ -69,8 +67,8 @@ SURVEY_KNOWLEDGE_GRAPH: StateGraph[SurveyStep] = StateGraph(
             SurveyStep.AUTHOR_KNOWLEDGE,
             template="knowledge/author_knowledge.j2",
             purpose=(
-                "Merge, rewrite, retire, or author 9-section Markdown cards in the private draft "
-                "workspace and publish incrementally with recursive per-directory indexes."
+                "Merge, rewrite, retire, or author 9-section Markdown cards directly in the target "
+                "knowledge directory and rebuild recursive per-directory indexes atomically."
             ),
             exit_tools=frozenset({"submit_knowledge_turn"}),
             allowed_next=frozenset({SurveyStep.SURVEY_AND_SCREEN}),
@@ -96,7 +94,7 @@ class SidecarKnowledgeSurveyWorkflow(
     session_concluded_reason = "Multi-source knowledge survey completed."
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Execute `SURVEY_AND_SCREEN` -> `AUTHOR_KNOWLEDGE` (private-draft atomic publish), then exit."""
+        """Execute `SURVEY_AND_SCREEN` -> `AUTHOR_KNOWLEDGE` directly into `target_knowledge_dir`, then exit."""
         agent = await self.ensure_lead_member(workspace_id)
         target_kb_dir = self.resolve_target_knowledge_dir()
 
@@ -121,17 +119,6 @@ class SidecarKnowledgeSurveyWorkflow(
                 "literature_cache_dir": self.research_literature_dir.resolve(),
                 "repos_cache_dir": self.research_repos_dir.resolve(),
             },
-            register_lines=(
-                f"- Screened topics ({len(self.checkpoint.screened_topics)}): "
-                + ", ".join(self.checkpoint.screened_topics[:6])
-                + (
-                    f" (+{len(self.checkpoint.screened_topics) - 6} more)"
-                    if len(self.checkpoint.screened_topics) > 6
-                    else ""
-                ),
-                f"- Cached repos: {len(self.checkpoint.cached_repos)}, "
-                f"cached literature: {len(self.checkpoint.cached_literature)}",
-            ),
         )
 
     async def _execute_screening_step(
@@ -141,36 +128,15 @@ class SidecarKnowledgeSurveyWorkflow(
     ) -> None:
         """Run Phase 1 (`SURVEY_AND_SCREEN`) pulling multi-source evidence into session research."""
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb_dir)
-        draft_root = self.draft_root_directory()
-        draft_kb_dir = (draft_root / DRAFT_KNOWLEDGE_SUBDIR).resolve()
-        draft_overlay_dir = (
-            (draft_root / DRAFT_OVERLAY_SUBDIR).resolve()
-            if paired_overlay_dir is not None
-            else None
-        )
         lit_dir = self.research_literature_dir.resolve()
         repos_dir = self.research_repos_dir.resolve()
-        screening_lines = [f"- Target knowledge directory: `{target_kb_dir}`"]
-        if paired_overlay_dir is not None:
-            screening_lines.append(
-                f"- Paired local companion overlay directory: `{paired_overlay_dir}`"
-            )
-        screening_lines.extend(
-            (f"- Literature cache: `{lit_dir}`", f"- Repository cache: `{repos_dir}`")
-        )
         outbound, feedback = await self._build_knowledge_step_prompt(
             agent,
             template_name="knowledge/survey_and_screen.j2",
             tool_name="complete_survey_screening",
-            active_step=SurveyStep.SURVEY_AND_SCREEN.value,
             target_dir=target_kb_dir,
-            draft_dir=draft_kb_dir,
-            draft_overlay_dir=draft_overlay_dir,
             paired_overlay_dir=paired_overlay_dir,
             prompt_context={"literature_cache_dir": lit_dir, "repos_cache_dir": repos_dir},
-            section_title="Multi-Source Survey & Credibility Screening",
-            section_lines=screening_lines,
-            default_topics=("eval", "ui_copy", "code_style"),
         )
         agent.pending_screening = None
         ok = await agent.request_submission(

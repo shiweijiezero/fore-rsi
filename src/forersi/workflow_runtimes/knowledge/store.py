@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Recursive arbitrary-depth 9-section Markdown knowledge store, path/link safety validator, and incremental mirror.
+"""Recursive arbitrary-depth 9-section Markdown knowledge store and path/link safety validator.
 
 Layout for every knowledge package (`knowledge/<pkg>/`, `local/knowledge/<pkg>/`, `<session>/knowledge/`):
 
@@ -16,36 +16,29 @@ Layout for every knowledge package (`knowledge/<pkg>/`, `local/knowledge/<pkg>/`
 
 Reads accept arbitrary-depth recursive trees, classic two-level `<category>/<slug>.md` trees, and
 legacy flat `<root>/index.md` packages. `rebuild_knowledge_index()` writes compact per-directory
-`index.md` files (or a collection index for multi-package roots) and supports $O(\\text{depth})$
-incremental rebuilds via `dirty_paths`. Validation guards path safety (no symlinks, no root escape,
-no public local-path leaks) and link existence across full trees or `dirty_paths`.
+`index.md` files atomically via `replace_path` (or a collection index for multi-package roots) and
+supports $O(\\text{depth})$ incremental rebuilds via `dirty_paths`. Validation guards path safety
+(no symlinks, no root escape, no public local-path leaks) and link existence across full trees or
+`dirty_paths`.
 """
 
 from __future__ import annotations
 
-import ctypes
 import difflib
-import errno
 import json
 import os
 import re
-import secrets
-import shutil
-import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Literal
 
 from forersi.utils.math_text import contains_cjk
 from forersi.utils.paths import (
-    exclusive_file_lock,
     remove_directory_tree,
-    replace_path,
     write_private_bytes,
     write_private_text,
 )
@@ -56,13 +49,11 @@ __all__ = [
     "IGNORED_KNOWLEDGE_ASSET_NAMES",
     "INDEX_FILENAME",
     "KNOWLEDGE_DIR_NAME",
-    "LOCAL_OVERLAY_SNAPSHOT_PREFIX",
     "CompanionAsset",
     "KnowledgeEntry",
     "KnowledgeStore",
     "KnowledgeTurnDiff",
     "cleanup_knowledge_bytecode_artifacts",
-    "copy_knowledge_tree",
     "diff_knowledge_snapshots",
     "discover_effective_session_knowledge_roots",
     "discover_persisted_session_knowledge_roots",
@@ -74,8 +65,6 @@ __all__ = [
     "knowledge_template_path",
     "list_knowledge_companion_files",
     "locate_public_knowledge_anchor",
-    "mirror_companion_overlay_tree",
-    "mirror_knowledge_tree",
     "parse_knowledge_markdown",
     "prune_orphan_companion_overlays",
     "read_snapshot_package_provenance",
@@ -93,7 +82,6 @@ __all__ = [
 
 KNOWLEDGE_DIR_NAME = "knowledge"
 INDEX_FILENAME = "index.md"
-LOCAL_OVERLAY_SNAPSHOT_PREFIX = "@local/"
 _TEMPLATES_DIR = (Path(__file__).resolve().parent / "templates").resolve()
 
 KNOWLEDGE_SECTIONS_EN: tuple[str, ...] = (
@@ -1526,84 +1514,65 @@ def _validate_reverse_links_for_deletions(
 def stat_knowledge_files(
     root: Path,
     *,
-    overlay_root: Path | None = None,
     reject_symlinks: bool = False,
 ) -> dict[str, tuple[int, int, int]]:
     """Collect lightweight `{rel_posix: (size_bytes, mtime_ns, inode)}` metadata via `os.scandir`."""
     stats: dict[str, tuple[int, int, int]] = {}
-    targets: list[tuple[Path, str]] = [(root.expanduser(), "")]
-    if overlay_root is not None:
-        targets.append(
-            (Path(os.path.abspath(overlay_root.expanduser())), LOCAL_OVERLAY_SNAPSHOT_PREFIX)
-        )
-    for base_path, prefix in targets:
-        if base_path.is_symlink():
-            if reject_symlinks:
-                raise ValueError(f"Symlink {base_path} is not permitted inside knowledge root.")
+    base_path = root.expanduser()
+    if base_path.is_symlink():
+        if reject_symlinks:
+            raise ValueError(f"Symlink {base_path} is not permitted inside knowledge root.")
+        return stats
+    if not base_path.is_dir():
+        return stats
+    resolved = base_path.resolve()
+    stack: list[tuple[str, str]] = [(str(resolved), "")]
+    while stack:
+        cur_dir, rel_dir = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name in IGNORED_KNOWLEDGE_ASSET_NAMES or name.endswith((".pyc", ".pyo")):
+                        continue
+                    if entry.is_symlink():
+                        if reject_symlinks:
+                            raise ValueError(
+                                f"Symlink {entry.path} is not permitted inside {resolved}."
+                            )
+                        continue
+                    rel = f"{rel_dir}/{name}" if rel_dir else name
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((entry.path, rel))
+                    elif entry.is_file(follow_symlinks=False):
+                        st = entry.stat(follow_symlinks=False)
+                        stats[rel] = (st.st_size, st.st_mtime_ns, st.st_ino)
+        except OSError:
             continue
-        if not base_path.is_dir():
-            continue
-        resolved = base_path.resolve()
-        stack: list[tuple[str, str]] = [(str(resolved), "")]
-        while stack:
-            cur_dir, rel_dir = stack.pop()
-            try:
-                with os.scandir(cur_dir) as it:
-                    for entry in it:
-                        name = entry.name
-                        if name in IGNORED_KNOWLEDGE_ASSET_NAMES or name.endswith((".pyc", ".pyo")):
-                            continue
-                        if entry.is_symlink():
-                            if reject_symlinks:
-                                raise ValueError(
-                                    f"Symlink {entry.path} is not permitted inside {resolved}."
-                                )
-                            continue
-                        rel = f"{rel_dir}/{name}" if rel_dir else name
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append((entry.path, rel))
-                        elif entry.is_file(follow_symlinks=False):
-                            st = entry.stat(follow_symlinks=False)
-                            stats[f"{prefix}{rel}"] = (st.st_size, st.st_mtime_ns, st.st_ino)
-            except OSError:
-                continue
     return stats
 
 
-def snapshot_knowledge_files(
-    root: Path,
-    *,
-    overlay_root: Path | None = None,
-) -> dict[str, bytes]:
-    """Read `{rel_posix: raw_bytes}` across `root` (and optional `@local/` `overlay_root`) in `<0.5ms`."""
+def snapshot_knowledge_files(root: Path) -> dict[str, bytes]:
+    """Read `{rel_posix: raw_bytes}` across `root` in `<0.5ms`."""
     snapshot: dict[str, bytes] = {}
-    targets: list[tuple[Path, str]] = [(root.expanduser(), "")]
-    if overlay_root is not None:
-        targets.append(
-            (Path(os.path.abspath(overlay_root.expanduser())), LOCAL_OVERLAY_SNAPSHOT_PREFIX)
-        )
-    for base_path, prefix in targets:
-        if not base_path.is_dir() or base_path.is_symlink():
+    base_path = root.expanduser()
+    if not base_path.is_dir() or base_path.is_symlink():
+        return snapshot
+    resolved = base_path.resolve()
+    for candidate in _iter_tree_paths(resolved):
+        if (
+            _is_ignored_asset_parts(candidate.relative_to(resolved).parts)
+            or candidate.is_symlink()
+            or not candidate.is_file()
+        ):
             continue
-        resolved = base_path.resolve()
-        for candidate in _iter_tree_paths(resolved):
-            if (
-                _is_ignored_asset_parts(candidate.relative_to(resolved).parts)
-                or candidate.is_symlink()
-                or not candidate.is_file()
-            ):
-                continue
-            snapshot[f"{prefix}{candidate.relative_to(resolved).as_posix()}"] = (
-                candidate.read_bytes()
-            )
+        snapshot[candidate.relative_to(resolved).as_posix()] = candidate.read_bytes()
     return snapshot
 
 
 def _restore_single_tree_files(
     target_root: Path,
     snapshot: Mapping[str, bytes],
-    *,
-    prune_empty_ancestors_to: Path | None = None,
 ) -> None:
     if target_root.is_symlink():
         target_root.unlink(missing_ok=True)
@@ -1612,16 +1581,6 @@ def _restore_single_tree_files(
             target_root.unlink(missing_ok=True)
         elif target_root.is_dir():
             remove_directory_tree(target_root)
-        if prune_empty_ancestors_to is not None:
-            cur = target_root.parent
-            stop = Path(os.path.abspath(prune_empty_ancestors_to.expanduser()))
-            while cur != stop and cur.is_relative_to(stop):
-                with suppress(OSError):
-                    if not cur.is_symlink() and cur.is_dir() and not any(cur.iterdir()):
-                        cur.rmdir()
-                        cur = cur.parent
-                        continue
-                break
         return
 
     target_root.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -1649,51 +1608,17 @@ def _restore_single_tree_files(
                 directory.rmdir()
 
 
-def restore_knowledge_files(
-    root: Path,
-    snapshot: Mapping[str, bytes],
-    *,
-    overlay_root: Path | None = None,
-) -> None:
-    """Losslessly restore `root` (and optional `overlay_root`) to `snapshot` in `<1ms`."""
-    _restore_single_tree_files(
-        Path(os.path.abspath(root.expanduser())),
-        {k: v for k, v in snapshot.items() if not k.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)},
-    )
-    if overlay_root is not None:
-        ov_path = Path(os.path.abspath(overlay_root.expanduser()))
-        stop_root = next(
-            (
-                parent.parent
-                for parent in ov_path.parents
-                if parent.name == KNOWLEDGE_DIR_NAME and parent.parent.name == "local"
-            ),
-            None,
-        )
-        _restore_single_tree_files(
-            ov_path,
-            {
-                k.removeprefix(LOCAL_OVERLAY_SNAPSHOT_PREFIX): v
-                for k, v in snapshot.items()
-                if k.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
-            },
-            prune_empty_ancestors_to=stop_root,
-        )
+def restore_knowledge_files(root: Path, snapshot: Mapping[str, bytes]) -> None:
+    """Losslessly restore `root` to `snapshot` in `<1ms`."""
+    _restore_single_tree_files(Path(os.path.abspath(root.expanduser())), snapshot)
 
 
 def _is_auto_index_rel(rel_posix: str) -> bool:
-    if rel_posix.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX):
-        return False
     return rel_posix == INDEX_FILENAME or rel_posix.endswith(f"/{INDEX_FILENAME}")
 
 
 def _is_card_rel(rel_posix: str, all_paths: Mapping[str, object] | set[str]) -> bool:
-    if (
-        rel_posix.startswith(LOCAL_OVERLAY_SNAPSHOT_PREFIX)
-        or not rel_posix.endswith(".md")
-        or _is_auto_index_rel(rel_posix)
-        or "/" not in rel_posix
-    ):
+    if not rel_posix.endswith(".md") or _is_auto_index_rel(rel_posix) or "/" not in rel_posix:
         return False
     parts = rel_posix.split("/")
     for depth in range(2, len(parts)):
@@ -1781,367 +1706,6 @@ def initialize_empty_knowledge_tree(
     return resolved
 
 
-def _ignore_knowledge_noise(_directory: str, names: list[str]) -> set[str]:
-    return {n for n in names if n in IGNORED_KNOWLEDGE_ASSET_NAMES or n.endswith((".pyc", ".pyo"))}
-
-
-_FICLONE = 0x40049409
-_UNSUPPORTED_REFLINK_ERRNOS: frozenset[int] = frozenset(
-    code
-    for code in (
-        errno.EOPNOTSUPP,
-        errno.ENOTTY,
-        errno.EINVAL,
-        errno.EXDEV,
-        errno.ENOSYS,
-        getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
-    )
-)
-_REFLINK_DEV_PAIR_SUPPORT: dict[tuple[int, int], bool] = {}
-_REFLINK_LOCK = threading.Lock()
-_DARWIN_CLONEFILE_FN: Callable[[bytes, bytes, int], int] | Literal[False] | None = None
-
-
-def _get_darwin_clonefile() -> Callable[[bytes, bytes, int], int] | None:
-    global _DARWIN_CLONEFILE_FN
-    if _DARWIN_CLONEFILE_FN is False:
-        return None
-    if _DARWIN_CLONEFILE_FN is not None:
-        return _DARWIN_CLONEFILE_FN
-    try:
-        libc = ctypes.CDLL("libSystem.B.dylib", use_errno=True)
-        fn = libc.clonefile
-        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
-        fn.restype = ctypes.c_int
-        _DARWIN_CLONEFILE_FN = fn
-        return fn
-    except (OSError, AttributeError):
-        _DARWIN_CLONEFILE_FN = False
-        return None
-
-
-def _try_reflink_to_temp(
-    src_file: Path,
-    dst_parent: Path,
-    src_stat: os.stat_result,
-    dst_dev: int | None,
-) -> Path | None:
-    """Attempt true kernel CoW reflink (Linux `FICLONE` or macOS APFS `clonefile`), never `os.link`."""
-    if sys.platform not in ("linux", "darwin"):
-        return None
-    dev_pair = (src_stat.st_dev, dst_dev if dst_dev is not None else src_stat.st_dev)
-    with _REFLINK_LOCK:
-        if _REFLINK_DEV_PAIR_SUPPORT.get(dev_pair) is False:
-            return None
-
-    tmp_path = dst_parent / f".cow-{os.getpid()}-{secrets.token_hex(6)}.tmp"
-    if sys.platform == "linux":
-        try:
-            import fcntl
-        except ImportError:
-            return None
-        try:
-            with src_file.open("rb") as src_f, tmp_path.open("wb") as dst_f:
-                fcntl.ioctl(dst_f.fileno(), _FICLONE, src_f.fileno())
-            os.utime(tmp_path, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
-            with suppress(OSError):
-                tmp_path.chmod(src_stat.st_mode & 0o777 or 0o644)
-            with _REFLINK_LOCK:
-                _REFLINK_DEV_PAIR_SUPPORT[dev_pair] = True
-            return tmp_path
-        except OSError as error:
-            with suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
-            if error.errno in _UNSUPPORTED_REFLINK_ERRNOS:
-                with _REFLINK_LOCK:
-                    _REFLINK_DEV_PAIR_SUPPORT[dev_pair] = False
-            return None
-
-    clonefile = _get_darwin_clonefile()
-    if clonefile is None:
-        return None
-    rc = clonefile(os.fsencode(src_file), os.fsencode(tmp_path), 0)
-    if rc == 0:
-        with suppress(OSError):
-            os.utime(tmp_path, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
-        with _REFLINK_LOCK:
-            _REFLINK_DEV_PAIR_SUPPORT[dev_pair] = True
-        return tmp_path
-    err_no = ctypes.get_errno()
-    with suppress(OSError):
-        tmp_path.unlink(missing_ok=True)
-    if err_no in _UNSUPPORTED_REFLINK_ERRNOS:
-        with _REFLINK_LOCK:
-            _REFLINK_DEV_PAIR_SUPPORT[dev_pair] = False
-    return None
-
-
-def _copy_file_cow(
-    src_file: Path,
-    dst_file: Path,
-    *,
-    prefer_reflink: bool = True,
-    allow_hardlink: bool = False,
-    dst_dev: int | None = None,
-) -> None:
-    """Install `src_file` at `dst_file` atomically with strict inode isolation by default.
-
-    True kernel CoW reflinks (`FICLONE` / APFS `clonefile`) are tried when `prefer_reflink=True`
-    and never fall back to `os.link`. Hardlinks require explicit `allow_hardlink=True` (strictly
-    for read-only snapshots, never writable drafts or published targets).
-    """
-    dst_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    src_stat = src_file.stat(follow_symlinks=False)
-    effective_dst_dev = dst_dev
-    if effective_dst_dev is None:
-        with suppress(OSError):
-            effective_dst_dev = dst_file.parent.stat().st_dev
-    same_device = effective_dst_dev is not None and src_stat.st_dev == effective_dst_dev
-
-    if prefer_reflink and same_device:
-        reflinked_tmp = _try_reflink_to_temp(src_file, dst_file.parent, src_stat, effective_dst_dev)
-        if reflinked_tmp is not None:
-            try:
-                replace_path(reflinked_tmp, dst_file)
-                return
-            except BaseException:
-                with suppress(OSError):
-                    reflinked_tmp.unlink(missing_ok=True)
-                raise
-
-    if allow_hardlink and same_device:
-        tmp_link = dst_file.parent / f".link-{os.getpid()}-{secrets.token_hex(6)}.tmp"
-        try:
-            os.link(src_file, tmp_link)
-            replace_path(tmp_link, dst_file)
-            return
-        except OSError:
-            with suppress(OSError):
-                tmp_link.unlink(missing_ok=True)
-
-    tmp_copy: Path | None = None
-    try:
-        with (
-            src_file.open("rb") as src_f,
-            NamedTemporaryFile(mode="wb", dir=dst_file.parent, delete=False) as dst_f,
-        ):
-            tmp_copy = Path(dst_f.name)
-            shutil.copyfileobj(src_f, dst_f, length=65536)
-        os.utime(tmp_copy, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
-        with suppress(OSError):
-            tmp_copy.chmod(src_stat.st_mode & 0o777 or 0o644)
-        replace_path(tmp_copy, dst_file)
-    finally:
-        if tmp_copy is not None:
-            with suppress(OSError):
-                tmp_copy.unlink(missing_ok=True)
-
-
-def _prune_empty_dirs_upward(directory: Path, *, stop_root: Path) -> None:
-    cur = directory
-    while cur != stop_root and cur.is_relative_to(stop_root):
-        with suppress(OSError):
-            if not cur.is_symlink() and cur.is_dir() and not any(cur.iterdir()):
-                cur.rmdir()
-                cur = cur.parent
-                continue
-        break
-
-
-def _collect_dirty_sync_relpaths(
-    src_root: Path,
-    dst_root: Path,
-    dirty_paths: Iterable[Path | str],
-) -> tuple[list[str], list[str], list[str]]:
-    """Expand `dirty_paths` into `(content_updates, index_updates_deepest_first, removed_relpaths)`."""
-    affected_dirs, normalized_dirty = _normalize_dirty_paths(src_root, dirty_paths)
-    candidate_rels: set[str] = set()
-
-    def _add_subtree_rels(base_root: Path, target_dir: Path) -> None:
-        if not target_dir.is_dir() or target_dir.is_symlink():
-            return
-        stack = [target_dir]
-        while stack:
-            cur = stack.pop()
-            try:
-                with os.scandir(cur) as it:
-                    for entry in it:
-                        name = entry.name
-                        if name in IGNORED_KNOWLEDGE_ASSET_NAMES or name.endswith((".pyc", ".pyo")):
-                            continue
-                        if entry.is_symlink():
-                            continue
-                        entry_p = Path(entry.path)
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(entry_p)
-                        elif entry.is_file(follow_symlinks=False):
-                            candidate_rels.add(entry_p.relative_to(base_root).as_posix())
-            except OSError:
-                continue
-
-    for cand in normalized_dirty:
-        rel = cand.relative_to(src_root).as_posix()
-        if rel in ("", "."):
-            continue
-        src_p = src_root / rel
-        dst_p = dst_root / rel
-        if src_p.is_dir() and not src_p.is_symlink():
-            _add_subtree_rels(src_root, src_p)
-        if dst_p.is_dir() and not dst_p.is_symlink():
-            _add_subtree_rels(dst_root, dst_p)
-        if (src_p.is_file() and not src_p.is_symlink()) or (
-            dst_p.is_file() and not dst_p.is_symlink()
-        ):
-            candidate_rels.add(rel)
-            if rel.endswith(".md") and not _is_auto_index_rel(rel):
-                comp_rel = rel.removesuffix(".md")
-                _add_subtree_rels(src_root, src_root / comp_rel)
-                _add_subtree_rels(dst_root, dst_root / comp_rel)
-
-    for directory in affected_dirs:
-        rel_dir = directory.relative_to(src_root).as_posix()
-        idx_rel = INDEX_FILENAME if rel_dir in ("", ".") else f"{rel_dir}/{INDEX_FILENAME}"
-        candidate_rels.add(idx_rel)
-
-    # Include any newly generated `index.md` files missing in `dst_root` (for example when
-    # `rebuild_knowledge_index` migrates a legacy-flat tree into recursive `<category>/index.md`
-    # files), ensuring `dst_root/index.md` never links to uncopied sibling index files.
-    idx_scan_stack = [src_root]
-    while idx_scan_stack:
-        cur_dir = idx_scan_stack.pop()
-        src_idx = cur_dir / INDEX_FILENAME
-        if src_idx.is_file() and not src_idx.is_symlink():
-            idx_rel = src_idx.relative_to(src_root).as_posix()
-            if not (dst_root / idx_rel).is_file():
-                candidate_rels.add(idx_rel)
-        try:
-            with os.scandir(cur_dir) as it:
-                for entry in it:
-                    name = entry.name
-                    if (
-                        name.startswith(".")
-                        or name in IGNORED_KNOWLEDGE_ASSET_NAMES
-                        or entry.is_symlink()
-                    ):
-                        continue
-                    if entry.is_dir(follow_symlinks=False):
-                        idx_scan_stack.append(Path(entry.path))
-        except OSError:
-            continue
-
-    content_updates: list[str] = []
-    index_updates: list[str] = []
-    removed: list[str] = []
-    for rel in sorted(candidate_rels):
-        src_f = src_root / rel
-        dst_f = dst_root / rel
-        if src_f.is_file() and not src_f.is_symlink():
-            if _is_auto_index_rel(rel):
-                index_updates.append(rel)
-            else:
-                content_updates.append(rel)
-        elif dst_f.exists() or dst_f.is_symlink():
-            removed.append(rel)
-
-    index_updates.sort(key=lambda r: (-r.count("/"), r))
-    return content_updates, index_updates, removed
-
-
-def copy_knowledge_tree(
-    source_dir: Path,
-    destination_dir: Path,
-    *,
-    prefer_reflink: bool = True,
-    allow_hardlink: bool = False,
-    dirty_paths: Iterable[Path | str] | None = None,
-) -> Path:
-    """Copy or incrementally sync a knowledge tree into `destination_dir` with strict inode isolation."""
-    src, dst = source_dir.expanduser().resolve(), destination_dir.expanduser().resolve()
-    if not src.is_dir():
-        raise ValueError(f"Source knowledge directory does not exist: {src}")
-    if src == dst:
-        return dst
-    dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    dst_dev: int | None = None
-    same_dev = False
-    with suppress(OSError):
-        dst_dev = dst.parent.stat().st_dev
-        same_dev = src.stat().st_dev == dst_dev
-
-    if dst.is_dir() and not dst.is_symlink():
-        if dirty_paths is not None:
-            content_upd, index_upd, removed = _collect_dirty_sync_relpaths(src, dst, dirty_paths)
-            for rel in (*content_upd, *index_upd):
-                _copy_file_cow(
-                    src / rel,
-                    dst / rel,
-                    prefer_reflink=prefer_reflink,
-                    allow_hardlink=allow_hardlink,
-                    dst_dev=dst_dev,
-                )
-            for rel in removed:
-                target_f = dst / rel
-                if target_f.is_symlink() or target_f.is_file():
-                    target_f.unlink(missing_ok=True)
-                elif target_f.is_dir():
-                    remove_directory_tree(target_f, ignore_errors=True)
-                _prune_empty_dirs_upward(target_f.parent, stop_root=dst)
-            return dst
-
-        src_stats = stat_knowledge_files(src)
-        dst_stats = stat_knowledge_files(dst)
-        for rel, (s_size, s_mtime, s_ino) in sorted(src_stats.items()):
-            d_meta = dst_stats.get(rel)
-            if d_meta is not None:
-                d_size, d_mtime, d_ino = d_meta
-                if (same_dev and s_ino == d_ino) or (s_size == d_size and s_mtime == d_mtime):
-                    continue
-            _copy_file_cow(
-                src / rel,
-                dst / rel,
-                prefer_reflink=prefer_reflink,
-                allow_hardlink=allow_hardlink,
-                dst_dev=dst_dev,
-            )
-        for rel in sorted(set(dst_stats) - set(src_stats)):
-            target_f = dst / rel
-            target_f.unlink(missing_ok=True)
-            _prune_empty_dirs_upward(target_f.parent, stop_root=dst)
-        if not (dst / INDEX_FILENAME).is_file():
-            rebuild_knowledge_index(dst)
-        return dst
-
-    if dst.exists() or dst.is_symlink():
-        remove_directory_tree(dst)
-    dst.mkdir(mode=0o755, parents=True, exist_ok=True)
-    stack: list[tuple[str, str]] = [(str(src), "")]
-    while stack:
-        cur_src, rel_dir = stack.pop()
-        cur_dst = dst / rel_dir if rel_dir else dst
-        cur_dst.mkdir(mode=0o755, parents=True, exist_ok=True)
-        with os.scandir(cur_src) as it:
-            for entry in it:
-                name = entry.name
-                if name in IGNORED_KNOWLEDGE_ASSET_NAMES or name.endswith((".pyc", ".pyo")):
-                    continue
-                if entry.is_symlink():
-                    continue
-                rel = f"{rel_dir}/{name}" if rel_dir else name
-                if entry.is_dir(follow_symlinks=False):
-                    stack.append((entry.path, rel))
-                elif entry.is_file(follow_symlinks=False):
-                    _copy_file_cow(
-                        Path(entry.path),
-                        dst / rel,
-                        prefer_reflink=prefer_reflink,
-                        allow_hardlink=allow_hardlink,
-                        dst_dev=dst_dev,
-                    )
-    if not (dst / INDEX_FILENAME).is_file():
-        rebuild_knowledge_index(dst)
-    return dst
-
-
 def cleanup_knowledge_bytecode_artifacts(root: Path) -> int:
     """Remove Python `__pycache__` directories and `.pyc`/`.pyo` files under `root`."""
     expanded = root.expanduser()
@@ -2201,218 +1765,6 @@ def list_knowledge_companion_files(root: Path, *, category: str | None = None) -
                 break
             idx += 1
     return tuple(interleaved)
-
-
-def _atomic_swap_directory(staging: Path, dst: Path) -> Path:
-    """Swap validated `staging` directory into `dst` atomically with rollback on failure."""
-    nonce = secrets.token_hex(6)
-    backup = dst.parent / f".{dst.name}.backup-{os.getpid()}-{nonce}"
-    if backup.exists():
-        remove_directory_tree(backup)
-    had_existing = dst.exists()
-    if had_existing:
-        replace_path(dst, backup)
-    try:
-        replace_path(staging, dst)
-    except BaseException:
-        if had_existing and backup.exists() and not dst.exists():
-            replace_path(backup, dst)
-        raise
-    finally:
-        if staging.exists():
-            remove_directory_tree(staging)
-        if backup.exists():
-            remove_directory_tree(backup)
-    return dst
-
-
-def mirror_knowledge_tree(
-    source_dir: Path,
-    target_dir: Path,
-    *,
-    dirty_paths: Iterable[Path | str] | None = None,
-    source: Literal["session", "builtin"] = "builtin",
-    visibility: _KnowledgeTreeVisibility = "auto",
-) -> Path:
-    """Validate `source_dir` and incrementally publish changes into `target_dir` with atomic per-file swaps.
-
-    When `dirty_paths` is supplied and `target_dir` already exists, executes in $O(\\text{depth} + |\\text{dirty}|)$
-    without scanning or copying untouched cards: writes added/updated cards first, replaces affected
-    `index.md` files from leaf to root, and removes deleted files last (never mutating any
-    hardlinked source inode in place).
-    """
-    src, dst = source_dir.expanduser().resolve(), target_dir.expanduser().resolve()
-    effective_visibility: _KnowledgeTreeVisibility = (
-        infer_knowledge_tree_visibility(dst, source=source) if visibility == "auto" else visibility
-    )
-    if src == dst:
-        validate_knowledge_tree(
-            src,
-            source=source,
-            visibility=effective_visibility,
-            dirty_paths=dirty_paths,
-        )
-        return dst
-    dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    lock_path = dst.parent / f".{dst.name}.publish.lock"
-
-    with exclusive_file_lock(lock_path, timeout_seconds=30.0):
-        if dst.is_dir() and not dst.is_symlink():
-            dst_dev: int | None = None
-            with suppress(OSError):
-                dst_dev = dst.stat().st_dev
-            if dirty_paths is not None:
-                validate_knowledge_tree(
-                    src,
-                    source=source,
-                    visibility=effective_visibility,
-                    dirty_paths=dirty_paths,
-                )
-                content_upd, index_upd, removed = _collect_dirty_sync_relpaths(
-                    src, dst, dirty_paths
-                )
-                for rel in content_upd:
-                    _copy_file_cow(
-                        src / rel,
-                        dst / rel,
-                        prefer_reflink=True,
-                        allow_hardlink=False,
-                        dst_dev=dst_dev,
-                    )
-                for rel in index_upd:
-                    _copy_file_cow(
-                        src / rel,
-                        dst / rel,
-                        prefer_reflink=True,
-                        allow_hardlink=False,
-                        dst_dev=dst_dev,
-                    )
-                for rel in removed:
-                    target_f = dst / rel
-                    if target_f.is_symlink() or target_f.is_file():
-                        target_f.unlink(missing_ok=True)
-                    elif target_f.is_dir():
-                        remove_directory_tree(target_f, ignore_errors=True)
-                    _prune_empty_dirs_upward(target_f.parent, stop_root=dst)
-                return dst
-
-            validate_knowledge_tree(src, source=source, visibility=effective_visibility)
-            same_dev: bool | None = None
-            with suppress(OSError):
-                same_dev = src.stat().st_dev == dst.stat().st_dev
-            src_stats = stat_knowledge_files(src)
-            dst_stats = stat_knowledge_files(dst)
-            changed_content: list[str] = []
-            changed_indexes: list[str] = []
-            for rel, (s_size, s_mtime, s_ino) in sorted(src_stats.items()):
-                d_meta = dst_stats.get(rel)
-                if d_meta is not None:
-                    d_size, d_mtime, d_ino = d_meta
-                    if (same_dev and s_ino == d_ino) or (s_size == d_size and s_mtime == d_mtime):
-                        continue
-                if _is_auto_index_rel(rel):
-                    changed_indexes.append(rel)
-                else:
-                    changed_content.append(rel)
-            changed_indexes.sort(key=lambda r: (-r.count("/"), r))
-            for rel in changed_content:
-                _copy_file_cow(
-                    src / rel,
-                    dst / rel,
-                    prefer_reflink=True,
-                    allow_hardlink=False,
-                    dst_dev=dst_dev,
-                )
-            for rel in changed_indexes:
-                _copy_file_cow(
-                    src / rel,
-                    dst / rel,
-                    prefer_reflink=True,
-                    allow_hardlink=False,
-                    dst_dev=dst_dev,
-                )
-            for rel in sorted(set(dst_stats) - set(src_stats)):
-                target_f = dst / rel
-                target_f.unlink(missing_ok=True)
-                _prune_empty_dirs_upward(target_f.parent, stop_root=dst)
-            return dst
-
-        validate_knowledge_tree(src, source=source, visibility=effective_visibility)
-        staging = dst.parent / f".{dst.name}.staging-{os.getpid()}-{secrets.token_hex(6)}"
-        if staging.exists():
-            remove_directory_tree(staging)
-        try:
-            copy_knowledge_tree(src, staging, prefer_reflink=True, allow_hardlink=False)
-            return _atomic_swap_directory(staging, dst)
-        except BaseException:
-            if staging.exists():
-                remove_directory_tree(staging)
-            raise
-
-
-def mirror_companion_overlay_tree(
-    source_overlay_dir: Path,
-    target_overlay_dir: Path,
-    *,
-    base_package_root: Path,
-) -> Path | None:
-    """Prune orphan card overlays and atomically publish `source_overlay_dir` into `target_overlay_dir`."""
-    dst = Path(os.path.abspath(target_overlay_dir.expanduser()))
-    src = Path(os.path.abspath(source_overlay_dir.expanduser()))
-    valid_pairs = {
-        (e.category, e.slug) for e in validate_knowledge_tree(base_package_root, source="builtin")
-    }
-    dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    lock_path = dst.parent / f".{dst.name}.publish.lock"
-    with exclusive_file_lock(lock_path, timeout_seconds=30.0):
-        if not prune_orphan_companion_overlays(src, valid_pairs):
-            if dst.is_symlink():
-                dst.unlink(missing_ok=True)
-            elif dst.is_dir():
-                remove_directory_tree(dst, ignore_errors=True)
-            return None
-        validate_companion_overlay_tree(src, base_package_root=base_package_root)
-        if src == dst:
-            return dst
-        if dst.is_dir() and not dst.is_symlink():
-            dst_dev: int | None = None
-            with suppress(OSError):
-                dst_dev = dst.stat().st_dev
-            same_dev: bool | None = None
-            with suppress(OSError):
-                same_dev = src.stat().st_dev == dst.stat().st_dev
-            src_stats = stat_knowledge_files(src)
-            dst_stats = stat_knowledge_files(dst)
-            for rel, (s_size, s_mtime, s_ino) in sorted(src_stats.items()):
-                d_meta = dst_stats.get(rel)
-                if d_meta is not None:
-                    d_size, d_mtime, d_ino = d_meta
-                    if (same_dev and s_ino == d_ino) or (s_size == d_size and s_mtime == d_mtime):
-                        continue
-                _copy_file_cow(
-                    src / rel,
-                    dst / rel,
-                    prefer_reflink=True,
-                    allow_hardlink=False,
-                    dst_dev=dst_dev,
-                )
-            for rel in sorted(set(dst_stats) - set(src_stats)):
-                target_f = dst / rel
-                target_f.unlink(missing_ok=True)
-                _prune_empty_dirs_upward(target_f.parent, stop_root=dst)
-            return dst
-
-        staging = dst.parent / f".{dst.name}.staging-{os.getpid()}-{secrets.token_hex(6)}"
-        if staging.exists():
-            remove_directory_tree(staging)
-        try:
-            shutil.copytree(src, staging, symlinks=False, ignore=_ignore_knowledge_noise)
-            validate_companion_overlay_tree(staging, base_package_root=base_package_root)
-            return _atomic_swap_directory(staging, dst)
-        except BaseException:
-            if staging.exists():
-                remove_directory_tree(staging)
-            raise
 
 
 def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:

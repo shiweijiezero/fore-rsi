@@ -34,10 +34,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     resolve_effective_time_budget,
 )
 from forersi.workflow_runtimes.handoffs.history import session_transcript_text_views_directory
-from forersi.workflow_runtimes.handoffs.register import (
-    append_working_register_reminder,
-    archive_and_clear_seat_scratchpad,
-)
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
@@ -481,16 +477,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                     "viewer_member": watchdog.get_full_name(),
                 },
             )
-            outbound_prompt = append_working_register_reminder(
-                merge_prompts([user_hdr, review_body]),
-                workflow.session_directory,
-                target_session_directory=target_dir,
-                active_step="watchdog_review",
-                active_member=watchdog.get_full_name(),
-                compaction_events=watchdog.observed_compaction_events,
-                compaction_reanchor_due=watchdog.reanchor_due,
-                default_topics=("oversight", "eval", "code_style"),
-            )
+            outbound_prompt = merge_prompts([user_hdr, review_body])
 
             watchdog.pending_decision = None
             try:
@@ -655,11 +642,6 @@ async def _maybe_rotate_or_reset_watchdog(
             note = reset_marker.read_text(encoding="utf-8", errors="replace").strip()
             reset_marker.unlink(missing_ok=True)
         workflow.checkpoint.reset_for_causal_replacement()
-        archive_and_clear_seat_scratchpad(
-            workflow.session_directory,
-            watchdog.get_full_name(),
-            reason="causal watchdog reset",
-        )
         await watchdog.reset_conversation(preserve_heritage=False)
         if note:
             watchdog.add_to_inbox(

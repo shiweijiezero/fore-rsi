@@ -69,9 +69,6 @@ from forersi.agent_runtimes.usage.turn_attribution import (
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.handoffs.briefing import (
-    TURN1_DISK_VERIFICATION_CONTRACT,
-    Turn1Briefing,
-    VerifiedFact,
     build_agent_compaction_note,
     clear_pending_turn1_briefing,
     consume_pending_turn1_briefing,
@@ -79,20 +76,10 @@ from forersi.workflow_runtimes.handoffs.briefing import (
     observe_agent_prompt_tokens,
     write_pending_turn1_briefing,
 )
-from forersi.workflow_runtimes.handoffs.history import (
-    lineage_heritage_path,
-    persist_rotation_seat_heritage,
-)
+from forersi.workflow_runtimes.handoffs.history import lineage_heritage_path
 from forersi.workflow_runtimes.handoffs.register import (
-    append_working_register_reminder,
-    clear_operator_intent_delivery,
-    format_operator_intent_context_block,
-    format_operator_intent_delta_block,
-    persist_operator_intent_delivery,
-    read_operator_intent_block_signatures,
-    read_operator_intent_snapshot,
-    restore_operator_intent_delivery,
-    working_register_path,
+    format_operator_intent_pointer,
+    read_operator_intent_revision_snapshot,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     INVALID_API_KEY_RE,
@@ -288,10 +275,8 @@ class BaseAgent:
         self.compaction_detected_since_last_step: bool = False
         self.last_dispatched_compaction_reanchor: bool = False
         self.last_dispatched_handoff: bool = False
-        self.delivered_operator_intent_digest: str = ""
-        self.last_dispatched_operator_intent_digest: str = ""
-        self.delivered_operator_intent_blocks: tuple[str, ...] = ()
-        self.last_dispatched_operator_intent_blocks: tuple[str, ...] = ()
+        self.delivered_operator_intent_rev: int = -1
+        self.last_dispatched_operator_intent_rev: int = -1
         self.last_unexpected_tool_error: str | None = None
         self.inbox: list[InboxMessage] = workgroup.pop_saved_inbox(
             agent_name,
@@ -663,20 +648,17 @@ class BaseAgent:
 
     @property
     def reanchor_due(self) -> bool:
-        """Return `True` when a full inline register re-anchor is due (real compaction or pending `Turn1Briefing`)."""
+        """Return `True` when a compaction re-anchor or pending handoff is due."""
         if self.role_name == "Checker":
             return False
         return self.compaction_reanchor_due or has_pending_turn1_briefing(self)
 
     def persistent_register_path(self) -> Path | None:
-        """Return the seat-persistent live working register path for any non-blind role."""
-        if self.role_name == "Checker":
-            return None
-        session_dir = self.base_workflow.session_directory.expanduser().resolve()
+        """Return `coordinator_register.md` strictly for `Coordinator` (`None` for all other roles)."""
         if self.role_name == "Coordinator" or self.agent_runtime.operator_chat_owned:
             coord_reg = self.base_workflow.workflow_runtime_directory / "coordinator_register.md"
             return coord_reg.resolve()
-        return working_register_path(session_dir, self.get_full_name())
+        return None
 
     def live_heritage_file_path(self) -> Path | None:
         """Return `<session>/runtime/workflow/heritage/<workgroup>--<seat_base>_index.md` for non-blind roles."""
@@ -689,18 +671,12 @@ class BaseAgent:
         ).resolve()
 
     def compaction_reanchor_paths(self) -> tuple[Path, ...]:
-        """Return workflow reference files this role may re-read after compaction or rotation.
-
-        Excludes `operator_intent.md` only when full active task requirements are inlined
-        into the prompt (or already delivered verbatim in the active conversation). Blind `Checker`
-        roles always return `()` so derived briefs or author state cards never leak into fresh
-        zero-poisoning verification passes.
-        """
+        """Return workflow reference files this role may re-read after compaction or rotation."""
         if self.role_name == "Checker":
             return ()
-        full_intent_inlined = bool(
-            self.delivered_operator_intent_blocks
-            or self.last_dispatched_operator_intent_blocks
+        intent_already_pointed = bool(
+            self.delivered_operator_intent_rev >= 0
+            or self.last_dispatched_operator_intent_rev >= 0
             or self.compaction_reanchor_due
             or has_pending_turn1_briefing(self)
         )
@@ -708,7 +684,7 @@ class BaseAgent:
             resolve_session_brief_path(
                 self.resolve_operator_intent_session_dir(), OPERATOR_INTENT_FILENAME
             )
-            if full_intent_inlined
+            if intent_already_pointed
             else None
         )
         ordered: list[Path] = []
@@ -748,37 +724,30 @@ class BaseAgent:
         intent_context_block: str,
         is_fresh_turn1: bool = False,
     ) -> str:
-        """Assemble `message` with concise natural-language path pointers (never 10-24 KB dumps)."""
+        """Assemble `message` with ONE deduplicated handoff or compaction re-anchor block."""
         composed = message
         if intent_context_block and intent_context_block not in composed:
             composed = f"{intent_context_block}\n\n{composed}"
         if pending_handoff:
             composed = f"{pending_handoff}\n\n{composed}"
 
-        is_reanchor_or_handoff = bool(pending_handoff is not None or reanchor_triggered)
-        is_anchor_turn = bool(is_fresh_turn1 or is_reanchor_or_handoff)
-        if is_anchor_turn and self.role_name != "Checker":
-            if self.agent_runtime.operator_chat_owned or self.role_name == "Coordinator":
-                coord_reg = self.persistent_register_path()
-                if coord_reg is not None and coord_reg.is_file() and str(coord_reg) not in composed:
-                    composed = (
-                        f"{composed.rstrip()}\n\nYour Coordinator register is at `{coord_reg}`; "
-                        "read it directly with `read_file` whenever you need to check open threads."
-                    )
-            else:
-                composed = append_working_register_reminder(
-                    composed,
-                    self.base_workflow.session_directory,
-                    target_session_directory=self.resolve_operator_intent_session_dir(),
-                    active_step=self.active_step_name,
-                    active_member=self.get_full_name(),
-                    compaction_events=self.observed_compaction_events,
-                    compaction_reanchor_due=bool(reanchor_triggered),
+        is_anchor_turn = bool(is_fresh_turn1 or pending_handoff is not None or reanchor_triggered)
+        if is_anchor_turn and (
+            self.agent_runtime.operator_chat_owned or self.role_name == "Coordinator"
+        ):
+            coord_reg = self.persistent_register_path()
+            if coord_reg is not None and coord_reg.is_file() and str(coord_reg) not in composed:
+                composed = (
+                    f"{composed.rstrip()}\n\nYour Coordinator register is at `{coord_reg}`; "
+                    "read it directly with `read_file` whenever you need to check open threads."
                 )
-        if not pending_handoff and reanchor_triggered:
+        if not pending_handoff and reanchor_triggered and not omit_compaction_note:
+            intent_path = resolve_session_brief_path(
+                self.resolve_operator_intent_session_dir(), OPERATOR_INTENT_FILENAME
+            )
             reanchor_note = build_agent_compaction_note(
                 self,
-                omit_inlined_intent=bool(intent_context_block),
+                omit_inlined_intent=bool(intent_context_block) or str(intent_path) in composed,
             ).strip()
             if reanchor_note and reanchor_note not in composed:
                 composed = f"{composed.rstrip()}\n\n{reanchor_note}"
@@ -1502,8 +1471,7 @@ class BaseAgent:
         previous_step_tool_calls = self.step_tool_calls
         previous_prompt_accepted = self.agent_runtime.last_prompt_accepted
         previous_dispatched_handoff = self.last_dispatched_handoff
-        previous_dispatched_intent_digest = self.last_dispatched_operator_intent_digest
-        previous_dispatched_intent_blocks = self.last_dispatched_operator_intent_blocks
+        previous_dispatched_intent_rev = self.last_dispatched_operator_intent_rev
         previous_reanchored_events = self.last_reanchored_compaction_events
         pending: list[InboxMessage] = []
         reanchor_triggered = False
@@ -1577,20 +1545,14 @@ class BaseAgent:
                 self.agent_runtime.last_prompt_accepted = False
                 has_saved_conversation = self.agent_runtime.has_saved_conversation()
                 if (
-                    not self.delivered_operator_intent_digest
-                    and has_saved_conversation
+                    has_saved_conversation
                     and not has_pending_turn1_briefing(self)
+                    and not self.model_verified
+                    and self.last_observed_prompt_tokens == 0
+                    and self.observed_compaction_events == 0
+                    and self.observed_call_count == 0
                 ):
-                    if (
-                        not self.model_verified
-                        and self.last_observed_prompt_tokens == 0
-                        and self.observed_compaction_events == 0
-                        and self.observed_call_count == 0
-                    ):
-                        await asyncio.to_thread(
-                            self.base_workflow.hydrate_member_prompt_trace, self
-                        )
-                    await asyncio.to_thread(self.hydrate_operator_intent_delivery_if_needed)
+                    await asyncio.to_thread(self.base_workflow.hydrate_member_prompt_trace, self)
                 handoff_already_in_transcript = (
                     previous_prompt_accepted
                     and previous_dispatched_handoff
@@ -1607,70 +1569,51 @@ class BaseAgent:
                 )
                 self.last_reanchored_compaction_events = self.observed_compaction_events
                 intent_session_dir = self.resolve_operator_intent_session_dir()
-                intent_path, current_digest, _, full_intent_text = await asyncio.to_thread(
-                    read_operator_intent_snapshot,
+                intent_path, current_rev, _ = await asyncio.to_thread(
+                    read_operator_intent_revision_snapshot,
                     intent_session_dir,
                 )
                 is_fresh_turn1 = (
                     self._turns_settled_in_window == 0
-                    and not self.delivered_operator_intent_digest
+                    and self.delivered_operator_intent_rev < 0
                     and self.last_observed_prompt_tokens == 0
                     and self.observed_call_count == 0
                     and not has_saved_conversation
                 )
-                revision_changed = bool(
-                    current_digest and current_digest != self.delivered_operator_intent_digest
+                revision_changed = current_rev >= 0 and (
+                    current_rev != self.delivered_operator_intent_rev
                 )
                 intent_already_in_transcript = (
                     previous_prompt_accepted
-                    and bool(current_digest)
-                    and previous_dispatched_intent_digest == current_digest
+                    and current_rev >= 0
+                    and previous_dispatched_intent_rev == current_rev
                     and has_saved_conversation
                 )
-                payload_carries_intent_path = bool(current_digest) and (
+                payload_carries_intent_path = current_rev >= 0 and (
                     str(intent_path) in message
                     or (pending_handoff is not None and str(intent_path) in pending_handoff)
-                )
-                current_intent_blocks = (
-                    read_operator_intent_block_signatures(full_intent_text)
-                    if current_digest
-                    else ()
                 )
                 needs_full_intent = (
                     is_fresh_turn1 or pending_handoff is not None or reanchor_triggered
                 )
                 if (
-                    current_digest
+                    current_rev >= 0
                     and not intent_already_in_transcript
-                    and (
-                        revision_changed or (needs_full_intent and not payload_carries_intent_path)
-                    )
+                    and not payload_carries_intent_path
+                    and (revision_changed or needs_full_intent)
                 ):
-                    if not needs_full_intent and self.delivered_operator_intent_digest:
-                        (
-                            intent_context_block,
-                            _,
-                            current_intent_blocks,
-                        ) = await asyncio.to_thread(
-                            format_operator_intent_delta_block,
-                            intent_session_dir,
-                            delivered_blocks=self.delivered_operator_intent_blocks,
-                        )
-                    else:
-                        intent_context_block, _ = await asyncio.to_thread(
-                            format_operator_intent_context_block,
-                            intent_session_dir,
-                        )
-                    self.last_dispatched_operator_intent_digest = current_digest
-                    self.last_dispatched_operator_intent_blocks = current_intent_blocks
-                elif current_digest and (
+                    intent_context_block, _ = await asyncio.to_thread(
+                        format_operator_intent_pointer,
+                        intent_session_dir,
+                        updated=(not needs_full_intent and self.delivered_operator_intent_rev >= 0),
+                    )
+                    self.last_dispatched_operator_intent_rev = current_rev
+                elif current_rev >= 0 and (
                     intent_already_in_transcript or payload_carries_intent_path
                 ):
-                    self.last_dispatched_operator_intent_digest = current_digest
-                    self.last_dispatched_operator_intent_blocks = current_intent_blocks
+                    self.last_dispatched_operator_intent_rev = current_rev
                 else:
-                    self.last_dispatched_operator_intent_digest = ""
-                    self.last_dispatched_operator_intent_blocks = ()
+                    self.last_dispatched_operator_intent_rev = -1
                 self.last_dispatched_compaction_reanchor = (
                     reanchor_triggered and pending_handoff is None
                 )
@@ -1726,8 +1669,8 @@ class BaseAgent:
                     self.last_reanchored_compaction_events = previous_reanchored_events
                     self.last_dispatched_compaction_reanchor = False
                     self.last_dispatched_handoff = previous_dispatched_handoff
-                    self.last_dispatched_operator_intent_digest = previous_dispatched_intent_digest
-                    self.last_dispatched_operator_intent_blocks = previous_dispatched_intent_blocks
+                    self.last_dispatched_operator_intent_rev = previous_dispatched_intent_rev
+                    self._pending_system_prompt_delta = previous_system_prompt_delta
                     if reanchor_triggered and pending_handoff is None:
                         self.compaction_detected_since_last_step = True
                 if turn_permit_acquired:
@@ -3331,7 +3274,7 @@ class BaseAgent:
         preserve_heritage: bool = True,
         clear_pending_briefing: bool | None = None,
     ) -> bool:
-        """Archive and reset this member's native conversation, flushing 4D heritage on non-kick resets."""
+        """Archive and reset this member's native conversation."""
         self.pending_tool_refresh = False
         if (
             self.state in (AgentState.RETIRED, AgentState.FAILED)
@@ -3339,26 +3282,7 @@ class BaseAgent:
             or self.agent_runtime.closed
         ):
             return False
-        pre_reset_files = self.agent_runtime.conversation_files()
         reset = await self.agent_runtime.reset_conversation()
-        if (
-            (reset or pre_reset_files)
-            and preserve_heritage
-            and self.role_name != "Checker"
-            and not self.base_workflow.storage_abandoned
-        ):
-            try:
-                await asyncio.to_thread(
-                    persist_rotation_seat_heritage,
-                    self,
-                    extra_transcript_files=pre_reset_files,
-                )
-            except (OSError, sqlite3.Error, ValueError) as exc:
-                logger.debug(
-                    "Failed to persist pre-reset seat heritage for {}: {}",
-                    self.get_full_name(),
-                    exc,
-                )
         self.collect_undelivered_messages()
         should_clear_briefing = (
             (not preserve_heritage) if clear_pending_briefing is None else clear_pending_briefing
@@ -3401,55 +3325,13 @@ class BaseAgent:
         return discarded
 
     def _commit_delivered_operator_intent(self) -> None:
-        """Latch and persist accepted `operator_intent.md` digest and block signatures on disk."""
-        updated = False
-        if self.last_dispatched_operator_intent_digest:
-            self.delivered_operator_intent_digest = self.last_dispatched_operator_intent_digest
-            self.last_dispatched_operator_intent_digest = ""
-            self.delivered_operator_intent_blocks = self.last_dispatched_operator_intent_blocks
-            self.last_dispatched_operator_intent_blocks = ()
-            updated = True
-        elif self.last_dispatched_operator_intent_blocks:
-            self.delivered_operator_intent_blocks = self.last_dispatched_operator_intent_blocks
-            self.last_dispatched_operator_intent_blocks = ()
-            updated = True
-        if (
-            updated
-            and self.delivered_operator_intent_digest
-            and not self.base_workflow.storage_abandoned
-        ):
-            persist_operator_intent_delivery(
-                self.base_workflow.session_directory,
-                self.workgroup.workgroup_name,
-                self.agent_name,
-                delivered_digest=self.delivered_operator_intent_digest,
-                delivered_blocks=self.delivered_operator_intent_blocks,
-                conversation_key=self.observed_conversation_key,
-                transcript_files=self.agent_runtime.conversation_files(),
-            )
-
-    def hydrate_operator_intent_delivery_if_needed(self) -> None:
-        """Restore the exact pre-pause delivered `operator_intent.md` digest for a saved conversation."""
-        if (
-            self.delivered_operator_intent_digest
-            or has_pending_turn1_briefing(self)
-            or not self.agent_runtime.has_saved_conversation()
-        ):
-            return
-        restored_digest, restored_blocks = restore_operator_intent_delivery(
-            self.base_workflow.session_directory,
-            self.workgroup.workgroup_name,
-            self.agent_name,
-            intent_session_dir=self.resolve_operator_intent_session_dir(),
-            conversation_key=self.observed_conversation_key,
-            transcript_files=self.agent_runtime.conversation_files(),
-        )
-        if restored_digest:
-            self.delivered_operator_intent_digest = restored_digest
-            self.delivered_operator_intent_blocks = restored_blocks
+        """Latch the accepted integer `operator_intent.md` revision in memory."""
+        if self.last_dispatched_operator_intent_rev >= 0:
+            self.delivered_operator_intent_rev = self.last_dispatched_operator_intent_rev
+            self.last_dispatched_operator_intent_rev = -1
 
     def clear_prompt_observation_state(self) -> None:
-        """Reset per-conversation prompt token, compaction, intent-delivery, and handoff watermarks."""
+        """Reset per-conversation prompt token, compaction, intent-revision, and handoff watermarks."""
         self.last_observed_prompt_tokens = 0
         self.peak_prompt_tokens = 0
         self.observed_compaction_events = 0
@@ -3463,16 +3345,9 @@ class BaseAgent:
         self.compaction_detected_since_last_step = False
         self.last_dispatched_compaction_reanchor = False
         self.last_dispatched_handoff = False
-        self.delivered_operator_intent_digest = ""
-        self.last_dispatched_operator_intent_digest = ""
-        self.delivered_operator_intent_blocks = ()
-        self.last_dispatched_operator_intent_blocks = ()
-        if not self.base_workflow.storage_abandoned:
-            clear_operator_intent_delivery(
-                self.base_workflow.session_directory,
-                self.workgroup.workgroup_name,
-                self.agent_name,
-            )
+        self.delivered_operator_intent_rev = -1
+        self.last_dispatched_operator_intent_rev = -1
+        self._pending_system_prompt_delta = None
 
     async def refresh_tools_if_needed(self) -> bool:
         """Reconnect the live CLI in place when MCP tools, runtime config, or account profile changed."""
@@ -3605,39 +3480,16 @@ class BaseAgent:
             self.base_workflow.publish_agent_states()
         return changed
 
-    def build_store_recovery_handoff_briefing(self) -> Turn1Briefing:
-        """Build a Class-1 four-dimensional `Turn1Briefing` when a relocated store lacks its `.db`."""
-        verified: list[VerifiedFact] = []
-        intent_file = resolve_session_brief_path(
-            self.base_workflow.session_directory, OPERATOR_INTENT_FILENAME
-        )
-        if intent_file.is_file():
-            verified.append(
-                VerifiedFact(
-                    source=str(intent_file),
-                    fact="Live task requirements and active user notes.",
-                )
-            )
-        return Turn1Briefing(
-            kind="boundary",
-            clarified_stage_goal=(
-                "Seamless Coordinator continuation after missing local store recovery. Use the "
-                "verbatim chronological user prompts, recent visible dialogue window, and live "
-                "session ledgers below as your authoritative state anchor."
-            ),
-            applicable_principles=(
-                "Preserve exact user preferences and active conversation continuity without "
-                "repeating already-answered setup questions.",
-            ),
-            verified_code_and_env_facts=tuple(verified),
-            invariants_and_acceptance=(
-                TURN1_DISK_VERIFICATION_CONTRACT,
-                "Post one short natural sentence confirming the recovered window is ready.",
-            ),
+    def build_store_recovery_handoff_note(self) -> str:
+        """Build a plain handoff note when a relocated store lacks its native `.db`."""
+        return (
+            "Coordinator continuation after missing local store recovery: preserve exact user "
+            "preferences and active conversation continuity without repeating already-answered "
+            "setup questions, then post one short natural sentence confirming the window is ready."
         )
 
     async def dispatch_pending_entry_handoff_if_needed(self) -> bool:
-        """Anchor a freshly rebound live entry pane with its armed four-dimensional `Turn1Briefing`."""
+        """Anchor a freshly rebound live entry pane with its armed pending handoff."""
         runtime = self.agent_runtime
         if (
             self._entry_handoff_in_flight
@@ -3656,9 +3508,9 @@ class BaseAgent:
                 self.get_full_name(),
                 kind="boundary",
                 reason=missing_reason,
+                note=self.build_store_recovery_handoff_note(),
                 role=self.role_name,
                 planned=True,
-                briefing=self.build_store_recovery_handoff_briefing(),
             )
         if not has_pending_turn1_briefing(self):
             return False
@@ -3781,8 +3633,7 @@ class BaseAgent:
         if turn_settled:
             if accepted:
                 self._commit_delivered_operator_intent()
-            self.last_dispatched_operator_intent_digest = ""
-            self.last_dispatched_operator_intent_blocks = ()
+            self.last_dispatched_operator_intent_rev = -1
             if accepted and self.last_dispatched_handoff:
                 clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
@@ -3790,8 +3641,7 @@ class BaseAgent:
                 )
             self.last_dispatched_handoff = False
         elif not accepted:
-            self.last_dispatched_operator_intent_digest = ""
-            self.last_dispatched_operator_intent_blocks = ()
+            self.last_dispatched_operator_intent_rev = -1
         self.last_dispatched_compaction_reanchor = False
         pending = self.pending_inbox()
         self.clear_pending_inbox()
@@ -3819,6 +3669,21 @@ class BaseAgent:
             else:
                 calls.outcome = "not_submitted"
         return calls.outcome
+
+    def _build_interactive_compaction_reanchor_payload(self) -> str:
+        """Assemble ONE concise natural-language disk re-anchor note for interactive `Coordinator`."""
+        intent_session_dir = self.resolve_operator_intent_session_dir()
+        _, current_rev, _ = read_operator_intent_revision_snapshot(intent_session_dir)
+        intent_pointer = ""
+        if current_rev >= 0:
+            intent_pointer, _ = format_operator_intent_pointer(intent_session_dir)
+            self.last_dispatched_operator_intent_rev = current_rev
+            self._commit_delivered_operator_intent()
+        compaction_note = build_agent_compaction_note(
+            self,
+            omit_inlined_intent=bool(intent_pointer),
+        ).strip()
+        return "\n\n".join(part for part in (intent_pointer, compaction_note) if part)
 
     def observe_tool_submission(self, tool: AgentTool) -> AgentTool:
         """Wrap `tool` to record step submissions and errors, returning pure schema-faithful outputs."""

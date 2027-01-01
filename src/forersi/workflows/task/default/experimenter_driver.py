@@ -66,17 +66,13 @@ from forersi.workflow_runtimes.evaluation.report import (
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.handoffs.briefing import (
-    Turn1Briefing,
-    VerifiedFact,
     archive_unspawned_member_retirement,
-    build_default_boundary_briefing,
     check_boundary_rotation_due,
     finalize_quota_failover_handoff,
     has_pending_turn1_briefing,
     prepare_quota_failover_successor,
     retire_agent_onto_successor_seat,
 )
-from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
@@ -1507,7 +1503,6 @@ class ExperimenterDriver:
                 "viewer_member": agent.get_full_name(),
             },
         )
-        reanchor_due, compaction_due = agent.reanchor_due, agent.compaction_reanchor_due
         agent.dispatched_step_turns += 1
         reanchor = [
             wf.operator_intent_path,
@@ -1526,17 +1521,7 @@ class ExperimenterDriver:
             **extra,
         }
         body = wf.render_role_prompt(template, base_ctx)
-        return await asyncio.to_thread(
-            append_working_register_reminder,
-            merge_prompts([user_hdr, body]),
-            wf.session_directory,
-            active_step=str(step),
-            active_member=agent.get_full_name(),
-            compaction_events=agent.observed_compaction_events,
-            compaction_reanchor_due=reanchor_due,
-            active_workspace=wdir,
-            default_topics=("eval", "oversight", "code_style", "ui_copy"),
-        )
+        return merge_prompts([user_hdr, body])
 
     async def _sleep_until_wake(self, worker_index: int, *, timeout: float | None) -> None:
         self._capture_loop()
@@ -1670,11 +1655,11 @@ class ExperimenterDriver:
         agent: ExperimenterAgent,
         *,
         reason: str,
-        briefing: Turn1Briefing,
+        note: str = "",
         planned: bool = True,
     ) -> str:
         successor = await retire_agent_onto_successor_seat(
-            agent, reason=reason, briefing=briefing, planned=planned
+            agent, reason=reason, note=note, planned=planned
         )
         slot = self._slot(worker_index)
         slot.agent = None
@@ -1693,14 +1678,10 @@ class ExperimenterDriver:
         if not agent.can_retire_if_over_quota():
             return False
         if preserve_seat:
-            briefing = await asyncio.to_thread(
-                build_default_boundary_briefing, agent, kind="boundary"
-            )
             await self._handoff_worker_seat(
                 worker_index,
                 agent,
                 reason=f"Live model switch from {agent.get_full_name()}",
-                briefing=briefing,
                 planned=False,
             )
             self._slot(worker_index).preferred_settings = None
@@ -1745,19 +1726,15 @@ class ExperimenterDriver:
                 (agent.specialty, cfg.skills, cfg.knowledge),
             )
             wdir = self.worker_dir(agent.agent_name)
-            facts = tuple(
-                VerifiedFact(source=str(wdir), fact=line.lstrip("- ").strip())
-                for line in agent.handoff_state_lines()
-                if line.strip()
-            )
-            briefing = Turn1Briefing(
-                kind="boundary",
-                clarified_stage_goal=(
-                    f"Continue evaluation work from `{wdir}` without disturbing running background jobs."
+            await self._handoff_worker_seat(
+                worker_index,
+                agent,
+                reason=reason,
+                note=(
+                    f"Continue evaluation work from `{wdir}` without disturbing running "
+                    "background jobs."
                 ),
-                verified_code_and_env_facts=facts,
             )
-            await self._handoff_worker_seat(worker_index, agent, reason=reason, briefing=briefing)
             return None
 
     async def _handle_quota_failover(
@@ -1769,10 +1746,10 @@ class ExperimenterDriver:
         target = (error.agent if isinstance(error.agent, ExperimenterAgent) else None) or agent
         prior_short = target.agent_name if target else ""
         prior_full = target.get_full_name() if target else ""
-        successor_short, briefing, had_history = "", None, False
+        successor_short, had_history = "", False
 
         async def _prepare() -> None:
-            nonlocal successor_short, briefing, had_history
+            nonlocal successor_short, had_history
             self._slot(worker_index).preferred_settings = None
             if target is None:
                 return
@@ -1783,10 +1760,6 @@ class ExperimenterDriver:
             had_history, successor_short = await prepare_quota_failover_successor(
                 self.workflow, target
             )
-            if had_history:
-                briefing = await asyncio.to_thread(
-                    build_default_boundary_briefing, target, kind="boundary"
-                )
             if successor_short:
                 self._set_worker_saved_agent_name(worker_index, successor_short)
 
@@ -1807,7 +1780,6 @@ class ExperimenterDriver:
                 prior_full=prior_full,
                 successor_short=successor_short,
                 error=error,
-                briefing=briefing,
             )
         self.notify_queue()
 

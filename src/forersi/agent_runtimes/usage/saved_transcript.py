@@ -45,7 +45,6 @@ from forersi.agent_runtimes.usage.store import (
 )
 from forersi.agent_runtimes.usage.transcript_heritage import (
     TranscriptTurnRecord,
-    inspect_transcript_principle_reads,
     is_synthetic_api_error_record,
     parse_transcript_turn_records,
     resolve_logical_seat_identity,
@@ -97,7 +96,6 @@ __all__ = [
     "format_transient_continuation_notice",
     "has_substantive_saved_member_work",
     "infer_member_role_name",
-    "inspect_transcript_principle_reads",
     "is_transient_continuation_prompt",
     "iter_transcript_tool_calls",
     "list_saved_member_transcript_files",

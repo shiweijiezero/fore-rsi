@@ -8,11 +8,11 @@ Pairs each shift's mechanically filtered text view (zero LLM rewriting, ~90% sma
 JSONL transcript inside a single `<= 8 KB` rolling directory index:
   - Cross-window rotation (`Explorer` entering `REFLECT` at `>= 3` compactions; other stateful
     roles at `4` compactions + `55%` refill, force `5`) and same-window compaction: anchor first on
-    live on-disk files (`operator_intent.md`, `exploration_map.md`, active workspace, and seat
-    register), then use `read_file` selectively across the full arc of the filtered text view in
-    as many passes as needed (never read only the tail), and jump to specific `[Lstart-Lend]`
-    ranges in the complete raw transcript via `read_file` only for tool calls, outputs, or state
-    you care about.
+    live on-disk files (`operator_intent.md`, `exploration_map.md`, active workspace, and
+    `coordinator_register.md` for Coordinator), then use `read_file` selectively across the full
+    arc of the filtered text view in as many passes as needed (never read only the tail), and jump
+    to specific `[Lstart-Lend]` ranges in the complete raw transcript via `read_file` only for
+    tool calls, outputs, or state you care about.
   - Blind `Checker`: strictly returns empty bundles/lines so zero author history leaks.
 """
 
@@ -42,11 +42,6 @@ from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
 from forersi.workflow_runtimes.handoffs.briefing import utf8_clip
-from forersi.workflow_runtimes.handoffs.register import (
-    SEAT_SCRATCHPAD_HEADING,
-    build_and_persist_working_register,
-    working_register_path,
-)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -71,13 +66,11 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class SeatHeritageBundle:
-    """Resolved raw transcript paths, rolling `<= 8 KB` index path, and seat register path."""
+    """Resolved raw transcript paths and rolling `<= 8 KB` index path."""
 
     shift_file: Path | None = None
     shift_files: tuple[Path, ...] = ()
     lineage_file: Path | None = None
-    live_file: Path | None = None
-    register_file: Path | None = None
     generation_count: int = 0
     recent_shift_count: int = 0
 
@@ -244,7 +237,7 @@ def _render_raw_shift_directory_index(
         f"- Active member: `{current_label}` | Logical seat: `{qualified_seat}` | Recorded shifts: `{len(shifts)}`",
         (
             "- Reading rule: anchor first on live on-disk files (`operator_intent.md`, "
-            "`exploration_map.md`, active `record.md`, workspace code, and seat register). "
+            "`exploration_map.md`, active `record.md`, and workspace code). "
             "Then use `read_file` selectively across the full arc of the filtered transcript view "
             "in as many passes as needed (never read only the tail), and jump to specific "
             "`[Lstart-Lend]` ranges in the full raw transcript via `read_file` only for "
@@ -328,32 +321,10 @@ def persist_rotation_seat_heritage(
             if path not in recent_raw_files:
                 recent_raw_files.append(path)
 
-    register_file = (
-        working_register_path(session_dir, current_label)
-        if agent_short != agent.agent_name
-        else agent.persistent_register_path()
-    )
-    if (
-        register_file is not None
-        and not register_file.is_file()
-        and agent.role_name != "Coordinator"
-    ):
-        with suppress(OSError, ValueError):
-            build_and_persist_working_register(
-                session_dir,
-                active_step=agent.active_step_name,
-                active_member=current_label,
-                compaction_events=agent.observed_compaction_events,
-            )
-    if register_file is not None and not register_file.is_file():
-        register_file = None
-
     return SeatHeritageBundle(
         shift_file=recent_raw_files[-1] if recent_raw_files else None,
         shift_files=tuple(recent_raw_files),
         lineage_file=written_index,
-        live_file=None,
-        register_file=register_file,
         generation_count=len(shifts),
         recent_shift_count=len(recent_shifts),
     )
@@ -363,9 +334,67 @@ def build_seat_heritage_handoff_lines(
     bundle: SeatHeritageBundle,
     *,
     agent: BaseAgent | None = None,
-) -> tuple[str, ...]:
-    """Emit raw original transcript paths for the latest 3 shifts, core anchors, index, and register."""
+    carried_workspaces: Sequence[str] = (),
+    worker_dir: str = "",
+) -> tuple[tuple[str, ...], set[Path]]:
+    """Emit deduplicated disk anchors (intent, map, workspace, transcripts, shift index) at most once."""
     rows: list[str] = []
+    seen_paths: set[Path] = set()
+
+    def _claim(path: Path | None) -> Path | None:
+        if path is None:
+            return None
+        resolved = path.expanduser().resolve()
+        if resolved in seen_paths:
+            return None
+        seen_paths.add(resolved)
+        return resolved
+
+    if agent is not None and agent.role_name != "Checker":
+        from forersi.workflow_runtimes.knowledge.shared_docs import (
+            OPERATOR_INTENT_FILENAME,
+            resolve_session_brief_path,
+        )
+
+        intent_dir = agent.resolve_operator_intent_session_dir()
+        intent_file = resolve_session_brief_path(intent_dir, OPERATOR_INTENT_FILENAME)
+        if intent_file.is_file() and (claimed := _claim(intent_file)) is not None:
+            rows.append(f"- Operator intent: `{claimed}`")
+
+        map_file = _resolve_session_map_path(intent_dir) or _resolve_session_map_path(
+            agent.base_workflow.session_directory
+        )
+        if map_file is not None and (claimed := _claim(map_file)) is not None:
+            rows.append(f"- Exploration map: `{claimed}`")
+
+        coord_reg = agent.persistent_register_path()
+        if (
+            coord_reg is not None
+            and coord_reg.is_file()
+            and (claimed := _claim(coord_reg)) is not None
+        ):
+            rows.append(f"- Coordinator register: `{claimed}`")
+
+        workspace_paths: list[Path] = []
+        for raw_ws in (
+            *carried_workspaces,
+            *(str(p) for p in collect_agent_active_workspace_paths(agent)),
+        ):
+            if not raw_ws:
+                continue
+            ws_path = Path(raw_ws).expanduser()
+            if ws_path.is_dir() and (claimed := _claim(ws_path)) is not None:
+                workspace_paths.append(claimed)
+        if worker_dir:
+            wd_path = Path(worker_dir).expanduser()
+            if wd_path.is_dir() and (claimed := _claim(wd_path)) is not None:
+                workspace_paths.append(claimed)
+        if workspace_paths:
+            rows.append(
+                f"- Active workspace(s) (logical seat `{agent.logical_seat_full_name}`): "
+                + ", ".join(f"`{ws}`" for ws in workspace_paths)
+            )
+
     recent_files = list(reversed(bundle.shift_files))
     if not recent_files and bundle.shift_file is not None and bundle.shift_file.is_file():
         recent_files = [bundle.shift_file]
@@ -394,6 +423,8 @@ def build_seat_heritage_handoff_lines(
                 else ""
             )
         )
+        for p in recent_files:
+            _claim(p)
         refs = "; ".join(
             _format_transcript_pair_ref(
                 p,
@@ -405,79 +436,86 @@ def build_seat_heritage_handoff_lines(
         file_note = f", {len(recent_files)} file(s)" if len(recent_files) != shown_shifts else ""
         rows.append(f"- Latest {shown_shifts} shift(s) transcripts{file_note}: {refs}")
 
-    if bundle.lineage_file is not None and bundle.lineage_file.is_file():
+    if (
+        bundle.lineage_file is not None
+        and bundle.lineage_file.is_file()
+        and (claimed := _claim(bundle.lineage_file)) is not None
+    ):
         older = max(0, bundle.generation_count - shown_shifts)
         older_note = (
             f" (indexes {older} earlier shift(s) for selective raw reads)"
             if older > 0
             else " (indexes all recorded shifts)"
         )
-        rows.append(
-            f"- Full shift directory index (`<= 8 KB`){older_note}: `{bundle.lineage_file}`"
-        )
-
-    if bundle.register_file is not None and bundle.register_file.is_file():
-        rows.append(
-            f"- Logical seat working register (`{SEAT_SCRATCHPAD_HEADING}`): `{bundle.register_file}`"
-        )
+        rows.append(f"- Shift directory index (`<= 8 KB`){older_note}: `{claimed}`")
 
     if agent is not None and agent.role_name != "Checker":
-        from forersi.workflow_runtimes.knowledge.shared_docs import (
-            OPERATOR_INTENT_FILENAME,
-            resolve_session_brief_path,
-        )
-
-        intent_dir = agent.resolve_operator_intent_session_dir()
-        intent_file = resolve_session_brief_path(intent_dir, OPERATOR_INTENT_FILENAME)
-        if intent_file.is_file():
-            rows.append(f"- Operator intent: `{intent_file}`")
-        map_file = _resolve_session_map_path(intent_dir) or _resolve_session_map_path(
-            agent.base_workflow.session_directory
-        )
-        if map_file is not None:
-            rows.append(f"- Exploration map: `{map_file}`")
-        active_workspaces = collect_agent_active_workspace_paths(agent)
-        if active_workspaces:
-            rows.append(
-                "- Active worktree / seat workspace directory on disk (preserved under logical "
-                f"seat `{agent.logical_seat_full_name}`): "
-                + ", ".join(f"`{ws}`" for ws in active_workspaces)
-            )
-        reanchor_files = [
-            p
-            for p in agent.compaction_reanchor_paths()
-            if p not in recent_files
-            and p != bundle.lineage_file
-            and p != bundle.register_file
-            and p != intent_file
-            and p != map_file
+        extra_files = [
+            claimed for p in agent.compaction_reanchor_paths() if (claimed := _claim(p)) is not None
         ]
-        if reanchor_files:
+        if extra_files:
             rows.append(
-                "- Additional primary reference files on disk: "
-                + ", ".join(f"`{p}`" for p in reanchor_files[:6])
+                "- Additional reference files on disk: "
+                + ", ".join(f"`{p}`" for p in extra_files[:6])
             )
-    return tuple(rows)
+    return tuple(rows), seen_paths
 
 
 def build_compaction_heritage_lines(
     agent: BaseAgent,
     *,
     omit_inlined_intent: bool = False,
-    omit_inlined_register: bool = False,
 ) -> tuple[str, ...]:
-    """Emit complete raw transcript slices and core on-disk paths after same-window `512K` compaction."""
+    """Emit deduplicated live disk anchors and filtered transcript view after same-window compaction."""
     if agent.role_name == "Checker":
         return ()
     session_dir = agent.base_workflow.session_directory.expanduser().resolve()
     intent_dir = agent.resolve_operator_intent_session_dir()
     wg_name = agent.workgroup.workgroup_name
+    seen_paths: set[Path] = set()
+
+    def _claim(path: Path | None) -> Path | None:
+        if path is None:
+            return None
+        resolved = path.expanduser().resolve()
+        if resolved in seen_paths:
+            return None
+        seen_paths.add(resolved)
+        return resolved
+
+    rows: list[str] = []
+    if not omit_inlined_intent:
+        from forersi.workflow_runtimes.knowledge.shared_docs import (
+            OPERATOR_INTENT_FILENAME,
+            resolve_session_brief_path,
+        )
+
+        intent_file = resolve_session_brief_path(intent_dir, OPERATOR_INTENT_FILENAME)
+        if intent_file.is_file() and (claimed := _claim(intent_file)) is not None:
+            rows.append(f"- Operator intent: `{claimed}`")
+
+    map_file = _resolve_session_map_path(intent_dir) or _resolve_session_map_path(session_dir)
+    if map_file is not None and (claimed := _claim(map_file)) is not None:
+        rows.append(f"- Exploration map: `{claimed}`")
+
+    coord_reg = agent.persistent_register_path()
+    if coord_reg is not None and coord_reg.is_file() and (claimed := _claim(coord_reg)) is not None:
+        rows.append(f"- Coordinator register: `{claimed}`")
+
+    active_workspaces = [
+        claimed
+        for ws in collect_agent_active_workspace_paths(agent)
+        if (claimed := _claim(ws)) is not None
+    ]
+    if active_workspaces:
+        rows.append(
+            "- Active workspace(s) on disk: " + ", ".join(f"`{ws}`" for ws in active_workspaces)
+        )
+
     active_raw = resolve_heritage_transcript_paths(agent.agent_runtime.conversation_files())
     if not active_raw:
         saved = list_saved_member_transcript_files(session_dir, wg_name, agent.agent_name)
         active_raw = resolve_heritage_transcript_paths(saved[-1:])
-
-    rows: list[str] = []
     if active_raw:
         text_views_dir = session_transcript_text_views_directory(session_dir)
         refs = "; ".join(
@@ -489,29 +527,8 @@ def build_compaction_heritage_lines(
             for p in active_raw[-2:]
         )
         rows.append(f"- Transcript of this shift: {refs}")
-    if not omit_inlined_intent:
-        from forersi.workflow_runtimes.knowledge.shared_docs import (
-            OPERATOR_INTENT_FILENAME,
-            resolve_session_brief_path,
-        )
 
-        intent_file = resolve_session_brief_path(intent_dir, OPERATOR_INTENT_FILENAME)
-        if intent_file.is_file():
-            rows.append(f"- Operator intent: `{intent_file}`")
-    map_file = _resolve_session_map_path(intent_dir) or _resolve_session_map_path(session_dir)
-    if map_file is not None:
-        rows.append(f"- Exploration map: `{map_file}`")
-    active_workspaces = collect_agent_active_workspace_paths(agent)
-    if active_workspaces:
-        rows.append(
-            "- Active worktree / seat workspace directory on disk: "
-            + ", ".join(f"`{ws}`" for ws in active_workspaces)
-        )
-    if not omit_inlined_register:
-        reg_file = agent.persistent_register_path()
-        if reg_file is not None and reg_file.is_file():
-            rows.append(f"- Seat working register: `{reg_file}`")
     index_file = lineage_heritage_path(session_dir, wg_name, agent.agent_name)
-    if index_file.is_file():
-        rows.append(f"- Earlier shifts raw directory index: `{index_file}`")
+    if index_file.is_file() and (claimed := _claim(index_file)) is not None:
+        rows.append(f"- Earlier shifts raw directory index: `{claimed}`")
     return tuple(rows)

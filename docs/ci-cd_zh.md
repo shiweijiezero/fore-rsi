@@ -26,7 +26,7 @@ uv run pytest tests/
 每项测试都在短路径临时系统沙盒（`tests/conftest.py`）中执行，独立隔离用户主目录与 XDG 状态目录，不会影响本机在跑会话或个人配置：
 
 1. CLI、存储与运行时契约：检查 `forersi --version` 与命令别名、非法参数退出码 `2`、内置工作流发现、本地回环 MCP 调用、子进程树回收、运行中途带外抢占插话与挂钟超时中止归档、`InFlightPulseMonitor` 增量异常唤醒、`ExplorationPool` SQLite 与 Git 快照谱系、目录迁移自动重定位，以及 `--ssh` 增量同步。
-2. 工作流状态图、在线切流与报告渲染：验证声明式多分支小步 `StateGraph` 转移守卫、按形势动态扩缩槽位、零散文物理账单与全局态势快照、四段式 `Turn1Briefing` 交接书合成、`--reference` 前沿节点继承、实时 `runtime/active_workflow.json` 挂载与亚毫秒级故障自动回滚、`report.md` 与进展图表生成，以及 `WorkProgressApp` 离屏渲染。
+2. 工作流状态图、在线切流与报告渲染：验证声明式多分支小步 `StateGraph` 转移守卫、按形势动态扩缩槽位、零散文物理账单与全局态势快照、去重首轮席位交接、`--reference` 前沿节点继承、实时 `runtime/active_workflow.json` 挂载与亚毫秒级故障自动回滚、`report.md` 与进展图表生成，以及 `WorkProgressApp` 离屏渲染。
 3. 内置终端进程生命周期：验证 `forersi-terminal` 服务端启动、套接字移除后的自动干净退出与子进程树回收。
 
 ## 持续集成（`ci.yaml`）

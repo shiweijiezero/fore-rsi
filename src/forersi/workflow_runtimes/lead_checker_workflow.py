@@ -74,10 +74,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskStop, TaskSubmission
 from forersi.workflow_runtimes.handoffs.briefing import (
     HandoffSection,
-    Turn1Briefing,
-    VerifiedFact,
     archive_unspawned_member_retirement,
-    build_default_boundary_briefing,
     check_boundary_rotation_due,
     finalize_quota_failover_handoff,
     prepare_quota_failover_successor,
@@ -1161,35 +1158,18 @@ class LeadCheckerPoolWorkflow[
         self.checkpoint.checker_name = checker.agent_name
         return cast("CheckerT", checker)
 
-    def build_quota_failover_briefing(
+    def build_quota_failover_note(
         self,
         exhausted_agent: BaseAgent,
         *,
         reason: str,
-    ) -> Turn1Briefing:
-        """Build a 4D `kind='boundary'` Turn-1 handoff briefing before quota failover onto `-2/-3`."""
-        base = build_default_boundary_briefing(exhausted_agent, kind="boundary")
+    ) -> str:
+        """Build a concise plain-text handoff note before quota failover onto `-2/-3`."""
         prior_full = exhausted_agent.get_full_name()
-        ckpt_path = str((self.workflow_runtime_directory / CHECKPOINT_FILENAME).resolve())
-        verified_facts: list[VerifiedFact] = [
-            VerifiedFact(
-                source=ckpt_path,
-                fact=(
-                    f"`{prior_full}` hit model quota ({reason}); durable checkpoint, working "
-                    "register, and on-disk workspace state remain authoritative."
-                ),
-            ),
-            *(
-                VerifiedFact(source=ckpt_path, fact=line)
-                for line in exhausted_agent.handoff_state_lines()[:6]
-                if line.strip()
-            ),
-            *base.verified_code_and_env_facts,
-        ]
-        return base.model_copy(
-            update={
-                "verified_code_and_env_facts": tuple(verified_facts[:16]),
-            }
+        ckpt_path = (self.workflow_runtime_directory / CHECKPOINT_FILENAME).resolve()
+        return (
+            f"`{prior_full}` hit model quota ({reason}); durable checkpoint `{ckpt_path}` "
+            "and on-disk workspace state remain authoritative."
         )
 
     def _over_quota_retirement_order(self, member: BaseAgent) -> tuple[int, int]:
@@ -1379,11 +1359,11 @@ class LeadCheckerPoolWorkflow[
         prior_name = exhausted_agent.agent_name if exhausted_agent is not None else ""
         prior_full = exhausted_agent.get_full_name() if exhausted_agent is not None else ""
         successor_name = ""
-        failover_briefing: Turn1Briefing | None = None
+        failover_note = ""
         had_saved_history = False
 
         async def assign_successor_before_replace() -> None:
-            nonlocal successor_name, failover_briefing, had_saved_history
+            nonlocal successor_name, failover_note, had_saved_history
             if exhausted_agent is None:
                 return
             workgroup = exhausted_agent.workgroup
@@ -1401,8 +1381,7 @@ class LeadCheckerPoolWorkflow[
                     workgroup.saved_member_names.append(prior_name)
                 return
             if exhausted_agent.role_name != "Checker":
-                failover_briefing = await asyncio.to_thread(
-                    self.build_quota_failover_briefing,
+                failover_note = self.build_quota_failover_note(
                     exhausted_agent,
                     reason=str(error),
                 )
@@ -1445,7 +1424,7 @@ class LeadCheckerPoolWorkflow[
                     prior_full=prior_full,
                     successor_short=successor_name,
                     error=error,
-                    briefing=failover_briefing,
+                    note=failover_note,
                 )
             logger.warning("Failing over after model quota exhaustion: {}", error)
         return replaced
@@ -2034,7 +2013,7 @@ class LeadCheckerPoolWorkflow[
         allow_active_worktree_relay: bool = False,
         force_relay: bool = False,
         relay_reason: str = "",
-        relay_briefing: Turn1Briefing | None = None,
+        relay_note: str = "",
     ) -> bool:
         """Rotate `agent` at a settled cycle boundary or active-worktree slice relay."""
         if (
@@ -2086,7 +2065,7 @@ class LeadCheckerPoolWorkflow[
             agent,
             reason=effective_reason
             or f"after {agent.observed_compaction_events} context compaction(s)",
-            briefing=relay_briefing,
+            note=relay_note,
         )
         if successor_name not in workgroup.saved_member_names:
             workgroup.saved_member_names.append(successor_name)

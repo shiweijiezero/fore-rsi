@@ -19,7 +19,6 @@ Latest objective evaluation evidence (inspect raw `{{ artifacts_directory }}` fi
 {% endif %}{% if experiment_results %}- Submitted label runs:
 {% for rec in experiment_results %}{% set failed_checks = rec.checks.items() | rejectattr(1) | map(attribute=0) | list %}  - `{{ rec.label }}`{% if rec.kind != 'canonical' %} ({{ rec.kind }}){% endif %}: {{ rec.summary or ('early stopped' if rec.kind == 'early_stopped' else ('checks failed' if failed_checks else 'ok')) }}{% if failed_checks %}; failed checks: {{ failed_checks | join(', ') }}{% endif %}{% if rec.artifacts %}; artifacts: {% for ap in rec.artifacts %}`{{ ap }}`{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}
 {% endfor %}{% endif %}{% endif %}
-{% include "principles/periodic_principles_refresh.j2" %}
 {% if exploration_item.exploration_id == "0" %}
 - Baseline `#0`: inspect `{{ exploration_item.code_workspace_path }}` directly. If a runnable baseline already exists, keep it unmodified and queue canonical `#0` evaluation via `submit_experiment`; otherwise write the smallest clean runnable baseline inside `{{ exploration_item.code_workspace_path }}`, verify it runs cleanly, and queue it via `submit_experiment`{% if has_experimenter | default(true) %} to `Experimenter`{% endif %}. Once measured, inspect raw `artifacts/` and submit `#0` via `submit_for_check(exploration_id="0", ...)` (`#0` settles only as `mature` or `revise`).
 {% else %}
@@ -29,7 +28,7 @@ Latest objective evaluation evidence (inspect raw `{{ artifacts_directory }}` fi
 - Dissect returned artifacts: inspect full logs, per-slice breakdowns, and parent deltas in `{{ artifacts_directory }}` rather than headline scores alone. On mixed results, run a controlled ablation to isolate what helped vs hurt; fix localized root-cause bugs when the target bottleneck shows real signal, or step into `study`/`reflect` when debugging stalls.{% endblock %}
 {% endif %}
 
-Shift handoffs automatically preserve `#{{ exploration_item.exploration_id }}`, uncommitted edits in `workspaces/{{ exploration_item.exploration_id }}`, and `runtime/registers/<seat>.md` across any clean step exit (`submit_experiment`, `enter_study`, or normal `work` completion); never use `submit_for_check` merely to hand off a shift, and reserve `enter_reflect` strictly for genuine expectation/assumption diagnosis. On a `-2/-3` takeover, verify predecessor scratchpad notes and full-arc filtered transcript history against live workspace files before editing.
+Shift handoffs automatically preserve `#{{ exploration_item.exploration_id }}` and uncommitted edits in `workspaces/{{ exploration_item.exploration_id }}` across any clean step exit (`submit_experiment`, `enter_study`, or normal `work` completion); never use `submit_for_check` merely to hand off a shift, and reserve `enter_reflect` strictly for genuine expectation/assumption diagnosis. On a `-2/-3` takeover, verify full-arc filtered transcript history against live workspace files before editing.
 
 Choose one exit tool (explain your causal reasoning, firsthand artifact findings, and complete modules checked in visible prose):
 1. `enter_study(focus=...)`: jump into lock-free `study` carrying this workspace whenever hitting an unfamiliar API, error, or unexpected result.

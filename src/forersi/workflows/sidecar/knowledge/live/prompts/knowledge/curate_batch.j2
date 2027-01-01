@@ -3,15 +3,14 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-{% include "principles/periodic_principles_refresh.j2" -%}
 {% if steering_feedback %}
 Direct note:
 {{ steering_feedback }}
 
 {% endif -%}
 Live wiki turn #{{ curation_turn_number }} (woke on {{ (wake_reason | default("periodic_curation")) | human_wake_reasons }}) for `{{ target_session_directory }}` (network: `{{ network_reachability | default("open") }}`).
-- Draft directory: `{{ draft_knowledge_dir }}` (index: `{{ draft_index_path }}`; published atomically to `{{ target_knowledge_dir }}` on `{{ tool }}`){% if resumed_draft | default(false) %}; resumed unfinished draft from prior interrupted turn{% endif %}
-{% if draft_overlay_dir %}- Private local overlay draft: `{{ draft_overlay_dir }}` (published atomically to `{{ paired_overlay_dir }}`; never create `index.md` here)
+- Target knowledge directory: `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`; validated and rebuilt atomically on `{{ tool }}`)
+{% if paired_overlay_dir %}- Paired local companion overlay: `{{ paired_overlay_dir }}` (never create `index.md` here)
 {% endif %}- Task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}
 {% if focus_notes %}- Requested focus:
 {% for foc in focus_notes %}  - {{ foc }}
@@ -23,10 +22,10 @@ Primary evidence coordinates (inspect first before reading author summaries):
 {% if primary_node_lines %}- Baseline and recent settled workspaces / patches / raw `artifacts/`:
 {% for line in primary_node_lines %}{{ line }}
 {% endfor %}{% endif %}
-1. Inspect primary evidence and current wiki state firsthand: open `{{ operator_intent_path }}`, `{{ exploration_map_path }}`{% if reference_landmarks_path is defined and reference_landmarks_path %}, `{{ reference_landmarks_path }}`{% endif %}, `{{ draft_index_path }}`, workspace code on `#0` and `mature`/`reference` nodes, raw `artifacts/`, verified `Checker` conclusions, and selective transcript ranges under `{{ transcripts_dir }}`.
+1. Inspect primary evidence and current wiki state firsthand: open `{{ operator_intent_path }}`, `{{ exploration_map_path }}`{% if reference_landmarks_path is defined and reference_landmarks_path %}, `{{ reference_landmarks_path }}`{% endif %}, `{{ target_index_path }}`, workspace code on `#0` and `mature`/`reference` nodes, raw `artifacts/`, verified `Checker` conclusions, and selective transcript ranges under `{{ transcripts_dir }}`.
 2. Decide priorities from what you observe on disk:
    - Repair any disproved or narrowed card first (checking the citing node's verified `Checker` conclusion, raw `artifacts/`, and code firsthand before editing or overriding).
-   - Curate newly verified mechanisms and reconcile teammate/`Checker` messages cleanly inside `{{ draft_knowledge_dir }}/` per your system prompt.
+   - Curate newly verified mechanisms and reconcile teammate/`Checker` messages cleanly inside `{{ target_knowledge_dir }}/` per your system prompt.
    - Whenever bottlenecks, consecutive retirements, or unbeaten external landmarks in `reference_landmarks.json` leave headroom, {% if (network_reachability | default("open")) == "open" %}run three-source primary research outside already-covered files into `{{ repos_cache_dir }}` and `{{ literature_cache_dir }}`{% else %}mine local sources and caches while `{{ network_reachability }}`{% endif %} (marking unbenchmarked leads plainly in Sections 5 and 6).
 3. Send a brief one-way 1-to-1 tip via `send_team_message(scope="member", target="<workgroup>/<member>")` only after confirming in `exploration_map.md` or active workspaces that the specific teammate is touching the affected subsystem.
 4. Explain what you verified from primary sources and what you changed, then call `{{ tool }}` in this same turn.

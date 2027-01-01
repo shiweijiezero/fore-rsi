@@ -39,8 +39,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.coordinator_agent import BaseCoordinatorAgent
     from forersi.workflow_runtimes.handoffs.briefing import (
         HandoffSection,
-        Turn1Briefing,
-        VerifiedFact,
+        PendingHandoff,
     )
     from forersi.workflow_runtimes.knowledge.resolver import (
         ResolvedKnowledge,
@@ -132,6 +131,7 @@ LAZY_EXPORTS = {
     "LeadCheckerPoolWorkflow": "forersi.workflow_runtimes.lead_checker_workflow:LeadCheckerPoolWorkflow",
     "MemberUsage": "forersi.agent_runtimes.usage.summary:MemberUsage",
     "ModelPricing": "forersi.agent_runtimes.usage.pricing:ModelPricing",
+    "PendingHandoff": "forersi.workflow_runtimes.handoffs.briefing:PendingHandoff",
     "PricingTier": "forersi.agent_runtimes.usage.pricing:PricingTier",
     "Quota": "forersi.workflow_runtimes.agent_scheduler:Quota",
     "ReasoningEffort": "forersi.config:ReasoningEffort",
@@ -154,8 +154,6 @@ LAZY_EXPORTS = {
     "TaskInferenceWorkflow": "forersi.workflows.task.inference.workflow:TaskInferenceWorkflow",
     "TaskPoolWorkflow": "forersi.workflow_runtimes.task_pool_workflow:TaskPoolWorkflow",
     "TokenUsage": "forersi.agent_runtimes.usage.summary:TokenUsage",
-    "Turn1Briefing": "forersi.workflow_runtimes.handoffs.briefing:Turn1Briefing",
-    "VerifiedFact": "forersi.workflow_runtimes.handoffs.briefing:VerifiedFact",
     "Workgroup": "forersi.workflow_runtimes.workgroup:Workgroup",
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
     "WorkflowConfig": "forersi.config:WorkflowConfig",
@@ -202,6 +200,7 @@ __all__ = [
     "LeadCheckerPoolWorkflow",
     "MemberUsage",
     "ModelPricing",
+    "PendingHandoff",
     "PricingTier",
     "Quota",
     "ReasoningEffort",
@@ -224,8 +223,6 @@ __all__ = [
     "TaskInferenceWorkflow",
     "TaskPoolWorkflow",
     "TokenUsage",
-    "Turn1Briefing",
-    "VerifiedFact",
     "WorkflowConfig",
     "WorkflowState",
     "WorkflowValidationError",

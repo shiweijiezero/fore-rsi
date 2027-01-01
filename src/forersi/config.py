@@ -75,8 +75,6 @@ class WorkflowConfig:
     HOST_LOG_NAME: ClassVar[str] = "workflow.log"
     RESUME_REQUEST_NAME: ClassVar[str] = ".resume-request"
     STOP_REQUEST_NAME: ClassVar[str] = ".stop-request"
-    WORKING_REGISTER_HEADING: ClassVar[str] = "# Live Working Register"
-    OPERATOR_INTENT_CONTEXT_HEADING: ClassVar[str] = "## Task Requirements (`operator_intent.md`)"
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 

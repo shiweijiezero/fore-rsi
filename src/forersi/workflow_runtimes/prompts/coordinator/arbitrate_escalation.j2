@@ -12,7 +12,6 @@ Referenced candidate on disk:
 {% endif %}
 
 {{ situation_snapshot }}
-{% include "principles/periodic_principles_refresh.j2" %}
 
 Inspect `operator_intent.md`{% if supports_task_pool_controls | default(false) %}, `target_profile.md`, `exploration_map.md` (scan the full tree and timeline, not just the tail), `knowledge/`, and the referenced workspace, `runtime/eval/workers/`, or raw `artifacts/`{% else %}, the referenced workspace, transcripts, and raw artifacts{% endif %} directly on disk before deciding:
 1. Separate real requirement, baseline-floor, or shared-constraint mismatches from engineering choices workers should settle locally. If `operator_intent.md` already settles it, clarify the goal and boundary without adding artificial restrictions or prescribing code patches.

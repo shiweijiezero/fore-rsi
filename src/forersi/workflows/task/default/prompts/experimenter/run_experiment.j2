@@ -20,7 +20,6 @@ Your working directory: `{{ eval_worker_dir }}`.
 {% endif %}{% endfor %}{% else %}No new candidates are currently queued. Check any running background jobs or inbox messages.
 {% endif %}
 {% block domain_execution_rules %}{% endblock %}
-{% include "principles/periodic_principles_refresh.j2" %}
 In this turn (applying your system prompt's throughput, safety, and monitoring rules):
 1. Audit live jobs first: inspect logs, completed slices' intermediate scores and timings, and host/endpoint health for running candidates (especially any running past their initial estimate); fix recoverable disconnects, update honest total-wall-clock ETAs, or early-stop broken, stalled, runaway-latency, or mathematically hopeless runs immediately (reaping the full `PGID` and submitting `kind="early_stopped"`).
 2. Claim and schedule open items: prioritize items already claimed by your seat, call `claim_experiment(candidate_ids=[...])` before launching unclaimed items (skipping peers' claims), enforce safe aggregate concurrency caps across shared endpoints/hosts, and run via your parameterized runner in `{{ eval_worker_dir }}` (defaulting to a representative hard-case fast screen submitted with `kind="diagnostic"` and chained via `keep_queued=true` on heavy multi-slice suites, writing logs/outputs inside each candidate's `Run directory`). Note: `kind="diagnostic"` and `kind="early_stopped"` runs settle only as `reference`; `mature` requires a passing `kind="canonical"` evaluation.

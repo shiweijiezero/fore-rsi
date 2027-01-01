@@ -230,7 +230,6 @@ def evaluate_live_wake(
 def resolve_live_wake_reason(
     *,
     has_message: bool,
-    resumed_draft_due: bool,
     opening_due: bool,
     closeout_due: bool = False,
     explicit_flush: bool = False,
@@ -238,8 +237,6 @@ def resolve_live_wake_reason(
     """Resolve the canonical wake reason label shared by attached and standalone live loops."""
     if has_message:
         return "teammate_or_watchdog_message"
-    if resumed_draft_due:
-        return "resumed_unfinished_draft"
     if opening_due:
         return "opening_pioneer_after_baseline"
     if closeout_due:
@@ -252,15 +249,15 @@ def resolve_live_wake_reason(
 class SidecarKnowledgeLiveWorkflow(
     KnowledgeWorkflowBase[SidecarKnowledgeLiveCheckpoint, KnowledgeAgent]
 ):
-    """Curate `<session>/knowledge/` asynchronously as the sole writer with private-draft atomic publish.
+    """Curate `<session>/knowledge/` asynchronously as the sole writer with direct atomic index rebuilds.
 
     Non-blocking lifecycle:
         `#0` baseline produces results --> async opening pioneer turn (1-3 high-leverage cards)
             --> rest at 0 tokens until gentle periodic timer (with new progress) or direct
                 teammate/`Watchdog`/`Coordinator` message
             --> inspect primary workspaces/`artifacts/`/transcripts/`cache/` first, scout external
-                blind spots, send 1-line tips to relevant explorers when warranted, edit private
-                `draft/` workspace (merge/rewrite/retire first), atomically publish & clear shadows
+                blind spots, send 1-line tips to relevant explorers when warranted, edit target
+                `knowledge/` directly (merge/rewrite/retire first), rebuild indexes & sync FTS5
             --> unified 4-compaction 55% (force 5) lossless rotation via `rotate_lead_if_needed`
     """
 
@@ -357,11 +354,9 @@ class SidecarKnowledgeLiveWorkflow(
                 if target_live
                 else (self.checkpoint.opening_pioneer_done and wake_eval.settled_delta > 0)
             )
-            resumed_draft_due = self.has_unfinished_draft()
-            if has_message or resumed_draft_due or opening_due or periodic_due:
+            if has_message or opening_due or periodic_due:
                 wake_reason = resolve_live_wake_reason(
                     has_message=has_message,
-                    resumed_draft_due=resumed_draft_due,
                     opening_due=opening_due,
                 )
                 await self.curate_live_turn(
@@ -409,7 +404,7 @@ class SidecarKnowledgeLiveWorkflow(
         network_reachability: str | None = None,
         baseline_settled: bool | None = None,
     ) -> KnowledgeTurnOutcome:
-        """Execute one live `knowledge-1` turn inside the private draft workspace and publish atomically."""
+        """Execute one live `knowledge-1` turn editing `target_dir` directly with atomic index rebuilds."""
         target_session = self.resolve_target_session_dir()
         baseline_ready = (
             baseline_settled
@@ -437,20 +432,6 @@ class SidecarKnowledgeLiveWorkflow(
         if await self.rotate_lead_if_needed(agent):
             agent = await self.ensure_lead_member(workspace_id)
         consumed_wake_reasons = set(self.checkpoint.pending_wake_reasons)
-        prev_positive = self.checkpoint.last_positive_settled_count or 0
-        human_wake_reason = format_single_wake_reason(wake_reason) or wake_reason.replace("_", " ")
-
-        register_lines = [
-            f"- Wake trigger: {human_wake_reason}",
-            (
-                f"- Settled empirical nodes seen: {settled_count} "
-                f"(previous turn: {self.checkpoint.last_seen_settled_count}; "
-                f"positive mature/reference: {positive_settled_count}, previous: {prev_positive})"
-            ),
-            f"- Raw transcripts directory: `{(target_session / 'runtime' / 'harnesses').resolve()}`",
-        ]
-        if clean_focuses:
-            register_lines.append("- Focus notes: " + " | ".join(clean_focuses))
 
         outcome = await self.execute_knowledge_turn(
             agent,
@@ -471,7 +452,6 @@ class SidecarKnowledgeLiveWorkflow(
                     target_session, TARGET_PROFILE_FILENAME
                 ).is_file(),
             },
-            register_lines=tuple(register_lines),
         )
 
         live_agent = (

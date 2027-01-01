@@ -15,5 +15,4 @@ Maintenance turn for task revision {{ revision }} (`{{ task_file }}`; woke on {{
 Feedback:
 {{ feedback }}
 {% endif %}
-{% include "principles/periodic_principles_refresh.j2" %}
 Follow the operating principles in your system prompt: inspect `{{ task_file }}` and complete target modules firsthand, work inside an isolated worktree via `{{ create_tool }}` (unless already active), run `uv run --no-sync python scripts/verify_local.py`, explain your verification plainly, and call `{{ tool }}` (`promote_candidate`, `retire_candidate`, `continue_iteration`, or `finish`) with `commands_executed`. Note: `action="finish"` requires an already-`mature` `#1+` candidate with an unchanged verified worktree (to promote and close in one cycle, pass `finalize_session=True` on `promote_candidate` instead).

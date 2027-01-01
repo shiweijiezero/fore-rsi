@@ -65,12 +65,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_latest_task_revision_with_number,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.handoffs.briefing import (
-    TURN1_DISK_VERIFICATION_CONTRACT,
-    Turn1Briefing,
-    VerifiedFact,
-    write_pending_turn1_briefing,
-)
+from forersi.workflow_runtimes.handoffs.briefing import write_pending_turn1_briefing
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentStepSubmissionError,
@@ -497,62 +492,31 @@ class BaseCoordinatorAgent(BaseAgent):
             return False
         return await self.execute_operator_confirmed_rotation()
 
-    def build_coordinator_handoff_briefing(self) -> Turn1Briefing:
-        """Assemble Payload Class 1 on-disk state anchors alongside deterministic user dialogue heritage."""
-        verified: list[VerifiedFact] = []
-        intent_file = operator_intent_file_path(self.workflow.session_directory)
-        if intent_file.is_file():
-            verified.append(
-                VerifiedFact(
-                    source=str(intent_file),
-                    fact="Live task requirements and active user notes.",
-                )
-            )
-        coord_reg = write_coordinator_register(
+    def build_coordinator_handoff_note(self) -> str:
+        """Refresh `coordinator_register.md` and return a concise Coordinator rotation note."""
+        write_coordinator_register(
             self.workflow,
             active_state=CoordinatorStep.RESIDENT_WATCH,
         )
-        if coord_reg.is_file():
-            verified.append(
-                VerifiedFact(
-                    source=str(coord_reg),
-                    fact="Persistent Coordinator working register across shifts (charter, budget, exploration map pointer).",
-                )
-            )
-        return Turn1Briefing(
-            kind="boundary",
-            clarified_stage_goal=(
-                "Seamless operator-confirmed Coordinator session continuation. Anchor first on "
-                "`operator_intent.md` and `coordinator_register.md`, then selectively inspect "
-                "the filtered transcript view(s), complete raw transcript ranges, and `_index.md` "
-                "shift directory index listed below so completed earlier requests are "
-                "distinguished from active open threads."
-            ),
-            applicable_principles=(
-                "Preserve natural partnership continuity and exact user preferences without "
-                "repeating already-answered setup questions.",
-                "Decode true user value into `operator_intent.md` and answer status "
-                "questions directly from live session state without interrupting healthy workers.",
-            ),
-            verified_code_and_env_facts=tuple(verified),
-            invariants_and_acceptance=(
-                TURN1_DISK_VERIFICATION_CONTRACT,
-                "Greet the user in one concise natural sentence confirming the refreshed "
-                "Coordinator window is ready and aligned with the latest active thread.",
-            ),
+        return (
+            "Operator-confirmed Coordinator refresh: preserve exact user preferences without "
+            "repeating already-answered setup questions, decode true user value into "
+            "`operator_intent.md`, answer status questions directly from live session state "
+            "without interrupting healthy workers, and greet the user in one concise natural "
+            "sentence confirming the refreshed window is ready."
         )
 
-    def build_store_recovery_handoff_briefing(self) -> Turn1Briefing:
-        """Include both `operator_intent.md` and `coordinator_register.md` on store recovery."""
-        return self.build_coordinator_handoff_briefing()
+    def build_store_recovery_handoff_note(self) -> str:
+        """Refresh `coordinator_register.md` and return the Coordinator store-recovery note."""
+        return self.build_coordinator_handoff_note()
 
     async def execute_operator_confirmed_rotation(self) -> bool:
-        """Archive the degraded Coordinator transcript, rebind in place, and deliver Class-1 heritage.
+        """Archive the degraded Coordinator transcript, rebind in place, and deliver flat handoff.
 
         Rotation flow:
             flush turn usage --> reset_conversation(allow_operator_chat_reset=True)
                              --> rebind_live_entry_pane(focus=False) on `forersi_entry`
-                             --> write_pending_turn1_briefing(kind="boundary", Class-1 heritage)
+                             --> write_pending_turn1_briefing(kind="boundary", note=...)
                              --> run_unstructured_turn("coordinator_handoff") into fresh window
         """
         if self.operator_rotation_in_flight or self.workflow.shutting_down:
@@ -562,7 +526,7 @@ class BaseCoordinatorAgent(BaseAgent):
         try:
             with suppress(OSError, ValueError, sqlite3.Error):
                 self.workflow.record_member_turn_usage(self)
-            briefing = self.build_coordinator_handoff_briefing()
+            handoff_note = self.build_coordinator_handoff_note()
             reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
             if not reset_ok:
                 return False
@@ -571,9 +535,9 @@ class BaseCoordinatorAgent(BaseAgent):
                 self.get_full_name(),
                 kind="boundary",
                 reason="operator_confirmed_coordinator_rotation",
+                note=handoff_note,
                 role=self.role_name,
                 planned=True,
-                briefing=briefing,
             )
             await self.run_unstructured_turn(
                 "Your Coordinator conversation was refreshed on user confirmation. Anchor first "

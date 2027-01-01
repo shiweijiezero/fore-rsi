@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Deterministic zero-LLM transcript heritage parsing, filtered text views, and standard-read tracking.
+"""Deterministic zero-LLM transcript heritage parsing and filtered text views.
 
 Reuses `saved_transcript` streaming-message coalescing and `antigravity` argument decoding to strip
 ~90% ephemeral tool outputs, tool argument blobs, and thinking drafts from saved JSONL transcripts
 (`agy`, `claude`, `codex`, `pi`) into lossless filtered text views (`render_transcript_text_view`,
-`materialize_transcript_text_view`) with exact `[Lstart-Lend]` pointers into the complete raw JSONL,
-plus post-compaction principle self-read verification (`inspect_transcript_principle_reads`).
+`materialize_transcript_text_view`) with exact `[Lstart-Lend]` pointers into the complete raw JSONL.
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ import json
 import re
 import threading
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,7 +28,6 @@ from forersi.utils.paths import write_private_text
 __all__ = [
     "TranscriptTurnRecord",
     "format_transcript_file_stats",
-    "inspect_transcript_principle_reads",
     "is_synthetic_api_error_record",
     "materialize_transcript_text_view",
     "parse_transcript_turn_records",
@@ -197,10 +195,6 @@ HIGH_SIGNAL_SUBMISSION_KEYS = (
     "note",
     "message",
 )
-READ_TOOL_NAMES = frozenset({"read_file", "Read", "read", "mcp_read_file"})
-READ_PATH_KEYS = ("Path", "file_path", "path", "target_file")
-
-
 _SAFE_VIEW_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SOURCE_LINE_KEY = "_frsi_source_line"
 _FILE_STATS_CACHE_LOCK = threading.Lock()
@@ -256,52 +250,6 @@ def resolve_logical_seat_identity(
     seat_base = f"{prefix}-{seat_num}" if seat_num > 0 else clean_agent
     qualified = f"{clean_wg}/{seat_base}" if clean_wg else seat_base
     return seat_base, qualified, max(1, generation)
-
-
-def inspect_transcript_principle_reads(
-    transcript_paths: Sequence[Path],
-) -> tuple[int, frozenset[str]]:
-    """Return `(compaction_count, normalized_paths_read_since_latest_compaction)` across 4 harnesses."""
-    compactions = 0
-    reads_since_compaction: set[str] = set()
-    codex_compaction_guard = False
-
-    for path in resolve_heritage_transcript_paths(transcript_paths):
-        for rec in load_non_tool_output_records(path):
-            if is_subagent_record(rec):
-                continue
-            rtype = rec.get("type")
-            payload = rec.get("payload")
-            is_codex_compact = rtype in ("compacted", "context_compacted") or (
-                rtype == "event_msg"
-                and isinstance(payload, Mapping)
-                and payload.get("type") in ("compacted", "context_compacted")
-            )
-            is_compact = (
-                is_codex_compact
-                or rtype in ("CHECKPOINT", "compaction")
-                or (rtype == "system" and rec.get("subtype") == "compact_boundary")
-            )
-            if is_compact:
-                if is_codex_compact:
-                    if codex_compaction_guard:
-                        continue
-                    codex_compaction_guard = True
-                compactions += 1
-                reads_since_compaction.clear()
-                continue
-            if rtype in ("response_item", "turn_context"):
-                codex_compaction_guard = False
-            for name, raw_args in iter_record_tool_calls(rec):
-                if format_tool_label(name) not in READ_TOOL_NAMES:
-                    continue
-                parsed = decode_json_argument_object(raw_args)
-                if not isinstance(parsed, Mapping):
-                    continue
-                for key in READ_PATH_KEYS:
-                    if isinstance(val := parsed.get(key), str) and val.strip():
-                        reads_since_compaction.add(normalize_path_key(unquote_arg_string(val)))
-    return compactions, frozenset(reads_since_compaction)
 
 
 def _streaming_coalesce_key(entry: Mapping[str, object]) -> str | None:
@@ -802,12 +750,6 @@ def _load_non_tool_output_records_with_lines(path: Path) -> tuple[list[dict[str,
     return records, total_lines
 
 
-def load_non_tool_output_records(path: Path) -> list[dict[str, object]]:
-    """Load JSONL dict rows while skipping multi-megabyte tool-output lines before `json.loads`."""
-    records, _ = _load_non_tool_output_records_with_lines(path)
-    return records
-
-
 def iter_record_tool_calls(rec: Mapping[str, object]) -> Iterable[tuple[str, object]]:
     """Yield `(tool_name, raw_args)` from any `agy`, `codex`, `claude`, or `pi` assistant record."""
     rtype = rec.get("type")
@@ -991,11 +933,3 @@ def is_synthetic_api_error_record(rec: Mapping[str, object]) -> bool:
             if out_tok is None or out_tok <= 0:
                 return True
     return False
-
-
-def normalize_path_key(raw_path: str | Path) -> str:
-    """Normalize a file path for cross-symlink and case-tolerant standard-read matching."""
-    try:
-        return str(Path(raw_path).expanduser().resolve()).replace("\\", "/").lower()
-    except OSError:
-        return str(raw_path).strip().replace("\\", "/").lower()

@@ -30,7 +30,6 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.exploration_pool import task_state as _ts
 from forersi.workflow_runtimes.handoffs import briefing as _br
 from forersi.workflow_runtimes.handoffs import turn_errors as _te
-from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
 from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.standards import resolve_principle_paths
@@ -1069,7 +1068,6 @@ class ExplorerPoolDriver:
             "viewer_member": agent.get_full_name(),
         }
         user_hdr = wf.render_role_prompt("common/user.j2", hdr, exploration_id=slot.active_item_id)
-        reanchor_due, compaction_due = agent.reanchor_due, agent.compaction_reanchor_due
         agent.dispatched_step_turns += 1
         reanchor = [
             *resolve_principle_paths(("eval", "oversight", "code_style")),
@@ -1087,7 +1085,6 @@ class ExplorerPoolDriver:
             "reference_directories": [str(r.directory.resolve()) for r in wf.reference_sessions],
             "time_budget_seconds": _ts.resolve_effective_time_budget(wf.session_directory),
             "has_baseline": not is_opening_baseline,
-            "compaction_reanchor_due": compaction_due,
             "principle_reanchor_paths": reanchor,
         }
         ws_str = active.code_workspace_path if active else ""
@@ -1132,18 +1129,7 @@ class ExplorerPoolDriver:
                 experiment_results=active.results_for_viewer("explorer"),
             )
         body = wf.render_role_prompt(template, ctx, exploration_id=slot.active_item_id)
-        return await asyncio.to_thread(
-            append_working_register_reminder,
-            merge_prompts([user_hdr, body]),
-            wf.session_directory,
-            active_step=str(slot.state),
-            active_member=agent.get_full_name(),
-            compaction_events=agent.observed_compaction_events,
-            compaction_reanchor_due=reanchor_due,
-            active_workspace=ws,
-            default_topics=("eval", "oversight", "code_style"),
-            items=tuple(items),
-        )
+        return merge_prompts([user_hdr, body])
 
     # Seat lifecycle, compaction rotation, and quota failover
 
@@ -1254,20 +1240,16 @@ class ExplorerPoolDriver:
     ) -> None:
         """Fail over onto backup quota or pause `agent` without losing in-flight node state."""
         wf, prior_full, prior_short = self.workflow, agent.get_full_name(), agent.agent_name
-        successor, doc, had_history = "", None, False
+        successor, had_history = "", False
 
         async def _prepare() -> None:
-            nonlocal successor, doc, had_history
+            nonlocal successor, had_history
             slot.agent = None
             slot.preferred_settings = slot.preferred_profile = None
             had_history, successor = await _br.prepare_quota_failover_successor(
                 wf, agent, force_history=(slot.active_item_id is not None)
             )
             slot.saved_agent_name = successor
-            if had_history:
-                doc = await asyncio.to_thread(
-                    _br.build_default_boundary_briefing, agent, kind="boundary"
-                )
 
         live = agent if prior_short in agent.workgroup.agents else None
         if not await wf.resolve_quota_exhaustion(
@@ -1282,7 +1264,6 @@ class ExplorerPoolDriver:
                 prior_full=prior_full,
                 successor_short=successor,
                 error=error,
-                briefing=doc,
             )
 
     def _pending_directions_count(self) -> int:
@@ -1354,10 +1335,7 @@ class ExplorerPoolDriver:
             fallback = (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
             slot.preferred_settings = active[1] if active else fallback
             slot.preferred_profile = (agent.specialty, cfg.skills, cfg.knowledge)
-            doc = await asyncio.to_thread(
-                _br.build_default_boundary_briefing, agent, kind="boundary"
-            )
-            await self._handoff_slot_seat(slot, agent, reason=reason, briefing=doc, planned=False)
+            await self._handoff_slot_seat(slot, agent, reason=reason, planned=False)
             return
 
         # Never crash sibling Explorer slots on one Explorer's conversation-local fault:
@@ -1507,11 +1485,11 @@ class ExplorerPoolDriver:
         agent: ExplorerAgent,
         *,
         reason: str,
-        briefing: _br.Turn1Briefing | None = None,
+        note: str = "",
         planned: bool = True,
     ) -> str:
         successor = await _br.retire_agent_onto_successor_seat(
-            agent, reason=reason, briefing=briefing, planned=planned
+            agent, reason=reason, note=note, planned=planned
         )
         slot.agent, slot.saved_agent_name = None, successor
         self.workflow.save_checkpoint()
@@ -1550,11 +1528,8 @@ class ExplorerPoolDriver:
                 slot.slot_index < self.workflow.authorized_explorer_slots()
                 or slot.active_item_id is not None
             ):
-                doc = await asyncio.to_thread(
-                    _br.build_default_boundary_briefing, ag, kind="boundary"
-                )
                 reason = f"Live model switch from {ag.get_full_name()}"
-                await self._handoff_slot_seat(slot, ag, reason=reason, briefing=doc, planned=False)
+                await self._handoff_slot_seat(slot, ag, reason=reason, planned=False)
             else:
                 if not await ag.retire_if_over_quota():
                     return False
@@ -1592,8 +1567,5 @@ class ExplorerPoolDriver:
             fallback = (canonical_harness_name(cfg.harness), cfg.model, cfg.effort)
             slot.preferred_settings = active[1] if active else fallback
             slot.preferred_profile = (agent.specialty, cfg.skills, cfg.knowledge)
-            doc = await asyncio.to_thread(
-                _br.build_default_boundary_briefing, agent, kind="boundary"
-            )
-            await self._handoff_slot_seat(slot, agent, reason=reason, briefing=doc, planned=True)
+            await self._handoff_slot_seat(slot, agent, reason=reason, planned=True)
             return True
