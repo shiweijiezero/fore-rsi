@@ -18,7 +18,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from forersi.agent_runtimes.base_runtime import member_pane_key
-from forersi.config import WorkflowConfig, read_ui_language, ui_language_path
+from forersi.config import WorkflowConfig, read_ui_language, ui_language_path, user_state_dir
 from forersi.sessions.manager import resolve_session_storage
 from forersi.ui.tui.tui_runner import sanitized_terminal_env
 from forersi.utils.paths import read_json_object
@@ -45,6 +45,28 @@ TRANSIENT_STOP_GRACE_SECONDS = 1.5
 STARTUP_DORMANT_GRACE_SECONDS = 15.0
 
 
+def _validate_ssh_target(ssh_target: str) -> str:
+    """Validate `ssh_target` against OpenSSH option injection, whitespace, and control characters."""
+    cleaned = ssh_target.strip()
+    if not cleaned:
+        raise ValueError("SSH target must not be empty.")
+    if cleaned.startswith("-"):
+        raise ValueError(f"Invalid SSH target {cleaned!r}: must not start with '-'.")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(
+            f"Invalid SSH target {cleaned!r}: must not contain whitespace or control characters."
+        )
+    return cleaned
+
+
+def _is_trusted_remote_mirror_session(session_directory: Path) -> bool:
+    """Return whether `session_directory` lies inside `<user_state_dir>/remote_sessions/`."""
+    with suppress(OSError):
+        mirrors_root = (user_state_dir() / "remote_sessions").resolve()
+        return session_directory.expanduser().resolve().is_relative_to(mirrors_root)
+    return False
+
+
 def build_coordinator_attach_command(
     session_directory: Path, *, fallback_session_name: str | None = None
 ) -> list[str]:
@@ -56,7 +78,15 @@ def build_coordinator_attach_command(
         or {}
     )
     base = [sys.executable, "-P", "-m", "forersi.ui.tui.coordinator_attach"]
-    if ssh_target := str(rec.get("remote_ssh_target") or "").strip():
+    raw_ssh_target = str(rec.get("remote_ssh_target") or "").strip()
+    if raw_ssh_target and _is_trusted_remote_mirror_session(session_directory):
+        try:
+            ssh_target = _validate_ssh_target(raw_ssh_target)
+        except ValueError:
+            ssh_target = ""
+    else:
+        ssh_target = ""
+    if ssh_target:
         rsess = str(
             rec.get("remote_session_name")
             or rec.get("session_name")
@@ -224,7 +254,7 @@ def remote_coordinator_attach_shell_command(
     remote_argv: Sequence[str], *, python_executable: str = "python3"
 ) -> str:
     py = python_executable.strip().replace("\r", "").replace("\n", "") or "python3"
-    qpy = f'"{py}"' if (any(c.isspace() for c in py) and not py.startswith('"')) else py
+    qpy = shlex.quote(py)
     b64 = base64.b64encode(
         json.dumps(list(remote_argv), separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
@@ -233,6 +263,7 @@ def remote_coordinator_attach_shell_command(
 
 
 def build_interactive_ssh_invocation(ssh_target: str) -> list[str]:
+    validated = _validate_ssh_target(ssh_target)
     if ov := os.environ.get("FORERSI_SSH_COMMAND", "").strip():
         parts = [
             t.strip('"') if os.name == "nt" else t for t in shlex.split(ov, posix=(os.name != "nt"))
@@ -241,9 +272,20 @@ def build_interactive_ssh_invocation(ssh_target: str) -> list[str]:
             upd = ["-tt" if t == "-T" else t for t in parts]
             if "-tt" not in upd and "-t" not in upd:
                 upd.insert(1, "-tt")
-            return [*upd, ssh_target]
-        return [*parts, ssh_target]
-    return ["ssh", "-tt", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", ssh_target]
+            if "--" not in upd:
+                upd.append("--")
+            return [*upd, validated]
+        return [*parts, validated]
+    return [
+        "ssh",
+        "-tt",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "--",
+        validated,
+    ]
 
 
 def resolve_coordinator_terminal(

@@ -8,8 +8,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
+import threading
 from collections import OrderedDict
 from collections.abc import Coroutine, Sequence
 from contextlib import suppress
@@ -615,7 +617,7 @@ class ProgressChartsView(Static):
             return
         try:
             await asyncio.to_thread(open_file_in_system_viewer, tgt)
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             app.notify(str(exc), severity="error")
 
     def _tab_active(self) -> bool:
@@ -1252,10 +1254,30 @@ def prune_chart_cache_directory(
 def open_file_in_system_viewer(path: Path) -> None:
     resolved = str(path.resolve())
     if sys.platform == "darwin":
-        subprocess.Popen(["open", resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(
+            ["open", resolved],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        threading.Thread(target=proc.wait, daemon=True).start()
     elif os.name == "nt":
         os.startfile(resolved)  # type: ignore[attr-defined]
     else:
-        subprocess.Popen(
-            ["xdg-open", resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        if not (
+            os.environ.get("DISPLAY", "").strip() or os.environ.get("WAYLAND_DISPLAY", "").strip()
+        ):
+            raise OSError(
+                f"No graphical display (DISPLAY/WAYLAND_DISPLAY) available; open {resolved} manually."
+            )
+        xdg_open = shutil.which("xdg-open")
+        if not xdg_open:
+            raise FileNotFoundError(f"xdg-open is not installed; open {resolved} manually.")
+        proc = subprocess.Popen(
+            [xdg_open, resolved],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
+        threading.Thread(target=proc.wait, daemon=True).start()

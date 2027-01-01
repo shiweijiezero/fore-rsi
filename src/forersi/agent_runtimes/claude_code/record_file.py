@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -28,6 +29,7 @@ from forersi.utils.paths import (
     link_directory,
     read_json_object,
     read_jsonl_objects,
+    replace_path,
     unlink_link_or_junction,
     write_private_text,
 )
@@ -165,24 +167,46 @@ def bind_session_transcript(member: Path, native: Path) -> None:
         raise ValueError(f"Claude changed the transcript location for session {conversation}.")
 
     native.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if native.exists() and not native.is_symlink():
-        if is_bound_claude_transcript(native, owned):
-            return
-        owned.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        shutil.move(str(native), str(owned))
+    if is_bound_claude_transcript(native, owned):
+        return
+    owned.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    native_existed_file = native.is_file() and not native.is_symlink()
+    if native_existed_file:
+        should_mirror = not owned.is_file()
+        if not should_mirror:
+            with suppress(OSError):
+                should_mirror = native.stat().st_size > owned.stat().st_size
+        if should_mirror:
+            mirror_transcript_file(native, owned)
+
+    temp_link: Path | None = native.parent / f".{native.name}.{uuid4().hex[:8]}.link"
     try:
-        native.symlink_to(owned)
-    except FileExistsError:
-        if not is_bound_claude_transcript(native, owned):
-            raise
-    except OSError as error:
-        if os.name != "nt" or getattr(error, "winerror", None) != 1314:
-            raise
-        owned.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not owned.exists():
-            owned.write_bytes(b"")
-        if not native.exists():
-            os.link(owned, native)
+        assert temp_link is not None
+        try:
+            temp_link.symlink_to(owned)
+        except OSError as error:
+            if os.name != "nt" or getattr(error, "winerror", None) != 1314:
+                raise
+            if not owned.exists():
+                owned.write_bytes(b"")
+            try:
+                os.link(owned, temp_link)
+            except OSError as link_error:
+                if link_error.errno == errno.EXDEV or getattr(link_error, "winerror", None) == 17:
+                    # Cross-drive unprivileged Windows (no symlink privilege and hardlinks cannot
+                    # span volumes): preserve `native` in place and degrade cleanly to copy-sync.
+                    if native_existed_file:
+                        mirror_transcript_file(native, owned)
+                    elif owned.is_file() and not native.exists():
+                        mirror_transcript_file(owned, native)
+                    return
+                raise
+        replace_path(temp_link, native)
+        temp_link = None
+    finally:
+        if temp_link is not None:
+            with suppress(OSError):
+                temp_link.unlink(missing_ok=True)
 
 
 def remove_project_link(link: Path, target: Path) -> None:
@@ -292,10 +316,44 @@ def heal_dangling_claude_tool_uses(transcript_path: Path) -> int:
             healed_row["parentUuid"] = last_uuid
         valid_lines.append(json.dumps(healed_row, ensure_ascii=False).encode("utf-8"))
 
-    write_private_text(
-        transcript_path,
-        ((b"\n".join(valid_lines) + b"\n") if valid_lines else b"").decode("utf-8"),
-    )
+    healed_bytes = (b"\n".join(valid_lines) + b"\n") if valid_lines else b""
+    prior_nlink = 1
+    with suppress(OSError):
+        prior_nlink = transcript_path.stat().st_nlink
+    if prior_nlink > 1:
+        # Preserve same-inode hardlink bindings (e.g. unprivileged Windows same-drive sessions)
+        # so `native` and `owned` stay linked and both immediately reflect the healed transcript.
+        with transcript_path.open("r+b") as handle:
+            handle.seek(0)
+            handle.write(healed_bytes)
+            handle.truncate()
+            handle.flush()
+    else:
+        healed_text = healed_bytes.decode("utf-8")
+        write_private_text(transcript_path, healed_text)
+        # Sync separate cross-drive copy-synced `native` transcript if bound via `.session`.
+        with suppress(OSError, IndexError):
+            if (
+                len(transcript_path.parents) >= 4
+                and transcript_path.parents[1].name == "agents"
+                and transcript_path.parents[2].name == "projects"
+            ):
+                anchor = transcript_path.parents[3] / f"{transcript_path.parent.name}.session"
+                binding = read_json_object(anchor)
+                raw_link = (
+                    str(binding.get("transcript_link") or "").strip()
+                    if isinstance(binding, dict)
+                    and str(binding.get("id") or "").strip() == transcript_path.stem
+                    else ""
+                )
+                if raw_link:
+                    native_path = Path(raw_link)
+                    if (
+                        native_path.is_file()
+                        and not native_path.is_symlink()
+                        and not is_bound_claude_transcript(native_path, transcript_path)
+                    ):
+                        write_private_text(native_path, healed_text)
     return len(dangling)
 
 

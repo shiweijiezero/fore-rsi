@@ -99,7 +99,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 
 ## 工作流与 Agent 参数
 
-下表中的生效时机列标明了每个参数可用于新建启动、`resume` 恢复覆盖还是 `check` 预检。命令行的布尔开关用于当次开启对应功能；会话运行起来后，可在 `Work progress` 的账号与预算面板开关自动续跑，或在聊天窗通知 Coordinator 开关弹性并发槽位。
+下表中的生效时机列标明了每个参数可用于新建启动、`resume` 恢复覆盖还是 `check` 预检。启动或 `resume` 时可通过 `--elastic-slots` / `--no-elastic-slots` 开启或关闭弹性并发槽位；会话运行起来后，可在聊天窗通知 Coordinator 调整弹性并发槽位，或在 `Work progress` 的账号与预算面板调整账号与预算。
 
 | 参数 | 默认值 | 生效时机 | 说明 |
 | --- | --- | --- | --- |
@@ -107,14 +107,14 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--task PATH` / `NAME` | 无 | 启动 / 预检 | Markdown 任务文件路径或内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`） |
 | `--reference SESSION [...]` | 无 | 启动 / 预检 | 以只读方式挂载一个或多个历史会话名或目录，支持空格、逗号或重复传参（详见[用户指南](guide_zh.md#延续历史会话与跨机迁移)） |
 | `--attach-inner SESSION` | 无 | 启动（`rsi-default`） | 让新开的外层 `rsi-default` 直接接管并监督一个已跑到一半的底层任务会话（会话名或目录），无需从头重跑底层实验；若旧外层已停机则自动安全交接归属 |
-| `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按短名、分类相对路径或本地目录路径挂载一个或多个可选 Agent Skill（检索 `local/skills/`、`<user_config_dir>/skills/` 与 `skills/`；仅在 `--task` 任务书里提名字不会加载技能）；支持传入父级分类目录展开全部叶子技能，自动快照至 `<session>/runtime/skills/`（`resume` 时增量追加），在全部四个 CLI 后端上隔离宿主机无关个人技能，且不挂载至独立审查 `Checker` 与 `check` 只读走查 |
-| `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按包名、`<pkg>/<category>` 子专题切片或目录路径挂载只读知识包，依次检索 `local/knowledge/`、`knowledge/` 与 `<user_config_dir>/knowledge/`。校验九小节 `index.md` 目录树，将匹配的 `local/knowledge/` 本地私有配套叠加文件一并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立审查 `Checker` 与 `check` 只读走查（详见[知识库说明](../knowledge/README_zh.md)） |
+| `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、短名或分类相对路径按五级优先级挂载一个或多个可选 Agent Skill（依次检索 `local/skills/`、项目 `skills/`、`<user_config_dir>/skills/` 与随包内置 `skills/`；仅在 `--task` 任务书里提名字不会加载技能）；支持传入父级分类目录展开全部叶子技能，自动快照至 `<session>/runtime/skills/`（`resume` 时增量追加），在全部四个 CLI 后端上隔离宿主机无关个人技能，且不挂载至独立审查 `Checker` 与 `check` 只读走查 |
+| `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、包名或 `<pkg>/<category>` 子专题切片按五级优先级挂载只读知识包（依次检索 `local/knowledge/`、项目 `knowledge/`、`<user_config_dir>/knowledge/` 与随包内置 `knowledge/`）。校验九小节 `index.md` 目录树，将匹配的 `local/knowledge/` 本地私有配套叠加文件一并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立审查 `Checker` 与 `check` 只读走查（详见[知识库说明](../knowledge/README_zh.md)） |
 | `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）限定当前会话启用的 OAuth 账号子集或绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定），支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
 | `--harness {pi,codex,claude,agy}` | 自动探测 | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（兼容 `antigravity` 全称；省略时自动选择本机首个已安装且已登录的 CLI） |
-| `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（省略时直接沿用所选 CLI 自身的原生默认模型） |
+| `--model STR` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色（或 `check` 只读认知走查）使用的模型标识（省略时 `agy` 默认使用 `gemini-4-neon`，`codex`、`claude` 与 `pi` 沿用各自 CLI 的原生默认模型） |
 | `--effort LEVEL` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色或 `check` 只读走查的推理强度档位（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；`agy` 默认 `high`，其余后端默认 `medium`） |
 | `--max-attempts INT` | `3` | 启动 / 恢复 | 必选工具调用、方向提案、代码审查或结束核验的最大重试次数（至少为 `1`） |
-| `--elastic-slots` | `False` | 启动 / 恢复 | 允许角色在前序成员等待下游实验或审查时，按需弹性扩展至最高 2 倍并发槽位 |
+| `--elastic-slots` / `--no-elastic-slots` | `False` | 启动 / 恢复 | 开启或关闭弹性并发槽位（开启时允许角色在前序成员等待下游实验或审查时按需扩展至最高 2 倍并发槽位） |
 | `--auto-resume-on-quota-reset` | `False` | 启动 / 恢复 | 在服务商滚动额度重置到期后自动从断点续跑，并在宿主进程意外终止时自动拉起 |
 
 每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/account_profiles.json`，不改写宿主机全局 `active.json`。可传入启用账号列表（如 `codex:default,acct-99a1b2c3`），也可单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代（其余席位继续共享其他已保存账号）；在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则恢复启用全部已保存账号并清空旧绑定：

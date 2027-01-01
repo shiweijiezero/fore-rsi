@@ -342,8 +342,8 @@ def _replace_path(source: Path, destination: Path) -> None:
 
 
 def report_herdr_session(conversation_id: str, transcript_path: str) -> bool:
-    """Report the active Antigravity conversation ID to `forersi-terminal` on POSIX sockets."""
-    if os.environ.get("HERDR_ENV") != "1" or not hasattr(socket, "AF_UNIX"):
+    """Report the active Antigravity conversation ID to `forersi-terminal` via POSIX socket or Win32 named pipe."""
+    if os.environ.get("HERDR_ENV") != "1":
         return False
     socket_path = os.environ.get("HERDR_SOCKET_PATH", "").strip()
     pane_id = os.environ.get("HERDR_PANE_ID", "").strip()
@@ -366,11 +366,31 @@ def report_herdr_session(conversation_id: str, transcript_path: str) -> bool:
             "params": params,
         }
     )
+    frame = (request + "\n").encode("utf-8")
+    if os.name == "nt":
+        pipe_path = (
+            socket_path if socket_path.startswith("\\\\.\\pipe\\") else rf"\\.\pipe\{socket_path}"
+        )
+        try:
+            with suppress(ImportError):
+                import _winapi
+
+                if hasattr(_winapi, "WaitNamedPipe"):
+                    _winapi.WaitNamedPipe(pipe_path, 300)
+            with open(pipe_path, "r+b", buffering=0) as pipe:
+                pipe.write(frame)
+                pipe.flush()
+                pipe.read(4096)
+                return True
+        except OSError:
+            return False
+    if not hasattr(socket, "AF_UNIX"):
+        return False
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(0.3)
             client.connect(socket_path)
-            client.sendall((request + "\n").encode("utf-8"))
+            client.sendall(frame)
             client.recv(4096)
             return True
     except OSError:

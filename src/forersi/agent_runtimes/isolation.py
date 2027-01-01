@@ -31,6 +31,7 @@ from loguru import logger
 
 from forersi.sessions.location import resolve_enclosing_git_root
 from forersi.utils.paths import (
+    AGENT_ACCESSIBLE_DIR_MODE,
     is_link_or_junction,
     link_directory,
     link_or_copy_shared_file,
@@ -572,7 +573,7 @@ def stage_merged_codex_home(
         )
     )
     merged_home = (temp_root / "codex_home").resolve()
-    merged_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    merged_home.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     source_home = real_codex_home.expanduser().resolve()
     manifest_path = merged_home / ".forersi-mirrored"
     disabled_skill_files = (
@@ -888,7 +889,7 @@ def _project_isolated_skills_subdir(
         unlink_link_or_junction(merged_skills)
     elif merged_skills.is_file():
         merged_skills.unlink(missing_ok=True)
-    merged_skills.mkdir(mode=0o700, parents=True, exist_ok=True)
+    merged_skills.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
 
     desired: dict[str, Path] = dict(extra_entries or {})
     if skill_directories:

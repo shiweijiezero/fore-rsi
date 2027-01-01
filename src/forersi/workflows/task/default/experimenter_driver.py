@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import math
 import os
 import posixpath
@@ -46,7 +47,11 @@ from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.config import WorkflowConfig, user_state_dir
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import exclusive_file_lock, write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
+from forersi.utils.process import (
+    BACKGROUND_PROCESS_FLAGS,
+    process_create_time,
+    terminate_process_tree,
+)
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import AllocationProfileTuple, ModelSettings
 from forersi.workflow_runtimes.base_agent import AgentState
@@ -622,6 +627,132 @@ def _ancestor_pids(pid: int) -> set[int]:
     return protected
 
 
+def _parse_pid_file_entries(pid_file: Path) -> list[tuple[int, float | None]]:
+    """Parse `(pid, optional_create_time)` entries from plain-integer or JSON `.pid` files."""
+    raw = pid_file.read_text(encoding="utf-8", errors="ignore").strip()
+    if not raw:
+        return []
+    if raw.startswith(("{", "[")):
+        with suppress(ValueError):
+            parsed = json.loads(raw)
+            rows = parsed if isinstance(parsed, list) else [parsed]
+            entries: list[tuple[int, float | None]] = []
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                raw_pid = row.get("pid")
+                if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 1:
+                    raw_ct = row.get("create_time", row.get("process_created_at"))
+                    ct = (
+                        float(raw_ct)
+                        if isinstance(raw_ct, int | float) and not isinstance(raw_ct, bool)
+                        else None
+                    )
+                    entries.append((raw_pid, ct))
+            if entries:
+                return entries
+    entries = []
+    for line in raw.splitlines():
+        tokens = line.split()
+        if not tokens:
+            continue
+        if len(tokens) == 2 and tokens[0].isdigit():
+            pid = int(tokens[0])
+            if pid > 1:
+                parsed_ct: float | None = None
+                with suppress(ValueError):
+                    cand = float(tokens[1])
+                    if math.isfinite(cand) and cand >= 1_000_000_000.0:
+                        parsed_ct = cand
+                if parsed_ct is not None:
+                    entries.append((pid, parsed_ct))
+                    continue
+        for tok in tokens:
+            if tok.isdigit() and (pid := int(tok)) > 1:
+                entries.append((pid, None))
+    return entries
+
+
+def _is_verified_session_eval_process(
+    proc: psutil.Process,
+    *,
+    session_root: Path,
+    scoped_roots: tuple[Path, ...],
+    expected_create_time: float | None,
+    pid_file_mtime: float | None,
+) -> bool:
+    """Verify `proc` belongs to `session_root` so recycled sibling-session PIDs are never killed."""
+    try:
+        actual_ct = process_create_time(proc)
+    except psutil.Error:
+        return False
+    if expected_create_time is not None:
+        if abs(actual_ct - expected_create_time) > 1.0:
+            return False
+    elif pid_file_mtime is not None and actual_ct > pid_file_mtime + 2.0:
+        # Process started strictly after the `.pid` file was written -> recycled PID.
+        return False
+
+    env_session_match: bool | None = None
+    with suppress(psutil.Error):
+        proc_env = proc.environ()
+        tagged = proc_env.get("FORERSI_EVAL_SESSION", "").strip()
+        if tagged:
+            if tagged in {session_root.name, str(session_root)}:
+                env_session_match = True
+            else:
+                return False
+
+    if expected_create_time is not None or env_session_match is True:
+        return True
+
+    with suppress(psutil.Error, OSError, ValueError):
+        raw_cwd = proc.cwd()
+        if raw_cwd:
+            cwd_path = Path(raw_cwd).resolve()
+            if cwd_path.is_relative_to(session_root) or any(
+                cwd_path.is_relative_to(root) for root in scoped_roots
+            ):
+                return True
+
+    session_markers = (str(session_root), *(str(root) for root in scoped_roots))
+    with suppress(psutil.Error):
+        cmdline = proc.cmdline()
+        if any(marker in arg for arg in cmdline for marker in session_markers):
+            return True
+
+    return False
+
+
+def _resolve_cleanup_bash_executable() -> str | None:
+    """Resolve a non-WSL `bash` executable (`Git Bash` on Windows, skipping `System32\\bash.exe`)."""
+    if sys.platform != "win32":
+        return shutil.which("bash") or "/bin/bash"
+
+    def _is_wsl_stub(candidate: str) -> bool:
+        norm = candidate.replace("/", "\\").lower()
+        return "\\system32\\bash.exe" in norm or "\\sysnative\\bash.exe" in norm
+
+    if (found := shutil.which("bash")) and not _is_wsl_stub(found):
+        return found
+
+    candidates: list[Path] = []
+    if git_exe := shutil.which("git"):
+        git_root = Path(git_exe).resolve().parent.parent
+        candidates.extend((git_root / "bin" / "bash.exe", git_root / "usr" / "bin" / "bash.exe"))
+    for env_key in ("PROGRAMFILES", "ProgramFiles", "PROGRAMW6432", "PROGRAMFILES(X86)"):
+        if root := os.environ.get(env_key, "").strip():
+            base = Path(root) / "Git"
+            candidates.extend((base / "bin" / "bash.exe", base / "usr" / "bin" / "bash.exe"))
+    if local_app_data := os.environ.get("LOCALAPPDATA", "").strip():
+        base = Path(local_app_data) / "Programs" / "Git"
+        candidates.extend((base / "bin" / "bash.exe", base / "usr" / "bin" / "bash.exe"))
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
 def _reap_local_eval_processes(
     session_directory: Path,
     workers_root: Path,
@@ -631,6 +762,7 @@ def _reap_local_eval_processes(
     """Reap surviving local background processes/groups belonging to this session's eval workers or workspaces."""
     session_root = session_directory.resolve()
     workspaces_root = (session_root / WorkflowConfig.WORKSPACES_DIR_NAME).resolve()
+    scoped_roots = tuple(p for p in (workers_root, workspaces_root) if p.is_dir())
     protected_pids = _ancestor_pids(os.getpid())
     my_pgid = os.getpgrp() if sys.platform != "win32" else None
     matched: dict[int, psutil.Process] = {}
@@ -640,14 +772,21 @@ def _reap_local_eval_processes(
             if pid_file.is_symlink() or not pid_file.is_file():
                 continue
             with suppress(OSError, ValueError):
-                for token in pid_file.read_text(encoding="utf-8", errors="ignore").split():
-                    if token.isdigit():
-                        pid = int(token)
-                        if pid > 1 and pid not in protected_pids:
-                            with suppress(psutil.Error):
-                                matched[pid] = psutil.Process(pid)
+                pid_file_mtime = pid_file.stat().st_mtime
+                for pid, expected_ct in _parse_pid_file_entries(pid_file):
+                    if pid <= 1 or pid in protected_pids or pid in matched:
+                        continue
+                    with suppress(psutil.Error):
+                        proc = psutil.Process(pid)
+                        if _is_verified_session_eval_process(
+                            proc,
+                            session_root=session_root,
+                            scoped_roots=scoped_roots,
+                            expected_create_time=expected_ct,
+                            pid_file_mtime=pid_file_mtime,
+                        ):
+                            matched[pid] = proc
 
-    scoped_roots = tuple(p for p in (workers_root, workspaces_root) if p.is_dir())
     if scoped_roots:
         for proc in psutil.process_iter(["pid", "cwd"]):
             pid = proc.pid
@@ -757,8 +896,15 @@ async def cleanup_eval_workers_on_stop(
 
     async def _run_one(seat: str, worker_dir: Path, script: Path) -> tuple[str, bool, str]:
         env = {**os.environ, "PYTHONUTF8": "1", "SESSION_DIR": str(session_directory.resolve())}
-        bash_bin = shutil.which("bash") or ("/bin/bash" if sys.platform != "win32" else None)
-        argv = [bash_bin, str(script)] if bash_bin else [str(script)]
+        bash_bin = _resolve_cleanup_bash_executable()
+        if bash_bin is None:
+            with suppress(OSError):
+                write_private_text(
+                    worker_dir / "cleanup.log",
+                    f"seat: {seat}\nreason: {reason}\nskipped: Git Bash not available on Windows\n",
+                )
+            return seat, True, "skipped_no_bash"
+        argv = [bash_bin, str(script)]
         timed_out, exit_code, output, launch_err = False, None, "", ""
         try:
             proc = await asyncio.create_subprocess_exec(

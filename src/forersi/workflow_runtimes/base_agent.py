@@ -238,6 +238,7 @@ class BaseAgent:
 
     role_name: ClassVar[str]
     activity_kind: ClassVar[RoleActivityKind] = "working"
+    writable: ClassVar[bool] = True
     operator_chat_owned: ClassVar[bool] = False
     mounts_session_skills: ClassVar[bool] = True
     mounts_session_knowledge: ClassVar[bool] = True

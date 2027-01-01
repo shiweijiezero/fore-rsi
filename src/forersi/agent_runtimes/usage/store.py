@@ -125,7 +125,8 @@ ROLE_NOUNS_ZH: dict[str, str] = {
     "Knowledge": "知识",
 }
 
-MAX_CACHED_TRANSCRIPTS = 16_384
+MAX_CACHED_TRANSCRIPTS = 1_024
+MAX_CACHED_MEMBERS = 2_048
 JSONL_CACHE_LOCK = threading.Lock()
 FILE_STATE_LOCKS: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(64))
 MIRROR_TARGET_LOCKS: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(64))
@@ -176,7 +177,7 @@ class FileUsageSnapshot:
     seen_events: frozenset[tuple[str, int]] = frozenset()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TokenUsage:
     """Accumulated LLM call counts, normalized token categories, and USD cost estimate."""
 
@@ -328,7 +329,7 @@ class TokenUsage:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MemberUsage:
     """Aggregated token usage and USD cost for one `(workgroup, agent, harness)` runtime record."""
 
@@ -380,6 +381,16 @@ class MemberUsage:
 
 class MemberAccumulator:
     """Accumulate normalized model calls into an immutable `MemberUsage` snapshot."""
+
+    __slots__ = (
+        "agent",
+        "by_model",
+        "harness",
+        "model_order",
+        "role",
+        "root_prompt_traces",
+        "workgroup",
+    )
 
     def __init__(self, workgroup: str, agent: str, role: str, harness: str) -> None:
         """Initialize per-model token accumulators for `(workgroup, agent)` on `harness`."""
@@ -434,6 +445,24 @@ class MemberAccumulator:
 
 class IncrementalFileLedger:
     """Per-transcript incremental state updated strictly on newly appended JSONL lines."""
+
+    __slots__ = (
+        "by_model",
+        "calls_by_key",
+        "conversation_key",
+        "current_model",
+        "frozen_seen_events",
+        "frozen_seen_events_len",
+        "harness",
+        "line_index",
+        "model_order",
+        "prev_counts",
+        "pricing_overrides",
+        "prompt_tracker",
+        "seen_events",
+        "subagent_id_set",
+        "subagent_ids",
+    )
 
     def __init__(
         self,
@@ -614,6 +643,22 @@ class IncrementalFileLedger:
 
 class PromptTracker:
     """Track single-call prompt-token watermarks and `(idle_gap -> cache_read_ratio)` samples."""
+
+    __slots__ = (
+        "active_cache_read_tokens",
+        "active_call_id",
+        "active_prompt_tokens",
+        "active_timestamp_seconds",
+        "active_total_input_tokens",
+        "call_count",
+        "committed_compactions",
+        "committed_peak",
+        "explicit_compaction_pending",
+        "last_committed_cache_read_ratio",
+        "last_committed_timestamp_seconds",
+        "last_committed_total_input_tokens",
+        "seen_call_ids",
+    )
 
     def __init__(self) -> None:
         """Initialize an empty prompt-token compaction and empirical cache-hit state machine."""
@@ -1059,7 +1104,7 @@ def store_cached_member(key: tuple[object, ...], member: MemberUsage | None) -> 
     with JSONL_CACHE_LOCK:
         MEMBER_USAGE_CACHE[key] = member
         MEMBER_USAGE_CACHE.move_to_end(key)
-        while len(MEMBER_USAGE_CACHE) > MAX_CACHED_TRANSCRIPTS:
+        while len(MEMBER_USAGE_CACHE) > MAX_CACHED_MEMBERS:
             MEMBER_USAGE_CACHE.popitem(last=False)
 
 

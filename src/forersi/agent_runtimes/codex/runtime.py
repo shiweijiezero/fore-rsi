@@ -11,11 +11,10 @@ import re
 import sqlite3
 import subprocess
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
 
 from loguru import logger
@@ -29,6 +28,7 @@ from forersi.agent_runtimes.account_profiles import (
     inspect_profile_directory,
     materialize_session_key_home,
     probe_session_oauth_pool_login,
+    resolve_host_home,
     resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.authentication import (
@@ -79,7 +79,11 @@ from forersi.agent_runtimes.isolation import stage_merged_codex_home
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.agent_runtimes.usage.pricing import int_field
 from forersi.config import AgentConfig, ReasoningEffort
-from forersi.utils.paths import read_unique_lines, write_private_text
+from forersi.utils.paths import (
+    agent_accessible_temp_dir,
+    read_unique_lines,
+    write_private_text,
+)
 
 __all__ = [
     "CodexAgentRuntime",
@@ -238,19 +242,24 @@ class CodexAgentRuntime(AgentRuntime):
         )
 
     @classmethod
-    def default_bin_directory(cls) -> Path:
+    def default_bin_directory(
+        cls,
+        *,
+        home: Path | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> Path:
         """Return the default user installation directory for the `codex` executable."""
-        if "CODEX_INSTALL_DIR" in os.environ:
-            return Path(os.environ["CODEX_INSTALL_DIR"])
+        environ = os.environ if env is None else env
+        if install_dir := environ.get("CODEX_INSTALL_DIR", "").strip():
+            return Path(install_dir).expanduser()
+        host_home = resolve_host_home(home)
         if os.name == "nt":
-            return (
-                Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-                / "Programs"
-                / "OpenAI"
-                / "Codex"
-                / "bin"
+            local_app_data = (
+                environ.get("LOCALAPPDATA", "").strip() if (env is not None or home is None) else ""
             )
-        return Path.home() / ".local" / "bin"
+            base = Path(local_app_data) if local_app_data else (host_home / "AppData" / "Local")
+            return base / "Programs" / "OpenAI" / "Codex" / "bin"
+        return host_home / ".local" / "bin"
 
     @classmethod
     def find_executable(cls) -> Path | None:
@@ -1200,7 +1209,7 @@ class CodexAgentRuntime(AgentRuntime):
         ):
             if item != resolved_cwd:
                 add_dir_args.extend(["--add-dir", str(item)])
-        sandbox_mode = "read-only" if read_only else "danger-full-access"
+        sandbox_mode = "read-only" if read_only else "workspace-write"
         key_entry, session_dir, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
             "codex",
             cwd=cwd,
@@ -1216,8 +1225,7 @@ class CodexAgentRuntime(AgentRuntime):
             else resolve_profile_config_dir("codex", effective_profile)
         )
         resolved_codex_home = codex_home.resolve()
-        with TemporaryDirectory(prefix="forersi-codex-sub-") as tmp:
-            tmp_path = Path(tmp)
+        with agent_accessible_temp_dir(prefix="forersi-codex-sub-") as tmp_path:
             last_msg_file = tmp_path / "last_message.txt"
             env_overrides: dict[str, str | None] = dict(key_overrides)
             merged_home = stage_merged_codex_home(

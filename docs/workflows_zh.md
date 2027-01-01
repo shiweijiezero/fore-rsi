@@ -25,9 +25,9 @@ ForeRSI 的工作流就是普通的 Python 类。你可以直接在命令行运�
 | 基础设施层 | `forersi-maintain` | 在独立 Git 工作树中演进 ForeRSI 运行时、终端与文档 | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
 | 通用子工作流 | `sidecar-checker` | 在全新会话中审查基线、历史导入与候选晋级 | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
 | 通用子工作流 | `sidecar-watchdog` | 执行轻量增量熔断巡检与周期战略反思，纠偏或秒级重置偏航槽位 | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
-| 通用子工作流 | `sidecar-knowledge-live` | 在任务运行期间按结算批次整理实证卡片并异步主动拓荒盲区，写入 `<session>/knowledge/` | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
-| 通用子工作流 | `sidecar-knowledge-distill` | 从 `--reference` 历史会话提炼可迁移机制与边界，合入持久知识包 | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
-| 通用子工作流 | `sidecar-knowledge-survey` | 交叉核验外部开源仓库、完整论文与 Issue 历史，构建领域知识包 | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
+| 通用子工作流 | `sidecar-knowledge-live` | 在任务运行期间按结算批次整理实证卡片并异步主动拓荒盲区，写入 `<session>/knowledge/` | [sidecar/knowledge/live/README.md](../src/forersi/workflows/sidecar/knowledge/live/README.md) |
+| 通用子工作流 | `sidecar-knowledge-distill` | 从 `--reference` 历史会话提炼可迁移机制与边界，合入持久知识包 | [sidecar/knowledge/distill/README.md](../src/forersi/workflows/sidecar/knowledge/distill/README.md) |
+| 通用子工作流 | `sidecar-knowledge-survey` | 交叉核验外部开源仓库、完整论文与 Issue 历史，构建领域知识包 | [sidecar/knowledge/survey/README.md](../src/forersi/workflows/sidecar/knowledge/survey/README.md) |
 
 ## 工作流怎么跑起来
 
@@ -112,10 +112,14 @@ class ReviewWorkflow(BaseWorkflow):
         self, workspace_id: str
     ) -> Literal[WorkflowState.STOPPED] | None:
         author = await self.start_entry_agent(AuthorAgent, workspace_id)
-        review_group = await self.workgroups.create(
-            workspace_id=workspace_id, agents=(ReviewerAgent,)
+        review_group = self.workgroups.ensure("reviewers")
+        reviewer = await self.agent_scheduler.create_agent(
+            agent_class=ReviewerAgent,
+            workgroup=review_group,
+            workflow=self,
+            workspace_id=workspace_id,
+            is_entry_agent=False,
         )
-        reviewer = review_group.member(ReviewerAgent)
         task_text = self.config.task or "the user request"
         prompt = f"Implement {task_text} and call submit_draft."
         review_log = self.session_directory / "latest_review.md"
@@ -205,7 +209,7 @@ super().__init__(
 
 ### 上下文压缩与席位换班
 
-工作单元在干净边界结清时，调用 `await author.rotate_conversation_if_needed()`（池化席位调用 `retire_agent_onto_successor_seat`）。ForeRSI 满 512K Token 自动压缩，在未压缩和第 1 次压缩后保留热对话窗口以命中 KV 缓存，绝不因 TTL 过期中途切窗。
+工作单元在干净边界结清时，通过 `forersi.workflow_runtimes.handoffs.briefing` 中的 `check_boundary_rotation_due(agent)` 检查是否达到换班水位，达到后调用 `await retire_agent_onto_successor_seat(agent, reason=reason)` 切到继任席位。ForeRSI 满 512K Token 自动压缩，在未压缩和第 1 次压缩后保留热对话窗口以命中 KV 缓存，绝不因 TTL 过期中途切窗。
 
 只有满 2 次自动压缩且上下文回涨达到 55% 水位时，席位才会带着无损原始档案切换到 `-2`、`-3` 继任席位。席位换班与候选方案未采纳完全解耦，活跃节点、工作树与在途实验始终绑定逻辑席位名。
 
@@ -218,10 +222,10 @@ super().__init__(
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 
-如果任务符合多路并行探索、实验评测与审查晋级的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池，只需少量代码叠加领域提示词、知识包与提交校验：
+如果任务符合多路并行探索、实验评测与审查晋级的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池，用少量代码叠加领域提示词、知识包与提交校验：
 
 - 6 步非线性 `Explorer` 状态图：覆盖 `STUDY`、`REFLECT`、`SELECT_DIRECTION`、`WORK`、`AWAIT_EXPERIMENT` 与 `BLIND_CHECK`，支持从 `STUDY`、`SELECT_DIRECTION` 或 `WORK` 进入 `BLIND_CHECK` 结算。各分支可从任意已结算父节点（`#0`、前沿成熟节点、历史节点、多父合流或空仓起点）准备独立工作区，退役导出 `workspace.patch` 后自动回收大体积目录。
-- 双源一手调研与错卡即时修订：结合 `SharedCache` 外部源码论文与已挂载 `knowledge/` 的九小节正文卡片和 `<category>/<slug>/` 探针。全角色将卡片、技能、论文、第三方库与前序结论都视为可证伪假设；一旦结算节点证伪已引用卡片，`sidecar-knowledge-live` 立即异步唤醒原地修订或删除。
+- 双源一手调研与错卡即时修订：结合会话隔离的 `runtime/research/{repos,literature}`（以及可选离线预置的 `SharedCache`）外部源码论文与已挂载 `knowledge/` 的九小节正文卡片和 `<category>/<slug>/` 探针。全角色将卡片、技能、论文、第三方库与前序结论都视为可证伪假设；一旦结算节点证伪已引用卡片，`sidecar-knowledge-live` 立即异步唤醒原地修订或删除。
 - 第一性建模与干净重构并重：平等支持直面问题结构与错例的原创建模、从干净父节点或 `#0` 做大减法重建、跨分支合流互补收益与无锁 `STUDY` 调研。`WORK` 中低成本验证关键假设、通过 `submit_experiment` 提交待测问题、通读原始日志与 `artifacts/`，最终经独立 `Checker` 写下官方结论。
 - 单一 SQLite 谱系投影：`ExplorationPool` 基于 `lineage.sqlite3` 生成 8 KB 以内的 `record.md`，并将全树因果总览表投影到 `explorations/exploration_map.md`。
 
