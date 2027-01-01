@@ -3590,6 +3590,7 @@ class BaseAgent:
         preserve_heritage: bool = True,
         clear_pending_briefing: bool | None = None,
         rebind_entry_pane: bool = True,
+        before_rebind: Callable[[], Awaitable[None]] | None = None,
     ) -> bool:
         """Archive and reset this member's native conversation."""
         self.pending_tool_refresh = False
@@ -3601,14 +3602,19 @@ class BaseAgent:
             return False
         await self.cancel_active_ephemeral_subagents()
         pre_reset_files = self.agent_runtime.conversation_files()
-        reset = await self.agent_runtime.reset_conversation(rebind_entry_pane=rebind_entry_pane)
-        if (
-            (reset or pre_reset_files)
-            and preserve_heritage
-            and self.pending_kick is None
-            and self.role_name != "Checker"
-            and not self.base_workflow.storage_abandoned
-        ):
+        heritage_persisted = False
+
+        async def _persist_heritage_once() -> None:
+            nonlocal heritage_persisted
+            if (
+                heritage_persisted
+                or not preserve_heritage
+                or self.pending_kick is not None
+                or self.role_name == "Checker"
+                or self.base_workflow.storage_abandoned
+            ):
+                return
+            heritage_persisted = True
             try:
                 await asyncio.to_thread(
                     persist_rotation_seat_heritage,
@@ -3621,6 +3627,20 @@ class BaseAgent:
                     self.get_full_name(),
                     exc,
                 )
+
+        async def _atomic_before_rebind() -> None:
+            await _persist_heritage_once()
+            if before_rebind is not None:
+                await before_rebind()
+
+        reset = await self.agent_runtime.reset_conversation(
+            rebind_entry_pane=rebind_entry_pane,
+            before_rebind=(
+                _atomic_before_rebind if (before_rebind is not None or preserve_heritage) else None
+            ),
+        )
+        if reset or pre_reset_files:
+            await _persist_heritage_once()
         self.collect_undelivered_messages()
         should_clear_briefing = (
             (not preserve_heritage) if clear_pending_briefing is None else clear_pending_briefing

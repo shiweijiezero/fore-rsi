@@ -190,6 +190,23 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                     "agent_team": resolved_submission.agent_team.model_copy(update={"roles": roles})
                 }
             )
+        elif prior_roles:
+            preserved_companions = {
+                role_name: [alloc.model_copy() for alloc in prior_allocs]
+                for role_name, prior_allocs in prior_roles.items()
+                if role_name in workflow.companion_role_names
+                and role_name not in roles
+                and prior_allocs
+            }
+            if preserved_companions:
+                roles = {**roles, **preserved_companions}
+                resolved_submission = resolved_submission.model_copy(
+                    update={
+                        "agent_team": resolved_submission.agent_team.model_copy(
+                            update={"roles": roles}
+                        )
+                    }
+                )
         effective_roles = workflow.effective_team_roles(roles)
         for req_role in workflow.required_team_role_names:
             if not any(a.quota != 0 for a in effective_roles.get(req_role, ())):

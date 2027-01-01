@@ -420,7 +420,6 @@ class LeadCheckerPoolWorkflow[
                 self._last_closeout_verdict = None
                 self.closeout_verdict_event.clear()
                 return verdict
-            already_in_flight = bool(getattr(self.coordinator, "verify_closeout_in_flight", False))
             already_queued = bool(
                 await asyncio.to_thread(
                     peek_coordinator_events,
@@ -428,6 +427,18 @@ class LeadCheckerPoolWorkflow[
                     kind="closeout_request",
                 )
             )
+            # Re-check in-memory closeout state after the `to_thread` yield to eliminate TOCTOU races
+            # when `run_resident_coordinator_loop` settled or started `VERIFY_CLOSEOUT` concurrently.
+            if self.closeout_verdict_event.is_set() and self._last_closeout_verdict is not None:
+                verdict = self._last_closeout_verdict
+                self._last_closeout_verdict = None
+                self.closeout_verdict_event.clear()
+                return verdict
+            if not self.checkpoint.pending_closeout_due:
+                if self.task.recorded_stop is not None:
+                    return True, self.task.recorded_stop.reason
+                return False, "Pending closeout request was already settled."
+            already_in_flight = bool(getattr(self.coordinator, "verify_closeout_in_flight", False))
             self.publish_agent_states()
             if not already_in_flight and not already_queued:
                 self.emit_coordinator_event(
@@ -2617,6 +2628,7 @@ class LeadCheckerPoolWorkflow[
         """Apply externally persisted `TaskRevision` updates (such as live UI budget/model edits)."""
         prior_revision = self._prior_applied_task_revision(revision)
         await self.notify_task_revision_updated(revision, previous=prior_revision)
+        await self.sync_external_auto_resume_preference()
         self.request_report_refresh()
 
     async def retire_active_candidates(self, reason: str) -> None:

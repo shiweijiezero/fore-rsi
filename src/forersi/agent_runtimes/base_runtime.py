@@ -1082,7 +1082,12 @@ class AgentRuntime(ABC):
         """
         return None
 
-    async def reset_conversation(self, *, rebind_entry_pane: bool = True) -> bool:
+    async def reset_conversation(
+        self,
+        *,
+        rebind_entry_pane: bool = True,
+        before_rebind: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
         """Archive the active native conversation so the next turn starts from clean zero context.
 
         Rotation flow:
@@ -1091,7 +1096,8 @@ class AgentRuntime(ABC):
                 |     --> `try_reset_conversation_in_place()` (zero process restart)
                 +-- otherwise
                       --> `prepare_for_conversation_reset()` --> `archive_active_conversation()`
-                      --> suspend non-dormant pane --> rebind live entry pane (when `rebind_entry_pane`) without stealing focus
+                      --> suspend non-dormant pane --> optional `before_rebind()`
+                      --> rebind live entry pane atomically inside `self.lifecycle` without stealing focus
         """
         async with self.lifecycle:
             was_live_entry = (
@@ -1121,7 +1127,15 @@ class AgentRuntime(ABC):
                 archived = await self.archive_active_conversation()
                 if self.workspace_id is not None and (archived or not self.dormant):
                     await self.suspend_to_dormant_pane()
-            if rebind_entry_pane and was_live_entry and archived:
+            if archived and before_rebind is not None:
+                await before_rebind()
+            if (
+                rebind_entry_pane
+                and was_live_entry
+                and archived
+                and not self.closed
+                and not self.has_live_pane_process()
+            ):
                 await self.rebind_live_entry_pane(focus=False)
             return archived
 

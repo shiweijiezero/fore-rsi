@@ -695,14 +695,18 @@ async def run_resident_coordinator_loop(
             break
         activate_wait = asyncio.create_task(workflow.active_event.wait())
         stop_wait = asyncio.create_task(workflow.stop_requested.wait())
-        done, pending = await asyncio.wait(
-            {activate_wait, stop_wait},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for task in pending:
-            task.cancel()
-        with suppress(asyncio.CancelledError):
-            await asyncio.gather(*pending, return_exceptions=True)
+        done: set[asyncio.Task[Any]] = set()
+        try:
+            done, _ = await asyncio.wait(
+                {activate_wait, stop_wait},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (activate_wait, stop_wait):
+                if not task.done():
+                    task.cancel()
+            with suppress(asyncio.CancelledError):
+                await asyncio.gather(activate_wait, stop_wait, return_exceptions=True)
         if stop_wait in done:
             return
 
@@ -1003,15 +1007,20 @@ async def run_resident_coordinator_loop(
         bus_task = asyncio.create_task(coord_ch_event.wait())
         stop_task = asyncio.create_task(workflow.stop_requested.wait())
         task_stop_task = asyncio.create_task(workflow.task.wait_for_stop())
-        _, pending = await asyncio.wait(
-            {wake_task, bus_task, stop_task, task_stop_task},
-            timeout=_EVENT_POLL_INTERVAL_SECONDS,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for pending_task in pending:
-            pending_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            await asyncio.wait(
+                {wake_task, bus_task, stop_task, task_stop_task},
+                timeout=_EVENT_POLL_INTERVAL_SECONDS,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for waiter in (wake_task, bus_task, stop_task, task_stop_task):
+                if not waiter.done():
+                    waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await asyncio.gather(
+                    wake_task, bus_task, stop_task, task_stop_task, return_exceptions=True
+                )
 
 
 def _preserve_degraded_escalation(

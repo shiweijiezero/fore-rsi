@@ -595,8 +595,9 @@ class BaseCoordinatorAgent(BaseAgent):
 
         Rotation flow (all under `foreground_turn_lock`):
             re-verify `is_operator_turn_busy()` --> flush turn usage & build handoff note
-                --> `reset_conversation(allow_operator_chat_reset=True, rebind_entry_pane=False)`
-                --> `write_pending_turn1_briefing` BEFORE `rebind_live_entry_pane(focus=False)`
+                --> `reset_conversation(allow_operator_chat_reset=True, before_rebind=...)`
+                    (holds `agent_runtime.lifecycle` atomically across suspend, heritage/briefing
+                    persistence, and entry-pane rebind)
                 --> `execute_locked_submission("coordinator_handoff")` with quota recovery & backoff
         """
         if (
@@ -616,33 +617,28 @@ class BaseCoordinatorAgent(BaseAgent):
                     if was_explicit_request:
                         self.operator_rotation_requested = True
                     return False
-                was_live_entry = (
-                    bool(self.agent_runtime.workspace_id)
-                    and self.agent_runtime.is_entry_pane
-                    and self.agent_runtime.has_live_pane_process()
-                    and not self.agent_runtime.closed
-                )
                 with suppress(OSError, ValueError, sqlite3.Error):
                     await asyncio.to_thread(self.workflow.record_member_turn_usage, self)
                 handoff_note = await asyncio.to_thread(self.build_coordinator_handoff_note)
+
+                async def _write_handoff_briefing() -> None:
+                    await asyncio.to_thread(
+                        write_pending_turn1_briefing,
+                        self.workflow.workflow_runtime_directory,
+                        self.get_full_name(),
+                        kind="boundary",
+                        reason="operator_confirmed_coordinator_rotation",
+                        note=handoff_note,
+                        role=self.role_name,
+                        planned=True,
+                    )
                 reset_ok = await self.reset_conversation(
                     allow_operator_chat_reset=True,
-                    rebind_entry_pane=False,
+                    before_rebind=_write_handoff_briefing,
                 )
                 if not reset_ok:
                     return False
-                await asyncio.to_thread(
-                    write_pending_turn1_briefing,
-                    self.workflow.workflow_runtime_directory,
-                    self.get_full_name(),
-                    kind="boundary",
-                    reason="operator_confirmed_coordinator_rotation",
-                    note=handoff_note,
-                    role=self.role_name,
-                    planned=True,
-                )
-                if was_live_entry:
-                    await self.agent_runtime.rebind_live_entry_pane(focus=False)
+
 
                 handoff_prompt = (
                     "Your Coordinator conversation was refreshed. Follow your Turn-1 handoff "
@@ -805,7 +801,7 @@ class BaseCoordinatorAgent(BaseAgent):
     async def try_recover_coordinator_quota(self, error: BaseException) -> bool:
         """Report Coordinator quota exhaustion and reconnect onto a rotated backup account when available."""
         quota_errors = extract_quota_errors(error)
-        if not quota_errors or self.workflow.shutting_down:
+        if not quota_errors or self.workflow.shutting_down or self.agent_runtime.closed:
             return False
         scheduler = self.workflow.agent_scheduler
         agent_config = self.agent_runtime.agent_config
@@ -1048,6 +1044,9 @@ def _build_startup_environment_snapshot(workflow: TaskPoolWorkflow) -> str:
         if workflow.config.entry_effort is not None
         else (workflow.default_agent_config.effort if workflow.config.entry_model is None else None)
     )
+    show_cli_budgets = workflow.task.current_task is None or bool(
+        getattr(workflow, "subworkflow_reparse_task", False)
+    )
     return "\n".join(
         _build_startup_environment_lines(
             session_directory=workflow.session_directory,
@@ -1056,8 +1055,8 @@ def _build_startup_environment_snapshot(workflow: TaskPoolWorkflow) -> str:
             default_model=effective_entry_model,
             default_effort=effective_entry_effort,
             entry_model=workflow.config.entry_model,
-            cli_cost_budget=workflow.cli_cost_budget,
-            cli_time_budget=workflow.cli_time_budget,
+            cli_cost_budget=workflow.cli_cost_budget if show_cli_budgets else None,
+            cli_time_budget=workflow.cli_time_budget if show_cli_budgets else None,
             default_role_skeleton_summary=_format_default_role_skeleton_summary(workflow),
         )
     )
