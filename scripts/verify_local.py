@@ -602,7 +602,13 @@ def check_repo_skills(resolved_root: Path) -> list[str]:
                     continue
                 if not in_code_fence:
                     for match in _MARKDOWN_LINK_RE.finditer(line):
-                        raw_target = match.group(1).strip().strip("<>")
+                        raw_target = match.group(1).strip()
+                        if raw_target.startswith("<") and ">" in raw_target:
+                            raw_target = raw_target[1 : raw_target.index(">")].strip()
+                        else:
+                            raw_target = re.split(r"""\s+(?=["'(])""", raw_target, maxsplit=1)[
+                                0
+                            ].strip()
                         if not raw_target or raw_target.startswith(
                             ("http://", "https://", "mailto:", "#", "file://")
                         ):
@@ -621,32 +627,32 @@ def check_repo_skills(resolved_root: Path) -> list[str]:
                                 f"`{rel_skill}:{lineno}` references missing or out-of-repo relative link `{link_path}`."
                             )
 
-                for asset_match in _SKILL_ASSET_REF_RE.finditer(line):
-                    asset_rel = asset_match.group(1).rstrip(".,:;)")
-                    if (
-                        asset_rel.endswith("/")
-                        or "..." in asset_rel
-                        or any(ch in asset_rel for ch in ("*", "<", ">", "{", "}", "$"))
-                        or asset_rel in checked_assets
-                    ):
-                        continue
-                    checked_assets.add(asset_rel)
-                    skill_local = (skill_file.parent / asset_rel).resolve()
-                    exists_local = skill_local.is_relative_to(skill_file.parent.resolve()) and (
-                        skill_local.exists()
-                    )
-                    if require_skill_local_assets:
-                        if not exists_local:
-                            violations.append(
-                                f"`{rel_skill}:{lineno}` references missing bundled skill path `{asset_rel}`."
-                            )
-                    else:
-                        repo_local = (root / asset_rel).resolve()
-                        exists_repo = repo_local.is_relative_to(root) and repo_local.exists()
-                        if not exists_local and not exists_repo:
-                            violations.append(
-                                f"`{rel_skill}:{lineno}` references missing relative path `{asset_rel}`."
-                            )
+                    for asset_match in _SKILL_ASSET_REF_RE.finditer(line):
+                        asset_rel = asset_match.group(1).rstrip(".,:;)")
+                        if (
+                            asset_rel.endswith("/")
+                            or "..." in asset_rel
+                            or any(ch in asset_rel for ch in ("*", "<", ">", "{", "}", "$"))
+                            or asset_rel in checked_assets
+                        ):
+                            continue
+                        checked_assets.add(asset_rel)
+                        skill_local = (skill_file.parent / asset_rel).resolve()
+                        exists_local = skill_local.is_relative_to(skill_file.parent.resolve()) and (
+                            skill_local.exists()
+                        )
+                        if require_skill_local_assets:
+                            if not exists_local:
+                                violations.append(
+                                    f"`{rel_skill}:{lineno}` references missing bundled skill path `{asset_rel}`."
+                                )
+                        else:
+                            repo_local = (root / asset_rel).resolve()
+                            exists_repo = repo_local.is_relative_to(root) and repo_local.exists()
+                            if not exists_local and not exists_repo:
+                                violations.append(
+                                    f"`{rel_skill}:{lineno}` references missing relative path `{asset_rel}`."
+                                )
     return violations
 
 

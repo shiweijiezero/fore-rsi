@@ -635,8 +635,9 @@ class BaseWorkflow(ABC):
         """Resolve `cls.skills` + `config.skills` and materialize `<session>/runtime/skills/`.
 
         On resume (when frozen snapshots already exist under `<session>/runtime/skills/`), reuses
-        the frozen snapshots in place without overwriting them from host files and only additively
-        snapshots newly requested items.
+        frozen snapshots for workflow-declared `cls.skills` and already-snapshotted or relocated
+        CLI skills, while allowing `resume --skill` to append distinct live skill sources (even
+        when sharing a basename/name with an existing snapshot).
         """
         existing_snapshots = load_snapshotted_session_skills(self.session_directory)
         has_existing = bool(existing_snapshots)
@@ -644,17 +645,30 @@ class BaseWorkflow(ABC):
             *(snap.slug.lower() for snap in existing_snapshots),
             *(snap.name.lower() for snap in existing_snapshots),
         }
-        existing_sources = {
-            str(Path(snap.source_directory).expanduser().resolve())
-            for snap in existing_snapshots
-            if snap.source_directory
-        }
+        existing_sources: set[str] = set()
+        frozen_missing_source_names: set[str] = set()
+        for snap in existing_snapshots:
+            existing_sources.add(str(snap.directory.expanduser().resolve()))
+            if snap.source_directory:
+                src_path = Path(snap.source_directory).expanduser()
+                existing_sources.add(str(src_path.resolve()))
+                if not src_path.exists():
+                    frozen_missing_source_names.add(snap.slug.lower())
+                    frozen_missing_source_names.add(snap.name.lower())
 
-        def _is_already_snapshotted(item: ResolvedSkill) -> bool:
+        def _is_declared_already_snapshotted(item: ResolvedSkill) -> bool:
             return (
                 item.slug.lower() in existing_names
                 or item.name.lower() in existing_names
                 or str(item.source_directory.resolve()) in existing_sources
+            )
+
+        def _is_cli_already_snapshotted(item: ResolvedSkill) -> bool:
+            if str(item.source_directory.resolve()) in existing_sources:
+                return True
+            return (
+                item.slug.lower() in frozen_missing_source_names
+                or item.name.lower() in frozen_missing_source_names
             )
 
         resolved_list: list[ResolvedSkill] = []
@@ -669,7 +683,7 @@ class BaseWorkflow(ABC):
                     raise
                 declared_resolved = ()
             for item in declared_resolved:
-                if not has_existing or not _is_already_snapshotted(item):
+                if not has_existing or not _is_declared_already_snapshotted(item):
                     resolved_list.append(item)
         if self.config.skills:
             try:
@@ -682,7 +696,7 @@ class BaseWorkflow(ABC):
                     raise
                 cli_resolved = ()
             for item in cli_resolved:
-                if not has_existing or not _is_already_snapshotted(item):
+                if not has_existing or not _is_cli_already_snapshotted(item):
                     resolved_list.append(item)
         if resolved_list:
             self.session_skills = snapshot_session_skills(
@@ -696,6 +710,41 @@ class BaseWorkflow(ABC):
             self.session_skills = ()
         self._sync_scheduler_available_skills()
 
+    def _snapshot_extra_session_skills_on_disk(
+        self,
+        extra_specs: Sequence[str | Path],
+        *,
+        working_directory: Path | None = None,
+    ) -> tuple[SnapshottedSkill, ...]:
+        """Resolve and snapshot `extra_specs` on disk (pure I/O; safe to run via `asyncio.to_thread`)."""
+        resolved_extra = resolve_skill_specs(
+            extra_specs,
+            working_directory=working_directory or self.working_directory,
+        )
+        snapped = snapshot_session_skills(
+            self.session_directory,
+            resolved_extra,
+            additive=True,
+        )
+        if not self.storage_abandoned:
+            from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+            WorkflowRunner.update_session_record_fields(
+                self.session_directory,
+                {"skills": [skill.slug for skill in snapped]},
+            )
+        return snapped
+
+    def _commit_refreshed_session_skills(
+        self,
+        snapped: tuple[SnapshottedSkill, ...],
+    ) -> tuple[SnapshottedSkill, ...]:
+        """Commit snapshotted skills to workflow, scheduler, and live members on the event-loop thread."""
+        self.session_skills = snapped
+        self._sync_scheduler_available_skills()
+        self._sync_live_member_skills()
+        return self.session_skills
+
     def refresh_session_skills(
         self,
         extra_specs: Sequence[str | Path] = (),
@@ -704,25 +753,28 @@ class BaseWorkflow(ABC):
     ) -> tuple[SnapshottedSkill, ...]:
         """Additively snapshot `extra_specs` into `<session>/runtime/skills/` and sync live members."""
         if extra_specs:
-            resolved_extra = resolve_skill_specs(
+            snapped = self._snapshot_extra_session_skills_on_disk(
                 extra_specs,
-                working_directory=working_directory or self.working_directory,
+                working_directory=working_directory,
             )
-            self.session_skills = snapshot_session_skills(
-                self.session_directory,
-                resolved_extra,
-                additive=True,
-            )
-            self._sync_scheduler_available_skills()
-            self._sync_live_member_skills()
-            if not self.storage_abandoned:
-                from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-
-                WorkflowRunner.update_session_record_fields(
-                    self.session_directory,
-                    {"skills": [skill.slug for skill in self.session_skills]},
-                )
+            return self._commit_refreshed_session_skills(snapped)
         return self.session_skills
+
+    async def refresh_session_skills_async(
+        self,
+        extra_specs: Sequence[str | Path] = (),
+        *,
+        working_directory: Path | None = None,
+    ) -> tuple[SnapshottedSkill, ...]:
+        """Snapshot `extra_specs` off-loop and commit scheduler/member state on the event-loop thread."""
+        if not extra_specs:
+            return self.session_skills
+        snapped = await asyncio.to_thread(
+            self._snapshot_extra_session_skills_on_disk,
+            extra_specs,
+            working_directory=working_directory,
+        )
+        return self._commit_refreshed_session_skills(snapped)
 
     def _sync_live_member_skills(self) -> None:
         """Update live non-terminal members' `skill_directories` and prompt/config state after refresh."""

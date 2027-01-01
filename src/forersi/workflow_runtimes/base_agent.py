@@ -465,6 +465,8 @@ class BaseAgent:
 
     def mounted_skills(self) -> tuple["SnapshottedSkill", ...]:
         """Return session skills mounted onto this member (empty when `mounts_session_skills` is `False`)."""
+        from forersi.workflow_runtimes.knowledge.skills import match_snapshotted_skills
+
         if not self.mounts_session_skills:
             return ()
         all_skills = self.base_workflow.session_skills
@@ -475,25 +477,7 @@ class BaseAgent:
             if hasattr(self, "agent_runtime")
             else self._allocated_skill_names
         )
-        if not requested:
-            return all_skills
-        by_slug = {skill.slug.lower(): skill for skill in all_skills}
-        by_name: dict[str, list[SnapshottedSkill]] = {}
-        for skill in all_skills:
-            if skill.name:
-                by_name.setdefault(skill.name.lower(), []).append(skill)
-        matched_slugs: set[str] = set()
-        for raw_token in requested:
-            token = raw_token.strip().lower()
-            if not token:
-                continue
-            if token in by_slug:
-                matched_slugs.add(by_slug[token].slug)
-                continue
-            name_matches = by_name.get(token, ())
-            if len(name_matches) == 1:
-                matched_slugs.add(name_matches[0].slug)
-        return tuple(skill for skill in all_skills if skill.slug in matched_slugs)
+        return match_snapshotted_skills(all_skills, requested)
 
     def mounted_skill_directories(self) -> tuple[Path, ...]:
         """Return physical `<session>/runtime/skills/skills/<slug>` directories mounted onto this member."""

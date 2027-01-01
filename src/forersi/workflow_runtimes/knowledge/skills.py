@@ -73,6 +73,7 @@ __all__ = [
     "discover_available_skills",
     "ensure_claude_skill_plugin_dir",
     "load_snapshotted_session_skills",
+    "match_snapshotted_skills",
     "parse_skill_frontmatter",
     "resolve_skill_specs",
     "session_skills_root",
@@ -239,32 +240,47 @@ def resolve_skill_specs(
 def discover_available_skills(
     working_directory: Path | None = None,
 ) -> tuple[ResolvedSkill, ...]:
-    """Discover all valid leaf skills across `local/skills/`, `skills/`, user config, and packaged roots."""
+    """Discover all valid leaf skills across `local/skills/`, `skills/`, user config, and packaged roots.
+
+    Higher-precedence tiers shadow identical names from lower tiers, while distinct categories
+    within the same tier (e.g. `cat-a/helper` and `cat-b/helper`) are both preserved and assigned
+    disambiguated slugs.
+    """
     base_wd = (working_directory or Path.cwd()).expanduser().resolve()
     roots = candidate_skill_roots(base_wd)
     raw_matches: list[tuple[Path, str, str, str, str]] = []
     seen_dirs: set[Path] = set()
+    shadowed_names: set[str] = set()
     seen_rel_keys: set[str] = set()
 
-    for tier, root_dir in roots:
-        resolved_root = root_dir.resolve()
-        for leaf_dir in _collect_leaf_skill_dirs(root_dir):
-            resolved_dir = leaf_dir.resolve()
-            if resolved_dir in seen_dirs:
-                continue
-            try:
-                _validate_leaf_skill_directory(resolved_dir)
-            except (OSError, ValueError):
-                continue
-            skill_file = resolved_dir / SKILL_FILENAME
-            name, description = parse_skill_frontmatter(skill_file)
-            rel_path = resolved_dir.relative_to(resolved_root).as_posix()
-            rel_key = rel_path.lower()
-            seen_dirs.add(resolved_dir)
-            if rel_key in seen_rel_keys:
-                continue
-            seen_rel_keys.add(rel_key)
-            raw_matches.append((resolved_dir, tier, name, description, rel_path))
+    for tier in ("local", "project", "user", "builtin"):
+        tier_roots = [root_dir for root_tier, root_dir in roots if root_tier == tier]
+        if not tier_roots:
+            continue
+        tier_names: set[str] = set()
+        for root_dir in tier_roots:
+            resolved_root = root_dir.resolve()
+            for leaf_dir in _collect_leaf_skill_dirs(root_dir):
+                resolved_dir = leaf_dir.resolve()
+                if resolved_dir in seen_dirs:
+                    continue
+                try:
+                    _validate_leaf_skill_directory(resolved_dir)
+                except (OSError, ValueError):
+                    continue
+                skill_file = resolved_dir / SKILL_FILENAME
+                name, description = parse_skill_frontmatter(skill_file)
+                rel_path = resolved_dir.relative_to(resolved_root).as_posix()
+                rel_key = rel_path.lower()
+                norm_name = _sanitize_skill_slug(name or resolved_dir.name).lower()
+                seen_dirs.add(resolved_dir)
+                if rel_key in seen_rel_keys or (norm_name and norm_name in shadowed_names):
+                    continue
+                seen_rel_keys.add(rel_key)
+                if norm_name:
+                    tier_names.add(norm_name)
+                raw_matches.append((resolved_dir, tier, name, description, rel_path))
+        shadowed_names.update(tier_names)
 
     if not raw_matches:
         return ()
@@ -298,6 +314,35 @@ def discover_available_skills(
             )
         )
     return tuple(results)
+
+
+def match_snapshotted_skills(
+    all_skills: Sequence[SnapshottedSkill],
+    requested: Sequence[str],
+) -> tuple[SnapshottedSkill, ...]:
+    """Select mounted skills from `all_skills` matching `requested` (case-insensitive slug first, unique name fallback)."""
+    if not all_skills:
+        return ()
+    cleaned_tokens = [item.strip() for item in requested if item and item.strip()]
+    if not cleaned_tokens:
+        return tuple(all_skills)
+
+    by_slug_low: dict[str, SnapshottedSkill] = {skill.slug.lower(): skill for skill in all_skills}
+    by_name_low: dict[str, list[SnapshottedSkill]] = {}
+    for skill in all_skills:
+        by_name_low.setdefault(skill.name.lower(), []).append(skill)
+
+    matched_slugs: set[str] = set()
+    for token in cleaned_tokens:
+        token_low = token.lower()
+        if (slug_hit := by_slug_low.get(token_low)) is not None:
+            matched_slugs.add(slug_hit.slug)
+            continue
+        name_hits = by_name_low.get(token_low, [])
+        if len(name_hits) == 1:
+            matched_slugs.add(name_hits[0].slug)
+
+    return tuple(skill for skill in all_skills if skill.slug in matched_slugs)
 
 
 def load_snapshotted_session_skills(session_directory: Path) -> tuple[SnapshottedSkill, ...]:
@@ -383,25 +428,53 @@ def snapshot_session_skills(
     skills_container = root / "skills"
     skills_container.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
 
+    existing_slugs: frozenset[str] = frozenset(item.slug for item in existing)
     merged_by_slug: dict[str, SnapshottedSkill] = {}
     slug_by_source: dict[str, str] = {}
     existing_slugs: set[str] = set()
     existing_slug_by_name: dict[str, str] = {}
     stale_duplicate_dirs: list[Path] = []
+    affected_existing_slugs: set[str] = set()
     for item in existing:
         norm_existing_name = _sanitize_skill_slug(item.name or item.slug).lower()
         canonical_slug = existing_slug_by_name.get(norm_existing_name)
         if canonical_slug is not None and canonical_slug != item.slug:
             base_prefix = f"{canonical_slug}-"
             if item.slug.startswith(base_prefix) and item.slug[len(base_prefix) :].isdecimal():
-                stale_duplicate_dirs.append(item.directory)
-                continue
+                canonical_item = merged_by_slug[canonical_slug]
+                item_src_raw = item.source_directory.strip()
+                canon_src_raw = canonical_item.source_directory.strip()
+                item_src_path = Path(item_src_raw).expanduser() if item_src_raw else None
+                canon_src_path = Path(canon_src_raw).expanduser() if canon_src_raw else None
+                item_src_exists = bool(item_src_path is not None and item_src_path.exists())
+                canon_src_exists = bool(canon_src_path is not None and canon_src_path.exists())
+                same_source = bool(
+                    item_src_raw == canon_src_raw
+                    or (
+                        item_src_exists
+                        and canon_src_exists
+                        and item_src_path is not None
+                        and canon_src_path is not None
+                        and item_src_path.resolve() == canon_src_path.resolve()
+                    )
+                    or (
+                        item_src_exists
+                        and item_src_path is not None
+                        and item_src_path.resolve() == canonical_item.directory.resolve()
+                    )
+                )
+                invalid_duplicate_source = bool(
+                    not item_src_raw or (not item_src_exists and canon_src_exists)
+                )
+                if same_source or invalid_duplicate_source:
+                    stale_duplicate_dirs.append(item.directory)
+                    affected_existing_slugs.add(item.slug)
+                    continue
         merged_by_slug[item.slug] = item
         existing_slugs.add(item.slug)
         slug_by_source[item.source_directory] = item.slug
         if norm_existing_name:
             existing_slug_by_name.setdefault(norm_existing_name, item.slug)
-    mutated_disk = bool(stale_duplicate_dirs)
     for stale_dir in stale_duplicate_dirs:
         if stale_dir.exists() and not stale_dir.is_symlink():
             remove_directory_tree(stale_dir, ignore_errors=True)
@@ -465,7 +538,8 @@ def snapshot_session_skills(
             continue
         if skill.source_directory.resolve() != target_dir:
             _copy_skill_directory(skill.source_directory, target_dir)
-            mutated_disk = True
+            if target_slug in existing_slugs:
+                affected_existing_slugs.add(target_slug)
 
         skill_file = target_dir / SKILL_FILENAME
         name, description = parse_skill_frontmatter(skill_file)
@@ -480,20 +554,28 @@ def snapshot_session_skills(
         merged_by_slug[target_slug] = snapshotted
         slug_by_source[source_str] = target_slug
 
+    shards_dir = root / "shards"
     if not additive:
         active_slugs = set(merged_by_slug)
         with suppress(OSError):
             for entry in skills_container.iterdir():
                 if entry.name not in active_slugs:
-                    mutated_disk = True
                     if entry.is_dir() and not entry.is_symlink():
                         remove_directory_tree(entry, ignore_errors=True)
                     else:
                         entry.unlink(missing_ok=True)
-    if mutated_disk or not additive:
-        shards_dir = root / "shards"
         if shards_dir.exists():
             remove_directory_tree(shards_dir, ignore_errors=True)
+    elif affected_existing_slugs and shards_dir.is_dir():
+        with suppress(OSError):
+            for shard_entry in list(shards_dir.iterdir()):
+                if not shard_entry.is_dir() or shard_entry.is_symlink():
+                    continue
+                shard_skills_dir = shard_entry / "skills"
+                if shard_skills_dir.is_dir() and any(
+                    (shard_skills_dir / slug).exists() for slug in affected_existing_slugs
+                ):
+                    remove_directory_tree(shard_entry, ignore_errors=True)
 
     final_skills = tuple(merged_by_slug.values())
     _write_claude_plugin_manifest(root, plugin_name="forersi-session-skills")
@@ -1006,7 +1088,7 @@ def _strip_yaml_scalar_value(raw_value: str) -> str:
 
 
 def _parse_simple_yaml_mapping(lines: Sequence[str]) -> dict[str, str]:
-    """Parse flat `key: value` (including folded/block scalars, BOM, and inline `#` comments)."""
+    """Parse flat `key: value` (including folded/block/plain multiline scalars, BOM, and inline `#` comments)."""
     result: dict[str, str] = {}
     idx = 0
     while idx < len(lines):
@@ -1030,8 +1112,20 @@ def _parse_simple_yaml_mapping(lines: Sequence[str]) -> dict[str, str]:
                 idx += 1
             result[clean_key] = " ".join(part for part in block_lines if part)
             continue
-        result[clean_key] = _strip_yaml_scalar_value(raw_val)
+        first_val = _strip_yaml_scalar_value(raw_val)
+        parts: list[str] = [first_val] if first_val else []
         idx += 1
+        while idx < len(lines):
+            cont = lines[idx].lstrip("\ufeff")
+            cont_stripped = cont.strip()
+            if cont_stripped and not cont[:1].isspace():
+                break
+            if cont_stripped and not cont_stripped.startswith("#"):
+                cleaned_cont = _strip_yaml_scalar_value(cont_stripped)
+                if cleaned_cont:
+                    parts.append(cleaned_cont)
+            idx += 1
+        result[clean_key] = " ".join(parts)
     return result
 
 

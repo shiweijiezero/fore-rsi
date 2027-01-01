@@ -1023,13 +1023,17 @@ def normalize_and_validate_team_allocations(
     return normalized_roles
 
 
-def _resolve_and_normalize_role_skills(
+async def _resolve_and_normalize_role_skills(
     workflow: TaskPoolWorkflow,
     effective_roles: Mapping[str, list[AgentAllocation]],
     declared_roles: Mapping[str, list[AgentAllocation]],
 ) -> tuple[dict[str, list[AgentAllocation]], dict[str, list[AgentAllocation]]]:
-    """Resolve, snapshot, and rewrite `AgentAllocation.skills` into canonical snapshotted leaf slugs."""
-    from forersi.workflow_runtimes.knowledge.skills import ResolvedSkill, resolve_skill_specs
+    """Resolve, snapshot off-loop, and rewrite `AgentAllocation.skills` into canonical snapshotted leaf slugs."""
+    from forersi.workflow_runtimes.knowledge.skills import (
+        ResolvedSkill,
+        SnapshottedSkill,
+        resolve_skill_specs,
+    )
 
     requested_skill_specs = list(
         dict.fromkeys(
@@ -1047,7 +1051,9 @@ def _resolve_and_normalize_role_skills(
             {role: list(allocs) for role, allocs in declared_roles.items()},
         )
 
-    def _index_session_skills() -> tuple[
+    def _index_session_skills(
+        snapshots: Sequence[SnapshottedSkill],
+    ) -> tuple[
         dict[str, str],
         dict[str, list[str]],
         dict[str, str],
@@ -1057,7 +1063,7 @@ def _resolve_and_normalize_role_skills(
         by_name_low: dict[str, list[str]] = {}
         by_source: dict[str, str] = {}
         source_by_slug: dict[str, str] = {}
-        for snap in workflow.session_skills:
+        for snap in snapshots:
             by_slug_low[snap.slug.lower()] = snap.slug
             by_name_low.setdefault(snap.name.lower(), []).append(snap.slug)
             source_by_slug[snap.slug] = snap.source_directory
@@ -1066,53 +1072,68 @@ def _resolve_and_normalize_role_skills(
             by_source[str(snap.directory.expanduser().resolve())] = snap.slug
         return by_slug_low, by_name_low, by_source, source_by_slug
 
-    by_slug_low, by_name_low, by_source, source_by_slug = _index_session_skills()
-    spec_to_slugs: dict[str, tuple[str, ...]] = {}
-    pending_resolved: dict[str, tuple[ResolvedSkill, ...]] = {}
-    specs_to_snapshot: list[str] = []
+    working_dir = workflow.working_directory
+    initial_snapshots = tuple(workflow.session_skills)
 
-    for spec in requested_skill_specs:
-        spec_low = spec.lower()
-        if spec_low in by_slug_low:
-            spec_to_slugs[spec] = (by_slug_low[spec_low],)
-            continue
-        if "/" not in spec and "\\" not in spec and not spec.startswith((".", "~")):
-            name_hits = by_name_low.get(spec_low, [])
-            if len(name_hits) == 1:
-                spec_to_slugs[spec] = (name_hits[0],)
-                continue
-            if len(name_hits) > 1:
-                raise ValueError(
-                    f"Skill name {spec!r} is ambiguous across snapshotted skills: "
-                    f"{', '.join(name_hits)}. Specify an exact leaf slug."
-                )
-        resolved_leaves = resolve_skill_specs(
-            (spec,),
-            working_directory=workflow.working_directory,
+    def _plan_skill_resolution() -> tuple[
+        dict[str, tuple[str, ...]],
+        dict[str, tuple[ResolvedSkill, ...]],
+        list[str],
+    ]:
+        by_slug_low, by_name_low, by_source, source_by_slug = _index_session_skills(
+            initial_snapshots
         )
-        pending_resolved[spec] = resolved_leaves
-        needs_snapshot = False
-        for leaf in resolved_leaves:
-            leaf_src = str(leaf.source_directory.resolve())
-            if leaf_src in by_source:
+        planned_slugs: dict[str, tuple[str, ...]] = {}
+        planned_pending: dict[str, tuple[ResolvedSkill, ...]] = {}
+        to_snapshot: list[str] = []
+
+        for spec in requested_skill_specs:
+            spec_low = spec.lower()
+            if spec_low in by_slug_low:
+                planned_slugs[spec] = (by_slug_low[spec_low],)
                 continue
-            existing_slug = by_slug_low.get(leaf.slug.lower())
-            if existing_slug is not None:
-                existing_src = source_by_slug.get(existing_slug, "")
-                if existing_src and not Path(existing_src).exists():
+            if "/" not in spec and "\\" not in spec and not spec.startswith((".", "~")):
+                name_hits = by_name_low.get(spec_low, [])
+                if len(name_hits) == 1:
+                    planned_slugs[spec] = (name_hits[0],)
                     continue
-            needs_snapshot = True
-            break
-        if needs_snapshot:
-            specs_to_snapshot.append(spec)
+                if len(name_hits) > 1:
+                    raise ValueError(
+                        f"Skill name {spec!r} is ambiguous across snapshotted skills: "
+                        f"{', '.join(name_hits)}. Specify an exact leaf slug."
+                    )
+            resolved_leaves = resolve_skill_specs(
+                (spec,),
+                working_directory=working_dir,
+            )
+            planned_pending[spec] = resolved_leaves
+            needs_snapshot = False
+            for leaf in resolved_leaves:
+                leaf_src = str(leaf.source_directory.resolve())
+                if leaf_src in by_source:
+                    continue
+                existing_slug = by_slug_low.get(leaf.slug.lower())
+                if existing_slug is not None:
+                    existing_src = source_by_slug.get(existing_slug, "")
+                    if existing_src and not Path(existing_src).exists():
+                        continue
+                needs_snapshot = True
+                break
+            if needs_snapshot:
+                to_snapshot.append(spec)
+        return planned_slugs, planned_pending, to_snapshot
+
+    spec_to_slugs, pending_resolved, specs_to_snapshot = await asyncio.to_thread(
+        _plan_skill_resolution
+    )
 
     if specs_to_snapshot:
-        workflow.refresh_session_skills(
+        await workflow.refresh_session_skills_async(
             specs_to_snapshot,
-            working_directory=workflow.working_directory,
+            working_directory=working_dir,
         )
-        by_slug_low, by_name_low, by_source, source_by_slug = _index_session_skills()
 
+    by_slug_low, by_name_low, by_source, _ = _index_session_skills(workflow.session_skills)
     for spec, resolved_leaves in pending_resolved.items():
         mapped: list[str] = []
         for leaf in resolved_leaves:
@@ -1327,8 +1348,7 @@ async def commit_coordinator_task_submission(
         raise ToolError(f"Task declaration was not accepted: {problem}")
 
     try:
-        effective_roles, normalized_declared_skills = await asyncio.to_thread(
-            _resolve_and_normalize_role_skills,
+        effective_roles, normalized_declared_skills = await _resolve_and_normalize_role_skills(
             workflow,
             effective_roles,
             task_submission.agent_team.roles,
