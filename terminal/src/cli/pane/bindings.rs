@@ -31,6 +31,23 @@ const STATES: &[Choice<PaneAgentState>] = &[
     Choice::new("unknown", PaneAgentState::Unknown),
 ];
 
+const DORMANT_BUFFER_STATES: &[Choice<DormantBufferState>] = &[
+    Choice::new("stub", DormantBufferState::Stub),
+    Choice::new("full", DormantBufferState::Full),
+];
+
+pub(crate) fn optional_dormant_buffer_state() -> Input<Option<DormantBufferState>> {
+    Input::value("dormant-text-state", "STATE", |slot, value| {
+        *slot = Some(parse_choice(
+            DORMANT_BUFFER_STATES,
+            "dormant buffer state",
+            value,
+        )?);
+        Ok(())
+    })
+    .configure(|arg| choices(arg, DORMANT_BUFFER_STATES))
+}
+
 pub(crate) fn state() -> Input<PaneAgentState> {
     Input::value("state", "STATE", |slot, value| {
         *slot = parse_choice(STATES, "agent state", value)?;

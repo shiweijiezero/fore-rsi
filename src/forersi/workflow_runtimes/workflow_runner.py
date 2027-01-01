@@ -35,9 +35,11 @@ from forersi.sessions.location import (
     is_relocated_session_directory,
     live_foreign_host_heartbeat,
     read_session_workflow_record,
-    rebase_session_internal_path,
     rebase_task_file_path,
     rebase_workflow_spec,
+    resolve_session_path,
+    split_workflow_spec_class_suffix,
+    to_session_relative_path,
     write_host_heartbeat,
 )
 from forersi.sessions.portability import (
@@ -168,8 +170,8 @@ class WorkflowRunner:
                 isinstance(saved_working_dir := record.get("working_directory"), str)
                 and saved_working_dir
             ):
-                candidate_working_dir = Path(saved_working_dir)
-                if candidate_working_dir.is_dir():
+                candidate_working_dir = resolve_session_path(self.session_dir, saved_working_dir)
+                if candidate_working_dir is not None and candidate_working_dir.is_dir():
                     self.working_directory = candidate_working_dir.resolve()
             if (
                 cache_dir is None
@@ -395,9 +397,13 @@ class WorkflowRunner:
                     error,
                     stop_marker_exists=stop_request.is_file(),
                 )
-                # Invariant: never recreate `runtime/workflow.json` if the session directory was deleted
-                # or superseded by another host while this process was shutting down.
+                # Invariant: flush final usage before writing terminal `workflow.json` so external
+                # watchers/mirrors see consistent totals once the terminal state is published, and
+                # never recreate `runtime/workflow.json` if storage was deleted or superseded.
                 if not self.workflow.storage_abandoned and self.record_path.is_file():
+                    if not self.workflow.standby:
+                        with suppress(OSError, ValueError):
+                            await asyncio.to_thread(self.workflow.flush_usage, force=True)
                     record_proc = None if self.workflow.standby else process
                     self.write_session_record(
                         final_state,
@@ -421,6 +427,9 @@ class WorkflowRunner:
                     stop_marker_exists=stop_request.is_file(),
                 )
                 if not self.workflow.storage_abandoned and self.record_path.is_file():
+                    if not self.workflow.standby:
+                        with suppress(OSError, ValueError):
+                            await asyncio.to_thread(self.workflow.flush_usage, force=True)
                     record_proc = None if self.workflow.standby else process
                     self.write_session_record(
                         final_state,
@@ -446,13 +455,6 @@ class WorkflowRunner:
             if orphan_cleanup_task is not None:
                 with suppress(BaseException):
                     await orphan_cleanup_task
-            if (
-                not self.workflow.standby
-                and not self.workflow.storage_abandoned
-                and self.record_path.is_file()
-            ):
-                with suppress(OSError, ValueError):
-                    await asyncio.to_thread(self.workflow.flush_usage, force=True)
             self.host_process = None
             with suppress(OSError):
                 stop_request.unlink(missing_ok=True)
@@ -838,7 +840,18 @@ class WorkflowRunner:
             "workflow_name": WorkflowRunner.infer_saved_workflow_name(session_directory, record),
         }
         if isinstance(workflow_spec := record.get("workflow_spec"), str) and workflow_spec:
-            session["workflow_spec"] = workflow_spec
+            spec_path, spec_suffix = split_workflow_spec_class_suffix(workflow_spec)
+            if (
+                spec_path
+                and "/" in spec_path.replace("\\", "/")
+                and not spec_path.startswith(("/", "~"))
+            ):
+                resolved_spec = resolve_session_path(session_directory, spec_path)
+                session["workflow_spec"] = (
+                    f"{resolved_spec}{spec_suffix}" if resolved_spec is not None else workflow_spec
+                )
+            else:
+                session["workflow_spec"] = workflow_spec
         if isinstance(saved_harness := record.get("harness"), str) and saved_harness.strip():
             session["harness"] = saved_harness.strip()
         if "state" in record:
@@ -865,13 +878,22 @@ class WorkflowRunner:
         if isinstance(stop_reason := record.get("stop_reason"), str) and stop_reason:
             session["stop_reason"] = stop_reason
         if isinstance(working_dir := record.get("working_directory"), str) and working_dir:
-            session["working_directory"] = working_dir
+            resolved_wd = resolve_session_path(session_directory, working_dir)
+            session["working_directory"] = (
+                str(resolved_wd) if resolved_wd is not None else working_dir
+            )
         if isinstance(session_uuid := record.get("session_uuid"), str) and session_uuid:
             session["session_uuid"] = session_uuid
         if isinstance(agent_cwd := record.get("agent_working_directory"), str) and agent_cwd:
-            session["agent_working_directory"] = agent_cwd
+            resolved_acwd = resolve_session_path(session_directory, agent_cwd)
+            session["agent_working_directory"] = (
+                str(resolved_acwd) if resolved_acwd is not None else agent_cwd
+            )
         if isinstance(scope_root := record.get("context_scope_root"), str) and scope_root:
-            session["context_scope_root"] = scope_root
+            resolved_scope = resolve_session_path(session_directory, scope_root)
+            session["context_scope_root"] = (
+                str(resolved_scope) if resolved_scope is not None else scope_root
+            )
         if isinstance(binds_repo := record.get("binds_launch_repository_cwd"), bool):
             session["binds_launch_repository_cwd"] = binds_repo
         if isinstance(supports_charts := record.get("supports_progress_charts"), bool):
@@ -967,10 +989,11 @@ class WorkflowRunner:
             saved_resolved: Path | None = None
             saved_builtin: str | None = None
             if isinstance(saved_task, str) and saved_task:
-                rebased_internal_task = rebase_session_internal_path(saved_task, session_root)
-                candidate_task = Path(rebased_internal_task).expanduser()
-                if candidate_task.is_file() and (
-                    not relocated_copy or is_inside(candidate_task, session_root)
+                candidate_task = resolve_session_path(session_root, saved_task)
+                if (
+                    candidate_task is not None
+                    and candidate_task.is_file()
+                    and (not relocated_copy or is_inside(candidate_task, session_root))
                 ):
                     saved_resolved = candidate_task.resolve()
                 else:
@@ -1365,11 +1388,10 @@ class WorkflowRunner:
         saved_task = record.get("task")
         resolved_task: Path | None = None
         if isinstance(saved_task, str) and saved_task:
-            rebased_internal_task = rebase_session_internal_path(saved_task, session_root)
-            candidate_task = Path(rebased_internal_task).expanduser()
+            candidate_task = resolve_session_path(session_root, saved_task)
             resolved_task = (
                 candidate_task.resolve()
-                if candidate_task.is_file()
+                if candidate_task is not None and candidate_task.is_file()
                 else rebase_task_file_path(saved_task, session_root=session_root)
             )
         sibling_cache = (sibling_output_dir.parent / "cache").resolve()
@@ -1662,6 +1684,7 @@ class WorkflowRunner:
                         ):
                             if settled_record.get("state") == WorkflowState.RUNNING.value:
                                 settled_record["state"] = WorkflowState.STOPPED.value
+                                settled_record.setdefault("paused_at", time.time())
                             for field_name in (
                                 "pid",
                                 "process_created_at",
@@ -1698,6 +1721,7 @@ class WorkflowRunner:
                     if final_state == WorkflowState.INTERRUPTED or stale_standby:
                         if final_state == WorkflowState.INTERRUPTED:
                             final_record["state"] = WorkflowState.STOPPED
+                            final_record["paused_at"] = time.time()
                             final_state = WorkflowState.STOPPED
                             for field_name in ("pid", "process_created_at"):
                                 final_record.pop(field_name, None)
@@ -2184,10 +2208,17 @@ class WorkflowRunner:
                 if inherited_cap >= 1:
                     workflow_config.account_concurrency_cap = inherited_cap
 
+            spec_path, spec_suffix = split_workflow_spec_class_suffix(self.workflow_spec)
+            stored_spec_path = to_session_relative_path(self.session_dir, spec_path)
+            stored_workflow_spec = (
+                f"{stored_spec_path}{spec_suffix}"
+                if stored_spec_path and stored_spec_path != spec_path
+                else self.workflow_spec
+            )
             record: dict[str, object] = {
                 "session_name": self.session_name,
                 "workflow_name": self.workflow.workflow_name,
-                "workflow_spec": self.workflow_spec,
+                "workflow_spec": stored_workflow_spec,
                 "harness": self.workflow.default_agent_config.harness,
                 "entry_model": workflow_config.entry_model,
                 "entry_effort": workflow_config.entry_effort,
@@ -2196,12 +2227,25 @@ class WorkflowRunner:
                 "elastic_slots": workflow_config.elastic_slots,
                 "drain_on_budget": workflow_config.drain_on_budget,
                 "supports_progress_charts": self.workflow.has_progress_charts(),
-                "task": str(workflow_config.task) if workflow_config.task is not None else None,
+                "task": (
+                    to_session_relative_path(self.session_dir, workflow_config.task)
+                    if workflow_config.task is not None
+                    else None
+                ),
                 "session_uuid": self.workflow.session_uuid,
                 "cache_dir": str(self.workflow.cache_directory),
-                "working_directory": str(self.working_directory),
-                "agent_working_directory": str(self.workflow.agent_working_directory),
-                "context_scope_root": str(self.workflow.context_scope_root),
+                "working_directory": to_session_relative_path(
+                    self.session_dir, self.working_directory
+                )
+                or str(self.working_directory),
+                "agent_working_directory": to_session_relative_path(
+                    self.session_dir, self.workflow.agent_working_directory
+                )
+                or str(self.workflow.agent_working_directory),
+                "context_scope_root": to_session_relative_path(
+                    self.session_dir, self.workflow.context_scope_root
+                )
+                or str(self.workflow.context_scope_root),
                 "binds_launch_repository_cwd": self.workflow.binds_launch_repository_cwd,
                 "python_executable": sys.executable,
                 "state": state,
@@ -2218,7 +2262,9 @@ class WorkflowRunner:
             if self.workflow.session_knowledge:
                 record["knowledge"] = [kb.slug for kb in self.workflow.session_knowledge]
             custom_kb_dirs = [
-                str(Path(p).resolve()) for p in getattr(self.workflow, "custom_knowledge_dirs", ())
+                to_session_relative_path(self.session_dir, Path(p).resolve())
+                or str(Path(p).resolve())
+                for p in getattr(self.workflow, "custom_knowledge_dirs", ())
             ]
             if custom_kb_dirs:
                 record["knowledge_dirs"] = custom_kb_dirs

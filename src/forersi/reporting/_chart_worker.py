@@ -10,8 +10,10 @@ pause-seam pills on activity lanes to prevent text overlap (#94).
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import math
+import os
 import subprocess
 import sys
 import warnings
@@ -42,6 +44,7 @@ from forersi.reporting.chart_layout import (
     chart_palette,
     clip_by_visual_units,
     format_plain_axis_number,
+    format_scale_tick,
     humanize_identifier,
     localize_metric_identifier,
     visual_text_units,
@@ -102,35 +105,49 @@ _CJK_FONT_GLOBS: tuple[str, ...] = (
 )
 
 
+_VERIFIED_CJK_FONTS_CACHE: tuple[list[str], bool] | None = None
+
+
 def _resolve_verified_cjk_fonts() -> tuple[list[str], bool]:
     """Discover and register real OS CJK font files with Matplotlib for zero tofu glyphs (#78)."""
-    search_roots = (
-        Path.home() / ".cache" / "fonts",
-        Path.home() / ".local" / "share" / "fonts",
-        Path.home() / ".fonts",
-        Path("/usr/share/fonts"),
-        Path("/usr/local/share/fonts"),
-        Path("/System/Library/Fonts"),
-        Path("/Library/Fonts"),
-        Path("C:/Windows/Fonts"),
-    )
-    registered_paths = {
-        Path(f.fname).resolve() for f in font_manager.fontManager.ttflist if f.fname
-    }
-    for root in search_roots:
-        if not root.is_dir():
-            continue
-        for pat in _CJK_FONT_GLOBS:
+    global _VERIFIED_CJK_FONTS_CACHE
+    if _VERIFIED_CJK_FONTS_CACHE is not None:
+        return list(_VERIFIED_CJK_FONTS_CACHE[0]), _VERIFIED_CJK_FONTS_CACHE[1]
+
+    available = {f.name for f in font_manager.fontManager.ttflist}
+    if not any(fam in available for fam in _CJK_ONLY_FAMILIES):
+        search_roots = (
+            Path.home() / ".cache" / "fonts",
+            Path.home() / ".local" / "share" / "fonts",
+            Path.home() / ".fonts",
+            Path("/usr/share/fonts"),
+            Path("/usr/local/share/fonts"),
+            Path("/System/Library/Fonts"),
+            Path("/Library/Fonts"),
+            Path("C:/Windows/Fonts"),
+        )
+        registered_paths = {
+            Path(f.fname).resolve() for f in font_manager.fontManager.ttflist if f.fname
+        }
+        lower_globs = tuple(pat.lower() for pat in _CJK_FONT_GLOBS)
+        for root in search_roots:
+            if not root.is_dir():
+                continue
             with suppress(OSError):
-                for fp in root.rglob(pat):
-                    if fp.is_file() and fp.suffix.lower() in (".otf", ".ttf", ".ttc"):
-                        resolved = fp.resolve()
+                for dirpath, _dirnames, filenames in os.walk(root):
+                    for fname in filenames:
+                        fl = fname.lower()
+                        if not fl.endswith((".otf", ".ttf", ".ttc")):
+                            continue
+                        if not any(fnmatch.fnmatchcase(fl, pat) for pat in lower_globs):
+                            continue
+                        resolved = (Path(dirpath) / fname).resolve()
                         if resolved not in registered_paths:
                             with suppress(Exception):
                                 font_manager.fontManager.addfont(str(resolved))
                                 registered_paths.add(resolved)
+        available = {f.name for f in font_manager.fontManager.ttflist}
 
-    available = {f.name for f in font_manager.fontManager.ttflist}
     extra_cjk_families: list[str] = []
     if not any(fam in available for fam in _CJK_ONLY_FAMILIES):
         # Fallback to fontconfig query on minimal Linux containers with custom font directories.
@@ -165,7 +182,8 @@ def _resolve_verified_cjk_fonts() -> tuple[list[str], bool]:
         ),
     ]
     families = resolved if "DejaVu Sans" in resolved else [*resolved, "DejaVu Sans"]
-    return families, has_cjk_font
+    _VERIFIED_CJK_FONTS_CACHE = (families, has_cjk_font)
+    return list(families), has_cjk_font
 
 
 def render_worker_job(job: Mapping[str, Any], *, has_cjk_font: bool = True) -> None:
@@ -284,10 +302,10 @@ def _create_figure(
 
     lanes_count = max(1, len(timeline.get("lanes") or ()))
     score_h = 2.35 if wide else 3.1
-    lanes_h = max(
-        0.95,
-        (0.22 if wide else 0.26) * (lanes_count + (1.6 if timeline.get("pause_seams") else 0.8)),
+    extra_rows = (
+        2.2 if timeline.get("pause_seams") else (1.1 if timeline.get("is_two_layer") else 0.8)
     )
+    lanes_h = max(0.95, (0.22 if wide else 0.26) * (lanes_count + extra_rows))
     fig_h = 0.55 + score_h + 0.35 + lanes_h + 0.55
     fig_w = (
         round(min(20.5, max(11.6, fig_h * aspect)), 2)
@@ -304,7 +322,7 @@ def _create_figure(
         top=1.0 - (0.50 / fig_h),
     )
     ax = fig.add_subplot(gs[0])
-    lanes_ax = fig.add_subplot(gs[1])
+    lanes_ax = fig.add_subplot(gs[1], sharex=ax)
     ax.set_facecolor(pal.canvas_bg)
     lanes_ax.set_facecolor(pal.canvas_bg)
     ax.set_title(
@@ -349,25 +367,7 @@ def _style_axes(
         pad=4,
     )
     ax.yaxis.set_major_locator(MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10]))
-
-    def _fmt_y(v: float, _: object) -> str:
-        if not math.isfinite(v):
-            return ""
-        if y_mode == "gain_pct":
-            if abs(v) < 1e-9:
-                return "0%"
-            if abs(v) >= 1e9:
-                return f"{v:+.2e}%"
-            return f"{v:+.1f}%".replace(".0%", "%")
-        if y_mode == "multiple":
-            if abs(v) < 1e-9:
-                return "0×"
-            if abs(v) >= 1e9:
-                return f"{v:.2e}×"
-            return f"{v:.2f}".rstrip("0").rstrip(".") + "×"
-        return format_plain_axis_number(v)
-
-    ax.yaxis.set_major_formatter(FuncFormatter(_fmt_y))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: format_scale_tick(y_mode, v)))
     if is_continuous:
         steps = [1, 2, 3, 5, 10] if x_axis in ("time", "compute") else [1, 2, 2.5, 5, 10]
         ax.xaxis.set_major_locator(MaxNLocator(nbins=6, steps=steps, integer=(x_axis == "calls")))
@@ -488,10 +488,16 @@ def _place_clean_callouts(
         step = max(1, len(points) // 4)
         for i in range(step, len(points) - 1, step):
             selected_idx.add(i)
+    # Place endpoints (baseline & peak) first so intermediate callouts never collide with the peak.
+    priority_order: list[int] = [0]
+    if len(points) > 1:
+        priority_order.append(len(points) - 1)
+    priority_order.extend(idx for idx in sorted(selected_idx) if idx not in (0, len(points) - 1))
+
     y_lo, y_hi = ax.get_ylim()
     y_span = max(1e-9, y_hi - y_lo)
     placed_x: list[float] = []
-    for idx in sorted(selected_idx):
+    for idx in priority_order:
         px, py, badge, label, is_base = points[idx]
         is_peak = idx == len(points) - 1 and len(points) > 1
         if not is_peak and idx != 0 and any(abs(px - ox) < x_span * 0.14 for ox in placed_x):
@@ -854,9 +860,9 @@ def _draw_activity_lanes(
     seams = timeline.get("pause_seams") or ()
     is_two_layer = bool(timeline.get("is_two_layer"))
     y_top = (
-        -1.65
+        -1.95
         if (is_two_layer and seams)
-        else (-1.38 if seams else (-1.05 if is_two_layer else -0.55))
+        else (-1.75 if seams else (-1.05 if is_two_layer else -0.55))
     )
     y_bot = max(1.0, len(lanes) - 0.35)
 
@@ -960,6 +966,35 @@ def _draw_activity_lanes(
             PolyCollection(fg_polys, facecolors=fg_colors, edgecolors="none", zorder=3.0)
         )
 
+    # Render two-layer group header & divider between outer and inner lanes when present.
+    if is_two_layer:
+        outer_lbl = str(timeline.get("outer_label") or ("外层 RSI" if is_zh else "Outer RSI"))
+        inner_lbl = str(timeline.get("inner_label") or ("内层任务" if is_zh else "Inner Task"))
+        lanes_ax.text(
+            x_left + x_span * 0.01,
+            y_top + 0.06,
+            f"{outer_lbl} / {inner_lbl}",
+            ha="left",
+            va="top",
+            fontsize=7.3,
+            fontweight=FONT_SEMIBOLD,
+            color=pal.ink_secondary,
+            zorder=4.7,
+        )
+        prev_group = str(lanes[0].get("group_label") or "") if lanes else ""
+        for idx, lane in enumerate(lanes[1:], start=1):
+            cur_group = str(lane.get("group_label") or "")
+            if cur_group != prev_group:
+                lanes_ax.axhline(
+                    idx - 0.5,
+                    color=pal.divider_spine,
+                    lw=0.85,
+                    linestyle=(0, (4, 3)),
+                    alpha=0.8,
+                    zorder=1.6,
+                )
+                prev_group = cur_group
+
     # Fix #94: collision-free pause-seam pill placement (staggered lanes & minimum horizontal clearance).
     placed_pill_boxes: list[tuple[float, float, int]] = []
     # Reserve left band if two-layer header is present so pause pills never overlap headers.
@@ -990,7 +1025,7 @@ def _draw_activity_lanes(
         if chosen_row is None:
             continue
         placed_pill_boxes.append((px - half_w, px + half_w, chosen_row))
-        pill_y = y_top + 0.05 + (0.48 * chosen_row)
+        pill_y = y_top + 0.06 + (0.72 * chosen_row)
         lanes_ax.text(
             px,
             pill_y,
@@ -1079,7 +1114,9 @@ def _run_serve_loop(*, has_cjk_font: bool) -> int:
             sys.stdout.write('{"ok":true}\n')
             sys.stdout.flush()
         except Exception as error:
-            sys.stdout.write(json.dumps({"ok": False, "error": str(error)}) + "\n")
+            sys.stdout.write(
+                json.dumps({"ok": False, "error": f"{type(error).__name__}: {error}"}) + "\n"
+            )
             sys.stdout.flush()
     return 0
 

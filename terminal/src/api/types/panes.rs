@@ -7,6 +7,7 @@ use crate::cli::projection::{Field, Input};
 
 use super::agents::AgentSessionInfo;
 use super::common::{AgentStatus, PaneAgentState, ReadFormat, ReadSource, SplitDirection};
+pub use crate::terminal::DormantBufferState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +41,9 @@ crate::cli::projection::cli_params! {
         /// Optional static or ANSI-formatted transcript rendered while the pane is dormant.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub dormant_text: Option<String> => Field::new(None).input(binding::optional_text("dormant-text", "TEXT")),
+        /// Explicit residency tier (`stub` vs `full`) for `dormant_text`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub dormant_text_state: Option<DormantBufferState> => Field::new(None).input(binding::optional_dormant_buffer_state()),
     }
 }
 
@@ -537,9 +541,12 @@ pub struct PaneInfo {
     /// True when this pane is reconciled in zero-PTY dormant mode without a live child PTY.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub dormant: bool,
-    /// True when this dormant pane's raw transcript buffer is currently resident in memory.
+    /// True when this dormant pane's full transcript buffer is currently resident in memory.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub dormant_text_loaded: bool,
+    /// Explicit residency state (`stub` vs `full`) of a dormant pane's buffer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dormant_buffer_state: Option<DormantBufferState>,
     pub workspace_id: String,
     pub tab_id: String,
     pub focused: bool,

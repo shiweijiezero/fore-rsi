@@ -733,11 +733,11 @@ impl AppState {
                         .any(|pane| pane.attached_terminal_id == terminal_id)
                 })
             });
-            if !still_attached
-                && self.terminals.remove(&terminal_id).is_some()
-                && !self.terminal_runtime_shutdowns.contains(&terminal_id)
-            {
-                self.terminal_runtime_shutdowns.push(terminal_id);
+            if !still_attached && self.terminals.remove(&terminal_id).is_some() {
+                self.dormant_cache.remove(&terminal_id);
+                if !self.terminal_runtime_shutdowns.contains(&terminal_id) {
+                    self.terminal_runtime_shutdowns.push(terminal_id);
+                }
             }
         }
     }

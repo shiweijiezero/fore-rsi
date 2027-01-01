@@ -592,7 +592,10 @@ class ExplorationPool:
 
             item = exploration.model_copy(update=updates)
             item.task_revision_number = task_revision_number
-            database.execute(INSERT_EXPLORATION_SQL, row_values(item))
+            database.execute(
+                INSERT_EXPLORATION_SQL,
+                row_values(item, session_directory=self.workspace),
+            )
 
         directory = self.item_directory(exploration_id)
         if needs_workspace_alloc:
@@ -600,10 +603,15 @@ class ExplorationPool:
             with ExitStack() as ws_undo:
                 try:
                     allocated_ws = allocate_item_workspace(workspace_root, directory.name, ws_undo)
+                    from forersi.sessions.location import to_session_relative_path
+
+                    stored_ws = to_session_relative_path(self.workspace, allocated_ws) or str(
+                        allocated_ws
+                    )
                     with self.write_transaction(notify=True) as (database, _undo):
                         database.execute(
                             "UPDATE explorations SET code_workspace_path = ? WHERE exploration_id = ?",
-                            (str(allocated_ws), exploration_id),
+                            (stored_ws, exploration_id),
                         )
                     item = item.model_copy(update={"code_workspace_path": str(allocated_ws)})
                     ws_undo.pop_all()
@@ -740,7 +748,10 @@ class ExplorationPool:
                 updated_parents=updated.parent_exploration_ids,
                 parent_entries=parent_entries,
             )
-            database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
+            database.execute(
+                UPDATE_EXPLORATION_SQL,
+                row_values(updated, session_directory=self.workspace),
+            )
 
         directory = self.item_directory(exploration_id)
         if pending_retry_archive is not None:
@@ -1141,7 +1152,10 @@ class ExplorationPool:
                     },
                     context={"from_storage": True},
                 )
-                database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
+                database.execute(
+                    UPDATE_EXPLORATION_SQL,
+                    row_values(updated, session_directory=self.workspace),
+                )
                 pending_record_syncs.append((candidate_id, item))
 
         for candidate_id, prev_item in pending_record_syncs:
@@ -1412,7 +1426,10 @@ class ExplorationPool:
                 undo=undo,
             )
             updated = candidate.model_copy(update=timing_patches) if timing_patches else candidate
-            database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
+            database.execute(
+                UPDATE_EXPLORATION_SQL,
+                row_values(updated, session_directory=self.workspace),
+            )
 
             cond_clause = (
                 f" ({', '.join(f'`{c}`' for c in affected_conditions)})"
@@ -1578,7 +1595,10 @@ class ExplorationPool:
                 },
                 context={"from_storage": True},
             )
-            database.execute(UPDATE_EXPLORATION_SQL, row_values(restored))
+            database.execute(
+                UPDATE_EXPLORATION_SQL,
+                row_values(restored, session_directory=self.workspace),
+            )
         self._sync_node_record_file(
             exploration_id,
             fallback_before=item,

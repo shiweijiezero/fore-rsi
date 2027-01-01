@@ -353,6 +353,9 @@ async def query_terminal_viewer_active(root_session_directory: Path) -> bool | N
                 if (isinstance(clients, int) and not isinstance(clients, bool))
                 else False
             )
+            focused = snap.get("focused_clients")
+            if isinstance(focused, int) and not isinstance(focused, bool):
+                attached = attached and focused > 0
             viewed = snap.get("viewed_pane_ids")
             return attached and (not isinstance(viewed, list) or hp in viewed)
     return None

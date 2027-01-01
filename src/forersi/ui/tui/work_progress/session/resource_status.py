@@ -16,11 +16,11 @@ from typing import Any, Literal
 from forersi import reporting as _rep
 from forersi.config import WorkflowConfig
 from forersi.reporting.task_report import build_report_comparison_groups
-from forersi.sessions.location import resolve_remote_ssh_mirror, session_logical_name
-from forersi.sessions.remote_responder import (
+from forersi.sessions._remote_bridge import (
     REMOTE_HOST_RESOURCES_RELATIVE_PATH,
     sample_host_resources,
 )
+from forersi.sessions.location import resolve_remote_ssh_mirror, session_logical_name
 from forersi.ui.tui.work_progress.session import node_timing as _nt
 from forersi.ui.tui.work_progress.session import subworkflows as _sw
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool

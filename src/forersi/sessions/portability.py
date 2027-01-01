@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Cross-machine session directory relocation and strict write-checked rebasing (#52)."""
+"""Cross-machine session directory target resolution and canonical-relative relocation rebasing."""
 
 from __future__ import annotations
 
@@ -20,9 +20,7 @@ from forersi.config import Config, WorkflowConfig, user_state_dir
 from forersi.sessions.git_repair import repair_relocated_git_workspaces
 from forersi.sessions.location import (
     HOST_LOCATION_MARKER_NAME,
-    PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
     PORTABLE_BASELINE_WORKSPACE_NAME,
-    PORTABLE_TASK_FILENAME,
     SESSION_CWDS_DIR_NAME,
     current_host_name,
     detect_unmarked_session_relocation,
@@ -30,17 +28,16 @@ from forersi.sessions.location import (
     is_foreign_os_path,
     is_inside,
     is_valid_terminal_session_name,
-    looks_like_workflow_path_spec,
+    live_foreign_host_heartbeat,
+    open_session_sqlite,
     rebase_session_internal_path,
     rebase_task_file_path,
     rebase_workflow_spec,
     rebase_workspace_path_string,
-    resolve_archived_workflow_source,
-    resolve_enclosing_git_root,
-    resolve_local_workflow_spec_dir,
     resolve_session_agent_working_directory,
-    resolve_session_workspace_subpath,
+    resolve_session_path,
     split_workflow_spec_class_suffix,
+    to_session_relative_path,
 )
 from forersi.utils.paths import read_json_object, safe_expanduser, write_private_text
 from forersi.workflow_runtimes.exploration_pool import sync_rebased_exploration_files
@@ -139,10 +136,15 @@ def materialize_cli_session_target(
     if target.bind_storage and target.stale_bound_output is not None:
         unbind_session_storage(target.session_name, target.stale_bound_output)
     if target.saved_record_exists and target.rebase_on_materialize:
-        rebase_relocated_session_directory(
+        _, succeeded = _rebase_relocated_session_directory_status(
             target.session_directory, output_dir=target.output_dir, cache_dir=cache_dir
         )
         if target.bind_storage:
+            if not succeeded:
+                raise RuntimeError(
+                    f"Failed to rebase relocated session directory {target.session_directory}; "
+                    "check filesystem permissions and retry."
+                )
             bind_session_storage(target.session_name, target.output_dir)
     return target.session_name, target.output_dir
 
@@ -176,12 +178,7 @@ def rebase_relocated_session_directory(
     cache_dir: Path | None = None,
     force: bool = False,
 ) -> bool:
-    """Rebase persisted paths, SQLite workspaces, worktree `.git` links, and harness IDs if relocated.
-
-    Returns `True` when the session was rebased and `.host-location.json` stamped cleanly, or
-    `False` on no-op or write/repair failure. Never stamps `.host-location.json` when any write,
-    SQLite update, subworkflow rebase, or Git repair fails (#52).
-    """
+    """Rebase persisted paths, SQLite workspaces, worktree `.git` links, and harness IDs if relocated."""
     rebased, succeeded = _rebase_relocated_session_directory_status(
         session_directory, output_dir=output_dir, cache_dir=cache_dir, force=force
     )
@@ -195,7 +192,7 @@ def _rebase_relocated_session_directory_status(
     cache_dir: Path | None = None,
     force: bool = False,
 ) -> tuple[bool, bool]:
-    """Internal helper returning `(rebased, succeeded)` so callers distinguish no-op from error (#52)."""
+    """Return `(rebased, succeeded)` so callers distinguish no-op from write/repair failure."""
     if not session_directory.is_dir():
         return False, True
     session_root = session_directory.resolve()
@@ -203,8 +200,6 @@ def _rebase_relocated_session_directory_status(
     record_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME
     if not record_file.is_file():
         return False, True
-
-    from forersi.sessions.location import live_foreign_host_heartbeat
 
     if not force and (foreign := live_foreign_host_heartbeat(session_root)) is not None:
         raise RuntimeError(
@@ -277,7 +272,7 @@ def _rebase_relocated_session_directory_status(
             else detect_unmarked_session_relocation(session_root, record)
         )
     )
-    rec_changed, eff_cache, eff_wd, wf_name, wf_source_map, is_ssh = _rebase_workflow_record_fields(
+    rec_changed, eff_cache, wf_name, is_ssh = _rebase_workflow_record_fields(
         record,
         session_root=session_root,
         output_root=output_root,
@@ -298,32 +293,18 @@ def _rebase_relocated_session_directory_status(
 
     if relocated and not is_ssh:
         _clean_relocated_transient_markers(runtime_dir)
-
-    if not is_ssh:
-        all_ok &= _rebase_workflow_archive_history(
-            session_root,
-            output_root=output_root,
-            workflow_source_map=wf_source_map,
-            relocated_copy=relocated,
-            name_changed=name_changed,
-            prior_session_name=prior_name,
-        )
         all_ok &= _rebase_active_workflow_record(
             session_root,
             output_root=output_root,
             fallback_workflow_name=wf_name,
-            prefer_portable_overlay=relocated,
-            name_changed=name_changed,
-            workflow_source_map=wf_source_map,
             prior_session_name=prior_name,
         )
-
-    if not is_ssh:
         all_ok &= _rebase_parent_outer_session_pointer(
             session_root,
             output_root=output_root,
-            prefer_sibling=relocated,
+            prefer_sibling=True,
         )
+
     rebased_refs = record.get("references") if isinstance(record.get("references"), list) else None
     all_ok &= _rebase_workflow_checkpoint_file(
         session_root,
@@ -332,10 +313,6 @@ def _rebase_relocated_session_directory_status(
         rebased_references=rebased_refs,
         enclosing_parent=enclosing_parent,
         is_ssh=is_ssh,
-        name_changed=name_changed,
-        prior_session_name=prior_name,
-        workflow_source_map=wf_source_map,
-        working_directory=eff_wd,
     )
     all_ok &= _rebase_subworkflow_records(
         session_root,
@@ -347,9 +324,6 @@ def _rebase_relocated_session_directory_status(
     all_ok &= _rebase_lineage_workspaces(
         session_root,
         prefer_portable_baseline=relocated,
-        workflow_source_map=wf_source_map,
-        output_root=output_root,
-        prior_session_name=prior_name,
     )
     if not is_ssh:
         has_portable_base = (
@@ -529,7 +503,7 @@ def _inspect_named_session_target(
 
 
 # ------------------------------------------------------------------
-# Stage helpers: checked JSON writes and per-artifact rebasers
+# Stage helpers: checked JSON writes and slim artifact rebasers
 # ------------------------------------------------------------------
 
 
@@ -562,15 +536,7 @@ def _is_same_machine_copied_session(
                     prior_path = safe_expanduser(raw_prior).resolve()
                     if prior_path.is_dir() and prior_path != session_root:
                         return True
-
-    candidate_uuid: str | None = None
-    if isinstance(raw_u := record.get("session_uuid"), str) and raw_u.strip():
-        candidate_uuid = raw_u.strip()
-    elif isinstance(raw_cwd := record.get("agent_working_directory"), str) and raw_cwd.strip():
-        norm = raw_cwd.strip().replace("\\", "/").rstrip("/")
-        marker = f"/{SESSION_CWDS_DIR_NAME}/"
-        if marker in norm:
-            candidate_uuid = norm.rsplit(marker, 1)[-1].strip() or None
+    candidate_uuid = str(record.get("session_uuid") or "").strip()
     if candidate_uuid and "/" not in candidate_uuid and "\\" not in candidate_uuid:
         owner_file = (
             user_state_dir() / SESSION_CWDS_DIR_NAME / candidate_uuid / ".owner.json"
@@ -597,7 +563,7 @@ def _rebase_workflow_record_fields(
     relocated_copy: bool,
     copied_from_existing: bool,
     prior_session_name: str | None,
-) -> tuple[bool, Path, Path, str, dict[str, str], bool]:
+) -> tuple[bool, Path, str, bool]:
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     changed = False
@@ -638,23 +604,29 @@ def _rebase_workflow_record_fields(
             record.pop("standby_created_at", None)
             changed = True
 
-    if isinstance(wd := record.get("working_directory"), str) and wd:
-        rebased_wd = rebase_session_internal_path(wd, session_root)
-        next_wd = (
-            str(Path(rebased_wd).resolve())
-            if rebased_wd != wd and Path(rebased_wd).is_dir()
-            else (str(Path.cwd().resolve()) if not Path(wd).is_dir() or rebased_wd != wd else wd)
-        )
-        if next_wd != wd:
-            record["working_directory"] = next_wd
-            changed = True
+    if isinstance(wd := record.get("working_directory"), str) and wd.strip():
+        resolved_wd = resolve_session_path(session_root, wd)
+        if resolved_wd is None or not resolved_wd.is_dir():
+            rebased_wd = rebase_session_internal_path(wd, session_root)
+            next_wd_path = (
+                Path(rebased_wd).resolve()
+                if rebased_wd != wd
+                and not is_foreign_os_path(rebased_wd)
+                and Path(rebased_wd).is_dir()
+                else Path.cwd().resolve()
+            )
+            next_wd = to_session_relative_path(session_root, next_wd_path) or str(next_wd_path)
+            if next_wd != wd:
+                record["working_directory"] = next_wd
+                changed = True
 
-    eff_wd_str = record.get("working_directory")
+    eff_wd_raw = record.get("working_directory")
+    eff_wd_resolved = (
+        resolve_session_path(session_root, eff_wd_raw) if isinstance(eff_wd_raw, str) else None
+    )
     eff_wd = (
-        safe_expanduser(eff_wd_str).resolve()
-        if isinstance(eff_wd_str, str)
-        and eff_wd_str.strip()
-        and safe_expanduser(eff_wd_str).is_dir()
+        eff_wd_resolved
+        if eff_wd_resolved is not None and eff_wd_resolved.is_dir()
         else Path.cwd().resolve()
     )
 
@@ -671,8 +643,8 @@ def _rebase_workflow_record_fields(
         )
         for k, v in (
             ("session_uuid", suuid),
-            ("agent_working_directory", str(acwd)),
-            ("context_scope_root", str(scope)),
+            ("agent_working_directory", to_session_relative_path(session_root, acwd) or str(acwd)),
+            ("context_scope_root", to_session_relative_path(session_root, scope) or str(scope)),
         ):
             if record.get(k) != v:
                 record[k] = v
@@ -686,30 +658,28 @@ def _rebase_workflow_record_fields(
             record["cache_dir"] = str(fallback_cache)
             changed = True
 
-    if isinstance(saved_task := record.get("task"), str) and saved_task:
-        rebased_int = rebase_session_internal_path(saved_task, session_root)
-        if rebased_int != saved_task and Path(rebased_int).is_file():
-            if str(Path(rebased_int).resolve()) != saved_task:
-                record["task"] = str(Path(rebased_int).resolve())
+    if isinstance(saved_task := record.get("task"), str) and saved_task.strip():
+        resolved_task = resolve_session_path(session_root, saved_task)
+        if (
+            resolved_task is not None
+            and resolved_task.is_file()
+            and (not relocated_copy or is_inside(resolved_task, session_root))
+        ):
+            rel_task = to_session_relative_path(session_root, resolved_task)
+            if rel_task and rel_task != saved_task:
+                record["task"] = rel_task
                 changed = True
         elif (
-            not safe_expanduser(saved_task).is_file()
-            or (relocated_copy and not is_inside(safe_expanduser(saved_task), session_root))
-        ) and (
-            (
-                rtask := rebase_task_file_path(
-                    saved_task, session_root=session_root, prefer_portable=relocated_copy
-                )
+            rtask := rebase_task_file_path(
+                saved_task, session_root=session_root, prefer_portable=relocated_copy
             )
-            is not None
-            and str(rtask) != saved_task
-        ):
-            record["task"] = str(rtask)
-            changed = True
+        ) is not None:
+            stored_task = to_session_relative_path(session_root, rtask) or str(rtask)
+            if stored_task != saved_task:
+                record["task"] = stored_task
+                changed = True
 
     wf_name = WorkflowRunner.infer_saved_workflow_name(session_root, record)
-    wf_source_map: dict[str, str] = {}
-    rebased_spec_dir: Path | None = None
     if not is_ssh:
         saved_spec = str(record.get("workflow_spec") or wf_name)
         rebased_spec = rebase_workflow_spec(
@@ -721,126 +691,22 @@ def _rebase_workflow_record_fields(
             prior_session_name=prior_session_name,
             allow_co_relocated_sibling=not name_changed,
         )
-        rebased_spec_dir = resolve_local_workflow_spec_dir(rebased_spec)
-        target_str = str(rebased_spec_dir) if rebased_spec_dir is not None else rebased_spec
-        if saved_spec and target_str and saved_spec != target_str:
-            _register_workflow_source_alias(wf_source_map, saved_spec, target_str)
-        if rebased_spec != saved_spec:
-            record["workflow_spec"] = rebased_spec
+        spec_path, suffix = split_workflow_spec_class_suffix(rebased_spec)
+        stored_spec = (
+            f"{rel_spec}{suffix}"
+            if (rel_spec := to_session_relative_path(session_root, spec_path))
+            and rel_spec != spec_path
+            else rebased_spec
+        )
+        if stored_spec != saved_spec:
+            record["workflow_spec"] = stored_spec
             changed = True
-
-    if not is_ssh and _rebase_workflow_record_knowledge_dirs(
-        record,
-        session_root=session_root,
-        output_root=output_root,
-        eff_wd=eff_wd,
-        rebased_spec_dir=rebased_spec_dir,
-        relocated_copy=relocated_copy,
-        name_changed=name_changed,
-        prior_session_name=prior_session_name,
-    ):
-        changed = True
 
     if not is_ssh and _rebase_workflow_record_references(
         record, session_root=session_root, output_root=output_root, relocated_copy=relocated_copy
     ):
         changed = True
-    return changed, eff_cache, eff_wd, wf_name, wf_source_map, is_ssh
-
-
-def _rebase_workflow_record_knowledge_dirs(
-    record: dict[str, object],
-    *,
-    session_root: Path,
-    output_root: Path,
-    eff_wd: Path,
-    rebased_spec_dir: Path | None,
-    relocated_copy: bool,
-    name_changed: bool,
-    prior_session_name: str | None,
-) -> bool:
-    raw_kb_dirs = record.get("knowledge_dirs")
-    if not isinstance(raw_kb_dirs, list):
-        return False
-    runtime_kb_root = session_root / WorkflowConfig.RUNTIME_DIR_NAME / "knowledge"
-    rebased_dirs: list[str] = []
-    changed = False
-    for entry in raw_kb_dirs:
-        if not isinstance(entry, str) or not entry.strip():
-            continue
-        raw_kb = entry.strip()
-        next_kb = _rebase_knowledge_dir_entry(
-            raw_kb,
-            session_root=session_root,
-            output_root=output_root,
-            eff_wd=eff_wd,
-            runtime_kb_root=runtime_kb_root,
-            rebased_spec_dir=rebased_spec_dir,
-            relocated_copy=relocated_copy,
-            name_changed=name_changed,
-            prior_session_name=prior_session_name,
-        )
-        changed |= next_kb != entry
-        if next_kb not in rebased_dirs:
-            rebased_dirs.append(next_kb)
-    if rebased_dirs != raw_kb_dirs:
-        record["knowledge_dirs"] = rebased_dirs
-        changed = True
-    return changed
-
-
-def _rebase_knowledge_dir_entry(
-    raw_kb: str,
-    *,
-    session_root: Path,
-    output_root: Path,
-    eff_wd: Path,
-    runtime_kb_root: Path,
-    rebased_spec_dir: Path | None,
-    relocated_copy: bool,
-    name_changed: bool,
-    prior_session_name: str | None,
-) -> str:
-    rebased_int = rebase_session_internal_path(raw_kb, session_root)
-    if rebased_int != raw_kb and Path(rebased_int).is_dir():
-        return str(Path(rebased_int).resolve())
-    if (
-        ws := resolve_session_workspace_subpath(
-            raw_kb,
-            session_root=session_root,
-            output_root=output_root,
-            prior_session_name=prior_session_name,
-            require_own_session=name_changed,
-        )
-    ) is not None and ws.is_dir():
-        return str(ws.resolve())
-    foreign = is_foreign_os_path(raw_kb)
-    existing_local = not foreign and safe_expanduser(raw_kb).is_dir()
-    if existing_local and not relocated_copy:
-        return str(safe_expanduser(raw_kb).resolve())
-    norm = raw_kb.replace("\\", "/").rstrip("/")
-    if rebased_spec_dir is not None and norm.endswith("/knowledge"):
-        cand = (rebased_spec_dir / "knowledge").resolve()
-        if cand.is_dir():
-            return str(cand)
-    if "/knowledge/" in norm:
-        tail = norm.rsplit("/knowledge/", 1)[1].strip("/")
-        if tail:
-            for base in (
-                *((rebased_spec_dir / "knowledge",) if rebased_spec_dir is not None else ()),
-                runtime_kb_root,
-                eff_wd / "knowledge",
-                Path.cwd() / "knowledge",
-            ):
-                cand = (base / tail).resolve()
-                if cand.is_dir():
-                    return str(cand)
-    leaf = norm.rsplit("/", 1)[-1].strip()
-    if leaf and (cand := (runtime_kb_root / leaf).resolve()).is_dir():
-        return str(cand)
-    if existing_local:
-        return str(safe_expanduser(raw_kb).resolve())
-    return rebased_int if rebased_int != raw_kb else raw_kb
+    return changed, eff_cache, wf_name, is_ssh
 
 
 def _rebase_workflow_record_references(
@@ -859,11 +725,11 @@ def _rebase_workflow_record_references(
         ref_dir = str(entry.get("directory") or "").strip()
         sib = (output_root / ref_name).resolve()
         foreign = is_foreign_os_path(ref_dir)
-        cand = safe_expanduser(ref_dir) if (ref_dir and not foreign) else Path()
+        cand = safe_expanduser(ref_dir) if (ref_dir and not foreign) else None
         if relocated_copy and sib.is_dir() and sib != session_root:
             rebased.append({"name": ref_name, "directory": str(sib)})
             changed |= str(sib) != ref_dir
-        elif ref_dir and not foreign and cand.is_dir() and cand.resolve() != session_root:
+        elif cand is not None and cand.is_dir() and cand.resolve() != session_root:
             rebased.append({"name": ref_name, "directory": str(cand.resolve())})
         elif sib.is_dir() and sib != session_root:
             rebased.append({"name": ref_name, "directory": str(sib)})
@@ -898,308 +764,41 @@ def _clean_relocated_transient_markers(runtime_dir: Path) -> None:
                     entry.unlink(missing_ok=True)
 
 
-def _register_workflow_source_alias(source_map: dict[str, str], raw: str, target: str) -> None:
-    cleaned = raw.strip()
-    if not cleaned or not target:
-        return
-    source_map[cleaned] = target
-    stripped = split_workflow_spec_class_suffix(cleaned)[0].replace("\\", "/").rstrip("/")
-    source_map[stripped] = target
-    source_map[
-        stripped.removesuffix("/workflow.py")
-        if stripped.endswith("/workflow.py")
-        else f"{stripped}/workflow.py"
-    ] = target
-
-
-def _lookup_mapped_workflow_dir(raw: str, source_map: Mapping[str, str] | None) -> Path | None:
-    if not raw or not source_map:
-        return None
-    norm = split_workflow_spec_class_suffix(raw.strip())[0].replace("\\", "/").rstrip("/")
-    for key in (raw.strip(), norm, f"{norm}/workflow.py"):
-        if (mapped := source_map.get(key)) and (
-            res := resolve_local_workflow_spec_dir(mapped)
-        ) is not None:
-            return res
-    return None
-
-
-def _rebase_co_relocated_ws_str(
-    raw: str,
-    *,
-    session_root: Path,
-    output_root: Path,
-    name_changed: bool,
-    prior_session_name: str | None,
-) -> str | None:
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-    path_txt, suffix = split_workflow_spec_class_suffix(cleaned)
-    rebased_int = rebase_session_internal_path(path_txt, session_root)
-    if rebased_int != path_txt and is_inside(Path(rebased_int), session_root):
-        return f"{rebased_int}{suffix}"
-    if name_changed:
-        return None
-    if (
-        ws := resolve_session_workspace_subpath(
-            path_txt,
-            session_root=session_root,
-            output_root=output_root,
-            prior_session_name=prior_session_name,
-        )
-    ) is not None:
-        if ws.is_dir() and suffix and (ws / "workflow.py").is_file():
-            return f"{(ws / 'workflow.py').resolve()}{suffix}"
-        return f"{ws}{suffix}"
-    parts = [p for p in path_txt.replace("\\", "/").split("/") if p]
-    if WorkflowConfig.WORKSPACES_DIR_NAME not in parts:
-        return None
-    idx = len(parts) - 1 - parts[::-1].index(WorkflowConfig.WORKSPACES_DIR_NAME)
-    if idx < 1 or idx + 1 >= len(parts):
-        return None
-    owner, tail = parts[idx - 1], parts[idx + 1 :]
-    if owner in {session_root.name, *([prior_session_name] if prior_session_name else ())}:
-        return f"{session_root.joinpath(WorkflowConfig.WORKSPACES_DIR_NAME, *tail)}{suffix}"
-    sib = output_root / owner
-    if (sib / WorkflowConfig.RUNTIME_DIR_NAME).is_dir():
-        return f"{sib.resolve().joinpath(WorkflowConfig.WORKSPACES_DIR_NAME, *tail)}{suffix}"
-    return None
-
-
 def _rebase_active_workflow_record(
     session_root: Path,
     *,
     output_root: Path,
     fallback_workflow_name: str,
-    prefer_portable_overlay: bool,
-    name_changed: bool,
-    workflow_source_map: dict[str, str],
     prior_session_name: str | None,
 ) -> bool:
-    rt = session_root / WorkflowConfig.RUNTIME_DIR_NAME
-    active_path = rt / "active_workflow.json"
+    active_path = session_root / WorkflowConfig.RUNTIME_DIR_NAME / "active_workflow.json"
     if not active_path.is_file():
         return True
     payload = read_json_object(active_path)
     if payload is None:
         return True
-    is_active = payload.get("status") == "active"
-    portable_active = rt / PORTABLE_ACTIVE_WORKFLOW_DIR_NAME
     changed = False
-
-    def _resolve_dir_field(raw: str, *, allow_portable: bool) -> Path | None:
-        rebased_int = rebase_session_internal_path(raw, session_root)
-        mapped = _lookup_mapped_workflow_dir(raw, workflow_source_map)
-        in_sess: Path | None = None
-        if (
-            (prefer_portable_overlay or not Path(raw).is_dir())
-            and not is_inside(safe_expanduser(raw), session_root)
-            and (
-                cand := resolve_session_workspace_subpath(
-                    raw,
-                    session_root=session_root,
-                    output_root=output_root,
-                    prior_session_name=prior_session_name,
-                    require_own_session=name_changed,
-                )
-            )
-            is not None
-        ):
-            in_sess = resolve_local_workflow_spec_dir(str(cand))
-        needs = (
-            not Path(raw).is_dir()
-            or (in_sess is not None and str(in_sess) != raw)
-            or (rebased_int != raw and not is_inside(safe_expanduser(raw), session_root))
-            or (
-                prefer_portable_overlay
-                and mapped is not None
-                and not is_inside(safe_expanduser(raw), session_root)
-            )
-            or (
-                allow_portable
-                and prefer_portable_overlay
-                and (portable_active / "workflow.py").is_file()
-                and not is_inside(Path(raw), session_root)
-            )
-        )
-        if not needs:
-            if allow_portable and (portable_active / "workflow.py").is_file():
-                _register_workflow_source_alias(
-                    workflow_source_map, raw, str(portable_active.resolve())
-                )
-            return Path(raw)
-        if rebased_int != raw and (r := resolve_local_workflow_spec_dir(rebased_int)) is not None:
-            return r
-        if in_sess is not None:
-            return in_sess
-        if (
-            allow_portable
-            and prefer_portable_overlay
-            and (portable_active / "workflow.py").is_file()
-        ):
-            return portable_active.resolve()
-        if mapped is not None:
-            return mapped
-        sib = resolve_session_workspace_subpath(
-            raw,
-            session_root=session_root,
-            output_root=output_root,
-            prior_session_name=prior_session_name,
-        )
-        if not allow_portable:
-            return resolve_local_workflow_spec_dir(str(sib)) if sib is not None else None
-        if sib is not None and (rs := resolve_local_workflow_spec_dir(str(sib))) is not None:
-            return rs
-        if (portable_active / "workflow.py").is_file():
-            return portable_active.resolve()
-        return resolve_local_workflow_spec_dir(
-            rebase_workflow_spec(
-                raw,
-                fallback_workflow_name=fallback_workflow_name,
-                session_root=session_root,
-                output_root=output_root,
-                prior_session_name=prior_session_name,
-            )
-        )
-
-    for key, allow_port in (
-        ("workflow_dir", is_active),
-        ("fallback_dir", not is_active),
-        ("previous_workflow_dir", False),
-    ):
+    for key in ("workflow_dir", "fallback_dir", "previous_workflow_dir"):
         raw_val = str(payload.get(key) or "").strip()
         if not raw_val:
             continue
-        res = _resolve_dir_field(raw_val, allow_portable=allow_port)
-        if res is not None:
-            if _lookup_mapped_workflow_dir(raw_val, workflow_source_map) is None:
-                _register_workflow_source_alias(workflow_source_map, raw_val, str(res))
-            if str(res) != raw_val:
-                payload[key] = str(res)
-                changed = True
-        elif key == "workflow_dir" and is_active:
-            try:
-                active_path.unlink(missing_ok=True)
-                return True
-            except OSError as error:
-                logger.warning(
-                    "Failed removing broken active_workflow.json {}: {}", active_path, error
-                )
-                return False
-        elif key in ("workflow_dir", "previous_workflow_dir"):
-            next_val = _rebase_co_relocated_ws_str(
-                raw_val,
-                session_root=session_root,
-                output_root=output_root,
-                name_changed=name_changed,
-                prior_session_name=prior_session_name,
-            )
-            if key == "workflow_dir" and next_val is None:
-                next_val = rebase_session_internal_path(raw_val, session_root)
-            if payload.get(key) != next_val:
-                payload[key] = next_val
-                changed = True
-        else:
-            payload[key] = None
+        rebased = rebase_session_internal_path(raw_val, session_root)
+        stored = to_session_relative_path(session_root, rebased) or rebased
+        if stored != raw_val:
+            payload[key] = stored
             changed = True
-
     if host_spec := str(payload.get("host_workflow_spec") or "").strip():
         rebased_host = rebase_workflow_spec(
             host_spec,
             fallback_workflow_name=fallback_workflow_name,
             session_root=session_root,
             output_root=output_root,
-            prefer_portable=prefer_portable_overlay,
             prior_session_name=prior_session_name,
-            allow_co_relocated_sibling=not name_changed,
         )
         if rebased_host != host_spec:
             payload["host_workflow_spec"] = rebased_host
             changed = True
     return _write_json_checked(active_path, payload) if changed else True
-
-
-def _rebase_workflow_archive_history(
-    session_root: Path,
-    *,
-    workflow_source_map: dict[str, str],
-    output_root: Path,
-    relocated_copy: bool,
-    name_changed: bool,
-    prior_session_name: str | None,
-) -> bool:
-    history_path = (
-        session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow_archive" / "history.jsonl"
-    )
-    if not history_path.is_file():
-        return True
-    try:
-        raw_lines = history_path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        return False
-    updated: list[str] = []
-    changed = False
-    for raw_line in raw_lines:
-        stripped = raw_line.strip()
-        if not stripped:
-            continue
-        try:
-            entry = json.loads(stripped)
-        except json.JSONDecodeError:
-            updated.append(stripped)
-            continue
-        if not isinstance(entry, dict):
-            updated.append(stripped)
-            continue
-        arch_raw = str(entry.get("archived_workflow_dir") or "").strip()
-        rebased_arch = rebase_session_internal_path(arch_raw, session_root) if arch_raw else ""
-        if rebased_arch != arch_raw:
-            entry["archived_workflow_dir"] = rebased_arch
-            changed = True
-        for spec_key in ("previous_workflow_spec", "next_workflow_dir"):
-            raw_spec = str(entry.get(spec_key) or "").strip()
-            if not raw_spec:
-                continue
-            if (
-                spec_key == "previous_workflow_spec"
-                and rebased_arch
-                and Path(rebased_arch).is_dir()
-            ):
-                _register_workflow_source_alias(workflow_source_map, raw_spec, rebased_arch)
-            path_txt, suffix = split_workflow_spec_class_suffix(raw_spec)
-            rebased_val = (
-                _rebase_co_relocated_ws_str(
-                    raw_spec,
-                    session_root=session_root,
-                    output_root=output_root,
-                    name_changed=name_changed,
-                    prior_session_name=prior_session_name,
-                )
-                if relocated_copy or not safe_expanduser(path_txt).exists()
-                else None
-            )
-            if rebased_val is None:
-                int_val = rebase_session_internal_path(path_txt, session_root)
-                rebased_val = f"{int_val}{suffix}" if int_val != path_txt else raw_spec
-            if rebased_val != raw_spec:
-                entry[spec_key] = rebased_val
-                changed = True
-                if (
-                    spec_key == "previous_workflow_spec"
-                    and rebased_arch
-                    and Path(rebased_arch).is_dir()
-                ):
-                    _register_workflow_source_alias(workflow_source_map, rebased_val, rebased_arch)
-        updated.append(json.dumps(entry, ensure_ascii=False))
-    if not changed:
-        return True
-    try:
-        write_private_text(history_path, "\n".join(updated) + "\n", newline="\n")
-        return True
-    except OSError as error:
-        logger.warning("Failed writing {}: {}", history_path, error)
-        return False
 
 
 def _rebase_parent_outer_session_pointer(
@@ -1241,10 +840,6 @@ def _rebase_workflow_checkpoint_file(
     rebased_references: Sequence[object] | None,
     enclosing_parent: Path | None,
     is_ssh: bool = False,
-    name_changed: bool = False,
-    prior_session_name: str | None = None,
-    workflow_source_map: Mapping[str, str] | None = None,
-    working_directory: Path | None = None,
 ) -> bool:
     ckpt_path = (
         session_root
@@ -1257,8 +852,6 @@ def _rebase_workflow_checkpoint_file(
     payload = read_json_object(ckpt_path)
     if payload is None:
         return True
-    from forersi.sessions.manager import resolve_session_storage
-
     changed = False
 
     def _rebase_ext(raw_ref: str) -> str:
@@ -1277,256 +870,35 @@ def _rebase_workflow_checkpoint_file(
             sib = (output_root / leaf).resolve()
             if sib != session_root and sib.is_dir():
                 return str(sib) if looks_path else leaf
-            if not is_ssh:
-                with suppress(OSError, sqlite3.Error):
-                    bound = (resolve_session_storage(leaf, output_root).resolve() / leaf).resolve()
-                    if bound != session_root and bound.is_dir():
-                        return str(bound)
         return raw_ref
 
-    def _rebase_workflow_dir_ref(raw_wf: str, *, inner_root: Path | None = None) -> str:
-        cleaned = raw_wf.strip()
-        if not cleaned:
-            return raw_wf
-        spec_path, suffix = split_workflow_spec_class_suffix(cleaned)
-        if not looks_like_workflow_path_spec(spec_path):
-            return raw_wf
-        rebased_int = rebase_session_internal_path(spec_path, session_root)
-        if rebased_int != spec_path and Path(rebased_int).exists():
-            return f"{Path(rebased_int).resolve()}{suffix}"
-        if inner_root is not None:
-            rebased_inner = rebase_session_internal_path(spec_path, inner_root)
-            if rebased_inner != spec_path and Path(rebased_inner).exists():
-                return f"{Path(rebased_inner).resolve()}{suffix}"
-        foreign = is_foreign_os_path(spec_path)
-        if relocated_copy or foreign or not safe_expanduser(spec_path).exists():
-            if (
-                ws := resolve_session_workspace_subpath(
-                    spec_path,
-                    session_root=session_root,
-                    output_root=output_root,
-                    prior_session_name=prior_session_name,
-                    require_own_session=name_changed,
-                )
-            ) is not None:
-                if ws.is_dir() and suffix and (ws / "workflow.py").is_file():
-                    return f"{(ws / 'workflow.py').resolve()}{suffix}"
-                return f"{ws.resolve()}{suffix}"
-            if (mapped := _lookup_mapped_workflow_dir(cleaned, workflow_source_map)) is not None:
-                if suffix and (mapped / "workflow.py").is_file():
-                    return f"{(mapped / 'workflow.py').resolve()}{suffix}"
-                return f"{mapped}{suffix}"
-            if (archived := resolve_archived_workflow_source(session_root, spec_path)) is not None:
-                if suffix and (archived / "workflow.py").is_file():
-                    return f"{(archived / 'workflow.py').resolve()}{suffix}"
-                return f"{archived}{suffix}"
-            if (
-                co_rebased := _rebase_co_relocated_ws_str(
-                    cleaned,
-                    session_root=session_root,
-                    output_root=output_root,
-                    name_changed=name_changed,
-                    prior_session_name=prior_session_name,
-                )
-            ) is not None:
-                return co_rebased
-        return raw_wf
-
-    def _rebase_inner_task(raw_task: str, *, inner_root: Path | None = None) -> str:
-        cleaned = raw_task.strip()
-        if not cleaned:
-            return raw_task
-        rebased_int = rebase_session_internal_path(cleaned, session_root)
-        if rebased_int != cleaned and Path(rebased_int).is_file():
-            return str(Path(rebased_int).resolve())
-        if inner_root is not None:
-            rebased_inner = rebase_session_internal_path(cleaned, inner_root)
-            if rebased_inner != cleaned and Path(rebased_inner).is_file():
-                return str(Path(rebased_inner).resolve())
-        foreign = is_foreign_os_path(cleaned)
-        if relocated_copy or foreign or not safe_expanduser(cleaned).is_file():
-            norm = cleaned.replace("\\", "/")
-            if "/tasks/" in norm:
-                tail = norm.split("/tasks/", 1)[1]
-                for base in (working_directory, Path.cwd()):
-                    if base is not None:
-                        cand = (base / "tasks" / tail).resolve()
-                        if cand.is_file():
-                            return str(cand)
-            from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
-                builtin_task_name_for_path,
-                discover_builtin_tasks,
-            )
-
-            if (bname := builtin_task_name_for_path(cleaned)) is not None and (
-                bpath := discover_builtin_tasks().get(bname)
-            ) is not None:
-                return str(bpath)
-            if inner_root is not None:
-                inner_portable = (
-                    inner_root / WorkflowConfig.RUNTIME_DIR_NAME / "task" / PORTABLE_TASK_FILENAME
-                )
-                if inner_portable.is_file():
-                    return str(inner_portable.resolve())
-        return raw_task
-
     if isinstance(raw_t := payload.get("target_session"), str) and raw_t.strip():
-        if enclosing_parent is not None and not rebased_references:
-            next_t = str(enclosing_parent.resolve())
-        else:
-            next_t = _rebase_ext(raw_t)
-            if (
-                next_t == raw_t
-                and not is_ssh
-                and rebased_references
-                and isinstance(rebased_references[0], dict)
-            ):
-                first_dir = str(rebased_references[0].get("directory") or "").strip()
-                if (
-                    first_dir
-                    and Path(first_dir).is_dir()
-                    and (relocated_copy or not safe_expanduser(raw_t).is_dir())
-                ):
-                    next_t = str(Path(first_dir).resolve())
+        next_t = (
+            str(enclosing_parent.resolve())
+            if enclosing_parent is not None and not rebased_references
+            else _rebase_ext(raw_t)
+        )
         if next_t != raw_t:
             payload["target_session"] = next_t
             changed = True
-
-    if (
-        isinstance(raw_ai := payload.get("active_inner_session"), str)
-        and raw_ai.strip()
-        and (next_ai := _rebase_ext(raw_ai)) != raw_ai
-    ):
-        payload["active_inner_session"] = next_ai
-        changed = True
-    if (
-        isinstance(raw_si := payload.get("staged_inner_session"), str)
-        and raw_si.strip()
-        and (next_si := _rebase_ext(raw_si)) != raw_si
-    ):
-        payload["staged_inner_session"] = next_si
-        changed = True
-
-    active_inner_dir: Path | None = None
-    for inner_key in ("active_inner_session", "staged_inner_session"):
-        if isinstance(raw_inner := payload.get(inner_key), str) and raw_inner.strip():
-            cand = (
-                safe_expanduser(raw_inner)
-                if ("/" in raw_inner or "\\" in raw_inner)
-                else (output_root / raw_inner.strip())
-            )
-            if not is_foreign_os_path(raw_inner) and cand.is_dir():
-                active_inner_dir = cand.resolve()
-                break
-
-    if (
-        isinstance(raw_sw := payload.get("staged_inner_workflow"), str)
-        and raw_sw.strip()
-        and (next_sw := _rebase_workflow_dir_ref(raw_sw, inner_root=active_inner_dir)) != raw_sw
-    ):
-        payload["staged_inner_workflow"] = next_sw
-        changed = True
-    if (
-        isinstance(raw_st := payload.get("staged_inner_task_file"), str)
-        and raw_st.strip()
-        and (next_st := _rebase_inner_task(raw_st, inner_root=active_inner_dir)) != raw_st
-    ):
-        payload["staged_inner_task_file"] = next_st
-        changed = True
-    if isinstance(raw_hyp := payload.get("first_lap_hypothesis"), dict):
-        next_hyp = dict(raw_hyp)
-        hyp_changed = False
-        for hyp_key in ("switched_workflow_dir", "previous_workflow_dir"):
-            if isinstance(raw_dir := next_hyp.get(hyp_key), str) and raw_dir.strip():
-                next_dir = _rebase_workflow_dir_ref(raw_dir, inner_root=active_inner_dir)
-                if next_dir != raw_dir:
-                    next_hyp[hyp_key] = next_dir
-                    hyp_changed = True
-        if hyp_changed:
-            payload["first_lap_hypothesis"] = next_hyp
+    for key in ("active_inner_session", "staged_inner_session"):
+        if (
+            isinstance(val := payload.get(key), str)
+            and val.strip()
+            and (next_val := _rebase_ext(val)) != val
+        ):
+            payload[key] = next_val
             changed = True
-    if isinstance(raw_rr := payload.get("repository_root"), str) and raw_rr.strip():
-        next_rr = raw_rr
-        rebased_rr_int = rebase_session_internal_path(raw_rr, session_root)
-        if rebased_rr_int != raw_rr and Path(rebased_rr_int).is_dir():
-            next_rr = str(Path(rebased_rr_int).resolve())
-        elif is_foreign_os_path(raw_rr) or not safe_expanduser(raw_rr).is_dir():
-            eff_base = working_directory if working_directory is not None else Path.cwd().resolve()
-            git_root = resolve_enclosing_git_root(eff_base)
-            portable_base = (
-                session_root / WorkflowConfig.WORKSPACES_DIR_NAME / PORTABLE_BASELINE_WORKSPACE_NAME
-            )
-            if (git_root / ".git").exists():
-                next_rr = str(git_root)
-            elif portable_base.is_dir():
-                next_rr = str(portable_base.resolve())
-            elif eff_base.is_dir():
-                next_rr = str(eff_base.resolve())
-        if next_rr != raw_rr:
-            payload["repository_root"] = next_rr
-            changed = True
-
     if isinstance(raw_mi := payload.get("managed_inner_sessions"), list):
         next_mi = [_rebase_ext(x) if isinstance(x, str) else x for x in raw_mi]
         if next_mi != raw_mi:
             payload["managed_inner_sessions"] = next_mi
             changed = True
-    if isinstance(raw_ci := payload.get("candidate_inner_sessions"), dict):
-        next_ci = {
-            str(k): (
-                [_rebase_ext(x) if isinstance(x, str) else x for x in v]
-                if isinstance(v, list)
-                else v
-            )
-            for k, v in raw_ci.items()
-        }
-        if next_ci != raw_ci:
-            payload["candidate_inner_sessions"] = next_ci
-            changed = True
-    if isinstance(raw_wm := payload.get("inner_session_active_watermarks"), dict):
-        next_wm: dict[str, object] = {}
-        for k, v in raw_wm.items():
-            if isinstance(k, str):
-                rk = _rebase_ext(k)
-                prev = next_wm.get(rk)
-                next_wm[rk] = (
-                    max(prev, v)
-                    if isinstance(prev, int | float) and isinstance(v, int | float)
-                    else v
-                )
-        if next_wm != raw_wm:
-            payload["inner_session_active_watermarks"] = next_wm
-            changed = True
-    if isinstance(raw_ret := payload.get("retired_records"), dict):
-        next_ret: dict[str, list[str]] = {}
-        ret_changed = False
-        for m, paths in raw_ret.items():
-            if not isinstance(paths, list):
-                continue
-            dedup: list[str] = []
-            for p in paths:
-                if isinstance(p, str):
-                    rp = rebase_session_internal_path(p, session_root)
-                    ret_changed |= rp != p
-                    if rp not in dedup:
-                        dedup.append(rp)
-            next_ret[str(m)] = dedup
-        if ret_changed:
-            payload["retired_records"] = next_ret
-            changed = True
-    if isinstance(raw_cyc := payload.get("pending_cycle_state"), dict):
-        next_cyc = dict(raw_cyc)
-        cyc_changed = False
-        for k in ("draft_report_path", "review_path"):
-            if isinstance(v := next_cyc.get(k), str) and v.strip():
-                rv = rebase_session_internal_path(v, session_root, include_watchdog_reports=True)
-                if rv != v:
-                    next_cyc[k] = rv
-                    cyc_changed = True
-        if cyc_changed:
-            payload["pending_cycle_state"] = next_cyc
-            changed = True
-    if relocated_copy and isinstance(raw_ir := payload.get("interrupted_runs"), dict):
+    if (
+        relocated_copy
+        and not is_ssh
+        and isinstance(raw_ir := payload.get("interrupted_runs"), dict)
+    ):
         for entry in raw_ir.values():
             if isinstance(entry, dict):
                 for pk in ("pid", "pid_created_at"):
@@ -1561,15 +933,17 @@ def _rebase_subworkflow_records(
             ):
                 continue
             raw_dir = str(entry.get("directory") or "").strip()
+            canonical_rel = f"{WorkflowConfig.SUBWORKFLOWS_DIR_NAME}/{sub_name}"
             local_sub = (sub_root / sub_name).resolve()
             norm_raw = raw_dir.replace("\\", "/").rstrip("/")
             if (
                 not raw_dir
                 or local_sub.is_dir()
-                or norm_raw.endswith(f"/{WorkflowConfig.SUBWORKFLOWS_DIR_NAME}/{sub_name}")
+                or norm_raw.endswith(f"/{canonical_rel}")
+                or is_foreign_os_path(raw_dir)
                 or not safe_expanduser(raw_dir).is_dir()
-            ) and raw_dir != str(local_sub):
-                entry["directory"] = str(local_sub)
+            ) and raw_dir != canonical_rel:
+                entry["directory"] = canonical_rel
                 changed = True
         if changed:
             ok &= _write_json_checked(sub_record, payload)
@@ -1633,124 +1007,63 @@ def _rebase_lineage_workspaces(
     session_root: Path,
     *,
     prefer_portable_baseline: bool,
-    workflow_source_map: Mapping[str, str],
-    output_root: Path,
-    prior_session_name: str | None,
 ) -> bool:
     db_path = session_root / "explorations" / "lineage.sqlite3"
     if not db_path.is_file():
         return True
     try:
-        with closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
-            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(explorations)").fetchall()}
+        with open_session_sqlite(db_path, writable=True) as conn:
+            with closing(conn.execute("PRAGMA table_info(explorations)")) as info_cur:
+                cols = {str(r[1]) for r in info_cur.fetchall()}
             has_src = "workflow_source" in cols
-            rows = conn.execute(
-                "SELECT exploration_id, code_workspace_path"
-                + (", workflow_source" if has_src else ", NULL")
-                + " FROM explorations"
-            ).fetchall()
+            with closing(
+                conn.execute(
+                    "SELECT exploration_id, code_workspace_path"
+                    + (", workflow_source" if has_src else ", NULL")
+                    + " FROM explorations"
+                )
+            ) as row_cur:
+                rows = row_cur.fetchall()
             ws_updates: list[tuple[str, str]] = []
             src_updates: list[tuple[str, str]] = []
+            sync_ids: list[str] = []
             for eid, raw_ws, raw_src in rows:
+                eid_str = str(eid)
                 if raw_ws:
                     rebased = rebase_workspace_path_string(
                         str(raw_ws),
                         session_root,
-                        exploration_id=str(eid),
+                        exploration_id=eid_str,
                         prefer_portable_baseline=prefer_portable_baseline,
                     )
-                    if rebased and rebased != raw_ws:
-                        ws_updates.append((rebased, str(eid)))
+                    stored = to_session_relative_path(session_root, rebased) if rebased else rebased
+                    if stored and stored != raw_ws:
+                        ws_updates.append((stored, eid_str))
+                    sync_ids.append(eid_str)
                 if has_src and isinstance(raw_src, str) and raw_src.strip():
-                    rebased_src = _rebase_node_workflow_source(
-                        raw_src,
-                        session_root=session_root,
-                        prefer_portable=prefer_portable_baseline,
-                        workflow_source_map=workflow_source_map,
-                        output_root=output_root,
-                        prior_session_name=prior_session_name,
-                    )
-                    if rebased_src != raw_src:
-                        src_updates.append((rebased_src, str(eid)))
-            if ws_updates or src_updates:
-                with conn:
-                    if ws_updates:
-                        conn.executemany(
-                            "UPDATE explorations SET code_workspace_path = ? WHERE exploration_id = ?",
-                            ws_updates,
-                        )
-                    if src_updates:
-                        conn.executemany(
-                            "UPDATE explorations SET workflow_source = ? WHERE exploration_id = ?",
-                            src_updates,
-                        )
-                sync_rebased_exploration_files(
-                    session_root, conn, [*(e for _, e in ws_updates), *(e for _, e in src_updates)]
+                    src_path, suffix = split_workflow_spec_class_suffix(raw_src.strip())
+                    rebased_src = rebase_session_internal_path(src_path, session_root)
+                    stored_src = to_session_relative_path(session_root, rebased_src) or rebased_src
+                    final_src = f"{stored_src}{suffix}"
+                    if final_src != raw_src:
+                        src_updates.append((final_src, eid_str))
+                        sync_ids.append(eid_str)
+            if ws_updates:
+                conn.executemany(
+                    "UPDATE explorations SET code_workspace_path = ? WHERE exploration_id = ?",
+                    ws_updates,
                 )
+            if src_updates:
+                conn.executemany(
+                    "UPDATE explorations SET workflow_source = ? WHERE exploration_id = ?",
+                    src_updates,
+                )
+            if sync_ids:
+                sync_rebased_exploration_files(session_root, conn, sync_ids)
         return True
-    except sqlite3.Error as error:
+    except (sqlite3.Error, OSError) as error:
         logger.warning("Failed SQLite workspace rebase for {}: {}", db_path, error)
         return False
-
-
-def _rebase_node_workflow_source(
-    raw_source: str,
-    *,
-    session_root: Path,
-    prefer_portable: bool,
-    workflow_source_map: Mapping[str, str],
-    output_root: Path,
-    prior_session_name: str | None,
-) -> str:
-    cleaned = raw_source.strip()
-    if not cleaned:
-        return raw_source
-    src_path = split_workflow_spec_class_suffix(cleaned)[0]
-    rebased_int = rebase_session_internal_path(src_path, session_root)
-    if rebased_int != src_path:
-        return rebased_int
-    if not looks_like_workflow_path_spec(src_path):
-        return raw_source
-    local_dir = resolve_local_workflow_spec_dir(src_path)
-    if local_dir is not None and not prefer_portable and is_inside(local_dir, session_root):
-        return str(local_dir)
-    if (
-        prefer_portable
-        and not is_inside(safe_expanduser(src_path), session_root)
-        and (
-            in_ws := resolve_session_workspace_subpath(
-                src_path,
-                session_root=session_root,
-                output_root=output_root,
-                prior_session_name=prior_session_name,
-                require_own_session=True,
-            )
-        )
-        is not None
-        and (res := resolve_local_workflow_spec_dir(str(in_ws))) is not None
-    ):
-        return str(res)
-    norm_key = src_path.replace("\\", "/").rstrip("/")
-    if prefer_portable or local_dir is None:
-        if mapped := (workflow_source_map.get(cleaned) or workflow_source_map.get(norm_key)):
-            return mapped
-        if (archived := resolve_archived_workflow_source(session_root, src_path)) is not None:
-            return str(archived)
-    if (
-        local_dir is None
-        and (
-            ws := resolve_session_workspace_subpath(
-                src_path,
-                session_root=session_root,
-                output_root=output_root,
-                prior_session_name=prior_session_name,
-            )
-        )
-        is not None
-        and (res := resolve_local_workflow_spec_dir(str(ws))) is not None
-    ):
-        return str(res)
-    return raw_source
 
 
 def _reconcile_relocated_harness_storage(session_root: Path) -> bool:

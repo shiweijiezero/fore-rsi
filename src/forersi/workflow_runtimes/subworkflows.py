@@ -251,6 +251,8 @@ def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBindi
     if not isinstance(raw_items, list):
         return ()
 
+    from forersi.sessions.location import resolve_session_path
+
     session_root = session_directory.resolve()
     sub_root = subworkflows_directory(session_root)
     bindings: list[SubworkflowBinding] = []
@@ -268,10 +270,11 @@ def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBindi
             not raw_dir
             or local_fallback.is_dir()
             or normalized_raw.endswith(f"/{WorkflowConfig.SUBWORKFLOWS_DIR_NAME}/{name}")
+            or normalized_raw == f"{WorkflowConfig.SUBWORKFLOWS_DIR_NAME}/{name}"
         ):
             resolved_dir = local_fallback
         else:
-            resolved_dir = Path(raw_dir).expanduser().resolve()
+            resolved_dir = resolve_session_path(session_root, raw_dir) or local_fallback
         if resolved_dir == session_root:
             continue
         wf_name = str(
@@ -313,12 +316,15 @@ def upsert_subworkflow_binding(
                 break
         if not replaced:
             existing.append(binding)
+        from forersi.sessions.location import to_session_relative_path
+
         serialized = {
             "subworkflows": [
                 {
                     "name": item.name,
                     "workflow_name": item.workflow_name,
-                    "directory": str(item.directory),
+                    "directory": to_session_relative_path(session_directory, item.directory)
+                    or str(item.directory),
                     "node_id": item.node_id,
                     "state": item.state,
                     "summary": item.summary,
@@ -351,12 +357,15 @@ def remove_subworkflow_binding(session_directory: Path, name: str) -> None:
             with suppress(OSError):
                 record_file.unlink(missing_ok=True)
             return
+        from forersi.sessions.location import to_session_relative_path
+
         serialized = {
             "subworkflows": [
                 {
                     "name": item.name,
                     "workflow_name": item.workflow_name,
-                    "directory": str(item.directory),
+                    "directory": to_session_relative_path(session_directory, item.directory)
+                    or str(item.directory),
                     "node_id": item.node_id,
                     "state": item.state,
                     "summary": item.summary,

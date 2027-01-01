@@ -168,19 +168,20 @@ pub struct TerminalState {
     dormant_inner_size: std::sync::atomic::AtomicU32,
 }
 
-impl Drop for TerminalState {
-    fn drop(&mut self) {
-        if self.dormant {
-            dormant_buffer_cache().remove(&self.id);
-        }
-    }
-}
-
 const DORMANT_INITIAL_TAIL_LINES: usize = 600;
 const DORMANT_FOLD_OSC_PREFIX: &str = "\x1b]777;fold;";
-const MAX_DORMANT_RAW_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_DORMANT_RAW_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DORMANT_RENDERED_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DORMANT_RENDERED_CACHE_ENTRIES: usize = 16;
+
+/// Explicit residency state of a dormant pane's buffer so lightweight placeholders
+/// are never conflated with fully hydrated transcripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DormantBufferState {
+    Stub,
+    Full,
+}
 
 /// Zero-copy line index referencing byte slices inside a single `Arc<str>` raw buffer.
 #[derive(Debug, Clone)]
@@ -208,65 +209,101 @@ struct DormantRenderKey {
 struct DormantRawEntry {
     text: std::sync::Arc<str>,
     entries: Vec<DormantLineSpan>,
+    state: DormantBufferState,
 }
 
-/// Global byte-bounded LRU holding each dormant pane's single `Arc<str>` raw buffer
-/// plus a small bounded cache of rendered views, eliminating 3x per-pane String
-/// amplification and bounding total resident dormant memory across large sessions.
 #[derive(Default)]
-struct DormantBufferCache {
+struct DormantBufferCacheInner {
     raw_lru: std::collections::VecDeque<(TerminalId, std::sync::Arc<DormantRawEntry>)>,
     raw_bytes: usize,
     rendered_lru: std::collections::VecDeque<(DormantRenderKey, std::sync::Arc<str>)>,
     rendered_bytes: usize,
 }
 
+/// `App`-owned byte-bounded LRU holding each dormant pane's single `Arc<str>` raw buffer
+/// plus a small bounded cache of rendered views. Pins currently viewed panes against LRU
+/// eviction so background traffic cannot drop active transcripts.
+#[derive(Default)]
+pub struct DormantBufferCache {
+    inner: std::sync::Mutex<DormantBufferCacheInner>,
+}
+
 impl DormantBufferCache {
-    fn has_raw(&self, id: &TerminalId) -> bool {
-        self.raw_lru.iter().any(|(k, _)| k == id)
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, DormantBufferCacheInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn get_raw(&mut self, id: &TerminalId) -> Option<std::sync::Arc<DormantRawEntry>> {
-        let pos = self.raw_lru.iter().position(|(k, _)| k == id)?;
-        let entry = self.raw_lru.remove(pos)?;
+    pub fn buffer_state(&self, id: &TerminalId) -> Option<DormantBufferState> {
+        let inner = self.lock_inner();
+        inner
+            .raw_lru
+            .iter()
+            .find(|(k, _)| k == id)
+            .map(|(_, entry)| entry.state)
+    }
+
+    fn get_raw(&self, id: &TerminalId) -> Option<std::sync::Arc<DormantRawEntry>> {
+        let mut inner = self.lock_inner();
+        let pos = inner.raw_lru.iter().position(|(k, _)| k == id)?;
+        let entry = inner.raw_lru.remove(pos)?;
         let value = std::sync::Arc::clone(&entry.1);
-        self.raw_lru.push_back(entry);
+        inner.raw_lru.push_back(entry);
         Some(value)
     }
 
-    fn insert_raw(&mut self, id: TerminalId, entry: std::sync::Arc<DormantRawEntry>) {
-        self.invalidate_rendered(&id);
-        if let Some(pos) = self.raw_lru.iter().position(|(k, _)| k == &id) {
-            if let Some((_, old)) = self.raw_lru.remove(pos) {
-                self.raw_bytes = self.raw_bytes.saturating_sub(old.text.len());
+    fn insert_raw(
+        &self,
+        id: TerminalId,
+        entry: std::sync::Arc<DormantRawEntry>,
+        pinned: &std::collections::HashSet<TerminalId>,
+    ) -> Vec<TerminalId> {
+        let mut inner = self.lock_inner();
+        Self::invalidate_rendered_inner(&mut inner, &id);
+        if let Some(pos) = inner.raw_lru.iter().position(|(k, _)| k == &id) {
+            if let Some((_, old)) = inner.raw_lru.remove(pos) {
+                inner.raw_bytes = inner.raw_bytes.saturating_sub(old.text.len());
             }
         }
         let added = entry.text.len();
-        self.raw_bytes = self.raw_bytes.saturating_add(added);
-        self.raw_lru.push_back((id, entry));
-        while self.raw_bytes > MAX_DORMANT_RAW_BUFFER_BYTES && self.raw_lru.len() > 1 {
-            if let Some((evicted_id, evicted)) = self.raw_lru.pop_front() {
-                self.raw_bytes = self.raw_bytes.saturating_sub(evicted.text.len());
-                self.invalidate_rendered(&evicted_id);
+        inner.raw_bytes = inner.raw_bytes.saturating_add(added);
+        inner.raw_lru.push_back((id.clone(), entry));
+        let mut evicted_ids = Vec::new();
+        while inner.raw_bytes > MAX_DORMANT_RAW_BUFFER_BYTES && inner.raw_lru.len() > 1 {
+            // Find the oldest entry that is neither pinned by an active viewer nor the just-inserted pane.
+            let Some(victim_pos) = inner
+                .raw_lru
+                .iter()
+                .position(|(k, _)| k != &id && !pinned.contains(k))
+            else {
+                break;
+            };
+            if let Some((evicted_id, evicted)) = inner.raw_lru.remove(victim_pos) {
+                inner.raw_bytes = inner.raw_bytes.saturating_sub(evicted.text.len());
+                Self::invalidate_rendered_inner(&mut inner, &evicted_id);
+                evicted_ids.push(evicted_id);
             }
         }
+        evicted_ids
     }
 
-    fn remove(&mut self, id: &TerminalId) {
-        if let Some(pos) = self.raw_lru.iter().position(|(k, _)| k == id) {
-            if let Some((_, old)) = self.raw_lru.remove(pos) {
-                self.raw_bytes = self.raw_bytes.saturating_sub(old.text.len());
+    pub fn remove(&self, id: &TerminalId) {
+        let mut inner = self.lock_inner();
+        if let Some(pos) = inner.raw_lru.iter().position(|(k, _)| k == id) {
+            if let Some((_, old)) = inner.raw_lru.remove(pos) {
+                inner.raw_bytes = inner.raw_bytes.saturating_sub(old.text.len());
             }
         }
-        self.invalidate_rendered(id);
+        Self::invalidate_rendered_inner(&mut inner, id);
     }
 
-    fn invalidate_rendered(&mut self, id: &TerminalId) {
+    fn invalidate_rendered_inner(inner: &mut DormantBufferCacheInner, id: &TerminalId) {
         let mut idx = 0;
-        while idx < self.rendered_lru.len() {
-            if self.rendered_lru[idx].0.terminal_id == *id {
-                if let Some((_, evicted)) = self.rendered_lru.remove(idx) {
-                    self.rendered_bytes = self.rendered_bytes.saturating_sub(evicted.len());
+        while idx < inner.rendered_lru.len() {
+            if inner.rendered_lru[idx].0.terminal_id == *id {
+                if let Some((_, evicted)) = inner.rendered_lru.remove(idx) {
+                    inner.rendered_bytes = inner.rendered_bytes.saturating_sub(evicted.len());
                 }
             } else {
                 idx += 1;
@@ -274,41 +311,34 @@ impl DormantBufferCache {
         }
     }
 
-    fn get_rendered(&mut self, key: &DormantRenderKey) -> Option<std::sync::Arc<str>> {
-        let pos = self.rendered_lru.iter().position(|(k, _)| k == key)?;
-        let entry = self.rendered_lru.remove(pos)?;
+    fn get_rendered(&self, key: &DormantRenderKey) -> Option<std::sync::Arc<str>> {
+        let mut inner = self.lock_inner();
+        let pos = inner.rendered_lru.iter().position(|(k, _)| k == key)?;
+        let entry = inner.rendered_lru.remove(pos)?;
         let value = std::sync::Arc::clone(&entry.1);
-        self.rendered_lru.push_back(entry);
+        inner.rendered_lru.push_back(entry);
         Some(value)
     }
 
-    fn insert_rendered(&mut self, key: DormantRenderKey, rendered: std::sync::Arc<str>) {
-        if let Some(pos) = self.rendered_lru.iter().position(|(k, _)| k == &key) {
-            if let Some((_, old)) = self.rendered_lru.remove(pos) {
-                self.rendered_bytes = self.rendered_bytes.saturating_sub(old.len());
+    fn insert_rendered(&self, key: DormantRenderKey, rendered: std::sync::Arc<str>) {
+        let mut inner = self.lock_inner();
+        if let Some(pos) = inner.rendered_lru.iter().position(|(k, _)| k == &key) {
+            if let Some((_, old)) = inner.rendered_lru.remove(pos) {
+                inner.rendered_bytes = inner.rendered_bytes.saturating_sub(old.len());
             }
         }
         let added = rendered.len();
-        self.rendered_bytes = self.rendered_bytes.saturating_add(added);
-        self.rendered_lru.push_back((key, rendered));
-        while (self.rendered_bytes > MAX_DORMANT_RENDERED_CACHE_BYTES
-            || self.rendered_lru.len() > MAX_DORMANT_RENDERED_CACHE_ENTRIES)
-            && self.rendered_lru.len() > 1
+        inner.rendered_bytes = inner.rendered_bytes.saturating_add(added);
+        inner.rendered_lru.push_back((key, rendered));
+        while (inner.rendered_bytes > MAX_DORMANT_RENDERED_CACHE_BYTES
+            || inner.rendered_lru.len() > MAX_DORMANT_RENDERED_CACHE_ENTRIES)
+            && inner.rendered_lru.len() > 1
         {
-            if let Some((_, evicted)) = self.rendered_lru.pop_front() {
-                self.rendered_bytes = self.rendered_bytes.saturating_sub(evicted.len());
+            if let Some((_, evicted)) = inner.rendered_lru.pop_front() {
+                inner.rendered_bytes = inner.rendered_bytes.saturating_sub(evicted.len());
             }
         }
     }
-}
-
-fn dormant_buffer_cache() -> std::sync::MutexGuard<'static, DormantBufferCache> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<DormantBufferCache>> =
-        std::sync::OnceLock::new();
-    CACHE
-        .get_or_init(|| std::sync::Mutex::new(DormantBufferCache::default()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn is_plausible_fold_base64(b64_str: &str) -> bool {
@@ -456,12 +486,20 @@ impl TerminalState {
         }
     }
 
-    pub fn has_dormant_text(&self) -> bool {
-        dormant_buffer_cache().has_raw(&self.id)
+    pub fn dormant_buffer_state(&self, cache: &DormantBufferCache) -> Option<DormantBufferState> {
+        cache.buffer_state(&self.id)
     }
 
-    pub fn effective_dormant_text(&self) -> Option<std::sync::Arc<str>> {
-        let raw_entry = dormant_buffer_cache().get_raw(&self.id)?;
+    #[cfg(test)]
+    pub fn has_full_dormant_text(&self, cache: &DormantBufferCache) -> bool {
+        self.dormant_buffer_state(cache) == Some(DormantBufferState::Full)
+    }
+
+    pub fn effective_dormant_text(
+        &self,
+        cache: &DormantBufferCache,
+    ) -> Option<std::sync::Arc<str>> {
+        let raw_entry = cache.get_raw(&self.id)?;
         let key = DormantRenderKey {
             terminal_id: self.id.clone(),
             raw_ptr: raw_entry.text.as_ptr() as usize,
@@ -469,24 +507,31 @@ impl TerminalState {
             tail_cap: self.dormant_tail_lines_cap,
             expanded_folds: self.dormant_expanded_folds.iter().copied().collect(),
         };
-        if let Some(cached) = dormant_buffer_cache().get_rendered(&key) {
+        if let Some(cached) = cache.get_rendered(&key) {
             return Some(cached);
         }
         let (rendered, _) = self.render_dormant_view_from_raw(&raw_entry.text, &raw_entry.entries);
         let rendered: std::sync::Arc<str> = std::sync::Arc::from(rendered);
-        dormant_buffer_cache().insert_rendered(key, std::sync::Arc::clone(&rendered));
+        cache.insert_rendered(key, std::sync::Arc::clone(&rendered));
         Some(rendered)
     }
 
-    pub fn clear_dormant_state(&mut self) {
+    pub fn clear_dormant_state(&mut self, cache: &DormantBufferCache) {
         self.dormant = false;
-        dormant_buffer_cache().remove(&self.id);
+        cache.remove(&self.id);
         self.dormant_line_fold_ids.clear();
         self.dormant_scroll_offset = 0;
         self.dormant_tail_lines_cap = DORMANT_INITIAL_TAIL_LINES;
         self.dormant_omitted_entries = 0;
         self.dormant_expanded_folds.clear();
         self.dormant_active_fold = None;
+    }
+
+    pub fn clear_evicted_dormant_metadata(&mut self) {
+        self.dormant_line_fold_ids.clear();
+        self.dormant_omitted_entries = 0;
+        self.dormant_active_fold = None;
+        self.revision = self.revision.saturating_add(1);
     }
 
     fn dormant_header_and_cut(
@@ -605,8 +650,8 @@ impl TerminalState {
         (joined, fold_ids)
     }
 
-    fn rebuild_dormant_metadata(&mut self) {
-        let Some(raw_entry) = dormant_buffer_cache().get_raw(&self.id) else {
+    fn rebuild_dormant_metadata(&mut self, cache: &DormantBufferCache) {
+        let Some(raw_entry) = cache.get_raw(&self.id) else {
             self.dormant_line_fold_ids.clear();
             self.dormant_omitted_entries = 0;
             return;
@@ -628,13 +673,22 @@ impl TerminalState {
             tail_cap: self.dormant_tail_lines_cap,
             expanded_folds: self.dormant_expanded_folds.iter().copied().collect(),
         };
-        dormant_buffer_cache().insert_rendered(key, std::sync::Arc::from(rendered));
+        cache.insert_rendered(key, std::sync::Arc::from(rendered));
     }
 
-    pub fn update_dormant_text(&mut self, next_text: String) {
-        let prev_raw = dormant_buffer_cache().get_raw(&self.id);
-        if prev_raw.as_ref().map(|entry| entry.text.as_ref()) == Some(next_text.as_str()) {
-            return;
+    pub fn update_dormant_text(
+        &mut self,
+        cache: &DormantBufferCache,
+        next_text: String,
+        state: DormantBufferState,
+        pinned: &std::collections::HashSet<TerminalId>,
+    ) -> Vec<TerminalId> {
+        let prev_raw = cache.get_raw(&self.id);
+        if prev_raw
+            .as_ref()
+            .is_some_and(|entry| entry.text.as_ref() == next_text.as_str() && entry.state == state)
+        {
+            return Vec::new();
         }
         let same_header = prev_raw
             .as_ref()
@@ -649,15 +703,16 @@ impl TerminalState {
         let raw_entry = std::sync::Arc::new(DormantRawEntry {
             text: next_arc,
             entries,
+            state,
         });
-        dormant_buffer_cache().insert_raw(self.id.clone(), raw_entry);
+        let evicted = cache.insert_raw(self.id.clone(), raw_entry, pinned);
         if !same_header {
             self.dormant_scroll_offset = 0;
             self.dormant_tail_lines_cap = DORMANT_INITIAL_TAIL_LINES;
             self.dormant_expanded_folds.clear();
             self.dormant_active_fold = None;
         }
-        self.rebuild_dormant_metadata();
+        self.rebuild_dormant_metadata(cache);
         if same_header && self.dormant_scroll_offset > 0 && prev_rendered_lines > 0 {
             let next_rendered_lines = self.dormant_line_fold_ids.len();
             if next_rendered_lines >= prev_rendered_lines {
@@ -671,10 +726,12 @@ impl TerminalState {
             }
         }
         self.revision = self.revision.saturating_add(1);
+        evicted
     }
 
     pub fn maybe_expand_dormant_history(
         &mut self,
+        cache: &DormantBufferCache,
         offset_from_bottom: usize,
         max_offset: usize,
         viewport_rows: usize,
@@ -693,17 +750,17 @@ impl TerminalState {
         } else {
             self.dormant_tail_lines_cap.saturating_mul(3).max(1800)
         };
-        self.rebuild_dormant_metadata();
+        self.rebuild_dormant_metadata(cache);
         self.revision = self.revision.saturating_add(1);
         true
     }
 
-    pub fn expand_all_dormant_history(&mut self) -> bool {
+    pub fn expand_all_dormant_history(&mut self, cache: &DormantBufferCache) -> bool {
         if self.dormant_omitted_entries == 0 {
             return false;
         }
         self.dormant_tail_lines_cap = usize::MAX;
-        self.rebuild_dormant_metadata();
+        self.rebuild_dormant_metadata(cache);
         self.revision = self.revision.saturating_add(1);
         true
     }
@@ -715,8 +772,8 @@ impl TerminalState {
             .flatten()
     }
 
-    pub fn toggle_dormant_fold(&mut self, fold_id: u32) -> bool {
-        let Some(raw_entry) = dormant_buffer_cache().get_raw(&self.id) else {
+    pub fn toggle_dormant_fold(&mut self, cache: &DormantBufferCache, fold_id: u32) -> bool {
+        let Some(raw_entry) = cache.get_raw(&self.id) else {
             self.dormant_line_fold_ids.clear();
             self.dormant_omitted_entries = 0;
             return false;
@@ -732,13 +789,14 @@ impl TerminalState {
         if !self.dormant_expanded_folds.remove(&fold_id) {
             self.dormant_expanded_folds.insert(fold_id);
         }
-        self.rebuild_dormant_metadata();
+        self.rebuild_dormant_metadata(cache);
         self.revision = self.revision.saturating_add(1);
         true
     }
 
     pub fn step_dormant_active_fold(
         &mut self,
+        cache: &DormantBufferCache,
         forward: bool,
         visible_range: std::ops::Range<usize>,
     ) -> Option<usize> {
@@ -788,13 +846,13 @@ impl TerminalState {
                 .unwrap_or(*rendered_folds.last().expect("non-empty"))
         };
         self.dormant_active_fold = Some(next_choice.1);
-        self.rebuild_dormant_metadata();
+        self.rebuild_dormant_metadata(cache);
         self.revision = self.revision.saturating_add(1);
         Some(next_choice.0)
     }
 
-    pub fn toggle_all_dormant_folds(&mut self) -> bool {
-        let Some(raw_entry) = dormant_buffer_cache().get_raw(&self.id) else {
+    pub fn toggle_all_dormant_folds(&mut self, cache: &DormantBufferCache) -> bool {
+        let Some(raw_entry) = cache.get_raw(&self.id) else {
             self.dormant_line_fold_ids.clear();
             self.dormant_omitted_entries = 0;
             return false;
@@ -815,7 +873,7 @@ impl TerminalState {
         } else {
             self.dormant_expanded_folds.clear();
         }
-        self.rebuild_dormant_metadata();
+        self.rebuild_dormant_metadata(cache);
         self.revision = self.revision.saturating_add(1);
         true
     }
@@ -2960,7 +3018,13 @@ impl TerminalState {
     }
 
     /// Detach live process/agent state while preserving sidebar tokens, key, and dormant transcript.
-    pub fn suspend_for_dormant(&mut self, text: Option<String>) {
+    pub fn suspend_for_dormant(
+        &mut self,
+        cache: &DormantBufferCache,
+        text: Option<String>,
+        state: DormantBufferState,
+        pinned: &std::collections::HashSet<TerminalId>,
+    ) -> Vec<TerminalId> {
         let saved_session = self.persisted_agent_session.clone();
         self.detected_agent = None;
         self.fallback_state = AgentState::Unknown;
@@ -2985,9 +3049,10 @@ impl TerminalState {
         self.persisted_agent_session = saved_session;
         self.dormant = true;
         if let Some(next_text) = text {
-            self.update_dormant_text(next_text);
+            self.update_dormant_text(cache, next_text, state, pinned)
         } else {
             self.revision = self.revision.saturating_add(1);
+            Vec::new()
         }
     }
 
@@ -5757,11 +5822,23 @@ mod tests {
                 lines.push(format!("turn line {idx}"));
             }
         }
+        let cache = DormantBufferCache::default();
+        let pinned = std::collections::HashSet::new();
         lines.push("\x1b[36m● Running in background\x1b[0m".to_string());
-        terminal.update_dormant_text(lines.join("\n") + "\n");
+        terminal.update_dormant_text(
+            &cache,
+            lines.join("\n") + "\n",
+            DormantBufferState::Full,
+            &pinned,
+        );
+        assert!(terminal.has_full_dormant_text(&cache));
+        assert_eq!(
+            terminal.dormant_buffer_state(&cache),
+            Some(DormantBufferState::Full)
+        );
 
         // Initial render caps tail to 600 body entries with clean header and uniform 2-space indent (no double arrows).
-        let initial = terminal.effective_dormant_text().unwrap().to_string();
+        let initial = terminal.effective_dormant_text(&cache).unwrap().to_string();
         assert!(initial.contains("Scroll up to load earlier turns"));
         assert!(!initial.contains("Click to expand"));
         assert!(!initial.contains("点击展开"));
@@ -5773,13 +5850,13 @@ mod tests {
         // User scrolls up; live background footer removal (`next_text.len() < prev_len`) preserves scroll position.
         terminal.dormant_scroll_offset = 40;
         let without_footer = lines[..lines.len() - 1].join("\n") + "\n";
-        terminal.update_dormant_text(without_footer);
+        terminal.update_dormant_text(&cache, without_footer, DormantBufferState::Full, &pinned);
         assert!(terminal.dormant_scroll_offset >= 38);
 
         // Expanding fold #42 reveals full `    │ ...` detail lines while keeping the summary row at 2-space indent
         // and detail body lines untagged (`None`) so clicks/double-clicks inside expanded output do not collapse it.
-        assert!(terminal.toggle_dormant_fold(42));
-        let expanded = terminal.effective_dormant_text().unwrap().to_string();
+        assert!(terminal.toggle_dormant_fold(&cache, 42));
+        let expanded = terminal.effective_dormant_text(&cache).unwrap().to_string();
         assert!(!expanded.contains('▾'));
         assert!(!expanded.contains('›'));
         assert!(expanded.contains("\n  • run_command $ echo hi\n    │ $ echo hi\n    │ hi\n"));
@@ -5790,12 +5867,17 @@ mod tests {
 
         // Unsigned saturating arithmetic in `update_dormant_text` handles `usize::MAX` without overflow/wraparound.
         terminal.dormant_scroll_offset = usize::MAX;
-        terminal.update_dormant_text(lines.join("\n") + "\n");
+        terminal.update_dormant_text(
+            &cache,
+            lines.join("\n") + "\n",
+            DormantBufferState::Full,
+            &pinned,
+        );
         assert!(terminal.dormant_scroll_offset > usize::MAX / 2);
 
         // Upward scroll near top dynamically loads the remaining earlier history turns.
-        assert!(terminal.maybe_expand_dormant_history(580, 590, 20));
-        let full = terminal.effective_dormant_text().unwrap();
+        assert!(terminal.maybe_expand_dormant_history(&cache, 580, 590, 20));
+        let full = terminal.effective_dormant_text(&cache).unwrap();
         assert!(full.contains("turn line 1\n"));
         assert!(!full.contains("Scroll up to load earlier turns"));
 
@@ -5807,9 +5889,14 @@ mod tests {
             "\x1b[1;36mexplorers/explorer-1\x1b[0m  \x1b[2mgemini-4-neon · 12 steps\x1b[0m"
                 .to_string();
         stepped_en.insert(stepped_en.len() - 1, "turn line 751".to_string());
-        terminal.update_dormant_text(stepped_en.join("\n") + "\n");
+        terminal.update_dormant_text(
+            &cache,
+            stepped_en.join("\n") + "\n",
+            DormantBufferState::Full,
+            &pinned,
+        );
         assert_eq!(terminal.dormant_scroll_offset, 121);
-        let after_step = terminal.effective_dormant_text().unwrap();
+        let after_step = terminal.effective_dormant_text(&cache).unwrap();
         assert!(after_step.contains("12 steps"));
         assert!(after_step.contains("turn line 1\n"));
         assert!(!after_step.contains("Scroll up to load earlier turns"));
@@ -5819,9 +5906,14 @@ mod tests {
         stepped_zh[0] =
             "\x1b[1;36mexplorers/explorer-1\x1b[0m  \x1b[2mgemini-4-neon · 13 步\x1b[0m"
                 .to_string();
-        terminal.update_dormant_text(stepped_zh.join("\n") + "\n");
+        terminal.update_dormant_text(
+            &cache,
+            stepped_zh.join("\n") + "\n",
+            DormantBufferState::Full,
+            &pinned,
+        );
         assert_eq!(terminal.dormant_scroll_offset, 121);
-        let after_lang_toggle = terminal.effective_dormant_text().unwrap();
+        let after_lang_toggle = terminal.effective_dormant_text(&cache).unwrap();
         assert!(after_lang_toggle.contains("13 步"));
         assert!(after_lang_toggle.contains("turn line 1\n"));
         assert!(after_lang_toggle.contains("    │ $ echo hi\n    │ hi\n"));
@@ -5831,11 +5923,29 @@ mod tests {
         other_member[0] =
             "\x1b[1;36mexplorers/explorer-2\x1b[0m  \x1b[2mgemini-4-neon · 12 steps\x1b[0m"
                 .to_string();
-        terminal.update_dormant_text(other_member.join("\n") + "\n");
+        terminal.update_dormant_text(
+            &cache,
+            other_member.join("\n") + "\n",
+            DormantBufferState::Full,
+            &pinned,
+        );
         assert_eq!(terminal.dormant_scroll_offset, 0);
-        let switched = terminal.effective_dormant_text().unwrap();
+        let switched = terminal.effective_dormant_text(&cache).unwrap();
         assert!(switched.contains("Scroll up to load earlier turns"));
         assert!(!switched.contains("turn line 1\n"));
         assert!(!switched.contains("    │ $ echo hi\n    │ hi\n"));
+
+        // Stub placeholders do not count as full loaded transcripts.
+        terminal.update_dormant_text(
+            &cache,
+            "Select pane to view transcript\n".to_string(),
+            DormantBufferState::Stub,
+            &pinned,
+        );
+        assert!(!terminal.has_full_dormant_text(&cache));
+        assert_eq!(
+            terminal.dormant_buffer_state(&cache),
+            Some(DormantBufferState::Stub)
+        );
     }
 }

@@ -31,6 +31,7 @@ from forersi.utils.paths import (
     write_private_bytes,
     write_private_text,
 )
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 
 from . import BASELINE_ID, MeasuredBaseline, Observation
 from .chart_layout import (
@@ -61,7 +62,6 @@ __all__ = [
 
 CHART_MANIFEST_FILENAME = ".chart-manifest.json"
 CHART_WORKER_TIMEOUT_SECONDS = 30.0
-_SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
 def render_progress_charts(
@@ -257,6 +257,8 @@ class _PersistentChartWorker:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._responses: queue.Queue[bytes | None] | None = None
+        self._stderr_tail = bytearray()
+        self._cold_start = False
 
     def close(self) -> None:
         with self._lock:
@@ -291,6 +293,7 @@ class _PersistentChartWorker:
             return self._proc, self._responses
         self._terminate_locked()
         env = dict(os.environ)
+        env["MPLBACKEND"] = "Agg"
         src_root = str(Path(__file__).resolve().parents[2])
         existing_pp = env.get("PYTHONPATH", "")
         if src_root not in existing_pp.split(os.pathsep):
@@ -299,11 +302,14 @@ class _PersistentChartWorker:
             [sys.executable, "-P", "-m", "forersi.reporting._chart_worker", "--serve"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             env=env,
-            creationflags=_SUBPROCESS_FLAGS,
+            start_new_session=(os.name != "nt"),
+            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         resp_queue: queue.Queue[bytes | None] = queue.Queue()
+        stderr_tail = bytearray()
+        self._stderr_tail = stderr_tail
 
         def _pump_stdout() -> None:
             assert proc.stdout is not None
@@ -315,9 +321,27 @@ class _PersistentChartWorker:
             finally:
                 resp_queue.put(None)
 
+        def _pump_stderr() -> None:
+            assert proc.stderr is not None
+            try:
+                while chunk := proc.stderr.read(4096):
+                    if len(chunk) >= 8192:
+                        stderr_tail[:] = chunk[-8192:]
+                    else:
+                        stderr_tail.extend(chunk)
+                        if len(stderr_tail) > 8192:
+                            del stderr_tail[: len(stderr_tail) - 8192]
+            except OSError:
+                pass
+
         threading.Thread(
             target=_pump_stdout,
             name="forersi-chart-worker-reader",
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=_pump_stderr,
+            name="forersi-chart-worker-stderr",
             daemon=True,
         ).start()
         self._proc = proc
@@ -333,9 +357,7 @@ class _PersistentChartWorker:
             try:
                 proc, resp_queue = self._ensure_started_locked()
                 effective_timeout = (
-                    max(timeout_seconds, 60.0)
-                    if getattr(self, "_cold_start", False)
-                    else timeout_seconds
+                    max(timeout_seconds, 60.0) if self._cold_start else timeout_seconds
                 )
                 assert proc.stdin is not None
                 proc.stdin.write(line)
@@ -347,17 +369,21 @@ class _PersistentChartWorker:
             try:
                 reply = resp_queue.get(timeout=effective_timeout)
             except queue.Empty:
+                stderr_hint = bytes(self._stderr_tail).decode("utf-8", errors="replace").strip()
                 logger.warning(
-                    "Off-process chart worker timed out after {:.0f}s on job {!r}; restarting worker.",
+                    "Off-process chart worker timed out after {:.0f}s on job {!r}{}; restarting worker.",
                     effective_timeout,
                     job.get("output_png"),
+                    f" ({stderr_hint[-400:]})" if stderr_hint else "",
                 )
                 self._terminate_locked()
                 return "worker_crash"
             self._cold_start = False
             if reply is None:
+                stderr_hint = bytes(self._stderr_tail).decode("utf-8", errors="replace").strip()
                 logger.warning(
-                    "Persistent chart worker exited unexpectedly; restarting on next job."
+                    "Persistent chart worker exited unexpectedly{}; restarting on next job.",
+                    f": {stderr_hint[-400:]}" if stderr_hint else "",
                 )
                 self._terminate_locked()
                 return "worker_crash"
@@ -375,14 +401,12 @@ class _PersistentChartWorker:
                 return "job_error"
             return "ok"
 
-    def render_job(self, job: Mapping[str, object], *, timeout_seconds: float) -> bool:
-        return self.render_job_status(job, timeout_seconds=timeout_seconds) == "ok"
-
 
 _PERSISTENT_CHART_WORKER = _PersistentChartWorker()
 atexit.register(_PERSISTENT_CHART_WORKER.close)
 
 _MAX_CONSECUTIVE_WORKER_CRASHES = 2
+_DISK_MANIFEST_LOCK = threading.Lock()
 
 
 def _render_chart_jobs_with_results(
@@ -436,15 +460,28 @@ def render_chart_jobs_in_subprocess(
 
 
 def record_disk_chart_digests(
-    directory: Path, fallback_dir: Path, updates: Mapping[str, str]
+    directory: Path,
+    fallback_dir: Path,
+    updates: Mapping[str, str],
+    *,
+    preserve_fallback: bool = False,
 ) -> None:
     """Persist `{png_filename: digest}` into `<directory>/.chart-manifest.json`."""
     manifest_path = directory / CHART_MANIFEST_FILENAME
-    existing = _read_disk_manifest(fallback_dir if directory == fallback_dir else directory)
-    merged = {**existing, **updates}
-    live = {name: dig for name, dig in merged.items() if (directory / name).is_file()}
-    with suppress(OSError):
-        write_private_text(manifest_path, json.dumps(live, sort_keys=True) + "\n")
+    with _DISK_MANIFEST_LOCK:
+        source_dir = fallback_dir if directory != fallback_dir else directory
+        existing = _read_disk_manifest(source_dir)
+        if directory != fallback_dir:
+            existing.update(_read_disk_manifest(directory))
+        merged = {**existing, **updates}
+        live = {
+            name: dig
+            for name, dig in merged.items()
+            if (directory / name).is_file()
+            or (preserve_fallback and (fallback_dir / name).is_file())
+        }
+        with suppress(OSError):
+            write_private_text(manifest_path, json.dumps(live, sort_keys=True) + "\n")
 
 
 # ------------------------------------------------------------------
@@ -618,12 +655,9 @@ def _pair_digests(
     obs_ids = {o.exploration_id for o in observations}
     series_disqualified_ids = tuple(
         sorted(
-            {
-                e.exploration_id
-                for e in meta.resource_ledger
-                if e.is_disqualified and e.exploration_id in obs_ids
-            }
-            | {o.exploration_id for o in observations if getattr(o, "is_disqualified", False)}
+            e.exploration_id
+            for e in meta.resource_ledger
+            if e.is_disqualified and e.exploration_id in obs_ids
         )
     )
     obs_sig = tuple(
@@ -634,7 +668,6 @@ def _pair_digests(
             o.measurement.value,
             o.measurement.status,
             o.adopted,
-            bool(getattr(o, "is_disqualified", False)),
             round(o.measured_at_seconds, 2) if o.measured_at_seconds is not None else None,
             o.evaluation_step,
             o.stage,
@@ -789,7 +822,7 @@ def _build_worker_job(
             [
                 x_by_row[id(r)],
                 ty,
-                bool(getattr(r, "is_disqualified", False)) or r.exploration_id in disqualified_ids,
+                r.exploration_id in disqualified_ids,
             ]
             for r in (*valid_rows, *ref_rows)
             if (

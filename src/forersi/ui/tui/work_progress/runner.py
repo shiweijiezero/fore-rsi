@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import os
 import signal
@@ -46,48 +47,60 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     entry = [str(archive)] if archive is not None else ["-m", __name__]
-    session_dir = get_workflow_session_directory(session_name).resolve()
-    wf = WorkflowRunner.read_workflow_session(session_dir)
-    state = str(wf.get("state")) if wf is not None else ""
-    wf_state = WorkflowState(state) if state in {s.value for s in WorkflowState} else None
-    stop_reason = str(wf.get("stop_reason")) if wf and wf.get("stop_reason") else None
-    raw_stopping = wf.get("stopping_mode") if wf else None
-    stopping_mode: str | None = (
-        raw_stopping
-        if wf_state == WorkflowState.RUNNING
-        and isinstance(raw_stopping, str)
-        and raw_stopping in ("pause", "finish")
-        else None
-    )
-    stop = read_task_stop(session_dir)
-    diag = diagnose_session_pause(
+
+    def _load_initial_sidebar_state() -> tuple[Path, str, str, bool, bool, bool]:
+        resolved_session_dir = get_workflow_session_directory(session_name).resolve()
+        wf = WorkflowRunner.read_workflow_session(resolved_session_dir)
+        state = str(wf.get("state")) if wf is not None else ""
+        wf_state = WorkflowState(state) if state in {s.value for s in WorkflowState} else None
+        stop_reason = str(wf.get("stop_reason")) if wf and wf.get("stop_reason") else None
+        raw_stopping = wf.get("stopping_mode") if wf else None
+        stopping_mode: str | None = (
+            raw_stopping
+            if wf_state == WorkflowState.RUNNING
+            and isinstance(raw_stopping, str)
+            and raw_stopping in ("pause", "finish")
+            else None
+        )
+        stop = read_task_stop(resolved_session_dir)
+        diag = diagnose_session_pause(
+            resolved_session_dir,
+            state_value=state or None,
+            stop_reason=stop_reason,
+            task_stop=stop,
+            language=read_ui_language(ui_language_path()),
+        )
+        wf_status = format_sidebar_workflow_status(
+            workflow_state=wf_state,
+            task_stop=stop,
+            stopping_mode=stopping_mode,
+            pause_diagnostic=diag,
+        )
+        budget_attn = resolve_sidebar_budget_attention(
+            root_diag=diag,
+            child_diag=None,
+            quota_notices=(),
+        )
+        c_resume = stopping_mode is None and (
+            state in RESUMABLE_STATES
+            or (state == "running" and stop is not None and stop.is_budget_limit)
+        )
+        c_pause = state == "running" and stop is None and stopping_mode is None
+        c_finish = (
+            stopping_mode is None
+            and (stop is None or stop.is_budget_limit)
+            and state in {"running", "stopped", "failed", "interrupted"}
+        )
+        return resolved_session_dir, wf_status, budget_attn, c_resume, c_pause, c_finish
+
+    (
         session_dir,
-        state_value=state or None,
-        stop_reason=stop_reason,
-        task_stop=stop,
-        language=read_ui_language(ui_language_path()),
-    )
-    workflow_status = format_sidebar_workflow_status(
-        workflow_state=wf_state,
-        task_stop=stop,
-        stopping_mode=stopping_mode,
-        pause_diagnostic=diag,
-    )
-    budget_attention = resolve_sidebar_budget_attention(
-        root_diag=diag,
-        child_diag=None,
-        quota_notices=(),
-    )
-    can_resume = stopping_mode is None and (
-        state in RESUMABLE_STATES
-        or (state == "running" and stop is not None and stop.is_budget_limit)
-    )
-    can_pause = state == "running" and stop is None and stopping_mode is None
-    can_finish = (
-        stopping_mode is None
-        and (stop is None or stop.is_budget_limit)
-        and state in {"running", "stopped", "failed", "interrupted"}
-    )
+        workflow_status,
+        budget_attention,
+        can_resume,
+        can_pause,
+        can_finish,
+    ) = await asyncio.to_thread(_load_initial_sidebar_state)
     pane_env: dict[str, str | None] = {
         "HERDR_SESSION": session_name,
         **({"PYTHONPATH": str(archive)} if archive is not None else {}),

@@ -44,7 +44,6 @@ __all__ = [
     "are_nodes_within_metric_equivalence",
     "format_folded_leaf_counts",
     "format_mature_brief_metrics",
-    "is_foundation_milestone",
     "is_stepping_stone_mature",
     "node_equivalence_tier",
     "rank_mature_frontier_nodes",
@@ -256,7 +255,14 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
                     else format_improvement_percent(gain)
                 )
             if obs.exploration_id != BASELINE_ID and best_id is not None:
-                if obs.exploration_id == best_id or (vs_best is not None and abs(vs_best) < 0.005):
+                obs_item = items_by_id.get(obs.exploration_id)
+                is_eligible_best = obs_item is not None and obs_item.status in (
+                    "mature",
+                    "reference",
+                )
+                if is_eligible_best and (
+                    obs.exploration_id == best_id or (vs_best is not None and abs(vs_best) < 0.005)
+                ):
                     ann.append("★best")
                 elif vs_best is not None:
                     ann.append(f"vs best #{best_id} {format_improvement_percent(vs_best)}")
@@ -427,6 +433,13 @@ def render_frontier_lineage_graph(
     }
     for mid in list(leads_mature):
         leads_mature.update(aid for aid in ancestors_by_id.get(mid, ()) if aid in backbone)
+    leads_active = {
+        it.exploration_id
+        for it in bb_items
+        if it.exploration_id and it.status in ACTIVE_EXPLORATION_STATUSES
+    }
+    for aid_root in list(leads_active):
+        leads_active.update(aid for aid in ancestors_by_id.get(aid_root, ()) if aid in backbone)
 
     roots: list[ExplorationItem] = []
     children_map: dict[str, list[ExplorationItem]] = {}
@@ -448,10 +461,16 @@ def render_frontier_lineage_graph(
         primary_parent[eid] = pp
         (roots if pp is None else children_map.setdefault(pp, [])).append(it)
         if len(parents) >= 2:
-            target_map = merged_m if eid in leads_mature else merging_a
-            for p in parents:
-                if p != pp and p in backbone:
-                    target_map.setdefault(p, []).append(f"#{eid}")
+            if eid in leads_mature:
+                target_map = merged_m
+            elif it.status in ACTIVE_EXPLORATION_STATUSES or eid in leads_active:
+                target_map = merging_a
+            else:
+                target_map = None
+            if target_map is not None:
+                for p in parents:
+                    if p != pp and p in backbone:
+                        target_map.setdefault(p, []).append(f"#{eid}")
 
     def _fmt_node(node: ExplorationItem) -> str:
         nid = node.exploration_id or ""
@@ -467,10 +486,10 @@ def render_frontier_lineage_graph(
 
         tags: list[str] = []
         if node.status == "mature":
-            tags.append("mature")
+            tags.append("已成熟" if is_zh else "mature")
             if nid in pareto_ids:
                 tags.append("Pareto")
-            if is_foundation_milestone(node):
+            if is_stepping_stone_mature(node):
                 tags.append("里程碑" if is_zh else "milestone")
         elif node.status == "reference":
             tags.append("参考" if is_zh else "reference")
@@ -480,9 +499,9 @@ def render_frontier_lineage_graph(
                 tags.append(owner)
         elif node.status == "retired" and nid != BASELINE_ID:
             if nid in imported_snapshot_ids:
-                tags.append("retired, 导入只读快照" if is_zh else "retired, imported snapshot")
+                tags.append("已退役, 导入只读快照" if is_zh else "retired, imported snapshot")
             else:
-                tags.append("retired 桥接" if is_zh else "retired bridge")
+                tags.append("已退役桥接" if is_zh else "retired bridge")
         else:
             tags.append(node.status)
 
@@ -685,22 +704,18 @@ def is_stepping_stone_mature(item: ExplorationItem) -> bool:
     )
 
 
-def is_foundation_milestone(item: ExplorationItem) -> bool:
-    """Return True when a non-baseline `mature` node banks a non-metric foundation milestone."""
-    return is_stepping_stone_mature(item)
-
-
 def node_equivalence_tier(
     item: ExplorationItem,
     metrics: FrontierMetricSummary,
 ) -> tuple[tuple[int, int, int, int], list[float], dict[ComparisonKey, float]]:
-    """Return `((is_frontier, is_stepping_stone, no_regression, coverage), gains, oriented)`."""
+    """Return `((frontier_rank, is_stepping_stone, no_regression, coverage), gains, oriented)`."""
     eid = item.exploration_id or ""
     sm = metrics.by_node.get(eid)
     oriented = sm.oriented if sm else {}
     gains = [g for g, _ in sm.gains] if sm else []
+    frontier_rank = 2 if eid in metrics.pareto_ids else (1 if oriented else 0)
     tier = (
-        int(eid in metrics.pareto_ids or bool(oriented)),
+        frontier_rank,
         int(is_stepping_stone_mature(item)),
         int((bool(gains) and min(gains) >= -0.5) or not gains),
         len(oriented),
@@ -718,7 +733,10 @@ def are_nodes_within_metric_equivalence(
     """Return True when `anchor` and `candidate` sit in the same `<= rel_tol` metric cluster."""
     a_tier, a_gains, a_vec = node_equivalence_tier(anchor, metrics)
     c_tier, c_gains, c_vec = node_equivalence_tier(candidate, metrics)
-    if a_tier != c_tier:
+    # Compare structural/coverage tiers (`tier[1:]`) rather than strict Pareto `frontier_rank`
+    # (`tier[0]`) so an epsilon-dominated node within `rel_tol` (e.g. 168.00 vs 168.01) still
+    # clusters with its Pareto anchor for code-parsimony ranking.
+    if a_tier[1:] != c_tier[1:]:
         return False
     if a_vec or c_vec:
         return set(a_vec) == set(c_vec) and all(
@@ -751,8 +769,8 @@ def format_folded_leaf_counts(
         for n, zh, en in (
             (mature_count, "成熟叶", "mature"),
             (reference_count, "参考", "reference"),
-            (retired_count, "淘汰", "retired"),
-            (rejected_count, "驳回", "rejected"),
+            (retired_count, "已退役", "retired"),
+            (rejected_count, "已驳回", "rejected"),
         )
         if n > 0
     ]

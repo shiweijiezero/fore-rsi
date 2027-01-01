@@ -9,7 +9,7 @@ Single owner for:
   - Pool health and model-family readiness summaries consumed by workflows and TUI modals.
   - Pydantic-backed `AccountPoolSnapshot` / `SeatAccountBinding` serialization, local or queued
     remote control actions, and the direct `python -m forersi.agent_runtimes.account_profiles.pool_bridge`
-    CLI invoked by `forersi.sessions.remote_responder`.
+    CLI invoked by `forersi.sessions._remote_bridge`.
 """
 
 from __future__ import annotations

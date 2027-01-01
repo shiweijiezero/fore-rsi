@@ -38,6 +38,11 @@ async def main(args: Sequence[str] | None = None) -> None:
                            +-- user interrupts (Ctrl+C)        --> stop_session --> END
     """
     arguments = args if args is not None else sys.argv[1:]
+    if arguments and arguments[0] == "_remote-bridge":
+        from forersi.sessions._remote_bridge import cli_main
+
+        cli_main(arguments[1:])
+        return
     config = parse_args(arguments)
 
     # Defer heavy runtime/TUI/SQLite imports until after `parse_args` so `--help` and `--version` exit immediately.
@@ -192,41 +197,41 @@ async def main(args: Sequence[str] | None = None) -> None:
                 inspected_target,
                 cache_dir=explicit_cache_dir,
             )
-        if not inspected_target.saved_record_exists and config.workflow.references:
-            resolved_references = await asyncio.to_thread(
-                WorkflowRunner.resolve_reference_sessions,
-                config.workflow.references,
-                project_output_dir,
-                cache_dir=explicit_cache_dir,
-                explicit_output_dir=explicit_output_dir,
-            )
-            config.workflow.references = tuple(
-                str(reference.directory) for reference in resolved_references
-            )
+            if not inspected_target.saved_record_exists and config.workflow.references:
+                resolved_references = await asyncio.to_thread(
+                    WorkflowRunner.resolve_reference_sessions,
+                    config.workflow.references,
+                    project_output_dir,
+                    cache_dir=explicit_cache_dir,
+                    explicit_output_dir=explicit_output_dir,
+                )
+                config.workflow.references = tuple(
+                    str(reference.directory) for reference in resolved_references
+                )
+            config.session = name
+            config.output_dir = resolve_session_storage(name, config.output_dir)
+            record = WorkflowRunner.session_record_path(config.output_dir, name)
+            saved = record.is_file()
+            terminal = TuiRunner(name)
+            if config.session_action == "resume":
+                live = await resume_existing_workflow(
+                    config, terminal, arguments, standby=False, lock_held=True
+                )
+                focus_progress = False
+            elif saved:
+                live = await resume_existing_workflow(
+                    config, terminal, arguments, standby=True, lock_held=True
+                )
+                focus_progress = True
+            else:
+                await run_new_workflow(config, terminal, arguments, lock_held=True)
+                live = True
+                focus_progress = False
     except SessionLockedError as error:
         raise SystemExit(f"forersi: {error}") from None
-    except (OSError, ValueError, RuntimeError) as error:
-        usage_error(str(error))
-    config.session = name
-    config.output_dir = resolve_session_storage(name, config.output_dir)
-    record = WorkflowRunner.session_record_path(config.output_dir, name)
-    saved = record.is_file()
-
-    terminal = TuiRunner(name)
-    try:
-        if config.session_action == "resume":
-            live = await resume_existing_workflow(config, terminal, arguments, standby=False)
-            focus_progress = False
-        elif saved:
-            live = await resume_existing_workflow(config, terminal, arguments, standby=True)
-            focus_progress = True
-        else:
-            await run_new_workflow(config, terminal, arguments)
-            live = True
-            focus_progress = False
     except ValueError as error:
         usage_error(str(error))
-    except RuntimeError as error:
+    except (OSError, RuntimeError) as error:
         raise SystemExit(f"forersi: {error}") from None
 
     if config.detach:

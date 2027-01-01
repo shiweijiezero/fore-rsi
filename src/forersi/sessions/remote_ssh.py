@@ -12,8 +12,9 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from contextlib import suppress
+from time import monotonic
 
-from forersi.config import Config
+from forersi.config import Config, WorkflowConfig
 from forersi.logging import setup_logging
 from forersi.sessions.host import reset_stopped_terminal_session
 from forersi.sessions.manager import (
@@ -30,6 +31,11 @@ from forersi.sessions.remote_mirror import (
 )
 from forersi.ui.tui.host_terminal import maybe_handoff_to_gpu_terminal
 from forersi.ui.tui.tui_runner import TuiRunner, nested_forersi_blocked
+from forersi.utils.paths import (
+    open_lock_file_handle,
+    try_lock_file_nonblocking,
+    unlock_file,
+)
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 
 __all__ = ["dispatch_remote_ssh_command"]
@@ -79,6 +85,16 @@ async def _view_remote_ssh_session(
     terminal = TuiRunner(mirror.local_session_name)
     sync_task: asyncio.Task[None] | None = None
     storage_bound = False
+    viewer_lock_path = mirror.mirror_directory / WorkflowConfig.RUNTIME_DIR_NAME / ".viewer.lock"
+    viewer_lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    viewer_lock_handle = open_lock_file_handle(viewer_lock_path)
+    viewer_locked = try_lock_file_nonblocking(viewer_lock_handle)
+    if not viewer_locked:
+        viewer_lock_handle.close()
+        raise SystemExit(
+            f"forersi: Remote session {remote_name!r} on {config.ssh} is already open in "
+            "another local viewer; close it first."
+        )
     try:
         with session_startup(mirror.local_session_name):
             existing_terminal = await find_terminal_session(mirror.local_session_name)
@@ -125,7 +141,12 @@ async def _view_remote_ssh_session(
                     ),
                     session_startup(mirror.local_session_name),
                 ):
-                    if await terminal_attached_clients(mirror.local_session_name) in (0, None):
+                    drain_deadline = monotonic() + 0.3
+                    attached = await terminal_attached_clients(mirror.local_session_name)
+                    while attached is not None and attached > 0 and monotonic() < drain_deadline:
+                        await asyncio.sleep(0.02)
+                        attached = await terminal_attached_clients(mirror.local_session_name)
+                    if attached in (0, None):
                         with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
                             await run_terminal(
                                 ["session", "stop", "--", mirror.local_session_name],
@@ -154,6 +175,12 @@ async def _view_remote_ssh_session(
             with suppress(Exception):
                 await cleanup_task
             raise
+        finally:
+            try:
+                if viewer_locked:
+                    unlock_file(viewer_lock_handle)
+            finally:
+                viewer_lock_handle.close()
 
 
 async def _list_remote_ssh_sessions(ssh_target: str, *, explicit_output_dir: str | None) -> None:

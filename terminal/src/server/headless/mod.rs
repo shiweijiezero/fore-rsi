@@ -707,6 +707,7 @@ impl HeadlessServer {
                     },
                     _ = wait_client_listener_readable(listener_async_fd) => LoopEvent::Timer,
                     _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
+                    _ = self.server_stop.notify().notified() => LoopEvent::Timer,
                     _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
                 }
             };
@@ -1393,6 +1394,8 @@ impl HeadlessServer {
         let was_foreground = self.foreground_client_id == Some(client_id);
         if was_foreground {
             self.promote_latest_remaining_client();
+        } else {
+            self.sync_viewed_pane_state();
         }
 
         info!(client_id, cols, rows, terminal_id = %terminal_id, "terminal observe client connected");
@@ -1531,21 +1534,20 @@ impl HeadlessServer {
                     Some(Rect::new(0, 0, cols.max(1), rows.max(1)))
                 })
         });
-        let Some(terminal) = self
-            .app
-            .state
-            .terminals
-            .get_mut(&terminal_id)
-            .filter(|t| t.dormant && t.effective_dormant_text().is_some())
-        else {
+        let Some(terminal) = self.app.state.terminals.get_mut(&terminal_id).filter(|t| {
+            t.dormant
+                && t.effective_dormant_text(&self.app.state.dormant_cache)
+                    .is_some()
+        }) else {
             return false;
         };
+        let dormant_cache = &self.app.state.dormant_cache;
         let pane_area = client_pane_area
             .or_else(|| terminal.dormant_inner_rect())
             .unwrap_or_else(|| Rect::new(0, 0, 80, 24));
         let mut mutated = false;
         for event in events {
-            let Some(raw) = terminal.effective_dormant_text() else {
+            let Some(raw) = terminal.effective_dormant_text(dormant_cache) else {
                 break;
             };
             let (active_inner_rect, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
@@ -1585,8 +1587,10 @@ impl HeadlessServer {
                             click_row,
                         ) {
                             if let Some(fold_id) = terminal.dormant_fold_id_at_line(line_idx) {
-                                if terminal.toggle_dormant_fold(fold_id) {
-                                    if let Some(new_raw) = terminal.effective_dormant_text() {
+                                if terminal.toggle_dormant_fold(dormant_cache, fold_id) {
+                                    if let Some(new_raw) =
+                                        terminal.effective_dormant_text(dormant_cache)
+                                    {
                                         let (_, _, new_metrics) =
                                             crate::ui::dormant_pane_layout_and_metrics(
                                                 &new_raw,
@@ -1638,10 +1642,12 @@ impl HeadlessServer {
                                 }
                                 crossterm::event::KeyCode::Home
                                 | crossterm::event::KeyCode::Char('g') => {
-                                    if terminal.expand_all_dormant_history() {
+                                    if terminal.expand_all_dormant_history(dormant_cache) {
                                         mutated = true;
                                     }
-                                    if let Some(full_raw) = terminal.effective_dormant_text() {
+                                    if let Some(full_raw) =
+                                        terminal.effective_dormant_text(dormant_cache)
+                                    {
                                         let (_, _, full_metrics) =
                                             crate::ui::dormant_pane_layout_and_metrics(
                                                 &full_raw,
@@ -1673,11 +1679,14 @@ impl HeadlessServer {
                                         active_inner_rect,
                                         next,
                                     );
-                                    if let Some(target_line) =
-                                        terminal.step_dormant_active_fold(forward, visible.clone())
-                                    {
+                                    if let Some(target_line) = terminal.step_dormant_active_fold(
+                                        dormant_cache,
+                                        forward,
+                                        visible.clone(),
+                                    ) {
                                         if !visible.contains(&target_line) {
-                                            if let Some(new_raw) = terminal.effective_dormant_text()
+                                            if let Some(new_raw) =
+                                                terminal.effective_dormant_text(dormant_cache)
                                             {
                                                 next = crate::ui::dormant_scroll_offset_for_line(
                                                     &new_raw,
@@ -1694,8 +1703,10 @@ impl HeadlessServer {
                                 }
                                 crossterm::event::KeyCode::Char('e' | 'E') => {
                                     let old_scroll_top = max_offset.saturating_sub(next);
-                                    if terminal.toggle_all_dormant_folds() {
-                                        if let Some(new_raw) = terminal.effective_dormant_text() {
+                                    if terminal.toggle_all_dormant_folds(dormant_cache) {
+                                        if let Some(new_raw) =
+                                            terminal.effective_dormant_text(dormant_cache)
+                                        {
                                             let (_, _, new_metrics) =
                                                 crate::ui::dormant_pane_layout_and_metrics(
                                                     &new_raw,
@@ -1733,8 +1744,9 @@ impl HeadlessServer {
                                             })
                                         });
                                     if let Some(fold_id) = target_fold {
-                                        if terminal.toggle_dormant_fold(fold_id) {
-                                            if let Some(new_raw) = terminal.effective_dormant_text()
+                                        if terminal.toggle_dormant_fold(dormant_cache, fold_id) {
+                                            if let Some(new_raw) =
+                                                terminal.effective_dormant_text(dormant_cache)
                                             {
                                                 let (_, _, new_metrics) =
                                                     crate::ui::dormant_pane_layout_and_metrics(
@@ -1763,7 +1775,12 @@ impl HeadlessServer {
                 terminal.revision = terminal.revision.saturating_add(1);
                 mutated = true;
             }
-            if terminal.maybe_expand_dormant_history(next, max_offset, metrics.viewport_rows) {
+            if terminal.maybe_expand_dormant_history(
+                dormant_cache,
+                next,
+                max_offset,
+                metrics.viewport_rows,
+            ) {
                 mutated = true;
             }
         }
@@ -2160,6 +2177,8 @@ impl HeadlessServer {
         let was_foreground = self.foreground_client_id == Some(client_id);
         if was_foreground {
             self.promote_latest_remaining_client();
+        } else {
+            self.sync_viewed_pane_state();
         }
 
         info!(client_id, cols, rows, terminal_id = %terminal_id, "terminal attach client connected");
@@ -2674,16 +2693,33 @@ impl HeadlessServer {
                             );
                         }
                     }
+                    self.sync_viewed_pane_state();
                     true
                 } else {
                     if self.foreground_client_id == Some(client_id) {
-                        self.app.state.outer_terminal_focus = Some(false);
+                        let another_focused_client = self
+                            .clients
+                            .iter()
+                            .filter(|(&other_id, other)| {
+                                other_id != client_id
+                                    && other.is_active_shell_client()
+                                    && other.writer.is_some()
+                                    && other.outer_terminal_focus == Some(true)
+                            })
+                            .max_by_key(|(_, other)| other.last_activity)
+                            .map(|(&other_id, _)| other_id);
+                        if let Some(other_id) = another_focused_client {
+                            self.promote_client_to_foreground(other_id);
+                        } else {
+                            self.app.state.outer_terminal_focus = Some(false);
+                        }
                     }
                     if !another_focused_viewer {
                         if let Some(target) = self.shell_focus_target(client_id) {
                             self.send_shell_focus_target(&target, crate::ghostty::FocusEvent::Lost);
                         }
                     }
+                    self.sync_viewed_pane_state();
                     true
                 }
             }

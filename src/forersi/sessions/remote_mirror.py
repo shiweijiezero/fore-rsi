@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import zipfile
 import zlib
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Mapping
@@ -38,8 +40,22 @@ from forersi.agent_runtimes.usage.saved_transcript import (
     workgroup_order,
 )
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path, user_state_dir
+from forersi.sessions._remote_bridge import (
+    HEARTBEAT_INTERVAL_SECONDS,
+    INNER_MIRROR_PREFIX,
+    PROTOCOL_VERSION,
+    REMOTE_OPERATOR_PAUSE_RELATIVE_PATH,
+    REMOTE_PROTOCOL_PREFIX,
+    bridge_bundle_filename,
+    bridge_package_version,
+    extract_operator_intent_update,
+)
 from forersi.sessions.host import MAX_HYDRATED_MEMBER_PANES
-from forersi.sessions.location import discover_managed_inner_session_dirs, session_logical_name
+from forersi.sessions.location import (
+    discover_managed_inner_session_dirs,
+    is_relocated_session_directory,
+    session_logical_name,
+)
 from forersi.sessions.manager import (
     SessionLockedError,
     read_session_bindings,
@@ -47,13 +63,6 @@ from forersi.sessions.manager import (
     unbind_session_storage,
 )
 from forersi.sessions.portability import rebase_relocated_session_directory
-from forersi.sessions.remote_responder import (
-    HEARTBEAT_INTERVAL_SECONDS,
-    INNER_MIRROR_PREFIX,
-    REMOTE_OPERATOR_PAUSE_RELATIVE_PATH,
-    REMOTE_PROTOCOL_PREFIX,
-    extract_operator_intent_update,
-)
 from forersi.utils.paths import (
     exclusive_file_lock,
     read_json_object,
@@ -90,8 +99,8 @@ __all__ = [
 
 _HOST_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_TERMINAL_SESSION_NAME_BYTES = 64
-_REMOTE_RESPONDER_FILE = Path(__file__).with_name("remote_responder.py")
-_HOST_RESOURCES_FILE = Path(__file__).resolve().parents[1] / "utils" / "host_resources.py"
+_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+_CACHED_BRIDGE_BUNDLE_LINE: tuple[str, bytes] | None = None
 MAX_CACHED_REMOTE_MIRRORS = 16
 REMOTE_MIRROR_MAX_AGE_SECONDS = 7 * 86_400
 MAX_PROTOCOL_FRAME_BYTES = 134_217_728
@@ -125,6 +134,7 @@ LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
         ".host-location.json",
         ".resume-request",
         ".stop-request",
+        ".viewer.lock",
         ".view-request",
         f"{WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME}/{BaseWorkflow.COORDINATOR_ROTATE_REQUEST_NAME}",
     }
@@ -239,7 +249,12 @@ class RemoteSessionMirror:
         self._mirrored_append_offsets: dict[str, int] = {}
         self._resync_required = False
         self._has_synced_once = False
-        self._pending_reconnect_commands: list[dict[str, object]] = []
+        self._next_cmd_seq = 1
+        self._inflight_commands: OrderedDict[str, tuple[dict[str, object], Callable[[], None]]] = (
+            OrderedDict()
+        )
+        self._rejected_command_fingerprints: set[tuple[tuple[str, object], ...]] = set()
+        self._pending_reconnect_commands: list[tuple[dict[str, object], Callable[[], None]]] = []
         self.pane_sync_task: asyncio.Task[None] | None = None
         self.pane_focus_task: asyncio.Task[None] | None = None
         self.pane_sync_pending = False
@@ -258,6 +273,7 @@ class RemoteSessionMirror:
             "output_dir": self.remote_output_dir,
         }
         handshake_timeout = _handshake_timeout_for_mode(payload["mode"])
+        handshake_deadline = time.monotonic() + handshake_timeout
         last_error: Exception | None = None
         first_frame: dict[str, object] | None = None
         candidates = _remote_python_candidates()
@@ -275,17 +291,10 @@ class RemoteSessionMirror:
             self._stderr_drain = _StderrTailDrain(self.process.stderr)
             try:
                 assert self.process.stdin is not None
-                await _write_stdin_with_timeout(
-                    self.process.stdin,
-                    _encode_remote_responder_stdin_line(),
-                    timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
-                    context=f"sending SSH handshake to {self.ssh_target}",
-                    ignore_broken_pipe=True,
-                )
-                first_frame = await read_next_protocol_frame(
+                first_frame = await _read_handshake_frame_serving_bundle(
                     self.process,
                     ssh_target=self.ssh_target,
-                    timeout_seconds=handshake_timeout,
+                    deadline=handshake_deadline,
                     stderr_drain=self._stderr_drain,
                 )
                 break
@@ -304,6 +313,21 @@ class RemoteSessionMirror:
         try:
             current_frame = first_frame
             while True:
+                if current_frame.get("type") == "keepalive":
+                    remaining = handshake_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"SSH handshake with {self.ssh_target} timed out after "
+                            f"{handshake_timeout:.0f}s."
+                        )
+                    assert self.process is not None
+                    current_frame = await read_next_protocol_frame(
+                        self.process,
+                        ssh_target=self.ssh_target,
+                        timeout_seconds=remaining,
+                        stderr_drain=self._stderr_drain,
+                    )
+                    continue
                 if current_frame.get("type") == "error":
                     raise RuntimeError(
                         str(current_frame.get("message") or "Remote SSH sync failed.")
@@ -318,11 +342,17 @@ class RemoteSessionMirror:
                     )
                 if bool(current_frame.get("batch_complete", True)):
                     break
+                remaining = handshake_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"SSH handshake with {self.ssh_target} timed out after "
+                        f"{handshake_timeout:.0f}s."
+                    )
                 assert self.process is not None
                 current_frame = await read_next_protocol_frame(
                     self.process,
                     ssh_target=self.ssh_target,
-                    timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
+                    timeout_seconds=remaining,
                     stderr_drain=self._stderr_drain,
                 )
         except BaseException:
@@ -431,6 +461,7 @@ class RemoteSessionMirror:
             if self._has_synced_once:
                 self._capture_unsent_reconnect_commands()
             self._mirrored_append_offsets.clear()
+            self._rejected_command_fingerprints.clear()
             self._resync_required = False
             self.synced_task_files.clear()
             self.synced_preferences.clear()
@@ -567,16 +598,11 @@ class RemoteSessionMirror:
                 if in_root is not None and in_root.is_dir():
                     _purge_unlisted_mirror_files(in_root, inner_init.get(iname, set()))
 
-        if completed_initial or any(
-            p.endswith(
-                ("workflow.json", "active_workflow.json", "subworkflows.json", "lineage.sqlite3")
-            )
-            for p in changed_paths
-        ):
+        if completed_initial:
             for root_dir in sorted(touched_roots):
-                if root_dir.is_dir():
+                if root_dir.is_dir() and is_relocated_session_directory(root_dir):
                     rebase_relocated_session_directory(
-                        root_dir, output_dir=self.mirror_output_dir, force=True
+                        root_dir, output_dir=self.mirror_output_dir, force=False
                     )
 
         for scope, target_root in _iter_mirror_workflow_roots(self.mirror_directory):
@@ -744,9 +770,11 @@ class RemoteSessionMirror:
     def _capture_unsent_reconnect_commands(self) -> None:
         """Preserve unsent local diff-based control edits before a reconnect snapshot resets baselines."""
         workflow_roots = _iter_mirror_workflow_roots(self.mirror_directory)
-        for command, _ in self._collect_state_diff_control_commands(workflow_roots):
-            if command not in self._pending_reconnect_commands:
-                self._pending_reconnect_commands.append(command)
+        existing_payloads = [cmd for cmd, _ in self._pending_reconnect_commands]
+        for command, commit in self._collect_state_diff_control_commands(workflow_roots):
+            if command not in existing_payloads:
+                self._pending_reconnect_commands.append((command, commit))
+                existing_payloads.append(command)
 
     def _collect_local_control_commands(
         self,
@@ -841,8 +869,12 @@ class RemoteSessionMirror:
                         )
         return commands
 
+    @staticmethod
+    def _command_fingerprint(command: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
+        return tuple(sorted((k, v) for k, v in command.items() if k != "cmd_id"))
+
     async def forward_local_controls(self) -> None:
-        """Forward local task revisions, `stop.json` clears, and preferences ahead of stop/resume."""
+        """Forward local task revisions, `stop.json` clears, and preferences with `cmd_id` ack receipts."""
         if (
             self.batch_in_progress
             or self.process is None
@@ -850,14 +882,33 @@ class RemoteSessionMirror:
             or self.process.returncode is not None
         ):
             return
+        inflight_fingerprints = {
+            self._command_fingerprint(cmd) for cmd, _ in self._inflight_commands.values()
+        }
         while self._pending_reconnect_commands:
-            queued_command = self._pending_reconnect_commands[0]
-            await self.send_command(queued_command)
+            queued_cmd, queued_commit = self._pending_reconnect_commands[0]
+            fp = self._command_fingerprint(queued_cmd)
+            if fp in inflight_fingerprints or fp in self._rejected_command_fingerprints:
+                self._pending_reconnect_commands.pop(0)
+                continue
+            cmd_id = f"c{self._next_cmd_seq}"
+            self._next_cmd_seq += 1
+            wire_cmd = {**queued_cmd, "cmd_id": cmd_id}
+            await self.send_command(wire_cmd)
+            self._inflight_commands[cmd_id] = (wire_cmd, queued_commit)
+            inflight_fingerprints.add(fp)
             self._pending_reconnect_commands.pop(0)
         pending = await asyncio.to_thread(self._collect_local_control_commands)
         for command, commit in pending:
-            await self.send_command(command)
-            await asyncio.to_thread(commit)
+            fp = self._command_fingerprint(command)
+            if fp in inflight_fingerprints or fp in self._rejected_command_fingerprints:
+                continue
+            cmd_id = f"c{self._next_cmd_seq}"
+            self._next_cmd_seq += 1
+            wire_cmd = {**command, "cmd_id": cmd_id}
+            await self.send_command(wire_cmd)
+            self._inflight_commands[cmd_id] = (wire_cmd, commit)
+            inflight_fingerprints.add(fp)
 
     async def refresh_member_panes(self, changed_paths: set[str]) -> None:
         """Schedule non-blocking sidebar pane hydration when transcripts or states change."""
@@ -1082,7 +1133,17 @@ class RemoteSessionMirror:
                         hydrate_full=False,
                         tool_calls=ev_steps,
                     )
-                    self.member_pane_signatures.pop(evict_pair, None)
+                    self.member_pane_signatures[evict_pair] = (
+                        session_live,
+                        ev_coord,
+                        False,
+                        False,
+                        ev_state,
+                        ev_badge,
+                        None,
+                        language,
+                        None,
+                    )
 
         for managed_key, pane_view in panes_by_key.items():
             if not pane_view.dormant or managed_key in active_keys:
@@ -1139,7 +1200,7 @@ class RemoteSessionMirror:
                             if changed:
                                 await self.refresh_member_panes(changed)
                         elif frame_type == "ack":
-                            self._handle_remote_ack_frame(frame)
+                            self.handle_remote_ack_frame(frame)
                         elif frame_type == "error":
                             self._handle_remote_error_frame(frame)
                     await self.forward_local_controls()
@@ -1203,14 +1264,41 @@ class RemoteSessionMirror:
                 )
                 backoff_seconds = min(15.0, backoff_seconds * 1.8)
 
-    def _handle_remote_ack_frame(self, frame: Mapping[str, object]) -> None:
+    def handle_remote_ack_frame(self, frame: Mapping[str, object]) -> None:
+        """Commit or reject an in-flight SSH control command correlated by explicit `cmd_id`."""
+        cmd_id = frame.get("cmd_id")
+        entry: tuple[dict[str, object], Callable[[], None]] | None = None
+        if isinstance(cmd_id, str) and cmd_id:
+            entry = self._inflight_commands.pop(cmd_id, None)
+        elif self._inflight_commands:
+            _, entry = self._inflight_commands.popitem(last=False)
+
         raw_error = frame.get("error")
         if raw_error is not None and (error_text := str(raw_error).strip()):
             cmd_name = str(frame.get("cmd") or "control").strip() or "control"
+            if entry is not None:
+                if cmd_name in (
+                    "stop_request",
+                    "resume_request",
+                    "rotate_coordinator",
+                    "account_control",
+                ):
+                    # Consume one-shot trigger markers after an explicit remote error so they do not
+                    # infinite-loop every 0.25s while the error banner is displayed.
+                    with suppress(OSError):
+                        entry[1]()
+                else:
+                    # Suppress tight retries of rejected state-diff payloads until local state
+                    # changes (producing a new fingerprint) or reconnect resets the session.
+                    self._rejected_command_fingerprints.add(self._command_fingerprint(entry[0]))
             detail = f"Remote {cmd_name} failed: {error_text}"
             logger.warning("Remote SSH control command failed ({}): {}", self.ssh_target, detail)
             self._record_ssh_disconnect_notice(detail, generic=False)
         else:
+            if entry is not None:
+                self._rejected_command_fingerprints.discard(self._command_fingerprint(entry[0]))
+                with suppress(OSError):
+                    entry[1]()
             with suppress(OSError):
                 self._ssh_error_marker.unlink(missing_ok=True)
 
@@ -1253,6 +1341,19 @@ class RemoteSessionMirror:
         self.pending_batch_appends.clear()
         self.pending_batch_removed.clear()
         self.batch_in_progress = False
+        if not self._closing and self._inflight_commands:
+            requeue = list(self._inflight_commands.values())
+            self._inflight_commands.clear()
+            existing_fps = {
+                self._command_fingerprint(cmd) for cmd, _ in self._pending_reconnect_commands
+            }
+            for cmd, commit in requeue:
+                fp = self._command_fingerprint(cmd)
+                if fp not in existing_fps:
+                    self._pending_reconnect_commands.append((cmd, commit))
+                    existing_fps.add(fp)
+        else:
+            self._inflight_commands.clear()
         await self.cancel_member_pane_sync()
         proc, self.process = self.process, None
         drain, self._stderr_drain = self._stderr_drain, None
@@ -1290,6 +1391,7 @@ class RemoteSessionMirror:
         """Close the persistent SSH stdio connection without stopping the remote workflow."""
         self._closing = True
         self._pending_reconnect_commands.clear()
+        self._rejected_command_fingerprints.clear()
         self._ssh_error_marker.unlink(missing_ok=True)
         await self._reset_failed_handshake()
 
@@ -1389,19 +1491,69 @@ def prune_stale_remote_mirrors(
 def remote_python_shell_command(
     payload: Mapping[str, object], *, python_executable: str = "python3"
 ) -> str:
-    """Build a compact `<250`-char SSH command reading compressed responder bootstrap from stdin."""
+    """Build a compact SSH command auto-aligning `_remote_bridge` via zero-SHA versioned zip cache."""
     config_b64 = base64.b64encode(
         json.dumps(dict(payload), separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
+    bundle_name = bridge_bundle_filename()
+    expected_version = bridge_package_version()
+    expected_proto = PROTOCOL_VERSION
+    # Auto-align without touching remote git trees or using SHA-256 cache names:
+    # 1. Re-exec into ForeRSI's Python 3.12+ if system python3 is older.
+    # 2. Fast-path 0ms launch when installed `forersi` matches version + PROTOCOL_VERSION.
+    # 3. Otherwise load/cache `~/.cache/forersi/bridge/forersi-<ver>-p<proto>.zip` (pruning older zips).
     bootstrap = (
-        "import base64,sys,zlib;"
-        f"sys.version_info<(3,8) and sys.exit({_REMOTE_PYTHON_TOO_OLD_EXIT_CODE});"
-        "exec(compile(zlib.decompress(base64.b64decode(sys.stdin.buffer.readline())),"
-        "'remote_responder.py','exec'),{'__name__':'__main__'})"
+        "import base64,json,os,pathlib,shlex,shutil,sys\n"
+        "p=pathlib.Path;h=p.home()\n"
+        f"bn={bundle_name!r};ev={expected_version!r};ep={expected_proto}\n"
+        "def _fpy():\n"
+        " c=shutil.which('forersi')\n"
+        " if not c:\n"
+        "  for d in (h/'.local/bin',p('/opt/homebrew/bin'),p('/usr/local/bin')):\n"
+        "   if (d/'forersi').is_file(): c=str(d/'forersi'); break\n"
+        " if c and os.name!='nt':\n"
+        "  try:\n"
+        "   l=p(c).read_bytes()[:256].splitlines()[0].decode('utf-8','ignore').strip()\n"
+        "   if l.startswith('#!'):\n"
+        "    a=shlex.split(l[2:].strip())\n"
+        "    t=shutil.which(a[1]) if a and p(a[0]).name=='env' and len(a)>1 else (a[0] if a else '')\n"
+        "    if t and p(t).is_file() and os.path.realpath(t)!=os.path.realpath(sys.executable): return t\n"
+        "  except OSError: pass\n"
+        " return None\n"
+        "if sys.version_info<(3,12):\n"
+        " t=_fpy()\n"
+        " if t: os.execv(t,[t,'-u','-c','import base64,sys;exec(base64.b64decode(sys.argv[2]).decode())',sys.argv[1],sys.argv[2]])\n"
+        f" sys.exit({_REMOTE_PYTHON_TOO_OLD_EXIT_CODE})\n"
+        "ok=False\n"
+        "try:\n"
+        " from forersi.sessions import _remote_bridge as b\n"
+        " ok=(getattr(b,'PROTOCOL_VERSION',None)==ep and b.bridge_package_version()==ev)\n"
+        "except Exception: pass\n"
+        "if not ok:\n"
+        " cd=h/'.cache'/'forersi'/'bridge';cd.mkdir(parents=True,exist_ok=True);zp=cd/bn\n"
+        " if not zp.is_file():\n"
+        f"  sys.stdout.buffer.write(({REMOTE_PROTOCOL_PREFIX!r}+json.dumps({{'type':'need_bundle','bundle':bn}})+'\\n').encode());sys.stdout.buffer.flush()\n"
+        "  raw=base64.b64decode(sys.stdin.buffer.readline().strip())\n"
+        "  tp=cd/(bn+'.'+str(os.getpid())+'.tmp')\n"
+        "  try: tp.write_bytes(raw);os.replace(tp,zp)\n"
+        "  except BaseException:\n"
+        "   try: tp.unlink()\n"
+        "   except OSError: pass\n"
+        "   raise\n"
+        "  for o in cd.glob('forersi-*.zip'):\n"
+        "   if o.name!=bn:\n"
+        "    try: o.unlink()\n"
+        "    except OSError: pass\n"
+        " for k in [k for k in sys.modules if k=='forersi' or k.startswith('forersi.')]: del sys.modules[k]\n"
+        " sys.path.insert(0,str(zp))\n"
+        " from forersi.sessions import _remote_bridge as b\n"
+        "b.run_remote_bridge(sys.argv[1])\n"
     )
+    bootstrap_b64 = base64.b64encode(bootstrap.encode("utf-8")).decode("ascii")
+    runner = "import base64,sys;exec(base64.b64decode(sys.argv[2]).decode())"
     py = python_executable.strip().replace("\r", "").replace("\n", "") or "python3"
     quoted = shlex.quote(py)
-    return f'{quoted} -u -c "{bootstrap}" {config_b64}'
+    return f'{quoted} -u -c "{runner}" {config_b64} {bootstrap_b64}'
 
 
 async def run_oneshot_remote_query(
@@ -1409,9 +1561,9 @@ async def run_oneshot_remote_query(
 ) -> dict[str, object]:
     """Run one non-streaming remote SSH query and return its parsed `FORERSI_SYNC:` JSON frame."""
     query_timeout = _handshake_timeout_for_mode(payload.get("mode"))
+    deadline = time.monotonic() + query_timeout
     last_error: Exception | None = None
     frame: dict[str, object] | None = None
-    responder_line = _encode_remote_responder_stdin_line()
     candidates = _remote_python_candidates()
     for candidate_index, py_exe in enumerate(candidates):
         cmd = [
@@ -1426,20 +1578,12 @@ async def run_oneshot_remote_query(
         )
         stderr_drain = _StderrTailDrain(proc.stderr)
         try:
-            assert proc.stdin is not None
-            await _write_stdin_with_timeout(
-                proc.stdin,
-                responder_line,
-                timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
-                context=f"sending remote query to {ssh_target}",
-                close_after=True,
-                ignore_broken_pipe=True,
-            )
-            frame = await read_next_protocol_frame(
+            frame = await _read_handshake_frame_serving_bundle(
                 proc,
                 ssh_target=ssh_target,
-                timeout_seconds=query_timeout,
+                deadline=deadline,
                 stderr_drain=stderr_drain,
+                close_stdin_after_bundle=True,
             )
             break
         except _RemoteStreamClosedError as error:
@@ -1447,6 +1591,9 @@ async def run_oneshot_remote_query(
             if candidate_index + 1 >= len(candidates) or not _should_fallback_remote_python(error):
                 raise
         finally:
+            if proc.stdin is not None:
+                with suppress(OSError, RuntimeError):
+                    proc.stdin.close()
             try:
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
@@ -1594,7 +1741,7 @@ def _should_fallback_remote_python(error: _RemoteStreamClosedError) -> bool:
     if (
         error.returncode == 255
         or "traceback (most recent call last):" in lower
-        or "remote_responder.py" in lower
+        or "_remote_bridge.py" in lower
     ):
         return False
     return error.returncode in {_REMOTE_PYTHON_TOO_OLD_EXIT_CODE, 127, 9009} or any(
@@ -1682,23 +1829,68 @@ def _remote_python_candidates() -> tuple[str, ...]:
     return ("python3", "python")
 
 
-def _encode_remote_responder_stdin_line() -> bytes:
-    """Bundle single-source `utils/host_resources.py` + `remote_responder.py` into one compressed line."""
-    host_res_src = _HOST_RESOURCES_FILE.read_text(encoding="utf-8")
-    responder_src = _REMOTE_RESPONDER_FILE.read_text(encoding="utf-8")
-    # Inject `forersi.utils.host_resources` into `sys.modules` so remote hosts without `forersi`
-    # installed share the exact single-source zero-subprocess host telemetry implementation.
-    bundled = (
-        "import sys, types\n"
-        "_hr_mod = types.ModuleType('forersi.utils.host_resources')\n"
-        f"exec({host_res_src!r}, _hr_mod.__dict__)\n"
-        "for _pkg in ('forersi', 'forersi.utils'):\n"
-        "    sys.modules.setdefault(_pkg, types.ModuleType(_pkg))\n"
-        "sys.modules['forersi.utils.host_resources'] = _hr_mod\n"
-        "sys.modules['forersi.utils'].host_resources = _hr_mod\n"
-        f"exec(compile({responder_src!r}, 'remote_responder.py', 'exec'), {{'__name__': '__main__'}})\n"
+async def _read_handshake_frame_serving_bundle(
+    process: asyncio.subprocess.Process,
+    *,
+    ssh_target: str,
+    deadline: float,
+    stderr_drain: _StderrTailDrain | None = None,
+    close_stdin_after_bundle: bool = False,
+) -> dict[str, object]:
+    """Read the first protocol frame, uploading `forersi-<ver>-p<proto>.zip` on `need_bundle`."""
+    remaining = max(0.1, deadline - time.monotonic())
+    frame = await read_next_protocol_frame(
+        process,
+        ssh_target=ssh_target,
+        timeout_seconds=remaining,
+        stderr_drain=stderr_drain,
     )
-    return base64.b64encode(zlib.compress(bundled.encode("utf-8"), level=6)) + b"\n"
+    if frame.get("type") == "need_bundle":
+        assert process.stdin is not None
+        bundle_line = await asyncio.to_thread(_encode_bridge_bundle_stdin_line)
+        remaining_send = max(1.0, deadline - time.monotonic())
+        await _write_stdin_with_timeout(
+            process.stdin,
+            bundle_line,
+            timeout_seconds=remaining_send,
+            context=f"uploading versioned bridge bundle to {ssh_target}",
+            close_after=close_stdin_after_bundle,
+            ignore_broken_pipe=False,
+        )
+        remaining_read = max(0.1, deadline - time.monotonic())
+        frame = await read_next_protocol_frame(
+            process,
+            ssh_target=ssh_target,
+            timeout_seconds=remaining_read,
+            stderr_drain=stderr_drain,
+        )
+    elif close_stdin_after_bundle and process.stdin is not None:
+        with suppress(OSError, RuntimeError):
+            process.stdin.close()
+    return frame
+
+
+def _encode_bridge_bundle_stdin_line() -> bytes:
+    """Pack pure-Python `forersi/` modules into a versioned zip archive line (ZERO SHA-256 hashes)."""
+    global _CACHED_BRIDGE_BUNDLE_LINE
+    bundle_name = bridge_bundle_filename()
+    if _CACHED_BRIDGE_BUNDLE_LINE is not None and _CACHED_BRIDGE_BUNDLE_LINE[0] == bundle_name:
+        return _CACHED_BRIDGE_BUNDLE_LINE[1]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.writestr(
+            "forersi/_bridge_version.py",
+            f"VERSION = {bridge_package_version()!r}\n",
+        )
+        for py_file in sorted(_PACKAGE_ROOT.rglob("*.py")):
+            rel_parts = py_file.relative_to(_PACKAGE_ROOT).parts
+            if "__pycache__" in rel_parts or any(p.startswith(".") for p in rel_parts):
+                continue
+            arcname = f"forersi/{py_file.relative_to(_PACKAGE_ROOT).as_posix()}"
+            zf.writestr(arcname, py_file.read_bytes())
+    encoded = base64.b64encode(buf.getvalue()) + b"\n"
+    _CACHED_BRIDGE_BUNDLE_LINE = (bundle_name, encoded)
+    return encoded
 
 
 def _read_local_workflow_preferences(
@@ -1886,6 +2078,14 @@ def _apply_sqlite_snapshot(destination: Path, raw_sqlite_bytes: bytes) -> None:
             closing(sqlite3.connect(temp_path, timeout=10.0)) as src,
             closing(sqlite3.connect(destination, timeout=15.0)) as dst,
         ):
+            with closing(dst.execute("PRAGMA busy_timeout = 15000")):
+                pass
+            with closing(dst.execute("PRAGMA journal_mode = WAL")):
+                pass
+            with closing(dst.execute("PRAGMA synchronous = NORMAL")):
+                pass
+            with closing(dst.execute("PRAGMA foreign_keys = ON")):
+                pass
             src.backup(dst)
     finally:
         with suppress(OSError):

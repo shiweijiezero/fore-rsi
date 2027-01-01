@@ -12,8 +12,8 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Collection, Mapping
-from contextlib import closing, suppress
+from collections.abc import Collection, Generator, Mapping
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
 
@@ -34,7 +34,6 @@ __all__ = [
     "HOST_LOCATION_MARKER_NAME",
     "MCP_ADDRESS_DIR_NAME",
     "PORTABLE_ACTIVE_WORKFLOW_DIR_NAME",
-    "PORTABLE_BASELINE_META_NAME",
     "PORTABLE_BASELINE_WORKSPACE_NAME",
     "PORTABLE_TASK_FILENAME",
     "PORTABLE_WORKFLOW_DIR_NAME",
@@ -59,7 +58,9 @@ __all__ = [
     "looks_like_workflow_path_spec",
     "match_session_workspace_node_id",
     "member_mcp_address_path",
+    "open_session_sqlite",
     "owns_native_harness_storage",
+    "read_only_sqlite_uri",
     "read_session_workflow_record",
     "rebase_session_internal_path",
     "rebase_task_file_path",
@@ -70,11 +71,13 @@ __all__ = [
     "resolve_local_workflow_spec_dir",
     "resolve_remote_ssh_mirror",
     "resolve_session_agent_working_directory",
+    "resolve_session_path",
     "resolve_session_workspace_subpath",
     "resolve_sibling_or_subworkflow_session_dir",
     "session_logical_name",
     "session_mcp_address_dir",
     "split_workflow_spec_class_suffix",
+    "to_session_relative_path",
     "write_host_heartbeat",
 ]
 
@@ -89,7 +92,6 @@ PORTABLE_TASK_FILENAME = "source_task.md"
 PORTABLE_WORKFLOW_DIR_NAME = "portable_workflow"
 PORTABLE_ACTIVE_WORKFLOW_DIR_NAME = "portable_active_workflow"
 PORTABLE_BASELINE_WORKSPACE_NAME = "0-portable"
-PORTABLE_BASELINE_META_NAME = ".portable-baseline.json"
 SESSION_CWDS_DIR_NAME = "session-cwds"
 STARTER_CWD_DIR_NAME = "starter_cwd"
 _SAFE_SESSION_UUID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -284,6 +286,128 @@ def is_inside(path: Path, root: Path) -> bool:
         return False
 
 
+def _is_canonical_relative_path(raw: str) -> bool:
+    """Return True when `raw` is a clean session-relative path (no root slash, drive, or tilde)."""
+    cleaned = raw.strip()
+    if not cleaned or is_foreign_os_path(cleaned):
+        return False
+    norm = cleaned.replace("\\", "/")
+    if norm.startswith(("/", "~")) or (len(norm) >= 2 and norm[0].isalpha() and norm[1] == ":"):
+        return False
+    parts = [part for part in norm.split("/") if part]
+    return bool(parts) and ".." not in parts
+
+
+def to_session_relative_path(session_root: Path, raw: str | Path | None) -> str | None:
+    """Persist paths inside `session_root` as canonical POSIX relative strings; leave external paths intact."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    if _is_canonical_relative_path(cleaned):
+        return cleaned.replace("\\", "/").lstrip("./") or cleaned
+    if is_foreign_os_path(cleaned):
+        return cleaned
+    try:
+        root = safe_expanduser(session_root).resolve()
+        candidate = safe_expanduser(cleaned).resolve()
+        if candidate.is_relative_to(root):
+            rel = candidate.relative_to(root).as_posix()
+            return rel if rel else "."
+    except OSError:
+        pass
+    return cleaned
+
+
+def resolve_session_path(session_root: Path, raw: str | Path | None) -> Path | None:
+    """Resolve a canonical session-relative path or legacy absolute path against `session_root`."""
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    root = safe_expanduser(session_root).resolve()
+    if _is_canonical_relative_path(cleaned):
+        candidate = (root / cleaned.replace("\\", "/")).resolve()
+        if candidate.is_relative_to(root):
+            return candidate
+        return None
+    rebased = rebase_session_internal_path(cleaned, root)
+    if rebased != cleaned:
+        with suppress(OSError):
+            return Path(rebased).resolve()
+    if is_foreign_os_path(cleaned):
+        rebased_ws = rebase_workspace_path_string(cleaned, root)
+        if rebased_ws and rebased_ws != cleaned:
+            with suppress(OSError):
+                return Path(rebased_ws).resolve()
+        return None
+    with suppress(OSError):
+        return safe_expanduser(cleaned).resolve()
+    return None
+
+
+def read_only_sqlite_uri(database_path: Path, *, zero_touch: bool = False) -> str:
+    """Build a read-only SQLite file URI, falling back to `immutable=1` on unwriteable WAL dirs.
+
+    Pass `zero_touch=True` for one-shot inspections (such as `forersi check --reference`) that must
+    never materialize `-wal`/`-shm` sidecar files in a cleanly checkpointed directory.
+    """
+    base_uri = database_path.resolve().as_uri()
+    shm_path = database_path.with_name(f"{database_path.name}-shm")
+    wal_path = database_path.with_name(f"{database_path.name}-wal")
+    has_live_wal = False
+    with suppress(OSError):
+        has_live_wal = wal_path.is_file() and wal_path.stat().st_size > 0
+    if zero_touch and not has_live_wal and not shm_path.is_file():
+        return f"{base_uri}?mode=ro&immutable=1"
+    can_open_wal_shm = os.access(database_path.parent, os.W_OK) or (
+        shm_path.is_file() and os.access(shm_path, os.W_OK)
+    )
+    return (
+        f"{base_uri}?mode=ro"
+        if (can_open_wal_shm or has_live_wal)
+        else f"{base_uri}?mode=ro&immutable=1"
+    )
+
+
+@contextmanager
+def open_session_sqlite(
+    db_path: Path,
+    *,
+    writable: bool = False,
+    timeout: float = 15.0,
+) -> Generator[sqlite3.Connection]:
+    """Open `lineage.sqlite3` with WAL, `synchronous=NORMAL`, `busy_timeout`, `foreign_keys`, and `BEGIN IMMEDIATE`."""
+    busy_ms = max(1000, int(timeout * 1000))
+    if writable:
+        connection = sqlite3.connect(db_path, timeout=timeout, isolation_level=None)
+    else:
+        connection = sqlite3.connect(
+            read_only_sqlite_uri(db_path),
+            uri=True,
+            timeout=timeout,
+        )
+    try:
+        connection.execute(f"PRAGMA busy_timeout = {busy_ms}")
+        connection.execute("PRAGMA foreign_keys = ON")
+        if writable:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("PRAGMA synchronous = NORMAL")
+            connection.execute("BEGIN IMMEDIATE")
+        yield connection
+        if writable and connection.in_transaction:
+            connection.execute("COMMIT")
+    except BaseException:
+        if writable and connection.in_transaction:
+            with suppress(sqlite3.Error):
+                connection.execute("ROLLBACK")
+        raise
+    finally:
+        connection.close()
+
+
 def rebase_workspace_path_string(
     raw_path: str | None,
     session_directory: Path,
@@ -291,35 +415,40 @@ def rebase_workspace_path_string(
     exploration_id: str | None = None,
     prefer_portable_baseline: bool = False,
 ) -> str | None:
-    """Rebase `<any_prefix>/workspaces/<leaf>` (or `#0` portable snapshot) onto `<session>/workspaces/`."""
+    """Resolve canonical relative or legacy `<prefix>/workspaces/<leaf>` onto `<session>/workspaces/`."""
     if not raw_path:
         return raw_path
-    candidate = Path(raw_path)
+    cleaned = raw_path.strip()
     session_root = session_directory.resolve()
     local_ws = session_root / WorkflowConfig.WORKSPACES_DIR_NAME
-    if candidate.is_absolute() and candidate.exists():
+    if _is_canonical_relative_path(cleaned):
+        return str((session_root / cleaned.replace("\\", "/")).resolve())
+    foreign = is_foreign_os_path(cleaned)
+    candidate = Path(cleaned) if not foreign else None
+    if candidate is not None and candidate.is_absolute() and candidate.exists():
         with suppress(OSError):
             resolved = candidate.resolve()
             if resolved.is_relative_to(session_root):
                 return str(resolved)
-    match = _WORKSPACES_SEGMENT_RE.search(raw_path.rstrip("/\\"))
+    match = _WORKSPACES_SEGMENT_RE.search(cleaned.rstrip("/\\"))
     portable_base = (local_ws / PORTABLE_BASELINE_WORKSPACE_NAME).resolve()
+    exists_local = candidate is not None and candidate.exists()
     if match is None:
         if (
             exploration_id == "0"
             and portable_base.is_dir()
-            and (prefer_portable_baseline or not candidate.exists())
+            and (prefer_portable_baseline or not exists_local)
         ):
             return str(portable_base)
         return raw_path
     rebased = (local_ws / match.group(1)).resolve()
     if rebased.exists():
         return str(rebased)
-    if not prefer_portable_baseline and candidate.exists():
+    if not prefer_portable_baseline and exists_local:
         return raw_path
     if exploration_id == "0" and portable_base.is_dir():
         return str(portable_base)
-    return str(rebased) if not candidate.exists() else raw_path
+    return str(rebased) if not exists_local else raw_path
 
 
 def rebase_session_internal_path(
@@ -328,40 +457,66 @@ def rebase_session_internal_path(
     *,
     include_watchdog_reports: bool = False,
 ) -> str:
-    """Rebase an absolute path targeting a session-internal runtime subtree onto `session_directory`."""
+    """Rebase a canonical relative or legacy absolute session-internal path onto `session_directory`."""
     cleaned = raw_path.strip()
     if not cleaned or "\n" in cleaned or "\r" in cleaned:
         return raw_path
+    session_root = session_directory.resolve()
+    if _is_canonical_relative_path(cleaned):
+        return str((session_root / cleaned.replace("\\", "/")).resolve())
     normalized = cleaned.replace("\\", "/")
     if not (
         normalized.startswith("/")
         or (len(normalized) >= 2 and normalized[0].isalpha() and normalized[1] == ":")
     ):
         return raw_path
-    session_root = session_directory.resolve()
+    foreign = is_foreign_os_path(cleaned)
+    exists_outside = (
+        not foreign
+        and safe_expanduser(cleaned).exists()
+        and not is_inside(safe_expanduser(cleaned), session_root)
+    )
+    allowed_owners = _allowed_workspace_owner_names(session_root)
+
+    def _prefix_matches_session(prefix: str) -> bool:
+        leaf = prefix.rstrip("/").rsplit("/", 1)[-1]
+        return bool(leaf) and leaf in allowed_owners
+
     sub_dir = WorkflowConfig.SUBWORKFLOWS_DIR_NAME
     if (
         session_root.parent.name != sub_dir
         and f"/{sub_dir}/" in normalized
         and (tail := normalized.rsplit(f"/{sub_dir}/", 1)[1])
     ):
-        return str((session_root / sub_dir / tail).resolve())
+        prefix = normalized.rsplit(f"/{sub_dir}/", 1)[0]
+        candidate_target = (session_root / sub_dir / tail).resolve()
+        if not exists_outside or candidate_target.exists() or _prefix_matches_session(prefix):
+            return str(candidate_target)
     rt = WorkflowConfig.RUNTIME_DIR_NAME
-    markers: list[tuple[str, Path]] = [
+    markers: list[tuple[str, Path, bool]] = [
         (
             f"/{rt}/{WorkflowConfig.HARNESSES_DIR_NAME}/",
             Path(rt) / WorkflowConfig.HARNESSES_DIR_NAME,
+            True,
         ),
-        (f"/{rt}/workflow_archive/", Path(rt) / "workflow_archive"),
-        (f"/{rt}/task/", Path(rt) / "task"),
-        (f"/{rt}/skills/", Path(rt) / "skills"),
-        (f"/{rt}/knowledge/", Path(rt) / "knowledge"),
+        (f"/{rt}/workflow_archive/", Path(rt) / "workflow_archive", True),
+        (f"/{rt}/task/", Path(rt) / "task", True),
+        (f"/{rt}/skills/", Path(rt) / "skills", False),
+        (f"/{rt}/knowledge/", Path(rt) / "knowledge", False),
     ]
     if include_watchdog_reports:
-        markers.append(("/watchdog/", Path("watchdog")))
-    for marker, rel_prefix in markers:
+        markers.append(("/watchdog/", Path("watchdog"), False))
+    for marker, rel_prefix, exclusive in markers:
         if marker in normalized and (tail := normalized.rsplit(marker, 1)[1]):
-            return str((session_root / rel_prefix / tail).resolve())
+            prefix = normalized.rsplit(marker, 1)[0]
+            candidate_target = (session_root / rel_prefix / tail).resolve()
+            if (
+                exclusive
+                or not exists_outside
+                or candidate_target.exists()
+                or _prefix_matches_session(prefix)
+            ):
+                return str(candidate_target)
     for portable_dir in (
         PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
         PORTABLE_WORKFLOW_DIR_NAME,
@@ -370,11 +525,31 @@ def rebase_session_internal_path(
         "knowledge",
     ):
         exact = f"/{rt}/{portable_dir}"
+        exclusive = portable_dir in (
+            PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
+            PORTABLE_WORKFLOW_DIR_NAME,
+            STARTER_CWD_DIR_NAME,
+        )
         if normalized.endswith(exact):
-            return str((session_root / rt / portable_dir).resolve())
+            prefix = normalized[: -len(exact)]
+            candidate_target = (session_root / rt / portable_dir).resolve()
+            if (
+                exclusive
+                or not exists_outside
+                or candidate_target.exists()
+                or _prefix_matches_session(prefix)
+            ):
+                return str(candidate_target)
         if f"{exact}/" in normalized:
-            tail = normalized.rsplit(f"{exact}/", 1)[1]
-            return str((session_root / rt / portable_dir / tail).resolve())
+            prefix, tail = normalized.rsplit(f"{exact}/", 1)
+            candidate_target = (session_root / rt / portable_dir / tail).resolve()
+            if (
+                exclusive
+                or not exists_outside
+                or candidate_target.exists()
+                or _prefix_matches_session(prefix)
+            ):
+                return str(candidate_target)
     return raw_path
 
 
@@ -646,8 +821,10 @@ def detect_unmarked_session_relocation(session_root: Path, record: Mapping[str, 
     same_name = prior_name is None or prior_name == session_root.name
 
     def _foreign_sibling_ws(raw: str) -> bool:
-        if not same_name or not raw:
+        if not same_name or not raw or _is_canonical_relative_path(raw):
             return False
+        if is_foreign_os_path(raw):
+            return True
         co = resolve_session_workspace_subpath(
             raw, session_root=session_root, output_root=output_root, prior_session_name=prior_name
         )
@@ -658,16 +835,32 @@ def detect_unmarked_session_relocation(session_root: Path, record: Mapping[str, 
         return True
 
     def _points_outside_internal(raw: str) -> bool:
+        if _is_canonical_relative_path(raw):
+            return False
+        if is_foreign_os_path(raw):
+            return True
         return rebase_session_internal_path(raw, session_root) != raw and not is_inside(
             safe_expanduser(raw), session_root
         )
+
+    def _missing_dir(raw: str) -> bool:
+        if is_foreign_os_path(raw):
+            return True
+        resolved = resolve_session_path(session_root, raw)
+        return resolved is None or not resolved.is_dir()
+
+    def _missing_file(raw: str) -> bool:
+        if is_foreign_os_path(raw):
+            return True
+        resolved = resolve_session_path(session_root, raw)
+        return resolved is None or not resolved.is_file()
 
     if isinstance(active := read_json_object(rt / "active_workflow.json"), dict):
         eff_key = "workflow_dir" if active.get("status") == "active" else "fallback_dir"
         for k in ("workflow_dir", "fallback_dir", "previous_workflow_dir"):
             v = str(active.get(k) or "").strip()
             if v and (
-                (k == eff_key and not safe_expanduser(v).is_dir())
+                (k == eff_key and _missing_dir(v))
                 or _points_outside_internal(v)
                 or _foreign_sibling_ws(v)
             ):
@@ -683,10 +876,14 @@ def detect_unmarked_session_relocation(session_root: Path, record: Mapping[str, 
 
     for key in ("working_directory", "agent_working_directory"):
         val = record.get(key)
-        if isinstance(val, str) and val.strip():
-            cand = safe_expanduser(val)
-            if not cand.is_dir() or (key == "working_directory" and _points_outside_internal(val)):
-                return True
+        if (
+            isinstance(val, str)
+            and val.strip()
+            and (
+                _missing_dir(val) or (key == "working_directory" and _points_outside_internal(val))
+            )
+        ):
+            return True
     if (
         isinstance(cache := record.get("cache_dir"), str)
         and cache.strip()
@@ -696,18 +893,21 @@ def detect_unmarked_session_relocation(session_root: Path, record: Mapping[str, 
     if (
         isinstance(task := record.get("task"), str)
         and task.strip()
-        and (not safe_expanduser(task).is_file() or _points_outside_internal(task))
+        and (_missing_file(task) or _points_outside_internal(task))
     ):
         return True
     saved_spec = str(record.get("workflow_spec") or "").strip()
     spec_path = split_workflow_spec_class_suffix(saved_spec)[0]
     if saved_spec and (_points_outside_internal(spec_path) or _foreign_sibling_ws(spec_path)):
         return True
+    if not saved_spec or not looks_like_workflow_path_spec(spec_path):
+        return False
+    if is_foreign_os_path(spec_path):
+        return True
+    resolved_spec = resolve_session_path(session_root, spec_path)
     return bool(
-        saved_spec
-        and looks_like_workflow_path_spec(spec_path)
-        and resolve_local_workflow_spec_dir(spec_path) is None
-        and not safe_expanduser(spec_path).exists()
+        resolve_local_workflow_spec_dir(str(resolved_spec or spec_path)) is None
+        and (resolved_spec is None or not resolved_spec.exists())
     )
 
 
@@ -1115,15 +1315,24 @@ def resolve_sibling_or_subworkflow_session_dir(
     eff_out = (output_root if output_root is not None else session_root.parent).resolve()
 
     raw_outer = read_session_workflow_record(session_root) or {}
+    ssh_target = str(raw_outer.get("remote_ssh_target") or "").strip()
     remote_name = str(raw_outer.get("remote_session_name") or "").strip()
     has_mirror_prefix = bool(remote_name) and session_root.name.endswith(f"-{remote_name}")
     mirror_prefix = session_root.name[: -len(remote_name)] if has_mirror_prefix else ""
 
-    if bool(raw_outer.get("remote_ssh_target")) and has_mirror_prefix and leaf:
+    if ssh_target and leaf:
         if sub_root is not None and (c := (sub_root / leaf).resolve()).is_dir():
             return c
-        if (m := (eff_out / f"{mirror_prefix}{leaf}").resolve()).is_dir():
+        from forersi.sessions.remote_mirror import local_mirror_identity
+
+        inner_local_name, _ = local_mirror_identity(ssh_target, leaf)
+        if (m := (eff_out / inner_local_name).resolve()).is_dir():
             return m
+        if (
+            has_mirror_prefix
+            and (m_legacy := (eff_out / f"{mirror_prefix}{leaf}").resolve()).is_dir()
+        ):
+            return m_legacy
     if not is_foreign_os_path(cleaned):
         cand = safe_expanduser(cleaned)
         if cand.is_absolute() or len(cand.parts) > 1 or "/" in normalized:
@@ -1160,11 +1369,13 @@ def _detect_subworkflows_relocation(runtime_dir: Path, session_root: Path) -> bo
     payload = read_json_object(runtime_dir / WorkflowConfig.SUBWORKFLOWS_RECORD_NAME)
     if payload is not None and isinstance(subs := payload.get("subworkflows"), list):
         for entry in subs:
-            if (
-                isinstance(entry, dict)
-                and (raw := str(entry.get("directory") or "").strip())
-                and not is_inside(safe_expanduser(raw), session_root)
+            if not isinstance(entry, dict) or not (
+                raw := str(entry.get("directory") or "").strip()
             ):
+                continue
+            if _is_canonical_relative_path(raw):
+                continue
+            if is_foreign_os_path(raw) or not is_inside(safe_expanduser(raw), session_root):
                 return True
     return False
 
@@ -1174,15 +1385,23 @@ def _detect_lineage_relocation(session_root: Path) -> bool:
     if not db_path.is_file():
         return False
     rows: list[tuple[object, object]] = []
-    with suppress(sqlite3.Error), closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
-        rows = conn.execute(
-            "SELECT exploration_id, code_workspace_path FROM explorations "
-            "WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
-        ).fetchall()
+    with (
+        suppress(sqlite3.Error, OSError),
+        open_session_sqlite(db_path, writable=False) as conn,
+        closing(
+            conn.execute(
+                "SELECT exploration_id, code_workspace_path FROM explorations "
+                "WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
+            )
+        ) as cursor,
+    ):
+        rows = cursor.fetchall()
     for eid, raw_ws in rows:
         ws_txt = str(raw_ws).strip()
-        if not ws_txt:
+        if not ws_txt or _is_canonical_relative_path(ws_txt):
             continue
+        if is_foreign_os_path(ws_txt):
+            return True
         if (m := _WORKSPACES_SEGMENT_RE.search(ws_txt.rstrip("/\\"))) is not None:
             if not is_inside(safe_expanduser(ws_txt), session_root) and (
                 str(eid) != "0"

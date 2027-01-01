@@ -1769,7 +1769,19 @@ fn shutdown_pane_processes(
     pids.sort_unstable();
     pids.dedup();
 
-    for (signal, grace) in [
+    #[cfg(windows)]
+    let stages = [
+        (
+            crate::platform::Signal::Terminate,
+            std::time::Duration::from_millis(250),
+        ),
+        (
+            crate::platform::Signal::Kill,
+            std::time::Duration::from_millis(250),
+        ),
+    ];
+    #[cfg(not(windows))]
+    let stages = [
         (
             crate::platform::Signal::Hangup,
             std::time::Duration::from_millis(250),
@@ -1782,7 +1794,9 @@ fn shutdown_pane_processes(
             crate::platform::Signal::Kill,
             std::time::Duration::from_millis(250),
         ),
-    ] {
+    ];
+
+    for (signal, grace) in stages {
         let reaped = child_wait_completed.is_some_and(|flag| flag.load(Ordering::Acquire));
         let roots = pids.clone();
         for root_pid in roots {
@@ -2282,6 +2296,12 @@ impl PaneRuntime {
             Vec::new()
         };
         self.io.shutdown();
+        #[cfg(windows)]
+        if terminate_processes {
+            // Drop Windows Job Object guard immediately (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)
+            // before waiting on descendant shutdown so ConPTY children exit without stalling.
+            let _ = self._job_guard.take();
+        }
         if terminate_processes && child_pid != 0 {
             if background_reap {
                 spawn_background_pane_reaper(

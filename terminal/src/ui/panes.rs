@@ -418,7 +418,7 @@ pub(super) fn compute_pane_infos_for_tab(
             .and_then(|id| app.terminals.get(id))
             .filter(|t| t.restore_error.is_none())
         {
-            if let Some(raw) = terminal.effective_dormant_text() {
+            if let Some(raw) = terminal.effective_dormant_text(&app.dormant_cache) {
                 terminal.record_dormant_inner_size(pane_inner.width, pane_inner.height);
                 let (dormant_inner, dormant_bar, _) = dormant_pane_layout_and_metrics(
                     &raw,
@@ -472,7 +472,7 @@ pub(super) fn compute_pane_infos_for_tab(
             .and_then(|id| app.terminals.get(id))
             .filter(|t| t.restore_error.is_none())
         {
-            if let Some(raw) = terminal.effective_dormant_text() {
+            if let Some(raw) = terminal.effective_dormant_text(&app.dormant_cache) {
                 terminal.record_dormant_inner_size(pane_inner.width, pane_inner.height);
                 let (dormant_inner, dormant_bar, _) = dormant_pane_layout_and_metrics(
                     &raw,
@@ -555,7 +555,7 @@ pub(super) fn render_panes(
                     Paragraph::new(reason).wrap(Wrap { trim: false }),
                     info.inner_rect,
                 );
-            } else if let Some(dormant_text) = terminal.effective_dormant_text() {
+            } else if let Some(dormant_text) = terminal.effective_dormant_text(&app.dormant_cache) {
                 let metrics = render_dormant_ansi_text(
                     frame,
                     info.inner_rect,

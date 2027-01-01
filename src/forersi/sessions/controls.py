@@ -163,7 +163,7 @@ async def resume_root_session(
         )
         return 0.3
 
-    from forersi.cli.parser import parse_args
+    from forersi.config import Config
     from forersi.sessions.host import start_interactive_host
     from forersi.sessions.manager import session_startup
     from forersi.sessions.portability import rebase_relocated_session_directory
@@ -172,30 +172,45 @@ async def resume_root_session(
     workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or "w1"
     output_dir = root_session_directory.parent
     host_args = ["--session", session_name, "--output-dir", str(output_dir)]
-    cfg = parse_args(["resume", *host_args])
-    cfg.output_dir = output_dir
     record_path = WorkflowRunner.session_record_path(output_dir, session_name)
-    with session_startup(session_name):
-        await asyncio.to_thread(
-            rebase_relocated_session_directory,
-            root_session_directory,
-            output_dir=output_dir,
-        )
-        current = await asyncio.to_thread(
-            WorkflowRunner.read_workflow_session, root_session_directory
-        )
-        if current is not None and current.get("state") == WorkflowState.RUNNING.value:
-            return 0.1
-        if current is not None and (
-            current.get("standby_live") or current.get("remote_ssh_target")
-        ):
-            await asyncio.to_thread(
-                write_private_text,
-                WorkflowRunner.resume_request_path(root_session_directory),
-                "resume\n",
+    cfg = Config(
+        session=session_name,
+        session_action="resume",
+        output_dir=output_dir,
+    )
+
+    def _prepare_resume_under_lock() -> tuple[str, Config]:
+        with session_startup(session_name):
+            rebase_relocated_session_directory(
+                root_session_directory,
+                output_dir=output_dir,
             )
-            return 0.3
-        await start_interactive_host(cfg, record_path, workspace_id, host_args, mode="resume")
+            current = WorkflowRunner.read_workflow_session(root_session_directory)
+            if current is not None and current.get("state") == WorkflowState.RUNNING.value:
+                return ("already_running", cfg)
+            if current is not None and (
+                current.get("standby_live") or current.get("remote_ssh_target")
+            ):
+                write_private_text(
+                    WorkflowRunner.resume_request_path(root_session_directory),
+                    "resume\n",
+                )
+                return ("signaled", cfg)
+            _, _, merged_workflow, resolved_cache = WorkflowRunner.resolve_saved_config(
+                record_path,
+                cfg.workflow,
+                frozenset(),
+            )
+            cfg.workflow = merged_workflow
+            cfg.cache_dir = resolved_cache
+            return ("spawn", cfg)
+
+    outcome, resolved_cfg = await asyncio.to_thread(_prepare_resume_under_lock)
+    if outcome == "already_running":
+        return 0.1
+    if outcome == "signaled":
+        return 0.3
+    await start_interactive_host(resolved_cfg, record_path, workspace_id, host_args, mode="resume")
     return 0.3
 
 

@@ -165,14 +165,20 @@ impl App {
         initial_cwd: PathBuf,
         focus: bool,
         dormant_text: Option<String>,
+        dormant_state: crate::terminal::DormantBufferState,
     ) -> usize {
-        let (ws, terminal) = Workspace::new_dormant(
+        let (ws, mut terminal) = Workspace::new_dormant(
             initial_cwd,
-            dormant_text,
             self.event_tx.clone(),
             self.render_notify.clone(),
             self.render_dirty.clone(),
         );
+        let evicted = if let Some(text) = dormant_text {
+            let pinned = self.viewed_terminal_ids();
+            terminal.update_dormant_text(&self.state.dormant_cache, text, dormant_state, &pinned)
+        } else {
+            Vec::new()
+        };
         self.state.terminals.insert(terminal.id.clone(), terminal);
         let idx = self.state.workspaces.len();
         self.register_workspace(idx, ws);
@@ -185,8 +191,56 @@ impl App {
             self.state.switch_workspace(idx);
             self.state.mode = Mode::Terminal;
         }
+        self.handle_evicted_dormant_terminals(evicted);
         self.schedule_session_save();
         idx
+    }
+
+    pub(crate) fn viewed_terminal_ids(
+        &self,
+    ) -> std::collections::HashSet<crate::terminal::TerminalId> {
+        let mut ids = std::collections::HashSet::new();
+        for public_pane_id in &self.viewed_pane_ids {
+            if let Some((ws_idx, pane_id)) = self.parse_pane_id(public_pane_id) {
+                if let Some(tid) = self
+                    .state
+                    .workspaces
+                    .get(ws_idx)
+                    .and_then(|ws| ws.pane_state(pane_id))
+                    .map(|pane| pane.attached_terminal_id.clone())
+                {
+                    ids.insert(tid);
+                }
+            }
+        }
+        ids
+    }
+
+    pub(crate) fn handle_evicted_dormant_terminals(
+        &mut self,
+        evicted: Vec<crate::terminal::TerminalId>,
+    ) {
+        if evicted.is_empty() {
+            return;
+        }
+        let mut updated_panes = Vec::new();
+        for tid in evicted {
+            if let Some(terminal) = self.state.terminals.get_mut(&tid) {
+                terminal.clear_evicted_dormant_metadata();
+            }
+            for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+                for tab in &ws.tabs {
+                    for (&pane_id, pane) in &tab.panes {
+                        if pane.attached_terminal_id == tid {
+                            updated_panes.push((ws_idx, pane_id));
+                        }
+                    }
+                }
+            }
+        }
+        for (ws_idx, pane_id) in updated_panes {
+            self.emit_pane_updated(ws_idx, pane_id);
+        }
     }
 
     /// Register the layout immediately; the Git worker fills in the repository label and branch.
@@ -361,7 +415,7 @@ impl App {
             .get(terminal_id)
             .filter(|t| t.dormant && t.restore_error.is_none())?;
         let raw: std::sync::Arc<str> = terminal
-            .effective_dormant_text()
+            .effective_dormant_text(&self.state.dormant_cache)
             .unwrap_or_else(|| std::sync::Arc::from(""));
         let pane_area = terminal
             .dormant_inner_rect()
@@ -443,13 +497,20 @@ impl App {
                 .focused_pane_id()
                 .is_some_and(|focused| focused == pane_id);
         let presentation = terminal.effective_presentation();
+        let dormant_buffer_state = if terminal.dormant {
+            terminal.dormant_buffer_state(&self.state.dormant_cache)
+        } else {
+            None
+        };
         Some(crate::api::types::PaneInfo {
             pane_id: self.public_pane_id(ws_idx, pane_id)?,
             terminal_id: terminal.id.to_string(),
             managed_key: terminal.managed_key.clone(),
             created: false,
             dormant: terminal.dormant,
-            dormant_text_loaded: terminal.dormant && terminal.has_dormant_text(),
+            dormant_text_loaded: terminal.dormant
+                && dormant_buffer_state == Some(crate::terminal::DormantBufferState::Full),
+            dormant_buffer_state,
             workspace_id: self.public_workspace_id(ws_idx),
             tab_id: self.public_tab_id(ws_idx, tab_idx)?,
             focused,

@@ -288,6 +288,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             False,
             0,
         )
+        self._app_blurred = False
+        self._blurred_control_tick = 0
 
     @property
     def pool(self) -> ExplorationPool | None:
@@ -1650,6 +1652,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.redraw()
 
     async def poll_ui_controls(self) -> None:
+        if not self.viewer_active:
+            self._blurred_control_tick += 1
+            if self._blurred_control_tick % 4 != 0:
+                return
+        else:
+            self._blurred_control_tick = 0
         if await self._enclosing_terminal_lost():
             self.exit(None)
             return
@@ -1662,6 +1670,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     async def sync_terminal_client_presence(self) -> None:
         if (active := await query_terminal_viewer_active(self.root_session_directory)) is not None:
+            if active and self._app_blurred:
+                return
             self.set_viewer_active(active)
 
     async def watch_sidebar_view_request(self) -> None:
@@ -2155,9 +2165,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.render_active_upper_graph(selection=self.selected, allow_auto_fallback=False)
 
     def on_app_focus(self, _event: events.AppFocus) -> None:
+        self._app_blurred = False
         self.set_viewer_active(True)
 
     def on_app_blur(self, _event: events.AppBlur) -> None:
+        self._app_blurred = True
         self.release_stale_pointer_drag()
         if hasattr(self, "graph"):
             self.graph.cancel_active_pan()

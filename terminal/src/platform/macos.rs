@@ -1066,7 +1066,9 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
 
     let root_session = {
         let sid = unsafe { libc::getsid(child_pid as libc::c_int) };
-        (sid > 0).then_some(sid)
+        (sid > 0)
+            .then_some(sid)
+            .or_else(|| i32::try_from(child_pid).ok().filter(|&pid| pid > 0))
     };
 
     let entries: Vec<(u32, u32, Option<i32>)> = all_pids()

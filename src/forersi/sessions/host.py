@@ -11,7 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -36,6 +36,7 @@ from forersi.sessions.location import (
     split_workflow_spec_class_suffix,
 )
 from forersi.sessions.manager import (
+    SessionLockedError,
     bind_session_storage,
     find_terminal_session,
     resolve_session_storage,
@@ -79,7 +80,13 @@ HOST_STARTUP_TIMEOUT_SECONDS = 60.0
 STANDBY_RESUME_TIMEOUT_SECONDS = 10.0
 
 
-async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Sequence[str]) -> None:
+async def run_new_workflow(
+    config: Config,
+    terminal: TuiRunner,
+    arguments: Sequence[str],
+    *,
+    lock_held: bool = False,
+) -> None:
     """Validate a new session, prepare CLI credentials, and start the detached workflow host.
 
     Startup flow:
@@ -97,7 +104,8 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
 
     name = cast(str, config.session)
     with ExitStack() as startup:
-        startup.enter_context(session_startup(name))
+        if not lock_held:
+            startup.enter_context(session_startup(name))
         config.output_dir = resolve_session_storage(name, config.output_dir)
         config.cache_dir = resolve_project_path(config.cache_dir)
         if config.logging.file is not None:
@@ -223,6 +231,7 @@ async def resume_existing_workflow(
     arguments: Sequence[str],
     *,
     standby: bool = False,
+    lock_held: bool = False,
 ) -> bool:
     """Attach to, open in standby, or actively resume an existing workflow session.
 
@@ -239,7 +248,9 @@ async def resume_existing_workflow(
     name = cast(str, config.session)
     supplied_options = supplied_option_names(arguments)
 
-    with session_startup(name):
+    with ExitStack() as startup:
+        if not lock_held:
+            startup.enter_context(session_startup(name))
         config.output_dir = resolve_session_storage(name, config.output_dir)
         session_dir = WorkflowRunner.session_directory(config.output_dir, name)
         rebase_relocated_session_directory(
@@ -314,14 +325,14 @@ async def resume_existing_workflow(
         )
         config.workflow = merged_workflow
         config.cache_dir = resolved_cache
+        validate_workflow_spec(workflow_spec)
+        validate_saved_workflow_session(workflow_spec, session_dir)
         if (
             isinstance(saved_wd := session.get("working_directory"), str)
             and Path(saved_wd).is_dir()
         ):
             os.chdir(saved_wd)
         ensure_saved_session_agent_working_directory(session_dir)
-        validate_workflow_spec(workflow_spec)
-        validate_saved_workflow_session(workflow_spec, session_dir)
         runtime_class = get_agent_runtime_class(merged_workflow.harness_or_default)
 
         setup_logging(replace(config.logging, file=None))
@@ -353,6 +364,21 @@ async def resume_existing_workflow(
                 )
                 return False
         else:
+            # Validate budget/timeout limits before mutating disk or waking standby, and apply
+            # account-profile + budget/pause mutations only after workflow/session checks pass.
+            _validate_saved_session_budget_limits(config, session_dir)
+            if "--account-profile" in supplied_options and config.workflow.account_profiles:
+                from forersi.agent_runtimes.account_profiles import (
+                    apply_cli_session_account_profiles,
+                )
+
+                apply_cli_session_account_profiles(
+                    session_dir,
+                    config.workflow.account_profiles,
+                    default_harness=str(
+                        session.get("harness") or config.workflow.harness_or_default
+                    ),
+                )
             server_ready = await _prepare_resume_runtimes_and_standby(
                 name,
                 config,
@@ -362,6 +388,9 @@ async def resume_existing_workflow(
                 workflow_spec=workflow_spec,
                 merged_workflow=merged_workflow,
                 supplied_options=supplied_options,
+                post_auth_commit=lambda: _apply_saved_session_budget_and_pause_state(
+                    config, session_dir
+                ),
             )
             if server_ready is None:
                 return True
@@ -691,6 +720,7 @@ async def _prepare_resume_runtimes_and_standby(
     workflow_spec: str,
     merged_workflow: WorkflowConfig,
     supplied_options: set[str],
+    post_auth_commit: Callable[[], None] | None = None,
 ) -> bool | None:
     """Validate CLI runtimes/auth for resume; return `None` if already woke live standby host."""
     from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
@@ -754,6 +784,9 @@ async def _prepare_resume_runtimes_and_standby(
                     "credentials; sign in interactively first."
                 )
             await rt.ensure_authenticated(executable, model=tm, session_dir=session_dir)
+
+    if post_auth_commit is not None:
+        post_auth_commit()
 
     env_changed = dict(os.environ) != env_before
     explicit_env = any(
@@ -1065,29 +1098,41 @@ async def _rollback_failed_launch(
         logger.exception("Could not stop terminal after startup failed for {}", name)
 
 
+def _validate_saved_session_budget_limits(config: Config, session_dir: Path) -> None:
+    """Validate `--budget` and `--timeout` bounds read-only before mutating any session files."""
+    if config.budget is None and config.timeout is None:
+        return
+    from forersi.workflow_runtimes.exploration_pool.task import Task
+    from forersi.workflow_runtimes.monitoring.budget_pacing import (
+        resolve_effective_session_budget_and_usage,
+    )
+
+    task_store = Task(session_dir, auto_start_clock=False)
+    effective = resolve_effective_session_budget_and_usage(session_dir)
+    used_cost = max(task_store.used_cost_usd, effective.combined_usage.total.cost_usd)
+    used_elapsed = max(task_store.elapsed_seconds, effective.effective_elapsed_seconds)
+    if config.budget is not None and config.budget <= used_cost:
+        raise ValueError(
+            f"--budget (${config.budget:g}) must exceed current session spend (${used_cost:.2f})."
+        )
+    if config.timeout is not None and config.timeout <= used_elapsed:
+        raise ValueError(
+            f"--timeout ({config.timeout:g}s) must exceed active runtime ({used_elapsed:.1f}s)."
+        )
+
+
 def _apply_saved_session_budget_and_pause_state(config: Config, session_dir: Path) -> None:
     """Validate and apply `--budget`, `--timeout`, and `--pause-after-cost` under `session_startup`."""
     from forersi.workflow_runtimes.monitoring.budget_pacing import (
         arm_operator_pause_after_cost,
         clear_triggered_operator_pause_state,
-        resolve_effective_session_budget_and_usage,
     )
 
+    _validate_saved_session_budget_limits(config, session_dir)
     if config.budget is not None or config.timeout is not None:
         from forersi.workflow_runtimes.exploration_pool.task import Task
 
         task_store = Task(session_dir, auto_start_clock=False)
-        effective = resolve_effective_session_budget_and_usage(session_dir)
-        used_cost = max(task_store.used_cost_usd, effective.combined_usage.total.cost_usd)
-        used_elapsed = max(task_store.elapsed_seconds, effective.effective_elapsed_seconds)
-        if config.budget is not None and config.budget <= used_cost:
-            raise ValueError(
-                f"--budget (${config.budget:g}) must exceed current session spend (${used_cost:.2f})."
-            )
-        if config.timeout is not None and config.timeout <= used_elapsed:
-            raise ValueError(
-                f"--timeout ({config.timeout:g}s) must exceed active runtime ({used_elapsed:.1f}s)."
-            )
         if (current_rev := task_store.current_task) is not None and (
             task_store.recorded_stop is None or task_store.recorded_stop.is_budget_limit
         ):
@@ -1108,15 +1153,20 @@ def _apply_saved_session_budget_and_pause_state(config: Config, session_dir: Pat
 
 
 async def _stop_unattached_terminal_on_host_exit(session_name: str, session_dir: Path) -> None:
-    with suppress(OSError, ValueError, TypeError, KeyError):
-        current = WorkflowRunner.read_workflow_session(session_dir)
-        if current is not None and (
-            current.get("state") == WorkflowState.RUNNING.value or current.get("standby_live")
-        ):
-            return
-    if await terminal_attached_clients(session_name) == 0:
-        with suppress(OSError, subprocess.CalledProcessError):
-            await run_terminal(["session", "stop", "--", session_name], capture_output=True)
+    try:
+        with session_startup(session_name):
+            with suppress(OSError, ValueError, TypeError, KeyError):
+                current = WorkflowRunner.read_workflow_session(session_dir)
+                if current is not None and (
+                    current.get("state") == WorkflowState.RUNNING.value
+                    or current.get("standby_live")
+                ):
+                    return
+            if await terminal_attached_clients(session_name) == 0:
+                with suppress(OSError, subprocess.CalledProcessError):
+                    await run_terminal(["session", "stop", "--", session_name], capture_output=True)
+    except SessionLockedError:
+        return
 
 
 if __name__ == "__main__":

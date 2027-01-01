@@ -30,7 +30,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_item_execution_efficiency,
     format_seconds,
     format_synthesis_cadence_summary,
-    resolve_item_knowledge_refs,
     resolve_top_level_root_map,
     summarize_execution_efficiency,
 )
@@ -66,6 +65,7 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
 from . import (
     BASELINE_ID,
     CatalogMetricEntry,
+    collect_disproved_knowledge_cards,
     compact_report_cell,
     compute_ancestors_map,
     extract_unmatched_catalog_landmarks,
@@ -81,7 +81,7 @@ from .frontier_lineage import (
     MAX_FRONTIER_GRAPH_LINES,
     FrontierMetricSummary,
     format_mature_brief_metrics,
-    is_foundation_milestone,
+    is_stepping_stone_mature,
     rank_mature_frontier_nodes,
     render_frontier_lineage_graph,
     summarize_frontier_metrics,
@@ -531,20 +531,7 @@ def _escape_table_cell(text: str) -> str:
     return _balance_backticks(escaped)
 
 
-def _collect_disproved_knowledge_cards(
-    items: Sequence[ExplorationItem],
-) -> dict[str, list[str]]:
-    disproved: dict[str, list[str]] = {}
-    for it in items:
-        eid = it.exploration_id
-        if not eid:
-            continue
-        for card_path, is_disproved in resolve_item_knowledge_refs(it):
-            if is_disproved:
-                nodes = disproved.setdefault(card_path, [])
-                if eid not in nodes:
-                    nodes.append(eid)
-    return disproved
+_collect_disproved_knowledge_cards = collect_disproved_knowledge_cards
 
 
 def _trim_to_byte_budget(rendered: str, *, is_zh: bool) -> str:
@@ -602,7 +589,7 @@ def _render_header(
         "",
         f"目标：{goal_txt}" if is_zh else f"Goal: {goal_txt}",
         (
-            f"探索池汇总：共 {total} 个节点（成熟 {counts['mature']}、参考 {counts['reference']}、在途 {active_count}、未采纳 {counts['retired']}、已驳回 {counts['rejected']}）"
+            f"探索池汇总：共 {total} 个节点（成熟 {counts['mature']}、参考 {counts['reference']}、在途 {active_count}、已退役 {counts['retired']}、已驳回 {counts['rejected']}）"
             if is_zh
             else f"Pool summary: {total} total ({counts['mature']} mature, {counts['reference']} reference, {active_count} active, {counts['retired']} retired, {counts['rejected']} rejected)"
         ),
@@ -670,7 +657,7 @@ def _format_lineage_diversity_line(
         r_name = compact_report_cell(r_item.name, max_chars=24) if r_item else ""
         tag = f"`#{rid}` ({r_name})" if r_name else f"`#{rid}`"
         if is_zh:
-            parts.append(f"{tag}: 在途 {act} / 成熟 {mat} / 参考 {ref} / 淘汰 {ret}")
+            parts.append(f"{tag}: 在途 {act} / 成熟 {mat} / 参考 {ref} / 已退役 {ret}")
         else:
             parts.append(f"{tag}: {act} active / {mat} mature / {ref} ref / {ret} retired")
     if len(ranked) > 6:
@@ -851,15 +838,17 @@ def _render_catalog(
     if unmatched_landmarks:
         lm_parts: list[str] = []
         for lm in unmatched_landmarks:
-            lbl = str(lm.get("label") or "").strip() or "external"
-            cond = str(lm.get("condition") or "default").strip() or "default"
-            met = str(lm.get("metric") or "").strip() or "metric"
+            lbl = str(lm.get("label") or "").strip() or ("外部锚点" if is_zh else "external")
+            cond = str(lm.get("condition") or "").strip() or ("默认" if is_zh else "default")
+            met = str(lm.get("metric") or "").strip() or ("指标" if is_zh else "metric")
             val_txt = format_catalog_metric_value(lm.get("value"))
             unit = str(lm.get("unit") or "").strip()
             val_u = (
                 f"{val_txt}{unit}" if unit == "%" else (f"{val_txt} {unit}" if unit else val_txt)
             )
             kind = str(lm.get("kind") or "").strip()
+            if is_zh and kind:
+                kind = {"floor": "外部基线", "target": "目标参考"}.get(kind.lower(), kind)
             kind_s = f", {kind}" if kind else ""
             lm_parts.append(f"{lbl} (`{cond} / {met}`={val_u}{kind_s})")
         lines.append(
@@ -913,7 +902,7 @@ def _render_mature_lines(
         badges: list[str] = []
         if eid in metrics.pareto_ids:
             badges.append("Pareto")
-        if is_foundation_milestone(item):
+        if is_stepping_stone_mature(item):
             badges.append("里程碑" if is_zh else "milestone")
         if eff := format_item_execution_efficiency(item, is_zh=is_zh):
             badges.append(eff)
@@ -994,7 +983,7 @@ def _render_active_lines(
         shown = tuple(active) if profile.active_limit > 0 else ()
     for item in shown:
         eid = item.exploration_id or ""
-        owner = item.explorer_name or item.workgroup_name or "unassigned"
+        owner = item.explorer_name or item.workgroup_name or ("未分配" if is_zh else "unassigned")
         note = ""
         if item.prior_stage_evaluations and eid in active_populated_ids:
             assert item.code_workspace_path is not None
@@ -1036,7 +1025,7 @@ def _render_settled_lines(
     if not settled:
         return []
     lines = [
-        f"## 结项与驳回历史（全量 {len(settled)} 个）"
+        f"## 已退役与已驳回历史（全量 {len(settled)} 个）"
         if is_zh
         else f"## Retired & Rejected History ({len(settled)} total)",
         "",
@@ -1181,7 +1170,7 @@ def _render_synthesis_lines(
     out.append(
         f"- 当前合流节律策略：{cp.format_summary(is_zh=True)}（{cad_txt}）。"
         if is_zh
-        else f"- Active synthesis cadence: {cad_txt}."
+        else f"- Active synthesis cadence: {cp.format_summary(is_zh=False)} ({cad_txt})."
     )
     if unabs_mature:
         tags = ", ".join(

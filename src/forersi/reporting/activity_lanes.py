@@ -437,7 +437,7 @@ def _extract_lanes(
 
     has_struct = bool(inp.records) or has_live
     outcomes: dict[str, NodeLifecycleOutcome] = {}
-    leases: dict[str, list[ActivitySpan]] = defaultdict(list)
+    leases: dict[tuple[str, str], list[ActivitySpan]] = defaultdict(list)
 
     def _split_ref(raw: str, default_role: str) -> tuple[str, str]:
         cleaned = raw.strip()
@@ -454,6 +454,7 @@ def _extract_lanes(
             ((k_wg, k_ag) for k_wg, k_ag in builders if k_ag == ag), (default_role.lower(), ag)
         )
 
+    projected_inp_end = project(inp.end_seconds)
     for it in inp.items:
         if (eid := it.exploration_id) is None:
             continue
@@ -461,15 +462,13 @@ def _extract_lanes(
             it.status if it.status in ("mature", "reference", "rejected", "retired") else "active"
         )
         outcomes[eid] = out
-        t_start = (
-            project(float(it.started_at_seconds)) if it.started_at_seconds is not None else None
-        )
         t_meas = (
             project(float(it.measured_at_seconds)) if it.measured_at_seconds is not None else None
         )
         if it.experimenter_name:
             ewg, eag = _split_ref(it.experimenter_name, "Experimenter")
             _ensure(ewg, eag, fb="measuring")
+            lease_key = (ewg, eag)
             for stg in it.prior_stage_evaluations:
                 if (
                     stg.measured_at_seconds is not None
@@ -480,7 +479,7 @@ def _extract_lanes(
                         project(float(stg.measured_at_seconds)),
                     )
                     if s1 > s0:
-                        leases[eag].append(ActivitySpan(s0, s1, "measuring", eid, out, True))
+                        leases[lease_key].append(ActivitySpan(s0, s1, "measuring", eid, out, True))
             for rt in it.prior_retry_evaluations:
                 if rt.measured_at_seconds is not None and rt.duration_seconds > 0:
                     r0, r1 = (
@@ -490,25 +489,24 @@ def _extract_lanes(
                         project(float(rt.measured_at_seconds)),
                     )
                     if r1 > r0:
-                        leases[eag].append(ActivitySpan(r0, r1, "measuring", eid, out, True))
+                        leases[lease_key].append(ActivitySpan(r0, r1, "measuring", eid, out, True))
             dur = float(it.current_experiment_seconds())
-            if t_meas is not None and (dur > 0.0 or (has_struct and t_start is not None)):
-                l0 = (
-                    project(max(0.0, float(it.measured_at_seconds or 0.0) - dur))
-                    if dur > 0.0
-                    else (t_start if t_start is not None else t_meas)
-                )
+            if t_meas is not None and dur > 0.0:
+                l0 = project(max(0.0, float(it.measured_at_seconds or 0.0) - dur))
                 if t_meas > l0:
-                    leases[eag].append(ActivitySpan(l0, t_meas, "measuring", eid, out, True))
+                    leases[lease_key].append(ActivitySpan(l0, t_meas, "measuring", eid, out, True))
             elif (
                 has_struct
                 and it.status == "experimenting"
-                and t_start is not None
-                and target_end > t_start
+                and it.active_work_started_at_seconds is not None
             ):
-                leases[eag].append(
-                    ActivitySpan(t_start, target_end, "measuring", eid, "active", True)
-                )
+                t_exp_start = project(float(it.active_work_started_at_seconds))
+                if projected_inp_end > t_exp_start:
+                    leases[lease_key].append(
+                        ActivitySpan(
+                            t_exp_start, projected_inp_end, "measuring", eid, "active", True
+                        )
+                    )
 
     if has_struct:
         for rec in inp.records:
@@ -519,8 +517,8 @@ def _extract_lanes(
                 explicit=rec.kind,
             )
             p0, p1 = project(rec.start_seconds), project(rec.end_seconds)
-            b.pre_clock_seconds += max(0.0, rec.pre_clock_seconds)
             if p1 > p0:
+                b.pre_clock_seconds += max(0.0, rec.pre_clock_seconds)
                 nid = rec.node_ids[0] if rec.node_ids else None
                 b.recorded_interventions += int(rec.is_intervention)
                 b.spans.append(
@@ -534,10 +532,12 @@ def _extract_lanes(
                         rec.is_intervention,
                     )
                 )
+            elif rec.pre_clock_seconds > 0.0 and rec.start_seconds <= inp.end_seconds and p0 > 0.0:
+                b.pre_clock_seconds += max(0.0, rec.pre_clock_seconds)
         active_roles = {
             b.role.lower()
-            for b in builders.values()
-            if b.spans or b.usage.turns > 0 or leases.get(b.agent)
+            for (k_wg, k_ag), b in builders.items()
+            if b.spans or b.usage.turns > 0 or leases.get((k_wg, k_ag))
         }
         for role_name in _read_configured_roles(inp.directory):
             if role_name.lower() not in active_roles and _rkind(role_name) != "coordinating":
@@ -569,7 +569,11 @@ def _extract_lanes(
     lanes: list[ActivityLane] = []
     for (wg, ag), b in builders.items():
         fg = _flatten_spans(b.spans)
-        bg = _flatten_spans(leases[ag]) if (b.kind == "measuring" and ag in leases) else ()
+        bg = (
+            _flatten_spans(leases[(wg, ag)])
+            if (b.kind == "measuring" and (wg, ag) in leases)
+            else ()
+        )
         all_sp = (*bg, *fg)
         if not all_sp and b.pre_clock_seconds <= 0.0 and not b.is_configured_idle:
             continue
@@ -583,8 +587,7 @@ def _extract_lanes(
             )
         ):
             continue
-        fg_work = sum(max(0.0, s.end_seconds - s.start_seconds) for s in fg) + b.pre_clock_seconds
-        bg_work = sum(max(0.0, s.end_seconds - s.start_seconds) for s in bg)
+        active_union = _interval_union_seconds(all_sp) + b.pre_clock_seconds
         lanes.append(
             ActivityLane(
                 lane_id=f"{group_label}:{wg}/{ag}" if group_label else f"{wg}/{ag}",
@@ -593,7 +596,7 @@ def _extract_lanes(
                 role=b.role,
                 kind=b.kind,
                 spans=all_sp,
-                active_work_seconds=round(max(fg_work, bg_work), 1),
+                active_work_seconds=round(active_union, 1),
                 turns=b.usage.turns,
                 cost_usd=b.usage.cost_usd,
                 has_cost=b.usage.has_cost,
@@ -668,18 +671,23 @@ def _cross_projector(
         return lambda s: max(0.0, min(dst_end, s + offset))
 
     def _project(src_el: float) -> float:
-        clamped, wall = max(0.0, src_el), src_wins[-1].wall_end
-        for w in src_wins:
-            if clamped <= w.end_elapsed:
-                frac = max(
-                    0.0,
-                    min(
-                        1.0,
-                        (clamped - w.start_elapsed) / max(1e-6, w.end_elapsed - w.start_elapsed),
-                    ),
-                )
-                wall = w.wall_start + frac * max(0.0, w.wall_end - w.wall_start)
-                break
+        clamped = max(0.0, src_el)
+        if clamped > src_wins[-1].end_elapsed:
+            wall = src_wins[-1].wall_end + (clamped - src_wins[-1].end_elapsed)
+        else:
+            wall = src_wins[-1].wall_end
+            for w in src_wins:
+                if clamped <= w.end_elapsed:
+                    frac = max(
+                        0.0,
+                        min(
+                            1.0,
+                            (clamped - w.start_elapsed)
+                            / max(1e-6, w.end_elapsed - w.start_elapsed),
+                        ),
+                    )
+                    wall = w.wall_start + frac * max(0.0, w.wall_end - w.wall_start)
+                    break
         if wall <= dst_wins[0].wall_start:
             return 0.0
         for i, dw in enumerate(dst_wins):
@@ -698,7 +706,10 @@ def _cross_projector(
                 )
             if i + 1 < len(dst_wins) and wall < dst_wins[i + 1].wall_start:
                 return dst_wins[i + 1].start_elapsed
-        return dst_end
+        return max(
+            0.0,
+            min(dst_end, dst_wins[-1].end_elapsed + max(0.0, wall - dst_wins[-1].wall_end)),
+        )
 
     return _project
 
@@ -738,12 +749,18 @@ def _merge_seat_generations(lanes: Sequence[ActivityLane]) -> list[ActivityLane]
             continue
         bg = [s for g in gens for s in g.spans if s.is_background_compute]
         fg = [s for g in gens for s in g.spans if not s.is_background_compute]
+        combined_spans = (*_flatten_spans(bg), *_flatten_spans(fg))
+        pre_clock_residual = sum(
+            max(0.0, g.active_work_seconds - _interval_union_seconds(g.spans)) for g in gens
+        )
         merged.append(
             replace(
                 gens[0],
                 label=f"{stem}-{seat}" if seat > 0 else stem,
-                spans=(*_flatten_spans(bg), *_flatten_spans(fg)),
-                active_work_seconds=round(sum(g.active_work_seconds for g in gens), 1),
+                spans=combined_spans,
+                active_work_seconds=round(
+                    _interval_union_seconds(combined_spans) + pre_clock_residual, 1
+                ),
                 turns=sum(g.turns for g in gens),
                 cost_usd=sum(g.cost_usd for g in gens),
                 has_cost=any(g.has_cost for g in gens),
@@ -752,6 +769,24 @@ def _merge_seat_generations(lanes: Sequence[ActivityLane]) -> list[ActivityLane]
             )
         )
     return merged
+
+
+def _interval_union_seconds(spans: Sequence[ActivitySpan]) -> float:
+    """Measure the exact 1D interval union length across possibly overlapping spans."""
+    intervals = sorted(
+        (s.start_seconds, s.end_seconds) for s in spans if s.end_seconds > s.start_seconds
+    )
+    if not intervals:
+        return 0.0
+    total = 0.0
+    cur_s, cur_e = intervals[0]
+    for s, e in intervals[1:]:
+        if s <= cur_e:
+            cur_e = max(cur_e, e)
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    return total + (cur_e - cur_s)
 
 
 def _flatten_spans(spans: Sequence[ActivitySpan]) -> tuple[ActivitySpan, ...]:
@@ -832,6 +867,27 @@ def _bound_lanes(
             break
         sample = tail[0]
         stem = AGENT_NUMBER_SUFFIX_RE.sub("", sample.label) or sample.role.lower()
+        folded_bg = _flatten_spans(
+            [
+                ActivitySpan(
+                    s.start_seconds,
+                    s.end_seconds,
+                    sample.kind,
+                    is_background_compute=True,
+                )
+                for ln in tail
+                for s in ln.spans
+                if s.is_background_compute
+            ]
+        )
+        folded_fg = _flatten_spans(
+            [
+                ActivitySpan(s.start_seconds, s.end_seconds, sample.kind)
+                for ln in tail
+                for s in ln.spans
+                if not s.is_background_compute
+            ]
+        )
         folded = ActivityLane(
             lane_id=f"{sample.group_label}:folded-{sample.role.lower()}",
             label=f"其余 {len(tail)} 名{localize_role_noun(sample.role or stem, 'zh')}"
@@ -840,14 +896,7 @@ def _bound_lanes(
             group_label=sample.group_label,
             role=sample.role,
             kind=sample.kind,
-            spans=_flatten_spans(
-                [
-                    ActivitySpan(s.start_seconds, s.end_seconds, sample.kind)
-                    for ln in tail
-                    for s in ln.spans
-                    if not s.is_background_compute
-                ]
-            ),
+            spans=(*folded_bg, *folded_fg),
             active_work_seconds=round(sum(ln.active_work_seconds for ln in tail), 1),
             turns=sum(ln.turns for ln in tail),
             cost_usd=sum(ln.cost_usd for ln in tail),

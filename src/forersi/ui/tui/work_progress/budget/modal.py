@@ -21,6 +21,7 @@ from textual.binding import Binding, BindingType
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches, WrongType
 from textual.screen import ModalScreen
+from textual.timer import Timer
 from textual.widgets import Button, Input, Label, Static
 
 from forersi.agent_runtimes.account_profiles import (
@@ -467,6 +468,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             dict(snap.pi_providers_by_profile),
             snap.remote_pools_mtime_ns,
         )
+        self._remote_pools_timer: Timer | None = None
+        self._external_poll_timer: Timer | None = None
         self._pause_state = snap.pause_state
         raw_roles = (
             list(self.latest_revision.task_submission.agent_team.roles)
@@ -565,7 +568,15 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             for hk in ALL_HARNESS_KEYS:
                 v = self._pool_snapshot.harnesses.get(hk)
                 self._set_quota_label(hk, v.active_quota if v else None)
-            self.set_interval(0.5, self._poll_remote_pools_delta)
+            self._remote_pools_timer = self.set_interval(0.5, self._poll_remote_pools_delta)
+
+    def on_unmount(self) -> None:
+        for timer in (self._remote_pools_timer, self._external_poll_timer):
+            if timer is not None:
+                timer.stop()
+        self._remote_pools_timer = self._external_poll_timer = None
+        with suppress(Exception):
+            self.workers.cancel_all()
 
     async def _poll_remote_pools_delta(self) -> None:
         if not self.is_mounted or not self.is_remote_ssh:
@@ -576,30 +587,37 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self.session_directory,
             is_remote_ssh=True,
         )
+        if not self.is_mounted:
+            return
         if next_mtime != self._remote_pools_mtime_ns:
             self._remote_pools_mtime_ns = next_mtime
             await self.refresh_account_statuses()
 
     def _schedule_external_poll(self) -> None:
-        if self.owns_local_harness_storage:
-            self.set_timer(random.uniform(6.0, 10.0), self._on_external_poll)
+        if self.is_mounted and self.owns_local_harness_storage:
+            self._external_poll_timer = self.set_timer(
+                random.uniform(6.0, 10.0), self._on_external_poll
+            )
 
     async def _on_external_poll(self) -> None:
         try:
-            if self.owns_local_harness_storage:
+            if not self.is_mounted or not self.owns_local_harness_storage:
+                return
 
-                def _chk() -> tuple[bool, DesktopAgyAccountStatus]:
-                    ch = any(
-                        active_account_profile_stamp(hk)
-                        != self._account_quota_stamps.get(hk, (None, ""))[0]
-                        for hk in ALL_HARNESS_KEYS
-                    )
-                    return ch, inspect_desktop_agy_account()
+            def _chk() -> tuple[bool, DesktopAgyAccountStatus]:
+                ch = any(
+                    active_account_profile_stamp(hk)
+                    != self._account_quota_stamps.get(hk, (None, ""))[0]
+                    for hk in ALL_HARNESS_KEYS
+                )
+                return ch, inspect_desktop_agy_account()
 
-                changed, desk = await asyncio.to_thread(_chk)
-                if changed or desk.fingerprint != self._desktop_agy_fingerprint:
-                    self._desktop_agy_status, self._desktop_agy_fingerprint = desk, desk.fingerprint
-                    await self.refresh_account_statuses()
+            changed, desk = await asyncio.to_thread(_chk)
+            if not self.is_mounted:
+                return
+            if changed or desk.fingerprint != self._desktop_agy_fingerprint:
+                self._desktop_agy_status, self._desktop_agy_fingerprint = desk, desk.fingerprint
+                await self.refresh_account_statuses()
         finally:
             if self.is_mounted and self.owns_local_harness_storage:
                 self._schedule_external_poll()
@@ -1165,14 +1183,18 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         force_q: bool = False,
     ) -> None:
         self.account_pool_mutated = True
+        if not self.is_mounted:
+            return
         self.query_one("#budget-error", Static).update("")
         if self.owns_local_harness_storage:
             if clear_q and refresh_hk:
                 self.clear_account_quota(refresh_hk)
             await self.refresh_account_statuses()
+            if not self.is_mounted:
+                return
             if refresh_hk:
                 self.query_account_quota(refresh_hk, force=force_q)
-        if notice:
+        if notice and self.is_mounted:
             self.app.notify(notice, timeout=4.0, markup=False)
 
     @on(Button.Pressed)
@@ -1193,7 +1215,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             if self.owns_local_harness_storage:
                 self.account_pool_mutated = True
                 await self._reprobe_active_keys()
+                if not self.is_mounted:
+                    return
                 await self.refresh_account_statuses()
+                if not self.is_mounted:
+                    return
                 self.query_subscription_quota(force=True)
             elif self.is_remote_ssh:
                 self.account_pool_mutated = True
@@ -1203,6 +1229,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                     {"action": "refresh_quotas"},
                     remote_ssh=True,
                 )
+                if not self.is_mounted:
+                    return
                 self.app.notify(
                     "正在刷新远端节点账号与额度状态…"
                     if self.is_zh
@@ -1225,6 +1253,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 session_directory=self.session_directory,
                 is_zh=self.is_zh,
             )
+            if not self.is_mounted:
+                return
             if imp is None:
                 self.query_one("#budget-error", Static).update(msg)
             else:
@@ -1244,6 +1274,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             await self._handle_pool_button(btn)
         elif isinstance(btn, SavedProfileDeleteButton) and self.owns_local_harness_storage:
             deleted, msg = await execute_saved_profile_delete(btn.profile, is_zh=self.is_zh)
+            if not self.is_mounted:
+                return
             if deleted:
                 await self._finish_account_mutation(notice=msg, refresh_hk=btn.profile.harness)
         elif isinstance(btn, _ApiKeyToggleButton) and self.owns_local_harness_storage:
@@ -1262,6 +1294,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             ok, msg = await open_harness_login_pane(
                 hk, mode=mode, is_zh=self.is_zh, root_session_directory=self.root_session_directory
             )
+            if not self.is_mounted:
+                return
             if ok:
                 self.dismiss(
                     BudgetModalOutcome(
@@ -1275,6 +1309,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 self.query_one("#budget-error", Static).update(msg)
         elif isinstance(btn, _HarnessLogoutButton) and self.owns_local_harness_storage:
             await asyncio.to_thread(sign_out_active_profile, btn.harness)
+            if not self.is_mounted:
+                return
             await self._finish_account_mutation(refresh_hk=btn.harness, clear_q=True)
         elif isinstance(btn, _RoleStepButton):
             self._adjust_role(btn.role_index, btn.delta)
@@ -1355,6 +1391,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             r_hk, clr_q = btn.profile.harness, True
         else:
             return
+        if not self.is_mounted:
+            return
         if not ok:
             if msg:
                 self.query_one("#budget-error", Static).update(msg)
@@ -1362,7 +1400,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         await self._finish_account_mutation(notice=msg, refresh_hk=r_hk, clear_q=clr_q)
 
     async def refresh_account_statuses(self) -> None:
-        if not (self.owns_local_harness_storage or self.is_remote_ssh):
+        if not self.is_mounted or not (self.owns_local_harness_storage or self.is_remote_ssh):
             return
         snap = await asyncio.to_thread(
             load_budget_modal_snapshot,
@@ -1373,6 +1411,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             pause_diag=self.pause_diag,
             quota_notices=self.quota_notices,
         )
+        if not self.is_mounted:
+            return
         self._pool_snapshot, self.account_statuses = snap.pool_snapshot, dict(snap.account_statuses)
         self._session_auth, self._pi_providers = (
             dict(snap.session_auth_by_harness),
@@ -1399,20 +1439,28 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         if self.owns_local_harness_storage:
             with suppress(NoMatches, WrongType):
                 ds = await self.query_one(DesktopAgySyncRow).reload_desktop_status()
+                if not self.is_mounted:
+                    return
                 self._desktop_agy_status, self._desktop_agy_fingerprint = ds, ds.fingerprint
                 dm = ds.matched_profile_id if ds.signed_in else None
         for row in self.query(SavedProfileRow):
+            if not self.is_mounted:
+                return
             if (
                 await row.reload_profiles(
                     desktop_matched_profile_id=(dm if row.harness == "antigravity" else None),
                     pool_snapshot=snap.pool_snapshot,
                 )
+                and self.is_mounted
                 and self.owns_local_harness_storage
             ):
-                if row.shows_pool_cards:
-                    with suppress(NoMatches, WrongType):
-                        self.query_one(f"#quota-{row.harness}", Static).display = False
+                with suppress(NoMatches, WrongType):
+                    self.query_one(
+                        f"#quota-{row.harness}", Static
+                    ).display = not row.shows_pool_cards
                 self.query_account_quota(row.harness, force=False)
+        if not self.is_mounted:
+            return
         if not self.owns_local_harness_storage:
             for hk in ALL_HARNESS_KEYS:
                 v = snap.pool_snapshot.harnesses.get(hk)
@@ -1470,6 +1518,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 for hk in active
             )
         )
+        if not self.is_mounted:
+            return
         w.update(
             "；".join(
                 r.format_quarantine_notice(is_zh=self.is_zh) for r in reps if r.quarantined_verdicts
@@ -1480,7 +1530,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         try:
             await asyncio.to_thread(switch_session_to_local_oauth, hk, self.session_directory)
         except OSError as exc:
-            self.query_one("#budget-error", Static).update(str(exc))
+            if self.is_mounted:
+                self.query_one("#budget-error", Static).update(str(exc))
+            return
+        if not self.is_mounted:
             return
         self.query_one("#budget-warning", Static).update("")
         with suppress(NoMatches, WrongType):

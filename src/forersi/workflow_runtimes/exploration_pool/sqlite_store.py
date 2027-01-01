@@ -21,7 +21,13 @@ from typing import NamedTuple
 
 from pydantic import ValidationError
 
-from forersi.sessions.location import rebase_workspace_path_string
+from forersi.sessions.location import (
+    read_only_sqlite_uri,
+    rebase_workspace_path_string,
+    resolve_session_path,
+    split_workflow_spec_class_suffix,
+    to_session_relative_path,
+)
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 from forersi.workflow_runtimes.evaluation.report import (
     ExperimentMetricResult,
@@ -294,30 +300,6 @@ def database_commit_token(database_path: Path) -> DatabaseCommitToken | None:
     )
 
 
-def read_only_sqlite_uri(database_path: Path, *, zero_touch: bool = False) -> str:
-    """Build a read-only SQLite file URI, falling back to `immutable=1` on unwriteable WAL dirs.
-
-    Pass `zero_touch=True` for one-shot inspections (such as `forersi check --reference`) that must
-    never materialize `-wal`/`-shm` sidecar files in a cleanly checkpointed directory.
-    """
-    base_uri = database_path.resolve().as_uri()
-    shm_path = database_path.with_name(f"{database_path.name}-shm")
-    wal_path = database_path.with_name(f"{database_path.name}-wal")
-    has_live_wal = False
-    with suppress(OSError):
-        has_live_wal = wal_path.is_file() and wal_path.stat().st_size > 0
-    if zero_touch and not has_live_wal and not shm_path.is_file():
-        return f"{base_uri}?mode=ro&immutable=1"
-    can_open_wal_shm = os.access(database_path.parent, os.W_OK) or (
-        shm_path.is_file() and os.access(shm_path, os.W_OK)
-    )
-    return (
-        f"{base_uri}?mode=ro"
-        if (can_open_wal_shm or has_live_wal)
-        else f"{base_uri}?mode=ro&immutable=1"
-    )
-
-
 def validate_exploration_schema(database: sqlite3.Connection) -> None:
     """Verify that the `explorations` SQLite table matches `EXPECTED_EXPLORATION_COLUMNS`."""
     columns = {
@@ -381,8 +363,31 @@ def next_evaluation_step(database: sqlite3.Connection) -> int:
     return max_step + 1
 
 
-def row_values(item: ExplorationItem) -> dict[str, object]:
+def _canonicalize_workflow_source_for_storage(
+    session_directory: Path | None,
+    raw_source: str | None,
+) -> str | None:
+    if session_directory is None or not raw_source:
+        return raw_source
+    src_path, suffix = split_workflow_spec_class_suffix(raw_source)
+    stored = to_session_relative_path(session_directory, src_path)
+    return f"{stored}{suffix}" if stored else raw_source
+
+
+def row_values(
+    item: ExplorationItem,
+    *,
+    session_directory: Path | None = None,
+) -> dict[str, object]:
     """Serialize one validated `ExplorationItem` into SQLite named-parameter bindings."""
+    stored_workspace = (
+        to_session_relative_path(session_directory, item.code_workspace_path)
+        if session_directory is not None
+        else item.code_workspace_path
+    )
+    stored_workflow_source = _canonicalize_workflow_source_for_storage(
+        session_directory, item.workflow_source
+    )
     return {
         "exploration_id": item.exploration_id,
         "task_revision_number": item.task_revision_number,
@@ -411,7 +416,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "parent_exploration_ids": json.dumps(item.parent_exploration_ids, ensure_ascii=False),
         "required_parent_exploration_id": item.required_parent_exploration_id,
         "provisioned_from_parent_id": item.provisioned_from_parent_id,
-        "code_workspace_path": item.code_workspace_path,
+        "code_workspace_path": stored_workspace,
         "submitted_workspace_fingerprint": item.submitted_workspace_fingerprint,
         "verified_workspace_fingerprint": item.verified_workspace_fingerprint,
         "experiment_spec": item.experiment_spec,
@@ -454,7 +459,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         "checker_model": item.checker_model,
         "experimenter_name": item.experimenter_name,
         "experimenter_model": item.experimenter_model,
-        "workflow_source": item.workflow_source,
+        "workflow_source": stored_workflow_source,
         "external_refs": json.dumps(item.external_refs, ensure_ascii=False),
         "knowledge_refs": json.dumps(item.knowledge_refs, ensure_ascii=False),
         "probe_command": item.probe_command,
@@ -530,6 +535,14 @@ def item_from_row(
             session_directory,
             exploration_id=str(raw_exploration_id) if raw_exploration_id is not None else None,
         )
+    if session_directory is not None and isinstance(
+        raw_wf_src := fields.get("workflow_source"), str
+    ):
+        src_path, suffix = split_workflow_spec_class_suffix(raw_wf_src.strip())
+        if src_path and "/" in src_path.replace("\\", "/") and not src_path.startswith(("/", "~")):
+            resolved_src = resolve_session_path(session_directory, src_path)
+            if resolved_src is not None:
+                fields["workflow_source"] = f"{resolved_src}{suffix}"
     return ExplorationItem.model_validate(fields, context={"from_storage": True})
 
 

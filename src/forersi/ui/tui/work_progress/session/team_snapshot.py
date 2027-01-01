@@ -481,6 +481,12 @@ def build_agent_team_snapshot(
             and not has_current_round_evaluation(it)
         ):
             exp_no_ev.add(eid)
+        if (
+            bck
+            and it.status in ("exploring", "pending_confirmation")
+            and (cand := (int(eid) if eid.isdecimal() else -1, eid)) > chk_active.get(bck, (-2, ""))
+        ):
+            chk_active[bck] = cand
     for q in raw_qids:
         if q not in act_exp:
             _append_uniq(q_ids, q)

@@ -96,6 +96,7 @@ class OuterPaneView(NamedTuple):
     terminal_id: str
     dormant: bool
     dormant_text_loaded: bool
+    dormant_buffer_state: Literal["stub", "full"] | None = None
 
 
 def _format_rpc_error(err: object) -> str:
@@ -488,11 +489,21 @@ async def query_outer_pane_views(
         mk = str(entry.get("managed_key") or entry.get("key") or "").strip()
         tid = str(entry.get("terminal_id") or "").strip()
         if mk and tid:
+            raw_state = entry.get("dormant_buffer_state")
+            buf_state: Literal["stub", "full"] | None = (
+                raw_state if raw_state in ("stub", "full") else None
+            )
+            loaded = (
+                buf_state == "full"
+                if buf_state is not None
+                else bool(entry.get("dormant_text_loaded"))
+            )
             panes_by_key[mk] = OuterPaneView(
                 pane_id=str(entry.get("pane_id") or "").strip(),
                 terminal_id=tid,
                 dormant=bool(entry.get("dormant")),
-                dormant_text_loaded=bool(entry.get("dormant_text_loaded")),
+                dormant_text_loaded=loaded,
+                dormant_buffer_state=buf_state,
             )
     return frozenset(viewed_ids), panes_by_key
 
@@ -585,6 +596,7 @@ async def ensure_terminal_pane(
     environment: Mapping[str, str | None] | None = None,
     dormant: bool = False,
     dormant_text: str | None = None,
+    dormant_text_state: Literal["stub", "full"] | None = None,
 ) -> PaneLocation:
     """Create, reuse, activate, or suspend the terminal pane identified by `key`.
 
@@ -623,6 +635,8 @@ async def ensure_terminal_pane(
             preserve_header=True,
         )
         rpc_params["dormant_text"] = dormant_text
+        if dormant_text_state is not None:
+            rpc_params["dormant_text_state"] = dormant_text_state
 
     rpc_result = await call_terminal_rpc_or_stdin(terminal_session_name, "pane.ensure", rpc_params)
     pane = cast(PaneLocation, rpc_result["pane"])

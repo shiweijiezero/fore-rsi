@@ -278,11 +278,17 @@ async fn api_dormant_pane_selection_motion_and_search_work_without_pty_runtime()
         .attached_terminal_id
         .clone();
     app.terminal_runtimes.remove(&terminal_id);
+    let pinned = std::collections::HashSet::new();
     let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
-    terminal.suspend_for_dormant(Some(
-        "\x1b[1;36mexperimenters/experimenter-2\x1b[0m\n\n第一行 模块验证 ok\nhttps://example.com/run\n\x1b[36m● 后台执行中\x1b[0m\n"
-            .to_owned(),
-    ));
+    terminal.suspend_for_dormant(
+        &app.state.dormant_cache,
+        Some(
+            "\x1b[1;36mexperimenters/experimenter-2\x1b[0m\n\n第一行 模块验证 ok\nhttps://example.com/run\n\x1b[36m● 后台执行中\x1b[0m\n"
+                .to_owned(),
+        ),
+        crate::terminal::DormantBufferState::Full,
+        &pinned,
+    );
     terminal.revision = 7;
     terminal.record_dormant_inner_size(40, 10);
 

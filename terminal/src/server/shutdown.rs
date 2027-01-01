@@ -35,11 +35,16 @@ impl std::fmt::Display for ShutdownReason {
 pub(crate) struct ServerStop {
     flag: Arc<AtomicBool>,
     reason: Arc<Mutex<Option<ShutdownReason>>>,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl ServerStop {
     pub(crate) fn flag(&self) -> &Arc<AtomicBool> {
         &self.flag
+    }
+
+    pub(crate) fn notify(&self) -> &Arc<tokio::sync::Notify> {
+        &self.notify
     }
 
     pub(crate) fn is_requested(&self) -> bool {
@@ -51,6 +56,7 @@ impl ServerStop {
             recorded.get_or_insert(reason);
         }
         self.flag.store(true, Ordering::Release);
+        self.notify.notify_waiters();
     }
 
     pub(crate) fn take_reason(&self) -> Option<ShutdownReason> {

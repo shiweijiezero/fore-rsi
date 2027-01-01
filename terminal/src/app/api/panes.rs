@@ -193,12 +193,28 @@ impl App {
                         .or_default() += 1;
                     self.shutdown_terminal_runtime(terminal_id.clone());
                 }
-                if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
-                    if has_runtime || !terminal.dormant {
-                        terminal.suspend_for_dormant(params.dormant_text);
+                let dormant_state = params
+                    .dormant_text_state
+                    .unwrap_or(crate::terminal::DormantBufferState::Full);
+                let pinned = self.viewed_terminal_ids();
+                let evicted = if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+                    let evicted = if has_runtime || !terminal.dormant {
+                        terminal.suspend_for_dormant(
+                            &self.state.dormant_cache,
+                            params.dormant_text,
+                            dormant_state,
+                            &pinned,
+                        )
                     } else if let Some(next_text) = params.dormant_text {
-                        terminal.update_dormant_text(next_text);
-                    }
+                        terminal.update_dormant_text(
+                            &self.state.dormant_cache,
+                            next_text,
+                            dormant_state,
+                            &pinned,
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     if let Some(label) = params.label {
                         terminal.set_manual_label(label.clone());
                         if let Some(tab_idx) =
@@ -207,7 +223,11 @@ impl App {
                             self.state.workspaces[ws_idx].tabs[tab_idx].set_custom_name(label);
                         }
                     }
-                }
+                    evicted
+                } else {
+                    Vec::new()
+                };
+                self.handle_evicted_dormant_terminals(evicted);
                 self.emit_pane_updated(ws_idx, pane_id);
                 self.render_dirty.request_generic();
                 self.render_notify.notify_one();
@@ -540,17 +560,31 @@ impl App {
     ) -> std::io::Result<PaneInfo> {
         let cwd: std::path::PathBuf = params.cwd.into();
         let (ws_idx, tab_idx) = if params.dormant {
+            let dormant_state = params
+                .dormant_text_state
+                .unwrap_or(crate::terminal::DormantBufferState::Full);
             if let Some(ws_idx) = workspace {
-                let (tab_idx, terminal) =
-                    self.state.workspaces[ws_idx].create_dormant_tab(cwd, params.dormant_text);
+                let (tab_idx, mut terminal) = self.state.workspaces[ws_idx].create_dormant_tab(cwd);
+                let evicted = if let Some(text) = params.dormant_text {
+                    let pinned = self.viewed_terminal_ids();
+                    terminal.update_dormant_text(
+                        &self.state.dormant_cache,
+                        text,
+                        dormant_state,
+                        &pinned,
+                    )
+                } else {
+                    Vec::new()
+                };
                 self.state.terminals.insert(terminal.id.clone(), terminal);
                 let pane_id = self.state.workspaces[ws_idx].tabs[tab_idx].root_pane;
                 self.state.remove_alias_shadowed_by_new_pane(pane_id);
+                self.handle_evicted_dormant_terminals(evicted);
                 self.schedule_session_save();
                 (ws_idx, tab_idx)
             } else {
                 (
-                    self.create_dormant_workspace(cwd, true, params.dormant_text),
+                    self.create_dormant_workspace(cwd, true, params.dormant_text, dormant_state),
                     0,
                 )
             }
@@ -663,7 +697,7 @@ impl App {
         };
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
         if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
-            terminal.clear_dormant_state();
+            terminal.clear_dormant_state(&self.state.dormant_cache);
             terminal.cwd = cwd;
             if !params.argv.is_empty() {
                 terminal.launch_argv = Some(params.argv.clone());

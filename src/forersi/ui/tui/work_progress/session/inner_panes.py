@@ -229,7 +229,7 @@ class InnerSessionPaneRegistry:
                     pane = panes.get(pkey)
                     pid = pane.pane_id if pane else ""
                     viewed = bool(pid and pid in viewed_ids)
-                    attach, hydrate = bool(is_c and viewed), (not inner.live) or viewed
+                    attach, hydrate = bool(is_c and viewed), viewed
                     tx_sig: object = None
                     if hydrate and not attach:
                         pair = (wg, ag)
