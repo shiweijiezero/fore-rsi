@@ -298,9 +298,9 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 你可以在任意 `BaseWorkflow` 子类声明默认技能与只读知识包，或在命令行传入 `--skill` 与 `--knowledge`。
 
-`knowledge/` 与 `local/knowledge/` 下的知识包由递归 `index.md` 和双形态纯 Markdown 卡片组成：纯文字卡为 `<topic>/<slug>.md`，带参考代码、配置或 `code_refs.md` 等附属文件的卡为文件夹打包卡 `<topic>/<slug>/<slug>.md`，私有叠加文件放 `local/knowledge/<pkg>/<topic>/<slug>/`（见[知识库说明](../knowledge/README_zh.md)）。
+`knowledge/` 与 `local/knowledge/` 下的知识包由递归 `index.md` 和双形态纯 Markdown 卡片组成：纯文字卡为 `<topic>/<slug>.md`（普通源码/文献链接写在 `## 参考资料`），真正附带可复用代码、脚本、模板、配置、图表或示例子目录（`.py`/`.sh`/`.j2`/`examples/...`）的卡为文件夹打包卡 `<topic>/<slug>/<slug>.md`，私有叠加文件放 `local/knowledge/<pkg>/<topic>/<slug>/`（见[知识库说明](../knowledge/README_zh.md)）。
 
-在运行期整理、跨场提纯与外部调研模式下，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片。它在第 5 节记录实验数据出处，同时把主机与规模常数参数化，在第 2 节与第 6 节分层标注跨平台适用边界。
+在运行期整理、提纯精编与外部调研模式下，`sidecar-knowledge-*` 默认挂载 `general/research-and-learning` 元知识切片。卡片以 `# 标题` 加 `TL;DR` 摘要开头（自动提取写入递归 `index.md`），必留 `背景与动机` 并按需书写 `效果`、`适用场景与边界` 等章节（没内容直接跳过），原生支持纯文字单文件卡与文件夹打包卡双形态结构。
 
 ForeRSI 将已挂载知识包及本地叠加文件快照到 `<session>/runtime/knowledge/`，与运行期由 `sidecar-knowledge-live` 维护的 `<session>/knowledge/` 分开存放：
 

@@ -17,7 +17,7 @@ Optional: include when mathematical derivation, systems invariants, or bottlenec
 
 ## Method and Implementation
 
-Optional: include when concrete architecture, interfaces, or implementation details matter; skip cleanly otherwise. Explain module integration boundaries, interface contracts, and key design choices clearly. Keep text-only cards as a single `<topic>/<slug>.md` file; when a card carries real reusable reference code, kernels, scripts, configs, images, or `code_refs.md`, organize it as a folder card `<topic>/<slug>/<slug>.md` and place those companion files in the same directory (linking them via `./<file>`, with Apache-2.0 SPDX headers on public source files and zero symlinks). Place private local companions for a public card under Git-ignored `local/knowledge/<pkg>/<topic>/<slug>/`.
+Optional: include when concrete architecture, interfaces, or implementation details matter; skip cleanly otherwise. Explain module integration boundaries, interface contracts, and key design choices clearly. Keep text-only cards as a single `<topic>/<slug>.md` file (putting ordinary source or paper links in `## References`); upgrade to a folder card `<topic>/<slug>/<slug>.md` only when the card carries real reusable code, scripts, templates, configs, charts, or example subdirectories (`.py`, `.cu`, `.sh`, `.j2`, `.yaml`, `examples/...`), linking them via `./<file>` with Apache-2.0 SPDX headers on public source files and zero symlinks. Place private local companions for a public card under Git-ignored `local/knowledge/<pkg>/<topic>/<slug>/`.
 
 ## Experimental Setup
 

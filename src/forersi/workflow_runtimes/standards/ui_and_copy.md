@@ -26,25 +26,27 @@ This guide governs user-facing interfaces, reports, documentation, `knowledge/` 
   - Cut trailing participial commentary (", ensuring...", `“从而确保了……”`), negative parallelisms ("not X, but Y", `不是……而是……`), meta throat-clearing, exclamation marks, `**` bold walls, em-dashes or `--`, chained middle dots, corner quotes, decorative prose arrows, and buzzwords (write `实验` not `实测`; ban `标尺 / 口径 / 考场 / 底座 / 沉淀 / 审计 / 失真 / 抓手 / 赋能 / 门禁 / 台账`).
 - Conciseness is not compression: strip filler and stale chronological logs while explaining live mechanisms and boundary conditions clearly. Keep exploration node titles within 64 display cells (at most 32 Chinese or 64 English characters), and keep paired EN/ZH docs idiomatic (with one ASCII space between Chinese text and half-width English, numbers, or backticks, except before `%`).
 
-## 2. Reproducible 9-Section Knowledge Articles (`knowledge/` and `<session>/knowledge/`)
+## 2. Self-Contained Dual-Form Knowledge Cards (`knowledge/` and `<session>/knowledge/`)
 
-Every `<root>/<category>/<slug>.md` article uses pure Markdown with zero YAML frontmatter, zero OS symlinks, and an auto-built `<root>/index.md`. Start line 1 with `# <Propositional Title>`, follow with a 1-to-2-sentence plain summary, and include all nine ordered sections in one uniform language:
+Knowledge packages use pure Markdown with zero YAML frontmatter, zero OS symlinks, and auto-built per-directory `index.md` files across two native layouts: single-file `<topic>/<slug>.md` for text-only cards (putting ordinary source or paper links in `## References`), and page-bundle `<topic>/<slug>/<slug>.md` only when a card carries real reusable companion assets (`.py`, `.cu`, `.sh`, `.j2`, `.yaml`, charts, or example subdirectories such as `examples/...`; a folder containing `<slug>.md` matching its folder name never receives `index.md`). Legacy parallel `<topic>/<slug>.md` + `<topic>/<slug>/` remains readable.
+
+Start line 1 with `# <Propositional Title>`, follow with a 1-to-2-sentence `TL;DR` summary (extracted automatically into `index.md`), and use one uniform language following this recommended order — keep `Background and Motivation` and include remaining sections only when real content exists (skip empty sections cleanly without padding):
 
 ```text
-1. Background and Motivation / 背景与动机   6. Results and Boundaries / 效果与边界
-2. Applicability / 适用场景                 7. Pitfalls and Troubleshooting / 常见坑与排查
-3. Principles and Analysis / 原理与分析     8. Related Work / 相关工作与知识关联
-4. Method and Implementation / 方法与实现   9. References / 参考资料
-5. Experimental Setup / 实验环境与任务设定
+1. Background and Motivation / 背景与动机  (required)
+2. Principles and Analysis / 原理与分析     6. Applicability and Boundaries / 适用场景与边界
+3. Method and Implementation / 方法与实现   7. Pitfalls and Troubleshooting / 常见坑与排查
+4. Experimental Setup / 实验环境与任务设定  8. Related Work / 相关工作与知识关联
+5. Results / 效果                           9. References / 参考资料
 ```
 
-- Keep every article readable on its own by someone with no session context: state plainly what problem and metric it addresses, how the approach works, and under what premises it succeeds or fails, rather than writing a session diary or issuing bans. Open Section 1 (`Background and Motivation` / `背景与动机`) with two to four sentences grounding the task setting, key inputs and constraints, and primary metric (unit and direction) before analyzing bottlenecks. Define every abbreviation, module codename, and math symbol on first use, and use approach names rather than bare session node IDs as prose subjects (keeping node IDs strictly as parenthetical provenance or inside Section 5 and `code_refs.md`).
-- Separate bounded empirical provenance from cross-platform abstraction: record exact hardware SKU, versions, workload scale, and baseline in Section 5 (zero session diaries and zero fabricated metrics). Parameterize universal invariants away from single-host constants in the Title and Sections 1, 3, and 4, and stratify Sections 2 and 6 into universal core, recalibration parameters, and vendor or version quirks.
-- Keep `<category>/<slug>.md` concise with interface contracts, implementation assumptions, and a 60-to-80-line parameterized skeleton in Section 4. State causes and operating premises plainly ("under premise P, approach M produces behavior Y because Z") so readers see what holds and what premise change warrants re-probing, leaving exploration choices to the reader. Rebuild recursive `index.md` automatically, overwrite `./<slug>/code_refs.md` in place, and use `./<slug>/` only for real long examples, kernels, or reference modules without filler stubs or symlinks.
+- Keep every card focused on one topic and completely self-contained for a reader with zero session context: state the problem, constraints, and primary metric (unit and optimization direction when optimization is involved), explain the mechanism clearly and thoroughly, maintain continuously like a gardener (merge duplicates, split bloated cards, retire invalidated entries), and strip one-off session baggage. Define every abbreviation, module name, and math symbol on first use, and use mechanism names rather than bare session node IDs as prose subjects.
+- Separate empirical provenance from reusable invariants: record hardware, versions, workload scale, and comparison baselines in `Experimental Setup`, report objective quantitative deltas and extra costs in `Results` (without ceiling-closing claims like "optimal" or "ceiling reached" and without boilerplate headroom prose), and collect holding premises, transfer recalibration parameters, and decay/invalidation triggers together in `Applicability and Boundaries`. Keep counterexamples strictly scoped to their tested environment and configuration rather than over-generalizing one failure into a blanket dismissal.
+- Rebuild recursive `index.md` automatically (`submit_knowledge_turn`), and use `<topic>/<slug>/<slug>.md` folder bundles only when real reusable companion files add value (linking same-bundle files via `./<file>`, sibling cards via `../<other>.md` or `../../<other-topic>/<other>.md`, with zero filler stubs or symlinks).
 - Align provenance across public and private packages:
-  - Public `knowledge/<pkg>/`: include Apache-2.0 SPDX headers on public scripts and pinned `https://...` links in `code_refs.md` and Section 9, with zero machine-local (`/Users/...`, `/home/...`), `local/knowledge/`, or `cache/` paths. Place paired private companions under Git-ignored `local/knowledge/<pkg>/<cat>/<slug>/` (merged automatically into `runtime/knowledge/` without forking `<slug>.md`).
+  - Public `knowledge/<pkg>/`: include Apache-2.0 SPDX headers on public scripts and pinned `https://...` links in `References`, with zero machine-local (`/Users/...`, `/home/...`), `local/knowledge/`, or `cache/` paths. Place paired private companions under Git-ignored `local/knowledge/<pkg>/<topic>/<slug>/` (merged automatically into `runtime/knowledge/` without forking the public card).
   - Private `local/knowledge/` and live `<session>/knowledge/`: record workspace-relative paths, commits/digests, and symbols (using plain coordinates or `https://...` URLs rather than cross-package relative file links when citing public upstream code).
-  - Section 8 links sibling cards via `../<category>/<slug>.md`. Section 9 formats references as `- [1] ...` numbered bullets (never `[1]:` definitions, bare `arXiv:...` code spans, or local `cache/` paths) paired with natural `[1]` inline citations. Edit or delete existing cards in place whenever primary evidence disproves them.
+  - Format `References` as `- [1] ...` numbered bullets (never `[1]:` definitions, bare `arXiv:...` code spans, or local `cache/` paths) paired with natural `[1]` inline citations. Edit, narrow, or retire existing cards in place whenever primary evidence changes their premises.
 
 ## 3. Visual Craft and Real-Viewport Inspection
 

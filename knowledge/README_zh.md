@@ -27,8 +27,8 @@ ForeRSI 在顶层 `knowledge/` 与 Git 忽略的 `local/knowledge/` 下存放可
 
 每个知识包与会话知识目录都采用零 YAML Frontmatter、零操作系统软链接的纯 Markdown 目录树（操作系统软链接在跨机 `--ssh` 镜像与工作区清理后会断成死链）。知识树支持任意深度的专题嵌套，在每个专题目录下维护精简的 `index.md`，并原生并行支持两种卡片形态：
 
-- 纯文字单文件卡：`<topic>/<slug>.md`（单文件，不套多余空目录）。
-- 文件夹打包卡：`<topic>/<slug>/<slug>.md` 加同目录内任意真实有用的附属文件（`.py`、`.cu`、`.sh`、配置、`code_refs.md`、图片等）。目录内只要有与目录同名的 `<slug>.md` 即判定为卡片目录，不生成 `index.md`，与子主题目录零歧义。
+- 纯文字单文件卡：`<topic>/<slug>.md`（单文件，不套多余空目录；普通源码与文献链接直接写在卡片自身的 `## 参考资料`）。
+- 文件夹打包卡：`<topic>/<slug>/<slug>.md` 加同目录内真正附带的可复用代码、脚本、模板、配置、图表或子目录示例（如 `.py`、`.cu`、`.sh`、`.j2`、`.yaml`、`examples/...`）。目录内只要有与目录同名的 `<slug>.md` 即判定为卡片目录，不生成 `index.md`，与子主题目录零歧义。
 - 旧形态兼容：既有平行结构 `<topic>/<slug>.md` + `<topic>/<slug>/` 以及 `local/knowledge/<pkg>/<topic>/<slug>/` 私有叠加目录继续完全兼容。
 
 ```text
@@ -39,14 +39,14 @@ knowledge/inference/
     ├── kv-cache-alignment.md              # 纯文字单文件卡
     └── wgmma-register-bounds/             # 文件夹打包卡
         ├── wgmma-register-bounds.md
-        ├── code_refs.md
-        └── tile_layout.py
+        ├── tile_layout.py
+        └── examples/
+            └── bench_hopper.sh
 
 local/knowledge/inference/
 └── kernel-design/
     └── wgmma-register-bounds/
-        ├── local_code_refs.md
-        └── cluster_probe.py
+        └── cluster_bench.sh
 ```
 
 每张卡片第一行写 `# 命题式标题`，标题下方写一两句 `TL;DR` 摘要（`rebuild_knowledge_index()` 自动兼容带 `TL;DR：` 前缀或普通首段，提取生成各级目录 `index.md`）。
@@ -57,7 +57,7 @@ local/knowledge/inference/
 | --- | --- | --- | --- |
 | 1 | `## Background and Motivation` | `## 背景与动机` | 必留：问题背景、关键约束；涉优化任务时写清指标单位与优化方向 |
 | 2 | `## Principles and Analysis` | `## 原理与分析` | 可跳过：整体心智模型、参数化不变量、公式推导或瓶颈分析 |
-| 3 | `## Method and Implementation` | `## 方法与实现` | 可跳过：模块边界、接口约定与核心实现；带真实参考代码、脚本、配置或 `code_refs.md` 时放进 `<slug>/<slug>.md` 同目录 |
+| 3 | `## Method and Implementation` | `## 方法与实现` | 可跳过：模块边界、接口约定与核心实现；仅当附带真实可复用代码、脚本、模板、配置、图表或子目录示例时放进 `<slug>/<slug>.md` 同目录 |
 | 4 | `## Experimental Setup` | `## 实验环境与任务设定` | 可跳过：任务目标、数据集或负载、问题规模、软硬件版本与对比基线 |
 | 5 | `## Results` | `## 效果` | 可跳过：客观定量对比与额外代价（不使用“最优/到顶/已达极限”等封顶词，不硬塞“剩余优化空间”八股） |
 | 6 | `## Applicability and Boundaries` | `## 适用场景与边界` | 可跳过：成立前提、迁移需重标定的参数、收益衰减或失效前提及何时值得重测 |
@@ -75,10 +75,10 @@ local/knowledge/inference/
 
 | 组合场景 | 主文档与附属文件位置 | 坐标记录与校验规则 |
 | --- | --- | --- |
-| 文档公开 + 配套公开 | `knowledge/<pkg>/<topic>/<slug>/<slug>.md`（或 `<slug>.md`） | `code_refs.md` 记录固定 commit 公开链接、仓内相对路径与核心符号；公开脚本带 Apache-2.0 头；校验器拦截本机或私有路径 |
-| 文档私有 + 配套私有 | `local/knowledge/<pkg>/<topic>/<slug>/<slug>.md`（或 `<slug>.md`） | 受 `.gitignore` 保护；`code_refs.md` 与参考资料可直接记录私有仓库相对路径、版本摘要与符号，无需公开网址 |
-| 文档私有 + 配套公开 | `local/knowledge/<pkg>/<topic>/<slug>.md` | 私有文档引用公开上游 `https://...` 链接，或在 `code_refs.md` 中记录 `knowledge/<public_pkg>/...` 坐标，免去重复拷贝 |
-| 文档公开 + 配套本地私有叠加 | 公开卡 + `local/knowledge/<pkg>/<topic>/<slug>/` | 无需建 `index.md` 或分叉公开卡片，直接在本地叠加目录放置 `local_code_refs.md` 或本地脚本；自动合并快照至 `runtime/knowledge/` 并保持公开 Git 仓干净 |
+| 文档公开 + 配套公开 | `knowledge/<pkg>/<topic>/<slug>/<slug>.md`（或 `<slug>.md`） | 在 `## 参考资料` 记录固定 commit 公开链接、仓内相对路径与核心符号；公开脚本带 Apache-2.0 头；校验器拦截本机或私有路径 |
+| 文档私有 + 配套私有 | `local/knowledge/<pkg>/<topic>/<slug>/<slug>.md`（或 `<slug>.md`） | 受 `.gitignore` 保护；`## 参考资料` 可直接记录私有仓库相对路径、版本摘要与符号，无需公开网址 |
+| 文档私有 + 配套公开 | `local/knowledge/<pkg>/<topic>/<slug>.md` | 私有文档在 `## 参考资料` 引用公开上游 `https://...` 链接或 `knowledge/<public_pkg>/...` 坐标，免去重复拷贝 |
+| 文档公开 + 配套本地私有叠加 | 公开卡 + `local/knowledge/<pkg>/<topic>/<slug>/` | 无需建 `index.md` 或分叉公开卡片，直接在本地叠加目录放置私有脚本、配置或示例；自动合并快照至 `runtime/knowledge/` 并保持公开 Git 仓干净 |
 | 场内实时知识与提纯 | `<session>/knowledge/<topic>/<slug>.md` 或 `<slug>/<slug>.md` | `sidecar-knowledge-live` 只标客观状态（本场已实测验证 / 外部未实测线索）；`sidecar-knowledge-distill` 将知识精编为干净自洽的卡片 |
 
 ### 校验与原子发布

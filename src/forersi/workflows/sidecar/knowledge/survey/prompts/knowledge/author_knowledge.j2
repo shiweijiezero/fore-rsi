@@ -17,5 +17,5 @@ Phase 2 (`author_knowledge`): author, merge, split, rewrite, or retire clean, se
 {% if paired_overlay_dir %}- Paired local companion overlay: `{{ paired_overlay_dir }}` (never create `index.md` here)
 {% endif %}
 1. Inspect the cloned repos in `{{ repos_cache_dir }}` and unpacked full texts in `{{ literature_cache_dir }}` directly to verify mechanisms, parameters, and exact premise boundaries.
-2. Apply gardener-style curation and authoring directly inside `{{ target_knowledge_dir }}/` per your system prompt (single-file `<topic>/<slug>.md` for text-only cards, `<topic>/<slug>/<slug>.md` folder cards when carrying real reusable code/configs/`code_refs.md`).
+2. Apply gardener-style curation and authoring directly inside `{{ target_knowledge_dir }}/` per your system prompt (single-file `<topic>/<slug>.md` for text-only cards, `<topic>/<slug>/<slug>.md` folder cards only when carrying real reusable code, scripts, templates, configs, charts, or example subdirectories).
 3. Explain what primary sources confirmed or narrowed and what cards you merged, split, rewrote, added, or retired, then call `{{ tool }}` in this same turn.

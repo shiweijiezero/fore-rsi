@@ -306,9 +306,9 @@ Base submission hooks check parent anchors, released hardware resources, non-emp
 
 Declare optional skills and read-only knowledge packages on any `BaseWorkflow` subclass, or pass `--skill` and `--knowledge` on the CLI.
 
-Knowledge packages under `knowledge/` and `local/knowledge/` pair recursive `index.md` files with pure-Markdown cards in either single-file (`<topic>/<slug>.md`) or folder-bundle (`<topic>/<slug>/<slug>.md` plus companion code, configs, or `code_refs.md`) layout, alongside `local/knowledge/<pkg>/<topic>/<slug>/` overlays (see the [Knowledge Guide](../knowledge/README.md)).
+Knowledge packages under `knowledge/` and `local/knowledge/` pair recursive `index.md` files with pure-Markdown cards in either single-file (`<topic>/<slug>.md`, placing source/paper links directly in `## References`) or folder-bundle (`<topic>/<slug>/<slug>.md` plus real reusable code, scripts, templates, configs, charts, or `examples/...`) layout, alongside `local/knowledge/<pkg>/<topic>/<slug>/` overlays (see the [Knowledge Guide](../knowledge/README.md)).
 
-Across live curation, distillation, and external surveys, `sidecar-knowledge-*` mounts `general/research-and-learning` meta-knowledge by default. It records exact measurement provenance in Section 5 while parameterizing host constants and separating cross-platform applicability into three tiers in Sections 2 and 6.
+Across live curation, distillation, and external surveys, `sidecar-knowledge-*` mounts `general/research-and-learning` meta-knowledge by default. Cards open with `# Title` and a `TL;DR` summary indexed into recursive `index.md`, keep `Background and Motivation` required while including optional sections (`Results`, `Applicability and Boundaries`, etc.) only when real content exists, and use single-file `<topic>/<slug>.md` or folder-bundle `<topic>/<slug>/<slug>.md` layouts cleanly.
 
 ForeRSI snapshots mounted packages and merged local overlays into `<session>/runtime/knowledge/`, keeping them separate from the live `<session>/knowledge/` folder curated by `sidecar-knowledge-live`:
 

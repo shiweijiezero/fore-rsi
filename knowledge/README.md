@@ -27,8 +27,8 @@ When authoring persistent packages with `sidecar-knowledge-distill` or `sidecar-
 
 Knowledge packages and session trees use pure Markdown without YAML frontmatter or OS symlinks, which break across `--ssh` mirrors and workspace cleanup. Each tree organizes cards at any topic depth with compact per-directory `index.md` files and supports two native card forms side by side:
 
-- Text-only card: `<topic>/<slug>.md` (single Markdown file, no wrapper folder).
-- Folder card with companion files: `<topic>/<slug>/<slug>.md` plus any genuinely useful companion files (`.py`, `.cu`, `.sh`, configs, `code_refs.md`, images, etc.) in the same folder. Any directory containing a `<slug>.md` file matching its directory name is recognized automatically as a card folder and never receives `index.md`, leaving zero ambiguity with topic subdirectories.
+- Text-only card: `<topic>/<slug>.md` (single Markdown file, no wrapper folder; put ordinary source and paper links directly in `## References`).
+- Folder card with companion files: `<topic>/<slug>/<slug>.md` plus real reusable companion assets (`.py`, `.cu`, `.sh`, `.j2`, `.yaml`, charts, or example subdirectories such as `examples/...`) in the same folder. Any directory containing a `<slug>.md` file matching its directory name is recognized automatically as a card folder and never receives `index.md`, leaving zero ambiguity with topic subdirectories.
 - Legacy compatibility: existing parallel `<topic>/<slug>.md` + `<topic>/<slug>/` cards and `local/knowledge/<pkg>/<topic>/<slug>/` private overlays remain fully supported.
 
 ```text
@@ -39,14 +39,14 @@ knowledge/inference/
     ├── kv-cache-alignment.md              # Text-only card
     └── wgmma-register-bounds/             # Folder card with companions
         ├── wgmma-register-bounds.md
-        ├── code_refs.md
-        └── tile_layout.py
+        ├── tile_layout.py
+        └── examples/
+            └── bench_hopper.sh
 
 local/knowledge/inference/
 └── kernel-design/
     └── wgmma-register-bounds/
-        ├── local_code_refs.md
-        └── cluster_probe.py
+        └── cluster_bench.sh
 ```
 
 Every article begins with `# Propositional Title` on line 1, followed by a one-to-two-sentence `TL;DR` summary before the first `##` heading (`rebuild_knowledge_index()` extracts either a `TL;DR:` line or a plain opening paragraph to maintain per-directory `index.md` files automatically).
@@ -57,7 +57,7 @@ Below the `TL;DR`, follow this recommended section order in one uniform language
 | --- | --- | --- | --- |
 | 1 | `## Background and Motivation` | `## 背景与动机` | Required: problem, inputs, constraints; for optimization tasks, state metric unit and optimization direction |
 | 2 | `## Principles and Analysis` | `## 原理与分析` | Optional: mental model, symbolic invariants, equations, or bottleneck analysis |
-| 3 | `## Method and Implementation` | `## 方法与实现` | Optional: architecture boundaries, contracts, and design choices; put real companion code/configs beside `<slug>.md` in `<slug>/` |
+| 3 | `## Method and Implementation` | `## 方法与实现` | Optional: architecture boundaries, contracts, and design choices; put real reusable code, scripts, templates, configs, or example subdirectories beside `<slug>.md` in `<slug>/` |
 | 4 | `## Experimental Setup` | `## 实验环境与任务设定` | Optional: task objective, dataset/load, scale, hardware/software versions, and comparison baseline |
 | 5 | `## Results` | `## 效果` | Optional: objective quantitative comparisons and extra costs (no ceiling-closing claims or boilerplate) |
 | 6 | `## Applicability and Boundaries` | `## 适用场景与边界` | Optional: holding premises, parameters needing recalibration on transfer, decay/invalidation premises, and when re-testing is worthwhile |
@@ -75,10 +75,10 @@ The same layout covers five visibility scenarios without duplicating public card
 
 | Scenario | Card and companion locations | Provenance and validation rules |
 | --- | --- | --- |
-| Public card + public companions | `knowledge/<pkg>/<topic>/<slug>/<slug>.md` (or `<slug>.md`) | `code_refs.md` cites pinned upstream commits, relative paths, and symbols; public scripts carry Apache-2.0 headers; validator rejects machine-local paths |
-| Private card + private companions | `local/knowledge/<pkg>/<topic>/<slug>/<slug>.md` (or `<slug>.md`) | Protected by `.gitignore`; `code_refs.md` and References accept local or private repo paths, digests, and symbols without public URLs |
-| Private card + public references | `local/knowledge/<pkg>/<topic>/<slug>.md` | Cites pinned upstream `https://...` commits or records `knowledge/<public_pkg>/...` coordinates in `code_refs.md` without copying public code |
-| Public card + local private overlay | Public card + `local/knowledge/<pkg>/<topic>/<slug>/` | Add `local_code_refs.md` or local scripts without creating `index.md` or forking the public card; merged into `runtime/knowledge/` while keeping Git clean |
+| Public card + public companions | `knowledge/<pkg>/<topic>/<slug>/<slug>.md` (or `<slug>.md`) | `## References` cites pinned upstream commits, relative paths, and symbols; public scripts carry Apache-2.0 headers; validator rejects machine-local paths |
+| Private card + private companions | `local/knowledge/<pkg>/<topic>/<slug>/<slug>.md` (or `<slug>.md`) | Protected by `.gitignore`; `## References` accepts local or private repo paths, digests, and symbols without public URLs |
+| Private card + public references | `local/knowledge/<pkg>/<topic>/<slug>.md` | Cites pinned upstream `https://...` commits or `knowledge/<public_pkg>/...` coordinates in `## References` without copying public code |
+| Public card + local private overlay | Public card + `local/knowledge/<pkg>/<topic>/<slug>/` | Add private scripts, configs, or examples without creating `index.md` or forking the public card; merged into `runtime/knowledge/` while keeping Git clean |
 | In-session live knowledge | `<session>/knowledge/<topic>/<slug>.md` or `<slug>/<slug>.md` | `sidecar-knowledge-live` marks verified-in-session vs external leads plainly; `sidecar-knowledge-distill` refines cards to the target scope |
 
 ### Validation and publishing

@@ -14,7 +14,7 @@ Layout for every knowledge package (`knowledge/<pkg>/`, `local/knowledge/<pkg>/`
             ├── <text-slug>.md       # Text-only card (single Markdown file, frontmatter-free)
             └── <bundle-slug>/       # Page-bundle card (contains `<bundle-slug>.md`; never gets `index.md`)
                 ├── <bundle-slug>.md # Main card article
-                └── code_refs.md     # Optional companion files (`.py`, `.cu`, `.sh`, configs, images, etc.)
+                └── examples/        # Optional real companion assets (`.py`, `.cu`, `.sh`, `.j2`, configs, charts, etc.)
 
 Reads accept single-file `<topic>/<slug>.md`, page-bundle `<topic>/<slug>/<slug>.md`, legacy
 parallel `<topic>/<slug>.md` + `<topic>/<slug>/`, arbitrary-depth recursive trees, and legacy flat
@@ -67,7 +67,6 @@ __all__ = [
     "is_companion_overlay_only_dir",
     "is_multi_package_collection_dir",
     "knowledge_template_path",
-    "list_knowledge_companion_files",
     "locate_public_knowledge_anchor",
     "parse_knowledge_markdown",
     "prune_orphan_companion_overlays",
@@ -133,6 +132,7 @@ _TLDR_PREFIX_RE = re.compile(
 )
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _INLINE_MATH_RE = re.compile(r"(?<!\\)\$[^$\n]+(?<!\\)\$")
+_DISPLAY_MATH_INLINE_RE = re.compile(r"\$\$[^$\n]*\$\$")
 _MARKDOWN_LINK_RE = re.compile(r"!?\[[^\[\]\n]*\]\(([^()\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
 _INLINE_REL_LINK_RE = re.compile(
     r"`((?:(?:\.\./)+[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*)"
@@ -147,7 +147,10 @@ _PUBLIC_LOCAL_PATH_LEAK_RE = re.compile(
     r")"
 )
 _PUBLIC_WINDOWS_DRIVE_LEAK_RE = re.compile(
-    r"(?<![A-Za-z0-9_:$\\])[A-Za-z]:(?:\\|/)(?!/)[A-Za-z0-9._-]+(?:\\|/)"
+    r"(?<![A-Za-z0-9_:$\\])[A-Za-z]:(?:"
+    r"\\(?![ntr0bfvaxuU](?:\\|$))[A-Za-z0-9._-]+\\"
+    r"|/(?!/)[A-Za-z0-9._-]+/"
+    r")"
 )
 
 _MAX_SUMMARY_CHARS = 360
@@ -433,7 +436,11 @@ def extract_lead_summary(lead_paragraph: str) -> str:
         paragraph_lines.append(stripped)
 
     collapsed = " ".join(" ".join(paragraph_lines).split())
-    collapsed = _TLDR_PREFIX_RE.sub("", collapsed, count=1).strip()
+    if m_tldr := _TLDR_PREFIX_RE.match(collapsed):
+        prefix_text = m_tldr.group(0)
+        collapsed = collapsed[m_tldr.end() :].strip()
+        if prefix_text.count("**") % 2 == 1 and collapsed.endswith("**"):
+            collapsed = collapsed[:-2].strip()
     return _truncate_summary_text(collapsed, _MAX_SUMMARY_CHARS)
 
 
@@ -579,10 +586,10 @@ def find_enclosing_companion_card(path: Path, resolved_root: Path) -> Path | Non
     cur = path if (path.is_dir() and not path.is_symlink()) else path.parent
     enclosing_card: Path | None = None
     while cur != resolved_root and cur.is_relative_to(resolved_root):
-        sibling_card = cur.parent / f"{cur.name}.md"
-        if sibling_card.is_file() and not sibling_card.is_symlink():
-            enclosing_card = sibling_card.resolve(strict=False)
         if cur.parent != resolved_root:
+            sibling_card = cur.parent / f"{cur.name}.md"
+            if sibling_card.is_file() and not sibling_card.is_symlink():
+                enclosing_card = sibling_card.resolve(strict=False)
             bundle_card = _bundle_card_path(cur)
             if (
                 bundle_card is not None
@@ -606,6 +613,7 @@ def _scan_dir_direct(
     - `<slug>/<slug>.md` is a page-bundle card (the `<slug>/` dir holds companions and never gets `index.md`).
     - Collisions (both `<slug>.md` and `<slug>/<slug>.md`, or a companion/bundle dir containing `index.md`)
       raise `ValueError` immediately rather than swallowing a topic subtree.
+    At `is_root=True`, root-level `.md` files are never treated as cards or allowed to shadow topic subdirs.
     """
     single_files: list[Path] = []
     candidate_dirs: list[Path] = []
@@ -617,7 +625,7 @@ def _scan_dir_direct(
             if entry.is_symlink():
                 continue
             if entry.is_file(follow_symlinks=False):
-                if name.endswith(".md") and name != INDEX_FILENAME:
+                if not is_root and name.endswith(".md") and name != INDEX_FILENAME:
                     single_files.append(Path(entry.path))
             elif entry.is_dir(follow_symlinks=False):
                 candidate_dirs.append(Path(entry.path))
@@ -631,7 +639,7 @@ def _scan_dir_direct(
         has_dir_index = (cand_dir / INDEX_FILENAME).exists() or (
             cand_dir / INDEX_FILENAME
         ).is_symlink()
-        if cand_dir.name in single_stems:
+        if not is_root and cand_dir.name in single_stems:
             if bundle_card is not None:
                 raise ValueError(
                     f"Ambiguous dual card layout for `{cand_dir.name}` in {directory}: "
@@ -657,6 +665,35 @@ def _scan_dir_direct(
     return direct_cards, topic_subdirs
 
 
+def _lexical_path_under_root(raw_path: Path, resolved_root: Path) -> Path | None:
+    """Normalize `raw_path` lexically under `resolved_root` without dereferencing in-root symlinks."""
+    if not raw_path.is_absolute():
+        cand = Path(os.path.normpath(str(resolved_root / raw_path)))
+        return cand if cand.is_relative_to(resolved_root) else None
+    lex = Path(os.path.abspath(str(raw_path.expanduser())))
+    if lex.is_relative_to(resolved_root):
+        return lex
+    # Resolve OS path aliases strictly ABOVE `resolved_root` (e.g. macOS `/var` -> `/private/var`)
+    # while keeping every path segment at or below `resolved_root` untouched for symlink checks.
+    for anc in (lex, *lex.parents):
+        if anc.resolve(strict=False) == resolved_root:
+            rel = lex.relative_to(anc)
+            return Path(os.path.normpath(str(resolved_root / rel)))
+    return None
+
+
+def _find_symlink_component(candidate: Path, resolved_root: Path) -> Path | None:
+    """Return the first symlink segment along `resolved_root -> ... -> candidate`, or `None`."""
+    if not candidate.is_relative_to(resolved_root):
+        return None
+    cur = resolved_root
+    for part in candidate.relative_to(resolved_root).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return cur
+    return None
+
+
 def _normalize_dirty_paths(
     resolved_root: Path,
     dirty_paths: Iterable[Path | str],
@@ -665,17 +702,21 @@ def _normalize_dirty_paths(
     affected_dirs: set[Path] = set()
     normalized_targets: set[Path] = set()
     for raw in dirty_paths:
-        raw_path = Path(raw)
-        candidate = (
-            raw_path.expanduser().resolve(strict=False)
-            if raw_path.is_absolute()
-            else (resolved_root / raw_path).resolve(strict=False)
-        )
-        if not candidate.is_relative_to(resolved_root):
+        candidate = _lexical_path_under_root(Path(raw), resolved_root)
+        if candidate is None:
             continue
         normalized_targets.add(candidate)
         if candidate == resolved_root:
             affected_dirs.add(resolved_root)
+            continue
+        if _find_symlink_component(candidate, resolved_root) is not None:
+            walk = candidate.parent
+            while walk.is_relative_to(resolved_root):
+                if _find_symlink_component(walk, resolved_root) is None:
+                    affected_dirs.add(walk)
+                if walk == resolved_root:
+                    break
+                walk = walk.parent
             continue
         owner_card = find_enclosing_companion_card(candidate, resolved_root)
         if owner_card is not None:
@@ -1416,8 +1457,8 @@ def validate_knowledge_tree(
             dirty_cards: set[Path] = set()
             deleted_rels: set[str] = set()
             for cand in normalized_dirty:
-                if cand.is_symlink():
-                    raise ValueError(f"Symlink {cand} is not permitted inside {resolved_root}.")
+                if (sym := _find_symlink_component(cand, resolved_root)) is not None:
+                    raise ValueError(f"Symlink {sym} is not permitted inside {resolved_root}.")
                 owner_card = find_enclosing_companion_card(cand, resolved_root)
                 if owner_card is not None:
                     dirty_cards.add(owner_card)
@@ -1961,42 +2002,6 @@ def cleanup_knowledge_bytecode_artifacts(root: Path) -> int:
     return removed
 
 
-def _matches_category_prefix(entry_category: str, clean_prefix: str) -> bool:
-    if not clean_prefix:
-        return True
-    return entry_category == clean_prefix or entry_category.startswith(f"{clean_prefix}/")
-
-
-def list_knowledge_companion_files(root: Path, *, category: str | None = None) -> tuple[Path, ...]:
-    """Return `<category>/<slug>/*` companion scripts/examples interleaved across categories."""
-    clean_cat = (category or "").strip().strip("/")
-    tiers_by_cat: tuple[dict[str, list[Path]], ...] = ({}, {}, {}, {})
-    for entry in _read_indexed_entries(root, source="builtin"):
-        if not entry.companion_assets or not _matches_category_prefix(entry.category, clean_cat):
-            continue
-        for path in sorted((a.path for a in entry.companion_assets), key=lambda p: p.name):
-            suf = path.suffix.lower()
-            tier_idx = (
-                (1 if "probe" in path.stem.lower() else 0)
-                if suf == ".py"
-                else (3 if suf == ".md" else 2)
-            )
-            tiers_by_cat[tier_idx].setdefault(entry.category, []).append(path)
-
-    interleaved: list[Path] = []
-    for by_cat in tiers_by_cat:
-        buckets = [items for _, items in sorted(by_cat.items())]
-        idx = 0
-        while True:
-            added = False
-            for bucket in buckets:
-                if idx < len(bucket):
-                    interleaved.append(bucket[idx])
-                    added = True
-            if not added:
-                break
-            idx += 1
-    return tuple(interleaved)
 
 
 def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
@@ -2487,6 +2492,11 @@ def _validate_entry_assets_directory(
         raise ValueError(
             f"Card companion/bundle directory {resolved_assets} must not contain `{INDEX_FILENAME}`."
         )
+    if main_article_path is None and (bundle_dup := _bundle_card_path(resolved_assets)) is not None:
+        raise ValueError(
+            f"Ambiguous dual card layout for `{resolved_assets.name}` in {resolved_assets.parent}: "
+            f"both `{resolved_assets.name}.md` and `{resolved_assets.name}/{bundle_dup.name}` exist; keep only one."
+        )
     resolved_main = (
         main_article_path.resolve(strict=False) if main_article_path is not None else None
     )
@@ -2518,22 +2528,28 @@ def _validate_entry_assets_directory(
 
 
 def _validate_public_no_local_path_leaks(file_path: Path, text: str) -> None:
+    is_markdown = file_path.suffix.lower() in (".md", ".markdown")
     in_display_math = False
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
-        stripped = raw_line.strip()
         if match := _PUBLIC_LOCAL_PATH_LEAK_RE.search(raw_line):
             raise ValueError(
                 f"{file_path}:{line_no}: public knowledge package contains machine-local or private "
                 f"path `{match.group(0)}`; place local files under `local/knowledge/<pkg>/<cat>/<slug>/`."
             )
-        if stripped.startswith("$$"):
-            if stripped == "$$" or stripped.count("$$") == 1:
-                in_display_math = not in_display_math
-            continue
-        if in_display_math:
-            continue
-        line_without_math = _INLINE_MATH_RE.sub(" ", raw_line)
-        if match := _PUBLIC_WINDOWS_DRIVE_LEAK_RE.search(line_without_math):
+        scan_line = raw_line
+        if is_markdown:
+            if in_display_math:
+                close_idx = scan_line.find("$$")
+                if close_idx == -1:
+                    continue
+                in_display_math = False
+                scan_line = scan_line[close_idx + 2 :]
+            scan_line = _DISPLAY_MATH_INLINE_RE.sub(" ", scan_line)
+            if (open_idx := scan_line.find("$$")) != -1:
+                scan_line = scan_line[:open_idx]
+                in_display_math = True
+            scan_line = _INLINE_MATH_RE.sub(" ", scan_line)
+        if match := _PUBLIC_WINDOWS_DRIVE_LEAK_RE.search(scan_line):
             raise ValueError(
                 f"{file_path}:{line_no}: public knowledge package contains machine-local or private "
                 f"path `{match.group(0)}`; place local files under `local/knowledge/<pkg>/<cat>/<slug>/`."
