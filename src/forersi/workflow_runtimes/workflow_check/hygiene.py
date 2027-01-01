@@ -110,25 +110,36 @@ def check_workflow_hygiene(
             violations.append(f"`{relative}` was listed for deletion but still exists.")
 
     src_package_dir = root / "src" / "forersi"
-    ghost_base = src_package_dir if src_package_dir.is_dir() else root
-    for current_root, dirnames, _filenames in os.walk(ghost_base, followlinks=False):
-        dirnames.sort()
-        directory = Path(current_root)
-        has_pycache_child = "__pycache__" in dirnames and (directory / "__pycache__").is_dir()
-        dirnames[:] = [name for name in dirnames if name not in EXCLUDED_WALK_DIRECTORIES]
-        if (
-            directory == ghost_base
-            or not has_pycache_child
-            or has_excluded_directory(directory, relative_to=ghost_base)
-        ):
-            continue
-        if not _directory_has_real_file(directory):
-            relative_ghost = (
-                directory.relative_to(root).as_posix()
-                if directory.is_relative_to(root)
-                else str(directory)
-            )
-            violations.append(f"`{relative_ghost}` is an empty/__pycache__-only ghost directory.")
+    ghost_bases = (
+        tuple(
+            candidate
+            for candidate in (src_package_dir, root / "scripts", root / "tests")
+            if candidate.is_dir()
+        )
+        if src_package_dir.is_dir()
+        else (root,)
+    )
+    for ghost_base in ghost_bases:
+        for current_root, dirnames, _filenames in os.walk(ghost_base, followlinks=False):
+            dirnames.sort()
+            directory = Path(current_root)
+            has_pycache_child = "__pycache__" in dirnames and (directory / "__pycache__").is_dir()
+            dirnames[:] = [name for name in dirnames if name not in EXCLUDED_WALK_DIRECTORIES]
+            if (
+                directory == ghost_base
+                or not has_pycache_child
+                or has_excluded_directory(directory, relative_to=ghost_base)
+            ):
+                continue
+            if not _directory_has_real_file(directory):
+                relative_ghost = (
+                    directory.relative_to(root).as_posix()
+                    if directory.is_relative_to(root)
+                    else str(directory)
+                )
+                violations.append(
+                    f"`{relative_ghost}` is an empty/__pycache__-only ghost directory."
+                )
 
     knowledge_roots: set[Path] = set()
     source_files: list[Path] = []
@@ -215,7 +226,8 @@ def check_workflow_hygiene(
         inspected.append(relative_path)
         try:
             source_text = file_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError) as error:
+            violations.append(f"`{relative_path}` could not be read as UTF-8: {error}")
             continue
         if file_path.suffix == ".j2":
             try:
@@ -286,6 +298,40 @@ def _is_knowledge_root(directory: Path, *, relative_base: Path) -> bool:
     )
 
 
+def _collect_assigned_names(target: ast.expr | None, defined: set[str]) -> None:
+    """Recursively collect bound variable names from assignments, tuple/list unpacking, and `with`."""
+    if isinstance(target, ast.Name):
+        defined.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for element in target.elts:
+            _collect_assigned_names(element, defined)
+    elif isinstance(target, ast.Starred):
+        _collect_assigned_names(target.value, defined)
+
+
+def _extract_dunder_all_elements(expr: ast.expr | None) -> list[tuple[int, str]]:
+    """Extract literal string entries from `__all__` list/tuple expressions (including `+`)."""
+    if isinstance(expr, (ast.List, ast.Tuple)):
+        return [
+            (element.lineno, element.value)
+            for element in expr.elts
+            if isinstance(element, ast.Constant) and isinstance(element.value, str)
+        ]
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return [
+            *_extract_dunder_all_elements(expr.left),
+            *_extract_dunder_all_elements(expr.right),
+        ]
+    return []
+
+
+def _is_type_checking_expr(expr: ast.expr) -> bool:
+    """Return `True` when `expr` is `TYPE_CHECKING` or `<mod>.TYPE_CHECKING`."""
+    return (isinstance(expr, ast.Name) and expr.id == "TYPE_CHECKING") or (
+        isinstance(expr, ast.Attribute) and expr.attr == "TYPE_CHECKING"
+    )
+
+
 def _check_dunder_all_exports(
     relative_path: str,
     tree: ast.Module,
@@ -310,18 +356,31 @@ def _check_dunder_all_exports(
                 defined.update(alias.asname or alias.name.split(".", 1)[0] for alias in node.names)
             elif isinstance(node, ast.Assign):
                 for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        defined.add(target.id)
-                        if target.id == "__all__" and isinstance(node.value, (ast.List, ast.Tuple)):
-                            declared.extend(
-                                (element.lineno, element.value)
-                                for element in node.value.elts
-                                if isinstance(element, ast.Constant)
-                                and isinstance(element.value, str)
-                            )
+                    _collect_assigned_names(target, defined)
+                    if isinstance(target, ast.Name) and target.id == "__all__":
+                        declared.extend(_extract_dunder_all_elements(node.value))
             elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if node.value is not None:
+                    defined.add(node.target.id)
+                if node.target.id == "__all__":
+                    declared.extend(_extract_dunder_all_elements(node.value))
+            elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
                 defined.add(node.target.id)
-            elif isinstance(node, (ast.If, ast.Try, ast.TryStar, ast.With, ast.AsyncWith)):
+                if node.target.id == "__all__" and isinstance(node.op, ast.Add):
+                    declared.extend(_extract_dunder_all_elements(node.value))
+            elif isinstance(node, ast.If):
+                if _is_type_checking_expr(node.test):
+                    if node.orelse:
+                        statement_stack.append(node.orelse)
+                elif isinstance(node.test, ast.UnaryOp) and isinstance(node.test.op, ast.Not) and _is_type_checking_expr(node.test.operand):
+                    if node.body:
+                        statement_stack.append(node.body)
+                else:
+                    if node.body:
+                        statement_stack.append(node.body)
+                    if node.orelse:
+                        statement_stack.append(node.orelse)
+            elif isinstance(node, (ast.Try, ast.TryStar, ast.With, ast.AsyncWith)):
                 statement_stack.extend(
                     branch
                     for attr in ("body", "orelse", "finalbody")
@@ -331,11 +390,8 @@ def _check_dunder_all_exports(
                     if handler.name:
                         defined.add(handler.name)
                     statement_stack.append(handler.body)
-                defined.update(
-                    item.optional_vars.id
-                    for item in getattr(node, "items", ())
-                    if isinstance(item.optional_vars, ast.Name)
-                )
+                for item in getattr(node, "items", ()):
+                    _collect_assigned_names(item.optional_vars, defined)
     violations.extend(
         f"`{relative_path}:{lineno}` exports `{symbol}` in `__all__` without a top-level definition or import."
         for lineno, symbol in declared

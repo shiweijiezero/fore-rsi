@@ -23,7 +23,7 @@ from forersi.reporting.activity_lanes import extract_session_activity_timeline
 from forersi.reporting.exploration_map import write_exploration_map
 from forersi.reporting.frontier_lineage import rank_mature_frontier_nodes
 from forersi.sessions.portability import rebase_relocated_session_directory
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import read_jsonl_objects, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes import WorkflowRunner
 from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult, MetricTarget
@@ -35,10 +35,12 @@ from forersi.workflow_runtimes.exploration_pool.task import read_task_active_win
 from forersi.workflow_runtimes.knowledge.store import validate_knowledge_tree
 from forersi.workflow_runtimes.lead_checker_workflow import load_pool_checkpoint
 from forersi.workflow_runtimes.loader import (
+    append_workflow_transition_history,
     archive_prior_session_workflow,
     copy_workflow_tree,
     discover_builtin_workflows,
     load_workflow_class_from_directory,
+    read_active_workflow_state,
 )
 from forersi.workflow_runtimes.monitoring.activity_log import read_activity_records
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
@@ -49,6 +51,10 @@ from forersi.workflow_runtimes.workspaces.reclamation import archive_pool_item_w
 from forersi.workflows.rsi.default.tools import (
     SupervisorAgent,
     validate_candidate_workflow_directory,
+)
+from forersi.workflows.sidecar.knowledge.agents import KnowledgeAgent
+from forersi.workflows.sidecar.knowledge.live.attach import (
+    build_knowledge_live_sidecar_submission,
 )
 from forersi.workflows.sidecar.watchdog.checkpoint import SidecarWatchdogCheckpoint
 
@@ -741,7 +747,8 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert "## Reference Nodes" in brief_text and "#1" in brief_text
 
 
-def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
+@pytest.mark.asyncio
+async def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
     """Adopt verified `--reference` frontier/reclaimed nodes cleanly and auto-bind `SidecarKnowledgeLiveWorkflow`."""
@@ -907,6 +914,7 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
     # Relocate `prior-s1` across directories, rebase workspaces, and settle in-flight `#1`:
     # structured `record.md` must refresh status, rebased path, measurements, commands,
     # contributions, and causal notes rather than freezing as misclassified legacy prose.
+    await prior_wf.close_workflow()
     shutil.move(str(orig_prior_dir), str(prior_dir))
     assert (
         rebase_relocated_session_directory(
@@ -955,6 +963,8 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
             dp.chmod(0o555)
             locked_ro_dirs.append(dp)
 
+    next_wf: forersi.TaskDefaultWorkflow | None = None
+    live_kb_wf: forersi.SidecarKnowledgeLiveWorkflow | None = None
     try:
         next_runner = WorkflowRunner(
             forersi.TaskInferenceWorkflow,
@@ -963,13 +973,54 @@ def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
             output_dir,
             cache_dir=cache_dir,
         )
+        assert isinstance(next_runner.workflow, forersi.TaskDefaultWorkflow)
         next_wf = next_runner.workflow
-        assert isinstance(next_wf, forersi.TaskDefaultWorkflow)
-        next_wf.task.publish_task(sub)
+        next_rev = next_wf.task.publish_task(sub)
         assert any(
             ref.directory.resolve() == ro_ref_dir.resolve() for ref in next_wf.reference_sessions
         )
+        assert next_wf.is_greenfield_task() is False
+        assert next_wf.knowledge_live_sidecar.is_enabled() is True
+
+        live_sub = build_knowledge_live_sidecar_submission(next_wf, next_rev)
+        assert live_sub is not None
+        assert (
+            live_sub.constraints.cost_budget is None
+            and live_sub.constraints.token_budget is None
+            and live_sub.constraints.time_budget is None
+        )
+        knowledge_allocs = live_sub.agent_team.roles.get("Knowledge", ())
+        assert knowledge_allocs and knowledge_allocs[0].quota == 1
+
+        live_kb_wf = forersi.SidecarKnowledgeLiveWorkflow(
+            WorkflowConfig(
+                workflow_name="sidecar-knowledge-live",
+                references=(str(ro_ref_dir),),
+            ),
+            next_wf.session_directory / "subworkflows" / "sidecar-knowledge-live",
+            cache_directory=cache_dir,
+        )
+        live_kb_wf.attached_parent = next_wf
+        live_kb_wf.bind_reference_sessions(next_wf.reference_sessions)
+        live_kb_wf.task.publish_task(live_sub)
+        kb_agent = KnowledgeAgent(
+            "knowledge-1",
+            live_kb_wf.workgroups.ensure("knowledge"),
+            AgentConfig(harness="pi"),
+            workflow=live_kb_wf,
+        )
+        kb_agent.refresh_system_prompt()
+        rendered_kb_system = kb_agent.agent_runtime.system_prompt_text or ""
+        assert "sidecar-knowledge-live" in rendered_kb_system
+        assert any(
+            ref.directory.resolve() == ro_ref_dir.resolve()
+            for ref in live_kb_wf.reference_sessions
+        )
     finally:
+        if live_kb_wf is not None:
+            await live_kb_wf.close_workflow()
+        if next_wf is not None:
+            await next_wf.close_workflow()
         for locked_p in reversed(locked_ro_dirs):
             locked_p.chmod(0o755)
             for child in locked_p.iterdir():
@@ -1102,13 +1153,7 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
         write_private_text(broken_overlay / "README.md", "# Broken Overlay\n")
         write_private_text(
             broken_overlay / "workflow.py",
-            "import json\n"
-            "from forersi import TaskDefaultWorkflow\n"
-            "__all__ = ['BrokenOverlayWorkflow']\n"
-            "class BrokenOverlayWorkflow(TaskDefaultWorkflow):\n"
-            "    workflow_name = 'task-default'\n"
-            "    def validate_direction_submission(self, submission, record_markdown):\n"
-            "        json.loads('{accidental_json_decode_error')\n",
+            "raise RuntimeError('simulated broken overlay import crash')\n",
         )
 
         rsi_dir = isolated_forersi_sandbox.output_dir / "rsi-evolve"
@@ -1121,6 +1166,69 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
         try:
             # Verify immutable workflow directory validation (syntax, import, templates) and clean rejection.
             validate_candidate_workflow_directory(good_overlay, label="GoodWorkflow")
+            with pytest.raises(ToolError, match="failed syntax/import load"):
+                validate_candidate_workflow_directory(broken_overlay, label="BrokenOverlayWorkflow")
+            with pytest.raises(ValueError, match="simulated broken overlay import crash"):
+                load_workflow_class_from_directory(broken_overlay)
+
+            # Verify broken_overlay switch archival + rolled_back active_workflow.json resolution back to good_overlay.
+            write_private_text(
+                sess_dir / "runtime" / "active_workflow.json",
+                json.dumps(
+                    {
+                        "status": "active",
+                        "workflow_dir": str(good_overlay.resolve()),
+                        "previous_workflow_dir": str(custom_dir.resolve()),
+                        "fallback_dir": None,
+                        "switched_at_elapsed_seconds": 45.0,
+                        "error": None,
+                    }
+                )
+                + "\n",
+            )
+            rb_archive = archive_prior_session_workflow(
+                sess_dir,
+                broken_overlay,
+                action="switch",
+                switched_at_elapsed_seconds=50.0,
+            )
+            assert rb_archive is not None
+            assert rb_archive["next_workflow_dir"] == str(broken_overlay.resolve())
+            append_workflow_transition_history(
+                sess_dir,
+                action="rollback",
+                previous_workflow_spec=str(broken_overlay.resolve()),
+                next_workflow_spec=str(good_overlay.resolve()),
+                switched_at_elapsed_seconds=50.0,
+            )
+            write_private_text(
+                sess_dir / "runtime" / "active_workflow.json",
+                json.dumps(
+                    {
+                        "status": "rolled_back",
+                        "workflow_dir": str(broken_overlay.resolve()),
+                        "previous_workflow_dir": str(good_overlay.resolve()),
+                        "fallback_dir": str(good_overlay.resolve()),
+                        "switched_at_elapsed_seconds": 50.0,
+                        "error": "simulated broken overlay import crash",
+                    }
+                )
+                + "\n",
+            )
+            rb_status, rb_effective_dir, rb_recorded_err = read_active_workflow_state(sess_dir)
+            assert rb_status == "rolled_back"
+            assert rb_effective_dir == str(good_overlay.resolve())
+            assert rb_recorded_err == "simulated broken overlay import crash"
+            rb_history = read_jsonl_objects(
+                sess_dir / "runtime" / "workflow_archive" / "history.jsonl"
+            )
+            assert any(
+                entry.get("action") == "rollback"
+                and entry.get("previous_workflow_spec") == str(broken_overlay.resolve())
+                and entry.get("next_workflow_dir") == str(good_overlay.resolve())
+                for entry in rb_history
+            )
+
             bad_tpl_dir = isolated_forersi_sandbox.root / "bad_tpl_overlay"
             (bad_tpl_dir / "prompts" / "explorer").mkdir(mode=0o700, parents=True, exist_ok=True)
             write_private_text(bad_tpl_dir / "README.md", "# Bad Template\n")

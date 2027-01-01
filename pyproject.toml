@@ -83,6 +83,7 @@ sidecar-knowledge-survey = "forersi.workflows.sidecar.knowledge.survey.workflow:
 
 [dependency-groups]
 dev = [
+    "markdown>=3.7,<4",
     "pytest>=8.3,<10",
     "pytest-asyncio>=0.24,<2",
 ]
@@ -142,8 +143,19 @@ ignore = [
 "knowledge/**/*.py" = ["E402"]
 
 [tool.ty.src]
-include = ["src/forersi", "tests", "scripts/verify_local.py"]
+include = [
+    "src/forersi",
+    "tests",
+    "scripts/verify_local.py",
+    "scripts/build_site.py",
+    "setup.py",
+    "terminal/scripts/ensure_zig.py",
+]
 exclude = ["knowledge/**"]
+
+[[tool.ty.overrides]]
+include = ["setup.py"]
+rules = { import-not-found = "ignore" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
