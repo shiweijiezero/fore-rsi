@@ -7,14 +7,10 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
-
-from forersi.utils.paths import safe_expanduser
-
-if TYPE_CHECKING:
-    from tyro.conf import FlagCreatePairsOff, Positional, arg
+from typing import ClassVar, Literal
 
 __all__ = [
     "AgentConfig",
@@ -23,6 +19,7 @@ __all__ = [
     "Config",
     "LoggingConfig",
     "ReasoningEffort",
+    "SessionAction",
     "UiLanguage",
     "WorkflowConfig",
     "read_ui_language",
@@ -36,7 +33,18 @@ __all__ = [
 type AgentHarness = Literal["pi", "codex", "claude", "agy", "antigravity"]
 type CanonicalHarness = Literal["pi", "codex", "claude", "antigravity"]
 type ReasoningEffort = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+type SessionAction = Literal["run", "resume", "check", "list", "stop", "delete"]
 type UiLanguage = Literal["en", "zh"]
+
+
+def _normalize_unique_entries(entries: Sequence[str]) -> tuple[str, ...]:
+    """Strip whitespace and deduplicate string entries while preserving order."""
+    normalized: list[str] = []
+    for entry in entries:
+        cleaned = entry.strip()
+        if cleaned and cleaned not in normalized:
+            normalized.append(cleaned)
+    return tuple(normalized)
 
 
 @dataclass
@@ -75,127 +83,40 @@ class WorkflowConfig:
     HOST_LOG_NAME: ClassVar[str] = "workflow.log"
     RESUME_REQUEST_NAME: ClassVar[str] = ".resume-request"
     STOP_REQUEST_NAME: ClassVar[str] = ".stop-request"
+    WORKING_REGISTER_HEADING: ClassVar[str] = "# Live Working Register"
+    OPERATOR_INTENT_CONTEXT_HEADING: ClassVar[str] = "## Task Requirements (`operator_intent.md`)"
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
-    # Built-in workflow (rsi-default, task-default, task-inference, sidecar-watchdog, sidecar-checker, sidecar-knowledge-live, sidecar-knowledge-distill, sidecar-knowledge-survey), workflow directory, .py file, plugin, or module:ClassName target.
-    workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = DEFAULT_WORKFLOW_NAME
-    # Markdown task file or built-in starter task (house-prices-cpu, house-prices-cpu_zh). Omit to describe the task in the conversation.
-    task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None
-    # Prior session name(s) or session directory path(s) exposed read-only as references.
-    references: Annotated[
-        tuple[str, ...],
-        arg(name="reference", prefix_name=False, help_behavior_hint=""),
-    ] = ()
-    # Existing Task-layer session name or directory path to adopt and supervise under rsi-default.
-    attach_inner: Annotated[
-        str | None,
-        arg(name="attach-inner", prefix_name=False, help_behavior_hint=""),
-    ] = None
-    # Optional Agent Skill name(s), category folder(s), or directory path(s) mounted into working roles.
-    skills: Annotated[
-        tuple[str, ...],
-        arg(name="skill", prefix_name=False, help_behavior_hint=""),
-    ] = ()
-    # Optional read-only knowledge package name(s), `<pkg>/<category>` slice(s), or directory path(s) snapshotted into the session.
-    knowledge: Annotated[
-        tuple[str, ...],
-        arg(name="knowledge", prefix_name=False, help_behavior_hint=""),
-    ] = ()
-    # Optional isolated OAuth account profile ID(s), `[<harness>:]<profile_id>[,...]` subset, or `[<harness>:]<seat>=<profile_id>` bindings enabled for this session.
-    account_profiles: Annotated[
-        tuple[str, ...],
-        arg(name="account-profile", prefix_name=False, help_behavior_hint=""),
-    ] = ()
-    # Optional user-defined named ordered OAuth account pool(s) (`[<harness>:]<pool_name>[,...]` or `<harness>:all`) from `pools.json`.
-    account_pools: Annotated[
-        tuple[str, ...],
-        arg(name="account-pool", prefix_name=False, help_behavior_hint=""),
-    ] = ()
-    # Soft weighted concurrency cap per account before spilling seats to the next healthy account in pool order.
-    account_concurrency_cap: Annotated[
-        int,
-        arg(name="account-concurrency-cap", prefix_name=False),
-    ] = DEFAULT_ACCOUNT_CONCURRENCY_CAP
-    # Agent CLI backend: pi, codex, claude, or agy.
-    harness: Annotated[
-        str | None,
-        arg(prefix_name=False, help_behavior_hint="(auto-detected when omitted)"),
-    ] = None
-    # Model name for the entry agent (such as the Coordinator).
-    entry_model: Annotated[
-        str | None, arg(name="model", prefix_name=False, help_behavior_hint="")
-    ] = None
-    # Reasoning effort for the entry agent.
-    entry_effort: Annotated[
-        ReasoningEffort | None, arg(name="effort", prefix_name=False, help_behavior_hint="")
-    ] = None
-
-    # Maximum attempts per required tool call, direction proposal round, implementation review, or finish review.
-    max_attempts: Annotated[int, arg(prefix_name=False)] = 3
-    # Allow opening up to 2x role slots while earlier members passively await queued or running downstream work.
-    elastic_slots: Annotated[bool, arg(prefix_name=False)] = False
-    # Allow active in-flight worker turns to finish gracefully when a time, token, or USD budget cap is reached instead of pausing immediately.
-    drain_on_budget: Annotated[bool, arg(prefix_name=False)] = False
+    workflow_name: str = DEFAULT_WORKFLOW_NAME
+    task: Path | None = None
+    references: tuple[str, ...] = ()
+    attach_inner: str | None = None
+    skills: tuple[str, ...] = ()
+    knowledge: tuple[str, ...] = ()
+    account_profiles: tuple[str, ...] = ()
+    account_pools: tuple[str, ...] = ()
+    account_concurrency_cap: int = DEFAULT_ACCOUNT_CONCURRENCY_CAP
+    harness: str | None = None
+    entry_model: str | None = None
+    entry_effort: ReasoningEffort | None = None
+    max_attempts: int = 3
+    elastic_slots: bool = False
+    drain_on_budget: bool = False
 
     def __post_init__(self) -> None:
-        """Validate positive retry threshold and normalize comma-separated `--reference` names."""
+        """Validate positive retry/concurrency bounds and normalize string tuple fields."""
         if type(self.max_attempts) is not int or self.max_attempts < 1:
             raise ValueError("--max-attempts must be at least 1.")
         if type(self.account_concurrency_cap) is not int or self.account_concurrency_cap < 1:
             raise ValueError("--account-concurrency-cap must be at least 1.")
         if self.attach_inner is not None:
             self.attach_inner = self.attach_inner.strip()
-        normalized_refs: list[str] = []
-        for entry in self.references:
-            parts = (
-                (entry,)
-                if "," not in entry or safe_expanduser(entry).exists()
-                else entry.split(",")
-            )
-            for part in parts:
-                cleaned = part.strip()
-                if cleaned and cleaned not in normalized_refs:
-                    normalized_refs.append(cleaned)
-        self.references = tuple(normalized_refs)
-        normalized_skills: list[str] = []
-        for entry in self.skills:
-            parts = (
-                (entry,)
-                if "," not in entry or safe_expanduser(entry).exists()
-                else entry.split(",")
-            )
-            for part in parts:
-                cleaned = part.strip()
-                if cleaned and cleaned not in normalized_skills:
-                    normalized_skills.append(cleaned)
-        self.skills = tuple(normalized_skills)
-        normalized_kbs: list[str] = []
-        for entry in self.knowledge:
-            parts = (
-                (entry,)
-                if "," not in entry or safe_expanduser(entry).exists()
-                else entry.split(",")
-            )
-            for part in parts:
-                cleaned = part.strip()
-                if cleaned and cleaned not in normalized_kbs:
-                    normalized_kbs.append(cleaned)
-        self.knowledge = tuple(normalized_kbs)
-        normalized_profiles: list[str] = []
-        for entry in self.account_profiles:
-            for part in entry.split(";"):
-                cleaned = part.strip()
-                if cleaned and cleaned not in normalized_profiles:
-                    normalized_profiles.append(cleaned)
-        self.account_profiles = tuple(normalized_profiles)
-        normalized_pools: list[str] = []
-        for entry in self.account_pools:
-            for part in entry.split(";"):
-                cleaned = part.strip()
-                if cleaned and cleaned not in normalized_pools:
-                    normalized_pools.append(cleaned)
-        self.account_pools = tuple(normalized_pools)
+        self.references = _normalize_unique_entries(self.references)
+        self.skills = _normalize_unique_entries(self.skills)
+        self.knowledge = _normalize_unique_entries(self.knowledge)
+        self.account_profiles = _normalize_unique_entries(self.account_profiles)
+        self.account_pools = _normalize_unique_entries(self.account_pools)
 
     @property
     def harness_or_default(self) -> str:
@@ -207,17 +128,9 @@ class WorkflowConfig:
 class LoggingConfig:
     """Python diagnostic logging options."""
 
-    # Minimum diagnostic log level.
-    level: Annotated[
-        Literal["TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL"],
-        arg(name="log-level", prefix_name=False),
-    ] = "INFO"
-    # Optional file path for diagnostic logs.
-    file: Annotated[Path | None, arg(name="log-file", prefix_name=False, help_behavior_hint="")] = (
-        None
-    )
-    # Output format for stderr and --log-file.
-    format: Annotated[Literal["text", "json"], arg(name="log-format", prefix_name=False)] = "text"
+    level: Literal["TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    file: Path | None = None
+    format: Literal["text", "json"] = "text"
 
 
 @dataclass
@@ -231,51 +144,21 @@ class Config:
     WORK_PROGRESS_PANE_KEY: ClassVar[str] = "forersi.work-progress"
     WORK_PROGRESS_LABEL: ClassVar[str] = "Work progress"
 
-    # Start or resume a workflow, run pre-flight workflow contract checks, or manage sessions.
-    session_action: Positional[
-        Annotated[
-            Literal["run", "resume", "check", "list", "stop", "delete"] | None,
-            arg(help_behavior_hint=""),
-        ]
-    ] = None
-    # Session name or local session directory path.
-    session: Annotated[
-        str | None, arg(prefix_name=False, help_behavior_hint="(default: default)")
-    ] = None
-    # Remote SSH host (`[user@]host` or SSH config alias) streamed as data deltas and rendered locally.
-    ssh: Annotated[str | None, arg(name="ssh", prefix_name=False, help_behavior_hint="")] = None
-    # Output directory storing per-session deliverables and runtime records (<output-dir>/<session>/).
-    output_dir: Annotated[Path, arg(name="output-dir", prefix_name=False)] = Path("./outputs")
-    # Shared reusable cache directory across branches and sessions (repos, builds, environments).
-    cache_dir: Annotated[Path, arg(name="cache-dir", prefix_name=False)] = Path("./cache")
-    # Start or resume a session in the background (also accepted as a no-op on `forersi check`).
-    detach: Annotated[bool, FlagCreatePairsOff, arg(prefix_name=False)] = False
-    # Run 0-token deterministic workflow contract checks and exit without invoking an LLM (`forersi check` only).
-    static_only: Annotated[bool, FlagCreatePairsOff, arg(name="static-only", prefix_name=False)] = (
-        False
-    )
-    # Exit with status 0 instead of 3 when Layer-2 walkthrough reports RISK without BLOCKED (`forersi check` only).
-    allow_risk: Annotated[bool, FlagCreatePairsOff, arg(name="allow-risk", prefix_name=False)] = (
-        False
-    )
-    # Active runtime budget in seconds (`run` / `resume`) or Layer-2 cognitive walkthrough timeout (`forersi check`).
-    timeout: Annotated[
-        float | None,
-        arg(name="timeout", metavar="SECONDS", prefix_name=False, help_behavior_hint=""),
-    ] = None
-    # Maximum estimated model spend in USD (`run` / `resume` `cost_budget`, or Layer-2 walkthrough cap for `forersi check`, `pi` only).
-    budget: Annotated[
-        float | None,
-        arg(name="budget", metavar="USD", prefix_name=False, help_behavior_hint=""),
-    ] = None
-    # Operator-only spend pause threshold in USD for segmented review (`run` / `resume` only; invisible to agents).
-    pause_after_cost: Annotated[
-        float | None,
-        arg(name="pause-after-cost", metavar="USD", prefix_name=False, help_behavior_hint=""),
-    ] = None
+    session_action: SessionAction | None = None
+    session: str | None = None
+    ssh: str | None = None
+    output_dir: Path = Path("./outputs")
+    cache_dir: Path = Path("./cache")
+    detach: bool = False
+    static_only: bool = False
+    allow_risk: bool = False
+    timeout: float | None = None
+    budget: float | None = None
+    pause_after_cost: float | None = None
 
     workflow: WorkflowConfig = field(default_factory=WorkflowConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
+    explicit_fields: frozenset[str] = field(default_factory=frozenset)
 
 
 # ------------------------------------------------------------------

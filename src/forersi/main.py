@@ -8,10 +8,9 @@ import sys
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import NoReturn
 
 from forersi.cli.parser import parse_args
-from forersi.cli.validation import supplied_option_names
+from forersi.cli.validation import CliUsageError, usage_error
 from forersi.config import Config
 from forersi.utils.paths import resolve_project_path
 
@@ -58,9 +57,8 @@ async def main(args: Sequence[str] | None = None) -> None:
 
     config.output_dir = resolve_project_path(config.output_dir)
     config.cache_dir = resolve_project_path(config.cache_dir)
-    supplied_options = supplied_option_names(arguments)
-    explicit_output_dir = "--output-dir" in supplied_options
-    explicit_cache_dir = config.cache_dir if "--cache-dir" in supplied_options else None
+    explicit_output_dir = "--output-dir" in config.explicit_fields
+    explicit_cache_dir = config.cache_dir if "--cache-dir" in config.explicit_fields else None
 
     if config.session_action == "check":
         await dispatch_workflow_check(
@@ -137,7 +135,6 @@ async def main(args: Sequence[str] | None = None) -> None:
 
     validate_session_launch_state(
         config,
-        arguments,
         name=inspected_target.session_name,
         record=WorkflowRunner.session_record_path(
             inspected_target.output_dir,
@@ -282,7 +279,7 @@ async def main(args: Sequence[str] | None = None) -> None:
                 focus_progress = False
     except SessionLockedError as error:
         raise SystemExit(f"forersi: {error}") from None
-    except ValueError as error:
+    except (CliUsageError, ValueError) as error:
         usage_error(str(error))
     except (OSError, RuntimeError) as error:
         raise SystemExit(f"forersi: {error}") from None
@@ -464,7 +461,6 @@ async def dispatch_local_session_action(
 
 def validate_session_launch_state(
     config: Config,
-    arguments: Sequence[str],
     *,
     name: str,
     record: Path,
@@ -548,7 +544,7 @@ def validate_session_launch_state(
             conflicts = WorkflowRunner.conflicting_new_session_options(
                 record,
                 config.workflow,
-                supplied_option_names(arguments),
+                config.explicit_fields,
                 reference_output_dir=reference_output_dir,
                 explicit_output_dir=explicit_output_dir,
             )
@@ -560,9 +556,3 @@ def validate_session_launch_state(
                 f"Session {name!r} already exists with different {flags}; "
                 f"omit {flags} to open it or choose a new session name."
             )
-
-
-def usage_error(message: str) -> NoReturn:
-    """Print a CLI usage error to stderr and exit with status 2 before mutating state."""
-    print(f"forersi: {message}", file=sys.stderr)
-    raise SystemExit(2)
