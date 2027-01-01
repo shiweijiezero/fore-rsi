@@ -51,6 +51,7 @@ __all__ = [
     "SKIPPED_SKILL_WALK_DIRS",
     "agy_isolated_homes_root",
     "agy_isolated_workflow_homes_root",
+    "agy_member_workspace_path",
     "assign_unique_skill_slugs",
     "build_isolated_harness_env",
     "collect_leaf_skill_dirs",
@@ -716,6 +717,21 @@ def agy_isolated_workflow_homes_root(
     return agy_isolated_homes_root(home=home) / f"wf-{digest}"
 
 
+def agy_member_workspace_path(
+    workflow_directory: Path,
+    member_stem: str,
+    *,
+    home: Path | None = None,
+) -> Path:
+    """Return a host-local member workspace under `user_state_dir()` outside any repo tree.
+
+    Keeping `member_workspace` outside `<repo>/outputs/<session>/...` prevents `agy` from walking
+    up into an enclosing repository (such as `fore-rsi/AGENTS.md` or `.agents/skills/forersi-maintain`)
+    when an isolated session CWD uses `member_workspace` as `cwd`, without forging a fake `.git/HEAD`.
+    """
+    return agy_isolated_workflow_homes_root(workflow_directory, home=home) / f"ws-{member_stem}"
+
+
 def stage_isolated_agy_home(
     source_home: Path,
     temp_root: Path,
@@ -878,7 +894,7 @@ def remove_isolated_agy_workflow_homes(
     *,
     home: Path | None = None,
 ) -> None:
-    """Delete all member isolated Antigravity home wrappers owned by `workflow_directory`."""
+    """Delete all member isolated Antigravity home wrappers and workspaces owned by `workflow_directory`."""
     wf_root = agy_isolated_workflow_homes_root(workflow_directory, home=home)
     if not wf_root.is_dir():
         return
@@ -888,6 +904,9 @@ def remove_isolated_agy_workflow_homes(
                 unlink_link_or_junction(member_root)
                 continue
             if member_root.is_dir():
+                if member_root.name.startswith("ws-"):
+                    remove_directory_tree(member_root, ignore_errors=True)
+                    continue
                 remove_isolated_agy_home(member_root / "agy_home")
                 with suppress(OSError):
                     member_root.rmdir()

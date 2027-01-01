@@ -159,6 +159,7 @@ class PiAgentRuntime(AgentRuntime):
         self._preempt_abort: bool = False
         self._in_flight_tool_ids: set[str] = set()
         self._tui_turn_active: bool = False
+        self._tui_turn_baseline_lines: int = 0
         self.preempt_restart_event: asyncio.Event | None = None
         self.abort_in_progress = False
         self.abort_done_event = asyncio.Event()
@@ -539,38 +540,70 @@ class PiAgentRuntime(AgentRuntime):
         self._write_instructions_unless_frozen(system_prompt)
 
     async def try_reset_conversation_in_place(self) -> bool | None:
-        """Archive the active `.jsonl` and issue native `new_session` on the warm `pi --mode rpc` daemon."""
+        """Issue native `new_session` on the warm `pi --mode rpc` daemon, then archive prior `.jsonl`."""
         if not self.has_live_headless_process() or self.turn_active:
             return None
+        prior_files = self._active_session_candidates()
         try:
-            archived = await self._archive_active_session_files()
             resp = await self._rpc_request("new_session", timeout=self.readiness_timeout_seconds)
             if isinstance(resp, dict) and resp.get("cancelled") is True:
                 return None
             state = await self._rpc_request("get_state", timeout=self.readiness_timeout_seconds)
             self._sync_rpc_state(state)
+            new_active = self._active_session_file.resolve() if self._active_session_file else None
+            archived = await self._archive_session_files(
+                candidates=prior_files,
+                exclude=new_active,
+            )
+            self.live_auto_compact_tokens = None
             self.pending_settled_seq = None
             return archived
         except (OSError, TimeoutError, RuntimeError):
             await self.stop_headless_process()
             return None
 
+    def _active_session_candidates(self) -> list[Path]:
+        """Return existing non-archive, non-scope `.jsonl` files under `self.session_directory`."""
+        if not self.session_directory.is_dir():
+            return []
+        return [
+            candidate
+            for candidate in sorted(self.session_directory.glob("*.jsonl"))
+            if (
+                candidate.is_file()
+                and not candidate.name.startswith("archive-")
+                and not candidate.name.startswith("scope-")
+            )
+        ]
+
+    async def _archive_session_files(
+        self,
+        *,
+        candidates: Sequence[Path],
+        exclude: Path | None = None,
+    ) -> bool:
+        """Move `candidates` (excluding `exclude` if present) to `archive-<hex>.jsonl`."""
+        archived_any = False
+        excluded_norm = os.path.normcase(str(exclude.resolve())) if exclude is not None else None
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            if excluded_norm is not None and (
+                os.path.normcase(str(candidate.resolve())) == excluded_norm
+            ):
+                continue
+            archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
+            await asyncio.to_thread(replace_path, candidate, archive_path)
+            archived_any = True
+        return archived_any
+
     async def _archive_active_session_files(self) -> bool:
         """Move any active non-archive `.jsonl` transcript(s) in `session_directory` to `archive-*.jsonl`."""
-        archived_any = False
         self.session_id = None
         self.live_auto_compact_tokens = None
-        if self.session_directory.is_dir():
-            for candidate in sorted(self.session_directory.glob("*.jsonl")):
-                if (
-                    not candidate.is_file()
-                    or candidate.name.startswith("archive-")
-                    or candidate.name.startswith("scope-")
-                ):
-                    continue
-                archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
-                await asyncio.to_thread(replace_path, candidate, archive_path)
-                archived_any = True
+        archived_any = await self._archive_session_files(
+            candidates=self._active_session_candidates()
+        )
         self._active_session_file = None
         return archived_any
 
@@ -627,9 +660,13 @@ class PiAgentRuntime(AgentRuntime):
                 return
 
             if self.has_live_headless_process():
+                in_place_gate = asyncio.Event()
+                self.preempt_restart_event = in_place_gate
                 try:
                     before_seq = self._settled_seq
                     self._preempt_abort = True
+                    with suppress(OSError, TimeoutError, RuntimeError):
+                        await self._rpc_request("clear_queue", timeout=2.0)
                     await self._rpc_request("abort", timeout=2.0)
                     async with asyncio.timeout(2.0), self._rpc_changed:
                         await self._rpc_changed.wait_for(
@@ -639,20 +676,33 @@ class PiAgentRuntime(AgentRuntime):
                         )
                     if self.has_live_headless_process():
                         after = self._settled_seq
-                        await self._rpc_request(
+                        resp = await self._rpc_request(
                             "prompt",
                             message=message,
                             streamingBehavior="followUp",
                             timeout=self.readiness_timeout_seconds,
                         )
+                        disposition = (
+                            str(resp.get("disposition") or "") if isinstance(resp, dict) else ""
+                        )
                         async with self.message_lock:
-                            if self.pending_settled_seq is not None:
+                            if disposition == "handled":
+                                self._settled_seq += 1
+                                self._settled_aborted = False
+                                self._settled_error = None
+                                self.remote_idle = True
+                            elif self.pending_settled_seq is not None:
                                 self.pending_settled_seq = max(self.pending_settled_seq, after)
+                        async with self._rpc_changed:
+                            self._rpc_changed.notify_all()
                         return
                 except (OSError, TimeoutError, RuntimeError):
                     self._preempt_abort = False
                     if self.closed:
                         raise RuntimeError("Pi member closed during preemption.") from None
+                finally:
+                    self.preempt_restart_event = None
+                    in_place_gate.set()
 
             restart_gate = asyncio.Event()
             self.preempt_restart_event = restart_gate
@@ -666,14 +716,23 @@ class PiAgentRuntime(AgentRuntime):
                     raise RuntimeError("Pi member closed during preemption.")
                 recovery_message = append_preempt_process_recovery_notice(message)
                 after = self._settled_seq
-                await self._rpc_request(
+                resp = await self._rpc_request(
                     "prompt",
                     message=recovery_message,
                     streamingBehavior="followUp",
                     timeout=self.readiness_timeout_seconds,
                 )
+                disposition = str(resp.get("disposition") or "") if isinstance(resp, dict) else ""
                 async with self.message_lock:
-                    self.pending_settled_seq = after
+                    if disposition == "handled":
+                        self._settled_seq += 1
+                        self._settled_aborted = False
+                        self._settled_error = None
+                        self.remote_idle = True
+                    else:
+                        self.pending_settled_seq = after
+                async with self._rpc_changed:
+                    self._rpc_changed.notify_all()
             finally:
                 self.preempt_restart_event = None
                 restart_gate.set()
@@ -772,7 +831,7 @@ class PiAgentRuntime(AgentRuntime):
 
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
         """Wait for `herdr-agent-state.ts` to report this member's bound `.jsonl` transcript."""
-        target_record = self.record_file.resolve()
+        target_record = os.path.normcase(str(self.record_file.resolve()))
         try:
             async with asyncio.timeout(self.readiness_timeout_seconds):
                 current = agent
@@ -781,7 +840,8 @@ class PiAgentRuntime(AgentRuntime):
                     if (
                         isinstance(session, dict)
                         and session.get("kind") == "path"
-                        and Path(str(session.get("value") or "")).resolve() == target_record
+                        and os.path.normcase(str(Path(str(session.get("value") or "")).resolve()))
+                        == target_record
                     ):
                         return
                     await asyncio.sleep(0.05)
@@ -794,6 +854,32 @@ class PiAgentRuntime(AgentRuntime):
                 "Pi terminal pane did not report its bound session transcript within "
                 f"{self.readiness_timeout_seconds}s."
             ) from error
+
+    def _read_tui_transcript_tail_state(self) -> tuple[int, str | None, str | None]:
+        """Return `(line_count, last_assistant_stop_reason, last_assistant_error)` for `self.record_file`."""
+        record = self.record_file
+        if not record.is_file():
+            return 0, None, None
+        line_count = 0
+        last_stop: str | None = None
+        last_err: str | None = None
+        with suppress(OSError), record.open("r", encoding="utf-8", errors="replace") as handle:
+            for raw_line in handle:
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                line_count += 1
+                with suppress(json.JSONDecodeError):
+                    parsed = json.loads(stripped)
+                    if not isinstance(parsed, dict):
+                        continue
+                    msg = parsed.get("message")
+                    if isinstance(msg, dict) and msg.get("role") == "assistant":
+                        raw_stop = msg.get("stopReason")
+                        last_stop = str(raw_stop) if isinstance(raw_stop, str) else None
+                        raw_err = msg.get("errorMessage")
+                        last_err = str(raw_err) if isinstance(raw_err, str) and raw_err else None
+        return line_count, last_stop, last_err
 
     async def _deliver_message(
         self,
@@ -829,15 +915,27 @@ class PiAgentRuntime(AgentRuntime):
                     )
                 else:
                     after = self._settled_seq
-                    await self._rpc_request(
+                    resp = await self._rpc_request(
                         "prompt",
                         message=message,
                         streamingBehavior="followUp",
                         timeout=self.readiness_timeout_seconds,
                     )
-                    self.pending_settled_seq = after
-                    self.remote_idle = False
+                    disposition = (
+                        str(resp.get("disposition") or "") if isinstance(resp, dict) else ""
+                    )
                     self.last_prompt_accepted = True
+                    if disposition == "handled":
+                        self._settled_seq += 1
+                        self._settled_aborted = False
+                        self._settled_error = None
+                        self.pending_settled_seq = after
+                        self.remote_idle = True
+                        async with self._rpc_changed:
+                            self._rpc_changed.notify_all()
+                    else:
+                        self.pending_settled_seq = after
+                        self.remote_idle = False
                 return
 
             agent = await self.get_agent()
@@ -846,6 +944,15 @@ class PiAgentRuntime(AgentRuntime):
             if mode == "steer" and not self._tui_turn_active:
                 raise RuntimeError("Pi member has no active workflow turn to steer.")
             target = str(agent["terminal_id"])
+            if mode == "queue":
+                self._tui_turn_baseline_lines, _, _ = self._read_tui_transcript_tail_state()
+            else:
+                # Clear any unsent composer draft before steering into a running TUI turn.
+                await send_terminal_agent_keys(
+                    self.terminal_session_name,
+                    target=target,
+                    keys=("ctrl+u",),
+                )
             await submit_terminal_agent_prompt(
                 self.terminal_session_name,
                 target=target,
@@ -867,7 +974,7 @@ class PiAgentRuntime(AgentRuntime):
         )
 
     async def wait_for_settle(self) -> None:
-        """Wait until `pi --mode rpc` emits `agent_settled` (or TUI `herdr:pi` returns to idle)."""
+        """Wait until `pi --mode rpc` emits `agent_settled` (or TUI `herdr:pi` + `.jsonl` settles)."""
         if self.abort_in_progress:
             await self.abort_done_event.wait()
         if not self.headless_active:
@@ -880,6 +987,8 @@ class PiAgentRuntime(AgentRuntime):
                 raise RuntimeError("Submit a Pi message before waiting for settle.")
             try:
                 saw_working = False
+                saw_transcript_advance = False
+                baseline_lines = self._tui_turn_baseline_lines
                 start_mono = time.monotonic()
                 while not self.closed and self._tui_turn_active:
                     if self.abort_in_progress:
@@ -892,10 +1001,22 @@ class PiAgentRuntime(AgentRuntime):
                     if state == "blocked":
                         detail = str(agent.get("message") or "Pi requires terminal input.")
                         raise RuntimeError(detail)
+                    cur_lines, stop_reason, stop_error = self._read_tui_transcript_tail_state()
+                    if cur_lines > baseline_lines:
+                        saw_transcript_advance = True
                     if state == "working":
                         saw_working = True
-                    elif saw_working or (time.monotonic() - start_mono) >= 1.5:
+                    elif saw_working or saw_transcript_advance:
+                        if saw_transcript_advance and stop_reason == "error":
+                            raise RuntimeError(stop_error or "Pi assistant request failed.")
+                        if saw_transcript_advance and stop_reason == "aborted":
+                            raise RuntimeError("Pi's workflow turn was aborted.")
                         return
+                    elif (time.monotonic() - start_mono) >= self.readiness_timeout_seconds:
+                        raise RuntimeError(
+                            "Pi terminal pane did not start processing the submitted prompt "
+                            f"within {self.readiness_timeout_seconds}s."
+                        )
                     await asyncio.sleep(0.15)
             finally:
                 self._tui_turn_active = False

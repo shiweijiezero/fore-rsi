@@ -39,7 +39,7 @@ from forersi.utils.paths import (
     read_unique_lines,
     write_private_text,
 )
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, wrap_windows_batch_command
 
 __all__ = [
     "CODEX_THREAD_TABLES",
@@ -379,7 +379,7 @@ def _delete_native_codex_threads_cli(
     sqlite_homes: Sequence[Path],
     thread_ids: Sequence[str],
 ) -> None:
-    """Delegate zero-progress Codex thread deletion to native `codex delete <thread_id>`."""
+    """Delegate zero-progress Codex thread deletion to native `codex delete --force <uuid>`."""
     from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
 
     clean_ids = tuple(dict.fromkeys(tid.strip() for tid in thread_ids if tid and tid.strip()))
@@ -388,20 +388,59 @@ def _delete_native_codex_threads_cli(
     executable = CodexAgentRuntime.find_executable()
     if executable is None:
         return
-    target_homes: list[Path] = []
+    resolved_codex_homes: list[Path] = []
     seen_homes: set[Path] = set()
-    for candidate in (*codex_homes, *sqlite_homes):
+    for candidate in codex_homes:
         with suppress(OSError):
             resolved = candidate.expanduser().resolve()
             if resolved.is_dir() and resolved not in seen_homes:
                 seen_homes.add(resolved)
-                target_homes.append(resolved)
-    for home_dir in target_homes:
+                resolved_codex_homes.append(resolved)
+    resolved_sqlite_homes: list[Path] = []
+    seen_sqlite: set[Path] = set()
+    for candidate in sqlite_homes:
+        with suppress(OSError):
+            resolved = candidate.expanduser().resolve()
+            if resolved.is_dir() and resolved not in seen_sqlite:
+                seen_sqlite.add(resolved)
+                resolved_sqlite_homes.append(resolved)
+    if not resolved_codex_homes:
+        resolved_codex_homes = list(resolved_sqlite_homes)
+
+    home_pairs: list[tuple[Path, Path | None]] = []
+    seen_pairs: set[tuple[Path, Path | None]] = set()
+    for home_dir in resolved_codex_homes:
+        pair = (home_dir, None)
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            home_pairs.append(pair)
+        for sqlite_dir in resolved_sqlite_homes:
+            if sqlite_dir != home_dir:
+                sep_pair = (home_dir, sqlite_dir)
+                if sep_pair not in seen_pairs:
+                    seen_pairs.add(sep_pair)
+                    home_pairs.append(sep_pair)
+
+    for home_dir, sqlite_dir in home_pairs:
         env = {**os.environ, "CODEX_HOME": str(home_dir)}
+        if sqlite_dir is not None:
+            env["CODEX_SQLITE_HOME"] = str(sqlite_dir)
+        else:
+            env.pop("CODEX_SQLITE_HOME", None)
         for tid in clean_ids:
+            cmd = wrap_windows_batch_command(
+                [
+                    str(executable),
+                    "delete",
+                    "--force",
+                    "-c",
+                    "allow_symlinked_codex_home=true",
+                    tid,
+                ]
+            )
             with suppress(OSError, subprocess.SubprocessError):
                 subprocess.run(
-                    [str(executable), "delete", tid],
+                    cmd,
                     env=env,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
@@ -539,6 +578,13 @@ def discard_member_thread(workflow: Path, record: Path) -> bool:
                 env_sqlite_path = Path(env_sqlite).expanduser()
                 if env_sqlite_path not in recorded_sqlite_homes:
                     recorded_sqlite_homes.append(env_sqlite_path)
+            # Run native `codex delete --force <uuid>` BEFORE fallback rollout unlink so Codex
+            # locates the rollout & deletes its native SQLite metadata cleanly first.
+            _delete_native_codex_threads_cli(
+                recorded_homes,
+                recorded_sqlite_homes,
+                unreferenced_ids,
+            )
             for candidate_home in recorded_homes:
                 if not candidate_home.is_dir():
                     continue
@@ -556,11 +602,6 @@ def discard_member_thread(workflow: Path, record: Path) -> bool:
                 if unlinked_any:
                     _evict_rollout_dir_index_cache(candidate_home / "sessions")
                     _evict_rollout_dir_index_cache(candidate_home / "archived_sessions")
-            _delete_native_codex_threads_cli(
-                recorded_homes,
-                recorded_sqlite_homes,
-                unreferenced_ids,
-            )
     return removed_row or had_file
 
 

@@ -2122,13 +2122,24 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     writable=writable,
                     extra_disallowed=disallowed,
                 )
+            effective_env = apply_harness_profile_environment(
+                "claude",
+                profile_id=effective_profile,
+                extra_overrides={**context_env, **key_overrides},
+            )
+            use_bare = (
+                key_entry is not None
+                and bool(effective_env.get("ANTHROPIC_API_KEY", "").strip())
+                and not effective_env.get("ANTHROPIC_AUTH_TOKEN", "").strip()
+                and not skill_directories
+            )
             launch_cmd = [
                 str(executable),
                 "-p",
                 "--output-format",
                 "json",
                 "--no-session-persistence",
-                *(("--bare",) if key_entry is not None and not skill_directories else ()),
+                *(("--bare",) if use_bare else ()),
                 *(("--max-budget-usd", f"{max_cost_usd:.6f}") if max_cost_usd is not None else ()),
                 *permission_flags,
                 *isolated_harness_cli_flags("claude"),
@@ -2152,11 +2163,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 launch_cmd,
                 cwd=cwd,
                 stdin_text=prompt,
-                env=apply_harness_profile_environment(
-                    "claude",
-                    profile_id=effective_profile,
-                    extra_overrides={**context_env, **key_overrides},
-                ),
+                env=effective_env,
                 timeout_seconds=timeout_seconds,
             )
         effective_fallback = selected_model or model
@@ -2177,6 +2184,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 )
             return replace(parsed, timed_out=True)
         parsed = parse_claude_ephemeral_json(stdout, fallback_model=effective_fallback)
+        if parsed.budget_exceeded:
+            return parsed
         if code != 0 and not parsed.output:
             detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
             raise EphemeralSubagentError(

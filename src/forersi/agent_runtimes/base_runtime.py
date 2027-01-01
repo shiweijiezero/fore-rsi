@@ -350,6 +350,7 @@ class AgentRuntime(ABC):
         self.tool_mcp_host = tool_mcp_host
         self.allow_playwright_mcp: bool = False
         self.playwright_mcp_url: str | None = None
+        self._playwright_mcp_decided: bool = False
         self.tools = tuple(tools)
         self.tool_mcp = create_tool_mcp(self.tools)
         self.harness_directory = self.harness_dir(workflow_directory)
@@ -1044,6 +1045,8 @@ class AgentRuntime(ABC):
             )
             async with self.preempt_lock, self.message_lock:
                 purged = await self._purge_and_seal_unsettled_locked()
+                self._frozen_accessible_directories = None
+                self._playwright_mcp_decided = False
                 self.last_prompt_accepted = False
                 self.pending_missing_session_briefing_reason = None
                 self._pushed_dormant_signature = None
@@ -1081,6 +1084,8 @@ class AgentRuntime(ABC):
                 and self.current_pane_state not in STANDBY_ENTRY_PANE_STATES
             )
             async with self.preempt_lock, self.message_lock:
+                self._frozen_accessible_directories = None
+                self._playwright_mcp_decided = False
                 if (
                     self.headless_active
                     and self.has_live_headless_process()
@@ -2085,10 +2090,12 @@ class AgentRuntime(ABC):
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 
     def accessible_directories(self) -> tuple[Path, ...]:
-        """Return the session-immutable deduplicated directory tuple exposed via `--add-dir`.
+        """Return the deduplicated directory tuple exposed via `--add-dir`.
 
-        Freezes on first resolution so newly created mid-session subdirectories never alter
-        `--add-dir`, never trigger `config_restart_pending`, and never invalidate warm KV caches.
+        Freezes only once this member holds a live or saved conversation so active warm KV caches
+        never restart due to transient subdirectory churn under `<session>`, while pre-Turn-1
+        setups, `reset_conversation()`, and newly provisioned external roots (`private_eval`,
+        inner RSI sessions, external `#0` workspaces) remain accurately included.
         """
         if self._frozen_accessible_directories is not None:
             return self._frozen_accessible_directories
@@ -2104,14 +2111,44 @@ class AgentRuntime(ABC):
             for directory in (*base_roots, *self.skill_directories)
             if directory == resolved_workflow or directory.exists()
         ]
-        self._frozen_accessible_directories = prune_covered_directories(candidates)
-        return self._frozen_accessible_directories
+        computed = prune_covered_directories(candidates)
+        if (
+            self.has_saved_conversation()
+            or self.has_live_headless_process()
+            or self.has_live_pane_process()
+        ):
+            self._frozen_accessible_directories = computed
+        return computed
 
     def set_extra_directories(self, directories: Sequence[Path]) -> None:
-        """Record `extra_directories` before freeze; no-op once frozen to preserve warm KV caches."""
-        if self._frozen_accessible_directories is not None:
+        """Update `extra_directories`, preserving warm-conversation freeze for in-session churn.
+
+        When a conversation is already frozen, ignores subdirectories already covered by the
+        frozen roots (avoiding mid-session restarts and KV-cache invalidation), but unfreezes
+        and accepts newly added external roots outside the frozen roots (such as a newly created
+        `.private_eval/<session>`, inner RSI session directory, or external `#0` workspace) and
+        schedules a safe next-turn config refresh if a live process lacks that external root.
+        """
+        normalized = prune_covered_directories(directories)
+        self.extra_directories = normalized
+        frozen = self._frozen_accessible_directories
+        if frozen is None:
             return
-        self.extra_directories = prune_covered_directories(directories)
+        resolved_workflow = self.workflow_directory.resolve()
+        for candidate in normalized:
+            if not candidate.exists():
+                continue
+            if candidate == resolved_workflow or any(
+                candidate.is_relative_to(root) for root in frozen
+            ):
+                continue
+            # A genuinely new external root outside the frozen roots appeared on disk;
+            # unfreeze and schedule a safe next-turn restart when a live process already launched.
+            self._frozen_accessible_directories = None
+            launched = getattr(self, "launched_directories", ())
+            if launched and (self.has_live_headless_process() or self.has_live_pane_process()):
+                self.config_restart_pending = True
+            return
 
     def refresh_agent_config(self) -> None:
         """Sync on-disk role/instruction files when `self.agent_config` is updated mid-session."""
@@ -2179,20 +2216,47 @@ class AgentRuntime(ABC):
         if server is not None:
             server.start_background()
 
+    PLAYWRIGHT_FIRST_TURN_WAIT_SECONDS: ClassVar[float] = 2.0
+
     async def ensure_playwright_mcp_url(self) -> str | None:
-        """Attach an already-ready Playwright MCP endpoint for allowed roles without blocking startup."""
+        """Attach `@playwright/mcp` frozen per conversation lifecycle to preserve KV-cache stability.
+
+        - Disallowed roles and harnesses with native web fetch always receive `None`.
+        - Once a conversation is already decided or resumed (`has_saved_conversation()`), never
+          flips `None -> url` mid-conversation (preventing tool-list prefix invalidation).
+        - On a brand-new Turn 1 for allowed roles, waits briefly (bounded) for the background
+          warmup task so Playwright mounts cleanly without stalling startup.
+        """
         if self.has_native_web_fetch or not self.allow_playwright_mcp:
             self.playwright_mcp_url = None
+            self._playwright_mcp_decided = True
             return None
+        if self._playwright_mcp_decided:
+            return self.playwright_mcp_url
+        if self.has_saved_conversation():
+            self._playwright_mcp_decided = True
+            return self.playwright_mcp_url
         from forersi.agent_runtimes.tools.playwright_mcp import resolve_playwright_mcp_server
 
         server = resolve_playwright_mcp_server(self.tool_mcp_host)
         if server is None:
+            self._playwright_mcp_decided = True
             return self.playwright_mcp_url
         if server.url is not None:
             self.playwright_mcp_url = server.url
+            self._playwright_mcp_decided = True
             return self.playwright_mcp_url
         server.start_background()
+        bg_task = getattr(server, "_bg_start_task", None)
+        if bg_task is not None and not bg_task.done():
+            with suppress(TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(
+                    asyncio.shield(bg_task),
+                    timeout=self.PLAYWRIGHT_FIRST_TURN_WAIT_SECONDS,
+                )
+        if server.url is not None:
+            self.playwright_mcp_url = server.url
+        self._playwright_mcp_decided = True
         return self.playwright_mcp_url
 
     def tool_stdio_server(self) -> dict[str, object]:

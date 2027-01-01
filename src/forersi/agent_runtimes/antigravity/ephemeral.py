@@ -3,6 +3,7 @@
 
 """Headless `agy --print` ephemeral subagent execution and native conversation cleanup."""
 
+import asyncio
 import json
 import os
 import subprocess
@@ -48,7 +49,7 @@ from forersi.agent_runtimes.usage.pricing import (
 from forersi.agent_runtimes.usage.store import IncrementalFileLedger, TokenUsage
 from forersi.agent_runtimes.usage.transcript_heritage import is_synthetic_api_error_record
 from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV, is_isolated_session_cwd
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, wrap_windows_batch_command
 
 from .auth_gate import (
     invalidate_agy_headless_auth,
@@ -276,7 +277,7 @@ async def run_agy_ephemeral_subagent(
         finally:
             # Stage: Remove transient `agy` `.db`, `brain/`, summary rows, and isolated home links.
             session_ids.update(read_hook_conversation_id(cid_file))
-            delete_agy_conversations(session_ids)
+            await asyncio.to_thread(delete_agy_conversations, session_ids)
             if isolated_home is not None:
                 remove_isolated_agy_home(isolated_home)
 
@@ -315,7 +316,9 @@ def _run_native_agy_conversations_clean(
         clean_env["USERPROFILE"] = str(home_dir)
     with suppress(OSError, subprocess.SubprocessError):
         subprocess.run(
-            [str(executable), "conversations", "clean", "--yes", *session_ids],
+            wrap_windows_batch_command(
+                [str(executable), "conversations", "clean", "--yes", *session_ids]
+            ),
             env=clean_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,

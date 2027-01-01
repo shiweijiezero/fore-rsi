@@ -71,6 +71,7 @@ from forersi.agent_runtimes.antigravity.telemetry.webhook_events import (
 )
 from forersi.agent_runtimes.isolation import (
     agy_isolated_workflow_homes_root,
+    agy_member_workspace_path,
     stage_isolated_agy_home,
 )
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
@@ -186,7 +187,10 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.conversation_id: str | None = None
         self.transcript_published = False
         self.expected_launch_id: str | None = None
-        self.member_workspace = self.get_agent_file_path(".workspace")
+        self.member_workspace = agy_member_workspace_path(
+            self.workflow_directory,
+            self.get_agent_file_path("").name,
+        )
         self.settings_file = self.get_agent_file_path(".settings.json")
         self.status_file = self.get_agent_file_path(".status.json")
         self.id_file = self.get_agent_file_path(".id")
@@ -364,8 +368,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
         Host personal skills/plugins under `~/.agents` and `~/.gemini/config/{skills,plugins}` are
         blocked by `stage_isolated_agy_home()` in `launch_environment()`. When `skill_directories`
-        is empty, passes `--disable-slash-commands` (matching headless/ephemeral runs) and runs
-        from clean `member_workspace` whenever the target repo contains `.agents/skills/`.
+        is empty, passes `--disable-slash-commands` (matching headless/ephemeral runs).
         """
         has_mounted_skills = self.prepare_member_customizations(system_prompt=system_prompt)
         self.acknowledge_profile_reload()

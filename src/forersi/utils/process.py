@@ -10,7 +10,7 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Coroutine, Sequence
 from contextlib import suppress
 from typing import Any, Protocol
 
@@ -26,9 +26,19 @@ __all__ = [
     "shield_async_cleanup",
     "terminate_local_pid_tree_sync",
     "terminate_process_tree",
+    "wrap_windows_batch_command",
 ]
 
 BACKGROUND_PROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+def wrap_windows_batch_command(command: Sequence[str]) -> list[str]:
+    """Wrap `.cmd`/`.bat` entrypoints with `cmd.exe /d /c` on Windows for `subprocess.run` safety."""
+    argv = [str(part) for part in command]
+    if os.name == "nt" and argv and argv[0].lower().endswith((".cmd", ".bat")):
+        comspec = os.environ.get("COMSPEC", "cmd.exe")
+        return [comspec, "/d", "/c", *argv]
+    return argv
 
 
 class CloseableProcessJob(Protocol):
