@@ -477,9 +477,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             report_outcome=outcome_text,
         )
 
-    def is_greenfield_task(self) -> bool:
-        return False  # Removed at merge with Tier-1A
-
     async def finalize_run_outcome(self) -> Literal[WorkflowState.STOPPED] | None:
         """Settle terminal stop vs resumable pause vs natural completion on exit."""
         task_stop = self.task.recorded_stop

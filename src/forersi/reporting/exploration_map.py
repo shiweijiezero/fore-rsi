@@ -39,12 +39,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_reference_landmarks,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.knowledge.shared_docs import (
-    TARGET_PROFILE_FILENAME,
-    extract_target_profile_top_bottleneck,
-    resolve_session_brief_path,
-)
-from forersi.workflow_runtimes.knowledge.store import KnowledgeEntry, KnowledgeStore
+from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )

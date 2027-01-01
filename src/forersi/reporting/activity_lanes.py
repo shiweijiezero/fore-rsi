@@ -467,6 +467,7 @@ def _extract_lanes(
         if it.experimenter_name:
             ewg, eag = _split_ref(it.experimenter_name, "Experimenter")
             _ensure(ewg, eag, fb="measuring")
+            lease_key = (ewg, eag)
             dur = float(it.current_experiment_seconds())
             if t_meas is not None and dur > 0.0:
                 l0 = project(max(0.0, float(it.measured_at_seconds or 0.0) - dur))
@@ -475,9 +476,9 @@ def _extract_lanes(
             elif (
                 has_struct
                 and it.status == "experimenting"
-                and it.active_work_started_at_seconds is not None
+                and it.experiment_started_at_elapsed is not None
             ):
-                t_exp_start = project(float(it.active_work_started_at_seconds))
+                t_exp_start = project(float(it.experiment_started_at_elapsed))
                 if projected_inp_end > t_exp_start:
                     leases[lease_key].append(
                         ActivitySpan(

@@ -494,10 +494,6 @@ def item_from_row(
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
     if fields.get("status") == "selecting":
         fields["status"] = "exploring"
-    if fields.get("required_units") is None:
-        fields["required_units"] = 1
-    if fields.get("execution_mode") not in (None, "hot_reload", "warm_reuse", "cold_start"):
-        fields["execution_mode"] = None
     raw_topo = str(fields.get("topology_key") or "").strip()
     fields["topology_key"] = raw_topo or "default"
     raw_exp_dur = fields.get("expected_duration_seconds")

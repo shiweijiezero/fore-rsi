@@ -294,10 +294,10 @@ def build_agent_team_snapshot(
     p_queues: dict[str, list[str]] = {}
     links: list[tuple[str, str]] = []
     ctrl_pools, auth_wgs, raw_qids = [], [], []
-    resolved_slots = explorer_slots
+    resolved_slots: tuple[int, int | str] | None = None
 
     if isinstance(raw_states, Mapping):
-        if resolved_slots is None and len(raw_slots := _as_list(raw_states, "explorer_slots")) == 2:
+        if len(raw_slots := _as_list(raw_states, "explorer_slots")) == 2:
             active_slots, quota_slots = (
                 _strict_int(raw_slots[0]),
                 ("unlimited" if raw_slots[1] == "unlimited" else _strict_int(raw_slots[1])),

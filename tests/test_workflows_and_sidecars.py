@@ -981,7 +981,6 @@ async def test_reference_frontier_adoption_and_sidecar_knowledge_curation(
         assert any(
             ref.directory.resolve() == ro_ref_dir.resolve() for ref in next_wf.reference_sessions
         )
-        assert next_wf.is_greenfield_task() is False
         assert next_wf.knowledge_live_sidecar.is_enabled() is True
 
         live_sub = build_knowledge_live_sidecar_submission(next_wf, next_rev)

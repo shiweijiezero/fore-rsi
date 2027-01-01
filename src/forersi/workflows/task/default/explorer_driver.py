@@ -1370,7 +1370,6 @@ class ExplorerPoolDriver:
                     slot,
                     agent,
                     reason=isolation_reason,
-                    briefing=None,
                     planned=False,
                 )
             else:
@@ -1448,7 +1447,6 @@ class ExplorerPoolDriver:
                 slot,
                 agent,
                 reason=isolation_reason,
-                briefing=None,
                 planned=False,
             )
         else:

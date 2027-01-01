@@ -26,7 +26,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     is_unprobed_draft_retirement,
 )
-from forersi.workflow_runtimes.handoffs.prompt_filters import format_single_wake_reason
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     TARGET_PROFILE_FILENAME,
     probe_network_reachability,

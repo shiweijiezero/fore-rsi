@@ -722,6 +722,7 @@ class BaseAgent:
         reanchor_triggered: bool,
         intent_context_block: str,
         is_fresh_turn1: bool = False,
+        omit_compaction_note: bool = False,
     ) -> str:
         """Assemble `message` with ONE deduplicated handoff or compaction re-anchor block."""
         composed = message
@@ -1676,7 +1677,6 @@ class BaseAgent:
                     self.last_dispatched_compaction_reanchor = False
                     self.last_dispatched_handoff = previous_dispatched_handoff
                     self.last_dispatched_operator_intent_rev = previous_dispatched_intent_rev
-                    self._pending_system_prompt_delta = previous_system_prompt_delta
                     if reanchor_triggered and pending_handoff is None:
                         self.compaction_detected_since_last_step = True
                 if turn_permit_acquired:
@@ -2031,19 +2031,16 @@ class BaseAgent:
                     and self.role_name != "Checker"
                     and not self.base_workflow.storage_abandoned
                 ):
+                    from forersi.workflow_runtimes.handoffs.history import (
+                        persist_rotation_seat_heritage,
+                    )
+
                     with suppress(OSError, sqlite3.Error, ValueError):
                         await asyncio.to_thread(
                             persist_rotation_seat_heritage,
                             self,
                             extra_transcript_files=pre_abort_files,
                         )
-                    handoff_briefing: Turn1Briefing | None = None
-                    build_briefing = getattr(self, "build_coordinator_handoff_briefing", None)
-                    if rt.operator_chat_owned and callable(build_briefing):
-                        with suppress(OSError, sqlite3.Error, ValueError):
-                            built = build_briefing()
-                            if isinstance(built, Turn1Briefing):
-                                handoff_briefing = built
                     with suppress(OSError, sqlite3.Error, ValueError):
                         await asyncio.to_thread(
                             write_pending_turn1_briefing,
@@ -2053,7 +2050,6 @@ class BaseAgent:
                             reason=f"turn_timeout_abort:{step_label}",
                             role=self.role_name,
                             planned=False,
-                            briefing=handoff_briefing,
                         )
                 rt.failure = None
                 self.clear_prompt_observation_state()
@@ -3352,7 +3348,6 @@ class BaseAgent:
         self.last_dispatched_handoff = False
         self.delivered_operator_intent_rev = -1
         self.last_dispatched_operator_intent_rev = -1
-        self._pending_system_prompt_delta = None
 
     async def refresh_tools_if_needed(self) -> bool:
         """Reconnect the live CLI in place when MCP tools, runtime config, or account profile changed."""

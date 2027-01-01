@@ -23,7 +23,6 @@ from pydantic import (
     Field,
     FiniteFloat,
     JsonValue,
-    PositiveInt,
     ValidationInfo,
     WithJsonSchema,
     field_validator,

@@ -149,7 +149,7 @@ def _settled_chart_signature(items: Sequence[ExplorationItem]) -> _SettledChartS
         (
             it.exploration_id or "",
             it.status,
-            len(it.prior_stage_evaluations),
+            len(it.experiment_results),
             tuple((m.condition, m.metric, m.value, m.status) for m in it.measurements),
         )
         for it in items

@@ -732,7 +732,6 @@ class ExplorerAgent(BaseAgent):
                 parent_exploration_ids=parents,
                 code_workspace_path=code_workspace_path,
                 experiment_spec=spec_md,
-                required_units=max(1, int(required_units)),
                 expected_duration_seconds=(
                     int(expected_duration_seconds)
                     if (
@@ -829,7 +828,6 @@ class ExplorerAgent(BaseAgent):
                     parent_exploration_ids=parents,
                     provisioned_from_parent_id=chosen_parent,
                     experiment_spec=sub.experiment_spec,
-                    required_units=sub.required_units,
                     expected_duration_seconds=sub.expected_duration_seconds,
                     target_metrics=sub.target_metrics,
                     external_refs=sub.external_refs,

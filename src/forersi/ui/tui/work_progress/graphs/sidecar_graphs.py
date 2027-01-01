@@ -56,7 +56,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     format_seconds,
 )
-from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, read_task_stop
+from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
 from forersi.workflow_runtimes.handoffs.roster import (
     read_saved_role_quota_caps,
     reconcile_checkpoint_seat_rosters,

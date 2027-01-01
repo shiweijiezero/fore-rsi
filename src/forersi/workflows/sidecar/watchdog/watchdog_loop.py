@@ -90,11 +90,7 @@ def _classify_watchdog_action(decision: WatchdogDecision) -> WatchdogActionKind:
         return "urgent_message"
     if decision.messages:
         return "message"
-    if (
-        decision.role_quotas
-        or decision.max_concurrent_direction_selections is not None
-        or (decision.upstream_graduation_note or "").strip()
-    ):
+    if decision.role_quotas or (decision.upstream_graduation_note or "").strip():
         return "policy_update"
     return "observe"
 

@@ -40,7 +40,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     format_minute_duration,
     format_seconds,
-    summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import build_comparison_catalog
 from forersi.workflow_runtimes.exploration_pool.task import TaskBudgets
