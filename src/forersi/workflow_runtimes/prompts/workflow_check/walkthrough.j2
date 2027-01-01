@@ -18,7 +18,10 @@ Start by stating what healthy execution requires, then read the complete real Py
 - `{{ runtime_root }}` (follow cross-layer calls into `base_agent.py`, `exploration_pool/`, `handoffs/`, `knowledge/`, `monitoring/`)
 
 ### Python Modules
-{% if python_files %}
+{% if staged_python_files or python_files %}
+{% for staged in staged_python_files %}
+- `{{ staged.path }}` (read-only sandbox copy of `{{ staged.original }}`)
+{% endfor %}
 {% for file_path in python_files %}
 - `{{ file_path }}`
 {% endfor %}

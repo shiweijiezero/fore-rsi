@@ -400,7 +400,7 @@ def read_private_eval_hidden_detail_paths(
         raw_lines = results_path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return ()
-    for line in raw_lines:
+    for line in reversed(raw_lines):
         stripped = line.strip()
         if not stripped:
             continue
@@ -418,9 +418,14 @@ def read_private_eval_hidden_detail_paths(
         for entry in raw_paths:
             if not isinstance(entry, str) or not (cleaned := entry.strip()):
                 continue
-            cand = Path(cleaned).expanduser()
-            resolved = cand.resolve() if cand.is_absolute() else (resolved_private / cand).resolve()
-            if not resolved.is_relative_to(resolved_private):
+            try:
+                cand = Path(cleaned).expanduser()
+                resolved = (
+                    cand.resolve() if cand.is_absolute() else (resolved_private / cand).resolve()
+                )
+                if not resolved.is_relative_to(resolved_private):
+                    continue
+            except (OSError, RuntimeError, ValueError):
                 continue
             resolved_str = str(resolved)
             if resolved_str not in seen:

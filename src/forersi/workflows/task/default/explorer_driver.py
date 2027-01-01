@@ -1105,10 +1105,7 @@ class ExplorerPoolDriver:
                 active_item=active,
                 active_workspace_path=str(ws) if ws else None,
                 artifacts_directory=(active_item_dir / "artifacts") if active_item_dir else None,
-<<<<<<< HEAD
-=======
                 experiment_results=active.experiment_results if active else [],
->>>>>>> 6a16c11c6 ([Fix] [Runtime, Workflows, Check] Fix hidden_detail_paths lookup, native Git tree integrity, metric dedup, single-file check, and skills hygiene)
             )
         elif slot.state == ExplorerStep.WORK and active and slot.active_item_id:
             assert active_item_dir is not None

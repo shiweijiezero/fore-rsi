@@ -976,51 +976,151 @@ def list_non_ignored_workspace_files(
 
 
 def compute_workspace_fingerprint(checkout: Path) -> str | None:
-    """Return the native Git tree OID (`git-tree:<oid>`) over tracked and staged files in `checkout`.
+    """Return the native Git tree OID (`git-tree:<oid>`) for `checkout` without mutating it.
 
-    Computes `git write-tree` in a private temporary `GIT_INDEX_FILE` copied from the checkout's
-    index (falling back to `HEAD` or an empty tree) after `git add -u`. Untracked runtime outputs,
-    logs, and caches are ignored by construction, and materialized snapshot checkouts preserve
-    exact tree-OID parity without needing `HEAD` commit alignment.
+    For Git checkouts, copies the live index into a temporary `GIT_INDEX_FILE` with an isolated
+    `GIT_OBJECT_DIRECTORY` (and read-only `GIT_ALTERNATE_OBJECT_DIRECTORIES`), stages tracked
+    updates (`git add -u`) plus non-ignored untracked files (`git ls-files --others --exclude-standard -z`
+    filtered by `is_ignored_fingerprint_rel_path`), and runs `git write-tree` — zero source repo
+    mutation, zero dangling objects, and exact parity with `commit_workspace_snapshot_ref`.
+    For plain non-Git directories, runs the same native `git write-tree` against a temporary bare
+    `GIT_DIR` with `GIT_WORK_TREE=checkout`, never touching the source directory.
     """
     if checkout.is_symlink() or not checkout.is_dir():
         return None
     resolved = checkout.resolve()
-    if not (resolved / ".git").exists():
-        return None
     base_env = clean_git_subprocess_env()
     try:
-        index_proc = run_git(resolved, ["rev-parse", "--git-path", "index"], env=base_env, timeout=15)
-        raw_index = index_proc.stdout.strip() if index_proc.returncode == 0 else ""
-        source_index = (
-            (Path(raw_index) if Path(raw_index).is_absolute() else (resolved / raw_index)).resolve()
-            if raw_index
-            else None
-        )
-        with tempfile.TemporaryDirectory(prefix="forersi-git-tree-") as temp_dir:
-            temp_index = Path(temp_dir) / "index"
-            index_env = {**base_env, "GIT_INDEX_FILE": str(temp_index)}
-            if source_index is not None and source_index.is_file():
-                shutil.copy2(source_index, temp_index)
+        if (resolved / ".git").exists():
+            return _compute_git_tree_oid(resolved, base_env=base_env)
+        return _compute_non_git_tree_oid(resolved, base_env=base_env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _compute_git_tree_oid(resolved: Path, *, base_env: Mapping[str, str]) -> str | None:
+    """Compute `git-tree:<oid>` over tracked, staged, and non-ignored untracked files read-only."""
+    common_dir = resolve_git_common_dir(resolved)
+    index_proc = run_git(resolved, ["rev-parse", "--git-path", "index"], env=base_env, timeout=15)
+    raw_index = index_proc.stdout.strip() if index_proc.returncode == 0 else ""
+    source_index = (
+        (Path(raw_index) if Path(raw_index).is_absolute() else (resolved / raw_index)).resolve()
+        if raw_index
+        else None
+    )
+    untracked_proc = run_git(
+        resolved,
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+        env=base_env,
+        timeout=30,
+        check=True,
+        binary=True,
+    )
+    untracked_paths: list[str] = []
+    for raw_entry in untracked_proc.stdout.split(b"\x00"):
+        if not raw_entry:
+            continue
+        decoded = raw_entry.decode("utf-8", errors="surrogateescape")
+        if decoded.endswith("/"):
+            continue
+        rel_posix = Path(decoded).as_posix()
+        if is_ignored_fingerprint_rel_path(rel_posix, untracked=True):
+            continue
+        entry = safe_checkout_entry(resolved, rel_posix)
+        if entry is not None and (entry.is_file() or entry.is_symlink()):
+            untracked_paths.append(rel_posix)
+
+    with tempfile.TemporaryDirectory(prefix="forersi-git-tree-") as temp_dir:
+        temp_root = Path(temp_dir)
+        temp_index = temp_root / "index"
+        temp_objects = temp_root / "objects"
+        temp_objects.mkdir(mode=0o700, exist_ok=True)
+        index_env = {
+            **base_env,
+            "GIT_INDEX_FILE": str(temp_index),
+            "GIT_OBJECT_DIRECTORY": str(temp_objects),
+        }
+        if common_dir is not None:
+            index_env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str((common_dir / "objects").resolve())
+        if source_index is not None and source_index.is_file():
+            shutil.copy2(source_index, temp_index)
+        else:
+            head_rev = resolve_git_head(resolved)
+            if head_rev is not None:
+                run_git(resolved, ["read-tree", head_rev], env=index_env, timeout=30, check=True)
             else:
-                head_rev = resolve_git_head(resolved)
-                if head_rev is not None:
-                    run_git(resolved, ["read-tree", head_rev], env=index_env, timeout=30, check=True)
-                else:
-                    run_git(resolved, ["read-tree", "--empty"], env=index_env, timeout=15, check=True)
+                run_git(resolved, ["read-tree", "--empty"], env=index_env, timeout=15, check=True)
+        run_git(
+            resolved,
+            ["add", "-u"],
+            git_flags=("-c", "core.autocrlf=false"),
+            env=index_env,
+            timeout=60,
+            check=True,
+        )
+        if untracked_paths:
+            encoded_paths = b"\x00".join(
+                rel_path.encode("utf-8", errors="surrogateescape") for rel_path in untracked_paths
+            )
             run_git(
                 resolved,
-                ["add", "-u"],
-                git_flags=("-c", "core.autocrlf=false"),
+                ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                git_flags=("-c", "core.autocrlf=false", "--literal-pathspecs"),
+                input_bytes=encoded_paths,
                 env=index_env,
                 timeout=60,
                 check=True,
+                binary=True,
             )
-            tree_proc = run_git(resolved, ["write-tree"], env=index_env, timeout=30, check=True)
-            tree_oid = tree_proc.stdout.strip()
-            return f"git-tree:{tree_oid}" if tree_oid else None
-    except (OSError, subprocess.SubprocessError):
-        return None
+        tree_proc = run_git(resolved, ["write-tree"], env=index_env, timeout=30, check=True)
+        tree_oid = tree_proc.stdout.strip()
+        return f"git-tree:{tree_oid}" if tree_oid else None
+
+
+def _compute_non_git_tree_oid(resolved: Path, *, base_env: Mapping[str, str]) -> str | None:
+    """Compute `git-tree:<oid>` for a plain non-Git directory using a temporary bare Git repo."""
+    rel_paths = list_non_ignored_workspace_files(
+        resolved,
+        skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
+        ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+        use_git_ls_files=False,
+        skip_egg_info=True,
+    )
+    with tempfile.TemporaryDirectory(prefix="forersi-git-tree-") as temp_dir:
+        temp_root = Path(temp_dir)
+        bare_git_dir = temp_root / "repo.git"
+        run_git(
+            None,
+            ["init", "--bare", "--quiet", str(bare_git_dir)],
+            env=base_env,
+            timeout=15,
+            check=True,
+        )
+        tree_env = {
+            **base_env,
+            "GIT_DIR": str(bare_git_dir),
+            "GIT_WORK_TREE": str(resolved),
+            "GIT_INDEX_FILE": str(temp_root / "index"),
+        }
+        if rel_paths:
+            encoded_paths = b"\x00".join(
+                rel_path.encode("utf-8", errors="surrogateescape") for rel_path in rel_paths
+            )
+            run_git(
+                resolved,
+                ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                git_flags=("-c", "core.autocrlf=false", "--literal-pathspecs"),
+                input_bytes=encoded_paths,
+                env=tree_env,
+                timeout=60,
+                check=True,
+                binary=True,
+            )
+        else:
+            run_git(resolved, ["read-tree", "--empty"], env=tree_env, timeout=15, check=True)
+        tree_proc = run_git(resolved, ["write-tree"], env=tree_env, timeout=30, check=True)
+        tree_oid = tree_proc.stdout.strip()
+        return f"git-tree:{tree_oid}" if tree_oid else None
 
 
 def is_ignored_fingerprint_rel_path(rel_str: str, *, untracked: bool = True) -> bool:

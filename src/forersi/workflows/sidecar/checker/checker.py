@@ -60,7 +60,6 @@ from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.change_summary import (
-    has_non_ignored_untracked_files,
     is_git_workspace_zero_diff,
     resolve_clean_parent_git_commit,
     summarize_artifacts_inventory,
@@ -1094,9 +1093,6 @@ def is_verified_zero_code_diff_candidate(
         skip_egg_info=True,
     ):
         return True
-
-    if has_non_ignored_untracked_files(ws_path) is True:
-        return False
 
     cand_fp = compute_workspace_fingerprint(ws_path)
     if not anchor_ids:

@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import dataclasses
+import re
+import shutil
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -114,29 +117,60 @@ async def run_workflow_cognitive_check(
     extra_directories = tuple(
         dict.fromkeys((*source_roots, *resolved_references, *private_eval_dirs, *task_dirs))
     )
-    prompt = build_source_walkthrough_prompt(
-        bundle, task_file=task_file, reference_directories=resolved_references
-    )
     started_at = time.monotonic()
 
     with tempfile.TemporaryDirectory(prefix="frsi-check-") as workdir:
+        workdir_path = Path(workdir).resolve()
+        staged_source_files: dict[Path, Path] = {}
+        staged_readonly_paths: list[Path] = []
         try:
-            ephemeral_result = await runtime_cls.run_ephemeral_subagent_with_failover(
-                binary,
-                prompt=prompt,
-                cwd=Path(workdir).resolve(),
-                model=model,
-                effort=(
-                    effective_config.workflow.entry_effort
-                    or default_effort_for_harness_model(harness, model)
-                ),
-                timeout_seconds=timeout_seconds,
-                extra_directories=extra_directories,
-                read_only=True,
-                max_cost_usd=effective_config.budget,
+            if bundle.source_files:
+                staged_dir = workdir_path / "workflow_sources"
+                used_names: set[str] = set()
+                for idx, raw_file in enumerate(bundle.source_files, start=1):
+                    resolved_file = raw_file.expanduser().resolve()
+                    if not resolved_file.is_file() or any(
+                        resolved_file.is_relative_to(root) for root in extra_directories
+                    ):
+                        continue
+                    staged_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    staged_name = resolved_file.name
+                    if staged_name in used_names:
+                        staged_name = f"{idx:02d}_{staged_name}"
+                    used_names.add(staged_name)
+                    staged_path = (staged_dir / staged_name).resolve()
+                    shutil.copy2(resolved_file, staged_path)
+                    with suppress(OSError):
+                        staged_path.chmod(0o444)
+                        staged_readonly_paths.append(staged_path)
+                    staged_source_files[resolved_file] = staged_path
+            prompt = build_source_walkthrough_prompt(
+                bundle,
+                task_file=task_file,
+                reference_directories=resolved_references,
+                staged_source_files=staged_source_files,
             )
-        except ToolError as error:
-            raise RuntimeError(str(error)) from error
+            try:
+                ephemeral_result = await runtime_cls.run_ephemeral_subagent_with_failover(
+                    binary,
+                    prompt=prompt,
+                    cwd=workdir_path,
+                    model=model,
+                    effort=(
+                        effective_config.workflow.entry_effort
+                        or default_effort_for_harness_model(harness, model)
+                    ),
+                    timeout_seconds=timeout_seconds,
+                    extra_directories=extra_directories,
+                    read_only=True,
+                    max_cost_usd=effective_config.budget,
+                )
+            except ToolError as error:
+                raise RuntimeError(str(error)) from error
+        finally:
+            for staged_path in staged_readonly_paths:
+                with suppress(OSError):
+                    staged_path.chmod(0o600)
 
     resolved_harness = ephemeral_result.harness or harness
     resolved_model = ephemeral_result.model or model
@@ -247,17 +281,30 @@ def build_source_walkthrough_prompt(
     *,
     task_file: Path | None = None,
     reference_directories: Sequence[Path] = (),
+    staged_source_files: Mapping[Path, Path] | None = None,
 ) -> str:
     """Build a read-only walkthrough prompt pointing directly to real `.py` and `.j2` files."""
     runtime_root = Path(__file__).resolve().parents[1]
+    staged_map = {
+        orig.expanduser().resolve(): staged.expanduser().resolve()
+        for orig, staged in (staged_source_files or {}).items()
+    }
+    staged_python_files: list[dict[str, str]] = []
+    direct_source_files: list[Path] = []
+    for file_path in bundle.source_files:
+        resolved_file = file_path.expanduser().resolve()
+        if not resolved_file.is_file():
+            continue
+        if (staged_copy := staged_map.get(resolved_file)) is not None:
+            staged_python_files.append(
+                {"path": str(staged_copy), "original": str(resolved_file)}
+            )
+        else:
+            direct_source_files.append(resolved_file)
     python_files = list(
         dict.fromkeys(
             (
-                *(
-                    file_path.resolve()
-                    for file_path in bundle.source_files
-                    if file_path.is_file()
-                ),
+                *direct_source_files,
                 *(
                     file_path.resolve()
                     for source_dir in bundle.source_dirs
@@ -303,6 +350,7 @@ def build_source_walkthrough_prompt(
             "workflow_spec": bundle.workflow_spec,
             "source_dirs": [str(directory) for directory in bundle.source_dirs],
             "runtime_root": str(runtime_root),
+            "staged_python_files": staged_python_files,
             "python_files": [str(file_path) for file_path in python_files],
             "template_files": [str(file_path) for file_path in template_files],
             "task_file": resolved_task,

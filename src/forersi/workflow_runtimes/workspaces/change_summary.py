@@ -21,7 +21,6 @@ _MAX_ARTIFACT_INVENTORY_ENTRIES = 24
 _MAX_LINE_COUNT_BYTES = 2 * 1024 * 1024
 
 __all__ = [
-    "has_non_ignored_untracked_files",
     "is_git_workspace_zero_diff",
     "resolve_clean_parent_git_commit",
     "summarize_artifacts_inventory",
@@ -68,33 +67,6 @@ def resolve_clean_parent_git_commit(
     return None
 
 
-def has_non_ignored_untracked_files(workspace_path: Path) -> bool | None:
-    """Return `True` if `workspace_path` has any non-ignored untracked file, `None` if Git fails."""
-    if not workspace_path.is_dir() or not (workspace_path / ".git").exists():
-        return None
-    try:
-        status_proc = run_git(
-            workspace_path,
-            ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-            timeout=10.0,
-            binary=True,
-        )
-        if status_proc.returncode != 0:
-            return None
-    except (OSError, subprocess.SubprocessError):
-        return None
-    for entry in status_proc.stdout.split(b"\x00"):
-        if len(entry) < 4:
-            continue
-        xy = entry[:2].decode("ascii", errors="replace")
-        if xy != "??":
-            continue
-        rel_posix = Path(entry[3:].decode("utf-8", errors="surrogateescape")).as_posix()
-        if not is_ignored_fingerprint_rel_path(rel_posix, untracked=True):
-            return True
-    return False
-
-
 def is_git_workspace_zero_diff(
     workspace_path: Path,
     *,
@@ -118,10 +90,27 @@ def is_git_workspace_zero_diff(
             return False
         if diff_proc.returncode != 0:
             return None
+        status_proc = run_git(
+            workspace_path,
+            ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            timeout=10.0,
+            binary=True,
+        )
+        if status_proc.returncode != 0:
+            return None
     except (OSError, subprocess.SubprocessError):
         return None
-    untracked = has_non_ignored_untracked_files(workspace_path)
-    return None if untracked is None else (not untracked)
+
+    for entry in status_proc.stdout.split(b"\x00"):
+        if len(entry) < 4:
+            continue
+        xy = entry[:2].decode("ascii", errors="replace")
+        if xy != "??":
+            continue
+        rel_posix = Path(entry[3:].decode("utf-8", errors="surrogateescape")).as_posix()
+        if not is_ignored_fingerprint_rel_path(rel_posix, untracked=True):
+            return False
+    return True
 
 
 def _count_text_lines(path: Path) -> tuple[int, bool]:
