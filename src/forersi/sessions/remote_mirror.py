@@ -747,8 +747,12 @@ class RemoteSessionMirror:
                     if stop_summary is not None:
                         clear_cmd["cause"], clear_cmd["revision_number"] = stop_summary
 
-                    def _commit_clear_stop(key: str = stop_key) -> None:
-                        self.synced_task_files.pop(key, None)
+                    def _commit_clear_stop(
+                        key: str = stop_key,
+                        expected_summary: tuple[str, int] | None = stop_summary,
+                    ) -> None:
+                        if self.synced_task_files.get(key) == expected_summary:
+                            self.synced_task_files.pop(key, None)
 
                     commands.append((clear_cmd, _commit_clear_stop))
 
@@ -1992,6 +1996,8 @@ def _read_local_workflow_preferences(
                 else None
             )
     return (harness, entry_model)
+
+
 def _operator_intent_scope_for_rel(relative_string: str) -> str | None:
     """Return workflow scope for a mirrored `operator_intent.md` key, or `None` for other files."""
     if relative_string == "operator_intent.md":
