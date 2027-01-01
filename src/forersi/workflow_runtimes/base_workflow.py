@@ -632,62 +632,66 @@ class BaseWorkflow(ABC):
         return Path.cwd().resolve()
 
     def _initialize_session_skills(self) -> None:
-        """Resolve `cls.skills` + `config.skills` into `<session>/runtime/skills/`, preserving frozen snapshots on resume."""
+        """Resolve `cls.skills` + `config.skills` and materialize `<session>/runtime/skills/`.
+
+        On resume (when frozen snapshots already exist under `<session>/runtime/skills/`), reuses
+        the frozen snapshots in place without overwriting them from host files and only additively
+        snapshots newly requested items.
+        """
         existing_snapshots = load_snapshotted_session_skills(self.session_directory)
         has_existing = bool(existing_snapshots)
-        existing_keys = {
-            *(item.slug.lower() for item in existing_snapshots),
-            *(item.name.lower() for item in existing_snapshots),
+        existing_names = {
+            *(snap.slug.lower() for snap in existing_snapshots),
+            *(snap.name.lower() for snap in existing_snapshots),
         }
         existing_sources = {
-            str(Path(item.source_directory).expanduser().resolve())
-            for item in existing_snapshots
-            if item.source_directory
+            str(Path(snap.source_directory).expanduser().resolve())
+            for snap in existing_snapshots
+            if snap.source_directory
         }
+
+        def _is_already_snapshotted(item: ResolvedSkill) -> bool:
+            return (
+                item.slug.lower() in existing_names
+                or item.name.lower() in existing_names
+                or str(item.source_directory.resolve()) in existing_sources
+            )
 
         resolved_list: list[ResolvedSkill] = []
         if self.skills:
             try:
-                resolved_list.extend(
-                    resolve_skill_specs(
-                        self.skills, working_directory=self._workflow_skill_base_dir()
-                    )
+                declared_resolved = resolve_skill_specs(
+                    self.skills,
+                    working_directory=self._workflow_skill_base_dir(),
                 )
             except ValueError:
                 if not has_existing:
                     raise
+                declared_resolved = ()
+            for item in declared_resolved:
+                if not has_existing or not _is_already_snapshotted(item):
+                    resolved_list.append(item)
         if self.config.skills:
             try:
-                resolved_list.extend(
-                    resolve_skill_specs(self.config.skills, working_directory=Path.cwd().resolve())
+                cli_resolved = resolve_skill_specs(
+                    self.config.skills,
+                    working_directory=self.working_directory,
                 )
             except ValueError:
                 if not has_existing:
                     raise
-
-        if has_existing:
-            new_skills = [
-                item
-                for item in resolved_list
-                if item.slug.lower() not in existing_keys
-                and item.name.lower() not in existing_keys
-                and str(item.source_directory.resolve()) not in existing_sources
-            ]
-            if new_skills:
-                self.session_skills = snapshot_session_skills(
-                    self.session_directory,
-                    new_skills,
-                    additive=True,
-                    overwrite_existing=False,
-                )
-            else:
-                self.session_skills = existing_snapshots
-        elif resolved_list:
+                cli_resolved = ()
+            for item in cli_resolved:
+                if not has_existing or not _is_already_snapshotted(item):
+                    resolved_list.append(item)
+        if resolved_list:
             self.session_skills = snapshot_session_skills(
                 self.session_directory,
                 resolved_list,
                 additive=False,
             )
+        elif has_existing:
+            self.session_skills = existing_snapshots
         else:
             self.session_skills = ()
         self._sync_scheduler_available_skills()
@@ -698,11 +702,11 @@ class BaseWorkflow(ABC):
         *,
         working_directory: Path | None = None,
     ) -> tuple[SnapshottedSkill, ...]:
-        """Additively snapshot `extra_specs` into `<session>/runtime/skills/` (used by hot-switch overlays)."""
+        """Additively snapshot `extra_specs` into `<session>/runtime/skills/` and sync live members."""
         if extra_specs:
             resolved_extra = resolve_skill_specs(
                 extra_specs,
-                working_directory=working_directory or self._workflow_skill_base_dir(),
+                working_directory=working_directory or self.working_directory,
             )
             self.session_skills = snapshot_session_skills(
                 self.session_directory,
@@ -710,7 +714,39 @@ class BaseWorkflow(ABC):
                 additive=True,
             )
             self._sync_scheduler_available_skills()
+            self._sync_live_member_skills()
+            if not self.storage_abandoned:
+                from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+                WorkflowRunner.update_session_record_fields(
+                    self.session_directory,
+                    {"skills": [skill.slug for skill in self.session_skills]},
+                )
         return self.session_skills
+
+    def _sync_live_member_skills(self) -> None:
+        """Update live non-terminal members' `skill_directories` and prompt/config state after refresh."""
+        seen: set[int] = set()
+        members: list[BaseAgent] = []
+        if hasattr(self, "workgroups"):
+            for workgroup in tuple(self.workgroups.values()):
+                for member in tuple(workgroup.agents.values()):
+                    if id(member) not in seen:
+                        seen.add(id(member))
+                        members.append(member)
+        for member in (
+            *tuple(self.agent_scheduler.active_agents),
+            *tuple(self.agent_scheduler.dormant_agents),
+        ):
+            if id(member) not in seen:
+                seen.add(id(member))
+                members.append(member)
+        for member in members:
+            if member.state.is_terminal or member.agent_runtime.closed:
+                continue
+            if member.sync_mounted_skills() and self.prompts_dirs:
+                with suppress(FileNotFoundError, LookupError, OSError):
+                    member.refresh_system_prompt()
 
     def _sync_scheduler_available_skills(self) -> None:
         """Publish active session skill slugs and names to `self.agent_scheduler` for allocation checks."""
@@ -3478,6 +3514,7 @@ class BaseWorkflow(ABC):
         name: str | None = None,
         node_id: str | None = None,
         references: Sequence[str | Path] = (),
+        skills: Sequence[str | Path] | None = None,
         harness: str | None = None,
         model: str | None = None,
         effort: ReasoningEffort | None = None,
@@ -3539,10 +3576,22 @@ class BaseWorkflow(ABC):
             task_path = materialize_subworkflow_task(task, subworkflow_directory=sub_dir)
             current_task_digest = hashlib.sha256(task_path.read_bytes()).hexdigest()
 
+        if skills is not None:
+            child_skills = tuple(str(spec).strip() for spec in skills if str(spec).strip())
+        elif self.session_skills:
+            child_skills = tuple(
+                str(skill.directory.resolve())
+                for skill in self.session_skills
+                if skill.skill_file.is_file()
+            )
+        else:
+            child_skills = ()
+
         child_config = WorkflowConfig(
             workflow_name=workflow_spec,
             task=task_path,
             references=tuple(str(ref) for ref in references if str(ref).strip()),
+            skills=child_skills,
             harness=harness or self.default_agent_config.harness,
             entry_model=model if model is not None else self.config.entry_model,
             entry_effort=effort if effort is not None else self.config.entry_effort,

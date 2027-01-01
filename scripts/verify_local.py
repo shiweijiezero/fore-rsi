@@ -4,7 +4,7 @@
 
 """Single-command local/remote verification and repo-hygiene script for ForeRSI.
 
-Used by `.agents/skills/forersi-maintain/SKILL.md` and local maintenance worktrees.
+Used by `.agents/skills/forersi-maintain/SKILL.md` and pre-commit/CI checks.
 
 Usage:
     uv run --no-sync python scripts/verify_local.py                      # auto-offload to configured remote server or serialized local verify
@@ -13,7 +13,8 @@ Usage:
     uv run --no-sync python scripts/verify_local.py --full-terminal      # force 3-OS terminal clippy and cargo test even when terminal/ is unchanged
     uv run --no-sync python scripts/verify_local.py --skip-wheel-e2e     # pre-commit only (fast check)
     uv run --no-sync python scripts/verify_local.py --hygiene-only       # pre-commit repo hygiene hook
-    uv run --no-sync python scripts/verify_local.py --pulse              # <2s base->current diff stat, touched line counts, and working register
+    uv run --no-sync python scripts/verify_local.py --pulse              # <2s merge-base diff stat, base->current line counts, and active register
+    uv run --no-sync python scripts/verify_local.py --pulse --export-handoff tmp/handoff.md
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import importlib.util
 import json
 import os
 import posixpath
+import py_compile
 import re
 import shlex
 import shutil
@@ -166,13 +168,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--pulse",
         action="store_true",
-        help="Run a <2s zero-token pulse dump: base->current git diff stat, touched file line counts, and active working register.",
+        help="Print a <2s zero-token pulse summary: merge-base diff stat, base->current line deltas for touched files, and the active working register.",
     )
     parser.add_argument(
         "--register-file",
         type=Path,
         default=None,
-        help="Explicit working register Markdown path for --pulse (defaults to <git-dir>/forersi_register.md or runtime/working_register.md).",
+        help="Explicit working register Markdown path for --pulse (auto-detects $(git rev-parse --git-dir)/forersi_register.md or runtime/working_register.md).",
+    )
+    parser.add_argument(
+        "--export-handoff",
+        type=Path,
+        default=None,
+        help="Write the --pulse summary Markdown to this path.",
     )
     parsed = parser.parse_args(raw_arguments)
     resolved_root = parsed.root.expanduser().resolve()
@@ -341,16 +349,48 @@ def run_full_local_verification(
 
 
 def _ensure_forersi_importable(preferred_root: Path | None = None) -> None:
-    """Add `<root>/src` to `sys.path` only when `forersi` is not already resolvable (preserving wheel E2E)."""
-    if importlib.util.find_spec("forersi") is not None:
-        return
+    """Place `<preferred_root>/src` (or `REPO_ROOT/src`) at `sys.path[0]` so worktree edits win over stale editable installs."""
     for candidate_root in (preferred_root, REPO_ROOT):
         if candidate_root is None:
             continue
-        candidate_src = candidate_root / "src"
-        if candidate_src.is_dir() and str(candidate_src) not in sys.path:
-            sys.path.insert(0, str(candidate_src))
+        candidate_src = (candidate_root.expanduser().resolve() / "src").resolve()
+        if not candidate_src.is_dir():
+            continue
+        src_str = str(candidate_src)
+        if sys.path and sys.path[0] == src_str:
             return
+        with suppress(ValueError):
+            sys.path.remove(src_str)
+        sys.path.insert(0, src_str)
+        return
+
+
+def _resolve_default_register_file(resolved_root: Path) -> Path | None:
+    """Auto-detect `<git-dir>/forersi_register.md` (worktree-safe) or `runtime/working_register.md`."""
+    if shutil.which("git") is not None and (resolved_root / ".git").exists():
+        proc = subprocess.run(
+            ["git", "rev-parse", "--git-dir"],
+            cwd=str(resolved_root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            creationflags=subprocess_background_flags(),
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            raw_git_dir = Path(proc.stdout.strip().splitlines()[0])
+            git_dir = (
+                raw_git_dir.resolve()
+                if raw_git_dir.is_absolute()
+                else (resolved_root / raw_git_dir).resolve()
+            )
+            git_register = git_dir / "forersi_register.md"
+            if git_register.is_file():
+                return git_register
+    fallback_register = resolved_root / "runtime" / "working_register.md"
+    if fallback_register.is_file():
+        return fallback_register.resolve()
+    return None
 
 
 def run_fast_pulse_check(
@@ -360,7 +400,7 @@ def run_fast_pulse_check(
     export_handoff_path: Path | None = None,
     emit_pulse_stdout: bool = True,
 ) -> int:
-    """Print `<2s` zero-token host context watermark, register, `base -> current` footprint, and standards."""
+    """Print `<2s` zero-token pulse summary: merge-base diff stat, `base -> current` line deltas, and active register."""
     _ensure_forersi_importable(resolved_root)
 
     from forersi.workflow_runtimes.monitoring.session_snapshot import (
@@ -403,16 +443,26 @@ def run_fast_pulse_check(
         diff_target=diff_target,
         changed_rel_paths=changed_rel_paths,
     )
+    effective_register = (
+        register_file.expanduser().resolve()
+        if register_file is not None
+        else _resolve_default_register_file(resolved_root)
+    )
     lines = [
         "# ForeRSI Fast Pulse",
         f"Base ref: {diff_target} | Changed files: {len(changed_rel_paths)}",
+        (
+            f"Working register: {effective_register}"
+            if effective_register is not None and effective_register.is_file()
+            else "Working register: none"
+        ),
     ]
     if diff_stat:
         lines.append(diff_stat)
     for rel, base_n, cur_n, tag in deltas[:24]:
         lines.append(f"  {rel}: {base_n} -> {cur_n} ({cur_n - base_n:+d}, {tag})")
-    if register_file is not None and register_file.is_file():
-        lines.extend(["", register_file.read_text(encoding="utf-8", errors="replace").strip()])
+    if effective_register is not None and effective_register.is_file():
+        lines.extend(["", effective_register.read_text(encoding="utf-8", errors="replace").strip()])
     summary_text = "\n".join(lines).rstrip() + "\n"
     if export_handoff_path is not None:
         export_handoff_path.parent.mkdir(parents=True, exist_ok=True)
@@ -461,6 +511,8 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
 
     violations.extend(check_spdx_headers(resolved_root))
     violations.extend(check_packaged_knowledge_card_sizes(resolved_root))
+    violations.extend(check_repo_skills(resolved_root))
+    violations.extend(check_skill_and_knowledge_python_syntax(resolved_root))
     violations.extend(check_forbidden_matplotlib_imports(resolved_root))
     violations.extend(check_builtin_workflow_readmes(resolved_root))
     violations.extend(check_bilingual_counterparts(resolved_root))
@@ -503,6 +555,127 @@ def check_packaged_knowledge_card_sizes(resolved_root: Path) -> list[str]:
                 f"Packaged knowledge card `{rel}` is {size} UTF-8 bytes (>{max_card_bytes} limit); "
                 "trim prose or move long snippets into companion files inside `<slug>/`."
             )
+    return violations
+
+
+_MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+_SKILL_ASSET_REF_RE = re.compile(r"(?:^|[\s`\"'(])((?:scripts|references)/[A-Za-z0-9._/-]+)")
+
+
+def check_repo_skills(resolved_root: Path) -> list[str]:
+    """Validate `skills/**/SKILL.md` and `.agents/skills/**/SKILL.md` frontmatter and relative paths."""
+    root = resolved_root.expanduser().resolve()
+    _ensure_forersi_importable(root)
+    from forersi.workflow_runtimes.knowledge.skills import SKILL_FILENAME, validate_skill_directory
+    from forersi.workflow_runtimes.workflow_check.hygiene import has_excluded_directory
+
+    skill_roots = (
+        ("skills", root / "skills", True),
+        (".agents/skills", root / ".agents" / "skills", False),
+    )
+    violations: list[str] = []
+    for _label, base_dir, require_skill_local_assets in skill_roots:
+        if not base_dir.is_dir():
+            continue
+        for skill_file in sorted(base_dir.rglob(SKILL_FILENAME)):
+            if not skill_file.is_file() or has_excluded_directory(skill_file, relative_to=root):
+                continue
+            rel_skill = skill_file.relative_to(root).as_posix()
+            try:
+                validate_skill_directory(skill_file.parent)
+            except (OSError, ValueError) as error:
+                violations.append(f"`{rel_skill}` failed skill validation: {error}")
+                continue
+            try:
+                raw_text = skill_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as error:
+                violations.append(f"`{rel_skill}` could not be read as UTF-8: {error}")
+                continue
+
+            in_code_fence = False
+            checked_links: set[str] = set()
+            checked_assets: set[str] = set()
+            for lineno, line in enumerate(raw_text.splitlines(), start=1):
+                stripped = line.strip()
+                if stripped.startswith(("```", "~~~")):
+                    in_code_fence = not in_code_fence
+                    continue
+                if not in_code_fence:
+                    for match in _MARKDOWN_LINK_RE.finditer(line):
+                        raw_target = match.group(1).strip().strip("<>")
+                        if not raw_target or raw_target.startswith(
+                            ("http://", "https://", "mailto:", "#", "file://")
+                        ):
+                            continue
+                        link_path = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
+                        if (
+                            not link_path
+                            or any(ch in link_path for ch in ("*", "<", ">", "{", "}", "$"))
+                            or link_path in checked_links
+                        ):
+                            continue
+                        checked_links.add(link_path)
+                        resolved_target = (skill_file.parent / link_path).resolve()
+                        if not resolved_target.is_relative_to(root) or not resolved_target.exists():
+                            violations.append(
+                                f"`{rel_skill}:{lineno}` references missing or out-of-repo relative link `{link_path}`."
+                            )
+
+                for asset_match in _SKILL_ASSET_REF_RE.finditer(line):
+                    asset_rel = asset_match.group(1).rstrip(".,:;)")
+                    if (
+                        asset_rel.endswith("/")
+                        or "..." in asset_rel
+                        or any(ch in asset_rel for ch in ("*", "<", ">", "{", "}", "$"))
+                        or asset_rel in checked_assets
+                    ):
+                        continue
+                    checked_assets.add(asset_rel)
+                    skill_local = (skill_file.parent / asset_rel).resolve()
+                    exists_local = skill_local.is_relative_to(skill_file.parent.resolve()) and (
+                        skill_local.exists()
+                    )
+                    if require_skill_local_assets:
+                        if not exists_local:
+                            violations.append(
+                                f"`{rel_skill}:{lineno}` references missing bundled skill path `{asset_rel}`."
+                            )
+                    else:
+                        repo_local = (root / asset_rel).resolve()
+                        exists_repo = repo_local.is_relative_to(root) and repo_local.exists()
+                        if not exists_local and not exists_repo:
+                            violations.append(
+                                f"`{rel_skill}:{lineno}` references missing relative path `{asset_rel}`."
+                            )
+    return violations
+
+
+def check_skill_and_knowledge_python_syntax(resolved_root: Path) -> list[str]:
+    """Compile all `skills/**/*.py` and `knowledge/**/*.py` scripts via `py_compile` without leaving `.pyc` debris."""
+    root = resolved_root.expanduser().resolve()
+    _ensure_forersi_importable(root)
+    from forersi.workflow_runtimes.workflow_check.hygiene import has_excluded_directory
+
+    py_files: list[Path] = []
+    for rel_dir in ("skills", "knowledge"):
+        base_dir = root / rel_dir
+        if not base_dir.is_dir():
+            continue
+        for py_file in sorted(base_dir.rglob("*.py")):
+            if py_file.is_file() and not has_excluded_directory(py_file, relative_to=root):
+                py_files.append(py_file)
+    if not py_files:
+        return []
+
+    violations: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="forersi-pycompile-") as tmp_dir:
+        tmp_pyc = Path(tmp_dir) / "check.pyc"
+        for py_file in py_files:
+            rel_path = py_file.relative_to(root).as_posix()
+            try:
+                py_compile.compile(str(py_file), cfile=str(tmp_pyc), doraise=True)
+            except (py_compile.PyCompileError, OSError, UnicodeError) as error:
+                violations.append(f"`{rel_path}` failed py_compile syntax check: {error}")
     return violations
 
 

@@ -1128,8 +1128,15 @@ def _inner_launch_tokens(workflow: RsiDefaultWorkflow) -> list[str]:
             tokens.extend(["--reference", str(resolved_ref)])
     for kb_spec in _inner_domain_knowledge_specs(workflow):
         tokens.extend(["--knowledge", kb_spec])
-    for skill_spec in dict.fromkeys(s.strip() for s in workflow.config.skills if s and s.strip()):
-        tokens.extend(["--skill", skill_spec])
+    if workflow.session_skills:
+        for skill in workflow.session_skills:
+            if skill.skill_file.is_file():
+                tokens.extend(["--skill", str(skill.directory.resolve())])
+    else:
+        for skill_spec in dict.fromkeys(
+            s.strip() for s in workflow.config.skills if s and s.strip()
+        ):
+            tokens.extend(["--skill", skill_spec])
     if workflow.config.elastic_slots:
         tokens.append("--elastic-slots")
     return tokens

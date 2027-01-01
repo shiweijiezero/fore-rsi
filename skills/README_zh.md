@@ -48,7 +48,7 @@ description: 采集同负载下的 PyTorch 执行轨迹，核对 GPU 算子耗�
 
 ## 从命令行或 Python SDK 挂载
 
-在命令行传入 `--skill`（或在 Python 工作流中声明 `BaseWorkflow.skills`），可按叶子技能短名、带分类的相对路径、本地目录路径或父级分类文件夹挂载。你也可以在任务书的角色分配中点名填写 `local/skills/` 或 `skills/` 下的可发现技能，由 Coordinator 在启动时自动快照：
+在命令行传入 `--skill`（或在 Python 工作流中声明 `BaseWorkflow.skills`），可按叶子技能短名、带分类的相对路径、本地目录路径或父级分类文件夹挂载。你也可以在任务书的角色分配中点名填写 `local/skills/`、`skills/`、`~/.config/forersi/skills/` 或随包内置目录中的可发现技能，由 Coordinator 在启动时自动快照：
 
 ```bash
 forersi --session sglang-opt --task tasks/inference/sglang-throughput_zh.md --skill torch-profiler

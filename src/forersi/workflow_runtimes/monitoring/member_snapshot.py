@@ -404,15 +404,17 @@ def build_saved_member_state_entry(
     )
     saved_skills: list[str] = []
     if mounts_skills and workflow.session_skills:
-        requested = (
-            set(generic_role_cfg.skills)
+        requested_lower = (
+            {item.strip().lower() for item in generic_role_cfg.skills if item and item.strip()}
             if (generic_role_cfg is not None and generic_role_cfg.skills)
             else set()
         )
         saved_skills = [
             skill.slug
             for skill in workflow.session_skills
-            if not requested or skill.slug in requested or skill.name in requested
+            if not requested_lower
+            or skill.slug.lower() in requested_lower
+            or skill.name.lower() in requested_lower
         ]
     mounts_kbs = (
         role_cls.mounts_session_knowledge if role_cls is not None else (role_name != "Checker")

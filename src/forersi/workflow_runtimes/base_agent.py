@@ -477,15 +477,18 @@ class BaseAgent:
         )
         if not requested:
             return all_skills
-        by_slug = {skill.slug: skill for skill in all_skills}
+        by_slug = {skill.slug.lower(): skill for skill in all_skills}
         by_name: dict[str, list[SnapshottedSkill]] = {}
         for skill in all_skills:
             if skill.name:
-                by_name.setdefault(skill.name, []).append(skill)
+                by_name.setdefault(skill.name.lower(), []).append(skill)
         matched_slugs: set[str] = set()
-        for token in requested:
+        for raw_token in requested:
+            token = raw_token.strip().lower()
+            if not token:
+                continue
             if token in by_slug:
-                matched_slugs.add(token)
+                matched_slugs.add(by_slug[token].slug)
                 continue
             name_matches = by_name.get(token, ())
             if len(name_matches) == 1:
@@ -3179,6 +3182,15 @@ class BaseAgent:
     def sync_accessible_directories(self) -> None:
         """Refresh `self.agent_runtime` accessible directory roots when target workspaces change."""
         self.agent_runtime.set_extra_directories(self.extra_accessible_directories())
+
+    def sync_mounted_skills(self) -> bool:
+        """Refresh `self.agent_runtime.skill_directories` and notify `refresh_agent_config()` on drift."""
+        new_dirs = self.mounted_skill_directories()
+        if self.agent_runtime.skill_directories == new_dirs:
+            return False
+        self.agent_runtime.skill_directories = new_dirs
+        self.agent_runtime.refresh_agent_config()
+        return True
 
     def update_system_prompt(self, system_prompt: str) -> None:
         """Freeze `system_prompt` permanently at conversation birth without diff-patching resumed runs.

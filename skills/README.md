@@ -48,7 +48,7 @@ Run `scripts/trace_summary.py` against a warmed steady-state window and compare 
 
 ## Mount skills from the CLI or Python SDK
 
-Pass `--skill` on the command line (or declare `BaseWorkflow.skills` in Python) by bare name, relative category path, or filesystem path, or target a parent category folder to mount every leaf skill inside it. You can also list discoverable skill names from `local/skills/` or `skills/` on role allocations in your task file so the Coordinator snapshots them automatically:
+Pass `--skill` on the command line (or declare `BaseWorkflow.skills` in Python) by bare name, relative category path, or filesystem path, or target a parent category folder to mount every leaf skill inside it. You can also list discoverable skill names from `local/skills/`, `skills/`, `~/.config/forersi/skills/`, or packaged built-in skills on role allocations in your task file so the Coordinator snapshots them automatically:
 
 ```bash
 forersi --session sglang-opt --task tasks/inference/sglang-throughput.md --skill torch-profiler
