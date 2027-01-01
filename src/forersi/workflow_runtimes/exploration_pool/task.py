@@ -44,6 +44,7 @@ from forersi.utils.paths import (
 )
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task_state import (
+    CADENCE_CONSTRAINT_FIELDS,
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
     DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
@@ -420,7 +421,42 @@ class Task:
         self.active_since: float | None = None
         self.auto_start_clock = auto_start_clock
         self.recorded_stop: TaskStop | None = None
+        self._explicit_cadence_fields_by_revision: dict[int, frozenset[str]] = {}
         self.load_persisted_state()
+
+    def explicit_cadence_fields_for_revision(self, revision_number: int) -> frozenset[str]:
+        """Return cadence fields explicitly updated in `revision_number` via `update_runtime_preferences`."""
+        return self._explicit_cadence_fields_by_revision.get(revision_number, frozenset())
+
+    def _clear_persisted_cadence_overrides(self, fields: Sequence[str]) -> None:
+        """Clear matching Watchdog `<field>_override` keys in `<session>/runtime/workflow/checkpoint.json`."""
+        if not fields:
+            return
+        ckpt_path = (
+            self.session_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+            / "checkpoint.json"
+        )
+        if not ckpt_path.is_file():
+            return
+        try:
+            raw = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, dict):
+            return
+        changed = False
+        for field_name in fields:
+            override_key = f"{field_name}_override"
+            if override_key in raw and raw[override_key] is not None:
+                raw[override_key] = None
+                changed = True
+        if changed:
+            try:
+                write_private_text(ckpt_path, json.dumps(raw, indent=2) + "\n")
+            except OSError as error:
+                logger.warning("Failed to clear cadence override in {}: {}", ckpt_path, error)
 
     # ------------------------------------------------------------------
     # Core lifecycle operations: publication, observation, and stop latch
@@ -631,6 +667,16 @@ class Task:
                 current.task_submission.model_copy(update=updates),
             )
             self.task_revisions.append(revision)
+            cadence_updated = tuple(
+                field_name
+                for field_name in CADENCE_CONSTRAINT_FIELDS
+                if field_name in constraint_updates
+            )
+            if cadence_updated:
+                self._explicit_cadence_fields_by_revision[revision.revision_number] = frozenset(
+                    cadence_updated
+                )
+                self._clear_persisted_cadence_overrides(cadence_updated)
             if (
                 clear_stop_if_extended
                 and budget_extended

@@ -14,7 +14,6 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -198,7 +197,7 @@ class ExplorationCadencePolicy:
             kb_cap = (
                 "场内知识整理暂停"
                 if self.knowledge_curation_interval == 0
-                else f"每 {self.knowledge_curation_interval} 个节点整理知识"
+                else "场内知识整理开启（三路语义唤醒）"
             )
             source = "（运行时已动态调整）" if self.has_overrides else ""
             return (
@@ -214,7 +213,7 @@ class ExplorationCadencePolicy:
         kb_cap = (
             "live knowledge curation paused"
             if self.knowledge_curation_interval == 0
-            else f"knowledge curation every {self.knowledge_curation_interval} nodes"
+            else "live knowledge curation active (3-way semantic wakes)"
         )
         source = " (live override)" if self.has_overrides else ""
         return (
@@ -766,46 +765,6 @@ def read_declared_knowledge_curation_interval(payload: Mapping[str, object] | No
     return None
 
 
-def count_active_or_configured_explorer_slots(
-    session_directory: Path | None = None,
-    *,
-    payload: Mapping[str, object] | None = None,
-) -> int:
-    """Return active or configured `Explorer` slot concurrency (`0` if unconfigured)."""
-    explorer_slots = 0
-    if session_directory is not None:
-        resolved = session_directory.expanduser().resolve()
-        states_file = resolved / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
-        if states_file.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                raw_states = json.loads(states_file.read_text(encoding="utf-8"))
-                members = raw_states.get("members") if isinstance(raw_states, Mapping) else None
-                if isinstance(members, list):
-                    explorer_slots = sum(
-                        1
-                        for entry in members
-                        if isinstance(entry, Mapping)
-                        and entry.get("role") == "Explorer"
-                        and str(entry.get("state") or "").strip().lower()
-                        not in ("retired", "failed")
-                    )
-        if explorer_slots <= 0 and payload is None:
-            payload = read_latest_task_revision(resolved)
-
-    if explorer_slots <= 0 and isinstance(payload, Mapping):
-        sub = payload.get("task_submission", payload)
-        team = sub.get("agent_team") if isinstance(sub, Mapping) else None
-        roles = team.get("roles") if isinstance(team, Mapping) else None
-        raw_explorers = roles.get("Explorer") if isinstance(roles, Mapping) else None
-        if isinstance(raw_explorers, list):
-            for alloc in raw_explorers:
-                if isinstance(alloc, Mapping):
-                    quota = alloc.get("quota")
-                    if isinstance(quota, int) and not isinstance(quota, bool) and quota > 0:
-                        explorer_slots += quota
-    return explorer_slots
-
-
 def _extract_raw_time_budget(payload: Mapping[str, object] | None) -> float | None:
     """Return positive finite `constraints.time_budget` in seconds from `payload`, or `None`."""
     if not isinstance(payload, Mapping):
@@ -853,22 +812,9 @@ def resolve_default_knowledge_curation_interval(
     payload: Mapping[str, object] | None = None,
     explorer_slots: int | None = None,
 ) -> int:
-    """Resolve plain default knowledge curation interval (`max(6, explorer_slots)`)."""
-    effective_payload = payload
-    if effective_payload is None and session_directory is not None:
-        effective_payload = read_latest_task_revision(session_directory.expanduser().resolve())
-    resolved_slots = (
-        max(1, int(explorer_slots))
-        if explorer_slots is not None
-        else max(
-            1,
-            count_active_or_configured_explorer_slots(
-                session_directory,
-                payload=effective_payload,
-            ),
-        )
-    )
-    return max(DEFAULT_KNOWLEDGE_CURATION_INTERVAL, resolved_slots)
+    """Return the default non-zero setting enabling 3-way semantic live knowledge curation (`0` disables)."""
+    _ = session_directory, payload, explorer_slots
+    return DEFAULT_KNOWLEDGE_CURATION_INTERVAL
 
 
 def parse_task_exploration_policy(
@@ -910,28 +856,6 @@ def parse_task_exploration_policy(
         ),
         knowledge_curation_interval=resolved_kb,
     )
-
-
-def read_task_revision_by_number(
-    session_directory: Path,
-    revision_number: int,
-) -> Mapping[str, object] | None:
-    """Load `<session>/runtime/task/revision_<revision_number>.json` when present."""
-    if revision_number < 1:
-        return None
-    candidate = (
-        session_directory
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / TASK_DIR_NAME
-        / f"revision_{revision_number}.json"
-    )
-    if not candidate.is_file():
-        return None
-    try:
-        payload = json.loads(candidate.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return None
-    return payload if isinstance(payload, Mapping) else None
 
 
 def read_latest_task_revision_with_number(

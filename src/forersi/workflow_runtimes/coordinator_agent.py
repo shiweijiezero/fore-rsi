@@ -756,19 +756,17 @@ def build_default_healthy_role_skeleton(
     role_quotas: Sequence[tuple[str, int]],
     cross_family_roles: Collection[str] = ("Checker", "Watchdog"),
 ) -> dict[str, list[AgentAllocation]]:
-    """Build a 0-token healthy, Opus-free, cross-family-when-available role allocation skeleton."""
+    """Build a 0-token healthy, cross-family-when-available role allocation skeleton."""
     from forersi.agent_runtimes.account_profiles import (
         healthy_family_canonical_slugs,
         summarize_session_model_family_readiness,
     )
-    from forersi.workflow_runtimes.handoffs.roster import is_opus_model
 
     default_harness = canonical_harness_name(
         workflow.config.harness or workflow.default_agent_config.harness
     )
     entry_model = (workflow.config.entry_model or "").strip() or None
     entry_effort = workflow.config.entry_effort
-    allow_opus = is_opus_model(entry_model)
 
     rows = summarize_session_model_family_readiness(
         workflow.session_directory,
@@ -786,8 +784,6 @@ def build_default_healthy_role_skeleton(
             default_harness=default_harness,
             entry_model=entry_model,
         ):
-            if not allow_opus and is_opus_model(slug):
-                continue
             pair = (cand_harness, slug)
             if pair not in healthy_candidates:
                 healthy_candidates.append(pair)
@@ -1089,7 +1085,22 @@ async def commit_coordinator_task_submission(
     before_backend_check: Callable[[], None] | None = None,
 ) -> tuple[TaskRevision | None, TaskRevision]:
     """Validate model/effort pairs, pricing, custom pre-checks, and backend auth, then commit quotas."""
+    explicit_cadence_fields = task_submission.constraints.model_fields_set & set(
+        CADENCE_CONSTRAINT_FIELDS
+    )
     if (prior_task := workflow.task.current_task) is not None:
+        # Carry forward cadence fields omitted from revision >= 2 edits instead of reverting to defaults.
+        carried_cadence = {
+            field_name: getattr(prior_task.task_submission.constraints, field_name)
+            for field_name in CADENCE_CONSTRAINT_FIELDS
+            if field_name not in explicit_cadence_fields
+        }
+        if carried_cadence:
+            task_submission = task_submission.model_copy(
+                update={
+                    "constraints": task_submission.constraints.model_copy(update=carried_cadence)
+                }
+            )
         # Preserve already-configured sidecar roles omitted from revision >= 2 edits
         # (explicit `quota=0` or `[]` entries remain authoritative and disable the sidecar).
         preserved_sidecars = {
@@ -1311,12 +1322,35 @@ async def commit_coordinator_task_submission(
             auto_compact_tokens=team.effective_auto_compact_tokens,
         ):
             previous = workflow.task.current_task
+            ckpt = getattr(workflow, "checkpoint", None)
+            fields_to_clear_override = [
+                field_name
+                for field_name in explicit_cadence_fields
+                if ckpt is not None
+                and hasattr(ckpt, f"{field_name}_override")
+                and getattr(ckpt, f"{field_name}_override", None) is not None
+            ]
             # `Task.publish_task` calls `notify_observers()` which mutates `asyncio.Event` `self.changed`
             # and therefore must execute on the event-loop thread.
             revision = workflow.task.publish_task(
                 task_submission,
                 allow_clear_stop=workflow.can_clear_task_stop,
+                force_new_revision=bool(fields_to_clear_override),
             )
+            if fields_to_clear_override and ckpt is not None:
+                for field_name in fields_to_clear_override:
+                    setattr(ckpt, f"{field_name}_override", None)
+                workflow.save_checkpoint()
+                if callable(
+                    notify_dir := getattr(
+                        getattr(workflow, "explorers", None),
+                        "notify_direction_selection_limit_changed",
+                        None,
+                    )
+                ):
+                    notify_dir()
+                if "knowledge_curation_interval" in fields_to_clear_override:
+                    workflow.notify_knowledge_curation_progress()
             workflow.reconcile_watchdog_quota_overrides(revision)
             if applied_cli_budgets:
                 workflow.cli_cost_budget = None

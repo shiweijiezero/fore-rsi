@@ -490,7 +490,7 @@ def read_companion_sidecar_bundle(
                 if published
                 else 0,
             )
-            reflect_interval = _wd_interval(session_directory, sidecar_dir, checkpoint)
+            reflect_interval = 5
             workgroup_deliveries["watchdogs"] = len(published)
             if latest_review > 0:
                 workgroup_notes["watchdogs"] = f"#{latest_review}" + (
@@ -980,7 +980,7 @@ class SidecarGraphPollCache:
         )
         intervs, iv = (
             set(_md_list(owner / "watchdog" / "interventions.json")),
-            _wd_interval(tdir or sdir, sdir, ckpt),
+            5,
         )
         by_report: dict[str, _CheckinMeta] = {}
         by_rev: dict[int, _CheckinMeta] = {}
@@ -1389,11 +1389,6 @@ def _checker_durs(cdir: Path) -> tuple[dict[str, tuple[str, str, float]], dict[s
                     for cid in _strs(cs):
                         by_it[cid] = (chk, mdl, el / len(cs))
     return by_it, cnts
-
-
-def _wd_interval(pdir: Path, wdir: Path, wckpt: Mapping[str, Any]) -> int:
-    _ = pdir, wdir, wckpt
-    return 5
 
 
 def _clean_wd(raw: str, lang: UiLanguage) -> str:

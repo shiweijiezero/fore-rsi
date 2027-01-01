@@ -1098,7 +1098,6 @@ class AgentScheduler:
             self.auto_compact_tokens = next_compact_tokens
             companions_changed = self.companion_allocations != updated_companions
             self.companion_allocations = updated_companions
-            role_elastic_changed = False
             prior_slots = self._slots
             self._slots = {role: dict(rs) for role, rs in updated.items()}
             self.transfer_depleted_role_quotas()
@@ -1126,7 +1125,6 @@ class AgentScheduler:
             if (
                 self._slots != prior_slots
                 or companions_changed
-                or role_elastic_changed
                 or self.exhausted_models != prior_exhausted
                 or self.exhausted_harnesses != prior_harnesses
                 or context_changed

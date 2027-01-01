@@ -54,6 +54,9 @@ if TYPE_CHECKING:
 
 __all__ = ["ExplorerPoolDriver"]
 
+_MAX_CONSECUTIVE_SLOT_ISOLATIONS = 3
+_MAX_CONSECUTIVE_BASELINE_ISOLATIONS = 2
+
 
 class ExplorerPoolDriver:
     """Single owner of `ExplorerSlot` coroutines, slot scaling, and 6-step `EXPLORER_STATE_GRAPH` turns."""
@@ -232,7 +235,7 @@ class ExplorerPoolDriver:
         self._capture_loop()
         wf, guard = self.workflow, _te.MemberTurnFaultGuard()
         try:
-            while not wf.should_stop_execution() and slot in self.slots:
+            while not wf.should_stop_execution() and slot in self.slots and not slot.fault_parked:
                 if await self._sleep_if_ineligible(slot, wake=self._slot_wake):
                     continue
                 if slot.state == ExplorerStep.AWAIT_EXPERIMENT:
@@ -519,6 +522,7 @@ class ExplorerPoolDriver:
                 msg = f"{agent.get_full_name()} did not call {sorted(spec.exit_tools)} in `{slot.state}`."
                 raise _te.AgentStepSubmissionError(msg, agent=agent, step=str(slot.state))
             fault_guard.reset()
+            slot.consecutive_local_isolations = 0
             nxt = agent.step_next_state
             agent.step_next_state = None
             EXPLORER_STATE_GRAPH.validate_transition(slot.state, nxt, trigger=str(slot.state))
@@ -1241,6 +1245,8 @@ class ExplorerPoolDriver:
         if (wid := wf.active_pool_workspace_id) is None or wf.should_stop_execution():
             return
         for s in sorted(self.slots, key=lambda x: (x.active_item_id is None, x.slot_index)):
+            if s.fault_parked:
+                continue
             if (ex := self._slot_tasks.get(s.slot_index)) is None or ex.done():
                 self._slot_tasks[s.slot_index] = wf.spawn_pool_worker_task(
                     self.run_slot_loop(s, wid)
@@ -1584,13 +1590,59 @@ class ExplorerPoolDriver:
             return
 
         # Never crash sibling Explorer slots on one Explorer's conversation-local fault:
-        # isolate/retire this failing branch cleanly, notify Watchdog, and open a fresh seat.
+        # track consecutive isolations with zero successful turns, apply exponential backoff,
+        # escalate if `#0` cannot advance, and park the slot once the consecutive isolation cap hits.
         fault_guard.reset()
+        slot.consecutive_local_isolations += 1
+        isolations = slot.consecutive_local_isolations
         isolation_reason = (
             f"Retired branch after {streak} consecutive conversation-local faults in "
-            f"{slot.state}: {error}"
+            f"{slot.state} (isolation {isolations}/{_MAX_CONSECUTIVE_SLOT_ISOLATIONS}): {error}"
         )
-        if eid and eid != BASELINE_ID:
+
+        if eid == BASELINE_ID:
+            if isolations >= _MAX_CONSECUTIVE_BASELINE_ISOLATIONS:
+                await _te.isolate_local_worker_fault(agent, reason=isolation_reason)
+                if slot.agent is agent:
+                    slot.agent = None
+                wf.request_watchdog_review(
+                    f"explorer_baseline_fault_escalated(slot={slot.slot_index},node=#{eid},"
+                    f"isolations={isolations}): {error}",
+                    urgent=True,
+                )
+                wf.save_checkpoint()
+                wf.publish_agent_states()
+                raise error
+            if agent.agent_name in agent.workgroup.agents and not agent.state.is_terminal:
+                await self._handoff_slot_seat(
+                    slot,
+                    agent,
+                    reason=isolation_reason,
+                    briefing=None,
+                    planned=False,
+                )
+            else:
+                await _te.isolate_local_worker_fault(agent, reason=isolation_reason)
+                if slot.agent is agent:
+                    slot.agent = None
+            wf.request_watchdog_review(
+                f"explorer_local_fault_isolated(slot={slot.slot_index},node=#{eid},"
+                f"streak={streak},isolations={isolations}/{_MAX_CONSECUTIVE_BASELINE_ISOLATIONS}): "
+                f"{error}",
+                urgent=True,
+            )
+            wf.save_checkpoint()
+            wf.publish_agent_states()
+            backoff_s = min(120.0, 10.0 * (2 ** (isolations - 1)))
+            if not wf.should_stop_execution():
+                await wf.wait_for_first_signal(
+                    asyncio.sleep(backoff_s),
+                    wf.stop_requested.wait(),
+                    wf.task.wait_for_stop(),
+                )
+            return
+
+        if eid:
             with suppress(FileNotFoundError):
                 live_item = wf.exploration_pool.get(eid)
                 if live_item.status not in SETTLED_EXPLORATION_STATUSES:
@@ -1611,6 +1663,27 @@ class ExplorerPoolDriver:
             wf.request_workspace_reclamation()
             wf.request_report_refresh()
 
+        if isolations >= _MAX_CONSECUTIVE_SLOT_ISOLATIONS:
+            slot.fault_parked = True
+            await _te.isolate_local_worker_fault(agent, reason=isolation_reason)
+            if slot.agent is agent:
+                slot.agent = None
+            wf.request_watchdog_review(
+                f"explorer_slot_fault_parked(slot={slot.slot_index},node=#{eid or 'unbound'},"
+                f"isolations={isolations}): {error}",
+                urgent=True,
+            )
+            logger.error(
+                "Parking Explorer slot {} after {} consecutive fault isolations with zero successful turns: {}",
+                slot.slot_index,
+                isolations,
+                error,
+            )
+            wf.save_checkpoint()
+            wf.publish_agent_states()
+            self.wake_all()
+            return
+
         if agent.agent_name in agent.workgroup.agents and not agent.state.is_terminal:
             await self._handoff_slot_seat(
                 slot,
@@ -1625,12 +1698,19 @@ class ExplorerPoolDriver:
                 slot.agent = None
         wf.request_watchdog_review(
             f"explorer_local_fault_isolated(slot={slot.slot_index},node=#{eid or 'unbound'},"
-            f"streak={streak}): {error}",
+            f"streak={streak},isolations={isolations}/{_MAX_CONSECUTIVE_SLOT_ISOLATIONS}): {error}",
             urgent=True,
         )
         wf.save_checkpoint()
         wf.publish_agent_states()
         self.wake_all()
+        backoff_s = min(120.0, 10.0 * (2 ** (isolations - 1)))
+        if not wf.should_stop_execution():
+            await wf.wait_for_first_signal(
+                asyncio.sleep(backoff_s),
+                wf.stop_requested.wait(),
+                wf.task.wait_for_stop(),
+            )
 
     async def _handoff_slot_seat(
         self,

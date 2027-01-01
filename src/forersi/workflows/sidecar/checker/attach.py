@@ -25,7 +25,6 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_mod
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.handoffs.roster import (
-    KERNEL_INFERENCE_OR_RSI_KEYWORDS,
     MAX_ON_DEMAND_PARALLEL_CHECKERS,
     derive_checker_sidecar_allocations,
 )
@@ -1086,23 +1085,6 @@ class AttachedCheckerSidecar:
             logger.warning("Failed to append Checker review duration to {}: {}", log_path, error)
 
 
-def _is_kernel_inference_or_rsi_task(
-    parent: TaskPoolWorkflow,
-    submission: TaskSubmission,
-) -> bool:
-    wf_low = (parent.workflow_name or "").strip().lower()
-    if "inference" in wf_low or "rsi" in wf_low:
-        return True
-    mounted_tokens = {
-        str(entry).strip().lower()
-        for entry in (*getattr(parent, "knowledge", ()), *getattr(parent, "skills", ()))
-    }
-    if any("inference" in tok or "rsi" in tok for tok in mounted_tokens):
-        return True
-    haystack = " ".join((submission.goal, *submission.task_comments)).lower()
-    return any(keyword in haystack for keyword in KERNEL_INFERENCE_OR_RSI_KEYWORDS)
-
-
 def build_checker_sidecar_submission(
     parent: TaskPoolWorkflow,
     revision: TaskRevision,
@@ -1116,7 +1098,6 @@ def build_checker_sidecar_submission(
         effective_roles,
         default_harness=default_harness,
         checker_required=("Checker" in required_roles),
-        avoid_opus=_is_kernel_inference_or_rsi_task(parent, parent_sub),
         max_parallel_checkers=MAX_ON_DEMAND_PARALLEL_CHECKERS,
     )
     sidecar_team = parent_sub.agent_team.model_copy(

@@ -23,10 +23,6 @@ from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
-from forersi.workflow_runtimes.handoffs.roster import (
-    KERNEL_INFERENCE_OR_RSI_KEYWORDS,
-    is_opus_model,
-)
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     is_outer_supervising_session,
     read_parent_outer_session_dir,
@@ -304,23 +300,6 @@ def _is_supervised_by_outer_watchdog(parent: TaskPoolWorkflow) -> bool:
     )
 
 
-def _is_kernel_inference_or_rsi_task(
-    parent: TaskPoolWorkflow,
-    submission: TaskSubmission,
-) -> bool:
-    wf_low = (parent.workflow_name or "").strip().lower()
-    if "inference" in wf_low or "rsi" in wf_low:
-        return True
-    mounted_tokens = {
-        str(entry).strip().lower()
-        for entry in (*getattr(parent, "knowledge", ()), *getattr(parent, "skills", ()))
-    }
-    if any("inference" in tok or "rsi" in tok for tok in mounted_tokens):
-        return True
-    haystack = " ".join((submission.goal, *submission.task_comments)).lower()
-    return any(keyword in haystack for keyword in KERNEL_INFERENCE_OR_RSI_KEYWORDS)
-
-
 def build_watchdog_sidecar_submission(
     parent: TaskPoolWorkflow,
     revision: TaskRevision,
@@ -329,10 +308,10 @@ def build_watchdog_sidecar_submission(
 ) -> TaskSubmission | None:
     """Derive a budget-neutral `TaskSubmission` for `SidecarWatchdogWorkflow`, or `None` if disabled.
 
-    Enforces cross-family `Watchdog` oversight when 2+ healthy model families exist (respecting
-    `avoid_opus` on kernel/inference/RSI tasks) even when `Coordinator` explicitly passes
-    `agent_team.roles`, and skips spawning a duplicate inner Watchdog when an enclosing Layer-2
-    `rsi-default` session already supervises both layers with one unified Watchdog.
+    Enforces cross-family `Watchdog` oversight when 2+ healthy model families exist even when
+    `Coordinator` explicitly passes `agent_team.roles`, and skips spawning a duplicate inner
+    Watchdog when an enclosing Layer-2 `rsi-default` session already supervises both layers with
+    one unified Watchdog.
     """
     if _is_supervised_by_outer_watchdog(parent) and not allow_zero_quota:
         return None
@@ -344,7 +323,6 @@ def build_watchdog_sidecar_submission(
         return None
 
     default_harness = canonical_harness_name(parent.default_agent_config.harness)
-    avoid_opus = _is_kernel_inference_or_rsi_task(parent, parent_sub)
 
     def _alloc_key(alloc: AgentAllocation) -> tuple[str, str | None, str | None]:
         return (
@@ -383,9 +361,7 @@ def build_watchdog_sidecar_submission(
         for alloc in effective_roles.get(donor_role, ())
         if alloc.quota != 0
     ]
-    eligible_donors = [
-        alloc for alloc in authorized_donors if not (avoid_opus and is_opus_model(alloc.model))
-    ] or authorized_donors
+    eligible_donors = authorized_donors
     author_families = list(
         dict.fromkeys(_alloc_family(alloc) for alloc in (author_allocs or eligible_donors))
     )
@@ -396,19 +372,6 @@ def build_watchdog_sidecar_submission(
     backup_watchdogs = [
         _strip_alloc(alloc, quota=0) for alloc in raw_watchdog_allocs if alloc.quota == 0
     ]
-
-    if avoid_opus and active_watchdogs:
-        non_opus_active = [alloc for alloc in active_watchdogs if not is_opus_model(alloc.model)]
-        if non_opus_active:
-            backup_watchdogs.extend(
-                _strip_alloc(alloc, quota=0)
-                for alloc in active_watchdogs
-                if is_opus_model(alloc.model)
-            )
-            active_watchdogs = non_opus_active
-        elif any(not is_opus_model(alloc.model) for alloc in eligible_donors):
-            backup_watchdogs.extend(_strip_alloc(alloc, quota=0) for alloc in active_watchdogs)
-            active_watchdogs = []
 
     # Enforce cross-family oversight when all active Watchdogs match the sole author family and
     # another healthy model family is authorized on the team.

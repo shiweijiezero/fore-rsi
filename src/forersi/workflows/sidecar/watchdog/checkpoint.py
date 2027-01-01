@@ -125,7 +125,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
 
     review_number: int = 0
     opening_reality_check_done: bool = False
-    next_check_after_seconds: int = DEFAULT_PATROL_INTERVAL_SECONDS
+    next_check_after_seconds: int | None = None
     next_check_at_epoch: float | None = None
     fault_backoff_until_epoch: float | None = None
     last_summary: str = ""

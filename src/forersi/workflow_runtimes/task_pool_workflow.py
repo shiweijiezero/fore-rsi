@@ -1428,22 +1428,53 @@ class TaskPoolWorkflow(BaseWorkflow):
         *,
         previous: TaskRevision | None = None,
         current: TaskRevision | None = None,
+        explicit_fields: Collection[str] | None = None,
     ) -> TaskRevision | None:
         """Clear a Watchdog cadence override on `self.checkpoint` when a newer revision edits that field."""
         rev = current or self.task.current_task
         ckpt: Any = getattr(self, "checkpoint", None)
-        if rev is None or ckpt is None or previous is None:
+        if rev is None or ckpt is None:
             return rev
-        prev_c = previous.task_submission.constraints
+        explicit_set = set(explicit_fields or ())
+        explicit_set.update(self.task.explicit_cadence_fields_for_revision(rev.revision_number))
+        prev_c = previous.task_submission.constraints if previous is not None else None
         curr_c = rev.task_submission.constraints
+        disk_ckpt: dict[str, Any] | None = None
+        if any(
+            hasattr(ckpt, f"{f}_override") and getattr(ckpt, f"{f}_override", None) is not None
+            for f in fields
+        ):
+            ckpt_path = (
+                self.session_directory
+                / WorkflowConfig.RUNTIME_DIR_NAME
+                / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+                / "checkpoint.json"
+            )
+            if ckpt_path.is_file():
+                with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                    raw = json.loads(ckpt_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        disk_ckpt = raw
+        cleared_any = False
         for field_name in fields:
             override_attr = f"{field_name}_override"
-            if (
-                hasattr(ckpt, override_attr)
-                and getattr(ckpt, override_attr, None) is not None
-                and getattr(curr_c, field_name) != getattr(prev_c, field_name)
+            if not (
+                hasattr(ckpt, override_attr) and getattr(ckpt, override_attr, None) is not None
             ):
+                continue
+            value_changed = prev_c is not None and getattr(curr_c, field_name) != getattr(
+                prev_c, field_name
+            )
+            cleared_on_disk = (
+                disk_ckpt is not None
+                and override_attr in disk_ckpt
+                and disk_ckpt[override_attr] is None
+            )
+            if field_name in explicit_set or value_changed or cleared_on_disk:
                 setattr(ckpt, override_attr, None)
+                cleared_any = True
+        if cleared_any:
+            self.save_checkpoint()
         return rev
 
     def _apply_coordinator_prompt_defaults(

@@ -190,9 +190,12 @@ async def _wait_for_watchdog_patrol(
     expects_baseline = bool(getattr(parent, "owns_exploration_pool", True)) if parent else True
     default_patrol = await asyncio.to_thread(_default_patrol_interval_seconds, workflow, target_dir)
     if ckpt.next_check_at_epoch is None:
-        ckpt.next_check_at_epoch = time.time() + float(
-            ckpt.next_check_after_seconds or default_patrol
+        initial_interval = (
+            ckpt.next_check_after_seconds
+            if ckpt.next_check_after_seconds is not None and ckpt.next_check_after_seconds > 0
+            else default_patrol
         )
+        ckpt.next_check_at_epoch = time.time() + float(initial_interval)
 
     while (
         not workflow.shutting_down
@@ -209,11 +212,12 @@ async def _wait_for_watchdog_patrol(
                     workflow,
                     target_dir,
                 )
-                if new_default_patrol < default_patrol or (
-                    ckpt.next_check_after_seconds > new_default_patrol
+                if ckpt.next_check_after_seconds is not None and (
+                    new_default_patrol < default_patrol
+                    or ckpt.next_check_after_seconds > new_default_patrol
                 ):
                     ckpt.next_check_after_seconds = min(
-                        ckpt.next_check_after_seconds or new_default_patrol,
+                        ckpt.next_check_after_seconds,
                         new_default_patrol,
                     )
                 default_patrol = new_default_patrol
@@ -277,7 +281,11 @@ async def _wait_for_watchdog_patrol(
 
         # Phase 2: Gentle scheduled patrol at 0 idle tokens (always active even if `#0` is pending).
         now = time.time()
-        max_interval = float(ckpt.next_check_after_seconds or default_patrol)
+        max_interval = float(
+            ckpt.next_check_after_seconds
+            if ckpt.next_check_after_seconds is not None and ckpt.next_check_after_seconds > 0
+            else default_patrol
+        )
         due_at = ckpt.next_check_at_epoch
         if due_at is None or (due_at - now) > max_interval:
             due_at = now + max_interval

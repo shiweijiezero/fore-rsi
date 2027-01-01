@@ -3,9 +3,9 @@
 
 """Deterministic `record.md` rendering, knowledge-ref extraction, and header parsing.
 
-Owns structured Markdown serialization and parsing for `ExplorationItem` records so `ExplorationPool`,
-empirical dossiers, live knowledge disproof wakes, and read-only TUI node tabs share one canonical
-layout independent of Pydantic domain model definitions in `models.py`.
+Owns structured Markdown serialization and parsing for `ExplorationItem` records so `ExplorationPool`
+and read-only TUI node tabs share one canonical layout independent of Pydantic domain model
+definitions in `models.py`.
 """
 
 from __future__ import annotations
@@ -82,9 +82,8 @@ class ParsedExplorationRecord:
 def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool], ...]:
     """Collect deduplicated `(knowledge_path, is_disproved)` pairs across `knowledge_refs` and node notes.
 
-    Single source of truth consumed by `record_markdown`, `dossier`,
-    `sidecar-knowledge-live` instant disproof wakes, and TUI node views so both explicit
-    `knowledge_refs` submissions and `knowledge/<category>/<slug>.md` paths cited or disproved in
+    Single source of truth consumed by `record_markdown` and TUI node views so both explicit
+    `knowledge_refs` submissions and `knowledge/<category>/<slug>.md` paths cited in
     `causal_notes`, `branch_stop_reason`, `analysis_summary`, `probe_summary`, or `description`
     surface uniformly without modifying SQLite rows on read.
     """
