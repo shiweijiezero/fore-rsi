@@ -1128,15 +1128,6 @@ class PiAgentRuntime(AgentRuntime):
                     self.pending_settled_seq = None
                     raise RuntimeError("Headless Pi RPC process exited before settling the turn.")
 
-    async def watch_post_completion_tool_calls(self) -> None:
-        """Arm Pi's in-process stray-tool guard once a single-exit step commits (zero polling)."""
-        await self.step_completed_event.wait()
-        if self.closed or not self.step_completed or self.ipc_endpoint is None:
-            return
-        with suppress(OSError, TimeoutError, httpx2.HTTPError, ValueError):
-            async with asyncio.timeout(5.0), self.ipc_client() as client:
-                await client.post("/complete-step", json={"on_stray_tool": True})
-
     async def interrupt_completed_turn(self, *, force: bool = False) -> None:
         """Settle an idle (or forced post-exit) Pi turn in place via native RPC `abort` or TUI `esc`."""
         if not self.headless_active:

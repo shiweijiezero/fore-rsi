@@ -348,9 +348,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.awaiting_turn_start = False
             self.awaiting_start_deadline = None
             self.awaiting_background_tasks = False
-            self.background_wait_deadline = None
-            self.background_wait_started_wall = 0.0
-            self.background_wait_started_mono = 0.0
             self.subagents.clear_pending_spawns()
             self.completed_step_cancelled = False
             self.failure = None
@@ -1200,9 +1197,6 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.awaiting_turn_start = False
             self.awaiting_start_deadline = None
             self.awaiting_background_tasks = False
-            self.background_wait_deadline = None
-            self.background_wait_started_wall = 0.0
-            self.background_wait_started_mono = 0.0
             self.subagents.clear_pending_spawns()
             self.active_turn = False
             self.workflow_turn_active = False

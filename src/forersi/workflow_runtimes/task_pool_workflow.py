@@ -39,7 +39,7 @@ from forersi.agent_runtimes.usage.summary import (
     format_usd,
     normalize_short_harness,
 )
-from forersi.config import CanonicalHarness, Config, WorkflowConfig
+from forersi.config import Config, WorkflowConfig
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, read_json_object, write_private_text
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_session_snapshot
@@ -210,9 +210,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.map_flushed_seq = 0
         self.report_flushed_seq = 0
         self._last_chart_settlement_sig: _SettledChartSignature | None = None
-        self.cached_standby_targets: (
-            tuple[tuple[CanonicalHarness, str | None, str | None], ...] | None
-        ) = None
         self._pending_exhausted_harnesses: set[str] = set()
         self._watchdog_quota_overrides: tuple[int, dict[str, int | Literal["unlimited"]]] = (0, {})
         self._watchdog_quota_base_signatures: dict[str, list[dict[str, object]]] = {}
@@ -734,124 +731,6 @@ class TaskPoolWorkflow(BaseWorkflow):
             self._repair_role_quota(roles_map, role_name, target_quota)
         return roles_map
 
-    async def resolve_standby_harness_targets(
-        self,
-    ) -> tuple[tuple[CanonicalHarness, str | None, str | None], ...]:
-        """Discover locally installed and authenticated standby `(harness, lead_model, pool_model)` targets.
-
-        Cached per workflow process so multi-hour runs automatically fail over across other
-        locally signed-in backends (`codex`, `claude`, `antigravity`, `pi`) without pausing or
-        dropping warm compute reservations when one harness hits a rolling quota window.
-        """
-        if self.cached_standby_targets is not None:
-            return self.cached_standby_targets
-        if os.environ.get("FORERSI_ENABLE_STANDBY_FAILOVER") != "1":
-            self.cached_standby_targets = ()
-            return ()
-
-        fast_candidates: list[tuple[CanonicalHarness, str | None, str | None]] = []
-        for hk in DEFAULT_HARNESS_DETECTION_ORDER:
-            installed, has_creds = has_fast_local_harness_credentials(hk)
-            if hk == "antigravity" and installed and not has_creds:
-                from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
-
-                has_creds = bool(
-                    AntigravityAgentRuntime.session_gemini_api_keys(self.session_directory)
-                )
-            if installed and has_creds:
-                configured_model = default_harness_allocation_model(
-                    hk,
-                    session_directory=self.session_directory,
-                )
-                fast_candidates.append((hk, configured_model, configured_model))
-
-        async def verify_candidate(
-            candidate: tuple[CanonicalHarness, str | None, str | None],
-        ) -> tuple[CanonicalHarness, str | None, str | None] | None:
-            hk, lead_m, pool_m = candidate
-            rt_cls = get_agent_runtime_class(hk)
-            try:
-                async with asyncio.timeout(5.0):
-                    lead_ok = await rt_cls.can_open_standby(
-                        model=lead_m,
-                        session_dir=self.session_directory,
-                    )
-                    pool_ok = (
-                        lead_ok
-                        if pool_m == lead_m
-                        else await rt_cls.can_open_standby(
-                            model=pool_m,
-                            session_dir=self.session_directory,
-                        )
-                    )
-                if lead_ok and pool_ok:
-                    return candidate
-            except (TimeoutError, OSError, ValueError, RuntimeError):
-                return None
-            return None
-
-        verified = (
-            await asyncio.gather(*(verify_candidate(cand) for cand in fast_candidates))
-            if fast_candidates
-            else ()
-        )
-        self.cached_standby_targets = tuple(item for item in verified if item is not None)
-        return self.cached_standby_targets
-
-    async def with_standby_harness_allocations(
-        self,
-        effective_roles: Mapping[str, Sequence[AgentAllocation]],
-        *,
-        constraints: TaskConstraints | None = None,
-    ) -> dict[str, list[AgentAllocation]]:
-        """Append `quota=0` standby allocations for verified signed-in fallback harnesses onto active roles."""
-        normalized: dict[str, list[AgentAllocation]] = {
-            role_name: list(allocs) for role_name, allocs in effective_roles.items()
-        }
-        targets = await self.resolve_standby_harness_targets()
-        if not targets:
-            return normalized
-
-        require_priced = constraints is not None and constraints.cost_budget is not None
-        blocked_harnesses: set[str] = set(self.agent_scheduler.exhausted_harnesses)
-        blocked_harnesses.update(await asyncio.to_thread(self._effective_exhausted_harness_budgets))
-        if constraints is not None:
-            for harness_key, harness_budget in constraints.normalized_harness_budgets().items():
-                if harness_budget.token_budget == 0 or (
-                    harness_budget.cost_budget is not None and harness_budget.cost_budget <= 0.0
-                ):
-                    blocked_harnesses.add(harness_key)
-
-        default_harness = canonical_harness_name(self.default_agent_config.harness)
-        for role_name, allocs in normalized.items():
-            if role_name == "Coordinator" or not any(item.quota != 0 for item in allocs):
-                continue
-            present = {
-                canonical_harness_name(item.harness)
-                if item.harness is not None
-                else default_harness
-                for item in allocs
-            }
-            is_lead_role = role_name in LEAD_STANDBY_ROLE_NAMES
-            for hk, lead_m, pool_m in targets:
-                if hk in present or hk in blocked_harnesses:
-                    continue
-                chosen_model = lead_m if is_lead_role else pool_m
-                if require_priced and (
-                    chosen_model is None or resolve_model_pricing(chosen_model) is None
-                ):
-                    continue
-                allocs.append(
-                    AgentAllocation(
-                        harness=hk,
-                        model=chosen_model,
-                        effort=default_harness_effort(hk),
-                        quota=0,
-                    )
-                )
-                present.add(hk)
-        return normalized
-
     def _repair_role_quota(
         self,
         roles: dict[str, list[AgentAllocation]],
@@ -990,10 +869,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         )
         sub = revision.task_submission
         team = sub.agent_team
-        effective = await self.with_standby_harness_allocations(
-            self.effective_revision_team_roles(revision),
-            constraints=sub.constraints,
-        )
+        effective = self.effective_revision_team_roles(revision)
         async with self.agent_scheduler.role_quota_update(
             effective,
             auto_compact_tokens=team.effective_auto_compact_tokens,

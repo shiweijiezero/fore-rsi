@@ -190,9 +190,6 @@ def _apply_agy_status_snapshot_in_memory(
         runtime.awaiting_turn_start = False
         runtime.awaiting_start_deadline = None
         runtime.awaiting_background_tasks = False
-        runtime.background_wait_deadline = None
-        runtime.background_wait_started_wall = 0.0
-        runtime.background_wait_started_mono = 0.0
         runtime.subagents.clear_pending_spawns()
         runtime.active_turn = False
         runtime.workflow_turn_active = False
@@ -320,7 +317,6 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 runtime.tui_preempt_cancelled = False
                 runtime.pre_invocation_seen = True
                 runtime.awaiting_background_tasks = False
-                runtime.background_wait_deadline = None
                 runtime.idle_since = None
                 runtime.error_since = None
                 runtime.changed.notify_all()
@@ -444,7 +440,6 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                     if not accepted:
                         runtime.failure = error_detail or f"Antigravity turn ended: {reason}."
                         runtime.awaiting_background_tasks = False
-                        runtime.background_wait_deadline = None
                         runtime.workflow_turn_active = False
                         runtime.completed_step_cancelled = False
                     elif (
@@ -455,7 +450,6 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                         or runtime.pending_input_count > 0
                     ):
                         runtime.awaiting_background_tasks = False
-                        runtime.background_wait_deadline = None
                     elif (
                         not fully_idle
                         and not runtime.step_completed
@@ -463,16 +457,9 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                     ):
                         # Stage: `agy` backgrounds commands exceeding `WaitMsBeforeAsync` (10s) and
                         # prompts the model to pause its invocation until reactive task wakeup.
-                        now_mono = time.monotonic()
                         runtime.awaiting_background_tasks = True
-                        runtime.background_wait_started_wall = time.time()
-                        runtime.background_wait_started_mono = now_mono
-                        runtime.background_wait_deadline = (
-                            now_mono + runtime.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS
-                        )
                     else:
                         runtime.awaiting_background_tasks = False
-                        runtime.background_wait_deadline = None
                         runtime.workflow_turn_active = False
                         runtime.completed_step_cancelled = False
                 runtime.changed.notify_all()
