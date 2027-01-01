@@ -557,6 +557,16 @@ class Workgroups(Mapping[str, Workgroup]):
         )
         self.workgroups_by_name = {self.global_workgroup.workgroup_name: self.global_workgroup}
 
+    def _resolve_messages_directory(self) -> Path | None:
+        """Return `<team_root>/runtime/messages` for 1-to-1 mail provenance."""
+        with suppress(Exception):
+            root_wf = self.workflow.team_root_workflow()
+            shared_docs = getattr(root_wf, "shared_docs", None)
+            messages_dir = getattr(shared_docs, "messages_directory", None)
+            if isinstance(messages_dir, Path):
+                return messages_dir
+        return None
+
     def __getitem__(self, workgroup_name: str) -> Workgroup:
         """Return the registered `Workgroup` named `workgroup_name`."""
         return self.workgroups_by_name[workgroup_name]

@@ -324,6 +324,8 @@ async def retire_agent_onto_successor_seat(
         wg.saved_member_names.append(successor_name)
 
     if is_non_blind:
+        from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage
+
         await asyncio.to_thread(
             persist_rotation_seat_heritage,
             agent,
@@ -469,6 +471,8 @@ async def finalize_quota_failover_handoff(
     if not (prior_short and successor_short and successor_short != prior_short):
         return
     workgroup = agent.workgroup
+    from forersi.workflow_runtimes.handoffs.history import persist_rotation_seat_heritage
+
     await asyncio.to_thread(
         persist_rotation_seat_heritage,
         agent,

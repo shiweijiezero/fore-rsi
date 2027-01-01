@@ -1505,6 +1505,7 @@ def parse_codex_ephemeral_jsonl(
 ) -> EphemeralSubagentResult:
     """Extract final assistant text, error state, and normalized per-turn usage from `codex exec --json`."""
     import math
+
     detected_model = fallback_model
     messages: list[str] = []
     last_error: str | None = None

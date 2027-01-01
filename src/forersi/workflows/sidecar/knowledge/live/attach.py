@@ -107,6 +107,7 @@ class AttachedKnowledgeLiveSidecar:
     ) -> bool:
         """Deliver a Watchdog/teammate note immediately if running, or persist to `mailbox.sqlite3`."""
         from forersi.workflow_runtimes.mailbox import MessageDelivery
+
         cleaned = message.strip()
         if not cleaned or not self.is_enabled():
             return False

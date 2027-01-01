@@ -3206,7 +3206,6 @@ class AgentRuntime(ABC):
                                 reason=detail,
                                 retry_after_seconds=parse_burst_retry_delay_seconds(detail),
                                 now=burst_now,
-                                session_dir=inferred_session,
                             )
                             burst_cooled_profiles.add(current_profile)
                             next_burst_profile = (
@@ -3312,7 +3311,6 @@ class AgentRuntime(ABC):
                                 ),
                                 auth_expired=is_auth_fault,
                                 now=now,
-                                session_dir=inferred_session,
                             )
                             if is_auth_fault:
                                 auth_expired_records.append((current_profile, now))

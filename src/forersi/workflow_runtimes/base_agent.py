@@ -19,6 +19,7 @@ from typing import (
     Any,
     ClassVar,
     Literal,
+    cast,
     overload,
 )
 
@@ -704,6 +705,7 @@ class BaseAgent:
     def participates_in_node_active_work(self) -> bool:
         """Return whether turns on this role may bind or block exploration-node active work."""
         return True
+
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Return exploration ID(s) owning tokens consumed in the current turn, or `()` for session overhead."""
         return ()
@@ -3601,7 +3603,6 @@ class BaseAgent:
         ):
             return False
         await self.cancel_active_ephemeral_subagents()
-        pre_reset_files = self.agent_runtime.conversation_files()
         reset = await self.agent_runtime.reset_conversation()
         self.collect_undelivered_messages()
         should_clear_briefing = (

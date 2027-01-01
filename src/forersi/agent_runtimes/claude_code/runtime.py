@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import math
 import os
 import subprocess
 import sys
@@ -66,6 +67,7 @@ from forersi.agent_runtimes.claude_code.record_file import (
     snapshot_claude_member_transcript,
     snapshot_claude_portable_storage,
 )
+from forersi.agent_runtimes.claude_code.usage import extract_claude_cache_write_tokens
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
@@ -90,7 +92,7 @@ from forersi.agent_runtimes.tools.tool_mcp import (
     AgentTool,
     ToolMcpHost,
 )
-from forersi.agent_runtimes.usage.pricing import float_field, int_field
+from forersi.agent_runtimes.usage.pricing import estimate_call_cost, float_field, int_field
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import append_unique_lines, stage_runtime_asset, write_private_text
 
@@ -403,6 +405,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS: ClassVar[float] = 15.0
     HEADLESS_INTERRUPT_TIMEOUT_SECONDS: ClassVar[float] = 2.5
     HEADLESS_STREAM_POLL_INTERVAL_SECONDS: ClassVar[float] = 30.0
+    HEADLESS_IDLE_STALL_TIMEOUT_SECONDS: ClassVar[float] = 900.0
+    HEADLESS_TOOL_STALL_TIMEOUT_SECONDS: ClassVar[float] = 1_800.0
     HEADLESS_LEADER_EXIT_TIMEOUT_SECONDS: ClassVar[float] = 3.0
     HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS: ClassVar[float] = 2.0
     HEADLESS_PROCESS_WAIT_TIMEOUT_SECONDS: ClassVar[float] = 2.0

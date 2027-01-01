@@ -921,6 +921,7 @@ async def pause_inner_session(
     """Request cooperative clean-boundary pause over `herdr.sock` without killing experiments."""
     _ = clear_request_on_timeout
     from forersi.utils.terminal import send_forersi_command
+
     rec = WorkflowRunner.read_workflow_session(inner_dir)
     if not _is_inner_session_host_alive(rec):
         return True
@@ -933,7 +934,7 @@ async def pause_inner_session(
         if not _is_inner_session_host_alive(cur):
             return True
         now = monotonic()
-        if not cur.get("stopping_mode") and now >= next_resend_at:
+        if cur is not None and not cur.get("stopping_mode") and now >= next_resend_at:
             next_resend_at = now + 1.5
             await send_forersi_command(inner_dir.name, cmd, session_dir=inner_dir)
         await asyncio.sleep(0.5)

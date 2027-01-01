@@ -8,7 +8,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
@@ -276,31 +275,9 @@ async def run_agy_ephemeral_subagent(
             ]
             effective_cwd = ephemeral_ws.resolve() if use_ephemeral_ws_cwd else cwd
 
-            auth_started_at = time.monotonic()
-            effective_auth_wait = (
-                min(AGY_AUTH_WAIT_TIMEOUT_SECONDS, max(5.0, float(timeout_seconds)))
-                if timeout_seconds is not None
-                else AGY_AUTH_WAIT_TIMEOUT_SECONDS
+            remaining_timeout: float | None = (
+                float(timeout_seconds) if timeout_seconds is not None else None
             )
-            try:
-                await ensure_agy_headless_auth(
-                    executable,
-                    env,
-                    wait_timeout_seconds=effective_auth_wait,
-                )
-            except (RuntimeError, AccountLockTimeoutError) as error:
-                raise ToolError(f"Ephemeral `agy -p` failed: {error}") from error
-
-            remaining_timeout: float | None = None
-            if timeout_seconds is not None:
-                remaining_timeout = float(timeout_seconds) - (time.monotonic() - auth_started_at)
-                if remaining_timeout <= 0.0:
-                    return EphemeralSubagentResult(
-                        harness="agy",
-                        model=model,
-                        output="",
-                        timed_out=True,
-                    )
             stdout, stderr, code, timed_out = await run_headless_cli(
                 cmd,
                 cwd=effective_cwd,

@@ -35,7 +35,6 @@ from pydantic_core import PydanticUndefined
 
 from forersi.agent_runtimes import AgentTool
 from forersi.agent_runtimes.base_runtime import InboxMessage as RuntimeInboxMessage
-from forersi.workflow_runtimes.knowledge.shared_docs import SharedVisibilityScope
 from forersi.workflow_runtimes.mailbox import (
     MessagePriority,
     classify_message_priority,
