@@ -657,6 +657,7 @@ class ExplorationPool:
         reset_experiment: Literal["retry", "advance"] | None = None,
         record_entry: str | None = None,
         parent_entries: Mapping[str, str] | None = None,
+        _enqueue: tuple[str, int] | None = None,
         **fields: object,
     ) -> ExplorationItem:
         """Update an exploration node, refresh `record.md`, and append follow-ups.
@@ -672,19 +673,54 @@ class ExplorationPool:
                 --> append optional `record_entry` and attributed follow-ups on ancestor items
                 --> COMMIT (or restore files via `ExitStack`) --> fire `on_update`
         """
-        if not (changes or fields or record_entry or parent_entries or reset_experiment):
+        if not (
+            changes or fields or record_entry or parent_entries or reset_experiment or _enqueue
+        ):
             return self.get(exploration_id)
         now = self.sample_elapsed_seconds()
         pending_retry_archive: tuple[int, builtins.list[dict[str, object]]] | None = None
         with self.write_transaction() as (database, undo):
             item = self.fetch_item(database, exploration_id)
             merged_changes: dict[str, object] = {}
+            if _enqueue is not None:
+                req_label, min_seq = _enqueue
+                if item.status == "experimenting" and item.experiment_claimed_by:
+                    raise ValueError(
+                        f"Exploration #{exploration_id} is already claimed by "
+                        f"`{item.experiment_claimed_by}`."
+                    )
+                if (
+                    not changes
+                    and not fields
+                    and reset_experiment is None
+                    and record_entry is None
+                    and parent_entries is None
+                    and item.status == "queued_for_experiment"
+                    and item.experiment_claimed_by is None
+                    and item.experiment_requested_label == req_label
+                    and item.experiment_run_seq > 0
+                    and item.experiment_run_seq >= min_seq
+                ):
+                    return item
             if reset_experiment is not None:
                 reset_changes, pending_retry_archive = self._reset_experiment_round(
                     item, reset_experiment
                 )
                 merged_changes.update(reset_changes)
             merged_changes.update({**(changes or {}), **fields})
+            if _enqueue is not None:
+                req_label, min_seq = _enqueue
+                next_seq = max(item.experiment_run_seq, max(0, int(min_seq))) + 1
+                merged_changes.update(
+                    {
+                        "status": "queued_for_experiment",
+                        "estimated_seconds": None,
+                        "experiment_claimed_by": None,
+                        "experiment_requested_label": req_label,
+                        "experiment_run_seq": next_seq,
+                        "experiment_started_at_elapsed": None,
+                    }
+                )
             is_prior_settled_reuse = (
                 bool(merged_changes.get("reused_from", item.reused_from))
                 and item.status in SETTLED_EXPLORATION_STATUSES
@@ -1197,33 +1233,24 @@ class ExplorationPool:
         *,
         requested_label: str = "full",
         min_run_seq: int = 0,
+        updates: Mapping[str, object] | None = None,
+        reset_experiment: Literal["retry", "advance"] | None = None,
     ) -> ExplorationItem:
-        """Atomically enqueue `exploration_id` in SQLite, clearing any stale claim and advancing `experiment_run_seq`."""
+        """Atomically enqueue `exploration_id` in one `BEGIN IMMEDIATE` transaction.
+
+        Combines optional metadata `updates`, prior-round archiving (`reset_experiment`),
+        `status="queued_for_experiment"`, cleared claim fields, `experiment_requested_label`,
+        and strictly monotonic `experiment_run_seq` in a single SQLite write so no concurrent
+        `Experimenter` claim can race between status transition and queue metadata stamping.
+        """
         eid = exploration_id.strip().lstrip("#")
         label = (requested_label or "full").strip() or "full"
-        with self.write_transaction() as (database, _undo):
-            item = self.fetch_item(database, eid)
-            if (
-                item.status == "queued_for_experiment"
-                and item.experiment_claimed_by is None
-                and item.experiment_requested_label == label
-                and item.experiment_run_seq > 0
-                and item.experiment_run_seq >= min_run_seq
-            ):
-                return item
-            next_seq = max(item.experiment_run_seq, max(0, int(min_run_seq))) + 1
-            updated = item.model_copy(
-                update={
-                    "status": "queued_for_experiment",
-                    "experiment_claimed_by": None,
-                    "experiment_requested_label": label,
-                    "experiment_run_seq": next_seq,
-                    "experiment_started_at_elapsed": None,
-                }
-            )
-            database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
-        self._sync_node_record_file(eid, fallback_before=item, only_if_exists=True)
-        return updated
+        return self.update(
+            eid,
+            updates,
+            reset_experiment=reset_experiment,
+            _enqueue=(label, max(0, int(min_run_seq))),
+        )
 
     def claim_experiments(
         self,

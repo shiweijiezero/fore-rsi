@@ -525,7 +525,6 @@ class ExplorerPoolDriver:
                 item = wf.exploration_pool.get(wid)
             settled_externally = item is None or item.status in SETTLED_EXPLORATION_STATUSES
             if settled_externally:
-                wf.experiments.pop_returned_reason(wid)
                 stop_reason = (item.branch_stop_reason or "").strip() if item is not None else ""
                 checker_note = (item.checker_conclusion or "").strip() if item is not None else ""
                 detail = stop_reason or checker_note
@@ -542,10 +541,7 @@ class ExplorerPoolDriver:
                 nxt = ExplorerStep.SELECT_DIRECTION
             else:
                 assert item is not None
-                returned_reason = wf.experiments.pop_returned_reason(wid)
-                if returned_reason:
-                    slot.feedback = f"Experimenter returned #{wid}: {returned_reason}"
-                elif item.experiment_summary and (
+                if item.experiment_summary and (
                     not item.experiment_result
                     or item.experiment_summary.lower().startswith("returned:")
                 ):

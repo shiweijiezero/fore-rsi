@@ -298,11 +298,6 @@ class ExperimenterDriver:
         _ = observer_seat
         return self._build_queue_entries(self.workflow.exploration_pool.list())
 
-    def pop_returned_reason(self, exploration_id: str) -> str | None:
-        """Compatibility hook; return reasons persist directly in SQLite `experiment_summary`."""
-        _ = exploration_id
-        return None
-
     # ------------------------------------------------------------------
     # SQLite-backed queue mutations, claims, results, and check-in sleep
     # ------------------------------------------------------------------
@@ -333,26 +328,68 @@ class ExperimenterDriver:
         with self._state_lock:
             self._checkin_timers.clear()
 
+    def notify_experiment_enqueued(self, exploration_id: str) -> None:
+        """Wake Experimenters after an atomic SQLite enqueue, draining immediately when quota is 0."""
+        if not (eid := exploration_id.strip().lstrip("#")):
+            return
+        self._signal_item_event(eid)
+        if self.workflow.authorized_experimenter_slots() == 0:
+            self.drain_queue_when_zero_experimenter_quota()
+            return
+        self.notify_queue()
+
     def enqueue_experiment(
         self,
         exploration_id: str,
         *,
         evaluation_mode: EvaluationMode = "full",
     ) -> None:
-        """Enqueue `exploration_id` atomically in SQLite and wake Experimenters."""
+        """Atomically enqueue `exploration_id` in SQLite and wake Experimenters."""
         if not (eid := exploration_id.strip().lstrip("#")):
             return
         normalized_mode = (evaluation_mode or "full").strip() or "full"
         self.workflow.exploration_pool.enqueue_experiment_item(
             eid,
             requested_label=normalized_mode,
-            min_run_seq=self._existing_disk_run_seq(eid),
+            min_run_seq=self.existing_disk_run_seq(eid),
         )
-        self._signal_item_event(eid)
-        if self.workflow.authorized_experimenter_slots() == 0:
+        self.notify_experiment_enqueued(eid)
+
+    def reconcile_quota_claims(self, desired_workers: int) -> None:
+        """Drain queue when quota is 0, or release orphaned SQLite claims held by over-quota seats."""
+        cap = max(0, int(desired_workers))
+        if cap == 0:
             self.drain_queue_when_zero_experimenter_quota()
             return
-        self.notify_queue()
+        authorized_seats = {f"experimenter-{idx + 1}" for idx in range(cap)}
+        active_busy_seats: set[str] = set()
+        with self._state_lock:
+            for slot in self._slots.values():
+                if slot.running and slot.turn_active:
+                    active_busy_seats.add(_logical_seat_name(slot.seat_name))
+        orphaned_raw_owners: set[str] = set()
+        orphaned_logical: set[str] = set()
+        for item in self.workflow.exploration_pool.list_experiment_queue():
+            if not item.experiment_claimed_by:
+                continue
+            logical = _logical_seat_name(item.experiment_claimed_by)
+            if logical not in authorized_seats and logical not in active_busy_seats:
+                orphaned_raw_owners.add(item.experiment_claimed_by)
+                orphaned_logical.add(logical)
+        if not orphaned_raw_owners:
+            return
+        for logical in sorted(orphaned_logical):
+            with self._state_lock:
+                had_timer = self._checkin_timers.pop(logical, None) is not None
+            if had_timer:
+                _persist_watched_pids(self.worker_dir(logical), ())
+        released_any = False
+        for raw_owner in sorted(orphaned_raw_owners):
+            if self.workflow.exploration_pool.release_experiment_claims(seat_name=raw_owner):
+                released_any = True
+        if released_any:
+            self.workflow.request_report_refresh()
+            self.notify_queue()
 
     def drain_queue_when_zero_experimenter_quota(self) -> list[str]:
         """Auto-return queued/experimenting candidates when Experimenter quota drops to 0."""
@@ -567,12 +604,7 @@ class ExperimenterDriver:
                 direction = normalized_record.metric_directions.get(name) or fb_dir
                 unit = normalized_record.metric_units.get(name) or fb_unit
                 existing_m = merged.get((normalized_record.label, name))
-                if (
-                    all_checks_ok
-                    and existing_m is not None
-                    and existing_m.status == "valid"
-                    and metric_status != "valid"
-                ):
+                if not is_canonical and existing_m is not None and existing_m.status == "valid":
                     continue
                 merged[normalized_record.label, name] = ExperimentMetricResult(
                     condition=normalized_record.label,
@@ -839,11 +871,13 @@ class ExperimenterDriver:
         return changed
 
     def ensure_worker_capacity(self, max_workers: int) -> bool:
-        """Ensure worker coroutines exist for `0..max_workers-1`; return `True` if seat names grew."""
-        scaled_up = self.ensure_saved_slot_names(max_workers)
+        """Ensure worker coroutines exist for `0..max_workers-1` and reconcile over-quota SQLite claims."""
+        cap = max(0, int(max_workers))
+        scaled_up = self.ensure_saved_slot_names(cap)
+        self.reconcile_quota_claims(cap)
         if (workspace_id := self.workflow.active_pool_workspace_id) is None:
             return scaled_up
-        for idx in range(max(0, int(max_workers))):
+        for idx in range(cap):
             slot = self._slot(idx)
             if slot.task is None or slot.task.done():
                 slot.task = self.workflow.spawn_pool_worker_task(
@@ -1301,7 +1335,8 @@ class ExperimenterDriver:
             / f"run-{max(1, run_seq):02d}"
         ).resolve()
 
-    def _existing_disk_run_seq(self, exploration_id: str) -> int:
+    def existing_disk_run_seq(self, exploration_id: str) -> int:
+        """Return the highest existing `artifacts/run-NN` sequence index on disk for `exploration_id`."""
         artifacts_dir = (
             self.workflow.exploration_pool.item_directory(exploration_id) / "artifacts"
         ).resolve()
@@ -1365,7 +1400,7 @@ class ExperimenterDriver:
             eid = item.exploration_id
             item_dir = self.workflow.exploration_pool.item_directory(eid).resolve()
             artifacts_dir = (item_dir / "artifacts").resolve()
-            run_seq = max(1, item.experiment_run_seq or self._existing_disk_run_seq(eid) or 1)
+            run_seq = max(1, item.experiment_run_seq or self.existing_disk_run_seq(eid) or 1)
             run_dir = (artifacts_dir / f"run-{run_seq:02d}").resolve()
             with suppress(OSError):
                 run_dir.mkdir(parents=True, exist_ok=True)
@@ -1454,6 +1489,7 @@ class ExperimenterDriver:
             slot.saved_agent_name = ""
             archive_unspawned_member_retirement(self.workflow, EXPERIMENTERS_WORKGROUP_NAME, saved)
             trimmed = True
+        self.reconcile_quota_claims(desired_workers)
         return trimmed
 
     async def _build_prompt(

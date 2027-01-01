@@ -452,7 +452,7 @@ forersi resume --session /data/runs/sglang-round1
 
 如果评测必须在外部隔离集群上由人工手动运行，可在在跑实验结束后把 Experimenter 并发数设为 0（按 `b` 调整或通知 Coordinator）。候选节点进入实验队列后，打开 `<output-dir>/<session>/explorations/<id>/record.md` 查看其工作区路径（`workspaces/<id>/`）与评测要求。
 
-在外部集群跑完评测后，将原始日志与产物放进该节点的 `artifacts/` 目录，并在聊天窗把节点编号、运行标签（如 `"fast"` 或 `"full"`）、核心数值指标、通过检查项、产物路径与耗时发给 Coordinator。Coordinator 会按与 `submit_result` 相同的结构调用 `relay_experiment_result` 落库，并立即唤醒对应的 `Explorer`。
+在外部集群跑完评测后，将原始日志与产物放进该节点的 `artifacts/` 目录，并在聊天窗把节点编号、运行标签（如 `"fast"` 或 `"full"`）、显式结果类型 `kind`（`"canonical"`、`"diagnostic"` 或 `"early_stopped"`）、带逐项 `direction`（`"higher"` 或 `"lower"`）与可选单位的核心数值指标、通过检查项、产物路径与耗时发给 Coordinator。Coordinator 会按与 `submit_result` 相同的结构调用 `relay_experiment_result` 落库，并立即唤醒对应的 `Explorer`。
 
 </details>
 

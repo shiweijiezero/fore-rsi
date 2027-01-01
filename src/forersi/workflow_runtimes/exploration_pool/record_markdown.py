@@ -571,7 +571,7 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                         for p in rec.artifacts[:3]
                     )
                     bits.append(f"artifacts: {art_txt}")
-                label_tag = f"{rec.label} | early_stopped" if rec.early_stopped else rec.label
+                label_tag = rec.label if rec.kind == "canonical" else f"{rec.label} | {rec.kind}"
                 raw_res = f"- Result {_format_inline_code(f'[{label_tag}]')}: {'; '.join(bits) or 'recorded'}"
                 r_lines.append(_clip_prose_bytes(raw_res, max_bytes=res_line_budget))
             if len(explorer_results) > res_cap:

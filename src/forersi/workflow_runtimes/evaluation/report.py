@@ -132,11 +132,11 @@ class ExperimentResultRecord(BaseModel):
         )
     )
     kind: ExperimentResultKind = Field(
-        default="canonical",
         description=(
-            "Explicit result category: `'canonical'` for full protocol runs eligible for `mature`, "
-            "`'diagnostic'` for fast screens/probes/smoke/ablation slices (recorded as `reference`), "
-            "or `'early_stopped'` for runs stopped early before completion (recorded as `reference`)."
+            "Required explicit result category: `'canonical'` for full protocol runs eligible for "
+            "`mature`, `'diagnostic'` for fast screens/probes/smoke/ablation slices (recorded as "
+            "`reference`), or `'early_stopped'` for runs stopped early before completion (recorded "
+            "as `reference`)."
         ),
     )
     metrics: Annotated[
@@ -230,7 +230,7 @@ class ExperimentResultRecord(BaseModel):
                     payload.setdefault("early_stopped", False)
         elif raw_early is True:
             payload["kind"] = "early_stopped"
-        else:
+        elif from_storage:
             payload["kind"] = "canonical"
             payload.setdefault("early_stopped", False)
 
@@ -252,6 +252,21 @@ class ExperimentResultRecord(BaseModel):
                 merged_units = dict(existing_units) if isinstance(existing_units, Mapping) else {}
                 merged_units.update(units)
                 payload["metric_units"] = merged_units
+        elif not from_storage and isinstance(raw_metrics, Mapping) and raw_metrics:
+            raw_dirs = payload.get("metric_directions")
+            missing_dirs = [
+                str(k)
+                for k in raw_metrics
+                if not isinstance(raw_dirs, Mapping)
+                or k not in raw_dirs
+                or raw_dirs[k] not in ("higher", "lower")
+            ]
+            if missing_dirs:
+                names = ", ".join(repr(n) for n in missing_dirs)
+                raise ValueError(
+                    f"Metric(s) {names} must declare explicit 'direction' ('higher' or 'lower'). "
+                    "Pass `metrics` as [{'name': str, 'value': number, 'direction': 'higher'|'lower'}]."
+                )
         return payload
 
     @field_validator("candidate_id", mode="before")

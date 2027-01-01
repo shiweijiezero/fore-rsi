@@ -461,8 +461,13 @@ def build_agent_team_snapshot(
                 slot_meta[bex] = ("await_experiment", eid)
         elif it.status == "experimenting":
             act_exp.add(eid)
-            if bev:
-                _append_uniq(exp_items.setdefault(bev, []), eid)
+            claim_seat = (
+                split_member_reference(it.experiment_claimed_by)[1]
+                if it.experiment_claimed_by
+                else bev
+            )
+            if claim_seat:
+                _append_uniq(exp_items.setdefault(claim_seat, []), eid)
             if bex and (bex not in slot_meta or slot_meta[bex] == (None, None)):
                 slot_meta[bex] = ("await_experiment", eid)
         elif (

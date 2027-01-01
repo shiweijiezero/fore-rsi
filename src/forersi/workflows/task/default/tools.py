@@ -1270,16 +1270,20 @@ class ExplorerAgent(BaseAgent):
         archive_mode: Literal["retry", "advance"] | None = (
             ("advance" if has_verified_screen else "retry") if has_unarchived else None
         )
-        updates["status"] = "queued_for_experiment"
-        updates["estimated_seconds"] = None
         try:
-            self.workflow.exploration_pool.update(eid, updates, reset_experiment=archive_mode)
+            self.workflow.exploration_pool.enqueue_experiment_item(
+                eid,
+                requested_label=(evaluation_mode or "full").strip() or "full",
+                min_run_seq=self.workflow.experiments.existing_disk_run_seq(eid),
+                updates=updates,
+                reset_experiment=archive_mode,
+            )
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
         slot.experiment_return_step = return_step
         slot.feedback = None
         self.step_next_state = ExplorerStep.AWAIT_EXPERIMENT
-        self.workflow.experiments.enqueue_experiment(eid, evaluation_mode=evaluation_mode)
+        self.workflow.experiments.notify_experiment_enqueued(eid)
 
     async def submit_for_check(
         self,

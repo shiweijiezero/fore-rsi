@@ -33,7 +33,6 @@ __all__ = [
     "PendingCheckCheckpoint",
     "TaskDefaultWorkflowCheckpoint",
     "checkpoint_file_path",
-    "is_canonical_evaluation_mode",
     "load_checkpoint",
     "save_checkpoint",
 ]
@@ -43,11 +42,6 @@ EXPLORERS_WORKGROUP_NAME = "explorers"
 EXPERIMENTERS_WORKGROUP_NAME = "experimenters"
 
 type EvaluationMode = str
-
-
-def is_canonical_evaluation_mode(mode: str | None) -> bool:
-    """Return `True` when `mode` requests full/canonical evaluation."""
-    return (mode or "").strip().lower() in ("", "full", "canonical")
 
 
 class PendingCheckCheckpoint(BaseModel):
