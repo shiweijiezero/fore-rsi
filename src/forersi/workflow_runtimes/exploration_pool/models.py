@@ -309,10 +309,6 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Source `<session> #<id>` when adopted from a `--reference` session.",
     )
-    required_parent_exploration_id: SingleLineText | None = Field(
-        default=None,
-        description="Assigned continuation parent ID that must remain in `parent_exploration_ids` across updates and retries.",
-    )
     provisioned_from_parent_id: SingleLineText | None = Field(
         default=None,
         description="Actual parent or ancestor exploration ID whose checkout materialized this node's starting workspace.",

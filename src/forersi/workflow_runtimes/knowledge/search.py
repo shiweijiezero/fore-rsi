@@ -46,7 +46,7 @@ __all__ = [
     "tokenize_bilingual",
 ]
 
-_SCHEMA_VERSION = "4"
+_SCHEMA_VERSION = "5"
 _SQLITE_BUSY_TIMEOUT_MS = 30_000
 _AUTO_FAST_SYNC_DOC_THRESHOLD = 2000
 _MAX_APPLICABILITY_CHARS = 4000
@@ -54,13 +54,24 @@ _MAX_BOUNDARIES_CHARS = 8000
 _MAX_BODY_EXCERPT_CHARS = 18000
 _MAX_SNIPPET_CHARS = 260
 _MAX_QUERY_TOKENS = 24
+_SNIPPET_START_MARK = "\x01"
+_SNIPPET_END_MARK = "\x02"
 
 _SQLITE_BUSY = 5
 _SQLITE_LOCKED = 6
 _SQLITE_CORRUPT = 11
 _SQLITE_NOTADB = 26
 
-_TOKEN_EXTRACT_RE = re.compile(r"[a-z0-9]+|[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+_CJK_CHAR_CLASS = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_TOKEN_EXTRACT_RE = re.compile(rf"[A-Za-z0-9]+|[{_CJK_CHAR_CLASS}]+")
+_CAMEL_SPLIT_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
+_CJK_SINGLE_RE = re.compile(rf"([{_CJK_CHAR_CLASS}])")
+_ASCII_CAMEL_WORD_RE = re.compile(r"[A-Za-z0-9]+")
+_CJK_ADJACENT_SPACE_RE = re.compile(rf"(?<=[{_CJK_CHAR_CLASS}])\s+(?=[{_CJK_CHAR_CLASS}])")
+_CJK_PUNCT_SPACE_RE = re.compile(
+    rf"(?<=[{_CJK_CHAR_CLASS}A-Za-z0-9])\s+(?=[，。；：、！？）】》])|(?<=[，。；：、！？（【《])\s+(?=[{_CJK_CHAR_CLASS}A-Za-z0-9])"
+)
+_ASCII_TO_CJK_SPACE_RE = re.compile(rf"(?<=[A-Za-z0-9])\s+(?=[{_CJK_CHAR_CLASS}])")
 
 _APPLICABILITY_HEADINGS: frozenset[str] = frozenset({"applicability", "适用场景"})
 _BOUNDARY_HEADINGS: frozenset[str] = frozenset(
@@ -94,18 +105,76 @@ class KnowledgeSearchSyncStats:
     unchanged: int = 0
 
 
+def _split_camel_parts(chunk: str) -> list[str]:
+    """Split mixed-case CamelCase identifiers (`FlashAttention`, `CUDAKernel`) while preserving uniform tokens (`sm90`, `CUDA`)."""
+    if chunk.islower() or chunk.isupper() or chunk.isdigit():
+        return [chunk]
+    parts = _CAMEL_SPLIT_RE.findall(chunk)
+    return parts if len(parts) > 1 else [chunk]
+
+
 def tokenize_bilingual(text: str) -> str:
-    """Tokenize English/ASCII words and CJK character bigrams into space-separated FTS5 terms."""
+    """Tokenize English/CamelCase words and CJK unigrams/bigrams into space-separated FTS5 terms."""
     if not text:
         return ""
     tokens: list[str] = []
-    for match in _TOKEN_EXTRACT_RE.finditer(text.lower()):
+    for match in _TOKEN_EXTRACT_RE.finditer(text):
         chunk = match.group(0)
-        if chunk[0].isascii() or len(chunk) == 1:
+        if chunk[0].isascii():
+            parts = _split_camel_parts(chunk)
+            lowered_parts = [p.lower() for p in parts]
+            tokens.extend(lowered_parts)
+            if len(lowered_parts) > 1:
+                tokens.append(chunk.lower())
+        elif len(chunk) == 1:
             tokens.append(chunk)
         else:
-            tokens.extend(chunk[idx : idx + 2] for idx in range(len(chunk) - 1))
+            for idx, ch in enumerate(chunk):
+                tokens.append(ch)
+                if idx + 1 < len(chunk):
+                    tokens.append(chunk[idx : idx + 2])
     return " ".join(tokens)
+
+
+def _prepare_fts_text(text: str) -> tuple[str, str]:
+    """Prepare readable FTS5 text (CJK char-spaced + CamelCase-split) and compound lowercase aliases.
+
+    Preserves original ASCII casing, punctuation, and snake_case identifiers so FTS5 `snippet()`
+    returns genuine, readable hit context while `unicode61` indexes CJK unigrams, adjacent CJK
+    phrases, and CamelCase subwords accurately.
+    """
+    if not text:
+        return "", ""
+    aliases: list[str] = []
+    seen_aliases: set[str] = set()
+
+    def _expand_ascii(match: re.Match[str]) -> str:
+        word = match.group(0)
+        parts = _split_camel_parts(word)
+        if len(parts) <= 1:
+            return word
+        compound = word.lower()
+        if compound not in seen_aliases:
+            seen_aliases.add(compound)
+            aliases.append(compound)
+        return " ".join(parts)
+
+    camel_expanded = _ASCII_CAMEL_WORD_RE.sub(_expand_ascii, text)
+    cjk_spaced = _CJK_SINGLE_RE.sub(r" \1 ", camel_expanded)
+    normalized = " ".join(cjk_spaced.split())
+    return normalized, " ".join(aliases)
+
+
+def _clean_fts_snippet(raw_snippet: str) -> str:
+    """Strip FTS5 highlight sentinels and restore natural spacing across CJK text and punctuation."""
+    plain = raw_snippet.replace(_SNIPPET_START_MARK, "").replace(_SNIPPET_END_MARK, "")
+    plain = _CJK_ADJACENT_SPACE_RE.sub("", plain)
+    plain = _CJK_PUNCT_SPACE_RE.sub("", plain)
+    plain = _ASCII_TO_CJK_SPACE_RE.sub(" ", plain)
+    cleaned = " ".join(plain.split())
+    if len(cleaned) <= _MAX_SNIPPET_CHARS:
+        return cleaned
+    return cleaned[: _MAX_SNIPPET_CHARS - 1].rstrip() + "…"
 
 
 def resolve_knowledge_search_session_dir(workflow: object) -> Path:
@@ -292,13 +361,14 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
                 boundaries_tok,
                 body_tok,
                 rel_path_tok,
+                aliases_tok,
                 root_key_tok,
                 tokenize='unicode61 remove_diacritics 2'
             )
             """
         )
         conn.execute(
-            "INSERT INTO kb_fts(kb_fts, rank) VALUES ('rank', 'bm25(6.0, 4.0, 3.0, 3.0, 1.0, 2.0, 0.0)')"
+            "INSERT INTO kb_fts(kb_fts, rank) VALUES ('rank', 'bm25(6.0, 4.0, 3.0, 3.0, 1.0, 2.0, 1.5, 0.0)')"
         )
         conn.execute(
             "INSERT OR REPLACE INTO kb_meta(key, value) VALUES ('schema_version', ?)",
@@ -331,6 +401,9 @@ def _extract_card_search_fields(
                 active_fence = None
             continue
         if active_fence is not None:
+            if stripped:
+                target_bucket = current_bucket if current_bucket is not None else body_lines
+                target_bucket.append(stripped)
             continue
         if not title and raw_line.startswith("# ") and not raw_line.startswith("## "):
             title = raw_line[2:].strip()
@@ -438,12 +511,27 @@ def _upsert_card_row(
         raw_text,
         fallback_stem=full_path.stem,
     )
-    title_tok = tokenize_bilingual(title)
-    summary_tok = tokenize_bilingual(summary)
-    app_tok = tokenize_bilingual(applicability)
-    bound_tok = tokenize_bilingual(boundaries)
-    body_tok = tokenize_bilingual(body_excerpt)
-    rel_tok = tokenize_bilingual(rel_posix.removesuffix(".md"))
+    title_tok, title_aliases = _prepare_fts_text(title)
+    summary_tok, summary_aliases = _prepare_fts_text(summary)
+    app_tok, app_aliases = _prepare_fts_text(applicability)
+    bound_tok, bound_aliases = _prepare_fts_text(boundaries)
+    body_tok, body_aliases = _prepare_fts_text(body_excerpt)
+    rel_tok, rel_aliases = _prepare_fts_text(rel_posix.removesuffix(".md"))
+    aliases_tok = " ".join(
+        dict.fromkeys(
+            tok
+            for part in (
+                title_aliases,
+                summary_aliases,
+                app_aliases,
+                bound_aliases,
+                body_aliases,
+                rel_aliases,
+            )
+            if part
+            for tok in part.split()
+        )
+    )
 
     if existing_doc_id is not None:
         conn.execute(
@@ -470,11 +558,21 @@ def _upsert_card_row(
         """
         INSERT INTO kb_fts(
             rowid, title_tok, summary_tok, applicability_tok, boundaries_tok,
-            body_tok, rel_path_tok, root_key_tok
+            body_tok, rel_path_tok, aliases_tok, root_key_tok
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (doc_id, title_tok, summary_tok, app_tok, bound_tok, body_tok, rel_tok, root_tok),
+        (
+            doc_id,
+            title_tok,
+            summary_tok,
+            app_tok,
+            bound_tok,
+            body_tok,
+            rel_tok,
+            aliases_tok,
+            root_tok,
+        ),
     )
 
 
@@ -750,21 +848,80 @@ def sync_knowledge_search_index(
 
 
 def _build_fts_queries(query: str) -> tuple[str | None, str | None]:
-    raw_tokens = tokenize_bilingual(query).split()
-    unique_tokens: list[str] = []
-    seen: set[str] = set()
-    for tok in raw_tokens:
-        if tok not in seen:
-            seen.add(tok)
-            unique_tokens.append(tok)
-            if len(unique_tokens) >= _MAX_QUERY_TOKENS:
-                break
-    if not unique_tokens:
+    """Build `(and_expr, or_expr)` FTS5 MATCH clauses supporting CamelCase, CJK unigrams, and CJK phrases."""
+    and_clauses: list[str] = []
+    or_clauses: list[str] = []
+    seen_and: set[str] = set()
+    seen_or: set[str] = set()
+
+    def _add_and(clause: str) -> None:
+        if clause not in seen_and and len(and_clauses) < _MAX_QUERY_TOKENS:
+            seen_and.add(clause)
+            and_clauses.append(clause)
+
+    def _add_or(clause: str) -> None:
+        if clause not in seen_or and len(or_clauses) < _MAX_QUERY_TOKENS:
+            seen_or.add(clause)
+            or_clauses.append(clause)
+
+    for match in _TOKEN_EXTRACT_RE.finditer(query):
+        chunk = match.group(0)
+        if chunk[0].isascii():
+            parts = [p.lower() for p in _split_camel_parts(chunk)]
+            if len(parts) > 1:
+                compound = chunk.lower()
+                split_and = " AND ".join(f'"{part}"' for part in parts)
+                _add_and(f'(({split_and}) OR "{compound}")')
+                _add_or(f'"{compound}"')
+                for part in parts:
+                    _add_or(f'"{part}"')
+            else:
+                quoted = f'"{parts[0]}"'
+                _add_and(quoted)
+                _add_or(quoted)
+        elif len(chunk) == 1:
+            quoted = f'"{chunk}"'
+            _add_and(quoted)
+            _add_or(quoted)
+        else:
+            phrase = '"' + " ".join(chunk) + '"'
+            _add_and(phrase)
+            for idx in range(len(chunk) - 1):
+                bigram_phrase = f'"{chunk[idx]} {chunk[idx + 1]}"'
+                _add_or(bigram_phrase)
+            if len(chunk) == 2:
+                _add_or(f'"{chunk[0]}"')
+                _add_or(f'"{chunk[1]}"')
+
+    if not and_clauses:
         return None, None
-    quoted = [f'"{tok}"' for tok in unique_tokens]
-    and_expr = " ".join(quoted)
-    or_expr = " OR ".join(quoted) if len(quoted) > 1 else None
+    and_expr = " AND ".join(and_clauses)
+    or_expr = (
+        " OR ".join(or_clauses) if (len(or_clauses) > 1 or or_clauses != and_clauses) else None
+    )
     return and_expr, or_expr
+
+
+def _select_best_fts_snippet(
+    candidates: Sequence[str | None],
+    *,
+    fallback_snippet: str,
+) -> str:
+    """Pick the highest-hit FTS5 `snippet()` window across content columns, falling back to `fallback_snippet`."""
+    best_raw = ""
+    best_hits = 0
+    for raw in candidates:
+        if not raw:
+            continue
+        hit_count = raw.count(_SNIPPET_START_MARK)
+        if hit_count > best_hits:
+            best_hits = hit_count
+            best_raw = raw
+    if best_hits > 0:
+        cleaned = _clean_fts_snippet(best_raw)
+        if cleaned:
+            return cleaned
+    return fallback_snippet
 
 
 def _escape_like_prefix(prefix: str) -> str:
@@ -834,19 +991,27 @@ def search_knowledge(
             escaped = _escape_like_prefix(clean_prefix_stem)
             prefix_sql = " AND (d.rel_path LIKE ? ESCAPE '\\' OR d.rel_path = ?)"
             prefix_params = [f"{escaped}/%", f"{clean_prefix_stem}.md"]
-            prefix_tokens = tokenize_bilingual(clean_prefix_stem).split()
-            if prefix_tokens:
-                quoted_pfx = " ".join(f'"{tok}"' for tok in prefix_tokens[:12])
+            prefix_tokens, _ = _prepare_fts_text(clean_prefix_stem)
+            prefix_terms = [t.lower() for t in _TOKEN_EXTRACT_RE.findall(prefix_tokens)]
+            if prefix_terms:
+                quoted_pfx = " ".join(f'"{tok}"' for tok in prefix_terms[:12])
                 prefix_fts_clause = f"rel_path_tok : ({quoted_pfx}) AND "
 
         # Drive the join strictly from `kb_fts` using FTS5's native `ORDER BY rank` index while
         # filtering `root_key_tok` (and optional `rel_path_tok`) inside FTS5 to prevent cross-root
-        # Top-K starvation.
+        # Top-K starvation, and extract real hit context via native FTS5 `snippet()`.
         inner_limit = max(bounded_limit * 4, 64)
         sql = (
-            "SELECT d.root_path, d.rel_path, d.title, d.summary, d.snippet, f.rank AS rank_score "
+            "SELECT d.root_path, d.rel_path, d.title, d.summary, d.snippet, f.rank AS rank_score, "
+            "f.snip_bound, f.snip_app, f.snip_body, f.snip_sum, f.snip_title "
             "FROM ("
-            "  SELECT rowid, rank FROM kb_fts WHERE kb_fts MATCH ? ORDER BY rank LIMIT ?"
+            "  SELECT rowid, rank, "
+            "    snippet(kb_fts, 3, char(1), char(2), '…', 28) AS snip_bound, "
+            "    snippet(kb_fts, 2, char(1), char(2), '…', 28) AS snip_app, "
+            "    snippet(kb_fts, 4, char(1), char(2), '…', 28) AS snip_body, "
+            "    snippet(kb_fts, 1, char(1), char(2), '…', 28) AS snip_sum, "
+            "    snippet(kb_fts, 0, char(1), char(2), '…', 16) AS snip_title "
+            "  FROM kb_fts WHERE kb_fts MATCH ? ORDER BY rank LIMIT ?"
             ") AS f "
             "JOIN kb_docs AS d ON d.doc_id = f.rowid "
             f"WHERE d.root_path IN ({placeholders}){prefix_sql} "
@@ -856,23 +1021,44 @@ def search_knowledge(
 
         hits: list[KnowledgeSearchHit] = []
         seen_keys: set[tuple[str, str]] = set()
-        for expr in (and_expr, or_expr):
-            if expr is None or hits:
+        for pass_idx, expr in enumerate((and_expr, or_expr)):
+            if expr is None or len(hits) >= bounded_limit:
                 break
+            is_or_backfill = pass_idx > 0
             match_expr = f"{root_fts_clause}{prefix_fts_clause}({expr})"
             rows = conn.execute(
                 sql,
                 [match_expr, inner_limit, *root_strs, *prefix_params, bounded_limit],
             ).fetchall()
-            for r_root, r_rel, r_title, r_summary, r_snippet, r_score in rows:
+            has_positive_hit = any(h.score > 0.0 for h in hits)
+            for (
+                r_root,
+                r_rel,
+                r_title,
+                r_summary,
+                r_fallback_snippet,
+                r_score,
+                snip_bound,
+                snip_app,
+                snip_body,
+                snip_sum,
+                snip_title,
+            ) in rows:
                 key = (str(r_root), str(r_rel))
                 if key in seen_keys:
+                    continue
+                score = round(-float(r_score), 4)
+                if is_or_backfill and has_positive_hit and score <= 0.0:
                     continue
                 root_path = Path(str(r_root))
                 card_path = root_path / str(r_rel)
                 if not card_path.is_file() or card_path.is_symlink():
                     continue
                 seen_keys.add(key)
+                resolved_snippet = _select_best_fts_snippet(
+                    (snip_bound, snip_app, snip_body, snip_sum, snip_title),
+                    fallback_snippet=str(r_fallback_snippet),
+                )
                 hits.append(
                     KnowledgeSearchHit(
                         root=root_path,
@@ -880,10 +1066,12 @@ def search_knowledge(
                         path=card_path,
                         title=str(r_title),
                         summary=str(r_summary),
-                        score=round(-float(r_score), 4),
-                        snippet=str(r_snippet),
+                        score=score,
+                        snippet=resolved_snippet,
                     )
                 )
+                if score > 0.0:
+                    has_positive_hit = True
                 if len(hits) >= bounded_limit:
                     break
         return hits

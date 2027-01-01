@@ -25,6 +25,7 @@ from ..agents import (
     KnowledgeWorkflowBase,
     SurveyKnowledgeAgent,
 )
+from ..common import ensure_rotated_knowledge_lead
 from . import COMMON_PROMPTS_DIR, PROMPTS_DIR
 
 __all__ = [
@@ -105,8 +106,11 @@ class SidecarKnowledgeSurveyWorkflow(
             agent = await self._execute_screening_step(agent, target_kb_dir)
             if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
                 return
-        if await self.rotate_lead_if_needed(agent, allow_active_worktree_relay=True):
-            agent = await self.ensure_lead_member(workspace_id)
+        agent = await ensure_rotated_knowledge_lead(
+            self,
+            workspace_id,
+            allow_active_worktree_relay=True,
+        )
         if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
             return
 
