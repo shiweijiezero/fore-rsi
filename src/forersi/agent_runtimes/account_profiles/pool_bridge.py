@@ -28,6 +28,9 @@ from typing import Any, Literal
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from forersi.agent_runtimes.model_catalog import (
+    QUOTA_FAMILY_MODEL_SLUGS as _FAMILY_SLUGS,
+)
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import (
@@ -137,30 +140,6 @@ _WORKGROUP_DISPLAY_ORDER = {
     "checkers": 30,
     "knowledge": 40,
     "watchdogs": 45,
-}
-_FAMILY_SLUGS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("agy", "Gemini"): (
-        "gemini-4-neon",
-        "gemini-4-carbon",
-        "gemini-4-hydrogen",
-        "gemini-helium",
-        "gemini-3.1-pro",
-    ),
-    ("agy", "Claude"): ("claude-opus-5-5", "claude-sonnet-5-5"),
-    ("codex", "Codex"): ("gpt-5.4",),
-    ("codex", "Codex Spark"): ("gpt-5.3-codex-spark",),
-    ("claude", "Claude Sonnet"): ("claude-sonnet-4-6",),
-    ("claude", "Claude Opus"): ("claude-opus-4-6",),
-    ("claude", "Claude Haiku"): ("claude-haiku-4-5",),
-    ("pi", "Google Ultra"): ("google-ai-ultra/gemini-4-neon", "google-ai-ultra/gemini-4-carbon"),
-    ("pi", "Google Pro"): ("google/gemini-3.1-pro-preview",),
-    ("pi", "Google Flash"): ("google/gemini-3-flash-preview",),
-    ("pi", "Gemini CLI Pro"): ("google-gemini-cli/gemini-2.5-pro",),
-    ("pi", "Gemini CLI Flash"): ("google-gemini-cli/gemini-2.5-flash",),
-    ("pi", "Google Antigravity Pro"): ("google-antigravity/gemini-2.5-pro",),
-    ("pi", "Google Antigravity Flash"): ("google-antigravity/gemini-2.5-flash",),
-    ("pi", "Codex"): ("openai-codex/gpt-5.4",),
-    ("pi", "Codex Spark"): ("openai-codex/gpt-5.3-codex-spark",),
 }
 
 

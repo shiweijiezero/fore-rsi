@@ -55,6 +55,7 @@ __all__ = [
     "MemberUsage",
     "PromptTokenTrace",
     "TokenUsage",
+    "add_member_usage",
     "can_use_claude_transcript_link",
     "decode_member_entry",
     "encode_member_stem",
@@ -379,6 +380,34 @@ class MemberUsage:
         )
 
 
+def add_member_usage(left: MemberUsage, right: MemberUsage) -> MemberUsage:
+    """Return component-wise additive sum of two `MemberUsage` records for the same member."""
+    merged_by_model: dict[str, TokenUsage] = dict(left.by_model)
+    ordered_models: list[str] = list(left.models)
+    for model_name in (*right.models, *right.by_model.keys()):
+        if model_name not in ordered_models:
+            ordered_models.append(model_name)
+    for model_name, model_usage in right.by_model.items():
+        merged_by_model[model_name] = merged_by_model.get(model_name, TokenUsage()).add(model_usage)
+    return MemberUsage(
+        workgroup=right.workgroup or left.workgroup,
+        agent=right.agent or left.agent,
+        role=right.role or left.role,
+        harness=right.harness or left.harness,
+        models=tuple(ordered_models),
+        usage=left.usage.add(right.usage),
+        by_model=merged_by_model,
+        active_prompt_trace=(
+            right.active_prompt_trace
+            if right.active_prompt_trace is not None
+            else left.active_prompt_trace
+        ),
+        root_prompt_traces=(
+            right.root_prompt_traces if right.root_prompt_traces else left.root_prompt_traces
+        ),
+    )
+
+
 class MemberAccumulator:
     """Accumulate normalized model calls into an immutable `MemberUsage` snapshot."""
 
@@ -497,9 +526,11 @@ class IncrementalFileLedger:
         input_tokens: int,
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
         output_tokens: int,
         provider_cost_usd: float | None = None,
         prompt_tokens: int = 0,
+        tier_input_tokens: int | None = None,
         track_root_model: bool = True,
         timestamp_seconds: float | None = None,
     ) -> None:
@@ -518,7 +549,9 @@ class IncrementalFileLedger:
             input_tokens=input_tokens,
             cache_read_tokens=cache_read_tokens,
             cache_write_tokens=cache_write_tokens,
+            cache_write_1h_tokens=cache_write_1h_tokens,
             output_tokens=output_tokens,
+            peak_input_tokens=tier_input_tokens,
             provider_cost_usd=provider_cost_usd,
             pricing_overrides=self.pricing_overrides,
         )
@@ -557,9 +590,11 @@ class IncrementalFileLedger:
         input_tokens: int,
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
         output_tokens: int,
         provider_cost_usd: float | None = None,
         prompt_tokens: int = 0,
+        tier_input_tokens: int | None = None,
         call_id: object | None = None,
         timestamp_seconds: float | None = None,
     ) -> None:
@@ -579,7 +614,9 @@ class IncrementalFileLedger:
             input_tokens=input_tokens,
             cache_read_tokens=cache_read_tokens,
             cache_write_tokens=cache_write_tokens,
+            cache_write_1h_tokens=cache_write_1h_tokens,
             output_tokens=output_tokens,
+            peak_input_tokens=tier_input_tokens,
             provider_cost_usd=provider_cost_usd,
             pricing_overrides=self.pricing_overrides,
         )
@@ -1418,7 +1455,9 @@ def build_normalized_call_usage(
     input_tokens: int,
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
     output_tokens: int,
+    peak_input_tokens: int | None = None,
     provider_cost_usd: float | None = None,
     pricing_overrides: Mapping[str, ModelPricing],
 ) -> tuple[str, TokenUsage] | None:
@@ -1426,6 +1465,7 @@ def build_normalized_call_usage(
     clamped_input = max(0, input_tokens)
     clamped_cache_read = max(0, cache_read_tokens)
     clamped_cache_write = max(0, cache_write_tokens)
+    clamped_cache_write_1h = min(max(0, cache_write_1h_tokens), clamped_cache_write)
     clamped_output = max(0, output_tokens)
     total_tokens = clamped_input + clamped_cache_read + clamped_cache_write + clamped_output
     if total_tokens == 0 and not (provider_cost_usd and provider_cost_usd > 0.0):
@@ -1440,7 +1480,9 @@ def build_normalized_call_usage(
         input_tokens=clamped_input,
         cache_read_tokens=clamped_cache_read,
         cache_write_tokens=clamped_cache_write,
+        cache_write_1h_tokens=clamped_cache_write_1h,
         output_tokens=clamped_output,
+        peak_input_tokens=peak_input_tokens,
         provider_cost_usd=provider_cost_usd,
         custom_pricing=pricing_overrides,
     )

@@ -2313,13 +2313,12 @@ class BaseAgent:
                                 reloaded_burst = False
                                 if not had_work:
                                     with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                                        await rt.discard_unsettled_conversation(
-                                            rebind_entry_pane=True
+                                        await self.discard_unsettled_conversation(
+                                            rebind_entry_pane=True,
+                                            suppress_errors=False,
                                         )
                                         rt.profile_reload_pending = True
                                         reloaded_burst = await rt.try_reload_mid_turn_credentials()
-                                    if reloaded_burst:
-                                        self.clear_prompt_observation_state()
                                 else:
                                     rt.profile_reload_pending = True
                                     with suppress(*TURN_RUNTIME_EXCEPTIONS):
@@ -2452,7 +2451,10 @@ class BaseAgent:
         rt = self.agent_runtime
         if not had_substantive_work:
             try:
-                await rt.discard_unsettled_conversation(rebind_entry_pane=True)
+                await self.discard_unsettled_conversation(
+                    rebind_entry_pane=True,
+                    suppress_errors=False,
+                )
             except TURN_RUNTIME_EXCEPTIONS:
                 return False
             if rt.dormant or rt.has_pending_credential_reload():
@@ -2463,7 +2465,6 @@ class BaseAgent:
                     return False
                 if not reloaded:
                     return False
-            self.clear_prompt_observation_state()
         else:
             rt.profile_reload_pending = True
             try:
@@ -2556,7 +2557,10 @@ class BaseAgent:
         rt = self.agent_runtime
         if not had_substantive_work:
             try:
-                await rt.discard_unsettled_conversation(rebind_entry_pane=True)
+                await self.discard_unsettled_conversation(
+                    rebind_entry_pane=True,
+                    suppress_errors=False,
+                )
             except TURN_RUNTIME_EXCEPTIONS:
                 return False
             if rt.dormant or rt.has_pending_credential_reload():
@@ -2630,8 +2634,9 @@ class BaseAgent:
             if had_substantive_work:
                 reset_ok = await self.reset_conversation()
             else:
-                reset_ok = await self.agent_runtime.discard_unsettled_conversation(
-                    rebind_entry_pane=True
+                reset_ok = await self.discard_unsettled_conversation(
+                    rebind_entry_pane=True,
+                    suppress_errors=False,
                 )
         except TURN_RUNTIME_EXCEPTIONS as exc:
             logger.debug(
@@ -2706,8 +2711,9 @@ class BaseAgent:
             if had_substantive_work:
                 reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
             else:
-                reset_ok = await self.agent_runtime.discard_unsettled_conversation(
-                    rebind_entry_pane=True
+                reset_ok = await self.discard_unsettled_conversation(
+                    rebind_entry_pane=True,
+                    suppress_errors=False,
                 )
         except TURN_RUNTIME_EXCEPTIONS as exc:
             logger.debug(
@@ -3307,13 +3313,19 @@ class BaseAgent:
                 self.base_workflow.publish_agent_states()
         return reset
 
-    async def discard_unsettled_conversation(self, *, rebind_entry_pane: bool = True) -> bool:
-        """Flush partial-turn usage, then purge a zero-step Turn-1 synthetic API error shell."""
+    async def discard_unsettled_conversation(
+        self,
+        *,
+        rebind_entry_pane: bool = True,
+        suppress_errors: bool = True,
+    ) -> bool:
+        """Flush Turn-1 usage, purge the unsettled transcript, and seal the discarded epoch."""
+        bound_nodes = self.active_usage_node_ids() or self.temporary_bound_node_ids
         with suppress(OSError, ValueError, sqlite3.Error):
             await asyncio.to_thread(
                 self.base_workflow.record_member_turn_usage,
                 self,
-                node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                node_ids=bound_nodes,
             )
         discarded = False
         try:
@@ -3321,13 +3333,23 @@ class BaseAgent:
                 rebind_entry_pane=rebind_entry_pane
             )
         except TURN_RUNTIME_EXCEPTIONS as exc:
+            if not suppress_errors:
+                raise
             logger.debug(
                 "Failed to discard unsettled conversation for {}: {}",
                 self.get_full_name(),
                 exc,
             )
-        self.clear_prompt_observation_state()
-        self.agent_runtime.live_model_selection = None
+        finally:
+            if discarded or not self.agent_runtime.has_saved_conversation():
+                with suppress(OSError, ValueError, sqlite3.Error):
+                    await asyncio.to_thread(
+                        self.base_workflow.seal_discarded_member_usage,
+                        self,
+                        node_ids=bound_nodes,
+                    )
+            self.clear_prompt_observation_state()
+            self.agent_runtime.live_model_selection = None
         return discarded
 
     def _commit_delivered_operator_intent(self) -> None:
@@ -3472,10 +3494,14 @@ class BaseAgent:
                 self.base_workflow.workflow_runtime_directory,
                 self.get_full_name(),
             )
-            self.clear_prompt_observation_state()
             if runtime.has_saved_conversation() or bool(runtime.conversation_files()):
-                await runtime.discard_unsettled_conversation(rebind_entry_pane=True)
+                await self.discard_unsettled_conversation(
+                    rebind_entry_pane=True,
+                    suppress_errors=False,
+                )
                 purged_stub = True
+            else:
+                self.clear_prompt_observation_state()
         changed = runtime.sync_profile_reload_if_needed() or pending_pin or purged_stub
         if runtime.profile_reload_pending:
             await self.refresh_tools_if_needed()

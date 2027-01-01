@@ -29,6 +29,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from forersi.agent_runtimes.model_catalog import (
+    GOOGLE_AI_ULTRA_MODELS as _GOOGLE_AI_ULTRA_MODELS,
+)
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import exclusive_file_lock, read_json_object, write_private_text
 from forersi.utils.process import is_pid_alive
@@ -134,9 +137,6 @@ _CODEX_SPARK_POOL_KEY = "codex-spark/*"
 _CLAUDE_DEFAULT_POOL_KEY = "claude-default/*"
 _PI_DEFAULT_POOL_KEY = "pi-default/*"
 _GOOGLE_AI_ULTRA_POOL_KEY = "google-ai-ultra/*"
-_GOOGLE_AI_ULTRA_MODELS = frozenset(
-    {"gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"}
-)
 _BURST_COOLDOWN_MIN_SECONDS = 15.0
 _BURST_COOLDOWN_MAX_SECONDS = 90.0
 

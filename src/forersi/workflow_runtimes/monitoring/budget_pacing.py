@@ -70,6 +70,7 @@ __all__ = [
     "check_and_latch_operator_pause_state",
     "clear_triggered_operator_pause_state",
     "collect_richer_session_usage",
+    "compute_exhausted_harness_budgets",
     "compute_oversight_spend_breakdown",
     "ensure_inner_session_attachable",
     "exhausted_budget_axes",
@@ -177,6 +178,37 @@ def exhausted_budget_axes(
             else (True, False)
         )
     return (cost_exhausted, token_exhausted)
+
+
+def compute_exhausted_harness_budgets(
+    budgets: TaskBudgets,
+    usage: SessionUsageSummary,
+    *,
+    combined: bool = False,
+) -> dict[str, str]:
+    """Return `{canonical_harness: reason}` for harnesses exceeding `budgets.harness_budgets`."""
+    if not budgets.harness_budgets:
+        return {}
+    normalized_usage = normalize_harness_usage_map(usage.by_harness)
+    scope = "combined outer+inner " if combined else ""
+    out: dict[str, str] = {}
+    for raw_hk, cap in budgets.harness_budgets.items():
+        hk = normalize_budget_harness_key(raw_hk)
+        harness_usage = normalized_usage.get(hk)
+        if harness_usage is None:
+            continue
+        if cap.cost_budget is not None and harness_usage.cost_usd >= cap.cost_budget:
+            out[hk] = (
+                f"{hk} {scope}cost budget reached "
+                f"({format_usd(harness_usage.cost_usd)} / {format_usd(cap.cost_budget)})"
+            )
+        elif cap.token_budget is not None and harness_usage.total_tokens >= cap.token_budget:
+            out[hk] = (
+                f"{hk} {scope}token budget reached "
+                f"({format_token_count(harness_usage.total_tokens)} / "
+                f"{format_token_count(cap.token_budget)} tokens)"
+            )
+    return out
 
 
 def operator_pause_state_path(session_dir: Path) -> Path:

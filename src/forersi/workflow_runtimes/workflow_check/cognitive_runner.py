@@ -140,7 +140,9 @@ async def run_workflow_cognitive_check(
             input_tokens=ephemeral_result.input_tokens,
             cache_read_tokens=ephemeral_result.cache_read_tokens,
             cache_write_tokens=ephemeral_result.cache_write_tokens,
+            cache_write_1h_tokens=ephemeral_result.cache_write_1h_tokens,
             output_tokens=ephemeral_result.output_tokens,
+            peak_input_tokens=ephemeral_result.peak_input_tokens,
             provider_cost_usd=ephemeral_result.provider_cost_usd,
         )
     budget_stopped = ephemeral_result.budget_exceeded or (

@@ -39,11 +39,9 @@ from forersi.agent_runtimes.base_runtime import member_pane_key
 from forersi.agent_runtimes.usage.pricing import resolve_model_pricing
 from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
-    build_session_usage_summary,
-    collect_session_usage,
+    collect_live_session_components,
     format_token_count,
     format_usd,
-    normalize_harness_usage_map,
     normalize_short_harness,
 )
 from forersi.config import CanonicalHarness, Config, WorkflowConfig
@@ -96,6 +94,7 @@ from forersi.workflow_runtimes.knowledge.store import (
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     check_and_latch_operator_pause_state,
     clear_triggered_operator_pause_state,
+    compute_exhausted_harness_budgets,
     operator_pause_state_path,
     read_operator_pause_state,
     read_parent_outer_session_dir,
@@ -827,7 +826,7 @@ class TaskPoolWorkflow(BaseWorkflow):
 
         require_priced = constraints is not None and constraints.cost_budget is not None
         blocked_harnesses: set[str] = set(self.agent_scheduler.exhausted_harnesses)
-        blocked_harnesses.update(self.task.exhausted_harness_budgets())
+        blocked_harnesses.update(await asyncio.to_thread(self._effective_exhausted_harness_budgets))
         if constraints is not None:
             for harness_key, harness_budget in constraints.normalized_harness_budgets().items():
                 if harness_budget.token_budget == 0 or (
@@ -980,10 +979,28 @@ class TaskPoolWorkflow(BaseWorkflow):
         self._watchdog_quota_overrides_loaded = True
         self._persist_watchdog_quota_overrides()
 
+    def _effective_exhausted_harness_budgets(self) -> dict[str, str]:
+        """Return exhausted per-harness caps across both local and authoritative outer RSI budgets."""
+        still_exhausted = dict(self.task.exhausted_harness_budgets())
+        eff = resolve_effective_session_budget_and_usage(
+            self.session_directory,
+            own_usage=self.usage_ledger.cached_summary,
+            active_seconds=self.task.elapsed_seconds,
+        )
+        if eff.budgets.harness_budgets:
+            still_exhausted.update(
+                compute_exhausted_harness_budgets(
+                    eff.budgets,
+                    eff.combined_usage,
+                    combined=eff.is_coupled,
+                )
+            )
+        return still_exhausted
+
     async def apply_saved_task_quotas(self, revision: TaskRevision) -> None:
         """Restore `AgentScheduler` role quotas and context thresholds from `revision`."""
         self._reconcile_watchdog_quota_overrides_only(revision)
-        still_exhausted = self.task.exhausted_harness_budgets()
+        still_exhausted = await asyncio.to_thread(self._effective_exhausted_harness_budgets)
         cleared_harnesses = self.agent_scheduler.reconcile_harness_budget_exhaustion(
             still_exhausted
         )
@@ -2125,28 +2142,12 @@ class TaskPoolWorkflow(BaseWorkflow):
             )
             return
         if budgets.harness_budgets and self.task.recorded_stop is None:
-            normalized_usage = normalize_harness_usage_map(combined.by_harness)
-            for raw_hk, cap in budgets.harness_budgets.items():
-                hk = normalize_budget_harness_key(raw_hk)
-                if hk in self.agent_scheduler.exhausted_harnesses:
-                    continue
-                harness_usage = normalized_usage.get(hk)
-                if harness_usage is None:
-                    continue
-                reason: str | None = None
-                if cap.cost_budget is not None and harness_usage.cost_usd >= cap.cost_budget:
-                    reason = (
-                        f"{hk} combined outer+inner cost budget reached "
-                        f"({format_usd(harness_usage.cost_usd)} / {format_usd(cap.cost_budget)})"
-                    )
-                elif (
-                    cap.token_budget is not None and harness_usage.total_tokens >= cap.token_budget
-                ):
-                    reason = (
-                        f"{hk} combined outer+inner token budget reached "
-                        f"({format_token_count(harness_usage.total_tokens)} / {format_token_count(cap.token_budget)} tokens)"
-                    )
-                if reason is not None:
+            for hk, reason in compute_exhausted_harness_budgets(
+                budgets,
+                combined,
+                combined=True,
+            ).items():
+                if hk not in self.agent_scheduler.exhausted_harnesses:
                     self.subflow_tasks.create_task(self.handle_harness_budget_exhausted(hk, reason))
 
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
@@ -2389,21 +2390,30 @@ class TaskPoolWorkflow(BaseWorkflow):
                 and self.overview_report_path.is_file()
             ):
                 return True
-            snap_by_node, snap_watermarks, snap_ephemeral = self.snapshot_usage_collection_inputs()
+            self._cancel_pending_usage_handle()
+            self.ensure_node_usage_loaded()
             active_secs = self.task.elapsed_seconds
             role_names = tuple(self.agent_roles.keys())
             is_terminal_boundary = effective_outcome is not None or self.shutting_down
             prev_settled_sig = self._last_chart_settlement_sig
+            role_lookup = {name.lower(): name for name in role_names}
 
             def _render_report() -> tuple[SessionUsageSummary, _SettledChartSignature, bool]:
                 items = self.exploration_pool.list()
-                usage = self._collect_usage_for_items(
-                    items,
+                live_members, subworkflows, exp_secs, exp_unit_secs = (
+                    collect_live_session_components(
+                        self.session_directory,
+                        role_names=role_names,
+                        items=items,
+                    )
+                )
+                usage = self.usage_ledger.reconcile_collected_components(
+                    live_members,
+                    subworkflows=subworkflows,
+                    role_lookup=role_lookup,
                     active_seconds=active_secs,
-                    role_names=role_names,
-                    snap_by_node=snap_by_node,
-                    snap_watermarks=snap_watermarks,
-                    snap_ephemeral=snap_ephemeral,
+                    experiment_seconds=exp_secs,
+                    experiment_unit_seconds=exp_unit_secs,
                 )
                 settled_sig = _settled_chart_signature(items)
                 settlement_changed = (
@@ -2435,9 +2445,9 @@ class TaskPoolWorkflow(BaseWorkflow):
                 logger.exception("Could not refresh {}", self.overview_report_path)
                 return False
             else:
-                self.commit_collected_usage_snapshot(
-                    usage_snapshot,
-                    active_seconds=self.task.elapsed_seconds,
+                latest_usage = self.usage_ledger.summary(active_seconds=self.task.elapsed_seconds)
+                self.persist_and_notify_usage(
+                    latest_usage if not latest_usage.is_empty else usage_snapshot
                 )
                 if rendered_charts:
                     self._last_chart_settlement_sig = settled_sig

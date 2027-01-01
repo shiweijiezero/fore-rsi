@@ -701,8 +701,9 @@ async def isolate_local_worker_fault(
         if had_substantive_work:
             reset_ok = await agent.reset_conversation()
         else:
-            reset_ok = await agent.agent_runtime.discard_unsettled_conversation(
-                rebind_entry_pane=True
+            reset_ok = await agent.discard_unsettled_conversation(
+                rebind_entry_pane=True,
+                suppress_errors=False,
             )
     except TURN_RUNTIME_EXCEPTIONS as exc:
         logger.debug(

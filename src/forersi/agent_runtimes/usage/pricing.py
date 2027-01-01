@@ -3,30 +3,47 @@
 
 """Per-1M-token USD model pricing, long-context tiers, and local override catalogs.
 
-Resolves API-equivalent USD rates across four priority tiers:
+Resolves API-equivalent USD rates across strict priority tiers:
 1. Provider-reported USD cost recorded directly in native harness transcripts.
 2. User overrides in `~/.config/forersi/pricing.toml`.
-3. Built-in vendor pricing table (`MODEL_PRICING`), including long-context rate tiers.
-4. Local Pi agent catalog files (`~/.pi/agent/models.json` and `models-store.json`).
+3. Exact match in the declarative built-in `MODEL_CATALOG` (`model_catalog.py`).
+4. Exact match in local Pi agent catalog files (`~/.pi/agent/models.json` and `models-store.json`),
+   evaluated before any built-in boundary fallback so prefixes never hijack local exact rates.
+5. Longest safe release-tag boundary match in `MODEL_CATALOG` or local Pi catalog.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import threading
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 
-from forersi.agent_runtimes.account_profiles import resolve_profile_config_dir
-from forersi.agent_runtimes.lifecycle.context_window import normalize_model_slug
+from forersi.agent_runtimes.account_profiles import (
+    default_harness_config_dir,
+    resolve_profile_config_dir,
+)
+from forersi.agent_runtimes.model_catalog import (
+    MODEL_PRICING,
+    SHORTHAND_MODEL_ALIASES,
+    UNPRICED_MODEL_PREFIXES,
+    ModelPricing,
+    PricingTier,
+    is_safe_release_suffix,
+    lookup_boundary_model_spec,
+    lookup_exact_model_spec,
+    normalize_model_slug,
+)
 from forersi.config import user_pricing_path
 
 __all__ = [
     "MODEL_PRICING",
+    "SHORTHAND_MODEL_ALIASES",
+    "UNPRICED_MODEL_PREFIXES",
     "ModelPricing",
     "PricingTier",
     "estimate_call_cost",
@@ -44,14 +61,6 @@ AT_EFFORT_SUFFIX_RE = re.compile(r"@(?:xhigh|high|medium|low|minimal|max)$")
 ISO_DATE_SUFFIX_RE = re.compile(r"-\d{4}-\d{2}-\d{2}$")
 CLAUDE_LEGACY_DOT_VERSION_RE = re.compile(r"^(claude-\d+)\.(\d+)-")
 JSON_COMMENT_OR_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/')
-SHORTHAND_MODEL_ALIASES: dict[str, str] = {
-    "opus": "claude-opus-4-6",
-    "opusplan": "claude-opus-4-6",
-    "sonnet": "claude-sonnet-4",
-    "haiku": "claude-haiku-4-5",
-}
-# Preview/subscription-only models that must not be shadowed by a parent paid model prefix.
-UNPRICED_MODEL_PREFIXES: tuple[str, ...] = ("gpt-5.3-codex-spark",)
 
 PRICING_CACHE_LOCK = threading.Lock()
 PRICING_FILE_CACHE: dict[Path, tuple[int, dict[str, ModelPricing]]] = {}
@@ -59,43 +68,8 @@ PI_CATALOG_CACHE: dict[Path, tuple[int, dict[str, ModelPricing]]] = {}
 
 
 # ------------------------------------------------------------------
-# Core pricing data structures and resolution API
+# Core pricing resolution and cost estimation API
 # ------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class PricingTier:
-    """Long-context per-1M-token USD rate tier activated when total input exceeds `input_tokens_above`."""
-
-    input_tokens_above: int
-    input: float
-    output: float
-    cache_read: float | None = None
-    cache_write: float = 0.0
-
-
-@dataclass(frozen=True)
-class ModelPricing:
-    """Per-1M-token USD rates (`input` is uncached non-write input) with optional long-context `tiers`."""
-
-    input: float
-    output: float
-    cache_read: float | None = None
-    cache_write: float = 0.0
-    tiers: tuple[PricingTier, ...] = ()
-
-    def rate_for_input(self, total_input_tokens: int) -> tuple[float, float, float | None, float]:
-        """Return `(input, output, cache_read, cache_write)` per-1M USD rates for `total_input_tokens`."""
-        selected: ModelPricing | PricingTier = self
-        highest_threshold = -1
-        for tier in self.tiers:
-            if (
-                total_input_tokens > tier.input_tokens_above
-                and tier.input_tokens_above > highest_threshold
-            ):
-                selected = tier
-                highest_threshold = tier.input_tokens_above
-        return (selected.input, selected.output, selected.cache_read, selected.cache_write)
 
 
 def estimate_call_cost(
@@ -104,15 +78,18 @@ def estimate_call_cost(
     input_tokens: int,
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
     output_tokens: int,
+    peak_input_tokens: int | None = None,
     provider_cost_usd: float | None = None,
     custom_pricing: Mapping[str, ModelPricing] | None = None,
 ) -> tuple[float, bool]:
-    """Return `(cost_usd, is_priced)` for one normalized LLM call.
+    """Return `(cost_usd, is_priced)` for one normalized LLM call or aggregated batch.
 
-    Called by `MemberAccumulator.add_call` during session usage collection. Uses positive
-    `provider_cost_usd` directly when reported by the harness; otherwise resolves per-1M-token
-    USD rates for `model` and applies any long-context tier matching this call's prompt size.
+    Uses positive `provider_cost_usd` directly when reported by the harness; otherwise resolves
+    per-1M-token USD rates for `model`. Long-context tier selection uses `peak_input_tokens`
+    when supplied (preventing multi-call aggregates from falsely tripping 200K/272K surcharges),
+    defaulting to this call's total prompt size `input + cache_read + cache_write`.
     """
     if (
         provider_cost_usd is not None
@@ -121,22 +98,58 @@ def estimate_call_cost(
         and provider_cost_usd > 0.0
     ):
         return (float(provider_cost_usd), True)
-    total_input = input_tokens + cache_read_tokens + cache_write_tokens
-    if total_input + output_tokens <= 0:
+    clamped_input = max(0, input_tokens)
+    clamped_cr = max(0, cache_read_tokens)
+    clamped_cw = max(0, cache_write_tokens)
+    clamped_cw_1h = min(max(0, cache_write_1h_tokens), clamped_cw)
+    clamped_cw_5m = clamped_cw - clamped_cw_1h
+    clamped_out = max(0, output_tokens)
+    total_input = clamped_input + clamped_cr + clamped_cw
+    if total_input + clamped_out <= 0:
         return (0.0, True)
     pricing = resolve_model_pricing(model, custom_pricing=custom_pricing)
     if pricing is None:
         return (0.0, False)
-    in_rate, out_rate, cr_rate, cw_rate = pricing.rate_for_input(total_input)
+    tier_basis = max(0, peak_input_tokens) if peak_input_tokens is not None else total_input
+    in_rate, out_rate, cr_rate, cw_rate, cw_1h_rate = pricing.rates_with_cache_ttl(tier_basis)
     effective_cr = cr_rate if cr_rate is not None else in_rate
-    effective_cw = cw_rate if cw_rate > 0.0 else in_rate
+    effective_cw_5m = cw_rate if cw_rate > 0.0 else in_rate
+    if cw_1h_rate > 0.0:
+        effective_cw_1h = cw_1h_rate
+    elif cw_rate > in_rate:
+        effective_cw_1h = round(in_rate * 2.0, 6)
+    else:
+        effective_cw_1h = effective_cw_5m
     cost = (
-        input_tokens * in_rate
-        + cache_read_tokens * effective_cr
-        + cache_write_tokens * effective_cw
-        + output_tokens * out_rate
+        clamped_input * in_rate
+        + clamped_cr * effective_cr
+        + clamped_cw_5m * effective_cw_5m
+        + clamped_cw_1h * effective_cw_1h
+        + clamped_out * out_rate
     ) / 1_000_000.0
     return (cost, True)
+
+
+def _longest_boundary_match(
+    candidates: tuple[str, ...],
+    table: Mapping[str, ModelPricing],
+    *,
+    require_safe_release_suffix: bool,
+) -> ModelPricing | None:
+    """Return the longest-key boundary match from `table` across `candidates`, or `None`."""
+    if not table:
+        return None
+    ordered_entries = sorted(table.items(), key=lambda item: len(item[0]), reverse=True)
+    for candidate in candidates:
+        for prefix, pricing in ordered_entries:
+            dash_prefix = f"{prefix}-"
+            if candidate.startswith(dash_prefix):
+                suffix = candidate[len(dash_prefix) :]
+                if not require_safe_release_suffix or is_safe_release_suffix(suffix):
+                    return pricing
+            elif not require_safe_release_suffix and candidate.startswith(f"{prefix}."):
+                return pricing
+    return None
 
 
 def resolve_model_pricing(
@@ -144,33 +157,61 @@ def resolve_model_pricing(
     *,
     custom_pricing: Mapping[str, ModelPricing] | None = None,
 ) -> ModelPricing | None:
-    """Resolve `ModelPricing` for `model` from user `pricing.toml`, built-in rates, or Pi catalog."""
+    """Resolve `ModelPricing` from `pricing.toml`, exact built-in/Pi catalogs, or safe release boundaries."""
     if not model:
         return None
     overrides = load_pricing_overrides() if custom_pricing is None else custom_pricing
     candidates = pricing_slug_candidates(model)
+    if not candidates:
+        return None
+
+    # 1. User overrides (`~/.config/forersi/pricing.toml`): exact first, then longest boundary.
     for candidate in candidates:
         if candidate in overrides:
             return overrides[candidate]
-    ordered_overrides = sorted(overrides.items(), key=lambda item: len(item[0]), reverse=True)
+    if (
+        override_match := _longest_boundary_match(
+            candidates,
+            overrides,
+            require_safe_release_suffix=False,
+        )
+    ) is not None:
+        return override_match
+
+    # 2. Exact match in declarative `MODEL_CATALOG` (honoring explicit `unpriced=True` entries).
     for candidate in candidates:
-        for prefix, override in ordered_overrides:
-            if candidate.startswith((f"{prefix}-", f"{prefix}.")):
-                return override
-    if not any(
-        candidate == prefix or candidate.startswith((f"{prefix}-", f"{prefix}."))
-        for candidate in candidates
-        for prefix in UNPRICED_MODEL_PREFIXES
-    ):
-        for candidate in candidates:
-            for prefix, pricing in MODEL_PRICING:
-                if candidate == prefix or candidate.startswith((f"{prefix}-", f"{prefix}.")):
-                    return pricing
+        spec = lookup_exact_model_spec(candidate)
+        if spec is None:
+            continue
+        if spec.unpriced:
+            return None
+        if spec.pricing is not None:
+            return spec.pricing
+
+    # 3. Exact match in local Pi catalog (`models.json` / `models-store.json`) BEFORE any
+    #    built-in prefix fallback so broad prefixes never hijack exact local rates.
     pi_catalog = load_pi_catalog_pricing()
     for candidate in candidates:
         if candidate in pi_catalog:
             return pi_catalog[candidate]
-    return None
+
+    # 4. Longest safe release-tag boundary match in `MODEL_CATALOG` (never matching across `.`
+    #    version separators, minor-version digits, or distinct pricing tiers).
+    for candidate in candidates:
+        spec = lookup_boundary_model_spec(candidate)
+        if spec is None:
+            continue
+        if spec.unpriced:
+            return None
+        if spec.pricing is not None:
+            return spec.pricing
+
+    # 5. Longest safe release-tag boundary match in local Pi catalog.
+    return _longest_boundary_match(
+        candidates,
+        pi_catalog,
+        require_safe_release_suffix=True,
+    )
 
 
 def format_model_rate(pricing: ModelPricing) -> str:
@@ -223,58 +264,64 @@ def load_pricing_overrides() -> dict[str, ModelPricing]:
 
 def load_pi_catalog_pricing() -> dict[str, ModelPricing]:
     """Read model pricing from local Pi `models.json` and `models-store.json` if present (mtime-cached)."""
-    pi_dir = resolve_profile_config_dir("pi")
+    candidate_dirs: list[Path] = [
+        default_harness_config_dir("pi"),
+        resolve_profile_config_dir("pi"),
+    ]
+    if env_pi_dir := os.environ.get("PI_CODING_AGENT_DIR", "").strip():
+        candidate_dirs.append(Path(env_pi_dir).expanduser())
     merged: dict[str, ModelPricing] = {}
     # Load `models-store.json` first so explicit user overrides in `models.json` take precedence.
-    for filename in ("models-store.json", "models.json"):
-        path = pi_dir / filename
-        try:
-            mtime_ns = path.stat().st_mtime_ns
-        except OSError:
-            with PRICING_CACHE_LOCK:
-                PI_CATALOG_CACHE.pop(path, None)
-            continue
-        with PRICING_CACHE_LOCK:
-            cached = PI_CATALOG_CACHE.get(path)
-            if cached is not None and cached[0] == mtime_ns:
-                merged.update(cached[1])
+    for pi_dir in dict.fromkeys(candidate_dirs):
+        for filename in ("models-store.json", "models.json"):
+            path = pi_dir / filename
+            try:
+                mtime_ns = path.stat().st_mtime_ns
+            except OSError:
+                with PRICING_CACHE_LOCK:
+                    PI_CATALOG_CACHE.pop(path, None)
                 continue
-        parsed_file: dict[str, ModelPricing] = {}
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
-            if filename == "models.json":
-                text = JSON_COMMENT_OR_STRING_RE.sub(
-                    lambda match: " " if match.group(0).startswith("/") else match.group(0),
-                    text,
-                )
-            data = json.loads(text)
-        except (OSError, ValueError):
-            continue
-        providers = (
-            data.get("providers") if isinstance(data, Mapping) and "providers" in data else data
-        )
-        if isinstance(providers, Mapping):
-            for prov_entry in providers.values():
-                models = prov_entry.get("models") if isinstance(prov_entry, Mapping) else None
-                if not isinstance(models, list):
+            with PRICING_CACHE_LOCK:
+                cached = PI_CATALOG_CACHE.get(path)
+                if cached is not None and cached[0] == mtime_ns:
+                    merged.update(cached[1])
                     continue
-                for model_obj in models:
-                    if not isinstance(model_obj, Mapping):
+            parsed_file: dict[str, ModelPricing] = {}
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
+                if filename == "models.json":
+                    text = JSON_COMMENT_OR_STRING_RE.sub(
+                        lambda match: " " if match.group(0).startswith("/") else match.group(0),
+                        text,
+                    )
+                data = json.loads(text)
+            except (OSError, ValueError):
+                continue
+            providers = (
+                data.get("providers") if isinstance(data, Mapping) and "providers" in data else data
+            )
+            if isinstance(providers, Mapping):
+                for prov_entry in providers.values():
+                    models = prov_entry.get("models") if isinstance(prov_entry, Mapping) else None
+                    if not isinstance(models, list):
                         continue
-                    model_id = model_obj.get("id")
-                    cost_obj = model_obj.get("cost")
-                    if not isinstance(model_id, str) or not isinstance(cost_obj, Mapping):
-                        continue
-                    pricing = parse_pricing_entry(cost_obj)
-                    if (
-                        pricing is not None
-                        and (pricing.input > 0 or pricing.output > 0)
-                        and (slug := normalize_model_slug(model_id))
-                    ):
-                        parsed_file[slug] = pricing
-        with PRICING_CACHE_LOCK:
-            PI_CATALOG_CACHE[path] = (mtime_ns, parsed_file)
-        merged.update(parsed_file)
+                    for model_obj in models:
+                        if not isinstance(model_obj, Mapping):
+                            continue
+                        model_id = model_obj.get("id")
+                        cost_obj = model_obj.get("cost")
+                        if not isinstance(model_id, str) or not isinstance(cost_obj, Mapping):
+                            continue
+                        pricing = parse_pricing_entry(cost_obj)
+                        if (
+                            pricing is not None
+                            and (pricing.input > 0 or pricing.output > 0)
+                            and (slug := normalize_model_slug(model_id))
+                        ):
+                            parsed_file[slug] = pricing
+            with PRICING_CACHE_LOCK:
+                PI_CATALOG_CACHE[path] = (mtime_ns, parsed_file)
+            merged.update(parsed_file)
     return merged
 
 
@@ -365,9 +412,13 @@ def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
     cache_write_opt, cw_ok = _optional_non_negative_float(
         entry, "cache_write", "cacheWrite", default=0.0
     )
-    if not cr_ok or not cw_ok:
+    cache_write_1h_opt, cw_1h_ok = _optional_non_negative_float(
+        entry, "cache_write_1h", "cacheWrite1h", default=0.0
+    )
+    if not cr_ok or not cw_ok or not cw_1h_ok:
         return None
     cache_write = cache_write_opt if cache_write_opt is not None else 0.0
+    cache_write_1h = cache_write_1h_opt if cache_write_1h_opt is not None else 0.0
     tiers: list[PricingTier] = []
     if isinstance(raw_tiers := entry.get("tiers"), list):
         for item in raw_tiers:
@@ -382,12 +433,16 @@ def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
             tier_cw_opt, tier_cw_ok = _optional_non_negative_float(
                 item, "cache_write", "cacheWrite", default=0.0
             )
+            tier_cw_1h_opt, tier_cw_1h_ok = _optional_non_negative_float(
+                item, "cache_write_1h", "cacheWrite1h", default=0.0
+            )
             if (
                 above >= 0
                 and tier_in is not None
                 and tier_out is not None
                 and tier_cr_ok
                 and tier_cw_ok
+                and tier_cw_1h_ok
             ):
                 tiers.append(
                     PricingTier(
@@ -396,6 +451,7 @@ def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
                         output=tier_out,
                         cache_read=tier_cr,
                         cache_write=tier_cw_opt if tier_cw_opt is not None else 0.0,
+                        cache_write_1h=tier_cw_1h_opt if tier_cw_1h_opt is not None else 0.0,
                     )
                 )
     return ModelPricing(
@@ -403,242 +459,6 @@ def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
         output=out_val,
         cache_read=cache_read,
         cache_write=cache_write,
+        cache_write_1h=cache_write_1h,
         tiers=tuple(tiers),
     )
-
-
-# ------------------------------------------------------------------
-# Built-in vendor pricing catalog (USD per 1M tokens)
-# ------------------------------------------------------------------
-
-# Ordered most-specific prefix first within each vendor family.
-# Arguments: `ModelPricing(input, output, cache_read=None, cache_write=0.0, tiers=())`.
-# When `cache_read` is `None`, any reported `cache_read_tokens` bill at `input` rather than `$0.00`.
-MODEL_PRICING: tuple[tuple[str, ModelPricing], ...] = (
-    # OpenAI
-    (
-        "gpt-6.3-astra",
-        ModelPricing(8.0, 40.0, 0.4, 10.0, (PricingTier(272_000, 16.0, 60.0, 0.8, 20.0),)),
-    ),
-    (
-        "gpt-6.2-astra",
-        ModelPricing(8.0, 40.0, 0.4, 10.0, (PricingTier(272_000, 16.0, 60.0, 0.8, 20.0),)),
-    ),
-    (
-        "gpt-6.2-sol",
-        ModelPricing(2.0, 10.0, 0.1, 2.5, (PricingTier(272_000, 4.0, 15.0, 0.2, 5.0),)),
-    ),
-    (
-        "gpt-6.1-sol",
-        ModelPricing(2.0, 10.0, 0.1, 2.5, (PricingTier(272_000, 4.0, 15.0, 0.2, 5.0),)),
-    ),
-    (
-        "gpt-6.1-terra",
-        ModelPricing(1.0, 5.0, 0.05, 1.25, (PricingTier(272_000, 2.0, 7.5, 0.1, 2.5),)),
-    ),
-    (
-        "gpt-6-astra",
-        ModelPricing(10.0, 50.0, 1.0, 12.5, (PricingTier(272_000, 20.0, 75.0, 2.0, 25.0),)),
-    ),
-    ("gpt-6-cyber", ModelPricing(20.0, 100.0, 2.0, 25.0)),
-    (
-        "gpt-6-luna",
-        ModelPricing(0.1, 0.5, 0.01, 0.125, (PricingTier(272_000, 0.2, 0.75, 0.02, 0.25),)),
-    ),
-    ("gpt-6-sol", ModelPricing(2.0, 10.0, 0.2, 2.5, (PricingTier(272_000, 4.0, 15.0, 0.4, 5.0),))),
-    ("gpt-5.6-cyber", ModelPricing(12.5, 75.0, 1.25, 15.625)),
-    (
-        "gpt-5.6-luna",
-        ModelPricing(0.2, 1.2, 0.02, 0.25, (PricingTier(272_000, 0.4, 1.8, 0.04, 0.5),)),
-    ),
-    (
-        "gpt-5.6-sol",
-        ModelPricing(4.0, 20.0, 0.4, 5.0, (PricingTier(272_000, 8.0, 30.0, 0.8, 10.0),)),
-    ),
-    (
-        "gpt-5.6-terra",
-        ModelPricing(2.0, 12.0, 0.2, 2.5, (PricingTier(272_000, 4.0, 18.0, 0.4, 5.0),)),
-    ),
-    ("gpt-5.5-pro", ModelPricing(30.0, 180.0, tiers=(PricingTier(272_000, 60.0, 270.0),))),
-    ("gpt-5.5", ModelPricing(5.0, 30.0, 0.5, tiers=(PricingTier(272_000, 10.0, 45.0, 1.0),))),
-    ("gpt-5.4-pro", ModelPricing(30.0, 180.0, tiers=(PricingTier(272_000, 60.0, 270.0),))),
-    ("gpt-5.4-mini", ModelPricing(0.75, 4.5, 0.075)),
-    ("gpt-5.4-nano", ModelPricing(0.2, 1.25, 0.02)),
-    ("gpt-5.4", ModelPricing(2.5, 15.0, 0.25, tiers=(PricingTier(272_000, 5.0, 22.5, 0.5),))),
-    ("gpt-5.3-codex", ModelPricing(1.75, 14.0, 0.175)),
-    ("gpt-5.2-pro", ModelPricing(21.0, 168.0)),
-    ("gpt-5.2", ModelPricing(1.75, 14.0, 0.175)),
-    ("gpt-5.1", ModelPricing(1.25, 10.0, 0.125)),
-    ("gpt-5-pro", ModelPricing(15.0, 120.0)),
-    ("gpt-5-mini", ModelPricing(0.25, 2.0, 0.025)),
-    ("gpt-5-nano", ModelPricing(0.05, 0.4, 0.005)),
-    ("gpt-5", ModelPricing(1.25, 10.0, 0.125)),
-    (
-        "gpt-daybreak-blue",
-        ModelPricing(4.0, 20.0, 0.4, 5.0, (PricingTier(272_000, 8.0, 30.0, 0.8, 10.0),)),
-    ),
-    ("gpt-daybreak-red", ModelPricing(12.5, 75.0, 1.25, 15.625)),
-    ("chat-latest", ModelPricing(5.0, 30.0, 0.5)),
-    ("gpt-4.1-mini", ModelPricing(0.4, 1.6, 0.1)),
-    ("gpt-4.1-nano", ModelPricing(0.1, 0.4, 0.025)),
-    ("gpt-4.1", ModelPricing(2.0, 8.0, 0.5)),
-    ("gpt-4o-mini", ModelPricing(0.15, 0.6, 0.075)),
-    ("gpt-4o", ModelPricing(2.5, 10.0, 1.25)),
-    ("gpt-4-turbo", ModelPricing(10.0, 30.0)),
-    ("gpt-4", ModelPricing(30.0, 60.0)),
-    ("o3-pro", ModelPricing(20.0, 80.0)),
-    ("o3-mini", ModelPricing(1.1, 4.4, 0.55)),
-    ("o3", ModelPricing(2.0, 8.0, 0.5)),
-    ("o4-mini", ModelPricing(1.1, 4.4, 0.275)),
-    ("o1-pro", ModelPricing(150.0, 600.0)),
-    ("o1-mini", ModelPricing(1.1, 4.4, 0.55)),
-    ("o1", ModelPricing(15.0, 60.0, 7.5)),
-    ("codex-mini", ModelPricing(1.5, 6.0, 0.375)),
-    ("gpt-oss-120b", ModelPricing(0.25, 0.69)),
-    ("gpt-oss-20b", ModelPricing(0.1, 0.5)),
-    # Anthropic Claude
-    ("claude-fable-5-2", ModelPricing(8.0, 40.0, 0.2, 10.0)),
-    ("claude-fable-5-1", ModelPricing(10.0, 50.0, 0.25, 12.5)),
-    ("claude-fable-5", ModelPricing(10.0, 50.0, 1.0, 12.5)),
-    ("fable-5-2", ModelPricing(8.0, 40.0, 0.2, 10.0)),
-    ("fable-5-1", ModelPricing(10.0, 50.0, 0.25, 12.5)),
-    ("fable-5", ModelPricing(10.0, 50.0, 1.0, 12.5)),
-    ("claude-opus-5-5", ModelPricing(4.0, 20.0, 0.2, 5.0)),
-    ("claude-opus-5", ModelPricing(5.0, 25.0, 0.5, 6.25)),
-    ("claude-opus-4-8", ModelPricing(5.0, 25.0, 0.5, 6.25)),
-    ("claude-opus-4-7", ModelPricing(5.0, 25.0, 0.5, 6.25)),
-    ("claude-opus-4-6", ModelPricing(5.0, 25.0, 0.5, 6.25)),
-    ("claude-opus-4-5", ModelPricing(5.0, 25.0, 0.5, 6.25)),
-    ("claude-opus-4", ModelPricing(15.0, 75.0, 1.5, 18.75)),
-    ("claude-sonnet-5-5", ModelPricing(2.0, 10.0, 0.1, 2.5)),
-    ("claude-sonnet-5", ModelPricing(2.0, 10.0, 0.2, 2.5)),
-    ("claude-sonnet-4", ModelPricing(3.0, 15.0, 0.3, 3.75)),
-    (
-        "claude-haiku-5-5",
-        ModelPricing(0.1, 0.5, 0.01, 0.125, (PricingTier(100_000, 0.5, 2.5, 0.05, 0.625),)),
-    ),
-    ("claude-haiku-4-5", ModelPricing(1.0, 5.0, 0.1, 1.25)),
-    ("claude-haiku-3-5", ModelPricing(0.8, 4.0, 0.08, 1.0)),
-    ("claude-3-7-sonnet", ModelPricing(3.0, 15.0, 0.3, 3.75)),
-    ("claude-3-5-sonnet", ModelPricing(3.0, 15.0, 0.3, 3.75)),
-    ("claude-3-5-haiku", ModelPricing(0.8, 4.0, 0.08, 1.0)),
-    # Google Gemini & Gemma
-    ("gemini-pro-orchestrator-neon", ModelPricing(3.0, 15.0, 0.15)),
-    ("gemini-pro-orchestrator", ModelPricing(4.0, 20.0, 0.2)),
-    ("gemini-4-carbon", ModelPricing(4.0, 20.0, 0.2)),
-    ("gemini-4-argon", ModelPricing(4.0, 20.0, 0.2)),
-    ("gemini-4-neon", ModelPricing(3.0, 15.0, 0.15)),
-    ("gemini-4-hydrogen", ModelPricing(1.5, 7.5, 0.075)),
-    ("gemini-helium", ModelPricing(1.5, 7.5, 0.075)),
-    ("gemini-3.8-flash", ModelPricing(0.75, 3.75, 0.075)),
-    ("gemini-3.7-flash", ModelPricing(0.75, 3.75, 0.075)),
-    ("gemini-3.6-flash", ModelPricing(0.75, 3.75, 0.075)),
-    ("gemini-3.5-flash-lite", ModelPricing(0.3, 2.5, 0.03)),
-    ("gemini-3.5-flash", ModelPricing(1.5, 9.0, 0.15)),
-    ("gemini-3.1-flash-lite", ModelPricing(0.25, 1.5, 0.025)),
-    ("gemini-3.1-pro", ModelPricing(2.0, 12.0, 0.2, tiers=(PricingTier(200_000, 4.0, 18.0, 0.4),))),
-    ("gemini-3-flash", ModelPricing(0.5, 3.0, 0.05)),
-    ("gemini-3-pro", ModelPricing(2.0, 12.0, 0.2, tiers=(PricingTier(200_000, 4.0, 18.0, 0.4),))),
-    ("gemini-2.5-flash-lite", ModelPricing(0.1, 0.4, 0.01)),
-    ("gemini-2.5-flash", ModelPricing(0.3, 2.5, 0.03)),
-    (
-        "gemini-2.5-pro",
-        ModelPricing(1.25, 10.0, 0.125, tiers=(PricingTier(200_000, 2.5, 15.0, 0.25),)),
-    ),
-    ("gemini-flash-lite", ModelPricing(0.25, 1.5, 0.025)),
-    ("gemini-flash", ModelPricing(1.5, 9.0, 0.15)),
-    ("gemini-pro", ModelPricing(2.0, 12.0, 0.2, tiers=(PricingTier(200_000, 4.0, 18.0, 0.4),))),
-    ("gemma-4-31b", ModelPricing(0.14, 0.4)),
-    ("gemma-4-26b", ModelPricing(0.13, 0.4)),
-    ("gemma-3-27b", ModelPricing(0.08, 0.16)),
-    ("gemma-3-12b", ModelPricing(0.05, 0.15)),
-    ("gemma-3-4b", ModelPricing(0.05, 0.1)),
-    # xAI Grok
-    ("grok-4.7", ModelPricing(2.0, 6.0, 0.5, tiers=(PricingTier(200_000, 4.0, 12.0, 1.0),))),
-    ("grok-4.6", ModelPricing(2.0, 6.0, 0.5, tiers=(PricingTier(200_000, 4.0, 12.0, 1.0),))),
-    ("grok-4.5", ModelPricing(2.0, 6.0, 0.3, tiers=(PricingTier(200_000, 4.0, 12.0, 0.6),))),
-    ("grok-4.3", ModelPricing(1.25, 2.5, 0.2, tiers=(PricingTier(200_000, 2.5, 5.0, 0.4),))),
-    ("grok-4", ModelPricing(3.0, 15.0, 0.75)),
-    ("grok-3", ModelPricing(3.0, 15.0, 0.75)),
-    # DeepSeek
-    ("deepseek-v4.1-flash", ModelPricing(0.3, 1.2, 0.03)),
-    ("deepseek-v4-flash", ModelPricing(0.14, 0.28, 0.014)),
-    ("deepseek-v4-pro-0813", ModelPricing(1.32, 3.96, 0.132)),
-    ("deepseek-v4-pro", ModelPricing(0.435, 0.87, 0.003625)),
-    ("deepseek-v3.2", ModelPricing(0.28, 0.4, 0.028)),
-    ("deepseek-v3.1", ModelPricing(0.27, 1.0, 0.07)),
-    ("deepseek-v3", ModelPricing(0.27, 1.1, 0.07)),
-    ("deepseek-r1-0528", ModelPricing(3.0, 5.0, 0.75)),
-    ("deepseek-r1", ModelPricing(0.55, 2.19, 0.14)),
-    ("deepseek-chat", ModelPricing(0.27, 1.1, 0.07)),
-    ("deepseek-reasoner", ModelPricing(0.55, 2.19, 0.14)),
-    # Alibaba Qwen
-    ("qwen3.8-2.4t", ModelPricing(2.5, 6.25, 0.25)),
-    ("qwen3.8-27b", ModelPricing(0.4, 3.0, 0.04)),
-    ("qwen3.8", ModelPricing(2.5, 6.25, 0.25)),
-    ("qwen3.6-35b", ModelPricing(0.15, 0.95, 0.015)),
-    ("qwen3.6-27b", ModelPricing(0.47, 3.19, 0.047)),
-    ("qwen3.6", ModelPricing(0.47, 3.19, 0.047)),
-    ("qwen3.5-397b", ModelPricing(0.6, 3.6, 0.06)),
-    ("qwen3.5-122b", ModelPricing(0.4, 3.2, 0.04)),
-    ("qwen3.5-35b", ModelPricing(0.25, 2.0, 0.025)),
-    ("qwen3.5-27b", ModelPricing(0.3, 2.4, 0.03)),
-    ("qwen3.5-9b", ModelPricing(0.17, 0.25, 0.017)),
-    ("qwen3-coder-480b", ModelPricing(2.0, 2.0, 0.2)),
-    ("qwen3-coder-next", ModelPricing(0.2, 1.5, 0.02)),
-    ("qwen3-coder-30b", ModelPricing(0.07, 0.26, 0.007)),
-    ("qwen3-coder", ModelPricing(0.2, 1.5, 0.02)),
-    ("qwen3-next", ModelPricing(0.25, 1.0, 0.025)),
-    ("qwen3-vl-235b-a22b-thinking", ModelPricing(0.98, 3.95, 0.098)),
-    ("qwen3-vl-235b", ModelPricing(0.3, 1.5, 0.03)),
-    ("qwen3-vl-30b", ModelPricing(0.2, 0.7, 0.02)),
-    ("qwen3-235b-a22b-instruct", ModelPricing(0.855, 2.565, 0.0855)),
-    ("qwen3-235b-a22b-thinking", ModelPricing(0.3, 3.0, 0.03)),
-    ("qwen3-235b", ModelPricing(0.2, 0.8, 0.02)),
-    ("qwen3-32b", ModelPricing(0.29, 0.59, 0.029)),
-    ("qwen3-30b-a3b-instruct", ModelPricing(0.09, 0.3, 0.009)),
-    ("qwen3-30b", ModelPricing(0.12, 0.5, 0.012)),
-    ("qwen3-8b", ModelPricing(0.07, 0.18, 0.007)),
-    ("qwen2.5-coder-32b", ModelPricing(0.06, 0.2, 0.006)),
-    # Moonshot Kimi
-    ("kimi-k3.1-pro-highspeed", ModelPricing(4.0, 20.0, 0.2)),
-    ("kimi-k3.1-pro", ModelPricing(2.0, 10.0, 0.2)),
-    ("k3.1-pro-highspeed", ModelPricing(4.0, 20.0, 0.2)),
-    ("k3.1-pro", ModelPricing(2.0, 10.0, 0.2)),
-    ("kimi-k3", ModelPricing(3.0, 15.0, 0.3)),
-    ("k3", ModelPricing(3.0, 15.0, 0.3)),
-    ("kimi-for-coding-highspeed", ModelPricing(1.9, 8.0, 0.38)),
-    ("kimi-for-coding", ModelPricing(0.95, 4.0, 0.19)),
-    ("kimi-k2.7", ModelPricing(0.95, 4.0, 0.19)),
-    ("kimi-k2.6", ModelPricing(0.95, 4.0, 0.16)),
-    ("kimi-k2.5", ModelPricing(0.6, 3.0, 0.1)),
-    ("kimi-k2-instruct", ModelPricing(1.0, 3.0, 0.15)),
-    ("kimi-k2", ModelPricing(0.6, 2.5, 0.15)),
-    # Z.ai GLM
-    ("glm-5.3-flash", ModelPricing(0.15, 0.5, 0.03)),
-    ("glm-5.3", ModelPricing(1.4, 4.4, 0.26)),
-    ("glm-5.2", ModelPricing(1.4, 4.4, 0.26)),
-    ("glm-5.1", ModelPricing(1.0, 3.2, 0.2)),
-    ("glm-5-turbo", ModelPricing(1.2, 4.0, 0.24)),
-    ("glm-5", ModelPricing(1.0, 3.2, 0.2)),
-    ("glm-4.7", ModelPricing(0.6, 2.2, 0.11)),
-    ("glm-4.6v", ModelPricing(0.3, 0.9, 0.06)),
-    ("glm-4.6", ModelPricing(0.55, 2.2, 0.11)),
-    ("glm-4.5-air", ModelPricing(0.13, 0.85, 0.026)),
-    ("glm-4.5v", ModelPricing(0.6, 1.8, 0.11)),
-    ("glm-4.5", ModelPricing(0.6, 2.2, 0.11)),
-    # MiniMax
-    ("minimax-m3.1-flash", ModelPricing(0.15, 0.6, 0.015)),
-    ("minimax-m3", ModelPricing(0.3, 1.2, 0.06, tiers=(PricingTier(512_000, 0.6, 2.4, 0.12),))),
-    ("minimax-m2.7-highspeed", ModelPricing(0.6, 2.4, 0.06, 0.375)),
-    ("minimax-m2.7", ModelPricing(0.3, 1.2, 0.06, 0.375)),
-    ("minimax-m2.5", ModelPricing(0.3, 1.2, 0.03)),
-    ("minimax-m2", ModelPricing(0.3, 1.2, 0.03)),
-    ("minimax-m1", ModelPricing(0.55, 2.2, 0.055)),
-    # Meta Llama
-    ("llama-3.3-70b", ModelPricing(0.59, 0.79)),
-    ("llama-3.2-3b", ModelPricing(0.0509, 0.335)),
-    ("llama-3.2-1b", ModelPricing(0.027, 0.201)),
-    ("llama-3.1-70b", ModelPricing(0.72, 0.72)),
-    ("llama-3.1-8b", ModelPricing(0.06, 0.06)),
-)

@@ -37,7 +37,11 @@ from forersi.agent_runtimes.ephemeral import (
     EphemeralSubagentResult,
 )
 from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_text
-from forersi.agent_runtimes.usage.pricing import estimate_call_cost, load_pricing_overrides
+from forersi.agent_runtimes.usage.pricing import (
+    estimate_call_cost,
+    load_pricing_overrides,
+    resolve_model_pricing,
+)
 from forersi.agent_runtimes.usage.summary import TokenUsage
 from forersi.config import ReasoningEffort, WorkflowConfig
 from forersi.utils.paths import exclusive_file_lock, remove_directory_tree, write_private_text
@@ -1234,6 +1238,80 @@ async def delegate_subagent(
         if effective_effort is None:
             effective_effort = caller_cfg.effort
     short_harness = runtime_class.harness_name
+
+    # Enforce session, coupled outer+inner, and per-harness budgets before launching a subagent.
+    # Strictly keep `--pause-after-cost` invisible: never surface operator pause USD thresholds.
+    workflow = caller.base_workflow
+    if workflow.shutting_down or bool(getattr(workflow, "_silent_operator_pause", False)):
+        raise ToolError("Session is stopping or pausing; cannot launch `delegate_subagent`.")
+    task_store = getattr(workflow, "task", None)
+    if task_store is not None and task_store.should_stop:
+        raise ToolError(
+            "Session budget or stop condition reached; cannot launch `delegate_subagent`."
+        )
+    if canonical in workflow.agent_scheduler.exhausted_harnesses:
+        raise ToolError(
+            f"Per-harness budget or quota reached on {canonical!r}; cannot launch `delegate_subagent`."
+        )
+
+    from forersi.workflow_runtimes.monitoring.budget_pacing import (
+        compute_exhausted_harness_budgets,
+        resolve_effective_session_budget_and_usage,
+    )
+
+    active_secs = float(task_store.elapsed_seconds) if task_store is not None else None
+    eff = await asyncio.to_thread(
+        resolve_effective_session_budget_and_usage,
+        session_root,
+        own_usage=workflow.usage_ledger.cached_summary,
+        active_seconds=active_secs,
+    )
+    budgets = eff.budgets
+    combined = eff.combined_usage
+    if budgets.cost_budget is not None and combined.total.cost_usd >= budgets.cost_budget:
+        workflow.notify_usage_listeners(eff.own_usage)
+        raise ToolError("Session cost budget reached; cannot launch `delegate_subagent`.")
+    if budgets.token_budget is not None and combined.total.total_tokens >= budgets.token_budget:
+        workflow.notify_usage_listeners(eff.own_usage)
+        raise ToolError("Session token budget reached; cannot launch `delegate_subagent`.")
+    if budgets.time_budget is not None and eff.effective_elapsed_seconds >= budgets.time_budget:
+        workflow.notify_usage_listeners(eff.own_usage)
+        raise ToolError("Session time budget reached; cannot launch `delegate_subagent`.")
+    exhausted_caps = compute_exhausted_harness_budgets(
+        budgets,
+        combined,
+        combined=eff.is_coupled,
+    )
+    if canonical in exhausted_caps:
+        handle_exhausted = getattr(workflow, "handle_harness_budget_exhausted", None)
+        if callable(handle_exhausted):
+            workflow.notify_usage_listeners(eff.own_usage)
+        raise ToolError(
+            f"Per-harness budget reached on {canonical!r}; cannot launch `delegate_subagent`."
+        )
+
+    remaining_cost_caps: list[float] = []
+    if budgets.cost_budget is not None:
+        remaining_cost_caps.append(max(0.0, budgets.cost_budget - combined.total.cost_usd))
+    if (harness_cap := budgets.harness_budgets.get(canonical)) is not None and (
+        harness_cap.cost_budget is not None
+    ):
+        from forersi.agent_runtimes.usage.store import normalize_harness_usage_map
+
+        h_usage = normalize_harness_usage_map(combined.by_harness).get(canonical)
+        h_spent = h_usage.cost_usd if h_usage is not None else 0.0
+        remaining_cost_caps.append(max(0.0, harness_cap.cost_budget - h_spent))
+    remaining_budget_usd = min(remaining_cost_caps) if remaining_cost_caps else None
+    ephemeral_max_cost_usd = (
+        remaining_budget_usd
+        if (
+            remaining_budget_usd is not None
+            and runtime_class.supports_ephemeral_budget
+            and (clean_model is None or resolve_model_pricing(clean_model) is not None)
+        )
+        else None
+    )
+
     if not await runtime_class.ensure_ephemeral_standby(
         model=clean_model,
         session_dir=caller.base_workflow.session_directory,
@@ -1261,6 +1339,7 @@ async def delegate_subagent(
                 timeout_seconds=float(timeout_seconds),
                 extra_directories=accessible_dirs,
                 skill_directories=caller.mounted_skill_directories(),
+                max_cost_usd=ephemeral_max_cost_usd,
                 auto_compact_tokens=caller.agent_runtime.agent_config.auto_compact_tokens,
                 context_scope_root=scope_root,
                 read_only=not caller.writable,
@@ -1283,6 +1362,11 @@ async def delegate_subagent(
         timeout_seconds=timeout_seconds if result.timed_out else None,
     )
     call_usage = record_ephemeral_subagent_usage(caller, result)
+    if result.budget_exceeded:
+        raise ToolError(
+            f"Ephemeral `{result.harness}` subagent stopped because the session cost budget was "
+            f"reached; partial transcript saved to {transcript_path}."
+        )
     if result.timed_out:
         raise ToolError(
             f"Ephemeral `{result.harness}` subagent timed out after {timeout_seconds}s; "
@@ -1310,7 +1394,7 @@ def record_ephemeral_subagent_usage(
     caller: BaseAgent,
     result: EphemeralSubagentResult,
 ) -> TokenUsage:
-    """Fold `result` into `<session>/runtime/usage.json` and `caller`'s active `by_node_usage`."""
+    """Fold `result` into `<session>/runtime/usage.json` and `caller`'s active `usage_ledger` nodes."""
     input_tokens = max(0, result.input_tokens)
     cache_read_tokens = max(0, result.cache_read_tokens)
     cache_write_tokens = max(0, result.cache_write_tokens)
@@ -1337,7 +1421,9 @@ def record_ephemeral_subagent_usage(
             input_tokens=input_tokens,
             cache_read_tokens=cache_read_tokens,
             cache_write_tokens=cache_write_tokens,
+            cache_write_1h_tokens=result.cache_write_1h_tokens,
             output_tokens=output_tokens,
+            peak_input_tokens=result.peak_input_tokens,
             provider_cost_usd=result.provider_cost_usd,
             custom_pricing=overrides,
         )

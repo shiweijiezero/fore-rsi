@@ -393,21 +393,39 @@ def parse_agy_ephemeral_output(
     hook_conversation_ids: Sequence[str] = (),
 ) -> tuple[EphemeralSubagentResult, str | None, str | None]:
     """Parse `agy --print --output-format json` stdout and any transient `transcript.jsonl`."""
+    import math
+
+    from forersi.agent_runtimes.usage.pricing import estimate_call_cost
+
     raw_text = stdout.strip()
     parsed: dict[str, object] | None = None
     stream_init_model: str | None = None
     json_cid: str | None = None
+    stream_tool_or_step_events = 0
+    stream_peak_prompt = 0
     for loaded_line in iter_jsonl_dicts(raw_text):
         if json_cid is None and isinstance(raw_line_cid := loaded_line.get("conversation_id"), str):
             with suppress(ValueError):
                 json_cid = str(UUID(raw_line_cid.strip()))
+        event_kind = loaded_line.get("event")
         if (
-            loaded_line.get("event") == "init"
+            event_kind == "init"
             and isinstance(init_obj := loaded_line.get("init"), dict)
             and isinstance(raw_model := init_obj.get("model"), str)
             and raw_model.strip()
         ):
             stream_init_model = raw_model.strip()
+        elif event_kind in ("tool_use", "tool_call", "tool_result"):
+            stream_tool_or_step_events += 1
+        elif event_kind in ("message", "assistant", "step", "planner_response") and isinstance(
+            step_usage := loaded_line.get("usage"), dict
+        ):
+            step_prompt = (
+                max(0, int_field(step_usage, "input_tokens"))
+                + max(0, int_field(step_usage, "cache_read_tokens"))
+                + max(0, int_field(step_usage, "cache_write_tokens"))
+            )
+            stream_peak_prompt = max(stream_peak_prompt, step_prompt)
     for candidate in (raw_text, *(reversed(raw_text.splitlines()))):
         stripped = candidate.strip()
         if not stripped.startswith("{"):
@@ -434,7 +452,7 @@ def parse_agy_ephemeral_output(
             json_cid = str(UUID(raw_cid.strip()))
 
     candidate_cids = tuple(dict.fromkeys(cid for cid in (json_cid, *hook_conversation_ids) if cid))
-    tp_model, tp_text, tp_in, tp_cr, tp_cw, tp_out, tp_cost, tp_is_priced = (
+    tp_model, tp_text, tp_in, tp_cr, tp_cw, tp_out, tp_cost, tp_is_priced, tp_peak, tp_rounds = (
         read_agy_ephemeral_transcripts(
             candidate_cids,
             fallback_model=stream_init_model or fallback_model,
@@ -457,8 +475,10 @@ def parse_agy_ephemeral_output(
                 cache_read_tokens=tp_cr,
                 cache_write_tokens=tp_cw,
                 output_tokens=tp_out,
+                completed_rounds=tp_rounds,
                 accumulated_cost_usd=tp_cost,
                 is_priced=tp_is_priced,
+                peak_input_tokens=tp_peak if tp_peak > 0 else None,
             ),
             json_cid,
             missing_result_error,
@@ -485,19 +505,57 @@ def parse_agy_ephemeral_output(
 
     usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
     assert isinstance(usage, dict)
+    raw_cost = float_field(parsed, "total_cost_usd", float_field(usage, "cost_usd"))
+    provider_cost = raw_cost if raw_cost > 0.0 else None
     used_transcript_ledger = (tp_in + tp_cr + tp_cw + tp_out) > 0
     if used_transcript_ledger:
         inp, cr, cw, out = tp_in, tp_cr, tp_cw, tp_out
+        acc_cost = tp_cost
+        acc_priced = tp_is_priced
+        peak_input = tp_peak if tp_peak > 0 else None
+        rounds = tp_rounds
     else:
         # Both `transcript.jsonl` and `agy --print` JSON report non-cached `input_tokens`
         # disjoint from `cache_read_tokens` / `cache_write_tokens`, and `output_tokens`
         # already includes `thinking_tokens`.
-        inp = int_field(usage, "input_tokens")
-        cr = int_field(usage, "cache_read_tokens")
-        cw = int_field(usage, "cache_write_tokens")
-        out = int_field(usage, "output_tokens")
+        inp = max(0, int_field(usage, "input_tokens"))
+        cr = max(0, int_field(usage, "cache_read_tokens"))
+        cw = max(0, int_field(usage, "cache_write_tokens"))
+        out = max(0, int_field(usage, "output_tokens"))
+        reported_rounds = max(
+            int_field(parsed, "num_turns"),
+            int_field(parsed, "turns"),
+            int_field(parsed, "steps"),
+            int_field(usage, "turns"),
+            int_field(usage, "steps"),
+            (stream_tool_or_step_events + 1) if stream_tool_or_step_events > 0 else 1,
+        )
+        rounds = max(1, reported_rounds)
+        total_in = inp + cr + cw
+        explicit_peak = max(
+            stream_peak_prompt,
+            int_field(usage, "peak_input_tokens"),
+            int_field(usage, "max_input_tokens"),
+        )
+        if explicit_peak > 0:
+            peak_input = min(total_in, explicit_peak) if total_in > 0 else explicit_peak
+        elif rounds > 1 and total_in > 0:
+            peak_input = math.ceil(total_in / rounds)
+        else:
+            peak_input = total_in if total_in > 0 else None
+        if provider_cost is None and (total_in + out) > 0:
+            acc_cost, acc_priced = estimate_call_cost(
+                detected_model,
+                input_tokens=inp,
+                cache_read_tokens=cr,
+                cache_write_tokens=cw,
+                output_tokens=out,
+                peak_input_tokens=peak_input,
+            )
+        else:
+            acc_cost = None
+            acc_priced = True
 
-    raw_cost = float_field(parsed, "total_cost_usd", float_field(usage, "cost_usd"))
     response_raw = parsed.get("response") if "response" in parsed else parsed.get("result")
     output_text = str(response_raw or "").strip() or tp_text
     return (
@@ -509,9 +567,11 @@ def parse_agy_ephemeral_output(
             cache_read_tokens=max(0, cr),
             cache_write_tokens=max(0, cw),
             output_tokens=max(0, out),
-            provider_cost_usd=raw_cost if raw_cost > 0.0 else None,
-            accumulated_cost_usd=tp_cost if used_transcript_ledger else None,
-            is_priced=tp_is_priced if used_transcript_ledger else True,
+            provider_cost_usd=provider_cost,
+            completed_rounds=rounds,
+            accumulated_cost_usd=acc_cost,
+            is_priced=acc_priced,
+            peak_input_tokens=peak_input,
         ),
         json_cid,
         error_detail,
@@ -522,12 +582,14 @@ def read_agy_ephemeral_transcripts(
     conversation_ids: Sequence[str],
     *,
     fallback_model: str | None = None,
-) -> tuple[str | None, str, int, int, int, int, float | None, bool]:
+) -> tuple[str | None, str, int, int, int, int, float | None, bool, int, int]:
     """Read model, assistant text, and deduplicated ledger usage from transient `agy` transcripts."""
     pricing_overrides = load_pricing_overrides()
     detected_model: str | None = None
     texts: list[str] = []
     total_usage = TokenUsage()
+    peak_prompt = 0
+    total_rounds = 0
     for cid in conversation_ids:
         tp = find_agy_transcript(cid)
         if tp is None:
@@ -559,6 +621,9 @@ def read_agy_ephemeral_transcripts(
                 step_texts[step_key] = clean_text
         if ledger.current_model:
             detected_model = ledger.current_model
+        snap = ledger.snapshot()
+        peak_prompt = max(peak_prompt, snap.prompt_trace.peak_prompt_tokens)
+        total_rounds += snap.prompt_trace.call_count
         texts.extend(step_texts.values())
         for model_usage in ledger.by_model.values():
             total_usage = total_usage.add(model_usage)
@@ -572,6 +637,8 @@ def read_agy_ephemeral_transcripts(
         total_usage.output_tokens,
         total_usage.cost_usd if has_ledger_usage else None,
         total_usage.unpriced_tokens == 0,
+        peak_prompt,
+        total_rounds,
     )
 
 

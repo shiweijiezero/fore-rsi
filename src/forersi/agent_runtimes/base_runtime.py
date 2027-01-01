@@ -864,6 +864,18 @@ class AgentRuntime(ABC):
             ):
                 async with self.message_lock:
                     await self.prepare_for_conversation_reset()
+                    from forersi.agent_runtimes.usage.summary import (
+                        seal_unsettled_member_usage_on_disk,
+                    )
+
+                    with suppress(OSError, ValueError):
+                        await asyncio.to_thread(
+                            seal_unsettled_member_usage_on_disk,
+                            self.workflow_directory,
+                            workgroup=self.workgroup_name,
+                            agent=self.agent_name,
+                            harness=self.harness_name,
+                        )
                     await self.purge_unsettled_conversation_files()
                     self.last_prompt_accepted = False
                     self._pushed_dormant_signature = None

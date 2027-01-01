@@ -545,6 +545,9 @@ def apply_codex_record(ledger: IncrementalFileLedger, parsed: dict[str, object])
         return
     ledger.prev_counts = current_counts
     call_prompt_tokens = last_prompt_tokens if last_prompt_tokens > 0 else delta_input_raw
+    # Use single-call `last_token_usage.input_tokens` for long-context tiering so skipped
+    # rollout frames spanning multiple tool calls never falsely trigger 272K+ surcharges.
+    tier_input_tokens = min(delta_input_raw, last_prompt_tokens) if last_prompt_tokens > 0 else None
     # Codex `input_tokens` includes `cached_input_tokens` + `cache_write_input_tokens`.
     ledger.append_call(
         ledger.current_model,
@@ -553,6 +556,7 @@ def apply_codex_record(ledger: IncrementalFileLedger, parsed: dict[str, object])
         cache_write_tokens=delta_cache_write,
         output_tokens=delta_output,
         prompt_tokens=call_prompt_tokens,
+        tier_input_tokens=tier_input_tokens,
         timestamp_seconds=parse_usage_timestamp_seconds(parsed.get("timestamp")),
     )
 

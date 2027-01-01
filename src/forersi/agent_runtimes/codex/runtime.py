@@ -1398,6 +1398,8 @@ def parse_codex_ephemeral_jsonl(
     fallback_text: str = "",
 ) -> EphemeralSubagentResult:
     """Extract final assistant text and normalized per-turn token/cost counts from `codex exec --json` stdout."""
+    import math
+
     detected_model = fallback_model
     messages: list[str] = []
     input_tokens = 0
@@ -1407,15 +1409,50 @@ def parse_codex_ephemeral_jsonl(
     accumulated_cost_usd = 0.0
     has_priced_turn = False
     all_turns_priced = True
+    completed_rounds = 0
+    overall_peak_input = 0
+
+    turn_peak_prompt = 0
+    turn_reasoning_items = 0
+    turn_tool_items = 0
+    turn_agent_messages = 0
+    saw_tool_since_last_assistant = False
+
+    def _reset_turn_counters() -> None:
+        nonlocal turn_peak_prompt, turn_reasoning_items, turn_tool_items
+        nonlocal turn_agent_messages, saw_tool_since_last_assistant
+        turn_peak_prompt = 0
+        turn_reasoning_items = 0
+        turn_tool_items = 0
+        turn_agent_messages = 0
+        saw_tool_since_last_assistant = False
+
     for event in iter_jsonl_dicts(stdout):
         event_type = event.get("type")
         if isinstance(raw_model := event.get("model"), str) and raw_model:
             detected_model = raw_model
-        if event_type == "item.completed" and isinstance(item := event.get("item"), dict):
-            if item.get("type") in ("agent_message", "message") and isinstance(
-                item_text := item.get("text"), str
+        if event_type == "turn.started":
+            _reset_turn_counters()
+        elif event_type == "item.completed" and isinstance(item := event.get("item"), dict):
+            item_type = str(item.get("type") or "")
+            if item_type in ("agent_message", "message"):
+                turn_agent_messages += 1
+                saw_tool_since_last_assistant = False
+                if isinstance(item_text := item.get("text"), str):
+                    messages.append(item_text.strip())
+            elif item_type == "reasoning":
+                turn_reasoning_items += 1
+                saw_tool_since_last_assistant = False
+            elif item_type in (
+                "command_execution",
+                "mcp_tool_call",
+                "file_change",
+                "web_search",
+                "tool_call",
+                "function_call",
             ):
-                messages.append(item_text.strip())
+                turn_tool_items += 1
+                saw_tool_since_last_assistant = True
         elif event_type == "turn.completed" and isinstance(usage := event.get("usage"), dict):
             raw_input_tokens = int_field(usage, "input_tokens")
             cached_read = max(0, int_field(usage, "cached_input_tokens"))
@@ -1426,6 +1463,32 @@ def parse_codex_ephemeral_jsonl(
             cache_read_tokens += cached_read
             cache_write_tokens += cached_write
             output_tokens += turn_output
+
+            # `turn.completed` summarizes an entire multi-tool turn; determine single-call peak
+            # prompt size so multi-round turns never falsely trip 272K+ long-context pricing.
+            explicit_peak = max(
+                turn_peak_prompt,
+                int_field(usage, "last_input_tokens"),
+                int_field(usage, "peak_input_tokens"),
+                int_field(usage, "max_input_tokens"),
+            )
+            if isinstance(last_u := usage.get("last_token_usage"), dict):
+                explicit_peak = max(explicit_peak, int_field(last_u, "input_tokens"))
+            if turn_reasoning_items > 0:
+                est_rounds = turn_reasoning_items + (1 if saw_tool_since_last_assistant else 0)
+            elif turn_tool_items > 0:
+                est_rounds = turn_tool_items + max(1, turn_agent_messages)
+            else:
+                est_rounds = max(1, turn_agent_messages)
+            completed_rounds += est_rounds
+            if explicit_peak > 0:
+                turn_tier_peak = min(raw_input_tokens, explicit_peak)
+            elif est_rounds > 1:
+                turn_tier_peak = math.ceil(raw_input_tokens / est_rounds)
+            else:
+                turn_tier_peak = raw_input_tokens
+            overall_peak_input = max(overall_peak_input, turn_tier_peak)
+
             if turn_input + cached_read + cached_write + turn_output > 0:
                 turn_cost, turn_priced = estimate_call_cost(
                     detected_model,
@@ -1433,18 +1496,25 @@ def parse_codex_ephemeral_jsonl(
                     cache_read_tokens=cached_read,
                     cache_write_tokens=cached_write,
                     output_tokens=turn_output,
+                    peak_input_tokens=turn_tier_peak,
                 )
                 accumulated_cost_usd += turn_cost
                 has_priced_turn = True
                 if not turn_priced:
                     all_turns_priced = False
-        elif (
-            event_type == "event_msg"
-            and isinstance(payload := event.get("payload"), dict)
-            and payload.get("type") == "agent_message"
-            and isinstance(message_text := payload.get("message"), str)
-        ):
-            messages.append(message_text.strip())
+            _reset_turn_counters()
+        elif event_type == "event_msg" and isinstance(payload := event.get("payload"), dict):
+            payload_type = payload.get("type")
+            if payload_type == "agent_message" and isinstance(
+                message_text := payload.get("message"), str
+            ):
+                messages.append(message_text.strip())
+            elif (
+                payload_type == "token_count"
+                and isinstance(info := payload.get("info"), dict)
+                and isinstance(last_usage := info.get("last_token_usage"), dict)
+            ):
+                turn_peak_prompt = max(turn_peak_prompt, int_field(last_usage, "input_tokens"))
 
     final_text = fallback_text.strip() or (
         "\n\n".join(message for message in messages if message) if messages else ""
@@ -1457,8 +1527,10 @@ def parse_codex_ephemeral_jsonl(
         cache_read_tokens=cache_read_tokens,
         cache_write_tokens=cache_write_tokens,
         output_tokens=output_tokens,
+        completed_rounds=completed_rounds,
         accumulated_cost_usd=accumulated_cost_usd if has_priced_turn else None,
         is_priced=all_turns_priced,
+        peak_input_tokens=overall_peak_input if overall_peak_input > 0 else None,
     )
 
 

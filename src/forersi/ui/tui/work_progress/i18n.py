@@ -18,6 +18,7 @@ from rich.text import Text
 
 from forersi import reporting as _rep
 from forersi.agent_runtimes import account_profiles as _ap
+from forersi.agent_runtimes.model_catalog import MODEL_BADGE_ALIASES
 from forersi.agent_runtimes.usage import store as _store
 from forersi.agent_runtimes.usage.saved_transcript import normalize_model_and_effort
 from forersi.config import UiLanguage
@@ -230,18 +231,6 @@ _PROVISIONAL_STEPS: dict[str, tuple[str, str, str]] = {
     "evolve_or_observe": ("Evolving workflow", "Evolving", "演进流程"),
     "supervise": ("Supervising inner run", "Supervising", "督导演进"),
     "author_knowledge": ("Authoring knowledge", "Authoring", "撰写知识"),
-}
-MODEL_BADGE_ALIASES = {
-    "gemini-4-neon": "neon",
-    "gemini-4-hydrogen": "hydrogen",
-    "gemini-4-carbon": "carbon",
-    "claude-opus-4-6": "opus-4.6",
-    "claude-4.6-opus": "opus-4.6",
-    "claude-sonnet-4-6": "sonnet-4.6",
-    "claude-4.6-sonnet": "sonnet-4.6",
-    "claude-haiku-4-5": "haiku-4.5",
-    "gemini-3.1-pro-preview": "gemini-3.1-pro",
-    "gemini-3-flash-preview": "gemini-3-flash",
 }
 _AUTHOR_STEMS = {
     "explorer": "exp",

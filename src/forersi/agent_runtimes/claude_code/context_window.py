@@ -17,6 +17,10 @@ from forersi.agent_runtimes.lifecycle.context_window import (
     infer_model_context_capacity,
     normalize_model_slug,
 )
+from forersi.agent_runtimes.model_catalog import (
+    CLAUDE_EXTRA_USAGE_1M_OPT_IN_SLUGS,
+    CLAUDE_SUBSCRIPTION_1M_OPT_IN_SLUGS,
+)
 from forersi.config import AgentConfig
 
 __all__ = [
@@ -46,8 +50,6 @@ CLAUDE_AUTOCOMPACT_RESERVE_TOKENS = CLAUDE_OUTPUT_RESERVE_TOKENS + CLAUDE_COMPAC
 CLAUDE_META_ALIASES = frozenset({"default", "best", "opusplan"})
 CLAUDE_SUBSCRIPTION_1M_OPT_IN_ALIASES = frozenset({"opus"})
 CLAUDE_EXTRA_USAGE_1M_OPT_IN_ALIASES = frozenset({"sonnet"})
-CLAUDE_SUBSCRIPTION_1M_OPT_IN_SLUGS = frozenset({"claude-opus-4-6"})
-CLAUDE_EXTRA_USAGE_1M_OPT_IN_SLUGS = frozenset({"claude-sonnet-4-6", "claude-sonnet-4-5"})
 CLAUDE_1M_OPT_IN_SLUGS = CLAUDE_SUBSCRIPTION_1M_OPT_IN_SLUGS | CLAUDE_EXTRA_USAGE_1M_OPT_IN_SLUGS
 CLAUDE_1M_CAPABLE_ALIASES = (
     CLAUDE_META_ALIASES

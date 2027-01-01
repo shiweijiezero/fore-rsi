@@ -67,7 +67,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
 )
 from forersi.workflow_runtimes.handoffs.briefing import write_pending_turn1_briefing
 from forersi.workflow_runtimes.handoffs.turn_errors import (
-    TURN_RUNTIME_EXCEPTIONS,
     AgentStepSubmissionError,
     extract_quota_errors,
     first_recoverable_fault,
@@ -655,16 +654,7 @@ class BaseCoordinatorAgent(BaseAgent):
                     continue
                 if first_recoverable_fault(error) is not None:
                     if not await asyncio.to_thread(self.has_substantive_work_history):
-                        try:
-                            await self.agent_runtime.discard_unsettled_conversation(
-                                rebind_entry_pane=False
-                            )
-                        except TURN_RUNTIME_EXCEPTIONS as exc:
-                            logger.debug(
-                                "Failed to discard unsettled Coordinator conversation on recoverable fault for {}: {}",
-                                self.get_full_name(),
-                                exc,
-                            )
+                        await self.discard_unsettled_conversation(rebind_entry_pane=False)
                     self.workflow.shutting_down = True
                 raise
         if not submitted:

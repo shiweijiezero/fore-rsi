@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from forersi.sessions.controls import (
+        apply_session_budget_and_pause_overrides,
         extend_paused_session_budget,
         persist_session_budget_revision,
         resume_child_session,
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     )
 
 LAZY_EXPORTS = {
+    "apply_session_budget_and_pause_overrides": "forersi.sessions.controls:apply_session_budget_and_pause_overrides",
     "bind_session_storage": "forersi.sessions.manager:bind_session_storage",
     "delete_session": "forersi.sessions.manager:delete_session",
     "extend_paused_session_budget": "forersi.sessions.controls:extend_paused_session_budget",
@@ -57,6 +59,7 @@ LAZY_EXPORTS = {
 }
 
 __all__ = [
+    "apply_session_budget_and_pause_overrides",
     "bind_session_storage",
     "delete_session",
     "extend_paused_session_budget",
