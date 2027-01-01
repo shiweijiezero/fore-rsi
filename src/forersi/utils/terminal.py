@@ -28,6 +28,7 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
 
 __all__ = [
     "DORMANT_JSON_WIRE_BYTE_CAP",
+    "MAX_AGENT_PROMPT_BYTES",
     "MAX_RPC_REQUEST_BYTES",
     "PANE_FOCUS_EVENTS",
     "PANE_FOCUS_SUBSCRIPTIONS",
@@ -71,6 +72,7 @@ _MAX_IDLE_RPC_CONNECTIONS = 8
 _MAX_UNIX_SOCKET_PATH_BYTES = 96
 _SHORT_CLIENT_SOCKET_FILENAME_LEN = 28  # "<16hex>-client.sock"
 _RPC_STREAM_READ_LIMIT_BYTES = 16 * 1024 * 1024
+MAX_AGENT_PROMPT_BYTES = 16 * 1024 * 1024
 MAX_RPC_REQUEST_BYTES = 64 * 1024 * 1024
 DORMANT_JSON_WIRE_BYTE_CAP = 48 * 1024 * 1024
 _OSC_777_FOLD_PREFIX = "\x1b]777;fold;"
@@ -96,6 +98,7 @@ class OuterPaneView(NamedTuple):
     terminal_id: str
     dormant: bool
     dormant_text_loaded: bool
+    dormant_buffer_state: Literal["stub", "full"] | None = None
 
 
 def _format_rpc_error(err: object) -> str:
@@ -280,6 +283,12 @@ async def submit_terminal_agent_prompt(
     `stdin` on Windows Named Pipes or custom/long socket paths so `text` never enters `execve` or
     `CreateProcess` `argv`.
     """
+    text_bytes = len(text.encode("utf-8", errors="replace"))
+    if text_bytes > MAX_AGENT_PROMPT_BYTES:
+        raise ValueError(
+            f"Terminal agent.prompt text ({text_bytes:,} bytes) exceeds "
+            f"{MAX_AGENT_PROMPT_BYTES:,}-byte PTY input limit."
+        )
     params: dict[str, object] = {"target": target, "text": text}
     if require_idle:
         params["require_idle"] = True
@@ -303,23 +312,16 @@ async def send_terminal_agent_keys(
     *,
     target: str,
     keys: Sequence[str],
+    key_delay_ms: int | None = None,
 ) -> None:
-    """Send key sequence `keys` to interactive terminal agent `target` via RPC or CLI fallback."""
+    """Send key sequence `keys` to interactive terminal agent `target` via RPC or stdin fallback."""
     key_list = [str(key) for key in keys]
     if not key_list:
         return
-    rpc_result = await call_terminal_rpc(
-        session,
-        "agent.send_keys",
-        {"target": target, "keys": key_list},
-    )
-    if rpc_result is not None:
-        return
-    await run_terminal(
-        ["agent", "send-keys", target, *key_list],
-        session,
-        capture_output=True,
-    )
+    rpc_params: dict[str, object] = {"target": target, "keys": key_list}
+    if key_delay_ms is not None and key_delay_ms >= 0:
+        rpc_params["key_delay_ms"] = int(key_delay_ms)
+    await call_terminal_rpc_or_stdin(session, "agent.send_keys", rpc_params)
 
 
 async def read_terminal_agent(
@@ -488,11 +490,21 @@ async def query_outer_pane_views(
         mk = str(entry.get("managed_key") or entry.get("key") or "").strip()
         tid = str(entry.get("terminal_id") or "").strip()
         if mk and tid:
+            raw_state = entry.get("dormant_buffer_state")
+            buf_state: Literal["stub", "full"] | None = (
+                raw_state if raw_state in ("stub", "full") else None
+            )
+            loaded = (
+                buf_state == "full"
+                if buf_state is not None
+                else bool(entry.get("dormant_text_loaded"))
+            )
             panes_by_key[mk] = OuterPaneView(
                 pane_id=str(entry.get("pane_id") or "").strip(),
                 terminal_id=tid,
                 dormant=bool(entry.get("dormant")),
-                dormant_text_loaded=bool(entry.get("dormant_text_loaded")),
+                dormant_text_loaded=loaded,
+                dormant_buffer_state=buf_state,
             )
     return frozenset(viewed_ids), panes_by_key
 
@@ -585,6 +597,7 @@ async def ensure_terminal_pane(
     environment: Mapping[str, str | None] | None = None,
     dormant: bool = False,
     dormant_text: str | None = None,
+    dormant_text_state: Literal["stub", "full"] | None = None,
 ) -> PaneLocation:
     """Create, reuse, activate, or suspend the terminal pane identified by `key`.
 
@@ -623,6 +636,8 @@ async def ensure_terminal_pane(
             preserve_header=True,
         )
         rpc_params["dormant_text"] = dormant_text
+        if dormant_text_state is not None:
+            rpc_params["dormant_text_state"] = dormant_text_state
 
     rpc_result = await call_terminal_rpc_or_stdin(terminal_session_name, "pane.ensure", rpc_params)
     pane = cast(PaneLocation, rpc_result["pane"])

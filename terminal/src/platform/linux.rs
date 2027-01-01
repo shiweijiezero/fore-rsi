@@ -703,7 +703,9 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
         return Vec::new();
     }
 
-    let root_session = process_session_id(child_pid).filter(|&sid| sid > 0);
+    let root_session = process_session_id(child_pid)
+        .filter(|&sid| sid > 0)
+        .or_else(|| i32::try_from(child_pid).ok().filter(|&sid| sid > 0));
     let mut entries = Vec::new();
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let file_name = entry.file_name();

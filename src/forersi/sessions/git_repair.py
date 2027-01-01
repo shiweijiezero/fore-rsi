@@ -16,7 +16,12 @@ from urllib.parse import unquote
 from loguru import logger
 
 from forersi.config import WorkflowConfig
-from forersi.sessions.location import PORTABLE_BASELINE_WORKSPACE_NAME, is_inside
+from forersi.sessions.location import (
+    PORTABLE_BASELINE_WORKSPACE_NAME,
+    is_inside,
+    open_session_sqlite,
+    resolve_session_path,
+)
 from forersi.utils.paths import write_private_bytes, write_private_text
 from forersi.workflow_runtimes.exploration_pool.git_lineage import (
     hydrate_relocated_git_lineage_refs,
@@ -222,18 +227,19 @@ def _read_sqlite_exploration_lineage(
         return {}
     by_id: dict[str, tuple[str, list[str], Path | None]] = {}
     try:
-        with closing(sqlite3.connect(database_path, timeout=5.0)) as connection:
-            columns = {
-                str(row[1])
-                for row in connection.execute("PRAGMA table_info(explorations)").fetchall()
-            }
+        with open_session_sqlite(database_path, writable=False) as connection:
+            with closing(connection.execute("PRAGMA table_info(explorations)")) as info_cur:
+                columns = {str(row[1]) for row in info_cur.fetchall()}
             prov_col = (
                 "provisioned_from_parent_id" if "provisioned_from_parent_id" in columns else "NULL"
             )
-            rows = connection.execute(
-                f"SELECT exploration_id, status, parent_exploration_ids, {prov_col}, "
-                "code_workspace_path FROM explorations"
-            ).fetchall()
+            with closing(
+                connection.execute(
+                    f"SELECT exploration_id, status, parent_exploration_ids, {prov_col}, "
+                    "code_workspace_path FROM explorations"
+                )
+            ) as row_cur:
+                rows = row_cur.fetchall()
         for raw_id, raw_status, raw_parents, raw_prov, raw_ws in rows:
             parent_ids: list[str] = []
             if isinstance(raw_prov, str) and raw_prov.strip():
@@ -246,9 +252,10 @@ def _read_sqlite_exploration_lineage(
                             cleaned = str(entry).strip()
                             if cleaned and cleaned not in parent_ids:
                                 parent_ids.append(cleaned)
-            ws_dir = Path(str(raw_ws)).resolve() if raw_ws and Path(str(raw_ws)).is_dir() else None
+            resolved_ws = resolve_session_path(session_root, str(raw_ws)) if raw_ws else None
+            ws_dir = resolved_ws if resolved_ws is not None and resolved_ws.is_dir() else None
             by_id[str(raw_id)] = (str(raw_status or ""), parent_ids, ws_dir)
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         return {}
     return by_id
 
@@ -280,15 +287,19 @@ def _select_primary_standalone_common_dir(session_root: Path, workspaces_root: P
     if database_path.is_file():
         with (
             suppress(sqlite3.Error, OSError),
-            closing(sqlite3.connect(database_path, timeout=5.0)) as connection,
+            open_session_sqlite(database_path, writable=False) as connection,
         ):
-            row = connection.execute(
-                "SELECT code_workspace_path FROM explorations WHERE exploration_id = '0'"
-            ).fetchone()
+            with closing(
+                connection.execute(
+                    "SELECT code_workspace_path FROM explorations WHERE exploration_id = '0'"
+                )
+            ) as cursor:
+                row = cursor.fetchone()
             if row and isinstance(row[0], str) and row[0].strip():
-                ws = Path(row[0].strip())
+                ws = resolve_session_path(session_root, row[0].strip())
                 if (
-                    ws.is_dir()
+                    ws is not None
+                    and ws.is_dir()
                     and not ws.is_symlink()
                     and is_inside(ws, session_root)
                     and (ws / ".git").is_dir()
@@ -408,26 +419,31 @@ def _rebase_materialized_workspace_fingerprints(
     if not database_path.is_file():
         return True
     try:
-        with closing(sqlite3.connect(database_path, timeout=5.0)) as connection:
-            columns = {
-                str(row[1])
-                for row in connection.execute("PRAGMA table_info(explorations)").fetchall()
-            }
+        with open_session_sqlite(database_path, writable=True) as connection:
+            with closing(connection.execute("PRAGMA table_info(explorations)")) as info_cur:
+                columns = {str(row[1]) for row in info_cur.fetchall()}
             if (
                 "submitted_workspace_fingerprint" not in columns
                 or "verified_workspace_fingerprint" not in columns
             ):
                 return True
-            rows = connection.execute(
-                "SELECT exploration_id, code_workspace_path, "
-                "submitted_workspace_fingerprint, verified_workspace_fingerprint "
-                "FROM explorations "
-                "WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
-            ).fetchall()
+            with closing(
+                connection.execute(
+                    "SELECT exploration_id, code_workspace_path, "
+                    "submitted_workspace_fingerprint, verified_workspace_fingerprint "
+                    "FROM explorations "
+                    "WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
+                )
+            ) as row_cur:
+                rows = row_cur.fetchall()
             updates: list[tuple[str | None, str | None, str]] = []
             for raw_id, raw_ws, raw_sub, raw_ver in rows:
-                ws_path = Path(str(raw_ws)).resolve()
-                if ws_path not in materialized_workspaces or not ws_path.is_dir():
+                ws_path = resolve_session_path(session_root, str(raw_ws))
+                if (
+                    ws_path is None
+                    or ws_path not in materialized_workspaces
+                    or not ws_path.is_dir()
+                ):
                     continue
                 sub_fp = str(raw_sub) if isinstance(raw_sub, str) else None
                 ver_fp = str(raw_ver) if isinstance(raw_ver, str) else None
@@ -454,9 +470,8 @@ def _rebase_materialized_workspace_fingerprints(
                     "WHERE exploration_id = ?",
                     updates,
                 )
-                connection.commit()
         return True
-    except sqlite3.Error as error:
+    except (sqlite3.Error, OSError) as error:
         logger.warning("Failed SQLite fingerprint rebase for {}: {}", database_path, error)
         return False
 

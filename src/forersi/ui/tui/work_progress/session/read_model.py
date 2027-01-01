@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 import time
 from collections.abc import Mapping, Sequence
@@ -33,12 +34,15 @@ from forersi.agent_runtimes.usage.summary import (
 )
 from forersi.config import UiLanguage, WorkflowConfig
 from forersi.reporting.task_report import build_report_comparison_groups
-from forersi.sessions.location import owns_native_harness_storage, resolve_remote_ssh_mirror
-from forersi.sessions.manager import resolve_session_storage
-from forersi.sessions.remote_responder import (
+from forersi.sessions._remote_bridge import (
     REMOTE_HOST_RESOURCES_RELATIVE_PATH,
     sample_host_resources,
 )
+from forersi.sessions.location import (
+    owns_native_harness_storage,
+    resolve_remote_ssh_mirror,
+)
+from forersi.sessions.manager import resolve_session_storage
 from forersi.ui.tui.work_progress.graphs import sidecar_graphs as _sg
 from forersi.ui.tui.work_progress.i18n import PauseDiagnostic, clean_model_label
 from forersi.ui.tui.work_progress.panels.detail_widgets import read_client_light_signal
@@ -197,7 +201,7 @@ class SessionViewSnapshot:
             (
                 eb.is_coupled,
                 eb.combined_usage.total,
-                round(eb.effective_elapsed_seconds),
+                round(eb.effective_elapsed_seconds) // 15,
             )
             if eb is not None and eb.is_coupled
             else None,
@@ -308,6 +312,17 @@ class SessionReadModel:
         self.usage_summary = SessionUsageSummary()
         self.effective_budget: EffectiveSessionBudgetSnapshot | None = None
         self._eff_budget_sig: object = None
+        self._kb_roots_sig: object = None
+        self._kb_entries_sig: object = None
+        self._kb_entries_cache: tuple[KnowledgeEntry, ...] = ()
+        self._shared_docs_sig: object = None
+        self._shared_docs_cache: tuple[SharedDocEntry, ...] = ()
+        self._watchdog_sig: object = None
+        self._watchdog_cache: tuple[Path, ...] = ()
+        self._node_inner_sig: object = None
+        self._node_inner_cache: dict[str, tuple[_sw.NodeInnerSession, ...]] = {}
+        self._root_inner_sig: object = None
+        self._root_inner_cache: tuple[_sw.InnerSessionSummary, ...] = ()
         self.reference_models: dict[str, str] = {}
         self.sidecar_graph_cache.clear()
 
@@ -478,7 +493,16 @@ class SessionReadModel:
         watchdog_dir = _watchdog_dir(session_dir, checkpoint, raw_workflow_name)
         if watchdog_dir / "watchdog" != self.watchdog_reports.directory:
             self.watchdog_reports = WatchdogReports(watchdog_dir)
-        report_paths = tuple(self.watchdog_reports.list())
+            self._watchdog_sig = None
+        wd_sig = (
+            self.watchdog_reports.directory,
+            _sw.file_stat_signature(self.watchdog_reports.directory / "published.json"),
+            _dir_mtime_sig(self.watchdog_reports.directory),
+        )
+        if wd_sig != self._watchdog_sig:
+            self._watchdog_cache = tuple(self.watchdog_reports.list())
+            self._watchdog_sig = wd_sig
+        report_paths = self._watchdog_cache
         report_stamps = self._report_ts(report_paths)
         task_goal, task_budgets = self._read_task_meta(tick_bag)
         task_stop = tick_bag.stop(session_dir)
@@ -489,9 +513,32 @@ class SessionReadModel:
         )
         if knowledge_dir != self.knowledge_store.directory:
             self.knowledge_store = KnowledgeStore(session_dir, directory=knowledge_dir)
-        self.knowledge_store.package_roots = discover_effective_session_knowledge_roots(session_dir)
-        knowledge_entries = tuple(self.knowledge_store.list_all())
-        shared_entries = tuple(self.shared_docs.list_entries())
+            self._kb_roots_sig = None
+            self._kb_entries_sig = None
+        kb_root_sig = (
+            session_dir,
+            _dir_mtime_sig(_rt(session_dir) / "knowledge"),
+            _sw.file_stat_signature(_rt(session_dir) / "workflow.json"),
+        )
+        if kb_root_sig != self._kb_roots_sig:
+            self.knowledge_store.package_roots = discover_effective_session_knowledge_roots(
+                session_dir
+            )
+            self._kb_roots_sig = kb_root_sig
+        kb_comb_sig = (
+            self.knowledge_store.directory,
+            self.knowledge_store.combined_signature(),
+        )
+        if kb_comb_sig != self._kb_entries_sig:
+            self._kb_entries_cache = tuple(self.knowledge_store.list_all())
+            self._kb_entries_sig = kb_comb_sig
+        knowledge_entries = self._kb_entries_cache
+
+        sd_sig = _messages_tree_sig(self.shared_docs.messages_directory)
+        if sd_sig != self._shared_docs_sig:
+            self._shared_docs_cache = tuple(self.shared_docs.list_entries())
+            self._shared_docs_sig = sd_sig
+        shared_entries = self._shared_docs_cache
 
         timing_ctx = self._poll_timing(tick_bag, agent_states, checkpoint, subworkflows)
         workflow_name, supports_charts, workflow_state, standby_live, stop_reason = _parse_wf(
@@ -523,13 +570,58 @@ class SessionReadModel:
             language,
             sidecar_projection,
         )
-        node_inner_sessions = _sw.resolve_node_inner_sessions(
+
+        def _child_session_sig(child_dir: Path) -> tuple[object, ...]:
+            return (
+                str(child_dir),
+                _sw.file_stat_signature(_rt(child_dir) / WorkflowConfig.SESSION_RECORD_NAME),
+                _sw.file_stat_signature(child_dir / "explorations" / "lineage.sqlite3"),
+                _sw.file_stat_signature(child_dir / "explorations" / "lineage.sqlite3-wal"),
+                _sw.file_stat_signature(_rt(child_dir) / "task" / "stop.json"),
+                _dir_mtime_sig(child_dir / "knowledge"),
+            )
+
+        is_rsi_ckpt = bool(checkpoint and any(k in checkpoint for k in _sw.RSI_CHECKPOINT_KEYS))
+        tracked_children: dict[Path, None] = {b.directory.resolve(): None for b in subworkflows}
+        if isinstance(checkpoint, Mapping):
+            sub_root = session_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+            out_root = session_dir.parent
+            managed_refs, active_ref = _sw.extract_managed_checkpoint_refs(checkpoint)
+            raw_refs: list[str] = list(managed_refs)
+            if active_ref:
+                raw_refs.append(active_ref)
+            if isinstance(cand_map := checkpoint.get("candidate_inner_sessions"), Mapping):
+                for raw_list in cand_map.values():
+                    if isinstance(raw_list, list):
+                        raw_refs.extend(e for e in raw_list if isinstance(e, str) and e.strip())
+            for ref in raw_refs:
+                cdir = _sw.resolve_session_ref_dir(
+                    ref, session_root=session_dir, output_root=out_root, sub_root=sub_root
+                )
+                if cdir is not None:
+                    tracked_children.setdefault(cdir, None)
+        for entries in self._node_inner_cache.values():
+            for entry in entries:
+                if entry.directory is not None:
+                    tracked_children.setdefault(entry.directory.resolve(), None)
+        sub_sig = (
             session_dir,
-            self.items,
-            checkpoint,
-            stats_cache=self.inner_stats_cache,
-            discovered_subworkflows=subworkflows,
+            self.pool_revision,
+            _sw.file_stat_signature(self.checkpoint_path),
+            _dir_mtime_sig(session_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME),
+            _dir_mtime_sig(session_dir.parent) if (is_rsi_ckpt or tracked_children) else None,
+            tuple(_child_session_sig(cdir) for cdir in sorted(tracked_children)),
         )
+        if sub_sig != self._node_inner_sig:
+            self._node_inner_cache = _sw.resolve_node_inner_sessions(
+                session_dir,
+                self.items,
+                checkpoint,
+                stats_cache=self.inner_stats_cache,
+                discovered_subworkflows=subworkflows,
+            )
+            self._node_inner_sig = sub_sig
+        node_inner_sessions = self._node_inner_cache
         workflow_sig = _sw.file_stat_signature(
             WorkflowRunner.runtime_directory(session_dir) / WorkflowConfig.SESSION_RECORD_NAME
         )
@@ -540,14 +632,17 @@ class SessionReadModel:
                 task_stop,
                 workflow_sig,
             )
-            root_inner_sessions = _sw.summarize_inner_sessions(
-                session_dir,
-                self.items,
-                checkpoint,
-                node_inner_sessions,
-                stats_cache=self.inner_stats_cache,
-                discovered_subworkflows=subworkflows,
-            )
+            if sub_sig != self._root_inner_sig:
+                self._root_inner_cache = _sw.summarize_inner_sessions(
+                    session_dir,
+                    self.items,
+                    checkpoint,
+                    node_inner_sessions,
+                    stats_cache=self.inner_stats_cache,
+                    discovered_subworkflows=subworkflows,
+                )
+                self._root_inner_sig = sub_sig
+            root_inner_sessions = self._root_inner_cache
             inner_pulse = self._poll_pulse(tick_bag, checkpoint)
         else:
             root_workflow, root_task_stop = tick_bag.wf(root_dir), tick_bag.stop(root_dir)
@@ -701,7 +796,9 @@ class SessionReadModel:
             else None
         )
         self.reload_poll_tick += 1
-        if self.reload_poll_tick % 3 == 0:
+        # Skip expensive `rglob` source scans when running from a staged runtime (covered by `archive_stamp`),
+        # and throttle live editable source scans to once every 30 polls.
+        if entry_archive_path is None and self.reload_poll_tick % 30 == 0:
             self.cached_ui_package_mtime_ns = installed_ui_package_mtime_ns()
 
         return SessionViewSnapshot(
@@ -1008,7 +1105,7 @@ class SessionReadModel:
             session_dir,
             task_budgets,
             usage_summary.total,
-            round(usage_summary.active_seconds or 0.0),
+            round(usage_summary.active_seconds or 0.0) // 15,
             coupled_refresh_bucket,
         )
         if (
@@ -1067,7 +1164,6 @@ class SessionReadModel:
             rsigs,
             rnames,
             isig,
-            self.session_progress.explorer_slots,
             tuple(sorted(tctx.active_leases_by_node.items())),
             lang,
             sp.team_context_cards if sp else _sg.companion_sidecar_stat_signature(sdir),
@@ -1086,7 +1182,6 @@ class SessionReadModel:
             est,
             ckpt,
             items=self.items,
-            explorer_slots=self.session_progress.explorer_slots,
             watchdog_review_count=len(rpaths),
             report_names=rnames,
             phase_timing_context=tctx,
@@ -1241,11 +1336,7 @@ def _parse_wf(
         wf.get("supports_progress_charts"),
         str(wf.get("state", WorkflowState.UNKNOWN)),
     )
-    sup = (
-        rch
-        if isinstance(rch, bool)
-        else bool(wfn and not wfn.startswith("sidecar-") and wfn != "forersi-maintain")
-    )
+    sup = rch if isinstance(rch, bool) else bool(wfn and not wfn.startswith("sidecar-"))
     st = WorkflowState(rst) if rst in _VALID_STATES else WorkflowState.UNKNOWN
     return (
         wfn,
@@ -1608,6 +1699,37 @@ def _saved_agent_model(sdir: Path, wg: str | None, ag: str) -> str:
                 if isinstance(ms := e.get("models"), list) and ms and ms[0]:
                     return clean_model_label(str(ms[0]))
     return ""
+
+
+def _dir_mtime_sig(directory: Path) -> int | None:
+    try:
+        return directory.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _messages_tree_sig(messages_dir: Path) -> tuple[tuple[str, int, int], ...] | None:
+    """Fast stat signature of `runtime/messages/` avoiding `os.walk` + `resolve()` when unchanged."""
+    try:
+        root_st = messages_dir.stat()
+    except OSError:
+        return None
+    out: list[tuple[str, int, int]] = [("", root_st.st_mtime_ns, root_st.st_size)]
+    with suppress(OSError):
+        for entry in sorted(os.scandir(messages_dir), key=lambda e: e.name):
+            if entry.name.startswith(".") or entry.name == "__pycache__":
+                continue
+            with suppress(OSError):
+                st = entry.stat()
+                out.append((entry.name, st.st_mtime_ns, st.st_size))
+                if entry.is_dir():
+                    for sub in sorted(os.scandir(entry.path), key=lambda e: e.name):
+                        if sub.name.startswith("."):
+                            continue
+                        with suppress(OSError):
+                            sst = sub.stat()
+                            out.append((f"{entry.name}/{sub.name}", sst.st_mtime_ns, sst.st_size))
+    return tuple(out)
 
 
 def _goal_from_md(text: str) -> str:

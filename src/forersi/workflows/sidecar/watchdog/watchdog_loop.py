@@ -72,6 +72,7 @@ from .checkpoint import (
     WATCHDOG_CAUSAL_RESET_FILENAME,
     InvalidatedNodeBackup,
     SidecarWatchdogCheckpoint,
+    WatchdogActionKind,
     WatchdogInterventionRecord,
     compute_adaptive_patrol_interval_seconds,
     format_watchdog_self_telemetry,
@@ -92,6 +93,44 @@ __all__ = [
 
 _WATCHDOG_INBOX_FILENAME = "watchdog_inbox.jsonl"
 _OPENING_POLL_SECONDS = 3.0
+
+
+def _classify_watchdog_action(decision: WatchdogDecision) -> WatchdogActionKind:
+    """Derive the canonical structured action kind for `decision` (highest-severity first)."""
+    if (decision.pause_session_reason or "").strip():
+        return "pause_session"
+    if decision.invalidate_nodes or decision.restore_node_ids:
+        return "repair_pool"
+    if any(msg.urgent for msg in decision.messages):
+        return "urgent_message"
+    if decision.messages:
+        return "message"
+    if (
+        decision.role_quotas
+        or decision.max_concurrent_direction_selections is not None
+        or (decision.upstream_graduation_note or "").strip()
+    ):
+        return "policy_update"
+    return "observe"
+
+
+def _extract_decision_targets(decision: WatchdogDecision) -> tuple[list[str], list[str]]:
+    """Extract deduplicated structured target node IDs and seat names from `decision`."""
+    nodes: list[str] = []
+    for inv in decision.invalidate_nodes:
+        nid = inv.node_id.strip().lstrip("#")
+        if nid and nid not in nodes:
+            nodes.append(nid)
+    for raw_restore in decision.restore_node_ids:
+        nid = raw_restore.rsplit(":", 1)[-1].strip().lstrip("#")
+        if nid and nid not in nodes:
+            nodes.append(nid)
+    seats: list[str] = []
+    for target in (m.target for m in decision.messages):
+        short = target.rsplit("/", 1)[-1].strip()
+        if short and short not in seats:
+            seats.append(short)
+    return nodes[:3], seats[:2]
 
 
 def _is_baseline_settled_lightweight(target_dir: Path) -> bool:
@@ -601,7 +640,9 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
 
             rapid_retry_streak = 0
             decision = watchdog.pending_decision
-            new_interventions, report_published = await _apply_watchdog_decision(
+            action_kind = _classify_watchdog_action(decision)
+            target_nodes, target_seats = _extract_decision_targets(decision)
+            new_interventions, published_report = await _apply_watchdog_decision(
                 workflow,
                 watchdog,
                 decision,
@@ -681,9 +722,13 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                 wall_epoch=now_wall,
                 is_reflection=is_reflection,
                 had_intervention=decision.has_intervention,
-                report_published=report_published,
+                action_kind=action_kind,
+                report_published=published_report is not None,
+                report_name=published_report.name if published_report is not None else "",
                 next_check_seconds=next_interval,
                 wake_reasons=wake_reasons,
+                target_nodes=target_nodes,
+                target_seats=target_seats,
             )
             workflow.save_checkpoint()
             cleaned_pause = (decision.pause_session_reason or "").strip()
@@ -760,7 +805,7 @@ async def _apply_watchdog_decision(
     review_number: int,
     inner_target_dir: Path | None = None,
     inner_snapshot: SessionSnapshot | None = None,
-) -> tuple[list[WatchdogInterventionRecord], bool]:
+) -> tuple[list[WatchdogInterventionRecord], Path | None]:
     """Execute `WatchdogDecision` actions cleanly across outer and managed inner sessions."""
     parent = workflow.attached_parent
     resolved_inner_dir = inner_target_dir or workflow.resolve_managed_inner_session_dir(target_dir)
@@ -1101,7 +1146,7 @@ async def _apply_watchdog_decision(
     cleaned_summary = decision.summary.strip()
     should_publish = bool(parent is None or decision.has_intervention or cleaned_summary)
     if not should_publish:
-        return interventions, False
+        return interventions, None
 
     def _publish_report_sync() -> Path:
         report_root = target_dir if parent is not None else workflow.session_directory
@@ -1125,8 +1170,8 @@ async def _apply_watchdog_decision(
             is_intervention=decision.has_intervention,
         )
 
-    await asyncio.to_thread(_publish_report_sync)
-    return interventions, True
+    published_path = await asyncio.to_thread(_publish_report_sync)
+    return interventions, published_path
 
 
 async def _deliver_watchdog_message_on_workflow(

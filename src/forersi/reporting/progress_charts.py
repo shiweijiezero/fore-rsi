@@ -12,15 +12,15 @@ from __future__ import annotations
 import atexit
 import hashlib
 import json
-import math
 import os
 import queue
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
 
@@ -31,6 +31,7 @@ from forersi.utils.paths import (
     write_private_bytes,
     write_private_text,
 )
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 
 from . import BASELINE_ID, MeasuredBaseline, Observation
 from .chart_layout import (
@@ -39,7 +40,6 @@ from .chart_layout import (
     ChartSessionMeta,
     ChartXAxis,
     ChartYMode,
-    NodeResourceEntry,
     ResolvedXAxis,
     build_chart_scale,
     compute_search_frontier,
@@ -53,6 +53,8 @@ from .chart_layout import (
 
 __all__ = [
     "CHART_MANIFEST_FILENAME",
+    "CHART_WORKER_IDLE_TIMEOUT_SECONDS",
+    "CHART_WORKER_MAX_JOBS",
     "CHART_WORKER_TIMEOUT_SECONDS",
     "are_cached_progress_charts_fresh",
     "render_chart_jobs_in_subprocess",
@@ -61,7 +63,8 @@ __all__ = [
 
 CHART_MANIFEST_FILENAME = ".chart-manifest.json"
 CHART_WORKER_TIMEOUT_SECONDS = 30.0
-_SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+CHART_WORKER_IDLE_TIMEOUT_SECONDS = 150.0
+CHART_WORKER_MAX_JOBS = 200
 
 
 def render_progress_charts(
@@ -135,7 +138,7 @@ def are_cached_progress_charts_fresh(
 
     eff_meta = meta or infer_fallback_meta(title, observations)
     eff_y = resolve_effective_y_mode(y_mode, direction, baseline, observations)
-    _, m_dig, s_dig = _pair_digests(
+    m_dig, s_dig = _pair_digests(
         milestones_axis=x_axis,
         search_axis=x_axis,
         y_mode=eff_y,
@@ -184,7 +187,7 @@ def prepare_chart_pair_jobs(
 ) -> tuple[list[dict[str, object]], dict[str, str]]:
     """Build worker payloads for stale charts and copy fresh charts directly from `cache_directory`."""
     eff_y = resolve_effective_y_mode(y_mode, direction, baseline, observations)
-    render_meta, m_dig, s_dig = _pair_digests(
+    m_dig, s_dig = _pair_digests(
         milestones_axis=milestones_axis,
         search_axis=search_axis,
         y_mode=eff_y,
@@ -203,9 +206,7 @@ def prepare_chart_pair_jobs(
     manifest = _read_disk_manifest(disk_dir)
     jobs: list[dict[str, object]] = []
     digests: dict[str, str] = {}
-    scale = build_chart_scale(
-        direction, baseline, render_meta, y_mode=eff_y, observations=observations
-    )
+    scale = build_chart_scale(direction, baseline, meta, y_mode=eff_y, observations=observations)
 
     for kind, png_name, axis, dig in (
         ("milestones", milestones_name, milestones_axis, m_dig),
@@ -240,7 +241,7 @@ def prepare_chart_pair_jobs(
                 baseline_index=baseline_index,
                 baseline=baseline,
                 scale=scale,
-                meta=render_meta,
+                meta=meta,
                 x_axis=axis,
                 dpi=dpi,
                 wide_layout=wide_layout,
@@ -251,12 +252,23 @@ def prepare_chart_pair_jobs(
 
 
 class _PersistentChartWorker:
-    """Single reusable off-process `_chart_worker --serve` daemon (1x matplotlib/font init per host)."""
+    """Reusable off-process `_chart_worker --serve` daemon with idle auto-exit and job recycling."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        idle_timeout_seconds: float = CHART_WORKER_IDLE_TIMEOUT_SECONDS,
+        max_jobs: int = CHART_WORKER_MAX_JOBS,
+    ) -> None:
         self._lock = threading.Lock()
+        self._idle_timeout_seconds = idle_timeout_seconds
+        self._max_jobs = max_jobs
         self._proc: subprocess.Popen[bytes] | None = None
         self._responses: queue.Queue[bytes | None] | None = None
+        self._stderr_tail = bytearray()
+        self._cold_start = False
+        self._jobs_completed = 0
+        self._last_activity_at = 0.0
 
     def close(self) -> None:
         with self._lock:
@@ -264,6 +276,9 @@ class _PersistentChartWorker:
 
     def _terminate_locked(self) -> None:
         proc, self._proc, self._responses = self._proc, None, None
+        self._jobs_completed = 0
+        self._last_activity_at = 0.0
+        self._cold_start = False
         if proc is None:
             return
         with suppress(OSError):
@@ -279,110 +294,179 @@ class _PersistentChartWorker:
                     proc.kill()
                 with suppress(OSError, subprocess.TimeoutExpired):
                     proc.wait(timeout=1.0)
-        with suppress(OSError):
-            if proc.stdout is not None:
-                proc.stdout.close()
-        with suppress(OSError):
-            if proc.stderr is not None:
-                proc.stderr.close()
 
-    def _ensure_started_locked(self) -> tuple[subprocess.Popen[bytes], queue.Queue[bytes | None]]:
+    def _reap_clean_exit_locked(self, proc: subprocess.Popen[bytes]) -> bool:
+        """Wait briefly for an EOF/broken-pipe child and report whether it exited cleanly with code 0."""
+        with suppress(OSError):
+            if proc.stdin is not None:
+                proc.stdin.close()
+        exit_code = proc.poll()
+        if exit_code is None:
+            with suppress(OSError, subprocess.TimeoutExpired):
+                exit_code = proc.wait(timeout=1.0)
+        self._terminate_locked()
+        return exit_code == 0
+
+    def _ensure_started_locked(
+        self,
+    ) -> tuple[subprocess.Popen[bytes], queue.Queue[bytes | None], bool]:
         if self._proc is not None and self._proc.poll() is None and self._responses is not None:
-            return self._proc, self._responses
+            exceeded_jobs = self._max_jobs > 0 and self._jobs_completed >= self._max_jobs
+            near_idle_exit = (
+                self._idle_timeout_seconds > 2.0
+                and self._last_activity_at > 0.0
+                and (time.monotonic() - self._last_activity_at)
+                >= (self._idle_timeout_seconds - 1.0)
+            )
+            if not exceeded_jobs and not near_idle_exit:
+                return self._proc, self._responses, self._cold_start
         self._terminate_locked()
         env = dict(os.environ)
+        env["MPLBACKEND"] = "Agg"
         src_root = str(Path(__file__).resolve().parents[2])
         existing_pp = env.get("PYTHONPATH", "")
         if src_root not in existing_pp.split(os.pathsep):
             env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
         proc = subprocess.Popen(
-            [sys.executable, "-P", "-m", "forersi.reporting._chart_worker", "--serve"],
+            [
+                sys.executable,
+                "-P",
+                "-m",
+                "forersi.reporting._chart_worker",
+                "--serve",
+                "--idle-timeout",
+                f"{self._idle_timeout_seconds:g}",
+                "--max-jobs",
+                str(self._max_jobs),
+            ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             env=env,
-            creationflags=_SUBPROCESS_FLAGS,
+            start_new_session=(os.name != "nt"),
+            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         resp_queue: queue.Queue[bytes | None] = queue.Queue()
+        stderr_tail = bytearray()
+        self._stderr_tail = stderr_tail
 
         def _pump_stdout() -> None:
             assert proc.stdout is not None
             try:
                 for line in proc.stdout:
                     resp_queue.put(line)
-            except OSError:
+            except (OSError, ValueError):
                 pass
             finally:
+                with suppress(OSError):
+                    proc.stdout.close()
                 resp_queue.put(None)
+                # Reap idle-exited or recycled workers immediately so zero zombie PIDs linger.
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=2.0)
+
+        def _pump_stderr() -> None:
+            assert proc.stderr is not None
+            try:
+                while chunk := proc.stderr.read(4096):
+                    if len(chunk) >= 8192:
+                        stderr_tail[:] = chunk[-8192:]
+                    else:
+                        stderr_tail.extend(chunk)
+                        if len(stderr_tail) > 8192:
+                            del stderr_tail[: len(stderr_tail) - 8192]
+            except (OSError, ValueError):
+                pass
+            finally:
+                with suppress(OSError):
+                    proc.stderr.close()
 
         threading.Thread(
             target=_pump_stdout,
             name="forersi-chart-worker-reader",
             daemon=True,
         ).start()
+        threading.Thread(
+            target=_pump_stderr,
+            name="forersi-chart-worker-stderr",
+            daemon=True,
+        ).start()
         self._proc = proc
         self._responses = resp_queue
         self._cold_start = True
-        return proc, resp_queue
+        self._jobs_completed = 0
+        self._last_activity_at = time.monotonic()
+        return proc, resp_queue, True
 
     def render_job_status(
         self, job: Mapping[str, object], *, timeout_seconds: float
     ) -> Literal["ok", "job_error", "worker_crash"]:
         line = (json.dumps({"jobs": [job]}, separators=(",", ":")) + "\n").encode("utf-8")
         with self._lock:
-            try:
-                proc, resp_queue = self._ensure_started_locked()
-                effective_timeout = (
-                    max(timeout_seconds, 60.0)
-                    if getattr(self, "_cold_start", False)
-                    else timeout_seconds
+            for attempt in range(2):
+                proc, resp_queue, was_cold = self._ensure_started_locked()
+                effective_timeout = max(timeout_seconds, 60.0) if was_cold else timeout_seconds
+                try:
+                    assert proc.stdin is not None
+                    proc.stdin.write(line)
+                    proc.stdin.flush()
+                except OSError as error:
+                    if attempt == 0 and not was_cold and self._reap_clean_exit_locked(proc):
+                        continue
+                    logger.warning("Failed writing to persistent chart worker: {}", error)
+                    self._terminate_locked()
+                    return "worker_crash"
+                try:
+                    reply = resp_queue.get(timeout=effective_timeout)
+                except queue.Empty:
+                    stderr_hint = bytes(self._stderr_tail).decode("utf-8", errors="replace").strip()
+                    logger.warning(
+                        "Off-process chart worker timed out after {:.0f}s on job {!r}{}; restarting worker.",
+                        effective_timeout,
+                        job.get("output_png"),
+                        f" ({stderr_hint[-400:]})" if stderr_hint else "",
+                    )
+                    self._terminate_locked()
+                    return "worker_crash"
+                self._cold_start = False
+                if reply is None:
+                    if attempt == 0 and not was_cold and self._reap_clean_exit_locked(proc):
+                        continue
+                    stderr_hint = bytes(self._stderr_tail).decode("utf-8", errors="replace").strip()
+                    logger.warning(
+                        "Persistent chart worker exited unexpectedly{}; restarting on next job.",
+                        f": {stderr_hint[-400:]}" if stderr_hint else "",
+                    )
+                    self._terminate_locked()
+                    return "worker_crash"
+                try:
+                    parsed = json.loads(reply.decode("utf-8", errors="replace"))
+                except ValueError:
+                    self._terminate_locked()
+                    return "worker_crash"
+                self._jobs_completed += 1
+                self._last_activity_at = time.monotonic()
+                recycled = (isinstance(parsed, dict) and bool(parsed.get("recycled"))) or (
+                    self._max_jobs > 0 and self._jobs_completed >= self._max_jobs
                 )
-                assert proc.stdin is not None
-                proc.stdin.write(line)
-                proc.stdin.flush()
-            except OSError as error:
-                logger.warning("Failed writing to persistent chart worker: {}", error)
-                self._terminate_locked()
-                return "worker_crash"
-            try:
-                reply = resp_queue.get(timeout=effective_timeout)
-            except queue.Empty:
-                logger.warning(
-                    "Off-process chart worker timed out after {:.0f}s on job {!r}; restarting worker.",
-                    effective_timeout,
-                    job.get("output_png"),
-                )
-                self._terminate_locked()
-                return "worker_crash"
-            self._cold_start = False
-            if reply is None:
-                logger.warning(
-                    "Persistent chart worker exited unexpectedly; restarting on next job."
-                )
-                self._terminate_locked()
-                return "worker_crash"
-            try:
-                parsed = json.loads(reply.decode("utf-8", errors="replace"))
-            except ValueError:
-                self._terminate_locked()
-                return "worker_crash"
-            if not isinstance(parsed, dict) or not parsed.get("ok"):
-                logger.warning(
-                    "Off-process chart worker failed on {!r}: {}",
-                    job.get("output_png"),
-                    parsed.get("error") if isinstance(parsed, dict) else reply[:200],
-                )
-                return "job_error"
-            return "ok"
-
-    def render_job(self, job: Mapping[str, object], *, timeout_seconds: float) -> bool:
-        return self.render_job_status(job, timeout_seconds=timeout_seconds) == "ok"
+                if recycled:
+                    self._reap_clean_exit_locked(proc)
+                if not isinstance(parsed, dict) or not parsed.get("ok"):
+                    logger.warning(
+                        "Off-process chart worker failed on {!r}: {}",
+                        job.get("output_png"),
+                        parsed.get("error") if isinstance(parsed, dict) else reply[:200],
+                    )
+                    return "job_error"
+                return "ok"
+            return "worker_crash"
 
 
 _PERSISTENT_CHART_WORKER = _PersistentChartWorker()
 atexit.register(_PERSISTENT_CHART_WORKER.close)
 
 _MAX_CONSECUTIVE_WORKER_CRASHES = 2
+_DISK_MANIFEST_LOCK = threading.Lock()
 
 
 def _render_chart_jobs_with_results(
@@ -436,15 +520,28 @@ def render_chart_jobs_in_subprocess(
 
 
 def record_disk_chart_digests(
-    directory: Path, fallback_dir: Path, updates: Mapping[str, str]
+    directory: Path,
+    fallback_dir: Path,
+    updates: Mapping[str, str],
+    *,
+    preserve_fallback: bool = False,
 ) -> None:
     """Persist `{png_filename: digest}` into `<directory>/.chart-manifest.json`."""
     manifest_path = directory / CHART_MANIFEST_FILENAME
-    existing = _read_disk_manifest(fallback_dir if directory == fallback_dir else directory)
-    merged = {**existing, **updates}
-    live = {name: dig for name, dig in merged.items() if (directory / name).is_file()}
-    with suppress(OSError):
-        write_private_text(manifest_path, json.dumps(live, sort_keys=True) + "\n")
+    with _DISK_MANIFEST_LOCK:
+        source_dir = fallback_dir if directory != fallback_dir else directory
+        existing = _read_disk_manifest(source_dir)
+        if directory != fallback_dir:
+            existing.update(_read_disk_manifest(directory))
+        merged = {**existing, **updates}
+        live = {
+            name: dig
+            for name, dig in merged.items()
+            if (directory / name).is_file()
+            or (preserve_fallback and (fallback_dir / name).is_file())
+        }
+        with suppress(OSError):
+            write_private_text(manifest_path, json.dumps(live, sort_keys=True) + "\n")
 
 
 # ------------------------------------------------------------------
@@ -524,40 +621,6 @@ def _read_disk_manifest(directory: Path) -> dict[str, str]:
     return {}
 
 
-def _quantize_active_seconds(
-    active_seconds: float | None,
-    observations: Sequence[Observation],
-    baseline: MeasuredBaseline | None,
-    ledger: Sequence[NodeResourceEntry],
-) -> float | None:
-    if active_seconds is None or active_seconds <= 0.0:
-        return active_seconds
-    obs_times = [
-        float(o.measured_at_seconds)
-        for o in observations
-        if o.measured_at_seconds is not None and o.measured_at_seconds > 0.0
-    ]
-    if (
-        baseline
-        and baseline.source.measured_at_seconds
-        and baseline.source.measured_at_seconds > 0.0
-    ):
-        obs_times.append(float(baseline.source.measured_at_seconds))
-    obs_times.extend(
-        float(e.measured_at_seconds)
-        for e in ledger
-        if e.placed and e.measured_at_seconds and e.measured_at_seconds > 0.0
-    )
-    max_t = max(obs_times, default=0.0)
-    if active_seconds <= max_t:
-        return max_t
-    if active_seconds < 120.0:
-        return max(max_t, math.floor(active_seconds / 30.0) * 30.0)
-    if active_seconds < 7200.0:
-        return max(max_t, 120.0, math.floor(active_seconds / 120.0) * 120.0)
-    return max(max_t, 7200.0, math.floor(active_seconds / 600.0) * 600.0)
-
-
 def _axis_resource_signature(axis: ResolvedXAxis, meta: ChartSessionMeta) -> object:
     """Return axis-specific spend, call, token, compute, or activity signature for cache keys."""
     if axis == "time":
@@ -606,24 +669,13 @@ def _pair_digests(
     dpi: int,
     wide_layout: bool,
     viewport_aspect: float | None,
-) -> tuple[ChartSessionMeta, str, str]:
-    q_sec = _quantize_active_seconds(
-        meta.active_seconds, observations, baseline, meta.resource_ledger
-    )
-    render_meta = (
-        replace(meta, active_seconds=q_sec)
-        if (q_sec is not None and meta.active_seconds != q_sec)
-        else meta
-    )
+) -> tuple[str, str]:
     obs_ids = {o.exploration_id for o in observations}
     series_disqualified_ids = tuple(
         sorted(
-            {
-                e.exploration_id
-                for e in meta.resource_ledger
-                if e.is_disqualified and e.exploration_id in obs_ids
-            }
-            | {o.exploration_id for o in observations if getattr(o, "is_disqualified", False)}
+            e.exploration_id
+            for e in meta.resource_ledger
+            if e.is_disqualified and e.exploration_id in obs_ids
         )
     )
     obs_sig = tuple(
@@ -634,7 +686,6 @@ def _pair_digests(
             o.measurement.value,
             o.measurement.status,
             o.adopted,
-            bool(getattr(o, "is_disqualified", False)),
             round(o.measured_at_seconds, 2) if o.measured_at_seconds is not None else None,
             o.evaluation_step,
             o.stage,
@@ -642,7 +693,7 @@ def _pair_digests(
         for o in observations
     )
     base_sig = (
-        "v33",
+        "v34",
         title,
         direction,
         y_mode,
@@ -662,19 +713,20 @@ def _pair_digests(
         round(viewport_aspect, 2) if viewport_aspect else None,
         obs_sig,
     )
+    exact_active_sec = round(meta.active_seconds, 1) if meta.active_seconds is not None else None
     m_axis_sig = _axis_resource_signature(milestones_axis, meta)
     s_axis_sig = _axis_resource_signature(search_axis, meta)
-    m_q_sec = None if milestones_axis == "step" else q_sec
-    s_q_sec = None if search_axis == "step" else q_sec
+    m_active_sec = None if milestones_axis == "step" else exact_active_sec
+    s_active_sec = None if search_axis == "step" else exact_active_sec
     m_dig = hashlib.blake2b(
-        repr(("m", milestones_axis, m_q_sec, m_axis_sig, base_sig)).encode("utf-8"),
+        repr(("m", milestones_axis, m_active_sec, m_axis_sig, base_sig)).encode("utf-8"),
         digest_size=16,
     ).hexdigest()
     s_dig = hashlib.blake2b(
-        repr(("s", search_axis, s_q_sec, s_axis_sig, base_sig)).encode("utf-8"),
+        repr(("s", search_axis, s_active_sec, s_axis_sig, base_sig)).encode("utf-8"),
         digest_size=16,
     ).hexdigest()
-    return render_meta, m_dig, s_dig
+    return m_dig, s_dig
 
 
 def _build_worker_job(
@@ -789,7 +841,7 @@ def _build_worker_job(
             [
                 x_by_row[id(r)],
                 ty,
-                bool(getattr(r, "is_disqualified", False)) or r.exploration_id in disqualified_ids,
+                r.exploration_id in disqualified_ids,
             ]
             for r in (*valid_rows, *ref_rows)
             if (

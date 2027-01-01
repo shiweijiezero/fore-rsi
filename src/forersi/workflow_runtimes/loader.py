@@ -1066,6 +1066,8 @@ def read_active_workflow_state(
     session_dir: Path,
 ) -> tuple[str | None, str | None, str | None]:
     """Read `<session>/runtime/active_workflow.json` as `(status, effective_dir, error)`."""
+    from forersi.sessions.location import resolve_session_path
+
     parsed_active = read_json_object(
         session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "active_workflow.json"
     )
@@ -1077,7 +1079,10 @@ def read_active_workflow_state(
         if status == "active"
         else parsed_active.get("fallback_dir")
     )
-    effective_dir = raw_dir.strip() if isinstance(raw_dir, str) and raw_dir.strip() else None
+    effective_dir: str | None = None
+    if isinstance(raw_dir, str) and raw_dir.strip():
+        resolved = resolve_session_path(session_dir, raw_dir.strip())
+        effective_dir = str(resolved) if resolved is not None else raw_dir.strip()
     raw_err = parsed_active.get("error")
     error = raw_err.strip() if isinstance(raw_err, str) and raw_err.strip() else None
     return status, effective_dir, error

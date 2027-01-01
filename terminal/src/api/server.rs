@@ -47,7 +47,6 @@ impl Drop for ActiveConnectionGuard {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
-
 fn try_acquire_connection_slot(
     active_connections: &Arc<AtomicUsize>,
     limit: usize,
@@ -1303,6 +1302,7 @@ mod tests {
             created: false,
             dormant: false,
             dormant_text_loaded: false,
+            dormant_buffer_state: None,
             pane_id: pane_id.into(),
             terminal_id: "term_1".into(),
             workspace_id: "ws_1".into(),

@@ -16,7 +16,7 @@ pub(super) enum EventHistoryError {
 }
 
 impl EventHub {
-    const MAX_EVENTS: usize = 512;
+    pub(super) const MAX_EVENTS: usize = 4096;
 
     pub fn push(&self, event: crate::api::types::EventEnvelope) {
         let (lock, condvar) = &*self.inner;

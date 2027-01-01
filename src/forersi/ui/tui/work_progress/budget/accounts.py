@@ -21,7 +21,7 @@ from typing import Any, Literal
 
 from rich.text import Text
 from textual import work
-from textual.app import ComposeResult
+from textual.app import ComposeResult, ScreenStackError
 from textual.containers import Container, Horizontal, Vertical
 from textual.css.query import NoMatches, WrongType
 from textual.widgets import Button, Static
@@ -759,15 +759,20 @@ class SavedProfileRow(Vertical):
             return view, collect_pi_providers_map(view.profiles) if self.harness == "pi" else {}
 
         view, pmap = await asyncio.to_thread(_load)
+        if not self.is_mounted:
+            return False
         self._pi_providers.update(pmap)
         prev = self.profiles
         changed = self._apply_pool_view(view)
         dchanged = desktop_matched_profile_id != self.desktop_matched_profile_id
         self.desktop_matched_profile_id = desktop_matched_profile_id
-        if self.shows_pool_cards:
-            with suppress(NoMatches, WrongType):
-                self.screen.query_one(f"#quota-{self.harness}", Static).display = False
+        with suppress(NoMatches, WrongType, ScreenStackError):
+            self.screen.query_one(
+                f"#quota-{self.harness}", Static
+            ).display = not self.shows_pool_cards
         if changed:
+            if not self.is_mounted:
+                return False
             await self.recompose()
             return True
         if dchanged or view.profiles != prev:
@@ -833,12 +838,11 @@ def apikey_toggle_action_label(
     expanded: bool,
     auth_status: Any = None,
 ) -> Text:
-    snap = auth_status or describe_session_auth(
-        harness_key, _owning_dir(session_directory) or session_directory
-    )
-    if snap.mode == "api_key" and snap.healthy_keys:
+    _ = harness_key, session_directory
+    snap = auth_status
+    if snap is not None and snap.mode == "api_key" and snap.healthy_keys:
         return bracket_button_label("✓ API Key")
-    if snap.mode == "api_key" and snap.all_keys:
+    if snap is not None and snap.mode == "api_key" and snap.all_keys:
         return bracket_button_label("! API Key")
     return bracket_button_label("− API Key" if expanded else "API Key")
 
@@ -850,10 +854,9 @@ def oauth_mode_action_label(
     is_zh: bool,
     auth_status: Any = None,
 ) -> Text:
-    snap = auth_status or describe_session_auth(
-        harness_key, _owning_dir(session_directory) or session_directory
-    )
-    act = snap.mode != "api_key"
+    _ = harness_key, session_directory
+    snap = auth_status
+    act = snap is None or snap.mode != "api_key"
     return bracket_button_label(
         _bi(is_zh, "✓ 本机账号" if act else "用本机账号", "✓ Account" if act else "Use Account")
     )
@@ -866,10 +869,9 @@ def format_session_api_keys_placeholder(
     is_zh: bool,
     auth_status: Any = None,
 ) -> str:
-    snap = auth_status or describe_session_auth(
-        harness_key, _owning_dir(session_directory) or session_directory
-    )
-    if snap.mode == "api_key" and snap.all_keys:
+    _ = session_directory
+    snap = auth_status
+    if snap is not None and snap.mode == "api_key" and snap.all_keys:
         h, t = len(snap.healthy_keys), len(snap.all_keys)
         if (q := t - h) > 0:
             return _bi(

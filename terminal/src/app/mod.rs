@@ -93,6 +93,7 @@ pub struct App {
     pub state: AppState,
     pub(crate) pixel_mouse_available: bool,
     pub(crate) attached_clients: usize,
+    pub(crate) focused_clients: usize,
     pub(crate) viewed_pane_ids: Vec<String>,
     pub(crate) terminal_runtimes: crate::terminal::TerminalRuntimeRegistry,
     pub event_tx: mpsc::Sender<AppEvent>,
@@ -260,6 +261,7 @@ impl App {
 
         let mut state = AppState {
             terminals: std::collections::HashMap::new(),
+            dormant_cache: crate::terminal::DormantBufferCache::default(),
             direct_attach_resize_locks: std::collections::HashSet::new(),
             pane_id_aliases: std::collections::HashMap::new(),
             public_pane_id_aliases: std::collections::HashMap::new(),
@@ -339,6 +341,7 @@ impl App {
             state,
             pixel_mouse_available: false,
             attached_clients: 0,
+            focused_clients: 0,
             viewed_pane_ids: Vec::new(),
             terminal_runtimes: restored_terminal_runtimes,
             event_tx,

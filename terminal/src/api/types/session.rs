@@ -17,6 +17,8 @@ pub struct SessionSnapshot {
     pub focused_pane_id: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attached_clients: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_clients: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub viewed_pane_ids: Vec<String>,
     pub workspaces: Vec<WorkspaceInfo>,

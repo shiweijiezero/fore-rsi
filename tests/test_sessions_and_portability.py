@@ -21,6 +21,7 @@ import pytest
 from forersi import BaseWorkflow, WorkflowConfig, WorkflowState
 from forersi.config import user_state_dir
 from forersi.reporting.activity_lanes import extract_session_activity_timeline
+from forersi.sessions._remote_bridge import REMOTE_HOST_RESOURCES_RELATIVE_PATH
 from forersi.sessions.location import (
     HOST_LOCATION_MARKER_NAME,
     current_host_name,
@@ -37,7 +38,6 @@ from forersi.sessions.remote_mirror import (
     local_mirror_identity,
     read_next_protocol_frame,
 )
-from forersi.sessions.remote_responder import REMOTE_HOST_RESOURCES_RELATIVE_PATH
 from forersi.ui.tui.work_progress.session.resource_status import read_resource_telemetry
 from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import run_terminal, terminal_attached_clients, terminal_socket_path
@@ -231,7 +231,7 @@ def test_host_location_marker_o1_relocation_and_rebase(
 async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Sync live `remote_responder.py` snapshots/deltas over stdio and forward controls end-to-end."""
+    """Sync live `_remote_bridge.py` snapshots/deltas over stdio and forward controls end-to-end."""
     remote_outputs = isolated_forersi_sandbox.root / "remote_outputs"
     remote_session = remote_outputs / "remote-exp"
     remote_runtime = remote_session / "runtime"
@@ -372,7 +372,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             assert not (remote_runtime / ".stop-request").exists()
 
             # Unlocking the batch forwards `push_task_revision`, `clear_task_stop`, `stop_request`,
-            # and `resume_request` over live stdio to `remote_responder.py`, which applies them in order.
+            # and `resume_request` over live stdio to `_remote_bridge.py`, which applies them in order.
             mirror.batch_in_progress = False
             mirrored_root_stop = mirror.mirror_directory / "runtime" / "task" / "stop.json"
             assert mirrored_root_stop.is_file()
@@ -402,6 +402,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                         )
                         if frame.get("type") == "ack":
                             assert frame.get("error") is None
+                            mirror.handle_remote_ack_frame(frame)
                             acked_cmds.append(str(frame.get("cmd")))
                         elif frame.get("type") == "delta":
                             mirror.apply_delta_frame(frame, initial=False)
@@ -420,7 +421,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             assert (remote_runtime / ".stop-request").read_text(encoding="utf-8") == "finish\n"
             assert (remote_runtime / ".resume-request").read_text(encoding="utf-8") == "resume\n"
 
-            # Verify live incremental delta streaming from `remote_responder.py` to `mirror_directory`.
+            # Verify live incremental delta streaming from `_remote_bridge.py` to `mirror_directory`.
             write_private_text(remote_session / "exploration_map.md", "# Live Exploration Map\n")
             try:
                 async with asyncio.timeout(10.0):
@@ -489,6 +490,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                         )
                         if frame.get("type") == "ack":
                             assert frame.get("error") is None
+                            mirror.handle_remote_ack_frame(frame)
                             stale_clear_acks.append(str(frame.get("cmd")))
                         elif frame.get("type") == "delta":
                             mirror.apply_delta_frame(frame, initial=False)
@@ -515,6 +517,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                         )
                         if frame.get("type") == "ack":
                             assert frame.get("error") is None
+                            mirror.handle_remote_ack_frame(frame)
                             standalone_inner_acks.append(str(frame.get("cmd")))
                         elif frame.get("type") == "delta":
                             mirror.apply_delta_frame(frame, initial=False)
@@ -542,6 +545,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                         )
                         if frame.get("type") == "ack":
                             assert frame.get("error") is None
+                            mirror.handle_remote_ack_frame(frame)
                             inner_acks.append(str(frame.get("cmd")))
                         elif frame.get("type") == "delta":
                             mirror.apply_delta_frame(frame, initial=False)
@@ -622,7 +626,7 @@ async def is_terminal_stopped(session_name: str) -> bool:
 
 @contextmanager
 def scoped_ssh_transport(ssh_shim: Path) -> Generator[None]:
-    """Point `RemoteSessionMirror` at a local Python stdio transport executing `remote_responder.py`."""
+    """Point `RemoteSessionMirror` at a local Python stdio transport executing `_remote_bridge.py`."""
     overrides = {
         "FORERSI_SSH_COMMAND": f'"{sys.executable}" "{ssh_shim}"',
         "FORERSI_SSH_PYTHON": sys.executable,

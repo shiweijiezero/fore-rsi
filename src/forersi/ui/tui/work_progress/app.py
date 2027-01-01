@@ -288,6 +288,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             False,
             0,
         )
+        self._app_blurred = False
+        self._blurred_control_tick = 0
 
     @property
     def pool(self) -> ExplorationPool | None:
@@ -540,14 +542,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             }
             return self.tr(fam_map[self.sidecar_projection.family])
         if self.show_live_progress and not self.items:
-            if (slots := self.session_progress.explorer_slots) is not None:
+            if not self.task_goal and not self.has_task_report:
+                return self.tr("Waiting for task submission…")
+            if (slots := self.team_snapshot.explorer_slots) is not None:
                 if slots[1] == 0:
                     return self.tr(
                         "New explorations are paused." if slots[0] else "Exploration is paused."
                     )
                 return self.tr("Waiting for baseline #0 to be registered…")
-            if not self.task_goal and not self.has_task_report:
-                return self.tr("Waiting for task submission…")
         return self.tr("No explorations to display")
 
     def current_pause_diagnostic(self) -> PauseDiagnostic | None:
@@ -746,6 +748,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if hasattr(self, "charts_view"):
                 self.charts_view.reset_for_session()
             self.details.file_cache.clear()
+            self.details.file_errors.clear()
             self.details.workspace_progress_cache.clear()
             self.details.pane_signatures.clear()
             self.details.pane_render_history.clear()
@@ -1074,9 +1077,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                             (
                                 n
                                 for n in reversed(snodes)
-                                if isinstance(n, CheckerVerdictNode)
-                                and n.verdict != "knowledge_verified"
-                                and n.exploration_id != "0"
+                                if isinstance(n, CheckerVerdictNode) and n.exploration_id != "0"
                             ),
                             snodes[-1],
                         ),
@@ -1409,18 +1410,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.details.reset_node_state()
         self.selected = selection
         self.graph.update_selection(selection)
-        kb = (
-            selection.entry
-            if isinstance(selection, KnowledgeCardNode)
-            else (
-                selection.knowledge_entry
-                if (
-                    isinstance(selection, CheckerVerdictNode)
-                    and selection.verdict == "knowledge_verified"
-                )
-                else None
-            )
-        )
+        kb = selection.entry if isinstance(selection, KnowledgeCardNode) else None
         if kb is not None:
             self.details.expanded_knowledge_keys.add(kb.unique_key)
             cat = localize_knowledge_category(kb.category_title, self.language)
@@ -1650,6 +1640,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.redraw()
 
     async def poll_ui_controls(self) -> None:
+        if not self.viewer_active:
+            self._blurred_control_tick += 1
+            if self._blurred_control_tick % 4 != 0:
+                return
+        else:
+            self._blurred_control_tick = 0
         if await self._enclosing_terminal_lost():
             self.exit(None)
             return
@@ -1662,6 +1658,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     async def sync_terminal_client_presence(self) -> None:
         if (active := await query_terminal_viewer_active(self.root_session_directory)) is not None:
+            if active and self._app_blurred:
+                return
             self.set_viewer_active(active)
 
     async def watch_sidebar_view_request(self) -> None:
@@ -2155,9 +2153,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.render_active_upper_graph(selection=self.selected, allow_auto_fallback=False)
 
     def on_app_focus(self, _event: events.AppFocus) -> None:
+        self._app_blurred = False
         self.set_viewer_active(True)
 
     def on_app_blur(self, _event: events.AppBlur) -> None:
+        self._app_blurred = True
         self.release_stale_pointer_drag()
         if hasattr(self, "graph"):
             self.graph.cancel_active_pan()

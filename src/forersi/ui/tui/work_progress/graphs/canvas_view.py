@@ -387,7 +387,7 @@ class CanvasPanScrollView(ScrollView):
 
 
 class VirtualizedCardCanvas[CardT: AnimatedCanvasCard](CanvasPanScrollView):
-    """Line-virtualized `Strip`-cached card canvas with viewport-culled 14.3 FPS comet animation."""
+    """Line-virtualized `Strip`-cached card canvas with viewport-culled 5 FPS comet animation."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -478,7 +478,7 @@ class VirtualizedCardCanvas[CardT: AnimatedCanvasCard](CanvasPanScrollView):
         top, bot = self.visible_doc_range()
         d0, d1 = bot, -1
         for c in self.active_nodes:
-            if c.y + c.height > top and c.y < bot:
+            if c.working and c.y + c.height > top and c.y < bot:
                 self.paint_card(c)
                 r0, r1 = max(top, c.y), min(bot, c.y + c.height)
                 self.invalidate_canvas_rows(r0, r1)

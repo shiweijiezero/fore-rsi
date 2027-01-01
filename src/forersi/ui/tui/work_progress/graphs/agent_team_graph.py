@@ -30,6 +30,7 @@ from forersi.ui.tui.work_progress.graphs.canvas_view import (
     wrap_framed_box,
 )
 from forersi.ui.tui.work_progress.i18n import (
+    CHECKER_REVIEW_STEPS,
     COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
@@ -37,6 +38,10 @@ from forersi.ui.tui.work_progress.i18n import (
     COLOR_ROSE,
     COLOR_SKY,
     COLOR_SLATE,
+    EXPERIMENT_STEPS,
+    SETTLE_STEPS,
+    STUDY_STEPS,
+    WORK_STEPS,
     format_compact_account_handle,
     format_model_effort_badge,
 )
@@ -69,16 +74,14 @@ _RUNNING_STEPS = {
     "parse_task": "Parsing task…",
     "handle_team_inbox": "Handling escalation…",
     "arbitrate_escalation": "Handling escalation…",
+    "review_checkpoint": "Reviewing checkpoint…",
     "verify_closeout": "Verifying closeout…",
     "resume_guidance": "Confirming resume plan…",
     "prepare_baseline": "Preparing #0 baseline…",
     "bootstrap_baseline": "Preparing #0 baseline…",
-    "check_reference_adoption": "Reviewing reference adoption…",
-    "adopt_reference": "Reviewing reference adoption…",
     "select_direction": "Selecting direction…",
     "reflect": "Reflecting…",
     "scope_and_design": "Scoping design…",
-    "check_knowledge": "Verifying knowledge cards…",
     "curate_batch": "Curating knowledge…",
     "curate_knowledge": "Curating knowledge…",
     "distill_reference": "Distilling reference knowledge…",
@@ -1309,7 +1312,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         if eff_state == "running":
             if step in _RUNNING_STEPS:
                 lbl = tr(_RUNNING_STEPS[step])
-            elif step in ("study", "study_framework", "study_primary", "study_environment"):
+            elif step in STUDY_STEPS - {"survey_and_screen"}:
                 lbl = tr(
                     "Preparing eval environment…"
                     if member.workgroup == "experimenters"
@@ -1319,18 +1322,13 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                         else "Studying framework…"
                     )
                 )
-            elif step in (
-                "work",
-                "exploration",
-                "implement_and_probe",
-                "implement_slice_and_verify",
-            ):
+            elif step in WORK_STEPS:
                 lbl = (
                     tr("Implementing {item}…").format(item=it_tag)
                     if it_tag
                     else tr("Implementing…")
                 )
-            elif step in ("run_experiment", "check_experiments"):
+            elif step in EXPERIMENT_STEPS:
                 lbl = (
                     tr("Running {item}…").format(item=it_tag)
                     if it_tag
@@ -1340,7 +1338,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                         else "Checking running experiments…"
                     )
                 )
-            elif step in ("conclude_exploration", "settle_turn"):
+            elif step in SETTLE_STEPS:
                 lbl = (
                     tr("Concluding {item}…").format(item=it_tag)
                     if it_tag
@@ -1352,15 +1350,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
                     if it_tag
                     else tr("Spot-checking…")
                 )
-            elif step in (
-                "check_publication",
-                "blind_check",
-                "pass1_blind_technical_review",
-                "pass2_craft_and_verdict",
-                "check_workflow",
-                "rsi_checker_pass1",
-                "rsi_checker_pass2",
-            ):
+            elif step in CHECKER_REVIEW_STEPS:
                 lbl = (
                     tr("Auditing {item} publication…").format(item=it_tag)
                     if it_tag

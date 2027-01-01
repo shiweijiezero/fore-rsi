@@ -26,7 +26,10 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
-from forersi.agent_runtimes.account_profiles import inspect_paused_session_quota_state
+from forersi.agent_runtimes.account_profiles import (
+    infer_paused_session_harnesses,
+    inspect_paused_session_quota_state,
+)
 from forersi.agent_runtimes.usage.summary import SessionUsageSummary
 from forersi.config import UiLanguage, WorkflowConfig
 from forersi.ui.tui.work_progress import i18n as _i18n
@@ -131,19 +134,21 @@ def diagnose_session_pause(
     ).strip()
     low = compact.lower()
     q_insp: tuple[float | None, bool] | None = None
+    exhausted_harnesses: tuple[str, ...] = ()
     is_op = _bp.is_controlled_operator_stop_reason(compact)
-    if (
-        session_directory
-        and paused_at
-        and paused_at > 0.0
-        and "per-harness budget reached" not in low
-        and not is_op
-        and any(kw in low for kw in _bp.ROLLING_QUOTA_KEYWORDS)
-    ):
-        _, det, sw = inspect_paused_session_quota_state(
-            session_directory, stop_reason=compact, paused_at=paused_at
-        )
-        q_insp = (det, sw)
+    is_per_harness_cap = "per-harness budget reached" in low
+    is_quota_reason = is_per_harness_cap or any(kw in low for kw in _bp.ROLLING_QUOTA_KEYWORDS)
+    if session_directory and not is_op and is_quota_reason:
+        if paused_at and paused_at > 0.0 and not is_per_harness_cap:
+            blocked, det, sw = inspect_paused_session_quota_state(
+                session_directory, stop_reason=compact, paused_at=paused_at
+            )
+            q_insp = (det, sw)
+            exhausted_harnesses = () if sw else blocked
+        else:
+            exhausted_harnesses = infer_paused_session_harnesses(
+                session_directory, stop_reason=compact
+            )
     spend: tuple[float, float] | None = None
     if task_stop is None and state_value in ("stopped", "paused") and (not compact or is_op):
         op = (
@@ -163,6 +168,7 @@ def diagnose_session_pause(
         quota_inspection=q_insp,
         ssh_disconnect_error=ssh_disconnect_error,
         spend_checkpoint_pause=spend,
+        exhausted_harnesses=exhausted_harnesses,
     )
 
 

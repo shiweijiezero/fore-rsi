@@ -39,7 +39,7 @@ impl App {
         };
         let Some((pane, workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
             if let Some(terminal) = self.pane_terminal(ws_idx, pane_id).filter(|t| t.dormant) {
-                let raw = terminal.effective_dormant_text();
+                let raw = terminal.effective_dormant_text(&self.state.dormant_cache);
                 let raw_str = raw.as_deref().unwrap_or("");
                 let text = if params.strip_ansi {
                     strip_ansi_codes(raw_str)
@@ -490,12 +490,11 @@ impl App {
                     )
                 })
                 .filter(|rect| rect.width > 0 && rect.height > 0);
-            let Some(terminal) = self
-                .state
-                .terminals
-                .get_mut(&terminal_id)
-                .filter(|t| t.dormant && t.effective_dormant_text().is_some())
-            else {
+            let Some(terminal) = self.state.terminals.get_mut(&terminal_id).filter(|t| {
+                t.dormant
+                    && t.effective_dormant_text(&self.state.dormant_cache)
+                        .is_some()
+            }) else {
                 return pane_not_found(id, &params.pane_id);
             };
             let rect = terminal
@@ -503,7 +502,7 @@ impl App {
                 .or(view_pane_area)
                 .unwrap_or_else(|| ratatui::layout::Rect::new(0, 0, 80, 24));
             let mut mutated = false;
-            if let Some(raw) = terminal.effective_dormant_text() {
+            if let Some(raw) = terminal.effective_dormant_text(&self.state.dormant_cache) {
                 let (_, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
                     &raw,
                     rect,
@@ -517,12 +516,15 @@ impl App {
                     mutated = true;
                 }
                 if terminal.maybe_expand_dormant_history(
+                    &self.state.dormant_cache,
                     metrics.offset_from_bottom,
                     metrics.max_offset_from_bottom,
                     metrics.viewport_rows,
                 ) {
                     if requested_offset > metrics.max_offset_from_bottom {
-                        if let Some(expanded_raw) = terminal.effective_dormant_text() {
+                        if let Some(expanded_raw) =
+                            terminal.effective_dormant_text(&self.state.dormant_cache)
+                        {
                             let (_, _, expanded_metrics) =
                                 crate::ui::dormant_pane_layout_and_metrics(
                                     &expanded_raw,
@@ -604,6 +606,17 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
+        if params.text.len() > crate::pty::actor::MAX_PTY_INPUT_BYTES {
+            return encode_error(
+                id,
+                "pane_send_failed",
+                format!(
+                    "pane text ({} bytes) exceeds {}-byte PTY input limit",
+                    params.text.len(),
+                    crate::pty::actor::MAX_PTY_INPUT_BYTES
+                ),
+            );
+        }
         if let Err(err) = runtime.try_send_bytes(Bytes::from(params.text)) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }
@@ -629,6 +642,17 @@ impl App {
                     return encode_error(id, "invalid_key", format!("unsupported key {key}"))
                 }
             };
+        if bytes.len() > crate::pty::actor::MAX_PTY_INPUT_BYTES {
+            return encode_error(
+                id,
+                "pane_send_failed",
+                format!(
+                    "pane input ({} bytes) exceeds {}-byte PTY input limit",
+                    bytes.len(),
+                    crate::pty::actor::MAX_PTY_INPUT_BYTES
+                ),
+            );
+        }
         if let Err(err) = runtime.validate_input_submission(&bytes) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }

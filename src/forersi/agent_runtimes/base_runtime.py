@@ -2357,7 +2357,6 @@ class AgentRuntime(ABC):
         elif not keep_existing:
             self._pushed_dormant_signature = None
             self._pushed_placeholder_live = live_headless
-            manager.mark_dormant_text_loaded(pane["pane_id"])
         if pane.get("created"):
             self.failed_pane_id = pane["terminal_id"]
             if desired_sig is None:
@@ -2411,10 +2410,20 @@ class AgentRuntime(ABC):
         }
         if self.inner_session_name:
             pane_metadata["forersi_inner_session"] = self.inner_session_name
+        from forersi.agent_runtimes.installation import prepend_executable_to_path
+
         pane_environment: dict[str, str | None] = {
             CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
             **self.launch_environment(),
         }
+        if command:
+            existing_path = pane_environment.get("PATH")
+            augmented_path = prepend_executable_to_path(
+                command[0],
+                existing_path if isinstance(existing_path, str) else None,
+            )
+            if augmented_path and augmented_path != os.environ.get("PATH", ""):
+                pane_environment["PATH"] = augmented_path
         pane = await ensure_terminal_pane(
             self.terminal_session_name,
             key=self.pane_key,

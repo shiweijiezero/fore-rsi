@@ -9,7 +9,6 @@ import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
 from pathlib import Path
 
 from forersi.agent_runtimes.usage.summary import (
@@ -30,7 +29,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_item_execution_efficiency,
     format_seconds,
     format_synthesis_cadence_summary,
-    resolve_item_knowledge_refs,
     resolve_top_level_root_map,
     summarize_execution_efficiency,
 )
@@ -48,7 +46,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import (
     extract_target_profile_top_bottleneck,
     resolve_session_brief_path,
 )
-from forersi.workflow_runtimes.knowledge.store import KnowledgeEntry, KnowledgeStore
+from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )
@@ -66,6 +64,7 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
 from . import (
     BASELINE_ID,
     CatalogMetricEntry,
+    collect_disproved_knowledge_cards,
     compact_report_cell,
     compute_ancestors_map,
     extract_unmatched_catalog_landmarks,
@@ -77,11 +76,9 @@ from . import (
     resolve_catalog_leader_ids,
 )
 from .frontier_lineage import (
-    MAX_FRONTIER_ACTIVE_ITEMS,
-    MAX_FRONTIER_GRAPH_LINES,
     FrontierMetricSummary,
     format_mature_brief_metrics,
-    is_foundation_milestone,
+    is_stepping_stone_mature,
     rank_mature_frontier_nodes,
     render_frontier_lineage_graph,
     summarize_frontier_metrics,
@@ -91,58 +88,37 @@ from .frontier_lineage import (
 __all__ = [
     "EXPLORATION_MAP_FILENAME",
     "MAX_EXPLORATION_MAP_BYTES",
-    "MapBudgetProfile",
     "write_exploration_map",
 ]
 
 EXPLORATION_MAP_FILENAME = "exploration_map.md"
 MAX_EXPLORATION_MAP_BYTES = 65_536
-MAX_MAP_CATALOG_ITEMS = 24
-MAX_MAP_CAUSAL_ROWS = 40
+MAX_MAP_CATALOG_ITEMS = 20
+MAX_MAP_CAUSAL_ROWS = 28
+MAX_MAP_GRAPH_LINES = 48
+MAX_MAP_MATURE_ITEMS = 20
+MAX_MAP_REFERENCE_ITEMS = 12
+MAX_MAP_ACTIVE_ITEMS = 16
+MAX_MAP_SETTLED_ITEMS = 16
 MAX_MAP_UNMERGED_LEAVES = 16
-MAX_MAP_SYNTHESIS_ATTEMPTS = 16
-MAX_MAP_KNOWLEDGE_ENTRIES = 16
+MAX_MAP_SYNTHESIS_ATTEMPTS = 12
+MAX_MAP_KNOWLEDGE_ENTRIES = 12
 
+_MAX_GOAL_CHARS = 800
+_MAX_NODE_NAME_CHARS = 64
+_MAX_NODE_DESC_CHARS = 95
+_MAX_NODE_METRICS_CHARS = 110
+_MAX_ACTIVE_DESC_CHARS = 140
+_MAX_SETTLED_NOTE_CHARS = 95
 
-@dataclass(frozen=True, slots=True)
-class MapBudgetProfile:
-    """Section sizing limits used to fit `exploration_map.md` inside `MAX_EXPLORATION_MAP_BYTES`."""
-
-    catalog_limit: int
-    causal_table_limit: int
-    graph_line_limit: int
-    mature_desc_chars: int
-    mature_metrics_chars: int
-    active_limit: int
-    active_desc_chars: int
-    settled_note_chars: int
-    include_synthesis: bool
-    kb_limit: int
-    goal_max_chars: int | None = None
-
-
-_BUDGET_PROFILES: tuple[MapBudgetProfile, ...] = tuple(
-    MapBudgetProfile(*row)
-    for row in (
-        (
-            MAX_MAP_CATALOG_ITEMS,
-            MAX_MAP_CAUSAL_ROWS,
-            max(MAX_FRONTIER_GRAPH_LINES, 80),
-            180,
-            180,
-            max(MAX_FRONTIER_ACTIVE_ITEMS, 16),
-            150,
-            180,
-            True,
-            MAX_MAP_KNOWLEDGE_ENTRIES,
-            None,
-        ),
-        (20, 24, 48, 130, 130, 12, 110, 130, True, 8, None),
-        (16, 16, 32, 95, 100, 8, 90, 95, True, 4, None),
-        (12, 10, 20, 70, 80, 6, 70, 70, False, 0, 500),
-        (8, 10, 12, 55, 65, 4, 55, 55, False, 0, 300),
-    )
-)
+_ACTIVE_STATUS_PRIORITY: Mapping[str, int] = {
+    "pending_confirmation": 0,
+    "experimenting": 1,
+    "queued_for_experiment": 2,
+    "exploring": 3,
+    "approved": 4,
+    "selecting": 5,
+}
 
 
 def write_exploration_map(
@@ -155,7 +131,7 @@ def write_exploration_map(
     knowledge_store: KnowledgeStore | None = None,
     filename: str = EXPLORATION_MAP_FILENAME,
 ) -> Path:
-    """Write a compact `<session>/explorations/exploration_map.md` directly from SQLite `pool`."""
+    """Write a single-pass structurally bounded `<session>/explorations/exploration_map.md`."""
     directory = pool.directory.parent
     pool.directory.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     map_path = pool.directory / filename
@@ -230,22 +206,32 @@ def write_exploration_map(
     ]
     kb = knowledge_store if knowledge_store is not None else KnowledgeStore(directory)
 
-    # Hoist all disk I/O and pure cross-profile derivations outside the 5-profile sizing loop.
     root_map = resolve_top_level_root_map(resolved)
     unabs = find_unabsorbed_adoptable_nodes(resolved)
     disproved_kb_by_card = _collect_disproved_knowledge_cards(resolved)
-    hot_index_lines = _render_hot_index(
-        resolved,
-        by_id,
-        directory,
-        is_zh,
-        root_map=root_map,
-        unabs=unabs,
-        disproved_kb_by_card=disproved_kb_by_card,
+    unabs_ids = {
+        it.exploration_id
+        for it in (*unabs.stepping_stones, *unabs.orthogonal_mature)
+        if it.exploration_id is not None
+    }
+    displayed_mature = _select_bounded_nodes(
+        selected_mature,
+        limit=MAX_MAP_MATURE_ITEMS,
+        pinned_ids={BASELINE_ID, *valid_leaders, *metrics.pareto_ids, *unabs_ids},
+    )
+    displayed_reference = _select_bounded_nodes(
+        list(reversed(reference)),
+        limit=MAX_MAP_REFERENCE_ITEMS,
+        pinned_ids={*ref_leaders, *unabs_ids},
+    )
+    displayed_settled = _select_bounded_nodes(
+        list(reversed(settled)),
+        limit=MAX_MAP_SETTLED_ITEMS,
+        pinned_ids=imported_ids,
     )
     workspace_hints: dict[str, str] = {
         it.exploration_id: _workspace_hint(pool, directory, it, footprints.get(it.exploration_id))
-        for it in (*selected_mature, *reference, *settled)
+        for it in (*displayed_mature, *displayed_reference, *displayed_settled)
         if it.exploration_id is not None
     }
     active_populated_ids = frozenset(
@@ -257,133 +243,136 @@ def write_exploration_map(
     )
     spot_check_ids = _read_active_spot_check_node_ids(directory)
 
-    synth_lines = _render_synthesis_lines(
-        resolved,
-        mature_items=mature,
-        ancestors_by_id=ancestors,
-        pool=pool,
-        is_zh=is_zh,
-        unabs=unabs,
-        cadence_policy=cadence,
+    lines = _render_header(
+        goal,
+        len(resolved),
+        counts,
+        active_count,
+        budget_line,
+        exec_line,
+        cadence_line,
+        outcome,
+        _MAX_GOAL_CHARS,
+        is_zh,
     )
-    footprint_lines = _render_footprint_lines(
-        resolved,
-        selected_mature=selected_mature,
-        reference_items=reference,
-        valid_leaders=valid_leaders,
-        footprints=footprints,
-        is_zh=is_zh,
+    lines.extend(
+        _render_hot_index(
+            resolved,
+            by_id,
+            directory,
+            is_zh,
+            root_map=root_map,
+            unabs=unabs,
+            disproved_kb_by_card=disproved_kb_by_card,
+        )
     )
-
-    kb_loaded = False
-    kb_session_entries: list[KnowledgeEntry] = []
-    kb_package_entries: list[KnowledgeEntry] = []
-    kb_pkg_index_paths: list[Path] = []
-
-    rendered = ""
-    for profile in _BUDGET_PROFILES:
-        lines = _render_header(
-            goal,
-            len(resolved),
-            counts,
-            active_count,
-            budget_line,
-            exec_line,
-            cadence_line,
-            outcome,
-            profile.goal_max_chars,
+    lines.extend(
+        _render_catalog(
+            catalog,
+            MAX_MAP_CATALOG_ITEMS,
+            is_zh,
+            unmatched_landmarks=unmatched_landmarks,
+        )
+    )
+    lines.extend(
+        _render_causal_table(
+            resolved,
+            metrics=metrics,
+            leader_ids=all_leaders,
+            limit=MAX_MAP_CAUSAL_ROWS,
+            is_zh=is_zh,
+            root_map=root_map,
+            spot_check_ids=spot_check_ids,
+        )
+    )
+    lines.extend(
+        render_frontier_lineage_graph(
+            resolved,
+            ancestors_by_id=ancestors,
+            pareto_ids=metrics.pareto_ids,
+            leader_ids=valid_leaders,
+            reference_leader_ids=ref_leaders,
+            imported_snapshot_ids=imported_ids,
+            ranked_mature_ids=ranked_mature_ids,
+            is_zh=is_zh,
+            max_tree_lines=MAX_MAP_GRAPH_LINES,
+        )
+    )
+    lines.extend(
+        _render_mature_lines(
+            displayed_mature,
+            len(selected_mature),
+            pool,
+            directory,
+            metrics,
+            workspace_hints,
             is_zh,
         )
-        lines.extend(hot_index_lines)
-        lines.extend(
-            _render_catalog(
-                catalog,
-                profile.catalog_limit,
-                is_zh,
-                unmatched_landmarks=unmatched_landmarks,
-            )
+    )
+    lines.extend(
+        _render_reference_lines(
+            displayed_reference,
+            len(reference),
+            pool,
+            directory,
+            metrics,
+            workspace_hints,
+            is_zh,
         )
-        if profile.causal_table_limit > 0:
-            lines.extend(
-                _render_causal_table(
-                    resolved,
-                    metrics=metrics,
-                    leader_ids=all_leaders,
-                    limit=profile.causal_table_limit,
-                    is_zh=is_zh,
-                    root_map=root_map,
-                    spot_check_ids=spot_check_ids,
-                )
-            )
-        lines.extend(
-            render_frontier_lineage_graph(
-                resolved,
-                ancestors_by_id=ancestors,
-                pareto_ids=metrics.pareto_ids,
-                leader_ids=valid_leaders,
-                reference_leader_ids=ref_leaders,
-                imported_snapshot_ids=imported_ids,
-                ranked_mature_ids=ranked_mature_ids,
-                is_zh=is_zh,
-                max_tree_lines=profile.graph_line_limit,
-            )
+    )
+    lines.extend(
+        _render_active_lines(
+            active,
+            lookahead_ids,
+            active_populated_ids,
+            directory,
+            is_zh,
+            spot_check_ids=spot_check_ids,
         )
-        lines.extend(
-            _render_mature_lines(
-                selected_mature, pool, directory, metrics, workspace_hints, profile, is_zh
-            )
+    )
+    lines.extend(
+        _render_settled_lines(
+            displayed_settled,
+            len(settled),
+            pool,
+            directory,
+            imported_ids,
+            workspace_hints,
+            is_zh,
         )
-        lines.extend(
-            _render_reference_lines(
-                reference, pool, directory, metrics, workspace_hints, profile, is_zh
-            )
+    )
+    lines.extend(
+        _render_synthesis_lines(
+            resolved,
+            mature_items=mature,
+            ancestors_by_id=ancestors,
+            pool=pool,
+            is_zh=is_zh,
+            unabs=unabs,
+            cadence_policy=cadence,
         )
-        lines.extend(
-            _render_active_lines(
-                active,
-                lookahead_ids,
-                active_populated_ids,
-                directory,
-                profile,
-                is_zh,
-                spot_check_ids=spot_check_ids,
-            )
+    )
+    lines.extend(
+        _render_footprint_lines(
+            resolved,
+            selected_mature=selected_mature,
+            reference_items=reference,
+            valid_leaders=valid_leaders,
+            footprints=footprints,
+            is_zh=is_zh,
         )
-        lines.extend(
-            _render_settled_lines(
-                settled,
-                pool,
-                directory,
-                imported_ids,
-                workspace_hints,
-                profile,
-                is_zh,
-            )
+    )
+    lines.extend(
+        _render_knowledge_lines(
+            kb,
+            directory,
+            is_zh,
+            MAX_MAP_KNOWLEDGE_ENTRIES,
+            disproved_kb_by_card=disproved_kb_by_card,
         )
-        if profile.include_synthesis:
-            lines.extend(synth_lines)
-            lines.extend(footprint_lines)
-        if profile.kb_limit > 0 and not kb_loaded:
-            kb_session_entries = list(kb.list_session())
-            kb_package_entries = list(kb.list_packages())
-            kb_pkg_index_paths = list(kb.active_package_index_paths()) if kb_package_entries else []
-            kb_loaded = True
-        lines.extend(
-            _render_knowledge_lines(
-                kb,
-                directory,
-                is_zh,
-                profile.kb_limit,
-                sess_entries=kb_session_entries if kb_loaded else None,
-                pkg_entries=kb_package_entries if kb_loaded else None,
-                pkg_index_paths=kb_pkg_index_paths if kb_loaded else None,
-                disproved_kb_by_card=disproved_kb_by_card,
-            )
-        )
-        rendered = "\n".join(lines).rstrip() + "\n"
-        if len(rendered.encode("utf-8")) <= MAX_EXPLORATION_MAP_BYTES:
-            break
+    )
 
+    rendered = "\n".join(lines).rstrip() + "\n"
     if len(rendered.encode("utf-8")) > MAX_EXPLORATION_MAP_BYTES:
         rendered = _trim_to_byte_budget(rendered, is_zh=is_zh)
     write_private_text(map_path, rendered)
@@ -405,6 +394,29 @@ def _read_active_spot_check_node_ids(session_dir: Path) -> frozenset[str]:
                 if cleaned:
                     ids.add(cleaned)
     return frozenset(ids)
+
+
+def _select_bounded_nodes(
+    items: Sequence[ExplorationItem],
+    *,
+    limit: int,
+    pinned_ids: AbstractSet[str],
+) -> list[ExplorationItem]:
+    """Select up to `limit` items in input priority order, pinning frontier/unabsorbed nodes first."""
+    if len(items) <= limit:
+        return list(items)
+    pinned = [
+        it for it in items if it.exploration_id is not None and it.exploration_id in pinned_ids
+    ]
+    if len(pinned) >= limit:
+        return pinned[:limit]
+    keep = {it.exploration_id for it in pinned if it.exploration_id is not None}
+    for it in items:
+        if len(keep) >= limit:
+            break
+        if it.exploration_id is not None:
+            keep.add(it.exploration_id)
+    return [it for it in items if it.exploration_id is not None and it.exploration_id in keep]
 
 
 def _render_causal_table(
@@ -431,26 +443,62 @@ def _render_causal_table(
             if eid != BASELINE_ID and it.status in ("mature", "reference"):
                 root_id = resolved_root_map.get(eid) or eid
                 latest_settled_by_root[root_id] = eid
-        pinned = {
+
+        keep: set[str] = set()
+
+        def _add_until(candidates: Sequence[str], cap: int) -> None:
+            for cid in candidates:
+                if len(keep) >= cap:
+                    break
+                if cid:
+                    keep.add(cid)
+
+        _add_until(
+            [it.exploration_id for it in ordered if it.exploration_id == BASELINE_ID],
+            limit,
+        )
+        _add_until(
+            [
+                it.exploration_id
+                for it in ordered
+                if it.exploration_id is not None
+                and (it.exploration_id in leader_ids or it.exploration_id in metrics.pareto_ids)
+            ],
+            limit,
+        )
+        settled_root_tips = [
+            eid for eid in reversed(list(latest_settled_by_root.values())) if eid not in keep
+        ]
+        active_prioritized = [
             it.exploration_id
-            for it in ordered
-            if it.exploration_id == BASELINE_ID
-            or it.exploration_id in leader_ids
-            or it.exploration_id in metrics.pareto_ids
-            or it.exploration_id in latest_settled_by_root.values()
-            or it.status in ACTIVE_EXPLORATION_STATUSES
-        }
-        keep = set(pinned)
-        for it in reversed(ordered):
-            if len(keep) >= limit:
-                break
-            if it.exploration_id not in keep and it.status in ("mature", "reference"):
-                keep.add(it.exploration_id)
-        for it in reversed(ordered):
-            if len(keep) >= limit:
-                break
-            keep.add(it.exploration_id)
-        shown = [it for it in ordered if it.exploration_id in keep]
+            for _, it in sorted(
+                (
+                    (idx, it)
+                    for idx, it in enumerate(ordered)
+                    if it.exploration_id is not None and it.status in ACTIVE_EXPLORATION_STATUSES
+                ),
+                key=lambda pair: (_ACTIVE_STATUS_PRIORITY.get(pair[1].status, 6), pair[0]),
+            )
+            if it.exploration_id is not None
+        ]
+        # Reserve room for settled root tips so bursts of active branches never crowd out settled roots.
+        reserve_for_roots = min(len(settled_root_tips), max(0, limit - len(keep)) // 2)
+        _add_until(active_prioritized, max(len(keep), limit - reserve_for_roots))
+        _add_until(settled_root_tips, limit)
+        _add_until(
+            [
+                it.exploration_id
+                for it in reversed(ordered)
+                if it.exploration_id is not None and it.status in ("mature", "reference")
+            ],
+            limit,
+        )
+        _add_until(active_prioritized, limit)
+        _add_until(
+            [it.exploration_id for it in reversed(ordered) if it.exploration_id is not None],
+            limit,
+        )
+        shown = [it for it in ordered if it.exploration_id in keep][:limit]
     else:
         shown = ordered
 
@@ -531,20 +579,7 @@ def _escape_table_cell(text: str) -> str:
     return _balance_backticks(escaped)
 
 
-def _collect_disproved_knowledge_cards(
-    items: Sequence[ExplorationItem],
-) -> dict[str, list[str]]:
-    disproved: dict[str, list[str]] = {}
-    for it in items:
-        eid = it.exploration_id
-        if not eid:
-            continue
-        for card_path, is_disproved in resolve_item_knowledge_refs(it):
-            if is_disproved:
-                nodes = disproved.setdefault(card_path, [])
-                if eid not in nodes:
-                    nodes.append(eid)
-    return disproved
+_collect_disproved_knowledge_cards = collect_disproved_knowledge_cards
 
 
 def _trim_to_byte_budget(rendered: str, *, is_zh: bool) -> str:
@@ -602,7 +637,7 @@ def _render_header(
         "",
         f"目标：{goal_txt}" if is_zh else f"Goal: {goal_txt}",
         (
-            f"探索池汇总：共 {total} 个节点（成熟 {counts['mature']}、参考 {counts['reference']}、在途 {active_count}、未采纳 {counts['retired']}、已驳回 {counts['rejected']}）"
+            f"探索池汇总：共 {total} 个节点（成熟 {counts['mature']}、参考 {counts['reference']}、在途 {active_count}、已退役 {counts['retired']}、已驳回 {counts['rejected']}）"
             if is_zh
             else f"Pool summary: {total} total ({counts['mature']} mature, {counts['reference']} reference, {active_count} active, {counts['retired']} retired, {counts['rejected']} rejected)"
         ),
@@ -670,7 +705,7 @@ def _format_lineage_diversity_line(
         r_name = compact_report_cell(r_item.name, max_chars=24) if r_item else ""
         tag = f"`#{rid}` ({r_name})" if r_name else f"`#{rid}`"
         if is_zh:
-            parts.append(f"{tag}: 在途 {act} / 成熟 {mat} / 参考 {ref} / 淘汰 {ret}")
+            parts.append(f"{tag}: 在途 {act} / 成熟 {mat} / 参考 {ref} / 已退役 {ret}")
         else:
             parts.append(f"{tag}: {act} active / {mat} mature / {ref} ref / {ret} retired")
     if len(ranked) > 6:
@@ -707,7 +742,7 @@ def _render_hot_index(
     resolved_unabs = unabs if unabs is not None else find_unabsorbed_adoptable_nodes(items)
     if resolved_unabs.has_any:
         bits = [
-            f"{lbl}: {', '.join(f'`#{it.exploration_id}` ({it.name})' for it in group[:4])}"
+            f"{lbl}: {', '.join(f'`#{it.exploration_id}` ({compact_report_cell(it.name, max_chars=_MAX_NODE_NAME_CHARS)})' for it in group[:4])}"
             for lbl, group in (
                 (
                     "待合流垫脚石" if is_zh else "stepping stones",
@@ -851,15 +886,17 @@ def _render_catalog(
     if unmatched_landmarks:
         lm_parts: list[str] = []
         for lm in unmatched_landmarks:
-            lbl = str(lm.get("label") or "").strip() or "external"
-            cond = str(lm.get("condition") or "default").strip() or "default"
-            met = str(lm.get("metric") or "").strip() or "metric"
+            lbl = str(lm.get("label") or "").strip() or ("外部锚点" if is_zh else "external")
+            cond = str(lm.get("condition") or "").strip() or ("默认" if is_zh else "default")
+            met = str(lm.get("metric") or "").strip() or ("指标" if is_zh else "metric")
             val_txt = format_catalog_metric_value(lm.get("value"))
             unit = str(lm.get("unit") or "").strip()
             val_u = (
                 f"{val_txt}{unit}" if unit == "%" else (f"{val_txt} {unit}" if unit else val_txt)
             )
             kind = str(lm.get("kind") or "").strip()
+            if is_zh and kind:
+                kind = {"floor": "外部基线", "target": "目标参考"}.get(kind.lower(), kind)
             kind_s = f", {kind}" if kind else ""
             lm_parts.append(f"{lbl} (`{cond} / {met}`={val_u}{kind_s})")
         lines.append(
@@ -876,86 +913,138 @@ def _format_node_summary_body(
     *,
     item: ExplorationItem,
     metrics: FrontierMetricSummary,
-    profile: MapBudgetProfile,
     is_zh: bool,
 ) -> str:
     raw_metrics = format_mature_brief_metrics(eid, item=item, metrics=metrics, is_zh=is_zh)
-    m_txt = compact_report_cell(raw_metrics, max_chars=min(profile.mature_metrics_chars, 110))
+    m_txt = compact_report_cell(raw_metrics, max_chars=_MAX_NODE_METRICS_CHARS)
     conclusion = (item.checker_conclusion or "").strip()
     raw_desc = (
         item.description
         if (conclusion and raw_metrics.strip() == conclusion)
         else (conclusion or item.description)
     )
-    desc = compact_report_cell(raw_desc, max_chars=min(profile.mature_desc_chars, 95))
+    desc = compact_report_cell(raw_desc, max_chars=_MAX_NODE_DESC_CHARS)
     return f"{m_txt}; {desc}" if (desc and desc != m_txt) else m_txt
 
 
+def _section_heading(
+    shown_count: int,
+    total_count: int,
+    *,
+    zh_title: str,
+    en_title: str,
+    zh_subset: str,
+    en_subset: str,
+    zh_suffix: str = "",
+    en_suffix: str = "",
+    is_zh: bool,
+) -> str:
+    if is_zh:
+        span = (
+            f"{zh_subset} {shown_count} / 共 {total_count} 个"
+            if shown_count < total_count
+            else f"全量 {total_count} 个"
+        )
+        return f"## {zh_title}（{span}{zh_suffix}）"
+    span = (
+        f"{en_subset}{shown_count} / {total_count} total"
+        if shown_count < total_count
+        else f"{total_count} total"
+    )
+    return f"## {en_title} ({span}{en_suffix})"
+
+
 def _render_mature_lines(
-    selected: Sequence[ExplorationItem],
+    shown: Sequence[ExplorationItem],
+    total_count: int,
     pool: ExplorationPool,
     directory: Path,
     metrics: FrontierMetricSummary,
     workspace_hints: Mapping[str, str],
-    profile: MapBudgetProfile,
     is_zh: bool,
 ) -> list[str]:
-    if not selected:
+    if not shown:
         return []
     lines = [
-        f"## 成熟节点（全量 {len(selected)} 个）"
-        if is_zh
-        else f"## Mature Nodes ({len(selected)} total)",
+        _section_heading(
+            len(shown),
+            total_count,
+            zh_title="成熟节点",
+            en_title="Mature Nodes",
+            zh_subset="前沿",
+            en_subset="",
+            is_zh=is_zh,
+        ),
         "",
     ]
-    for item in selected:
+    for item in shown:
         eid = item.exploration_id or ""
         badges: list[str] = []
         if eid in metrics.pareto_ids:
             badges.append("Pareto")
-        if is_foundation_milestone(item):
+        if is_stepping_stone_mature(item):
             badges.append("里程碑" if is_zh else "milestone")
         if eff := format_item_execution_efficiency(item, is_zh=is_zh):
             badges.append(eff)
         badge_s = f" [{' | '.join(badges)}]" if badges else ""
-        body = _format_node_summary_body(
-            eid, item=item, metrics=metrics, profile=profile, is_zh=is_zh
-        )
+        body = _format_node_summary_body(eid, item=item, metrics=metrics, is_zh=is_zh)
+        name = compact_report_cell(item.name, max_chars=_MAX_NODE_NAME_CHARS)
         rec = _rel_record(pool, directory, eid)
         ws = workspace_hints.get(eid, "")
         lines.append(
-            f"- `#{eid}` {item.name} ({_parent_clause(item.parent_exploration_ids, is_zh)}){badge_s}: {body} [record: `{rec}`{ws}]"
+            f"- `#{eid}` {name} ({_parent_clause(item.parent_exploration_ids, is_zh)}){badge_s}: {body} [record: `{rec}`{ws}]"
+        )
+    if total_count > len(shown):
+        om = total_count - len(shown)
+        lines.append(
+            f"- （其余 {om} 个成熟节点已折叠，详见 `explorations/<id>/record.md` 与 `explorations/lineage.sqlite3`。）"
+            if is_zh
+            else f"- ({om} other mature nodes folded; see `explorations/<id>/record.md` and `explorations/lineage.sqlite3`.)"
         )
     lines.append("")
     return lines
 
 
 def _render_reference_lines(
-    reference_items: Sequence[ExplorationItem],
+    shown: Sequence[ExplorationItem],
+    total_count: int,
     pool: ExplorationPool,
     directory: Path,
     metrics: FrontierMetricSummary,
     workspace_hints: Mapping[str, str],
-    profile: MapBudgetProfile,
     is_zh: bool,
 ) -> list[str]:
-    if not reference_items:
+    if not shown:
         return []
     lines = [
-        f"## 参考节点（全量 {len(reference_items)} 个，保留代码与谱系）"
-        if is_zh
-        else f"## Reference Nodes ({len(reference_items)} total, preserved workspaces)",
+        _section_heading(
+            len(shown),
+            total_count,
+            zh_title="参考节点",
+            en_title="Reference Nodes",
+            zh_subset="展示",
+            en_subset="",
+            zh_suffix="，保留代码与谱系",
+            en_suffix=", preserved workspaces",
+            is_zh=is_zh,
+        ),
         "",
     ]
-    for item in reversed(reference_items):
+    for item in shown:
         eid = item.exploration_id or ""
-        body = _format_node_summary_body(
-            eid, item=item, metrics=metrics, profile=profile, is_zh=is_zh
-        )
+        body = _format_node_summary_body(eid, item=item, metrics=metrics, is_zh=is_zh)
+        name = compact_report_cell(item.name, max_chars=_MAX_NODE_NAME_CHARS)
         rec = _rel_record(pool, directory, eid)
         ws = workspace_hints.get(eid, "")
         lines.append(
-            f"- `#{eid}` {item.name} ({_parent_clause(item.parent_exploration_ids, is_zh)}): {body} [record: `{rec}`{ws}]"
+            f"- `#{eid}` {name} ({_parent_clause(item.parent_exploration_ids, is_zh)}): {body} [record: `{rec}`{ws}]"
+        )
+    if total_count > len(shown):
+        om = total_count - len(shown)
+        lines.append(
+            f"- （其余 {om} 个参考节点已折叠，详见 `explorations/<id>/record.md` 与 `explorations/lineage.sqlite3`。）"
+            if is_zh
+            else f"- ({om} earlier reference nodes folded; see `explorations/<id>/record.md` and `explorations/lineage.sqlite3`.)"
         )
     lines.append("")
     return lines
@@ -966,7 +1055,6 @@ def _render_active_lines(
     lookahead_ids: frozenset[str],
     active_populated_ids: frozenset[str],
     directory: Path,
-    profile: MapBudgetProfile,
     is_zh: bool,
     *,
     spot_check_ids: AbstractSet[str] = frozenset(),
@@ -974,27 +1062,20 @@ def _render_active_lines(
     if not active:
         return []
     lines = ["## 在途活跃分支" if is_zh else "## Live In-Flight Branches", ""]
-    if profile.active_limit > 0 and len(active) > profile.active_limit:
+    if len(active) > MAX_MAP_ACTIVE_ITEMS:
         # Prioritize oldest in-flight experimenting/pending_confirmation/exploring branches over fresh selecting seats.
-        priority = {
-            "pending_confirmation": 0,
-            "experimenting": 1,
-            "queued_for_experiment": 2,
-            "exploring": 3,
-            "approved": 4,
-            "selecting": 5,
-        }
         prioritized = sorted(
             enumerate(active),
-            key=lambda pair: (priority.get(pair[1].status, 6), pair[0]),
+            key=lambda pair: (_ACTIVE_STATUS_PRIORITY.get(pair[1].status, 6), pair[0]),
         )
-        keep_idx = {idx for idx, _ in prioritized[: profile.active_limit]}
+        keep_idx = {idx for idx, _ in prioritized[:MAX_MAP_ACTIVE_ITEMS]}
         shown = tuple(it for idx, it in enumerate(active) if idx in keep_idx)
     else:
-        shown = tuple(active) if profile.active_limit > 0 else ()
+        shown = tuple(active)
     for item in shown:
         eid = item.exploration_id or ""
-        owner = item.explorer_name or item.workgroup_name or "unassigned"
+        name = compact_report_cell(item.name, max_chars=_MAX_NODE_NAME_CHARS)
+        owner = item.explorer_name or item.workgroup_name or ("未分配" if is_zh else "unassigned")
         note = ""
         if item.prior_stage_evaluations and eid in active_populated_ids:
             assert item.code_workspace_path is not None
@@ -1011,7 +1092,7 @@ def _render_active_lines(
                 note = f" [{f'阶段{st.stage}' if is_zh else f'stage {st.stage}'}: {vals}]"
         spot_tag = (" (抽检中)" if is_zh else " (spot-checking)") if eid in spot_check_ids else ""
         lines.append(
-            f"- `#{eid}` {item.name} (`{item.status}`{spot_tag}, {owner}, {_parent_clause(item.parent_exploration_ids, is_zh)}){note}: {compact_report_cell(item.description, max_chars=profile.active_desc_chars)}"
+            f"- `#{eid}` {name} (`{item.status}`{spot_tag}, {owner}, {_parent_clause(item.parent_exploration_ids, is_zh)}){note}: {compact_report_cell(item.description, max_chars=_MAX_ACTIVE_DESC_CHARS)}"
         )
     if len(active) > len(shown):
         om = len(active) - len(shown)
@@ -1025,23 +1106,29 @@ def _render_active_lines(
 
 
 def _render_settled_lines(
-    settled: Sequence[ExplorationItem],
+    shown: Sequence[ExplorationItem],
+    total_count: int,
     pool: ExplorationPool,
     directory: Path,
     imported_ids: frozenset[str],
     workspace_hints: Mapping[str, str],
-    profile: MapBudgetProfile,
     is_zh: bool,
 ) -> list[str]:
-    if not settled:
+    if not shown:
         return []
     lines = [
-        f"## 结项与驳回历史（全量 {len(settled)} 个）"
-        if is_zh
-        else f"## Retired & Rejected History ({len(settled)} total)",
+        _section_heading(
+            len(shown),
+            total_count,
+            zh_title="已退役与已驳回历史",
+            en_title="Retired & Rejected History",
+            zh_subset="最近",
+            en_subset="recent ",
+            is_zh=is_zh,
+        ),
         "",
     ]
-    for item in reversed(settled):
+    for item in shown:
         eid = item.exploration_id or ""
         rec = _rel_record(pool, directory, eid)
         hint = workspace_hints.get(eid, "")
@@ -1056,12 +1143,17 @@ def _render_settled_lines(
             badge = f" [{'未复核单方退役' if is_zh else 'unverified self-retirement'} | record: `{rec}`{hint}]"
         else:
             badge = f" [record: `{rec}`{hint}]"
-        note = compact_report_cell(
-            _settled_summary(item),
-            max_chars=min(profile.settled_note_chars, 95),
-        )
+        note = compact_report_cell(_settled_summary(item), max_chars=_MAX_SETTLED_NOTE_CHARS)
+        name = compact_report_cell(item.name, max_chars=_MAX_NODE_NAME_CHARS)
         lines.append(
-            f"- `#{eid}` {item.name} (`{item.status}`, {_parent_clause(item.parent_exploration_ids, is_zh)}){badge}: {note}"
+            f"- `#{eid}` {name} (`{item.status}`, {_parent_clause(item.parent_exploration_ids, is_zh)}){badge}: {note}"
+        )
+    if total_count > len(shown):
+        om = total_count - len(shown)
+        lines.append(
+            f"- （其余 {om} 个历史已退役/已驳回节点已折叠，详见 `explorations/<id>/record.md` 与 `explorations/lineage.sqlite3`。）"
+            if is_zh
+            else f"- ({om} earlier retired/rejected nodes folded; see `explorations/<id>/record.md` and `explorations/lineage.sqlite3`.)"
         )
     lines.append("")
     return lines
@@ -1181,11 +1273,12 @@ def _render_synthesis_lines(
     out.append(
         f"- 当前合流节律策略：{cp.format_summary(is_zh=True)}（{cad_txt}）。"
         if is_zh
-        else f"- Active synthesis cadence: {cad_txt}."
+        else f"- Active synthesis cadence: {cp.format_summary(is_zh=False)} ({cad_txt})."
     )
     if unabs_mature:
         tags = ", ".join(
-            f"`#{it.exploration_id}` ({it.name})" for it in unabs_mature[:MAX_MAP_UNMERGED_LEAVES]
+            f"`#{it.exploration_id}` ({compact_report_cell(it.name, max_chars=_MAX_NODE_NAME_CHARS)})"
+            for it in unabs_mature[:MAX_MAP_UNMERGED_LEAVES]
         )
         out.append(
             f"- 尚未并入 `#{lead_id}` 的垫脚石或正交成熟分支：{tags}。"
@@ -1194,7 +1287,8 @@ def _render_synthesis_lines(
         )
     elif len(unmerged) >= 2:
         tags = ", ".join(
-            f"`#{it.exploration_id}` ({it.name})" for it in unmerged[-MAX_MAP_UNMERGED_LEAVES:]
+            f"`#{it.exploration_id}` ({compact_report_cell(it.name, max_chars=_MAX_NODE_NAME_CHARS)})"
+            for it in unmerged[-MAX_MAP_UNMERGED_LEAVES:]
         )
         out.append(
             f"- 尚未合流的独立成熟分支：{tags}。"
@@ -1312,25 +1406,10 @@ def _render_knowledge_lines(
     is_zh: bool,
     max_entries: int,
     *,
-    sess_entries: Sequence[KnowledgeEntry] | None = None,
-    pkg_entries: Sequence[KnowledgeEntry] | None = None,
-    pkg_index_paths: Sequence[Path] | None = None,
     disproved_kb_by_card: Mapping[str, Sequence[str]] = {},
 ) -> list[str]:
-    if max_entries <= 0:
-        if sess_entries is None and pkg_entries is None:
-            return []
-        n = len(sess_entries or ()) + len(pkg_entries or ())
-        if n <= 0:
-            return []
-        return [
-            f"（知识索引共 {n} 条记录已折叠，详见 `knowledge/`。）"
-            if is_zh
-            else f"(Knowledge index of {n} entries omitted; inspect `knowledge/` directly.)",
-            "",
-        ]
-    resolved_sess = list(sess_entries) if sess_entries is not None else list(kb.list_session())
-    resolved_pkg = list(pkg_entries) if pkg_entries is not None else list(kb.list_packages())
+    resolved_sess = list(kb.list_session())
+    resolved_pkg = list(kb.list_packages())
     if not (resolved_sess or resolved_pkg):
         return []
     out = ["## 知识索引" if is_zh else "## Knowledge Index", ""]
@@ -1372,12 +1451,7 @@ def _render_knowledge_lines(
             f"{e.package_name}/{e.category}" if e.package_name else e.category for e in resolved_pkg
         )
         cat_s = ", ".join(f"{k}: {v}" for k, v in sorted(cats.items()))
-        resolved_idx_paths = (
-            list(pkg_index_paths)
-            if pkg_index_paths is not None
-            else list(kb.active_package_index_paths())
-        )
-        idxs = ", ".join(f"`{_rel_posix(p, session_dir)}`" for p in resolved_idx_paths)
+        idxs = ", ".join(f"`{_rel_posix(p, session_dir)}`" for p in kb.active_package_index_paths())
         out.append(
             f"- [挂载知识包] 共 {len(resolved_pkg)} 条（{cat_s}），索引：{idxs}"
             if is_zh

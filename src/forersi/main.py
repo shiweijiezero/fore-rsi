@@ -6,6 +6,7 @@
 import asyncio
 import sys
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import NoReturn
 
@@ -38,6 +39,11 @@ async def main(args: Sequence[str] | None = None) -> None:
                            +-- user interrupts (Ctrl+C)        --> stop_session --> END
     """
     arguments = args if args is not None else sys.argv[1:]
+    if arguments and arguments[0] == "_remote-bridge":
+        from forersi.sessions._remote_bridge import cli_main
+
+        cli_main(arguments[1:])
+        return
     config = parse_args(arguments)
 
     # Defer heavy runtime/TUI/SQLite imports until after `parse_args` so `--help` and `--version` exit immediately.
@@ -76,6 +82,7 @@ async def main(args: Sequence[str] | None = None) -> None:
         resume_existing_workflow,
         run_new_workflow,
         strip_pause_after_cost_args,
+        validate_saved_session_budget_limits,
     )
     from forersi.ui.tui.work_progress.runtime import (
         consume_staged_runtime_pythonpath,
@@ -94,7 +101,10 @@ async def main(args: Sequence[str] | None = None) -> None:
         inspect_cli_session_target,
         materialize_cli_session_target,
     )
-    from forersi.ui.tui.host_terminal import maybe_handoff_to_gpu_terminal
+    from forersi.ui.tui.host_terminal import (
+        can_handoff_to_gpu_terminal,
+        maybe_handoff_to_gpu_terminal,
+    )
     from forersi.ui.tui.tui_runner import (
         TuiRunner,
         nested_forersi_blocked,
@@ -138,95 +148,143 @@ async def main(args: Sequence[str] | None = None) -> None:
         explicit_output_dir=explicit_output_dir,
     )
 
-    if not config.detach:
-        handoff_args = tuple(strip_pause_after_cost_args(arguments))
-        prearmed_pause_path: Path | None = None
-        prior_pause_bytes: bytes | None = None
-        if config.pause_after_cost is not None and (
-            not inspected_target.saved_record_exists or config.session_action == "resume"
-        ):
-            from forersi.workflow_runtimes.monitoring.budget_pacing import (
-                arm_operator_pause_after_cost,
-                collect_richer_session_usage,
-                operator_pause_state_path,
-            )
-
-            target_session_dir = WorkflowRunner.session_directory(
-                inspected_target.output_dir,
-                inspected_target.session_name,
-            )
-            prearmed_pause_path = operator_pause_state_path(target_session_dir)
-            if prearmed_pause_path.is_file():
-                prior_pause_bytes = prearmed_pause_path.read_bytes()
-            initial_cost: float | None = None
-            if not inspected_target.saved_record_exists:
-                if config.workflow.attach_inner and Path(config.workflow.attach_inner).is_dir():
-                    initial_cost = collect_richer_session_usage(
-                        Path(config.workflow.attach_inner)
-                    ).total.cost_usd
-                else:
-                    initial_cost = 0.0
-            arm_operator_pause_after_cost(
-                target_session_dir,
-                config.pause_after_cost,
-                current_cost_usd=initial_cost,
-            )
-        if handed_off := maybe_handoff_to_gpu_terminal(
-            inspected_target.session_name,
-            handoff_args,
-        ):
-            print(handed_off)
-            return
-        if prearmed_pause_path is not None:
-            if prior_pause_bytes is not None:
-                from forersi.utils.paths import write_private_bytes
-
-                write_private_bytes(prearmed_pause_path, prior_pause_bytes)
-            else:
-                prearmed_pause_path.unlink(missing_ok=True)
-
     try:
+        if not config.detach and can_handoff_to_gpu_terminal():
+            handoff_args = tuple(strip_pause_after_cost_args(arguments))
+            needs_prearm = config.pause_after_cost is not None and (
+                not inspected_target.saved_record_exists or config.session_action == "resume"
+            )
+            if needs_prearm:
+                assert config.pause_after_cost is not None
+                from forersi.utils.paths import write_private_bytes
+                from forersi.workflow_runtimes.monitoring.budget_pacing import (
+                    arm_operator_pause_after_cost,
+                    collect_richer_session_usage,
+                    operator_pause_state_path,
+                )
+
+                with session_startup(inspected_target.session_name):
+                    target_session_dir = WorkflowRunner.session_directory(
+                        inspected_target.output_dir,
+                        inspected_target.session_name,
+                    )
+                    target_record = WorkflowRunner.session_record_path(
+                        inspected_target.output_dir,
+                        inspected_target.session_name,
+                    )
+                    if not inspected_target.saved_record_exists and target_record.exists():
+                        raise ValueError(
+                            f"Session {inspected_target.session_name!r} already exists; "
+                            "use 'forersi resume' or choose a new session name."
+                        )
+                    if inspected_target.saved_record_exists:
+                        if not target_record.is_file():
+                            raise ValueError(
+                                f"Session {inspected_target.session_name!r} does not exist."
+                            )
+                        await asyncio.to_thread(
+                            validate_saved_session_budget_limits,
+                            config,
+                            target_session_dir,
+                        )
+                    prearmed_pause_path = operator_pause_state_path(target_session_dir)
+                    prior_pause_bytes = (
+                        prearmed_pause_path.read_bytes() if prearmed_pause_path.is_file() else None
+                    )
+                    initial_cost: float | None = None
+                    if not inspected_target.saved_record_exists:
+                        if (
+                            config.workflow.attach_inner
+                            and Path(config.workflow.attach_inner).is_dir()
+                        ):
+                            initial_cost = collect_richer_session_usage(
+                                Path(config.workflow.attach_inner)
+                            ).total.cost_usd
+                        else:
+                            initial_cost = 0.0
+                    arm_operator_pause_after_cost(
+                        target_session_dir,
+                        config.pause_after_cost,
+                        current_cost_usd=initial_cost,
+                    )
+                    written_pause_bytes = (
+                        prearmed_pause_path.read_bytes() if prearmed_pause_path.is_file() else None
+                    )
+
+                def _restore_prearmed_pause() -> None:
+                    with suppress(OSError):
+                        current_bytes = (
+                            prearmed_pause_path.read_bytes()
+                            if prearmed_pause_path.is_file()
+                            else None
+                        )
+                        if current_bytes != written_pause_bytes:
+                            return
+                        if prior_pause_bytes is not None:
+                            write_private_bytes(prearmed_pause_path, prior_pause_bytes)
+                        else:
+                            prearmed_pause_path.unlink(missing_ok=True)
+
+                try:
+                    handed_off = maybe_handoff_to_gpu_terminal(
+                        inspected_target.session_name,
+                        handoff_args,
+                    )
+                except BaseException:
+                    _restore_prearmed_pause()
+                    raise
+                if handed_off:
+                    print(handed_off)
+                    return
+                _restore_prearmed_pause()
+            elif handed_off := maybe_handoff_to_gpu_terminal(
+                inspected_target.session_name,
+                handoff_args,
+            ):
+                print(handed_off)
+                return
+
         with session_startup(inspected_target.session_name):
             name, config.output_dir = await asyncio.to_thread(
                 materialize_cli_session_target,
                 inspected_target,
                 cache_dir=explicit_cache_dir,
             )
-        if not inspected_target.saved_record_exists and config.workflow.references:
-            resolved_references = await asyncio.to_thread(
-                WorkflowRunner.resolve_reference_sessions,
-                config.workflow.references,
-                project_output_dir,
-                cache_dir=explicit_cache_dir,
-                explicit_output_dir=explicit_output_dir,
-            )
-            config.workflow.references = tuple(
-                str(reference.directory) for reference in resolved_references
-            )
+            if not inspected_target.saved_record_exists and config.workflow.references:
+                resolved_references = await asyncio.to_thread(
+                    WorkflowRunner.resolve_reference_sessions,
+                    config.workflow.references,
+                    project_output_dir,
+                    cache_dir=explicit_cache_dir,
+                    explicit_output_dir=explicit_output_dir,
+                )
+                config.workflow.references = tuple(
+                    str(reference.directory) for reference in resolved_references
+                )
+            config.session = name
+            config.output_dir = resolve_session_storage(name, config.output_dir)
+            record = WorkflowRunner.session_record_path(config.output_dir, name)
+            saved = record.is_file()
+            terminal = TuiRunner(name)
+            if config.session_action == "resume":
+                live = await resume_existing_workflow(
+                    config, terminal, arguments, standby=False, lock_held=True
+                )
+                focus_progress = False
+            elif saved:
+                live = await resume_existing_workflow(
+                    config, terminal, arguments, standby=True, lock_held=True
+                )
+                focus_progress = True
+            else:
+                await run_new_workflow(config, terminal, arguments, lock_held=True)
+                live = True
+                focus_progress = False
     except SessionLockedError as error:
         raise SystemExit(f"forersi: {error}") from None
-    except (OSError, ValueError, RuntimeError) as error:
-        usage_error(str(error))
-    config.session = name
-    config.output_dir = resolve_session_storage(name, config.output_dir)
-    record = WorkflowRunner.session_record_path(config.output_dir, name)
-    saved = record.is_file()
-
-    terminal = TuiRunner(name)
-    try:
-        if config.session_action == "resume":
-            live = await resume_existing_workflow(config, terminal, arguments, standby=False)
-            focus_progress = False
-        elif saved:
-            live = await resume_existing_workflow(config, terminal, arguments, standby=True)
-            focus_progress = True
-        else:
-            await run_new_workflow(config, terminal, arguments)
-            live = True
-            focus_progress = False
     except ValueError as error:
         usage_error(str(error))
-    except RuntimeError as error:
+    except (OSError, RuntimeError) as error:
         raise SystemExit(f"forersi: {error}") from None
 
     if config.detach:

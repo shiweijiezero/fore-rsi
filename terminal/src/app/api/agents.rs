@@ -11,6 +11,67 @@ use crate::app::App;
 use super::responses::{encode_error, encode_error_body, encode_success};
 
 const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_millis(300);
+const AGENT_PROMPT_COMPLETION_TIMEOUT: Duration = Duration::from_secs(35);
+const AGENT_SEND_KEYS_ESC_DELAY: Duration = Duration::from_millis(60);
+const AGENT_SEND_KEYS_SIGNAL_DELAY: Duration = Duration::from_millis(80);
+const MAX_AGENT_SEND_KEYS_DELAY: Duration = Duration::from_secs(5);
+const MAX_AGENT_SEND_KEYS_TOTAL_DURATION: Duration = Duration::from_secs(30);
+
+type PreparedAgentKeySequence = (usize, crate::layout::PaneId, Vec<(Bytes, Duration)>);
+
+fn is_bare_escape_key(bytes: &[u8]) -> bool {
+    matches!(bytes, b"\x1b" | b"\x1b[27u")
+}
+
+fn is_signal_or_eof_key(bytes: &[u8]) -> bool {
+    matches!(
+        bytes,
+        b"\x03"
+            | b"\x04"
+            | b"\x1c"
+            | b"\x1a"
+            | b"\x1b[99;5u"
+            | b"\x1b[100;5u"
+            | b"\x1b[92;5u"
+            | b"\x1b[122;5u"
+    )
+}
+
+/// Split encoded keys into paced PTY write steps so bare `Esc` never merges into
+/// `Alt+<next>` and consecutive `Ctrl+C`/`Ctrl+D` never coalesce into a single signal.
+fn plan_agent_key_steps(
+    encoded: Vec<Vec<u8>>,
+    explicit_delay: Option<Duration>,
+) -> Vec<(Bytes, Duration)> {
+    let non_empty: Vec<Vec<u8>> = encoded
+        .into_iter()
+        .filter(|bytes| !bytes.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Vec::new();
+    }
+    let last_idx = non_empty.len() - 1;
+    let mut steps: Vec<(Bytes, Duration)> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    for (idx, bytes) in non_empty.into_iter().enumerate() {
+        let delay_after = if idx == last_idx {
+            Duration::ZERO
+        } else if let Some(delay) = explicit_delay {
+            delay.min(MAX_AGENT_SEND_KEYS_DELAY)
+        } else if is_bare_escape_key(&bytes) {
+            AGENT_SEND_KEYS_ESC_DELAY
+        } else if is_signal_or_eof_key(&bytes) {
+            AGENT_SEND_KEYS_SIGNAL_DELAY
+        } else {
+            Duration::ZERO
+        };
+        current.extend_from_slice(&bytes);
+        if !delay_after.is_zero() || idx == last_idx {
+            steps.push((Bytes::from(std::mem::take(&mut current)), delay_after));
+        }
+    }
+    steps
+}
 
 // Codex's Windows input reader does not surface bracketed paste. It detects the prompt as a
 // "paste burst" and, while that burst is buffered, rewrites a following Enter into a newline
@@ -84,16 +145,42 @@ impl App {
         request: crate::api::types::Request,
         respond_to: std::sync::mpsc::Sender<String>,
     ) -> bool {
-        let crate::api::types::Method::AgentPrompt(params) = request.method else {
-            return false;
-        };
-        let validated = match self.validate_agent_prompt(request.id, &params) {
+        match request.method {
+            crate::api::types::Method::AgentPrompt(params) => {
+                self.handle_deferred_agent_prompt(request.id, params, respond_to);
+                true
+            }
+            crate::api::types::Method::AgentSendKeys(params) => {
+                self.handle_deferred_agent_send_keys(request.id, params, respond_to);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_deferred_agent_prompt(
+        &mut self,
+        id: String,
+        params: AgentPromptParams,
+        respond_to: std::sync::mpsc::Sender<String>,
+    ) {
+        let validated = match self.validate_agent_prompt(id, &params) {
             Ok(validated) => validated,
             Err(response) => {
                 let _ = respond_to.send(response);
-                return true;
+                return;
             }
         };
+        let wait_timeout = params
+            .wait
+            .as_ref()
+            .and_then(|wait| wait.submission_deadline)
+            .map(|deadline| {
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .max(Duration::from_millis(1))
+            })
+            .unwrap_or(AGENT_PROMPT_COMPLETION_TIMEOUT);
         // Start the completion waiter before submitting, so a refused thread
         // fails the request while nothing has been sent yet.
         let (handoff_tx, handoff_rx) = std::sync::mpsc::channel::<(
@@ -106,13 +193,20 @@ impl App {
             let Ok((id, agent, completion)) = handoff_rx.recv() else {
                 return;
             };
-            let response = match completion.recv() {
+            let response = match completion.recv_timeout(wait_timeout) {
                 Ok(Ok(())) => encode_success(id, ResponseResult::AgentPrompted { agent }),
                 Ok(Err(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
                     encode_error(id, "timeout", err.to_string())
                 }
                 Ok(Err(err)) => encode_error(id, "agent_prompt_failed", err.to_string()),
-                Err(_) => encode_error(id, "agent_prompt_failed", "pty actor closed"),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => encode_error(
+                    id,
+                    "timeout",
+                    "agent prompt timed out waiting for PTY write",
+                ),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    encode_error(id, "agent_prompt_failed", "pty actor closed")
+                }
             };
             let _ = waiter_respond_to.send(response);
         });
@@ -123,7 +217,7 @@ impl App {
                 "agent_prompt_failed",
                 format!("could not start prompt completion waiter: {err}"),
             ));
-            return true;
+            return;
         }
         match self.submit_agent_prompt(validated, &params) {
             Ok(submission) => {
@@ -133,7 +227,35 @@ impl App {
                 let _ = respond_to.send(response);
             }
         }
-        true
+    }
+
+    fn handle_deferred_agent_send_keys(
+        &mut self,
+        id: String,
+        params: AgentSendKeysParams,
+        respond_to: std::sync::mpsc::Sender<String>,
+    ) {
+        let (ws_idx, pane_id, steps) = match self.prepare_agent_send_keys(&id, &params) {
+            Ok(prepared) => prepared,
+            Err(response) => {
+                let _ = respond_to.send(response);
+                return;
+            }
+        };
+        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
+            let _ = respond_to.send(agent_not_found(id, &params.target));
+            return;
+        };
+        runtime.queue_key_sequence(
+            steps,
+            Box::new(move |result| {
+                let response = match result {
+                    Ok(()) => encode_success(id, ResponseResult::Ok {}),
+                    Err(err) => encode_error(id, "agent_send_keys_failed", err.to_string()),
+                };
+                let _ = respond_to.send(response);
+            }),
+        );
     }
 
     /// Runs every check that can reject a prompt without touching the pane.
@@ -258,6 +380,20 @@ impl App {
         } else {
             text
         };
+        let total_bytes = text.len().saturating_add(enter.len());
+        if total_bytes > crate::pty::actor::MAX_PTY_INPUT_BYTES {
+            return Err(encode_error(
+                id,
+                "agent_prompt_too_large",
+                format!(
+                    "agent prompt ({total_bytes} bytes) exceeds {}-byte PTY input limit",
+                    crate::pty::actor::MAX_PTY_INPUT_BYTES
+                ),
+            ));
+        }
+        if let Err(err) = runtime.validate_input_submission(&text) {
+            return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
+        }
         let completion = runtime
             .queue_user_input_submission(
                 Bytes::from(text),
@@ -377,14 +513,19 @@ impl App {
         encode_success(id, ResponseResult::AgentExplain { explain: value })
     }
 
-    pub(super) fn handle_agent_send_keys(
-        &mut self,
-        id: String,
-        params: AgentSendKeysParams,
-    ) -> String {
+    fn prepare_agent_send_keys(
+        &self,
+        id: &str,
+        params: &AgentSendKeysParams,
+    ) -> Result<PreparedAgentKeySequence, String> {
         let resolved = match self.resolve_agent_target(&params.target) {
             Ok(resolved) => resolved,
-            Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
+            Err(err) => {
+                return Err(encode_error_body(
+                    id.to_owned(),
+                    self.agent_target_error_body(err),
+                ))
+            }
         };
         let Some(terminal_id) = self
             .state
@@ -392,7 +533,7 @@ impl App {
             .get(resolved.ws_idx)
             .and_then(|workspace| workspace.terminal_id(resolved.pane_id))
         else {
-            return agent_not_found(id, &params.target);
+            return Err(agent_not_found(id.to_owned(), &params.target));
         };
         let Some(expected_agent) = self
             .state
@@ -400,26 +541,60 @@ impl App {
             .get(terminal_id)
             .and_then(|terminal| terminal.effective_known_agent())
         else {
-            return agent_not_ready(id, &params.target);
+            return Err(agent_not_ready(id.to_owned(), &params.target));
         };
         let Some(runtime) = self.lookup_runtime_sender(resolved.ws_idx, resolved.pane_id) else {
-            return agent_not_found(id, &params.target);
+            return Err(agent_not_found(id.to_owned(), &params.target));
         };
         if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
-            return agent_not_ready(id, &params.target);
+            return Err(agent_not_ready(id.to_owned(), &params.target));
         }
         let encoded = match crate::app::api::helpers::encode_api_keys(runtime, &params.keys) {
             Ok(encoded) => encoded,
             Err(key) => {
-                return encode_error(id, "invalid_key", format!("unsupported key {key}"));
+                return Err(encode_error(
+                    id.to_owned(),
+                    "invalid_key",
+                    format!("unsupported key {key}"),
+                ));
             }
         };
-        let bytes: Vec<u8> = encoded.into_iter().flatten().collect();
-        if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
-            return encode_error(id, "agent_send_keys_failed", err.to_string());
+        let explicit_delay = params.key_delay_ms.map(Duration::from_millis);
+        let steps = plan_agent_key_steps(encoded, explicit_delay);
+        let total_delay = steps
+            .iter()
+            .map(|(_, delay)| *delay)
+            .fold(Duration::ZERO, Duration::saturating_add);
+        if total_delay > MAX_AGENT_SEND_KEYS_TOTAL_DURATION {
+            return Err(encode_error(
+                id.to_owned(),
+                "invalid_request",
+                format!(
+                    "agent.send_keys total inter-key delay ({}ms) exceeds {}-ms limit",
+                    total_delay.as_millis(),
+                    MAX_AGENT_SEND_KEYS_TOTAL_DURATION.as_millis()
+                ),
+            ));
         }
+        Ok((resolved.ws_idx, resolved.pane_id, steps))
+    }
 
-        encode_success(id, ResponseResult::Ok {})
+    pub(super) fn handle_agent_send_keys(
+        &mut self,
+        id: String,
+        params: AgentSendKeysParams,
+    ) -> String {
+        let (ws_idx, pane_id, steps) = match self.prepare_agent_send_keys(&id, &params) {
+            Ok(prepared) => prepared,
+            Err(response) => return response,
+        };
+        let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
+            return agent_not_found(id, &params.target);
+        };
+        match runtime.send_key_sequence_sync(steps) {
+            Ok(()) => encode_success(id, ResponseResult::Ok {}),
+            Err(err) => encode_error(id, "agent_send_keys_failed", err.to_string()),
+        }
     }
 }
 
@@ -827,6 +1002,7 @@ mod tests {
             AgentSendKeysParams {
                 target: "reviewer".into(),
                 keys: vec!["enter".into(), "not-a-key".into()],
+                key_delay_ms: None,
             },
         );
         let error: crate::api::types::ErrorResponse = serde_json::from_str(&rejected).unwrap();
@@ -838,12 +1014,96 @@ mod tests {
             AgentSendKeysParams {
                 target: "reviewer".into(),
                 keys: vec!["up".into(), "enter".into()],
+                key_delay_ms: None,
             },
         );
         let success: SuccessResponse = serde_json::from_str(&sent).unwrap();
         assert!(matches!(success.result, ResponseResult::Ok {}));
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\x1b[A\r"));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn agent_send_keys_paces_escape_and_signal_sequences() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Pi), AgentState::Idle);
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let started = std::time::Instant::now();
+        let sent = app.handle_agent_send_keys(
+            "req-esc-ctrl-d".into(),
+            AgentSendKeysParams {
+                target: "reviewer".into(),
+                keys: vec!["esc".into(), "ctrl+d".into(), "ctrl+d".into()],
+                key_delay_ms: None,
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&sent).unwrap();
+        assert!(matches!(success.result, ResponseResult::Ok {}));
+        assert!(started.elapsed() >= AGENT_SEND_KEYS_ESC_DELAY + AGENT_SEND_KEYS_SIGNAL_DELAY);
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\x1b"));
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\x04"));
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\x04"));
+        assert!(rx.try_recv().is_err());
+
+        let started = std::time::Instant::now();
+        let sent = app.handle_agent_send_keys(
+            "req-ctrl-c".into(),
+            AgentSendKeysParams {
+                target: "reviewer".into(),
+                keys: vec!["ctrl+c".into(), "ctrl+c".into()],
+                key_delay_ms: None,
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&sent).unwrap();
+        assert!(matches!(success.result, ResponseResult::Ok {}));
+        assert!(started.elapsed() >= AGENT_SEND_KEYS_SIGNAL_DELAY);
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\x03"));
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\x03"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_strips_embedded_bracketed_paste_terminators() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime.test_process_pty_bytes(b"\x1b[?2004h");
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "req-paste-escape",
+            AgentPromptParams {
+                target: "reviewer".into(),
+                text: "safe\x1b[201~injected\x1b[\x1b[201~201~end".into(),
+                require_idle: false,
+                wait: None,
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(
+            success.result,
+            ResponseResult::AgentPrompted { .. }
+        ));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Bytes::from_static(b"\x1b[200~safeinjectedend\x1b[201~")
+        );
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
     }
 
     #[tokio::test]

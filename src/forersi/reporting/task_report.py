@@ -41,7 +41,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_item_execution_efficiency,
     format_minute_duration,
     format_seconds,
-    resolve_item_knowledge_refs,
     summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import build_comparison_catalog
@@ -58,9 +57,12 @@ from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReport
 
 from . import (
     BASELINE_ID,
+    STATUS_LABELS_EN,
+    STATUS_LABELS_ZH,
     CatalogMetricEntry,
     ComparisonKey,
     Observation,
+    collect_disproved_knowledge_cards,
     compact_report_cell,
     comparable_groups,
     comparison_baseline,
@@ -102,19 +104,8 @@ MAX_REPORT_CONDITION_ROWS = 40
 MAX_REPORT_USAGE_NODE_ROWS = 25
 MAX_REPORT_CHART_SERIES = 8
 
-_ZH_STATUS = {
-    "selecting": "选方向中",
-    "pending_confirmation": "待审查",
-    "approved": "已批准",
-    "rejected": "已拒绝",
-    "exploring": "探索中",
-    "queued_for_experiment": "排队中",
-    "experimenting": "实验中",
-    "reference": "参考",
-    "retired": "未采纳",
-    "mature": "已成熟",
-}
-_EN_STATUS = {"selecting": "selecting", "queued_for_experiment": "queued"}
+_ZH_STATUS = STATUS_LABELS_ZH
+_EN_STATUS = STATUS_LABELS_EN
 
 
 def write_task_report(
@@ -125,9 +116,32 @@ def write_task_report(
     usage: SessionUsageSummary | None = None,
     knowledge_store: KnowledgeStore | None = None,
     write_brief: bool = True,
-    is_live_refresh: bool = False,
+    render_charts: bool = True,
 ) -> Path:
-    """Render `report.md` directly from SQLite `pool` and dispatch stale charts to `_chart_worker`."""
+    """Render `report.md` from SQLite `pool`, dispatching 240 DPI charts only when `render_charts` is set."""
+    report_path, _ = _write_task_report_with_status(
+        pool,
+        goal,
+        outcome=outcome,
+        usage=usage,
+        knowledge_store=knowledge_store,
+        write_brief=write_brief,
+        render_charts=render_charts,
+    )
+    return report_path
+
+
+def _write_task_report_with_status(
+    pool: ExplorationPool,
+    goal: str,
+    *,
+    outcome: str | None = None,
+    usage: SessionUsageSummary | None = None,
+    knowledge_store: KnowledgeStore | None = None,
+    write_brief: bool = True,
+    render_charts: bool = True,
+) -> tuple[Path, bool]:
+    """Render `report.md` and return `(report_path, charts_ok)` so hosts only advance watermarks on success."""
     directory = pool.directory.parent
     report_path = directory / "report.md"
     items = pool.list()
@@ -157,11 +171,12 @@ def write_task_report(
     reference_landmarks = read_reference_landmarks(directory)
     disproved_kb_by_card = _collect_disproved_knowledge_cards(items)
     assets_dir = directory / REPORT_ASSETS_DIRECTORY
-    if groups:
+    stage_charts = bool(groups) and render_charts
+    if stage_charts:
         assets_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     with (
         agent_accessible_temp_dir(prefix=".task-report-", dir=assets_dir)
-        if groups
+        if stage_charts
         else nullcontext()
     ) as staging:
         comparisons, charts_ok = (
@@ -177,10 +192,8 @@ def write_task_report(
                 reference_landmarks=reference_landmarks,
                 cache_directory=assets_dir,
                 session_directory=directory,
-                write_svg=not is_live_refresh,
-                dpi=150 if is_live_refresh else 240,
             )
-            if staging is not None and groups
+            if groups
             else ([], True)
         )
         # Reuse the already-snapshotted `items` rather than re-reading SQLite on a newer commit.
@@ -266,7 +279,7 @@ def write_task_report(
                 active_files.add(asset.name)
                 replace_path(asset, assets_dir / asset.name)
         write_private_text(report_path, re.sub(r"\n{3,}", "\n\n", contents).rstrip() + "\n")
-        if charts_ok and assets_dir.is_dir():
+        if staging is not None and charts_ok and assets_dir.is_dir():
             for existing in assets_dir.iterdir():
                 if (
                     existing.is_file()
@@ -274,7 +287,7 @@ def write_task_report(
                     and existing.name not in active_files
                 ):
                     existing.unlink(missing_ok=True)
-    return report_path
+    return report_path, charts_ok
 
 
 def comparison_asset_stems(keys: Sequence[ComparisonKey]) -> dict[ComparisonKey, str]:
@@ -469,7 +482,7 @@ def _filter_report_groups(
 
 
 def _render_comparisons(
-    staging: Path,
+    staging: Path | None,
     groups: dict[ComparisonKey, list[Observation]],
     baseline_index: int | None,
     *,
@@ -481,23 +494,25 @@ def _render_comparisons(
     reference_landmarks: Sequence[ReferenceLandmark],
     cache_directory: Path,
     session_directory: Path,
-    write_svg: bool = True,
-    dpi: int = 240,
 ) -> tuple[list[dict[str, object]], bool]:
-    """Prepare all comparison rows and batch all stale chart jobs into ONE off-process worker call."""
+    """Build comparison rows and batch stale 240 DPI charts to `_chart_worker` when `staging` is set."""
     stems = comparison_asset_stems(list(groups))
-    base_meta = build_chart_session_meta(
-        condition="",
-        metric="",
-        unit="",
-        is_zh=is_zh,
-        items=items,
-        usage=usage,
-        baseline_name=baseline_name,
-        include_stage_history=True,
-        session_directory=session_directory,
+    base_meta = (
+        build_chart_session_meta(
+            condition="",
+            metric="",
+            unit="",
+            is_zh=is_zh,
+            items=items,
+            usage=usage,
+            baseline_name=baseline_name,
+            include_stage_history=True,
+            session_directory=session_directory,
+        )
+        if staging is not None
+        else None
     )
-    if total_explorations > base_meta.total_explorations:
+    if base_meta is not None and total_explorations > base_meta.total_explorations:
         base_meta = replace(base_meta, total_explorations=total_explorations)
 
     sorted_entries = sorted(groups.items())
@@ -565,74 +580,81 @@ def _render_comparisons(
             "milestones_svg_url": None,
             "search_url": None,
             "search_svg_url": None,
-            "milestones_time_url": None,
-            "milestones_time_svg_url": None,
-            "search_step_url": None,
-            "search_step_svg_url": None,
         }
         sections.append(section)
 
         if key in chart_keys:
-            chart_meta = replace(
-                base_meta,
-                condition=condition,
-                metric=metric,
-                unit=unit,
-                reference_lines=matched_refs,
-            )
-            has_time = has_meaningful_time_axis(observations, baseline, chart_meta)
             m_name, s_name = f"{stem}-milestones.png", f"{stem}-search.png"
-            s_axis: ResolvedXAxis = "time" if has_time else "step"
-            jobs, digs = prepare_chart_pair_jobs(
-                staging,
-                milestones_name=m_name,
-                search_name=s_name,
-                milestones_axis="step",
-                search_axis=s_axis,
-                y_mode="raw",
-                only_kind=None,
-                title=f"{title} ({objective})",
-                direction=direction,
-                observations=observations,
-                baseline_index=baseline_index,
-                baseline=baseline,
-                meta=chart_meta,
-                write_svg=write_svg,
-                dpi=dpi,
-                wide_layout=False,
-                viewport_aspect=None,
-                cache_directory=cache_directory,
-            )
-            pending_jobs.extend(jobs)
-            digests_updates.update(digs)
+            if staging is not None and base_meta is not None:
+                chart_meta = replace(
+                    base_meta,
+                    condition=condition,
+                    metric=metric,
+                    unit=unit,
+                    reference_lines=matched_refs,
+                )
+                has_time = has_meaningful_time_axis(observations, baseline, chart_meta)
+                s_axis: ResolvedXAxis = "time" if has_time else "step"
+                jobs, digs = prepare_chart_pair_jobs(
+                    staging,
+                    milestones_name=m_name,
+                    search_name=s_name,
+                    milestones_axis="step",
+                    search_axis=s_axis,
+                    y_mode="raw",
+                    only_kind=None,
+                    title=f"{title} ({objective})",
+                    direction=direction,
+                    observations=observations,
+                    baseline_index=baseline_index,
+                    baseline=baseline,
+                    meta=chart_meta,
+                    write_svg=True,
+                    dpi=240,
+                    wide_layout=False,
+                    viewport_aspect=None,
+                    cache_directory=cache_directory,
+                )
+                pending_jobs.extend(jobs)
+                digests_updates.update(digs)
             chart_targets.append((section, m_name, s_name))
 
-    worker_ok = render_chart_jobs_in_subprocess(pending_jobs) if pending_jobs else True
-    completed_digests = {
-        name: dig for name, dig in digests_updates.items() if (staging / name).is_file()
-    }
-    if completed_digests:
-        record_disk_chart_digests(staging, cache_directory, completed_digests)
-    elif not worker_ok and (cache_directory / CHART_MANIFEST_FILENAME).is_file():
-        with suppress(OSError):
-            write_private_text(
-                staging / CHART_MANIFEST_FILENAME,
-                (cache_directory / CHART_MANIFEST_FILENAME).read_text(encoding="utf-8"),
+    if staging is not None:
+        worker_ok = render_chart_jobs_in_subprocess(pending_jobs) if pending_jobs else True
+        completed_digests = {
+            name: dig for name, dig in digests_updates.items() if (staging / name).is_file()
+        }
+        if completed_digests:
+            record_disk_chart_digests(
+                staging, cache_directory, completed_digests, preserve_fallback=not worker_ok
             )
+        elif not worker_ok and (cache_directory / CHART_MANIFEST_FILENAME).is_file():
+            with suppress(OSError):
+                write_private_text(
+                    staging / CHART_MANIFEST_FILENAME,
+                    (cache_directory / CHART_MANIFEST_FILENAME).read_text(encoding="utf-8"),
+                )
+    else:
+        worker_ok = True
+
+    def _chart_asset_exists(filename: str) -> bool:
+        if staging is None:
+            return (cache_directory / filename).is_file()
+        return (staging / filename).is_file() or (
+            not worker_ok and (cache_directory / filename).is_file()
+        )
 
     for section, m_name, s_name in chart_targets:
-        if (staging / m_name).is_file():
+        if _chart_asset_exists(m_name):
             section["milestones_url"] = (REPORT_ASSETS_DIRECTORY / m_name).as_posix()
-            if (staging / Path(m_name).with_suffix(".svg").name).is_file():
-                section["milestones_svg_url"] = (
-                    REPORT_ASSETS_DIRECTORY / Path(m_name).with_suffix(".svg").name
-                ).as_posix()
-        if (staging / s_name).is_file():
+            m_svg = Path(m_name).with_suffix(".svg").name
+            if _chart_asset_exists(m_svg):
+                section["milestones_svg_url"] = (REPORT_ASSETS_DIRECTORY / m_svg).as_posix()
+        if _chart_asset_exists(s_name):
             section["search_url"] = (REPORT_ASSETS_DIRECTORY / s_name).as_posix()
-            if (staging / Path(s_name).with_suffix(".svg").name).is_file():
-                section["search_svg_url"] = (
-                    REPORT_ASSETS_DIRECTORY / Path(s_name).with_suffix(".svg").name
-                ).as_posix()
+            s_svg = Path(s_name).with_suffix(".svg").name
+            if _chart_asset_exists(s_svg):
+                section["search_svg_url"] = (REPORT_ASSETS_DIRECTORY / s_svg).as_posix()
     return sections, worker_ok
 
 
@@ -1066,7 +1088,11 @@ def _experiment_outcome(item: ExplorationItem, is_zh: bool, paused: bool) -> str
     if item.experiment_results:
         parts: list[str] = []
         for rec in item.experiment_results[-3:]:
-            tag = f"{rec.label}|early_stopped" if rec.early_stopped else rec.label
+            tag = (
+                f"{rec.label}|{'提前停止' if is_zh else 'early_stopped'}"
+                if rec.early_stopped
+                else rec.label
+            )
             detail_bits: list[str] = []
             if rec.checks:
                 passed = sum(1 for ok in rec.checks.values() if ok)
@@ -1142,7 +1168,7 @@ def _experiment_outcome(item: ExplorationItem, is_zh: bool, paused: bool) -> str
         return "见探索记录" if is_zh else "See exploration record"
     if item.status in {"rejected", "retired", "reference", "mature"}:
         return "未测量" if is_zh else "Not measured"
-    return ("待测量" if is_zh else "Not measured") + prev
+    return ("待测量" if is_zh else "Pending measurement") + prev
 
 
 def _format_mounted_kb_summary(entries: Sequence[KnowledgeEntry], is_zh: bool) -> str | None:
@@ -1161,20 +1187,7 @@ def _format_mounted_kb_summary(entries: Sequence[KnowledgeEntry], is_zh: bool) -
     )
 
 
-def _collect_disproved_knowledge_cards(
-    items: Sequence[ExplorationItem],
-) -> dict[str, list[str]]:
-    disproved: dict[str, list[str]] = {}
-    for it in items:
-        eid = it.exploration_id
-        if not eid:
-            continue
-        for card_path, is_disproved in resolve_item_knowledge_refs(it):
-            if is_disproved:
-                nodes = disproved.setdefault(card_path, [])
-                if eid not in nodes:
-                    nodes.append(eid)
-    return disproved
+_collect_disproved_knowledge_cards = collect_disproved_knowledge_cards
 
 
 def _format_knowledge_entries(
@@ -1350,7 +1363,7 @@ def _build_review_snapshot(
         dist_parts: list[str] = []
         if y.retired_count or y.rejected_count:
             dist_parts.append(
-                f"未采纳 {y.retired_count} / 驳回 {y.rejected_count}"
+                f"已退役 {y.retired_count} / 已驳回 {y.rejected_count}"
                 if is_zh
                 else f"{y.retired_count} retired / {y.rejected_count} rejected"
             )
@@ -1384,7 +1397,7 @@ def _build_review_snapshot(
             )
         else:
             bullets.append(
-                "卡顿与失败分布：无淘汰、驳回或失败测量"
+                "卡顿与失败分布：无已退役、已驳回或失败测量"
                 if is_zh
                 else "Stalls and failures: none recorded"
             )

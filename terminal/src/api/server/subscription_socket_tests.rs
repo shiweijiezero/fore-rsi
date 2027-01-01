@@ -221,6 +221,7 @@ fn reply_to_probe(request: ApiRequestMessage) {
                 created: false,
                 dormant: false,
                 dormant_text_loaded: false,
+                dormant_buffer_state: None,
                 pane_id: "pane_1".into(),
                 terminal_id: "term_1".into(),
                 workspace_id: "workspace_1".into(),
@@ -300,7 +301,7 @@ fn assert_subscription_history_loss(agent_status: bool) {
     // Hold the setup probe after the server pins its subscription cursor.
     let probe = test.app_request();
     assert!(probe.request.id.ends_with(":probe"));
-    for index in 0..600 {
+    for index in 0..(EventHub::MAX_EVENTS + 32) {
         test.hub.push(renamed_event(index));
     }
     reply_to_probe(probe);
@@ -329,9 +330,10 @@ fn lagging_subscription_closes_without_interrupting_other_clients() {
     let paused_read = test.app_request();
     assert_eq!(paused_read.request.id, "slow:sub:1:read");
     assert!(matches!(paused_read.request.method, Method::PaneRead(_)));
-    // All five batches must finish before the held app request can time out.
+    // All batches must finish before the held app request can time out.
     let deadline = Instant::now() + RESPONSE_TIMEOUT;
-    for batch in 0..5 {
+    let batches = (EventHub::MAX_EVENTS / 128) + 1;
+    for batch in 0..batches {
         let indices = batch * 128..(batch + 1) * 128;
         for index in indices.clone() {
             test.hub.push(renamed_event(index));
@@ -341,8 +343,9 @@ fn lagging_subscription_closes_without_interrupting_other_clients() {
 
     reply_to_probe(paused_read);
     slow.assert_history_lost("slow");
-    test.hub.push(renamed_event(640));
-    healthy.assert_renames(640..641, Instant::now() + RESPONSE_TIMEOUT);
+    let after = batches * 128;
+    test.hub.push(renamed_event(after));
+    healthy.assert_renames(after..(after + 1), Instant::now() + RESPONSE_TIMEOUT);
 
     let mut ordinary = test.connect();
     ordinary.send(json!({"id": "ordinary", "method": "workspace.list", "params": {}}));

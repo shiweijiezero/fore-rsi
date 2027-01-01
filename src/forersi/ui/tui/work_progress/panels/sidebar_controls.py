@@ -257,9 +257,9 @@ async def focus_team_member_pane(
         if (
             isinstance(rp, Mapping)
             and (pid := str(rp.get("pane_id") or "").strip())
-            and isinstance(rt := rp.get("tokens"), list)
+            and isinstance(rt := rp.get("tokens"), Mapping)
         ):
-            tm = {str(p[0]): str(p[1]) for p in rt if isinstance(p, (list, tuple)) and len(p) == 2}
+            tm = {str(k): str(v) for k, v in rt.items()}
             parsed.append((pid, tm))
 
     matched = next(
@@ -353,6 +353,9 @@ async def query_terminal_viewer_active(root_session_directory: Path) -> bool | N
                 if (isinstance(clients, int) and not isinstance(clients, bool))
                 else False
             )
+            focused = snap.get("focused_clients")
+            if isinstance(focused, int) and not isinstance(focused, bool):
+                attached = attached and focused > 0
             viewed = snap.get("viewed_pane_ids")
             return attached and (not isinstance(viewed, list) or hp in viewed)
     return None

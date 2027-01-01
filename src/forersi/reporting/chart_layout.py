@@ -34,10 +34,6 @@ __all__ = [
     "CHART_Y_MODES",
     "CONTINUOUS_X_AXES",
     "FONT_SEMIBOLD",
-    "INK_DARK",
-    "INK_MUTED",
-    "INK_SLATE",
-    "PAPER_BG",
     "VALID_DOT",
     "ChartPalette",
     "ChartScale",
@@ -59,6 +55,7 @@ __all__ = [
     "format_compact_number",
     "format_mathtext_scientific",
     "format_plain_axis_number",
+    "format_scale_tick",
     "has_meaningful_time_axis",
     "humanize_identifier",
     "infer_fallback_meta",
@@ -71,10 +68,6 @@ __all__ = [
     "visual_text_units",
 ]
 
-PAPER_BG = "#ffffff"
-INK_DARK = "#0f172a"
-INK_SLATE = "#1e293b"
-INK_MUTED = "#64748b"
 VALID_DOT = "#94a3b8"
 FONT_SEMIBOLD = 600
 
@@ -225,10 +218,7 @@ class ChartPalette:
     rail_bg: str = "#f1f5f9"
     rail_alt_bg: str = "#e9eff6"
     pause_pill_bg: str = "#f8fafc"
-    lease_pill_bg: str = "#f0fdfa"
-    lease_pill_text: str = "#0f766e"
     coordinating: str = "#334155"
-    intervention_text: str = "#c2410c"
 
 
 _LIGHT_PALETTE = ChartPalette()
@@ -251,10 +241,7 @@ _DARK_PALETTE = ChartPalette(
     rail_bg="#1a2230",
     rail_alt_bg="#202a3a",
     pause_pill_bg="#1e293b",
-    lease_pill_bg="#132f33",
-    lease_pill_text="#5eead4",
     coordinating="#64748b",
-    intervention_text="#fb923c",
 )
 
 
@@ -325,27 +312,7 @@ class ChartScale:
         return mapped if (mapped is not None and math.isfinite(mapped)) else None
 
     def format_tick(self, y_value: float) -> str:
-        if not math.isfinite(y_value):
-            return ""
-        if self.y_mode == "gain_pct":
-            if abs(y_value) < 1e-9:
-                return "0%"
-            if abs(y_value) >= 1e9:
-                return f"{y_value:+.2e}%"
-            if abs(y_value - round(y_value)) < 1e-5:
-                return f"{round(y_value):+,d}%"
-            return f"{y_value:+,.2f}".rstrip("0").rstrip(".") + "%"
-        if self.y_mode == "multiple":
-            if abs(y_value) < 1e-9:
-                return "0×"
-            if abs(y_value) >= 1e9:
-                return f"{y_value:.2e}×"
-            if abs(y_value) >= 10.0 and abs(y_value - round(y_value)) < 1e-5:
-                return f"{round(y_value):,}×"
-            if abs(y_value * 10.0 - round(y_value * 10.0)) < 1e-4:
-                return f"{y_value:.1f}×"
-            return f"{y_value:.2f}".rstrip("0").rstrip(".") + "×"
-        return format_plain_axis_number(y_value)
+        return format_scale_tick(self.y_mode, y_value)
 
     def badge_text(self, raw_value: float, *, mathtext: bool = True) -> str:
         if not math.isfinite(raw_value):
@@ -404,6 +371,31 @@ class FrontierJump:
     label: str
     is_baseline: bool = False
     node_duration_seconds: int | None = None
+
+
+def format_scale_tick(y_mode: str, y_value: float) -> str:
+    """Single-owner Y-axis tick formatter shared by `ChartScale` and `_chart_worker`."""
+    if not math.isfinite(y_value):
+        return ""
+    if y_mode == "gain_pct":
+        if abs(y_value) < 0.005:
+            return "0%"
+        if abs(y_value) >= 1e9:
+            return f"{y_value:+.2e}%"
+        if abs(y_value - round(y_value)) < 1e-5:
+            return f"{round(y_value):+,d}%"
+        return f"{y_value:+,.2f}".rstrip("0").rstrip(".") + "%"
+    if y_mode == "multiple":
+        if abs(y_value) < 1e-9:
+            return "0×"
+        if abs(y_value) >= 1e9:
+            return f"{y_value:.2e}×"
+        if abs(y_value) >= 10.0 and abs(y_value - round(y_value)) < 1e-5:
+            return f"{round(y_value):,}×"
+        if abs(y_value * 10.0 - round(y_value * 10.0)) < 1e-4:
+            return f"{y_value:.1f}×"
+        return f"{y_value:.2f}".rstrip("0").rstrip(".") + "×"
+    return format_plain_axis_number(y_value)
 
 
 def supported_chart_y_modes(
@@ -611,7 +603,7 @@ def _is_disqualified_observation(
     disqualified_ids: AbstractSet[str] = frozenset(),
 ) -> bool:
     """Return `True` when `row` belongs to a `retired`/`rejected` or disqualified node."""
-    return bool(getattr(row, "is_disqualified", False)) or row.exploration_id in disqualified_ids
+    return row.exploration_id in disqualified_ids
 
 
 def select_milestone_chain(
@@ -978,23 +970,37 @@ def build_resource_ledger(
         specs: list[tuple[int | None, bool, float | None, int | None, int | None, int, int]] = []
         if include_stage_history and item.prior_stage_evaluations:
             for stg in item.prior_stage_evaluations:
+                stg_dur = stg.effective_duration_seconds()
+                stg_units = (
+                    stg.unit_seconds
+                    if stg.unit_seconds is not None
+                    else (stg_dur * uscale if stg_dur > 0 else 0)
+                )
                 specs.append(
                     (
                         stg.stage,
                         True,
                         stg.measured_at_seconds,
                         stg.evaluation_step,
-                        stg.duration_seconds if stg.duration_seconds > 0 else None,
-                        max(1, stg.duration_seconds),
-                        stg.duration_seconds * uscale if stg.duration_seconds > 0 else 0,
+                        stg_dur if stg_dur > 0 else None,
+                        max(1, stg_dur),
+                        max(0, stg_units),
                     )
                 )
-            ldur = item.experiment_duration_seconds or 0
+            retry_units = sum(
+                (
+                    rt.unit_seconds
+                    if rt.unit_seconds is not None
+                    else (rt.duration_seconds * uscale if rt.duration_seconds > 0 else 0)
+                )
+                for rt in item.prior_retry_evaluations
+            )
+            ldur = item.current_experiment_seconds()
             lu = (
                 item.experiment_unit_seconds
                 if item.experiment_unit_seconds is not None
                 else ldur * uscale
-            )
+            ) + retry_units
             specs.append(
                 (
                     None,

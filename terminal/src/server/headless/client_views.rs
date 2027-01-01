@@ -194,9 +194,7 @@ impl HeadlessServer {
             .any(|(client_id, before)| self.shell_focus_target(*client_id) != *before);
         let (lost, gained) =
             self.shell_location_focus_transitions(focus_before, &focused_tabs_before);
-        let attached_before = self.app.attached_clients;
-        self.sync_viewed_pane_state();
-        let emitted_on_attach = attached_before == 0 && self.app.attached_clients > 0;
+        let emitted_by_sync = self.sync_viewed_pane_state();
         let current_focus = self.app.state.active.and_then(|idx| {
             self.app
                 .state
@@ -206,12 +204,12 @@ impl HeadlessServer {
         });
         if current_focus != self.app.last_focus {
             self.app.last_focus = current_focus;
-            if !emitted_on_attach {
+            if !emitted_by_sync {
                 if let Some((ws_idx, pane_id)) = current_focus {
                     self.app.emit_focus_api_events(ws_idx, pane_id);
                 }
             }
-        } else if client_focus_changed && !emitted_on_attach {
+        } else if client_focus_changed && !emitted_by_sync {
             if let Some((ws_idx, pane_id)) = current_focus {
                 self.app.emit_focus_api_events(ws_idx, pane_id);
             }
@@ -489,18 +487,28 @@ impl HeadlessServer {
         }
     }
 
-    pub(super) fn sync_viewed_pane_state(&mut self) {
+    pub(super) fn sync_viewed_pane_state(&mut self) -> bool {
         let prior_clients = self.app.attached_clients;
         let mut viewed = std::collections::BTreeSet::new();
         let mut first_focus: Option<ShellFocusTarget> = None;
-        let client_ids: Vec<u64> = self
+        let mut attached_count = 0usize;
+        let mut focused_count = 0usize;
+
+        let shell_client_ids: Vec<u64> = self
             .clients
             .iter()
             .filter(|(_, client)| client.is_active_shell_client() && client.writer.is_some())
             .map(|(&id, _)| id)
             .collect();
-        self.app.attached_clients = client_ids.len();
-        for client_id in client_ids {
+        attached_count += shell_client_ids.len();
+        for &client_id in &shell_client_ids {
+            if self
+                .clients
+                .get(&client_id)
+                .is_some_and(|client| client.outer_terminal_focus != Some(false))
+            {
+                focused_count += 1;
+            }
             if first_focus.is_none() {
                 first_focus = self.shell_focus_target(client_id);
             }
@@ -527,7 +535,37 @@ impl HeadlessServer {
                 }
             }
         }
+
+        // Include direct `TerminalAttach` / `TerminalObserve` clients in presence & viewed panes.
+        let direct_terminal_ids: Vec<String> = self
+            .clients
+            .values()
+            .filter(|client| client.writer.is_some())
+            .filter_map(|client| match &client.mode {
+                ClientConnectionMode::TerminalAttach { terminal_id }
+                | ClientConnectionMode::TerminalObserve { terminal_id } => {
+                    Some(terminal_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        attached_count += direct_terminal_ids.len();
+        focused_count += direct_terminal_ids.len();
+        for tid_str in direct_terminal_ids {
+            if let Some((ws_idx, pane_id)) = self.pane_location_for_terminal_id_str(&tid_str) {
+                if let Some(public_id) = self.app.public_pane_id(ws_idx, pane_id) {
+                    viewed.insert(public_id);
+                }
+            }
+        }
+
+        self.app.attached_clients = attached_count;
+        self.app.focused_clients = focused_count;
         let next_viewed: Vec<String> = viewed.into_iter().collect();
+        let newly_viewed: Option<String> = next_viewed
+            .iter()
+            .find(|id| !self.app.viewed_pane_ids.contains(*id))
+            .cloned();
         let viewed_shrank = next_viewed.len() < self.app.viewed_pane_ids.len()
             || self
                 .app
@@ -535,10 +573,22 @@ impl HeadlessServer {
                 .iter()
                 .any(|prev| !next_viewed.contains(prev));
         self.app.viewed_pane_ids = next_viewed;
+        let mut emitted = false;
         if prior_clients == 0 && self.app.attached_clients > 0 {
             if let Some(target) = first_focus {
                 self.app
                     .emit_focus_api_events(target.workspace_index, target.pane_id);
+                emitted = true;
+            } else if let Some(ref public_id) = newly_viewed {
+                if let Some((ws_idx, pane_id)) = self.app.parse_pane_id(public_id) {
+                    self.app.emit_focus_api_events(ws_idx, pane_id);
+                    emitted = true;
+                }
+            }
+        } else if let Some(ref public_id) = newly_viewed {
+            if let Some((ws_idx, pane_id)) = self.app.parse_pane_id(public_id) {
+                self.app.emit_focus_api_events(ws_idx, pane_id);
+                emitted = true;
             }
         } else if (prior_clients > 0 && self.app.attached_clients == 0)
             || (prior_clients > self.app.attached_clients && viewed_shrank)
@@ -556,20 +606,38 @@ impl HeadlessServer {
                 })
             {
                 self.app.emit_focus_api_events(ws_idx, pane_id);
+                emitted = true;
             }
         }
+        emitted
+    }
+
+    fn pane_location_for_terminal_id_str(
+        &self,
+        terminal_id: &str,
+    ) -> Option<(usize, crate::layout::PaneId)> {
+        for (ws_idx, ws) in self.app.state.workspaces.iter().enumerate() {
+            for tab in &ws.tabs {
+                for (&pane_id, pane) in &tab.panes {
+                    if pane.attached_terminal_id.as_str() == terminal_id {
+                        return Some((ws_idx, pane_id));
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn finish_shell_location_reconciliation(
         &mut self,
         focus_before: Vec<(u64, Option<ShellFocusTarget>)>,
         focused_tabs_before: &HashSet<String>,
-    ) {
+    ) -> bool {
         let (lost, gained) =
             self.shell_location_focus_transitions(focus_before, focused_tabs_before);
         self.app.accept_current_focus_without_events();
         self.send_shell_focus_transitions(&lost, &gained);
-        self.sync_viewed_pane_state();
+        self.sync_viewed_pane_state()
     }
 
     pub(super) fn send_shell_navigation_focus_events(
@@ -1026,6 +1094,7 @@ impl HeadlessServer {
         client_id: u64,
         msg: api::ApiRequestMessage,
     ) -> bool {
+        let event_seq_before = self.app.event_hub.current_sequence();
         let focus_before = self.shell_focus_target(client_id);
         let focused_tabs_before = self.focused_shell_tabs();
         let resets_scroll_on_tab_switch =
@@ -1068,13 +1137,29 @@ impl HeadlessServer {
                 &focused_tabs_after,
             );
         }
-        let attached_before = self.app.attached_clients;
         self.sync_viewed_pane_state();
-        let emitted_on_attach = attached_before == 0 && self.app.attached_clients > 0;
-        if !emitted_on_attach && focus_before != focus_after {
+        if focus_before != focus_after {
             if let Some(target) = focus_after {
-                self.app
-                    .emit_focus_api_events(target.workspace_index, target.pane_id);
+                let target_pane_id = self
+                    .app
+                    .public_pane_id(target.workspace_index, target.pane_id);
+                let already_emitted = target_pane_id.as_deref().is_some_and(|expected_pane_id| {
+                    self.app
+                        .event_hub
+                        .events_after(event_seq_before)
+                        .into_iter()
+                        .any(|(_, event)| {
+                            matches!(
+                                &event.data,
+                                api::types::EventData::PaneFocused { pane_id, .. }
+                                if pane_id == expected_pane_id
+                            )
+                        })
+                });
+                if !already_emitted {
+                    self.app
+                        .emit_focus_api_events(target.workspace_index, target.pane_id);
+                }
             }
         }
         let geometry_changed = method_claims_geometry

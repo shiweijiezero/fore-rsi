@@ -312,6 +312,7 @@ async def mount_saved_member_panes(
                 tokens=spec.tokens,
                 dormant=True,
                 dormant_text=stub_text,
+                dormant_text_state="stub",
             )
 
     await asyncio.gather(*(_mount_stub(k, spec) for k, spec in specs.items()))
@@ -391,40 +392,53 @@ async def _watch_and_hydrate_lazy_panes(terminal_session_name: str) -> None:
                 tokens=tokens,
                 dormant=True,
                 dormant_text=rendered,
+                dormant_text_state="full",
             )
             hydrated_lru[pane_key] = None
             hydrated_lru.move_to_end(pane_key)
 
-        while len(hydrated_lru) > max_hydrated:
-            evict_key = next((k for k in hydrated_lru if k not in viewed_keys), None)
-            if evict_key is None:
-                break
-            hydrated_lru.pop(evict_key, None)
-            spec = registry.get(evict_key)
-            if spec is None:
-                continue
-            pane_info = panes_by_key.get(evict_key)
-            if pane_info is not None and not pane_info.dormant:
-                continue
-            stub = format_dormant_member_header(
-                spec.workgroup_name,
-                spec.agent_name,
-                model_label=spec.model_label,
-                tool_calls=spec.tool_calls,
-                live_headless=False,
-                placeholder=True,
+        if len(hydrated_lru) > max_hydrated:
+            # Re-fetch fresh views/panes before evicting so panes focused or promoted to live PTYs
+            # mid-hydration are never overwritten back to dormant stubs.
+            fresh_viewed_ids, fresh_panes_by_key = await query_outer_pane_views(
+                terminal_session_name
             )
-            with suppress(OSError, subprocess.CalledProcessError):
-                await ensure_terminal_pane(
-                    terminal_session_name,
-                    key=evict_key,
-                    working_directory=spec.session_directory,
-                    workspace_id=spec.workspace_id,
-                    label=spec.pane_label,
-                    tokens=spec.tokens,
-                    dormant=True,
-                    dormant_text=stub,
+            fresh_viewed_keys = {
+                pane_key
+                for pane_key, view in fresh_panes_by_key.items()
+                if view.pane_id in fresh_viewed_ids and view.dormant and pane_key in registry
+            }
+            while len(hydrated_lru) > max_hydrated:
+                evict_key = next((k for k in hydrated_lru if k not in fresh_viewed_keys), None)
+                if evict_key is None:
+                    break
+                hydrated_lru.pop(evict_key, None)
+                spec = registry.get(evict_key)
+                if spec is None:
+                    continue
+                pane_info = fresh_panes_by_key.get(evict_key)
+                if pane_info is not None and not pane_info.dormant:
+                    continue
+                stub = format_dormant_member_header(
+                    spec.workgroup_name,
+                    spec.agent_name,
+                    model_label=spec.model_label,
+                    tool_calls=spec.tool_calls,
+                    live_headless=False,
+                    placeholder=True,
                 )
+                with suppress(OSError, subprocess.CalledProcessError):
+                    await ensure_terminal_pane(
+                        terminal_session_name,
+                        key=evict_key,
+                        working_directory=spec.session_directory,
+                        workspace_id=spec.workspace_id,
+                        label=spec.pane_label,
+                        tokens=spec.tokens,
+                        dormant=True,
+                        dormant_text=stub,
+                        dormant_text_state="stub",
+                    )
 
     try:
         await _sync_focused()
@@ -614,6 +628,9 @@ async def sync_dormant_member_pane(
         tokens=tokens,
         dormant=True,
         dormant_text=dormant_text,
+        dormant_text_state=(
+            "full" if hydrate_full else ("stub" if dormant_text is not None else None)
+        ),
     )
 
 

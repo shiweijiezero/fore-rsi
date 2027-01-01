@@ -1276,7 +1276,7 @@ def active_prenode_activities(
             if (
                 (m.workgroup, m.agent) not in pkeys
                 and m.state == "running"
-                and m.step in ("study_environment", "check_reference_adoption", "resume_guidance")
+                and m.step in ("study_environment", "resume_guidance")
                 and not m.item_ids
             ):
                 rows.append(

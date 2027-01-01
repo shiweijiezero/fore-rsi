@@ -22,7 +22,7 @@ from forersi.ui.tui.macos_bundle import (
 )
 from forersi.ui.tui.tui_runner import inside_forersi_pane
 
-__all__ = ["maybe_handoff_to_gpu_terminal"]
+__all__ = ["can_handoff_to_gpu_terminal", "maybe_handoff_to_gpu_terminal"]
 
 PREFERRED_MACOS_GPU_TERMINALS = (
     ("ghostty", "Ghostty.app"),
@@ -206,17 +206,15 @@ def _macos_preserved_env_assignments(child_env: Mapping[str, str]) -> list[str]:
     return assignments
 
 
-def maybe_handoff_to_gpu_terminal(
-    session_name: str,
-    arguments: Sequence[str],
+def _resolve_gpu_terminal_handoff_context(
     *,
     platform_name: str | None = None,
     allow_non_tty: bool = False,
     environ: Mapping[str, str] | None = None,
     macos_app_roots: Sequence[Path] | None = None,
     search_path: str | None = None,
-) -> str | None:
-    """Open `forersi` in an installed Kitty-graphics GPU terminal across macOS, Linux, and Windows."""
+) -> tuple[str, str, Mapping[str, str], dict[str, str], str | None] | None:
+    """Return `(plat, pref, env, child_env, eff_path)` when a target GPU terminal is eligible."""
     env = os.environ if environ is None else environ
     if inside_forersi_pane() or (
         not allow_non_tty and not (sys.stdin.isatty() and sys.stdout.isatty())
@@ -239,19 +237,74 @@ def maybe_handoff_to_gpu_terminal(
     ):
         return None
 
-    cwd = str(Path.cwd().resolve())
     child_env = {k: v for k, v in env.items() if not _is_calling_host_env_key(k)}
     child_env["FORERSI_HOST_TERMINAL"] = "current"
     eff_path = child_env.get("PATH") if search_path is None else search_path
 
     if plat == "darwin":
+        if resolve_macos_gpu_terminal_app(pref, search_roots=macos_app_roots) is None:
+            return None
+    elif plat.startswith("linux"):
+        if not (env.get("WAYLAND_DISPLAY", "").strip() or env.get("DISPLAY", "").strip()):
+            return None
+        if resolve_linux_gpu_terminal(pref, search_path=eff_path) is None:
+            return None
+    elif plat == "win32":
+        if resolve_windows_gpu_terminal(pref, environ=child_env, search_path=eff_path) is None:
+            return None
+    else:
+        return None
+    return plat, pref, env, child_env, eff_path
+
+
+def can_handoff_to_gpu_terminal(
+    *,
+    platform_name: str | None = None,
+    allow_non_tty: bool = False,
+    environ: Mapping[str, str] | None = None,
+    macos_app_roots: Sequence[Path] | None = None,
+    search_path: str | None = None,
+) -> bool:
+    """Return without side effects whether `maybe_handoff_to_gpu_terminal` has an eligible target."""
+    return (
+        _resolve_gpu_terminal_handoff_context(
+            platform_name=platform_name,
+            allow_non_tty=allow_non_tty,
+            environ=environ,
+            macos_app_roots=macos_app_roots,
+            search_path=search_path,
+        )
+        is not None
+    )
+
+
+def maybe_handoff_to_gpu_terminal(
+    session_name: str,
+    arguments: Sequence[str],
+    *,
+    platform_name: str | None = None,
+    allow_non_tty: bool = False,
+    environ: Mapping[str, str] | None = None,
+    macos_app_roots: Sequence[Path] | None = None,
+    search_path: str | None = None,
+) -> str | None:
+    """Open `forersi` in an installed Kitty-graphics GPU terminal across macOS, Linux, and Windows."""
+    resolved = _resolve_gpu_terminal_handoff_context(
+        platform_name=platform_name,
+        allow_non_tty=allow_non_tty,
+        environ=environ,
+        macos_app_roots=macos_app_roots,
+        search_path=search_path,
+    )
+    if resolved is None:
+        return None
+    plat, pref, env, child_env, eff_path = resolved
+    cwd = str(Path.cwd().resolve())
+
+    if plat == "darwin":
         return _handoff_macos(session_name, arguments, pref, cwd, env, child_env, macos_app_roots)
     if plat.startswith("linux"):
-        return (
-            _handoff_linux(session_name, arguments, pref, cwd, child_env, eff_path)
-            if (env.get("WAYLAND_DISPLAY", "").strip() or env.get("DISPLAY", "").strip())
-            else None
-        )
+        return _handoff_linux(session_name, arguments, pref, cwd, child_env, eff_path)
     if plat == "win32":
         return _handoff_windows(session_name, arguments, pref, cwd, child_env, eff_path)
     return None

@@ -11,9 +11,7 @@ use portable_pty::CommandBuilder;
 #[cfg(all(test, unix))]
 use portable_pty::{native_pty_system, PtySize};
 use ratatui::{layout::Rect, Frame};
-#[cfg(test)]
-use tokio::sync::watch;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use tracing::{error, info, warn};
 
 use crate::detect::{Agent, AgentState};
@@ -51,6 +49,40 @@ pub use self::{
     state::PaneState,
     terminal::{ScrollMetrics, TerminalCursorState},
 };
+
+pub(crate) const BRACKETED_PASTE_START: &str = "\x1b[200~";
+pub(crate) const BRACKETED_PASTE_END: &str = "\x1b[201~";
+
+/// Strip embedded bracketed-paste delimiter sequences until fixed point so untrusted
+/// text (including nested payloads like `\x1b[\x1b[201~201~`) cannot escape paste mode
+/// and inject raw terminal keystrokes.
+pub(crate) fn sanitize_bracketed_paste_text(text: &str) -> String {
+    if !text.contains(BRACKETED_PASTE_END) && !text.contains(BRACKETED_PASTE_START) {
+        return text.to_owned();
+    }
+    let mut sanitized = text.to_owned();
+    loop {
+        let next = sanitized
+            .replace(BRACKETED_PASTE_END, "")
+            .replace(BRACKETED_PASTE_START, "");
+        if next.len() == sanitized.len() {
+            return next;
+        }
+        sanitized = next;
+    }
+}
+
+/// Single source of truth for PTY paste encoding: normalizes platform line endings
+/// (CRLF on Windows) and sanitizes embedded delimiters when bracketed paste is active.
+pub(crate) fn encode_paste_payload(text: &str, bracketed: bool) -> String {
+    let prepared = crate::platform::prepare_paste_text_for_pty(text.to_owned());
+    if bracketed {
+        let sanitized = sanitize_bracketed_paste_text(&prepared);
+        format!("{BRACKETED_PASTE_START}{sanitized}{BRACKETED_PASTE_END}")
+    } else {
+        prepared
+    }
+}
 
 pub(crate) struct TerminalDirtyPatchSnapshot {
     pub patch: TerminalDirtyPatchOutcome,
@@ -1529,6 +1561,56 @@ pub struct PaneRuntime {
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
     detect_handle: Option<tokio::task::AbortHandle>,
+    key_sequences: KeySequenceQueue,
+}
+
+struct KeySequenceQueue {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    closed_tx: watch::Sender<bool>,
+}
+
+impl Default for KeySequenceQueue {
+    fn default() -> Self {
+        let (closed_tx, _closed_rx) = watch::channel(false);
+        Self {
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+            closed_tx,
+        }
+    }
+}
+
+impl KeySequenceQueue {
+    fn is_closed(&self) -> bool {
+        *self.closed_tx.borrow()
+    }
+
+    fn shutdown(&self) {
+        let _ = self.closed_tx.send(true);
+    }
+}
+
+#[derive(Clone)]
+enum KeySequenceSink {
+    Actor(PtyIoActorHandle),
+    #[cfg(test)]
+    TestChannel(mpsc::Sender<Bytes>),
+}
+
+impl KeySequenceSink {
+    fn send_step(&self, bytes: Bytes) -> std::io::Result<()> {
+        match self {
+            KeySequenceSink::Actor(actor) => {
+                if crate::pty::actor::is_preempt_control_bytes(&bytes) {
+                    actor.try_write_priority_user_input(bytes)
+                } else {
+                    actor.try_write_user_input(bytes)
+                }
+            }
+            #[cfg(test)]
+            KeySequenceSink::TestChannel(sender) => sender.try_send(bytes),
+        }
+        .map_err(|err| std::io::Error::other(err.to_string()))
+    }
 }
 
 enum PaneRuntimeIo {
@@ -1588,6 +1670,27 @@ impl PaneRuntimeIo {
             PaneRuntimeIo::Actor(actor) => actor.try_write_user_input(bytes),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { sender, .. } => sender.try_send(bytes),
+        }
+    }
+
+    fn try_send_priority_bytes(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        match self {
+            PaneRuntimeIo::Actor(actor) => actor.try_write_priority_user_input(bytes),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { sender, .. } => sender.try_send(bytes),
+        }
+    }
+
+    fn key_sequence_sink(&self) -> KeySequenceSink {
+        match self {
+            PaneRuntimeIo::Actor(actor) => KeySequenceSink::Actor(actor.clone()),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { sender, .. } => {
+                KeySequenceSink::TestChannel(sender.clone())
+            }
         }
     }
 
@@ -1769,7 +1872,19 @@ fn shutdown_pane_processes(
     pids.sort_unstable();
     pids.dedup();
 
-    for (signal, grace) in [
+    #[cfg(windows)]
+    let stages = [
+        (
+            crate::platform::Signal::Terminate,
+            std::time::Duration::from_millis(250),
+        ),
+        (
+            crate::platform::Signal::Kill,
+            std::time::Duration::from_millis(250),
+        ),
+    ];
+    #[cfg(not(windows))]
+    let stages = [
         (
             crate::platform::Signal::Hangup,
             std::time::Duration::from_millis(250),
@@ -1782,7 +1897,9 @@ fn shutdown_pane_processes(
             crate::platform::Signal::Kill,
             std::time::Duration::from_millis(250),
         ),
-    ] {
+    ];
+
+    for (signal, grace) in stages {
         let reaped = child_wait_completed.is_some_and(|flag| flag.load(Ordering::Acquire));
         let roots = pids.clone();
         for root_pid in roots {
@@ -2267,6 +2384,7 @@ impl PaneRuntime {
     }
 
     fn teardown_runtime(&mut self, background_reap: bool) {
+        self.key_sequences.shutdown();
         if let Some(handle) = self.detect_handle.take() {
             handle.abort();
         }
@@ -2282,6 +2400,12 @@ impl PaneRuntime {
             Vec::new()
         };
         self.io.shutdown();
+        #[cfg(windows)]
+        if terminate_processes {
+            // Drop Windows Job Object guard immediately (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)
+            // before waiting on descendant shutdown so ConPTY children exit without stalling.
+            let _ = self._job_guard.take();
+        }
         if terminate_processes && child_pid != 0 {
             if background_reap {
                 spawn_background_pane_reaper(
@@ -3132,6 +3256,7 @@ impl PaneRuntime {
             _job_guard: job_guard,
             compression,
             detect_handle,
+            key_sequences: KeySequenceQueue::default(),
         })
     }
 
@@ -3505,6 +3630,117 @@ impl PaneRuntime {
         self.io.try_send_bytes(bytes)
     }
 
+    pub fn try_send_priority_bytes(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.io.try_send_priority_bytes(bytes)
+    }
+
+    pub fn queue_key_sequence(
+        &self,
+        steps: Vec<(Bytes, std::time::Duration)>,
+        on_complete: Box<dyn FnOnce(std::io::Result<()>) + Send + 'static>,
+    ) {
+        let steps: Vec<(Bytes, std::time::Duration)> = steps
+            .into_iter()
+            .filter(|(bytes, _)| !bytes.is_empty())
+            .collect();
+        if steps.is_empty() {
+            on_complete(Ok(()));
+            return;
+        }
+        if self.key_sequences.is_closed() {
+            on_complete(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "pane closed",
+            )));
+            return;
+        }
+        if steps.len() == 1 && crate::pty::actor::is_preempt_control_bytes(&steps[0].0) {
+            let bytes = steps.into_iter().next().expect("checked non-empty").0;
+            let result = self
+                .try_send_priority_bytes(bytes)
+                .map_err(|err| std::io::Error::other(err.to_string()));
+            on_complete(result);
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            on_complete(self.send_key_sequence_sync(steps));
+            return;
+        };
+        let sink = self.io.key_sequence_sink();
+        let lock = Arc::clone(&self.key_sequences.lock);
+        let mut closed_rx = self.key_sequences.closed_tx.subscribe();
+        handle.spawn(async move {
+            let _guard = tokio::select! {
+                biased;
+                _ = closed_rx.wait_for(|&closed| closed) => {
+                    on_complete(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "pane closed during key sequence",
+                    )));
+                    return;
+                }
+                guard = lock.lock() => guard,
+            };
+            if *closed_rx.borrow() {
+                on_complete(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "pane closed during key sequence",
+                )));
+                return;
+            }
+            for (bytes, delay_after) in steps {
+                if *closed_rx.borrow() {
+                    on_complete(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "pane closed during key sequence",
+                    )));
+                    return;
+                }
+                if let Err(err) = sink.send_step(bytes) {
+                    on_complete(Err(err));
+                    return;
+                }
+                if !delay_after.is_zero() {
+                    tokio::select! {
+                        biased;
+                        _ = closed_rx.wait_for(|&closed| closed) => {
+                            on_complete(Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "pane closed during key sequence",
+                            )));
+                            return;
+                        }
+                        () = tokio::time::sleep(delay_after) => {}
+                    }
+                }
+            }
+            on_complete(Ok(()));
+        });
+    }
+
+    pub fn send_key_sequence_sync(
+        &self,
+        steps: Vec<(Bytes, std::time::Duration)>,
+    ) -> std::io::Result<()> {
+        let sink = self.io.key_sequence_sink();
+        for (bytes, delay_after) in steps.into_iter().filter(|(bytes, _)| !bytes.is_empty()) {
+            if self.key_sequences.is_closed() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "pane closed during key sequence",
+                ));
+            }
+            sink.send_step(bytes)?;
+            if !delay_after.is_zero() {
+                std::thread::sleep(delay_after);
+            }
+        }
+        Ok(())
+    }
+
     /// Preflight a complete API command without changing input queue semantics.
     pub(crate) fn validate_input_submission(&self, bytes: &[u8]) -> std::io::Result<()> {
         match &self.io {
@@ -3535,15 +3771,12 @@ impl PaneRuntime {
         self.try_send_bytes(self.paste_payload(text))
     }
 
+    pub fn encode_paste_payload(&self, text: &str) -> Bytes {
+        Bytes::from(encode_paste_payload(text, self.bracketed_paste_enabled()))
+    }
+
     fn paste_payload(&self, text: String) -> Bytes {
-        let text = crate::platform::prepare_paste_text_for_pty(text);
-        let bracketed = self.bracketed_paste_enabled();
-        let payload = if bracketed {
-            format!("\x1b[200~{text}\x1b[201~")
-        } else {
-            text
-        };
-        Bytes::from(payload)
+        self.encode_paste_payload(&text)
     }
 
     pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {
@@ -3919,6 +4152,7 @@ impl PaneRuntime {
                 _job_guard: None,
                 compression,
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
+                key_sequences: KeySequenceQueue::default(),
             },
             rx,
         )
@@ -5213,6 +5447,7 @@ mod tests {
             _job_guard: None,
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
+            key_sequences: KeySequenceQueue::default(),
         };
 
         assert!(runtime.try_send_focus_event(crate::ghostty::FocusEvent::Gained));
@@ -5255,6 +5490,7 @@ mod tests {
             _job_guard: None,
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
+            key_sequences: KeySequenceQueue::default(),
         };
 
         assert!(!runtime.try_send_focus_event(crate::ghostty::FocusEvent::Gained));
