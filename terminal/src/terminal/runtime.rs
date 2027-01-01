@@ -443,13 +443,6 @@ impl TerminalRuntime {
         self.0.try_send_bytes(bytes)
     }
 
-    pub fn try_send_priority_bytes(
-        &self,
-        bytes: Bytes,
-    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-        self.0.try_send_priority_bytes(bytes)
-    }
-
     pub fn queue_key_sequence(
         &self,
         steps: Vec<(Bytes, std::time::Duration)>,

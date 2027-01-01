@@ -17,6 +17,8 @@ const AGENT_SEND_KEYS_SIGNAL_DELAY: Duration = Duration::from_millis(80);
 const MAX_AGENT_SEND_KEYS_DELAY: Duration = Duration::from_secs(5);
 const MAX_AGENT_SEND_KEYS_TOTAL_DURATION: Duration = Duration::from_secs(30);
 
+type PreparedAgentKeySequence = (usize, crate::layout::PaneId, Vec<(Bytes, Duration)>);
+
 fn is_bare_escape_key(bytes: &[u8]) -> bool {
     matches!(bytes, b"\x1b" | b"\x1b[27u")
 }
@@ -515,7 +517,7 @@ impl App {
         &self,
         id: &str,
         params: &AgentSendKeysParams,
-    ) -> Result<(usize, crate::layout::PaneId, Vec<(Bytes, Duration)>), String> {
+    ) -> Result<PreparedAgentKeySequence, String> {
         let resolved = match self.resolve_agent_target(&params.target) {
             Ok(resolved) => resolved,
             Err(err) => {
