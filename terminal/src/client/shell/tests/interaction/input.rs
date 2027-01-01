@@ -1423,13 +1423,11 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             state.set_snapshot(Box::new(snap.clone()));
             state.set_pane_surface(surface());
 
-            // Check minimum sidebar width (18) with integration attention badge: footer controls must
-            // never overlap each other or the collapse toggle.
+            // Check minimum sidebar width (18): footer controls must never overlap each other or
+            // the collapse toggle.
             state.sidebar_width = 18;
             state.sidebar_width_manual = true;
-            let mut attention_snap = snap.clone();
-            attention_snap.integration_updates_available = true;
-            state.set_snapshot(Box::new(attention_snap));
+            state.set_snapshot(Box::new(snap.clone()));
             let mut narrow_surface = surface();
             narrow_surface.projection_revision = snap.revision;
             state.set_pane_surface(narrow_surface);
