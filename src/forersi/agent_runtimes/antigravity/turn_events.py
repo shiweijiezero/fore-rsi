@@ -15,6 +15,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 __all__ = [
     "ADDRESS_FILE_ENV",
+    "EPHEMERAL_ALLOWED_TOOLS_ENV",
     "EPHEMERAL_DENY_REASON_ENV",
     "EPHEMERAL_ID_FILE_ENV",
     "main",
@@ -22,6 +23,7 @@ __all__ = [
 ]
 
 ADDRESS_FILE_ENV = "FORERSI_MCP_ADDRESS_FILE"
+EPHEMERAL_ALLOWED_TOOLS_ENV = "FORERSI_AGY_EPHEMERAL_ALLOWED_TOOLS"
 EPHEMERAL_ID_FILE_ENV = "FORERSI_AGY_EPHEMERAL_ID_FILE"
 EPHEMERAL_DENY_REASON_ENV = "FORERSI_AGY_EPHEMERAL_DENY_REASON"
 
@@ -54,14 +56,29 @@ def main() -> None:
             os.environ.get(EPHEMERAL_DENY_REASON_ENV, "").strip()
             or "Tool is disabled in an isolated ephemeral subagent."
         )
-        reply = (
-            {
-                "decision": "deny",
-                "reason": deny_reason,
-            }
-            if event_name == "PreToolUse"
-            else {}
-        )
+        if event_name == "PreToolUse":
+            if EPHEMERAL_ALLOWED_TOOLS_ENV in os.environ:
+                allowed = {
+                    name.strip()
+                    for name in os.environ[EPHEMERAL_ALLOWED_TOOLS_ENV].split(",")
+                    if name.strip()
+                }
+                tool_call = payload.get("toolCall")
+                tool_name = (
+                    str(tool_call.get("name") or "").strip() if isinstance(tool_call, dict) else ""
+                )
+                reply: dict[str, object] = (
+                    {"decision": "allow"}
+                    if tool_name and tool_name in allowed
+                    else {"decision": "deny", "reason": deny_reason}
+                )
+            else:
+                reply = {
+                    "decision": "deny",
+                    "reason": deny_reason,
+                }
+        else:
+            reply = {}
         sys.stdout.write(json.dumps(reply) + "\n")
         return
 

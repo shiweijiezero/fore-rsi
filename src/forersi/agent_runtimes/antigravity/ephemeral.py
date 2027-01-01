@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
@@ -57,9 +58,14 @@ from .auth_gate import (
 )
 from .customizations import materialize_agy_ephemeral_workspace
 from .native_status import stage_agy_script, stage_windows_runner
-from .turn_events import EPHEMERAL_DENY_REASON_ENV, EPHEMERAL_ID_FILE_ENV
+from .turn_events import (
+    EPHEMERAL_ALLOWED_TOOLS_ENV,
+    EPHEMERAL_DENY_REASON_ENV,
+    EPHEMERAL_ID_FILE_ENV,
+)
 
 __all__ = [
+    "READ_ONLY_ALLOWED_TOOLS",
     "delete_agy_conversations",
     "format_agy_stream_user_input",
     "run_agy_ephemeral_subagent",
@@ -74,23 +80,24 @@ def format_agy_stream_user_input(prompt: str) -> str:
     )
 
 
-READ_ONLY_DENIED_TOOLS: tuple[str, ...] = (
-    "run_command",
-    "manage_task",
-    "write_file",
-    "edit_file",
-    "multi_edit",
-    "create_file",
-    "delete_file",
-    "move_file",
-    "notebook_edit",
-    "call_mcp_tool",
-    "search_web",
-    "list_resources",
-    "read_resource",
-    "bash",
-    "sh",
-    "exec",
+READ_ONLY_ALLOWED_TOOLS: frozenset[str] = frozenset(
+    {
+        "read_file",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
+        "list_dir",
+        "list_directory",
+        "find_by_name",
+        "grep_search",
+        "search_files",
+        "glob",
+        "grep",
+        "ls",
+        "find",
+        "read",
+        "ripgrep",
+    }
 )
 
 
@@ -159,12 +166,7 @@ async def run_agy_ephemeral_subagent(
             for item in skill_directories
             if (Path(item).expanduser() / "SKILL.md").is_file()
         )
-        if read_only and not raw_extra_dirs and not valid_skill_dirs:
-            tool_matcher = ".*"
-        elif read_only:
-            tool_matcher = "|".join((*denied_tools, *READ_ONLY_DENIED_TOOLS))
-        else:
-            tool_matcher = "|".join(denied_tools)
+        tool_matcher = ".*" if read_only else "|".join(denied_tools)
 
         from forersi.agent_runtimes.account_profiles import is_agy_adc_auth_enabled
 
@@ -221,14 +223,23 @@ async def run_agy_ephemeral_subagent(
             env["FORERSI_AGY_PYTHON"] = sys.executable
             env["FORERSI_AGY_TURN_HOOK"] = str(staged_hook)
             env[EPHEMERAL_ID_FILE_ENV] = str(cid_file)
-            if read_only and not resolved_extra_dirs:
+            has_readable_targets = bool(
+                resolved_extra_dirs
+                or valid_skill_dirs
+                or (cwd.exists() and not is_isolated_session_cwd(cwd))
+            )
+            if read_only:
+                env[EPHEMERAL_ALLOWED_TOOLS_ENV] = (
+                    ",".join(sorted(READ_ONLY_ALLOWED_TOOLS)) if has_readable_targets else ""
+                )
+            if read_only and not has_readable_targets:
                 env[EPHEMERAL_DENY_REASON_ENV] = (
                     "Read-only single-turn mode: all sections, schemas, and files are already "
                     "provided inline in the prompt; respond directly without calling tools."
                 )
             elif read_only:
                 env[EPHEMERAL_DENY_REASON_ENV] = (
-                    "Read-only ephemeral mode: shell commands and file modifications are disabled."
+                    "Read-only ephemeral mode: only read-only file inspection tools are permitted."
                 )
             if os.name == "nt":
                 runner_dir = str(stage_windows_runner(staged_hook.parent).parent)
@@ -240,7 +251,7 @@ async def run_agy_ephemeral_subagent(
             use_ephemeral_ws_cwd = read_only or is_isolated_session_cwd(cwd)
             add_dir_candidates = (
                 (ephemeral_ws.resolve(), cwd.resolve(), *resolved_extra_dirs)
-                if (use_ephemeral_ws_cwd and not read_only and cwd.exists())
+                if (use_ephemeral_ws_cwd and cwd.exists())
                 else (ephemeral_ws.resolve(), *resolved_extra_dirs)
             )
             add_dir_args: list[str] = []
@@ -263,12 +274,37 @@ async def run_agy_ephemeral_subagent(
             ]
             effective_cwd = ephemeral_ws.resolve() if use_ephemeral_ws_cwd else cwd
 
+            auth_started_at = time.monotonic()
+            effective_auth_wait = (
+                min(AGY_AUTH_WAIT_TIMEOUT_SECONDS, max(5.0, float(timeout_seconds)))
+                if timeout_seconds is not None
+                else AGY_AUTH_WAIT_TIMEOUT_SECONDS
+            )
+            try:
+                await ensure_agy_headless_auth(
+                    executable,
+                    env,
+                    wait_timeout_seconds=effective_auth_wait,
+                )
+            except (RuntimeError, AccountLockTimeoutError) as error:
+                raise ToolError(f"Ephemeral `agy -p` failed: {error}") from error
+
+            remaining_timeout: float | None = None
+            if timeout_seconds is not None:
+                remaining_timeout = float(timeout_seconds) - (time.monotonic() - auth_started_at)
+                if remaining_timeout <= 0.0:
+                    return EphemeralSubagentResult(
+                        harness="agy",
+                        model=model,
+                        output="",
+                        timed_out=True,
+                    )
             stdout, stderr, code, timed_out = await run_headless_cli(
                 cmd,
                 cwd=effective_cwd,
                 stdin_text=format_agy_stream_user_input(prompt),
                 env=env,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=remaining_timeout,
             )
             session_ids.update(read_hook_conversation_id(cid_file))
             parsed, json_cid, error_detail = parse_agy_ephemeral_output(
@@ -296,7 +332,7 @@ async def run_agy_ephemeral_subagent(
             f"Ephemeral `agy -p` returned an error: {error_detail}",
             partial_result=parsed,
         )
-    if code != 0 and not parsed.output:
+    if code != 0:
         detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
         if is_agy_session_auth_error(detail):
             invalidate_agy_headless_auth(executable, environment=env)

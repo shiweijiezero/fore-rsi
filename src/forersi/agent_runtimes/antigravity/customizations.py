@@ -641,7 +641,7 @@ def materialize_agy_member_workspace(
     hook_command = agy_python_command("FORERSI_AGY_TURN_HOOK")
     matcher = (
         "ask_question|ask_permission|ask_custom_permission|ask_user|ask_user_question|"
-        "invoke_subagent|browser_subagent|"
+        "invoke_subagent|browser_subagent|define_subagent|swarm|"
         f"mcp_{server_name}_.*|mcp__{server_name}__.*"
     )
     hooks_config = {

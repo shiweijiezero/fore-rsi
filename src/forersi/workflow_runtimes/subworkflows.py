@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import sqlite3
 from collections.abc import Callable, Coroutine, Mapping
@@ -36,7 +37,6 @@ from forersi.agent_runtimes.ephemeral import (
     EphemeralSubagentError,
     EphemeralSubagentResult,
 )
-from forersi.agent_runtimes.tools.tool_output_folding import fold_oversized_text
 from forersi.agent_runtimes.usage.pricing import (
     estimate_call_cost,
     load_pricing_overrides,
@@ -1171,22 +1171,49 @@ async def delegate_subagent(
     model: str | None = None,
     effort: ReasoningEffort | None = None,
     working_directory: str | None = None,
+    read_only: bool = True,
     timeout_seconds: int = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    max_cost_usd: float | None = None,
     *,
     caller: BaseAgent,
 ) -> dict[str, object]:
     """Run an isolated one-shot ephemeral subagent on `agy`, `codex`, `claude`, or `pi`.
 
     Defaults `harness` (and omitted `model`/`effort` on the same backend) to the calling agent's
-    configured runtime. Prefer your CLI's built-in subagent tool when available; use
-    `delegate_subagent` when your CLI has no native subagent tool (such as `pi`), when a subtask
-    needs another CLI backend, or when overriding `model` and `effort`. Counts toward
-    `max_subagents`, kills hung runs after `timeout_seconds`, and attributes token/cost usage.
+    configured runtime and defaults `read_only=True` (enforced unconditionally for read-only roles
+    such as `Checker` and `Watchdog`). Prefer your CLI's native subagent tool for same-family
+    work; use `delegate_subagent` when invoking another model family or overriding backend/model.
+    Counts toward `max_subagents`, enforces accessible directory boundaries and session stop/quota
+    gates, cancels cleanly if the parent turn is preempted/reset/closed, and attributes token/cost
+    usage to the entry-snapshotted exploration nodes.
     """
     from mcp.server.mcpserver.exceptions import ToolError
 
+    from forersi.utils.process import shield_async_cleanup
+
     if timeout_seconds < 1:
         raise ToolError("timeout_seconds must be at least 1 second.")
+    if max_cost_usd is not None and (
+        isinstance(max_cost_usd, bool) or not math.isfinite(max_cost_usd) or max_cost_usd <= 0.0
+    ):
+        raise ToolError("max_cost_usd must be a positive finite USD amount.")
+    if caller.base_workflow.shutting_down or caller.agent_runtime.closed:
+        raise ToolError(
+            f"Cannot invoke delegate_subagent for {caller.get_full_name()}: "
+            "workflow or agent runtime is shutting down."
+        )
+    task_store = caller.base_workflow._task_store()
+    if task_store is not None and task_store.should_stop:
+        raise ToolError(
+            "Cannot invoke delegate_subagent because this session has reached its stop or budget limit."
+        )
+    attached_parent = caller.base_workflow._attached_parent()
+    parent_task_store = attached_parent._task_store() if attached_parent is not None else None
+    if parent_task_store is not None and parent_task_store.should_stop:
+        raise ToolError(
+            "Cannot invoke delegate_subagent because the parent session has reached its stop or budget limit."
+        )
+
     caller_cfg = caller.agent_runtime.agent_config
     requested_harness = harness if harness is not None else caller_cfg.harness
     try:
@@ -1199,25 +1226,55 @@ async def delegate_subagent(
             f"Harness {requested_harness!r} does not expose a headless ephemeral subagent mode; "
             "pass `harness='agy'`, `'codex'`, `'claude'`, or `'pi'`."
         )
+    if max_cost_usd is not None and not runtime_class.supports_ephemeral_budget:
+        raise ToolError(
+            f"Harness {canonical!r} does not support mid-run `max_cost_usd` enforcement."
+        )
 
+    clean_model = model.strip() if model and model.strip() else None
+    effective_effort = effort
+    if harness is None:
+        if clean_model is None and caller_cfg.model and caller_cfg.model.strip():
+            clean_model = caller_cfg.model.strip()
+        if effective_effort is None:
+            effective_effort = caller_cfg.effort
+
+    if canonical in caller.agent_scheduler.exhausted_harnesses:
+        reason = caller.agent_scheduler.exhausted_harnesses[canonical]
+        raise ToolError(
+            f"Target subagent harness {canonical!r} is currently quota-exhausted: {reason}"
+        )
+    if caller.agent_scheduler.is_pair_exhausted(canonical, clean_model):
+        reason = (
+            caller.agent_scheduler.exhausted_reasons.get((canonical, clean_model))
+            or caller.agent_scheduler.exhausted_harnesses.get(canonical)
+            or "quota exhausted"
+        )
+        raise ToolError(
+            f"Target subagent ({canonical}, {clean_model or 'default'}) is currently quota-exhausted: {reason}"
+        )
+
+    allowed_roots = tuple(
+        dict.fromkeys(
+            (
+                *caller.agent_runtime.accessible_directories(),
+                caller.agent_runtime.agent_working_directory.resolve(),
+                caller.base_workflow.agent_working_directory.resolve(),
+            )
+        )
+    )
     cwd = (
         Path(working_directory).expanduser().resolve()
         if working_directory
-        else caller.base_workflow.agent_working_directory.expanduser().resolve()
+        else caller.base_workflow.agent_working_directory.resolve()
     )
     if not cwd.is_dir():
         raise ToolError(f"working_directory does not exist or is not a directory: {cwd}")
-    accessible_dirs = caller.agent_runtime.accessible_directories()
+    if not any(cwd.is_relative_to(root) for root in allowed_roots):
+        raise ToolError(f"working_directory {cwd} is outside this agent's accessible directories.")
+
+    effective_read_only = True if caller.enforces_read_only_subagents() else bool(read_only)
     session_root = caller.base_workflow.session_directory.resolve()
-    if working_directory:
-        allowed_roots = (
-            *accessible_dirs,
-            caller.base_workflow.agent_working_directory.expanduser().resolve(),
-        )
-        if not any(cwd.is_relative_to(root) for root in allowed_roots):
-            raise ToolError(
-                f"working_directory {cwd} is outside this role's accessible directories."
-            )
     from forersi.workflow_runtimes.evaluation.report import (
         _is_private_eval_path,
         private_eval_directory_for_session,
@@ -1238,14 +1295,9 @@ async def delegate_subagent(
         if (working_directory and cwd.is_relative_to(session_root))
         else caller.base_workflow.context_scope_root
     )
+    # Snapshot node attribution at entry so parent transitions never misattribute child spend.
+    bound_node_ids = tuple(caller.active_usage_node_ids() or caller.temporary_bound_node_ids)
 
-    clean_model = model.strip() if model and model.strip() else None
-    effective_effort = effort
-    if harness is None:
-        if clean_model is None and caller_cfg.model and caller_cfg.model.strip():
-            clean_model = caller_cfg.model.strip()
-        if effective_effort is None:
-            effective_effort = caller_cfg.effort
     short_harness = runtime_class.harness_name
 
     # Enforce session, coupled outer+inner, and per-harness budgets anchored on the root workflow
@@ -1348,7 +1400,7 @@ async def delegate_subagent(
 
     if not await runtime_class.ensure_ephemeral_standby(
         model=clean_model,
-        session_dir=caller.base_workflow.session_directory,
+        session_dir=session_root,
     ):
         if any(
             member.agent_runtime.harness_name == short_harness
@@ -1362,57 +1414,95 @@ async def delegate_subagent(
         )
     executable = await runtime_class.ensure_installed()
 
+    effective_max_cost_usd = (
+        min(max_cost_usd, ephemeral_max_cost_usd)
+        if (max_cost_usd is not None and ephemeral_max_cost_usd is not None)
+        else (max_cost_usd if max_cost_usd is not None else ephemeral_max_cost_usd)
+    )
+    started_at = monotonic()
+    cancelled_partial: list[EphemeralSubagentResult] = []
+
+    async def _run_tracked() -> EphemeralSubagentResult:
+        async with caller.acquire_subagent_slot(wait_timeout=float(timeout_seconds)):
+            remaining_timeout = float(timeout_seconds) - (monotonic() - started_at)
+            if remaining_timeout <= 0.0:
+                raise ToolError(
+                    f"Ephemeral `{short_harness}` subagent timed out after {timeout_seconds}s "
+                    "while waiting for a subagent slot."
+                )
+            return await runtime_class.run_ephemeral_subagent_with_failover(
+                executable,
+                prompt=prompt,
+                cwd=cwd,
+                model=clean_model,
+                effort=effective_effort,
+                timeout_seconds=remaining_timeout,
+                extra_directories=caller.agent_runtime.accessible_directories(),
+                skill_directories=caller.mounted_skill_directories(),
+                read_only=effective_read_only,
+                max_cost_usd=effective_max_cost_usd,
+                auto_compact_tokens=caller.agent_runtime.agent_config.auto_compact_tokens,
+                context_scope_root=scope_root,
+                session_dir=session_root,
+                on_partial_usage=cancelled_partial.append,
+            )
+
+    subagent_task: asyncio.Task[EphemeralSubagentResult] = asyncio.create_task(_run_tracked())
+    caller.active_ephemeral_tasks.add(subagent_task)
+    subagent_task.add_done_callback(caller.active_ephemeral_tasks.discard)
     try:
-        async with caller.acquire_subagent_slot():
-            subagent_task = asyncio.create_task(
-                runtime_class.run_ephemeral_subagent_with_failover(
-                    executable,
-                    prompt=prompt,
-                    cwd=cwd,
-                    model=clean_model,
-                    effort=effective_effort,
-                    timeout_seconds=float(timeout_seconds),
-                    extra_directories=accessible_dirs,
-                    skill_directories=caller.mounted_skill_directories(),
-                    max_cost_usd=ephemeral_max_cost_usd,
-                    auto_compact_tokens=caller.agent_runtime.agent_config.auto_compact_tokens,
-                    context_scope_root=scope_root,
-                    read_only=not caller.writable,
-                    session_dir=session_root,
+        result = await subagent_task
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        outer_cancelled = current is not None and current.cancelling() > 0
+        if not subagent_task.done():
+            subagent_task.cancel()
+        await asyncio.gather(subagent_task, return_exceptions=True)
+        if cancelled_partial:
+            await shield_async_cleanup(
+                asyncio.to_thread(
+                    record_ephemeral_subagent_usage,
+                    caller,
+                    cancelled_partial[-1],
+                    node_ids=bound_node_ids,
                 )
             )
-            caller.register_subagent_task(subagent_task)
-            try:
-                result = await subagent_task
-            except asyncio.CancelledError as cancelled_error:
-                if not subagent_task.done():
-                    subagent_task.cancel()
-                await asyncio.gather(subagent_task, return_exceptions=True)
-                current = asyncio.current_task()
-                if current is not None and current.cancelling() > 0:
-                    raise
-                raise ToolError(
-                    "Ephemeral subagent was cancelled because the parent agent turn was preempted or aborted."
-                ) from cancelled_error
+        if outer_cancelled:
+            raise
+        raise ToolError(
+            "Subagent was cancelled because the parent turn was preempted, reset, or closed."
+        ) from None
     except ToolError as error:
         if isinstance(error, EphemeralSubagentError) and error.partial_result is not None:
-            record_ephemeral_subagent_usage(caller, error.partial_result)
+            await asyncio.to_thread(
+                record_ephemeral_subagent_usage,
+                caller,
+                error.partial_result,
+                node_ids=bound_node_ids,
+            )
         _, is_auth_fault = classify_profile_quota_or_auth_fault(str(error))
         if is_auth_fault:
             caller.base_workflow.set_harness_auth_required(short_harness, True)
         raise
+
     if not result.timed_out:
         caller.base_workflow.set_harness_auth_required(short_harness, False)
 
-    transcript_path = write_ephemeral_audit_log(
+    transcript_path = await asyncio.to_thread(
+        write_ephemeral_audit_log,
         caller,
         prompt=prompt,
         cwd=cwd,
         result=result,
         timeout_seconds=timeout_seconds if result.timed_out else None,
     )
-    call_usage = record_ephemeral_subagent_usage(caller, result)
-    if result.budget_exceeded:
+    call_usage = await asyncio.to_thread(
+        record_ephemeral_subagent_usage,
+        caller,
+        result,
+        node_ids=bound_node_ids,
+    )
+    if result.budget_exceeded and max_cost_usd is None:
         raise ToolError(
             f"Ephemeral `{result.harness}` subagent stopped because the session cost budget was "
             f"reached; partial transcript saved to {transcript_path}."
@@ -1422,28 +1512,28 @@ async def delegate_subagent(
             f"Ephemeral `{result.harness}` subagent timed out after {timeout_seconds}s; "
             f"partial transcript saved to {transcript_path}."
         )
-    folded_output, spill_path = fold_oversized_text(
-        result.output,
-        log_directory=caller.agent_runtime.tool_output_spill_directory(),
-        tool_name=f"delegate_subagent-{result.harness}",
-    )
+    # Single-owner MCP output folding happens in `BaseAgent.observe_tool_submission`;
+    # do not pre-fold here so oversized text is never spilled twice into `tool_outputs/`.
     payload: dict[str, object] = {
         "harness": result.harness,
         "model": result.model,
-        "output": folded_output,
+        "read_only": effective_read_only,
+        "output": result.output,
         "total_tokens": call_usage.total_tokens,
         "transcript_path": str(transcript_path),
     }
-    if spill_path is not None:
-        payload["full_output_path"] = str(spill_path)
+    if result.budget_exceeded:
+        payload["budget_exceeded"] = True
     return payload
 
 
 def record_ephemeral_subagent_usage(
     caller: BaseAgent,
     result: EphemeralSubagentResult,
+    *,
+    node_ids: tuple[str, ...] | None = None,
 ) -> TokenUsage:
-    """Fold `result` into `<session>/runtime/usage.json` and `caller`'s active `usage_ledger` nodes."""
+    """Fold `result` into `<session>/runtime/usage.json` and `caller`'s snapshotted `usage_ledger` nodes."""
     input_tokens = max(0, result.input_tokens)
     cache_read_tokens = max(0, result.cache_read_tokens)
     cache_write_tokens = max(0, result.cache_write_tokens)
@@ -1486,12 +1576,13 @@ def record_ephemeral_subagent_usage(
         priced_tokens=total_tokens if is_priced else 0,
         unpriced_tokens=0 if is_priced else total_tokens,
     )
+    effective_node_ids = node_ids if node_ids is not None else tuple(caller.active_usage_node_ids())
     caller.base_workflow.record_ephemeral_member_usage(
         caller,
         harness=result.harness,
         model_label=model_label,
         call_usage=call_usage,
-        node_ids=tuple(caller.active_usage_node_ids()),
+        node_ids=effective_node_ids,
     )
     return call_usage
 
@@ -1510,11 +1601,12 @@ def write_ephemeral_audit_log(
     log_dir = caller.base_workflow.runtime_directory / EPHEMERAL_DIR_NAME
     log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = log_dir / f"{stamp}-{seq:04d}-{caller.agent_name}-{result.harness}.md"
-    status_line = (
-        f"- Status: `[TIMED OUT after {timeout_seconds}s]`\n"
-        if timeout_seconds is not None
-        else "- Status: `completed`\n"
-    )
+    if timeout_seconds is not None:
+        status_line = f"- Status: `[TIMED OUT after {timeout_seconds}s]`\n"
+    elif result.budget_exceeded:
+        status_line = "- Status: `[BUDGET EXCEEDED]`\n"
+    else:
+        status_line = "- Status: `completed`\n"
     body = (
         f"# Ephemeral Subagent ({result.harness})\n\n"
         f"- Caller: `{caller.get_full_name()}` ({caller.role_name})\n"

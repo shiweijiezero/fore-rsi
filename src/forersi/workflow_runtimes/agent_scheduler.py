@@ -99,7 +99,10 @@ class AgentAllocation(BaseModel):
     quota: NonNegativeInt | Literal["unlimited"]
     max_subagents: NonNegativeInt | None = Field(
         default=None,
-        description="Max concurrent subagents per seat (default 5; 0 disables).",
+        description=(
+            "Optional maximum number of concurrent subagents each member of this allocation may run "
+            "(defaults to 10 when omitted or null; 0 disables subagents)."
+        ),
     )
     specialty: str = Field(
         default="",
@@ -246,6 +249,45 @@ class AgentScheduler:
     def role_quotas_snapshot(self, role: type[BaseAgent]) -> dict[ModelSettings, Quota]:
         """Return a shallow `{ModelSettings: Quota}` snapshot for `role`."""
         return {settings: spec.quota for settings, spec in tuple(self._slots.get(role, {}).items())}
+
+    def configured_model_families(self) -> frozenset[str]:
+        """Return the set of distinct model families configured across active slots and companions."""
+        families: set[str] = set()
+        has_concrete_pi_family = False
+
+        def _record(harness: str, model: str | None) -> None:
+            nonlocal has_concrete_pi_family
+            fam = infer_model_family(harness, model)
+            if canonical_harness_name(harness) == "pi" and fam != "pi":
+                has_concrete_pi_family = True
+            families.add(fam)
+
+        for role_slots in tuple(self._slots.values()):
+            for (harness, model, _), spec in tuple(role_slots.items()):
+                if spec.quota == 0:
+                    continue
+                _record(harness, model)
+        for allocs in tuple(self.companion_allocations.values()):
+            for alloc in allocs:
+                if alloc.quota == 0:
+                    continue
+                harness = (
+                    canonical_harness_name(alloc.harness)
+                    if alloc.harness is not None
+                    else self.default_harness
+                )
+                _record(harness, alloc.model)
+        for member in (*tuple(self.active_agents), *tuple(self.dormant_agents)):
+            cfg = member.agent_runtime.agent_config
+            active_model = member.agent_runtime.active_model_identifier()
+            _record(cfg.harness, active_model)
+        if has_concrete_pi_family:
+            families.discard("pi")
+        return frozenset(families)
+
+    def has_multiple_model_families(self) -> bool:
+        """Return `True` when this session configures 2+ distinct model families."""
+        return len(self.configured_model_families()) >= 2
 
     async def create_agent[AgentT: BaseAgent](
         self,
@@ -1150,6 +1192,7 @@ class AgentScheduler:
                         if cap_changed:
                             async with member.subagent_condition:
                                 member.subagent_condition.notify_all()
+                member.sync_delegate_subagent_tool()
             if (
                 self._slots != prior_slots
                 or companions_changed

@@ -109,6 +109,7 @@ namespaces = false
     "context_window.ts",
     "herdr-agent-state.ts",
     "login.ts",
+    "subagent_ext.ts",
     "tool_mcp.ts",
 ]
 "forersi.agent_runtimes.claude_code" = [

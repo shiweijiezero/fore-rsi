@@ -17,7 +17,6 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, ClassVar
 from uuid import UUID, uuid4
 
-from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 
@@ -71,6 +70,7 @@ from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
     EphemeralSubagentResult,
+    iter_jsonl_dicts,
     run_headless_cli,
     spawn_headless_tree,
     stop_headless_runner,
@@ -1609,6 +1609,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     def launch_environment(self) -> dict[str, str | None]:
         """Return pane environment variables configuring MCP routing, timeout, and key isolation."""
+        effective_max_subagents = (
+            self.agent_config.max_subagents
+            if self.agent_config.max_subagents is not None
+            else AgentConfig.DEFAULT_MAX_SUBAGENTS
+        )
         environment: dict[str, str | None] = {
             **harness_launch_environment_overrides(
                 "claude",
@@ -1619,9 +1624,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "FORERSI_PYTHON": sys.executable,
             "MCP_TOOL_TIMEOUT": str(LOOPBACK_MCP_TIMEOUT_SECONDS * 1000),
             **(
-                {"CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": str(self.agent_config.max_subagents)}
-                if self.agent_config.max_subagents is not None
-                and self.agent_config.max_subagents > 0
+                {"CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": str(effective_max_subagents)}
+                if effective_max_subagents > 0
                 else {}
             ),
         }
@@ -2210,7 +2214,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         profile_id: str | None = None,
         session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
-        """Execute `claude -p --output-format json --no-session-persistence`."""
+        """Execute `claude -p --output-format stream-json --verbose --no-session-persistence`."""
         resolved_cwd = cwd.resolve()
         scope_root = (context_scope_root or resolved_cwd).expanduser().resolve()
         key_entry, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
@@ -2292,7 +2296,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 str(executable),
                 "-p",
                 "--output-format",
-                "json",
+                "stream-json",
+                "--verbose",
                 "--no-session-persistence",
                 *(("--bare",) if use_bare else ()),
                 *(("--max-budget-usd", f"{max_cost_usd:.6f}") if max_cost_usd is not None else ()),
@@ -2322,27 +2327,15 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 timeout_seconds=timeout_seconds,
             )
         effective_fallback = selected_model or model
-        if timed_out:
-            try:
-                parsed = parse_claude_ephemeral_json(stdout, fallback_model=effective_fallback)
-            except EphemeralSubagentError as error:
-                parsed = error.partial_result or EphemeralSubagentResult(
-                    harness="claude",
-                    model=effective_fallback,
-                    output=(stdout or stderr).strip(),
-                )
-            except ToolError:
-                parsed = EphemeralSubagentResult(
-                    harness="claude",
-                    model=effective_fallback,
-                    output=(stdout or stderr).strip(),
-                )
-            return replace(parsed, timed_out=True)
         parsed = parse_claude_ephemeral_json(stdout, fallback_model=effective_fallback)
         if parsed.budget_exceeded:
             return parsed
-        if code != 0 and not parsed.output:
-            detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
+        if timed_out:
+            return replace(parsed, timed_out=True)
+        if parsed.error_message or code != 0:
+            detail = (
+                parsed.error_message or (stderr or stdout).strip()[-1200:] or f"exit status {code}"
+            )
             raise EphemeralSubagentError(
                 f"Ephemeral `claude -p` failed: {detail}",
                 partial_result=parsed,
@@ -2355,60 +2348,142 @@ def parse_claude_ephemeral_json(
     *,
     fallback_model: str | None = None,
 ) -> EphemeralSubagentResult:
-    """Extract final result text, model, tokens, and USD cost from `claude -p --output-format json`."""
-    import math
-
-    from forersi.agent_runtimes.claude_code.usage import extract_claude_cache_write_tokens
-    from forersi.agent_runtimes.usage.pricing import estimate_call_cost
-
+    """Extract text, model, deduplicated per-`message.id` tokens, cost, and error from Claude JSON/stream-json."""
     raw_text = stdout.strip()
-    parsed: dict[str, object] | None = None
-    for candidate in (raw_text, *(reversed(raw_text.splitlines()))):
-        stripped = candidate.strip()
-        if not stripped.startswith("{"):
-            continue
-        try:
-            loaded = json.loads(stripped)
-        except ValueError:
-            continue
-        if isinstance(loaded, dict):
-            parsed = loaded
-            break
-    if parsed is None:
+    events = list(iter_jsonl_dicts(raw_text))
+    if not events and raw_text.startswith("{"):
+        with suppress(ValueError):
+            loaded = json.loads(raw_text)
+            if isinstance(loaded, dict):
+                events = [loaded]
+    if not events:
         return EphemeralSubagentResult(harness="claude", model=fallback_model, output=raw_text)
 
     detected_model = fallback_model
-    model_usage = parsed.get("modelUsage") if isinstance(parsed.get("modelUsage"), dict) else None
-    if model_usage:
-        first_model = next(iter(model_usage))
-        if isinstance(first_model, str) and first_model:
-            detected_model = first_model
-    elif isinstance(parsed.get("model"), str) and parsed["model"]:
-        detected_model = str(parsed["model"])
+    # Deduplicate streaming assistant updates by `message.id` so timeout/crash keeps exact billing.
+    usage_by_msg_id: dict[str, tuple[int, int, int, int, int]] = {}
+    assistant_texts: list[str] = []
+    result_event: dict[str, object] | None = None
+    last_error: str | None = None
 
-    usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
-    assert isinstance(usage, dict)
-    raw_cost = (
-        float_field(parsed, "total_cost_usd")
-        if isinstance(parsed.get("total_cost_usd"), (int, float))
-        else None
+    for idx, event in enumerate(events):
+        event_type = event.get("type")
+        if event_type == "system" and isinstance(raw_model := event.get("model"), str):
+            if raw_model.strip():
+                detected_model = raw_model.strip()
+        elif event_type == "assistant" and isinstance(msg := event.get("message"), dict):
+            if isinstance(msg_model := msg.get("model"), str) and msg_model.strip():
+                detected_model = msg_model.strip()
+            msg_id = str(msg.get("id") or event.get("uuid") or f"assistant-{idx}")
+            if isinstance(msg_usage := msg.get("usage"), dict):
+                msg_cw, msg_cw_1h = extract_claude_cache_write_tokens(msg_usage)
+                usage_by_msg_id[msg_id] = (
+                    max(0, int_field(msg_usage, "input_tokens")),
+                    max(0, int_field(msg_usage, "cache_read_input_tokens")),
+                    msg_cw,
+                    msg_cw_1h,
+                    max(0, int_field(msg_usage, "output_tokens")),
+                )
+            content = msg.get("content")
+            if isinstance(content, list):
+                chunks = [
+                    str(part.get("text") or "").strip()
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                ]
+                joined = "\n".join(c for c in chunks if c)
+                if joined:
+                    assistant_texts.append(joined)
+        elif event_type == "error":
+            err_obj = event.get("error")
+            if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+                last_error = str(err_obj["message"]).strip()
+            else:
+                last_error = str(event.get("message") or err_obj or "Claude stream error").strip()
+        elif event_type == "result" or ("result" in event and "is_error" in event):
+            result_event = event
+
+    stream_in = sum(row[0] for row in usage_by_msg_id.values())
+    stream_cr = sum(row[1] for row in usage_by_msg_id.values())
+    stream_cw = sum(row[2] for row in usage_by_msg_id.values())
+    stream_cw_1h = sum(row[3] for row in usage_by_msg_id.values())
+    stream_out = sum(row[4] for row in usage_by_msg_id.values())
+
+    provider_cost: float | None = None
+    result_text = assistant_texts[-1] if assistant_texts else ""
+    final_in, final_cr, final_cw, final_cw_1h, final_out = (
+        stream_in,
+        stream_cr,
+        stream_cw,
+        stream_cw_1h,
+        stream_out,
     )
-    provider_cost = raw_cost if raw_cost and raw_cost > 0.0 else None
-    input_tokens = max(0, int_field(usage, "input_tokens"))
-    cache_read_tokens = max(0, int_field(usage, "cache_read_input_tokens"))
-    cache_write_tokens, cache_write_1h_tokens = extract_claude_cache_write_tokens(usage)
-    output_tokens = max(0, int_field(usage, "output_tokens"))
-    num_turns = max(1, int_field(parsed, "num_turns", 1))
-    total_input = input_tokens + cache_read_tokens + cache_write_tokens
+    model_usage: dict[str, object] | None = None
+    num_turns = max(1, len(usage_by_msg_id))
+    budget_exceeded = False
+
+    if result_event is not None:
+        if isinstance(raw_mu := result_event.get("modelUsage"), dict) and raw_mu:
+            model_usage = raw_mu
+            first_model = next(iter(model_usage))
+            if isinstance(first_model, str) and first_model:
+                detected_model = first_model
+        elif isinstance(result_event.get("model"), str) and result_event["model"]:
+            detected_model = str(result_event["model"])
+
+        if isinstance(res_usage := result_event.get("usage"), dict):
+            res_in = max(0, int_field(res_usage, "input_tokens"))
+            res_cr = max(0, int_field(res_usage, "cache_read_input_tokens"))
+            res_cw, res_cw_1h = extract_claude_cache_write_tokens(res_usage)
+            res_out = max(0, int_field(res_usage, "output_tokens"))
+            if (res_in + res_cr + res_cw + res_out) >= (
+                stream_in + stream_cr + stream_cw + stream_out
+            ):
+                final_in, final_cr, final_cw, final_cw_1h, final_out = (
+                    res_in,
+                    res_cr,
+                    res_cw,
+                    res_cw_1h,
+                    res_out,
+                )
+
+        if isinstance(result_event.get("total_cost_usd"), (int, float)):
+            candidate_cost = float_field(result_event, "total_cost_usd")
+            if candidate_cost > 0.0:
+                provider_cost = candidate_cost
+        num_turns = max(1, int_field(result_event, "num_turns", num_turns))
+
+        res_str = str(result_event.get("result") or "").strip()
+        if res_str:
+            result_text = res_str
+        subtype = str(result_event.get("subtype") or "").strip()
+        budget_exceeded = subtype.lower() == "error_max_budget_usd"
+        if not budget_exceeded and (
+            result_event.get("is_error") is True or subtype.startswith("error")
+        ):
+            raw_errors = result_event.get("errors")
+            errors_joined = (
+                "; ".join(str(item).strip() for item in raw_errors if str(item).strip())
+                if isinstance(raw_errors, list)
+                else ""
+            )
+            last_error = (
+                errors_joined
+                or res_str
+                or str(result_event.get("error") or "").strip()
+                or subtype
+                or "Claude returned an error result"
+            )
+
+    total_input = final_in + final_cr + final_cw
     peak_input = (
         math.ceil(total_input / num_turns)
         if (num_turns > 1 and total_input > 0)
         else (total_input if total_input > 0 else None)
     )
-
     accumulated_cost: float | None = None
     is_priced = True
-    if provider_cost is None and (total_input + output_tokens) > 0:
+    if provider_cost is None and (total_input + final_out) > 0:
         if model_usage:
             cost_sum = 0.0
             all_priced = True
@@ -2429,8 +2504,8 @@ def parse_claude_ephemeral_json(
                     cost_sum += m_cost
                     continue
                 m_cw_1h = (
-                    round(cache_write_1h_tokens * (m_cw / cache_write_tokens))
-                    if (cache_write_tokens > 0 and cache_write_1h_tokens > 0)
+                    round(final_cw_1h * (m_cw / final_cw))
+                    if (final_cw > 0 and final_cw_1h > 0)
                     else 0
                 )
                 m_peak = math.ceil(m_total_in / num_turns) if num_turns > 1 else m_total_in
@@ -2452,43 +2527,33 @@ def parse_claude_ephemeral_json(
         if accumulated_cost is None:
             est_c, est_ok = estimate_call_cost(
                 detected_model,
-                input_tokens=input_tokens,
-                cache_read_tokens=cache_read_tokens,
-                cache_write_tokens=cache_write_tokens,
-                cache_write_1h_tokens=cache_write_1h_tokens,
-                output_tokens=output_tokens,
+                input_tokens=final_in,
+                cache_read_tokens=final_cr,
+                cache_write_tokens=final_cw,
+                cache_write_1h_tokens=final_cw_1h,
+                output_tokens=final_out,
                 peak_input_tokens=peak_input,
             )
             accumulated_cost = est_c
             is_priced = est_ok
 
-    result_text = str(parsed.get("result") or "").strip()
-    subtype = str(parsed.get("subtype") or "").strip().lower()
-    budget_exceeded = subtype == "error_max_budget_usd"
-    result = EphemeralSubagentResult(
+    return EphemeralSubagentResult(
         harness="claude",
         model=detected_model,
         output=result_text,
-        input_tokens=input_tokens,
-        cache_read_tokens=cache_read_tokens,
-        cache_write_tokens=cache_write_tokens,
-        cache_write_1h_tokens=cache_write_1h_tokens,
-        output_tokens=output_tokens,
+        input_tokens=final_in,
+        cache_read_tokens=final_cr,
+        cache_write_tokens=final_cw,
+        cache_write_1h_tokens=final_cw_1h,
+        output_tokens=final_out,
         provider_cost_usd=provider_cost,
         completed_rounds=num_turns,
         budget_exceeded=budget_exceeded,
         accumulated_cost_usd=accumulated_cost,
         is_priced=is_priced,
         peak_input_tokens=peak_input,
+        error_message=last_error,
     )
-    if budget_exceeded:
-        return result
-    if parsed.get("is_error") is True:
-        raise EphemeralSubagentError(
-            f"Ephemeral `claude -p` returned an error: {parsed.get('result') or raw_text}",
-            partial_result=result,
-        )
-    return result
 
 
 def _format_claude_stream_user_input(prompt: str) -> str:

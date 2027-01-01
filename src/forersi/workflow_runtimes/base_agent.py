@@ -230,6 +230,7 @@ class BaseAgent:
     mounts_playwright_mcp: ClassVar[bool] = False
     enables_knowledge_search: ClassVar[bool] = False
     allows_team_messaging: ClassVar[bool] = True
+    read_only_subagents: ClassVar[bool] = False
     turn_timeout_seconds: ClassVar[float | None] = DEFAULT_TURN_SAFETY_TIMEOUT_SECONDS
     turn_timeout_retry_limit: ClassVar[int] = 1
     turn_soft_wrapup_ratio: ClassVar[float | None] = None
@@ -310,6 +311,7 @@ class BaseAgent:
         self.accumulated_turn_seconds: float = 0.0
         self.subagent_condition = asyncio.Condition()
         self.active_ephemeral_subagents = 0
+        self.active_ephemeral_tasks: set[asyncio.Task[Any]] = set()
         bound_tools = list(tools)
         for model_cls in dict.fromkeys((*self.step_models, *step_models)):
             t_name = step_model_tool_name(model_cls)
@@ -339,16 +341,12 @@ class BaseAgent:
             from forersi.workflow_runtimes.knowledge.search import search_agent_knowledge
 
             bound_tools.append(register_agent_tool(search_agent_knowledge, caller=self))
-        if (
-            self.role_name != "Checker"
-            and agent_config.max_subagents != 0
-            and not any(tool.__name__ == delegate_subagent.__name__ for tool in bound_tools)
-        ):
-            bound_tools.append(register_agent_tool(delegate_subagent, caller=self))
         self.core_tools: tuple[AgentTool, ...] = tuple(bound_tools)
         self.core_observed_tools: tuple[AgentTool, ...] = tuple(
             self.observe_tool_submission(tool) for tool in self.core_tools
         )
+        self._delegate_subagent_observed: AgentTool | None = None
+        self._extra_observed_tools: tuple[AgentTool, ...] = ()
         self.extra_tool_names: frozenset[str] = frozenset()
         self.extra_tool_fingerprints: tuple[tuple[str, str, str], ...] = ()
         self.pending_tool_refresh = False
@@ -363,6 +361,7 @@ class BaseAgent:
             agent_working_directory=workflow.agent_working_directory,
             context_scope_root=workflow.context_scope_root,
         )
+        self.agent_runtime.subagent_read_only = self.enforces_read_only_subagents()
         self.agent_runtime.operator_chat_owned = self.operator_chat_owned
         self.agent_runtime.allow_playwright_mcp = self.mounts_playwright_mcp
         self.agent_runtime.desired_pane_tool_calls = max(
@@ -375,6 +374,7 @@ class BaseAgent:
             terminal_session_name=workflow.terminal_session_name,
             inner_session_name=workflow.subworkflow_pane_prefix,
         )
+        self.sync_delegate_subagent_tool(initial=True)
         self.sync_extra_role_tools(workflow.extra_role_tools(self), initial=True)
         self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
         self.agent_runtime.on_auth_required_changed = lambda required: (
@@ -673,6 +673,35 @@ class BaseAgent:
         limit = self.agent_runtime.agent_config.max_subagents
         return limit if limit is not None else AgentConfig.DEFAULT_MAX_SUBAGENTS
 
+    def enforces_read_only_subagents(self) -> bool:
+        """Return `True` for read-only roles (`Checker`, `Watchdog`, or explicit `read_only_subagents`)."""
+        return bool(self.read_only_subagents or self.role_name in {"Checker", "Watchdog"})
+
+    def should_mount_delegate_subagent(self) -> bool:
+        """Mount `delegate_subagent` only when subagents are enabled and 2+ model families exist."""
+        return (
+            self.effective_max_subagents() > 0
+            and self.base_workflow.supports_cross_family_subagents()
+        )
+
+    async def cancel_active_ephemeral_subagents(self) -> int:
+        """Cancel and await all in-flight `delegate_subagent` tasks owned by this agent."""
+        current_task = asyncio.current_task()
+        tasks = tuple(
+            task
+            for task in tuple(self.active_ephemeral_tasks)
+            if not task.done() and task is not current_task
+        )
+        if not tasks:
+            return 0
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        return len(tasks)
+
+    def participates_in_node_active_work(self) -> bool:
+        """Return whether turns on this role may bind or block exploration-node active work."""
+        return True
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Return exploration ID(s) owning tokens consumed in the current turn, or `()` for session overhead."""
         return ()
@@ -2193,6 +2222,7 @@ class BaseAgent:
             self.get_full_name(),
             timeout_seconds,
         )
+        await self.cancel_active_ephemeral_subagents()
         rt = self.agent_runtime
         if not rt.closed:
             was_live_entry = bool(
@@ -2318,6 +2348,8 @@ class BaseAgent:
             )
             preempt_record = (self.turn_attempt_generation, sender_label, cleaned, claim_token)
             self._pending_preempt_steers.append(preempt_record)
+            if preempt_background_wait:
+                await self.cancel_active_ephemeral_subagents()
             steered = False
             steer_error: BaseException | None = None
             try:
@@ -3043,6 +3075,49 @@ class BaseAgent:
     # Active-work spans, subagent slots, runtime tool sync, and lifecycle
     # ------------------------------------------------------------------
 
+    def _refresh_runtime_tool_tuple(self) -> None:
+        """Recompute `self.agent_runtime.tools` from core, optional `delegate_subagent`, and extra tools."""
+        delegate_tuple = (
+            (self._delegate_subagent_observed,)
+            if self._delegate_subagent_observed is not None
+            else ()
+        )
+        self.agent_runtime.tools = (
+            *self.core_observed_tools,
+            *delegate_tuple,
+            *self._extra_observed_tools,
+        )
+
+    def sync_delegate_subagent_tool(self, *, initial: bool = False) -> bool:
+        """Mount or unmount `delegate_subagent` according to cross-family session config and `max_subagents`."""
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        core_names = {tool.__name__ for tool in self.core_tools}
+        if delegate_subagent.__name__ in core_names:
+            return False
+        want_mounted = self.should_mount_delegate_subagent()
+        is_mounted = self._delegate_subagent_observed is not None
+        if want_mounted == is_mounted:
+            return False
+        server = self.agent_runtime.tool_mcp
+        if want_mounted:
+            observed = self.observe_tool_submission(
+                register_agent_tool(delegate_subagent, caller=self)
+            )
+            server.add_tool(observed, structured_output=True)
+            self._delegate_subagent_observed = observed
+        else:
+            with suppress(ToolError, KeyError, ValueError):
+                server.remove_tool(delegate_subagent.__name__)
+            self._delegate_subagent_observed = None
+        self._refresh_runtime_tool_tuple()
+        if not initial:
+            if not self.agent_runtime.dormant and not self.agent_runtime.is_entry_pane:
+                self.pending_tool_refresh = True
+            self.agent_runtime.refresh_agent_config()
+            return True
+        return False
+
     def sync_extra_role_tools(
         self,
         extra_tools: Sequence[AgentTool],
@@ -3050,7 +3125,7 @@ class BaseAgent:
         initial: bool = False,
     ) -> bool:
         """Install or hot-replace workflow `extra_role_tools` on this member's `MCPServer`."""
-        core_names = {tool.__name__ for tool in self.core_tools}
+        core_names = {tool.__name__ for tool in self.core_tools} | {delegate_subagent.__name__}
         selected: dict[str, AgentTool] = {}
         for tool in extra_tools:
             if not callable(tool):
@@ -3086,7 +3161,8 @@ class BaseAgent:
             extra_observed.append(observed)
 
         self.extra_tool_names = frozenset(selected)
-        self.agent_runtime.tools = (*self.core_observed_tools, *extra_observed)
+        self._extra_observed_tools = tuple(extra_observed)
+        self._refresh_runtime_tool_tuple()
         changed = fingerprints != self.extra_tool_fingerprints
         self.extra_tool_fingerprints = fingerprints
         if not initial and changed:
@@ -3181,21 +3257,26 @@ class BaseAgent:
         )
 
     @asynccontextmanager
-    async def acquire_subagent_slot(self) -> AsyncGenerator[None]:
+    async def acquire_subagent_slot(
+        self,
+        *,
+        wait_timeout: float | None = None,
+    ) -> AsyncGenerator[None]:
         """Enforce `max_subagents` dynamically across concurrent `delegate_subagent` calls."""
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        from forersi.utils.process import shield_async_cleanup
+
+        deadline = (time.monotonic() + float(wait_timeout)) if wait_timeout is not None else None
         async with self.subagent_condition:
             while True:
                 if self.base_workflow.shutting_down or self.agent_runtime.closed:
-                    from mcp.server.mcpserver.exceptions import ToolError
-
                     raise ToolError(
                         f"Cannot acquire subagent slot for {self.get_full_name()}: "
                         "workflow or agent runtime is shutting down."
                     )
                 limit = self.agent_runtime.agent_config.max_subagents
                 if limit is not None and limit <= 0:
-                    from mcp.server.mcpserver.exceptions import ToolError
-
                     raise ToolError(
                         f"Subagents are disabled for {self.get_full_name()} (max_subagents=0)."
                     )
@@ -3205,16 +3286,29 @@ class BaseAgent:
                 ) < effective_limit:
                     self.active_ephemeral_subagents += 1
                     break
+                step_wait = 0.5
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise ToolError(
+                            f"Timed out waiting for a free subagent slot on {self.get_full_name()} "
+                            f"after {wait_timeout:.1f}s."
+                        )
+                    step_wait = min(step_wait, remaining)
                 with suppress(TimeoutError):
-                    await asyncio.wait_for(self.subagent_condition.wait(), timeout=0.5)
+                    await asyncio.wait_for(self.subagent_condition.wait(), timeout=step_wait)
         self.base_workflow.publish_agent_states()
         try:
             yield
         finally:
-            async with self.subagent_condition:
-                self.active_ephemeral_subagents = max(0, self.active_ephemeral_subagents - 1)
-                self.subagent_condition.notify_all()
-            self.base_workflow.publish_agent_states()
+
+            async def _release_slot() -> None:
+                async with self.subagent_condition:
+                    self.active_ephemeral_subagents = max(0, self.active_ephemeral_subagents - 1)
+                    self.subagent_condition.notify_all()
+                self.base_workflow.publish_agent_states()
+
+            await shield_async_cleanup(_release_slot())
 
     @contextmanager
     def track_step_active_work(self) -> Generator[None]:
@@ -3504,6 +3598,8 @@ class BaseAgent:
             or self.agent_runtime.closed
         ):
             return False
+        await self.cancel_active_ephemeral_subagents()
+        pre_reset_files = self.agent_runtime.conversation_files()
         reset = await self.agent_runtime.reset_conversation()
         self.collect_undelivered_messages()
         should_clear_briefing = (
@@ -3769,6 +3865,7 @@ class BaseAgent:
     async def close(self, *, retire: bool = True) -> None:
         """Retire, yield, or pause the agent, close its native runtime, and release its scheduler slot."""
         self.cancel_active_subagent_tasks(reason="agent close")
+        await self.cancel_active_ephemeral_subagents()
         if self.step_tool_calls is not None and self.step_tool_calls.outcome is None:
             self.step_tool_calls.outcome = "interrupted"
         self.step_tool_calls = None

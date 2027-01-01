@@ -1294,6 +1294,13 @@ class BaseWorkflow(ABC):
         _ = agent
         return ()
 
+    def supports_cross_family_subagents(self) -> bool:
+        """Return `True` when this session (or its attached parent) configures 2+ model families."""
+        if self.agent_scheduler.has_multiple_model_families():
+            return True
+        parent = self._attached_parent()
+        return parent is not None and parent.agent_scheduler.has_multiple_model_families()
+
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
         """Return optional workflow reference files to re-read after compaction or context rotation."""
         _ = agent

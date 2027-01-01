@@ -251,6 +251,7 @@ class BudgetCapableEphemeralRuntime(Protocol):
         model: str | None = None,
         timeout_seconds: float | None = None,
         context_scope_root: Path | None = None,
+        session_dir: Path | None = None,
     ) -> str | None:
         """Resolve the effective model identifier used by `run_ephemeral_subagent`."""
         ...
@@ -351,6 +352,7 @@ class AgentRuntime(ABC):
         self.on_prompt_usage_observed: Callable[[int], None] | None = None
         self.on_seal_discarded_usage: Callable[[MemberUsage | None], None] | None = None
         self.ephemeral_subagent_count: Callable[[], int] | None = None
+        self.subagent_read_only: bool = False
         self.tool_mcp_host = tool_mcp_host
         self.allow_playwright_mcp: bool = False
         self.playwright_mcp_url: str | None = None
@@ -2175,21 +2177,46 @@ class AgentRuntime(ABC):
             base = base.split("\n\nSubagent policy: ", 1)[0]
         elif base is not None and base.startswith("Subagent policy: "):
             base = ""
-        limit = self.agent_config.max_subagents
-        if limit is None:
-            return base or None
-        if limit == 0:
+        limit = (
+            self.agent_config.max_subagents
+            if self.agent_config.max_subagents is not None
+            else AgentConfig.DEFAULT_MAX_SUBAGENTS
+        )
+        if limit <= 0:
             policy = (
-                "Subagent policy: Do not invoke native CLI subagents or `delegate_subagent` "
-                "(`max_subagents=0`); carry out all research, coding, and verification directly "
-                "in this session."
+                "Subagent policy: Subagents are disabled for this seat (`max_subagents=0`); "
+                "carry out all research, coding, and verification directly in this session "
+                "without invoking native CLI subagents or `delegate_subagent`."
             )
         else:
+            has_delegate = any(
+                getattr(tool, "__name__", "") == "delegate_subagent" for tool in self.tools
+            )
+            tool_channel = (
+                "through your CLI's native subagent tool (and `delegate_subagent` when you want "
+                "another model family)"
+                if has_delegate
+                else "through your CLI's native subagent tool"
+            )
+            read_only_clause = (
+                " Because this seat is read-only, subagents are restricted to read-only inspection."
+                if self.subagent_read_only
+                else ""
+            )
             policy = (
                 f"Subagent policy: Up to `max_subagents={limit}` concurrent subagents are "
-                f"available (via native CLI subagents or `delegate_subagent`); decide freely "
-                f"when to use them. Keep native CLI subagents on your assigned role model "
-                f"(default/`inherit`) unless the task explicitly authorizes another model."
+                f"available {tool_channel}. By default subagents inherit your current model and "
+                f"reasoning effort, and you may specify another authorized model or reasoning "
+                f"effort when a subtask warrants it.{read_only_clause} Use subagents freely "
+                f"whenever independent threads can progress in parallel or heavy exploration, "
+                f"source reading, log inspection, or verification would crowd your main context "
+                f"window. Avoid five common pitfalls: spawning a subagent for a tiny task you can "
+                f"finish directly in a couple of quick calls; letting concurrent subagents edit "
+                f"the same working tree or files; dispatching a subagent without enough context, "
+                f"task constraints, or exact workspace and knowledge coordinates so it works "
+                f"off-target; splitting tightly sequential work or jobs that share exclusive "
+                f"hardware state; and dumping huge raw logs back into the main context or "
+                f"trusting a subagent's key claim without checking primary evidence."
             )
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 
@@ -2905,6 +2932,7 @@ class AgentRuntime(ABC):
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         session_dir: Path | None = None,
+        on_partial_usage: Callable[[EphemeralSubagentResult], None] | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `run_ephemeral_subagent`, preserving remaining time and USD budget across profile failover.
 
@@ -2926,10 +2954,15 @@ class AgentRuntime(ABC):
         harness_name = cls.harness_name
         harness_key = normalize_budget_harness_key(harness_name)
         supports_profiles = harness_key in ISOLATED_PROFILE_HARNESSES
+        # Never infer an owning session from `extra_directories`, which may contain read-only
+        # `--reference` sessions. Use explicit `session_dir`, falling back only to `(context_scope_root, cwd)`.
+        session_scope_paths: tuple[Path | None, ...] = (
+            (session_dir,) if session_dir is not None else (context_scope_root, cwd)
+        )
         inferred_session = (
             session_dir.expanduser().resolve()
             if session_dir is not None
-            else infer_enclosing_session_dir((context_scope_root, cwd, *extra_directories))
+            else infer_enclosing_session_dir(session_scope_paths)
         )
         shard_seed = f"{cwd}:{prompt[:256]}"
         prior_usage: EphemeralSubagentResult | None = None
@@ -2952,72 +2985,194 @@ class AgentRuntime(ABC):
         total_attempts = 0
         pending_next_profile: str | None = None
         burst_cooled_profiles: set[str] = set()
-        while True:
-            total_attempts += 1
-            if total_attempts > _MAX_EPHEMERAL_FAILOVER_ATTEMPTS:
-                msg = (
-                    f"Ephemeral {harness_name} subagent exceeded maximum failover attempts "
-                    f"({_MAX_EPHEMERAL_FAILOVER_ATTEMPTS})."
-                )
-                if prior_usage is not None and _ephemeral_result_has_usage(prior_usage):
-                    raise EphemeralSubagentError(msg, partial_result=prior_usage)
-                raise RuntimeError(msg)
-            auth_mode = describe_session_auth(
-                harness_key, inferred_session, default_model=model
-            ).mode
-            if auth_mode == CredentialMode.API_KEY:
-                pending_next_profile = None
-                current_profile = SIGNED_OUT_PROFILE_ID
-            elif not supports_profiles or is_non_oauth_auth_mode(auth_mode, harness_key):
-                pending_next_profile = None
-                current_profile = "default"
-            else:
-                if (
-                    pending_next_profile is not None
-                    and pending_next_profile != SIGNED_OUT_PROFILE_ID
-                    and pending_next_profile not in tried_profiles
-                ):
-                    current_profile = pending_next_profile
-                else:
-                    current_profile = (
-                        await asyncio.to_thread(
-                            select_ephemeral_session_oauth_profile,
-                            harness_key,
-                            (context_scope_root, cwd, *extra_directories),
-                            shard_seed=shard_seed,
-                            default_model=model,
-                            exclude_profile_ids=tried_profiles,
-                            session_dir=inferred_session,
-                        )
-                    )[0]
-                pending_next_profile = None
-            tried_profiles.add(current_profile)
-            if timeout_seconds is not None:
-                remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
-                if remaining_timeout <= 0.0:
-                    return merge_ephemeral_results(
-                        prior_usage,
-                        EphemeralSubagentResult(
-                            harness=harness_name,
-                            model=model,
-                            output="",
-                            timed_out=True,
+        try:
+            while True:
+                total_attempts += 1
+                if total_attempts > _MAX_EPHEMERAL_FAILOVER_ATTEMPTS:
+                    msg = (
+                        f"Ephemeral {harness_name} subagent exceeded maximum failover attempts "
+                        f"({_MAX_EPHEMERAL_FAILOVER_ATTEMPTS})."
+                    )
+                    raise EphemeralSubagentError(
+                        msg,
+                        partial_result=(
+                            prior_usage
+                            if (
+                                prior_usage is not None and _ephemeral_result_has_usage(prior_usage)
+                            )
+                            else None
                         ),
                     )
-            else:
-                remaining_timeout = None
+                auth_mode = describe_session_auth(
+                    harness_key, inferred_session, default_model=model
+                ).mode
+                if auth_mode == CredentialMode.API_KEY:
+                    pending_next_profile = None
+                    current_profile = SIGNED_OUT_PROFILE_ID
+                elif not supports_profiles or is_non_oauth_auth_mode(auth_mode, harness_key):
+                    pending_next_profile = None
+                    current_profile = "default"
+                else:
+                    if (
+                        pending_next_profile is not None
+                        and pending_next_profile != SIGNED_OUT_PROFILE_ID
+                        and pending_next_profile not in tried_profiles
+                    ):
+                        current_profile = pending_next_profile
+                    else:
+                        current_profile = (
+                            await asyncio.to_thread(
+                                select_ephemeral_session_oauth_profile,
+                                harness_key,
+                                session_scope_paths,
+                                shard_seed=shard_seed,
+                                default_model=model,
+                                exclude_profile_ids=tried_profiles,
+                            )
+                        )[0]
+                    pending_next_profile = None
+                tried_profiles.add(current_profile)
+                if timeout_seconds is not None:
+                    remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
+                    if remaining_timeout <= 0.0:
+                        return merge_ephemeral_results(
+                            prior_usage,
+                            EphemeralSubagentResult(
+                                harness=harness_name,
+                                model=model,
+                                output="",
+                                timed_out=True,
+                            ),
+                        )
+                else:
+                    remaining_timeout = None
 
-            resolved_model: str | None = None
-            if max_cost_usd is not None:
-                budget_runtime = cast(BudgetCapableEphemeralRuntime, cls)
-                try:
-                    resolved_model = await budget_runtime.resolve_ephemeral_model(
-                        executable,
-                        model=model,
-                        timeout_seconds=remaining_timeout,
-                        context_scope_root=inferred_session or context_scope_root or cwd,
+                resolved_model: str | None = None
+                if max_cost_usd is not None:
+                    budget_runtime = cast(BudgetCapableEphemeralRuntime, cls)
+                    try:
+                        resolved_model = await budget_runtime.resolve_ephemeral_model(
+                            executable,
+                            model=model,
+                            timeout_seconds=remaining_timeout,
+                            context_scope_root=inferred_session or context_scope_root or cwd,
+                            session_dir=inferred_session,
+                        )
+                    except TimeoutError as exc:
+                        if (
+                            timeout_seconds is not None
+                            and (time.monotonic() - started_at) >= timeout_seconds
+                        ):
+                            return merge_ephemeral_results(
+                                prior_usage,
+                                EphemeralSubagentResult(
+                                    harness=harness_name,
+                                    model=model,
+                                    output="",
+                                    timed_out=True,
+                                ),
+                            )
+                        raise RuntimeError(
+                            f"Timed out resolving effective {harness_name} model before USD budget check."
+                        ) from exc
+                    if resolved_model is None or resolve_model_pricing(resolved_model) is None:
+                        clean_requested = model.strip() if model and model.strip() else None
+                        model_label = (
+                            repr(resolved_model)
+                            if resolved_model
+                            else (
+                                repr(clean_requested)
+                                if clean_requested
+                                else f"default {harness_name} model"
+                            )
+                        )
+                        raise unpriced_budget_model_error(model_label)
+                    spent_so_far = (
+                        prior_usage.accumulated_cost_usd
+                        if prior_usage is not None and prior_usage.accumulated_cost_usd is not None
+                        else 0.0
                     )
-                except TimeoutError as exc:
+                    remaining_budget = max_cost_usd - spent_so_far
+                    if remaining_budget <= 0.0:
+                        if prior_usage is not None:
+                            return replace(prior_usage, output="", budget_exceeded=True)
+                        return EphemeralSubagentResult(
+                            harness=harness_name,
+                            model=resolved_model or model,
+                            output="",
+                            budget_exceeded=True,
+                        )
+                    if timeout_seconds is not None:
+                        remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
+                        if remaining_timeout <= 0.0:
+                            return merge_ephemeral_results(
+                                prior_usage,
+                                EphemeralSubagentResult(
+                                    harness=harness_name,
+                                    model=resolved_model or model,
+                                    output="",
+                                    timed_out=True,
+                                ),
+                            )
+                else:
+                    remaining_budget = None
+
+                try:
+                    if remaining_budget is not None:
+                        attempt_result = await cast(
+                            BudgetCapableEphemeralRuntime, cls
+                        ).run_ephemeral_subagent(
+                            executable,
+                            prompt=prompt,
+                            cwd=cwd,
+                            model=model,
+                            effort=effort,
+                            timeout_seconds=remaining_timeout,
+                            extra_directories=extra_directories,
+                            skill_directories=effective_skill_dirs,
+                            read_only=read_only,
+                            max_cost_usd=remaining_budget,
+                            auto_compact_tokens=auto_compact_tokens,
+                            context_scope_root=context_scope_root,
+                            profile_id=current_profile if supports_profiles else None,
+                            session_dir=inferred_session,
+                        )
+                    else:
+                        attempt_result = await cls.run_ephemeral_subagent(
+                            executable,
+                            prompt=prompt,
+                            cwd=cwd,
+                            model=model,
+                            effort=effort,
+                            timeout_seconds=remaining_timeout,
+                            extra_directories=extra_directories,
+                            skill_directories=effective_skill_dirs,
+                            read_only=read_only,
+                            auto_compact_tokens=auto_compact_tokens,
+                            context_scope_root=context_scope_root,
+                            profile_id=current_profile if supports_profiles else None,
+                            session_dir=inferred_session,
+                        )
+                    if current_profile in burst_cooled_profiles:
+                        await asyncio.to_thread(
+                            clear_profile_burst_cooldown,
+                            harness_key,
+                            current_profile,
+                            model=resolved_model or model,
+                        )
+                    return merge_ephemeral_results(prior_usage, attempt_result)
+                except ToolError as error:
+                    if (
+                        isinstance(error, EphemeralSubagentError)
+                        and error.partial_result is not None
+                    ):
+                        prior_usage = merge_ephemeral_results(prior_usage, error.partial_result)
+                    if (
+                        max_cost_usd is not None
+                        and prior_usage is not None
+                        and (prior_usage.accumulated_cost_usd or 0.0) > max_cost_usd
+                    ):
+                        return replace(prior_usage, output="", budget_exceeded=True)
                     if (
                         timeout_seconds is not None
                         and (time.monotonic() - started_at) >= timeout_seconds
@@ -3031,292 +3186,193 @@ class AgentRuntime(ABC):
                                 timed_out=True,
                             ),
                         )
-                    raise RuntimeError(
-                        f"Timed out resolving effective {harness_name} model before USD budget check."
-                    ) from exc
-                if resolved_model is None or resolve_model_pricing(resolved_model) is None:
-                    clean_requested = model.strip() if model and model.strip() else None
-                    model_label = (
-                        repr(resolved_model)
-                        if resolved_model
-                        else (
-                            repr(clean_requested)
-                            if clean_requested
-                            else f"default {harness_name} model"
+                    detail = str(error)
+                    if is_burst_rate_limit_fault(detail) and burst_retries < 4:
+                        burst_retries += 1
+                        burst_auth = describe_session_auth(
+                            harness_key, inferred_session, default_model=model
                         )
-                    )
-                    raise unpriced_budget_model_error(model_label)
-                spent_so_far = (
-                    prior_usage.accumulated_cost_usd
-                    if prior_usage is not None and prior_usage.accumulated_cost_usd is not None
-                    else 0.0
-                )
-                remaining_budget = max_cost_usd - spent_so_far
-                if remaining_budget <= 0.0:
-                    if prior_usage is not None:
-                        return replace(prior_usage, output="", budget_exceeded=True)
-                    return EphemeralSubagentResult(
-                        harness=harness_name,
-                        model=resolved_model or model,
-                        output="",
-                        budget_exceeded=True,
-                    )
-                if timeout_seconds is not None:
-                    remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
-                    if remaining_timeout <= 0.0:
-                        return merge_ephemeral_results(
-                            prior_usage,
-                            EphemeralSubagentResult(
-                                harness=harness_name,
-                                model=resolved_model or model,
-                                output="",
-                                timed_out=True,
-                            ),
-                        )
-            else:
-                remaining_budget = None
-
-            try:
-                if remaining_budget is not None:
-                    attempt_result = await cast(
-                        BudgetCapableEphemeralRuntime, cls
-                    ).run_ephemeral_subagent(
-                        executable,
-                        prompt=prompt,
-                        cwd=cwd,
-                        model=model,
-                        effort=effort,
-                        timeout_seconds=remaining_timeout,
-                        extra_directories=extra_directories,
-                        skill_directories=effective_skill_dirs,
-                        read_only=read_only,
-                        max_cost_usd=remaining_budget,
-                        auto_compact_tokens=auto_compact_tokens,
-                        context_scope_root=context_scope_root,
-                        profile_id=current_profile if supports_profiles else None,
-                        session_dir=inferred_session,
-                    )
-                else:
-                    attempt_result = await cls.run_ephemeral_subagent(
-                        executable,
-                        prompt=prompt,
-                        cwd=cwd,
-                        model=model,
-                        effort=effort,
-                        timeout_seconds=remaining_timeout,
-                        extra_directories=extra_directories,
-                        skill_directories=effective_skill_dirs,
-                        read_only=read_only,
-                        auto_compact_tokens=auto_compact_tokens,
-                        context_scope_root=context_scope_root,
-                        profile_id=current_profile if supports_profiles else None,
-                        session_dir=inferred_session,
-                    )
-                if current_profile in burst_cooled_profiles:
-                    await asyncio.to_thread(
-                        clear_profile_burst_cooldown,
-                        harness_key,
-                        current_profile,
-                        model=resolved_model or model,
-                    )
-                return merge_ephemeral_results(prior_usage, attempt_result)
-            except ToolError as error:
-                if isinstance(error, EphemeralSubagentError) and error.partial_result is not None:
-                    prior_usage = merge_ephemeral_results(prior_usage, error.partial_result)
-                if (
-                    max_cost_usd is not None
-                    and prior_usage is not None
-                    and (prior_usage.accumulated_cost_usd or 0.0) > max_cost_usd
-                ):
-                    return replace(prior_usage, output="", budget_exceeded=True)
-                if (
-                    timeout_seconds is not None
-                    and (time.monotonic() - started_at) >= timeout_seconds
-                ):
-                    return merge_ephemeral_results(
-                        prior_usage,
-                        EphemeralSubagentResult(
-                            harness=harness_name,
-                            model=model,
-                            output="",
-                            timed_out=True,
-                        ),
-                    )
-                detail = str(error)
-                if is_burst_rate_limit_fault(detail) and burst_retries < 4:
-                    burst_retries += 1
-                    burst_auth = describe_session_auth(
-                        harness_key, inferred_session, default_model=model
-                    )
-                    if (
-                        supports_profiles
-                        and not is_non_oauth_auth_mode(burst_auth.mode, harness_key)
-                        and current_profile != SIGNED_OUT_PROFILE_ID
-                    ):
-                        burst_now = time.time()
-                        await asyncio.to_thread(
-                            record_profile_burst_cooldown,
-                            harness_key,
-                            current_profile,
-                            model=resolved_model or model,
-                            reason=detail,
-                            retry_after_seconds=parse_burst_retry_delay_seconds(detail),
-                            now=burst_now,
-                        )
-                        burst_cooled_profiles.add(current_profile)
-                        next_burst_profile = (
+                        if (
+                            supports_profiles
+                            and not is_non_oauth_auth_mode(burst_auth.mode, harness_key)
+                            and current_profile != SIGNED_OUT_PROFILE_ID
+                        ):
+                            burst_now = time.time()
                             await asyncio.to_thread(
-                                select_ephemeral_session_oauth_profile,
+                                record_profile_burst_cooldown,
                                 harness_key,
-                                (context_scope_root, cwd, *extra_directories),
-                                shard_seed=shard_seed,
-                                default_model=resolved_model or model,
-                                exclude_profile_ids=tried_profiles,
-                                allow_unassessed_fallback=False,
+                                current_profile,
+                                model=resolved_model or model,
+                                reason=detail,
+                                retry_after_seconds=parse_burst_retry_delay_seconds(detail),
                                 now=burst_now,
                                 session_dir=inferred_session,
                             )
-                        )[0]
+                            burst_cooled_profiles.add(current_profile)
+                            next_burst_profile = (
+                                await asyncio.to_thread(
+                                    select_ephemeral_session_oauth_profile,
+                                    harness_key,
+                                    session_scope_paths,
+                                    shard_seed=shard_seed,
+                                    default_model=resolved_model or model,
+                                    exclude_profile_ids=tried_profiles,
+                                    allow_unassessed_fallback=False,
+                                    now=burst_now,
+                                )
+                            )[0]
+                            if (
+                                next_burst_profile
+                                and next_burst_profile != SIGNED_OUT_PROFILE_ID
+                                and next_burst_profile not in tried_profiles
+                            ):
+                                pending_next_profile = next_burst_profile
+                                continue
+                        base_retry_delay = max(
+                            _MIN_EPHEMERAL_BURST_BACKOFF_SECONDS,
+                            parse_burst_retry_delay_seconds(detail)
+                            or min(45.0, 10.0 * (2 ** (burst_retries - 1))),
+                        )
+                        retry_delay = max(
+                            _MIN_EPHEMERAL_BURST_BACKOFF_SECONDS,
+                            base_retry_delay * random.uniform(0.85, 1.30),
+                        )
                         if (
-                            next_burst_profile
-                            and next_burst_profile != SIGNED_OUT_PROFILE_ID
-                            and next_burst_profile not in tried_profiles
+                            timeout_seconds is None
+                            or (time.monotonic() - started_at) + retry_delay < timeout_seconds
                         ):
-                            pending_next_profile = next_burst_profile
-                            continue
-                    base_retry_delay = max(
-                        _MIN_EPHEMERAL_BURST_BACKOFF_SECONDS,
-                        parse_burst_retry_delay_seconds(detail)
-                        or min(45.0, 10.0 * (2 ** (burst_retries - 1))),
-                    )
-                    retry_delay = max(
-                        _MIN_EPHEMERAL_BURST_BACKOFF_SECONDS,
-                        base_retry_delay * random.uniform(0.85, 1.30),
-                    )
-                    if (
-                        timeout_seconds is None
-                        or (time.monotonic() - started_at) + retry_delay < timeout_seconds
-                    ):
-                        logger.warning(
-                            "Ephemeral {} subagent hit per-minute burst rate limit on profile '{}' "
-                            "(retry {}/4 in {:.1f}s): {}",
-                            harness_name,
-                            current_profile,
-                            burst_retries,
-                            retry_delay,
-                            detail[:240],
-                        )
-                        await asyncio.sleep(retry_delay)
-                        tried_profiles.discard(current_profile)
-                        pending_next_profile = current_profile
-                        continue
-                is_quota_fault, is_auth_fault = classify_profile_quota_or_auth_fault(detail)
-                if is_quota_fault or is_auth_fault:
-                    session_snap = describe_session_auth(
-                        harness_key, inferred_session, default_model=model
-                    )
-                    if (
-                        session_snap.mode == "api_key"
-                        and session_snap.source == "file"
-                        and inferred_session is not None
-                        and len(session_snap.all_keys) > 1
-                        and key_failover_retries < len(session_snap.all_keys) - 1
-                    ):
-                        prior_healthy_fps = {
-                            entry.fingerprint for entry in session_snap.healthy_keys
-                        }
-                        report = await probe_session_api_key_pool(
-                            harness_key,
-                            inferred_session,
-                            default_model=model,
-                            use_cache=False,
-                            persist_quarantine=True,
-                        )
-                        next_healthy_fps = {entry.fingerprint for entry in report.healthy_entries}
-                        if next_healthy_fps and next_healthy_fps != prior_healthy_fps:
-                            key_failover_retries += 1
+                            logger.warning(
+                                "Ephemeral {} subagent hit per-minute burst rate limit on profile '{}' "
+                                "(retry {}/4 in {:.1f}s): {}",
+                                harness_name,
+                                current_profile,
+                                burst_retries,
+                                retry_delay,
+                                detail[:240],
+                            )
+                            await asyncio.sleep(retry_delay)
                             tried_profiles.discard(current_profile)
-                            if key_failover_retries > 1:
-                                await asyncio.sleep(0.5)
+                            pending_next_profile = current_profile
                             continue
-                    if (
-                        supports_profiles
-                        and not is_non_oauth_auth_mode(session_snap.mode, harness_key)
-                        and current_profile != SIGNED_OUT_PROFILE_ID
-                    ):
-                        now = time.time()
-                        live_model = (
-                            prior_usage.model
-                            if prior_usage is not None and prior_usage.model
-                            else (resolved_model or model)
+                    is_quota_fault, is_auth_fault = classify_profile_quota_or_auth_fault(detail)
+                    if is_quota_fault or is_auth_fault:
+                        session_snap = describe_session_auth(
+                            harness_key, inferred_session, default_model=model
                         )
-                        await asyncio.to_thread(
-                            record_profile_quota_exhausted,
-                            harness_key,
-                            current_profile,
-                            model=None if is_auth_fault else model,
-                            runtime_model=None if is_auth_fault else live_model,
-                            reason=detail,
-                            resets_at=(
-                                None
-                                if is_auth_fault
-                                else extract_quota_reset_timestamp(detail, now=now)
-                            ),
-                            auth_expired=is_auth_fault,
-                            now=now,
-                        )
-                        if is_auth_fault:
-                            auth_expired_records.append((current_profile, now))
-                            target_model = live_model or model
-                        else:
-                            exhausted_key = resolve_quota_exhaustion_key(
+                        if (
+                            session_snap.mode == "api_key"
+                            and (
+                                (session_snap.source == "file" and inferred_session is not None)
+                                or session_snap.source == "env"
+                            )
+                            and len(session_snap.all_keys) > 1
+                            and key_failover_retries < len(session_snap.all_keys) - 1
+                        ):
+                            prior_healthy_fps = {
+                                entry.fingerprint for entry in session_snap.healthy_keys
+                            }
+                            report = await probe_session_api_key_pool(
                                 harness_key,
-                                model,
-                                runtime_model=live_model,
-                                reason=detail,
+                                inferred_session,
+                                default_model=model,
+                                use_cache=False,
+                                persist_quarantine=True,
                             )
-                            target_model = (
-                                live_model
-                                or model
-                                or (exhausted_key if exhausted_key != "*" else None)
+                            next_healthy_fps = {
+                                entry.fingerprint for entry in report.healthy_entries
+                            }
+                            if next_healthy_fps and next_healthy_fps != prior_healthy_fps:
+                                key_failover_retries += 1
+                                tried_profiles.discard(current_profile)
+                                if key_failover_retries > 1:
+                                    await asyncio.sleep(0.5)
+                                continue
+                        if (
+                            supports_profiles
+                            and not is_non_oauth_auth_mode(session_snap.mode, harness_key)
+                            and current_profile != SIGNED_OUT_PROFILE_ID
+                        ):
+                            now = time.time()
+                            live_model = (
+                                prior_usage.model
+                                if prior_usage is not None and prior_usage.model
+                                else (resolved_model or model)
                             )
-                        next_profile = (
                             await asyncio.to_thread(
-                                select_ephemeral_session_oauth_profile,
+                                record_profile_quota_exhausted,
                                 harness_key,
-                                (context_scope_root, cwd, *extra_directories),
-                                shard_seed=shard_seed,
-                                default_model=target_model,
-                                exclude_profile_ids=tried_profiles,
-                                allow_unassessed_fallback=False,
+                                current_profile,
+                                model=None if is_auth_fault else model,
+                                runtime_model=None if is_auth_fault else live_model,
+                                reason=detail,
+                                resets_at=(
+                                    None
+                                    if is_auth_fault
+                                    else extract_quota_reset_timestamp(detail, now=now)
+                                ),
+                                auth_expired=is_auth_fault,
                                 now=now,
                                 session_dir=inferred_session,
                             )
-                        )[0]
-                        if (
-                            next_profile
-                            and next_profile != SIGNED_OUT_PROFILE_ID
-                            and next_profile not in tried_profiles
-                        ):
-                            pending_next_profile = next_profile
-                            if len(tried_profiles) > 1:
-                                await asyncio.sleep(0.5)
-                            continue
-                        for expired_pid, recorded_now in auth_expired_records:
-                            await asyncio.to_thread(
-                                clear_profile_quota_exhaustion,
-                                harness_key,
-                                expired_pid,
-                                exact_key="*",
-                                max_exhausted_at=recorded_now,
-                                now=recorded_now,
-                            )
-                if prior_usage is not None and _ephemeral_result_has_usage(prior_usage):
-                    raise EphemeralSubagentError(
-                        str(error),
-                        partial_result=prior_usage,
-                    ) from error
-                raise
+                            if is_auth_fault:
+                                auth_expired_records.append((current_profile, now))
+                                target_model = live_model or model
+                            else:
+                                exhausted_key = resolve_quota_exhaustion_key(
+                                    harness_key,
+                                    model,
+                                    runtime_model=live_model,
+                                    reason=detail,
+                                )
+                                target_model = (
+                                    live_model
+                                    or model
+                                    or (exhausted_key if exhausted_key != "*" else None)
+                                )
+                            next_profile = (
+                                await asyncio.to_thread(
+                                    select_ephemeral_session_oauth_profile,
+                                    harness_key,
+                                    session_scope_paths,
+                                    shard_seed=shard_seed,
+                                    default_model=target_model,
+                                    exclude_profile_ids=tried_profiles,
+                                    allow_unassessed_fallback=False,
+                                    now=now,
+                                )
+                            )[0]
+                            if (
+                                next_profile
+                                and next_profile != SIGNED_OUT_PROFILE_ID
+                                and next_profile not in tried_profiles
+                            ):
+                                pending_next_profile = next_profile
+                                if len(tried_profiles) > 1:
+                                    await asyncio.sleep(0.5)
+                                continue
+                            for expired_pid, recorded_now in auth_expired_records:
+                                await asyncio.to_thread(
+                                    clear_profile_quota_exhaustion,
+                                    harness_key,
+                                    expired_pid,
+                                    exact_key="*",
+                                    max_exhausted_at=recorded_now,
+                                    now=recorded_now,
+                                )
+                    if prior_usage is not None and _ephemeral_result_has_usage(prior_usage):
+                        raise EphemeralSubagentError(
+                            str(error),
+                            partial_result=prior_usage,
+                        ) from error
+                    raise
+        except asyncio.CancelledError:
+            if (
+                on_partial_usage is not None
+                and prior_usage is not None
+                and _ephemeral_result_has_usage(prior_usage)
+            ):
+                on_partial_usage(prior_usage)
+            raise
 
 
 def member_pane_key(workgroup_name: str, agent_name: str) -> str:
@@ -3361,9 +3417,12 @@ def resolve_ephemeral_subagent_auth(
     session_dir: Path | None = None,
 ) -> tuple[SessionApiKeyEntry | None, Path | None, str | None, dict[str, str | None]]:
     """Resolve `(key_entry, session_dir, effective_profile_id, key_overrides)` for ephemeral turns."""
+    _ = extra_directories
     shard_seed = f"{cwd}:{prompt[:256]}"
-    scope_paths = (context_scope_root, cwd, *extra_directories)
-    auth_mode, key_entry, resolved_session = select_ephemeral_session_api_key(
+    scope_paths: tuple[Path | None, ...] = (
+        (session_dir,) if session_dir is not None else (context_scope_root, cwd)
+    )
+    auth_mode, key_entry, resolved_session_dir = select_ephemeral_session_api_key(
         harness_key,
         scope_paths,
         shard_seed=shard_seed,
@@ -3389,15 +3448,60 @@ def resolve_ephemeral_subagent_auth(
                     scope_paths,
                     shard_seed=shard_seed,
                     default_model=model,
-                    session_dir=resolved_session,
+                    session_dir=resolved_session_dir,
                 )[0]
             )
         )
     )
     key_overrides = session_key_launch_overrides(
         harness_key,
-        resolved_session,
+        resolved_session_dir,
         entry=key_entry,
         auth_mode=auth_mode,
     )
-    return key_entry, resolved_session, effective_profile, key_overrides
+    return key_entry, resolved_session_dir, effective_profile, key_overrides
+
+
+def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> bool:
+    """Return True when the latest message in JSONL transcript `path` is a tool-free assistant reply."""
+    with path.open("rb") as handle:
+        size = handle.seek(0, 2)
+        offset = max(0, size - max_bytes)
+        handle.seek(offset)
+        chunk = handle.read().decode("utf-8", errors="ignore")
+    lines = chunk.splitlines()
+    if offset > 0 and lines:
+        lines = lines[1:]
+    for raw in reversed(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
+        role = msg.get("role") or entry.get("type")
+        if role in ("user", "toolResult"):
+            return False
+        if role not in ("assistant", "agent"):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            return bool(content.strip())
+        if isinstance(content, list):
+            if any(
+                isinstance(block, dict)
+                and block.get("type") in ("tool_use", "toolCall", "server_tool_use")
+                for block in content
+            ):
+                return False
+            return any(
+                (isinstance(block, str) and block.strip())
+                or (isinstance(block, dict) and str(block.get("text") or "").strip())
+                for block in content
+            )
+        return False
+    return False

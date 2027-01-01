@@ -161,16 +161,17 @@ class AgySubagentCursor:
         active_on_disk: int,
         ephemeral_active: int,
         max_subagents: int,
+        requested_spawns: int = 1,
     ) -> tuple[bool, int]:
-        """Atomically refresh step anchor, check `max_subagents`, and reserve one spawn slot."""
+        """Atomically refresh step anchor, check `max_subagents`, and reserve spawn slot(s)."""
         with self._lock:
             if self.latest_planner_step_index != self.pending_step_anchor:
                 self.pending_step_spawns = 0
                 self.pending_step_anchor = self.latest_planner_step_index
             active_total = active_on_disk + self.pending_step_spawns + ephemeral_active
-            if active_total >= max_subagents:
+            if active_total + requested_spawns > max_subagents:
                 return (False, active_total)
-            self.pending_step_spawns += 1
+            self.pending_step_spawns += requested_spawns
             return (True, active_total)
 
     def _inspect_locked(

@@ -1663,6 +1663,12 @@ class AntigravityAgentRuntime(AgentRuntime):
         session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `agy --print --output-format json` and clean up transient host conversations."""
+        from forersi.agent_runtimes.account_profiles import (
+            CredentialMode,
+            infer_enclosing_session_dir,
+            is_agy_adc_auth_enabled,
+        )
+
         model_args = resolve_agy_model_args(model, effort)
         resolved_model = (
             model_args[model_args.index("--model") + 1] if "--model" in model_args else model
@@ -1672,7 +1678,20 @@ class AntigravityAgentRuntime(AgentRuntime):
             model=resolved_model,
             auto_compact_tokens=auto_compact_tokens,
         )
-        if os.environ.get("AGY_ADC_AUTH", "").strip().lower() != "true":
+        inferred_session = (
+            session_dir
+            if session_dir is not None
+            else infer_enclosing_session_dir((context_scope_root, cwd))
+        )
+        session_auth_mode = describe_session_auth(
+            "antigravity",
+            inferred_session,
+            default_model=resolved_model,
+        ).mode
+        # Session-level API key / OAuth policy always takes precedence over ambient `AGY_ADC_AUTH`.
+        if session_auth_mode != CredentialMode.DEFAULT or not is_agy_adc_auth_enabled(environment):
+            if session_auth_mode == CredentialMode.API_KEY:
+                environment.pop("AGY_ADC_AUTH", None)
             _, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
                 "antigravity",
                 cwd=cwd,

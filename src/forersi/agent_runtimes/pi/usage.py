@@ -32,6 +32,7 @@ __all__ = [
     "collect_single_pi_member",
     "latest_pi_prompt_tokens",
     "resolve_active_pi_transcript",
+    "resolve_pi_subagent_transcripts",
     "resolve_pi_transcripts",
 ]
 
@@ -43,11 +44,11 @@ def collect_pi_members(
     *,
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
 ) -> list[MemberUsage]:
-    """Scan `runtime/harnesses/pi/member-*` directories across archived and active `.jsonl` files."""
+    """Scan `runtime/harnesses/pi/member-*` and `subagents/member-*` `.jsonl` files."""
     pi_dir = harnesses_root / "pi"
     if not pi_dir.is_dir():
         return []
-    results: list[MemberUsage] = []
+    stems: dict[str, tuple[str, str]] = {}
     try:
         entries = sorted(pi_dir.iterdir())
     except OSError:
@@ -59,9 +60,23 @@ def collect_pi_members(
         with suppress(OSError):
             if not entry.is_dir():
                 continue
-        workgroup, agent, _ = parsed
+        stems[entry.name] = (parsed[0], parsed[1])
+    subagents_root = pi_dir / "subagents"
+    if subagents_root.is_dir():
+        with suppress(OSError):
+            for sub_entry in sorted(subagents_root.iterdir()):
+                parsed = decode_member_entry(sub_entry.name)
+                if parsed is None or parsed[2] is not None:
+                    continue
+                with suppress(OSError):
+                    if not sub_entry.is_dir():
+                        continue
+                stems.setdefault(sub_entry.name, (parsed[0], parsed[1]))
+    results: list[MemberUsage] = []
+    for member_stem in sorted(stems):
+        workgroup, agent = stems[member_stem]
         member = collect_single_pi_member(
-            entry,
+            pi_dir / member_stem,
             workgroup,
             agent,
             role_lookup,
@@ -82,12 +97,11 @@ def collect_single_pi_member(
     *,
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
 ) -> MemberUsage | None:
-    """Scan one Pi member directory (`archive-*.jsonl` + `session.jsonl`) incrementally."""
+    """Scan one Pi member directory (`archive-*.jsonl`, `session.jsonl`) plus `subagents/<stem>/*.jsonl`."""
     try:
-        if not entry.is_dir():
-            return None
         transcripts = resolve_pi_transcripts(entry)
-        if not transcripts:
+        subagent_transcripts = resolve_pi_subagent_transcripts(entry)
+        if not transcripts and not subagent_transcripts:
             return None
         transcript_sigs: list[tuple[Path, tuple[int, int] | None]] = []
         for tp in transcripts:
@@ -95,6 +109,12 @@ def collect_single_pi_member(
             if sig is None:
                 return None
             transcript_sigs.append((tp, sig))
+        subagent_sigs: list[tuple[Path, tuple[int, int] | None]] = []
+        for sp in subagent_transcripts:
+            sig = stat_sig(sp)
+            if sig is None:
+                return None
+            subagent_sigs.append((sp, sig))
         active_transcript = resolve_active_pi_transcript(entry)
         active_resolved = active_transcript.resolve() if active_transcript is not None else None
     except OSError:
@@ -105,6 +125,7 @@ def collect_single_pi_member(
         "pi",
         entry,
         tuple(transcript_sigs),
+        tuple(subagent_sigs),
         role,
         pricing_sig,
     )
@@ -132,6 +153,16 @@ def collect_single_pi_member(
             )
             if active_resolved is not None and resolved_tp == active_resolved:
                 active_prompt_trace = snap.prompt_trace
+        for sub_transcript in subagent_transcripts:
+            snap = update_incremental_jsonl_ledger(
+                sub_transcript,
+                state_key=state_key,
+                harness="pi",
+                pricing_overrides=pricing_overrides,
+                apply_record=apply_pi_record,
+                strict_io=True,
+            )
+            acc.merge_model_usage(snap.by_model, snap.model_order)
     except OSError:
         return None
 
@@ -184,6 +215,14 @@ def resolve_pi_transcripts(member_dir: Path) -> tuple[Path, ...]:
     if not member_dir.is_dir():
         return ()
     return tuple(p for p in sorted(member_dir.glob("*.jsonl")) if p.is_file())
+
+
+def resolve_pi_subagent_transcripts(member_dir: Path) -> tuple[Path, ...]:
+    """Locate persisted native Pi subagent transcripts under `harnesses/pi/subagents/<member_stem>/*.jsonl`."""
+    subagent_dir = member_dir.parent / "subagents" / member_dir.name
+    if not subagent_dir.is_dir():
+        return ()
+    return tuple(p for p in sorted(subagent_dir.glob("*.jsonl")) if p.is_file())
 
 
 def resolve_pi_model_label(provider: object, model_id: object) -> str | None:

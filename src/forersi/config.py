@@ -52,7 +52,7 @@ class AgentConfig:
     """Launch settings supplied when constructing a native agent runtime."""
 
     AUTO_COMPACT_TOKENS: ClassVar[int] = 512_000
-    DEFAULT_MAX_SUBAGENTS: ClassVar[int] = 5
+    DEFAULT_MAX_SUBAGENTS: ClassVar[int] = 10
 
     harness: str = "pi"
     model: str | None = None
