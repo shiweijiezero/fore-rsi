@@ -11,7 +11,7 @@ from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Seque
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
 from pydantic import BaseModel, Field, NonNegativeInt
@@ -113,13 +113,6 @@ class AgentAllocation(BaseModel):
         description=(
             "Optional maximum number of concurrent subagents each member of this allocation may run "
             "(defaults to 5 when omitted or null; 0 disables subagents)."
-        ),
-    )
-    elastic_slots: Annotated[bool, Field(strict=True)] | None = Field(
-        default=None,
-        description=(
-            "Optional per-role override enabling (`true`) or disabling (`false`) elastic `2 * quota` "
-            "slot expansion while members of this role passively await downstream work."
         ),
     )
     specialty: str = Field(
@@ -231,8 +224,6 @@ class AgentScheduler:
         self.available_session_knowledge_names: frozenset[str] = frozenset()
         self.available_session_knowledge_categories: dict[str, frozenset[str]] = {}
         self.default_elastic_slots: bool = default_elastic_slots
-        self.team_elastic_slots: bool | None = None
-        self.role_elastic_slots: dict[type[BaseAgent], bool] = {}
         self.auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS
         self.exhausted_models: set[tuple[CanonicalHarness, str | None]] = set()
         self.quota_tracked_pairs: set[tuple[CanonicalHarness, str | None]] = set()
@@ -922,7 +913,6 @@ class AgentScheduler:
         role_allocations: Mapping[str, Sequence[AgentAllocation]],
         *,
         auto_compact_tokens: int | None = None,
-        elastic_slots: bool | None = None,
     ) -> AsyncGenerator[None]:
         """Validate `role_allocations` before the caller commits, then publish new quotas.
 
@@ -938,7 +928,6 @@ class AgentScheduler:
 
         updated: dict[type[BaseAgent], dict[ModelSettings, _SlotSpec]] = {}
         updated_companions: dict[str, tuple[AgentAllocation, ...]] = {}
-        updated_role_elastic: dict[type[BaseAgent], bool] = {}
         companion_models: set[tuple[CanonicalHarness, str | None]] = set()
         for comp_name in self.companion_role_names:
             comp_allocs = tuple(role_allocations.get(comp_name, ()))
@@ -954,15 +943,12 @@ class AgentScheduler:
             if name not in role_allocations and role in self.entry_roles:
                 base_entry_slots = self._declared_slots.get(role) or self._slots[role]
                 updated[role] = dict(base_entry_slots)
-                if role in self.role_elastic_slots:
-                    updated_role_elastic[role] = self.role_elastic_slots[role]
                 continue
             merged_role: dict[ModelSettings, Quota] = {}
             merged_caps: dict[ModelSettings, Quota] = {}
             merged_subagents: dict[ModelSettings, int] = {}
             merged_profiles: dict[ModelSettings, list[RoleAllocationProfile]] = {}
-            any_elastic_alloc = False
-            saw_explicit_elastic = False
+            alloc_elastic = bool(self.default_elastic_slots)
             for allocation in role_allocations.get(name, ()):
                 clean_skills = tuple(
                     dict.fromkeys(s.strip() for s in allocation.skills if s and s.strip())
@@ -1018,15 +1004,6 @@ class AgentScheduler:
                             "available session knowledge: "
                             f"{sorted(self.available_session_knowledge_names)}."
                         )
-                if allocation.elastic_slots is not None:
-                    saw_explicit_elastic = True
-                    alloc_elastic = bool(allocation.elastic_slots)
-                elif elastic_slots is not None:
-                    alloc_elastic = bool(elastic_slots)
-                else:
-                    alloc_elastic = bool(self.default_elastic_slots)
-                if alloc_elastic and (allocation.quota == "unlimited" or allocation.quota > 0):
-                    any_elastic_alloc = True
                 norm_harness = (
                     canonical_harness_name(allocation.harness)
                     if allocation.harness is not None
@@ -1068,8 +1045,6 @@ class AgentScheduler:
                         else allocation.max_subagents
                     )
             if merged_role:
-                if saw_explicit_elastic:
-                    updated_role_elastic[role] = any_elastic_alloc
                 updated[role] = {
                     key: _SlotSpec(
                         quota=quota_val,
@@ -1081,15 +1056,10 @@ class AgentScheduler:
                 }
             else:
                 default_key: ModelSettings = (self.default_harness, None, None)
-                fallback_elastic = (
-                    bool(elastic_slots)
-                    if elastic_slots is not None
-                    else bool(self.default_elastic_slots)
-                )
                 updated[role] = {
                     default_key: _SlotSpec(
                         quota=1,
-                        max_capacity=2 if fallback_elastic else 1,
+                        max_capacity=2 if alloc_elastic else 1,
                     )
                 }
 
@@ -1128,12 +1098,6 @@ class AgentScheduler:
             self.auto_compact_tokens = next_compact_tokens
             companions_changed = self.companion_allocations != updated_companions
             self.companion_allocations = updated_companions
-            role_elastic_changed = (
-                self.team_elastic_slots != elastic_slots
-                or self.role_elastic_slots != updated_role_elastic
-            )
-            self.team_elastic_slots = elastic_slots
-            self.role_elastic_slots = updated_role_elastic
             prior_slots = self._slots
             self._slots = {role: dict(rs) for role, rs in updated.items()}
             self.transfer_depleted_role_quotas()
@@ -1161,7 +1125,6 @@ class AgentScheduler:
             if (
                 self._slots != prior_slots
                 or companions_changed
-                or role_elastic_changed
                 or self.exhausted_models != prior_exhausted
                 or self.exhausted_harnesses != prior_harnesses
                 or context_changed
@@ -2159,10 +2122,6 @@ class AgentScheduler:
                 if cap != "unlimited" and spec.quota != "unlimited" and int(cap) > int(spec.quota):
                     return True
             return False
-        if role in self.role_elastic_slots:
-            return self.role_elastic_slots[role]
-        if self.team_elastic_slots is not None:
-            return self.team_elastic_slots
         return bool(self.default_elastic_slots)
 
     def max_role_slots(

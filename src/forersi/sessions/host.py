@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import ExitStack, suppress
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -26,7 +27,7 @@ from forersi.agent_runtimes.usage.saved_transcript import (
     MAX_HYDRATED_MEMBER_PANES,
     cancel_lazy_pane_hydration,
 )
-from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS, supplied_option_names
+from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS, CliUsageError
 from forersi.config import CanonicalHarness, Config, LoggingConfig, WorkflowConfig
 from forersi.logging import setup_logging
 from forersi.sessions.location import (
@@ -118,15 +119,14 @@ async def run_new_workflow(
             config.logging.file = resolve_project_path(config.logging.file)
         record = WorkflowRunner.session_record_path(config.output_dir, name)
         if record.exists():
-            raise ValueError(
+            raise CliUsageError(
                 f"Session {name!r} already exists; use 'forersi resume' or choose a new session name."
             )
         validate_workflow_spec(config.workflow.workflow_name)
-        supplied_options = supplied_option_names(arguments)
         WorkflowRunner.resolve_reference_sessions(
             config.workflow.references,
             config.output_dir,
-            cache_dir=config.cache_dir if "--cache-dir" in supplied_options else None,
+            cache_dir=config.cache_dir if "--cache-dir" in config.explicit_fields else None,
         )
         snapshot = await _ensure_unused_terminal_session(name)
 
@@ -266,7 +266,7 @@ async def resume_existing_workflow(
     )
 
     name = cast(str, config.session)
-    supplied_options = supplied_option_names(arguments)
+    supplied_options = config.explicit_fields
 
     with ExitStack() as startup:
         if not lock_held:
@@ -279,14 +279,20 @@ async def resume_existing_workflow(
             cache_dir=config.cache_dir if "--cache-dir" in supplied_options else None,
         )
         record = WorkflowRunner.session_record_path(config.output_dir, name)
-        session = WorkflowRunner.read_workflow_session(session_dir)
+        try:
+            session = WorkflowRunner.read_workflow_session(session_dir)
+        except ValueError as error:
+            raise RuntimeError(str(error)) from error
         if session is None:
-            raise ValueError(f"Session {name!r} does not exist.")
+            raise CliUsageError(f"Session {name!r} does not exist.")
         if session["session_name"] != name:
-            raise ValueError(f"The saved workflow record does not belong to session {name!r}.")
-        observed_state = WorkflowState(str(session.get("state", WorkflowState.UNKNOWN)))
+            raise CliUsageError(f"The saved workflow record does not belong to session {name!r}.")
+        try:
+            observed_state = WorkflowState(str(session.get("state", WorkflowState.UNKNOWN)))
+        except ValueError as error:
+            raise RuntimeError(str(error)) from error
         if observed_state == WorkflowState.UNKNOWN:
-            raise ValueError(f"Session {name!r} has no known workflow state.")
+            raise CliUsageError(f"Session {name!r} has no known workflow state.")
 
         if not standby and "--account-pool" in supplied_options and config.workflow.account_pools:
             from forersi.agent_runtimes.account_profiles import apply_cli_session_account_pools
@@ -337,16 +343,22 @@ async def resume_existing_workflow(
             await terminal.prepare()
             return True
 
-        _, workflow_spec, merged_workflow, resolved_cache = WorkflowRunner.resolve_saved_config(
-            record,
-            config.workflow,
-            supplied_options,
-            default_cache_dir=config.cache_dir if "--cache-dir" in supplied_options else None,
-        )
+        try:
+            _, workflow_spec, merged_workflow, resolved_cache = WorkflowRunner.resolve_saved_config(
+                record,
+                config.workflow,
+                supplied_options,
+                default_cache_dir=config.cache_dir if "--cache-dir" in supplied_options else None,
+            )
+        except ValueError as error:
+            raise RuntimeError(str(error)) from error
         config.workflow = merged_workflow
         config.cache_dir = resolved_cache
-        validate_workflow_spec(workflow_spec)
-        validate_saved_workflow_session(workflow_spec, session_dir)
+        try:
+            validate_workflow_spec(workflow_spec)
+            validate_saved_workflow_session(workflow_spec, session_dir)
+        except ValueError as error:
+            raise RuntimeError(str(error)) from error
         if (
             isinstance(saved_wd := session.get("working_directory"), str)
             and Path(saved_wd).is_dir()
@@ -655,7 +667,7 @@ async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequenc
     with suppress(OSError), open(os.devnull, "wb") as null_stream:
         os.dup2(null_stream.fileno(), 2)
     setup_logging(config.logging, interactive_log=WorkflowRunner.host_log_path(session_dir))
-    supplied = supplied_option_names(arguments)
+    supplied = config.explicit_fields
     explicit_elastic_slots = bool({"--elastic-slots", "--no-elastic-slots"} & supplied)
     explicit_drain_on_budget = bool({"--drain-on-budget", "--no-drain-on-budget"} & supplied)
     resume = mode in ("resume", "standby")
@@ -739,7 +751,7 @@ async def _prepare_resume_runtimes_and_standby(
     *,
     workflow_spec: str,
     merged_workflow: WorkflowConfig,
-    supplied_options: set[str],
+    supplied_options: AbstractSet[str],
     post_auth_commit: Callable[[], None] | None = None,
 ) -> bool | None:
     """Validate CLI runtimes/auth for resume; return `None` if already woke live standby host."""
@@ -895,7 +907,7 @@ async def _request_standby_resume(session_dir: Path) -> bool:
     ):
         if monotonic() >= deadline:
             request.unlink(missing_ok=True)
-            raise ValueError(
+            raise RuntimeError(
                 f"The standby workflow host did not resume within {STANDBY_RESUME_TIMEOUT_SECONDS:.0f}s; "
                 f"see {WorkflowRunner.host_log_path(session_dir)}."
             )
@@ -963,6 +975,9 @@ def _serialize_host_config(config: Config) -> str:
     for key in ("references", "skills", "knowledge", "account_profiles", "account_pools"):
         raw["workflow"][key] = list(getattr(config.workflow, key))
     raw["logging"]["file"] = str(config.logging.file) if config.logging.file is not None else None
+    raw["explicit_fields"] = sorted(
+        field_name for field_name in config.explicit_fields if field_name != "--pause-after-cost"
+    )
     return json.dumps(raw)
 
 
@@ -1003,6 +1018,7 @@ def _deserialize_host_config(payload: str) -> Config:
             file=Path(lg["file"]) if lg.get("file") is not None else None,
             format=lg["format"],
         ),
+        explicit_fields=frozenset(raw.get("explicit_fields") or ()),
     )
 
 
@@ -1171,11 +1187,11 @@ def validate_saved_session_budget_limits(config: Config, session_dir: Path) -> N
     used_cost = max(task_store.used_cost_usd, effective.combined_usage.total.cost_usd)
     used_elapsed = max(task_store.elapsed_seconds, effective.effective_elapsed_seconds)
     if config.budget is not None and config.budget <= used_cost:
-        raise ValueError(
+        raise CliUsageError(
             f"--budget (${config.budget:g}) must exceed current session spend (${used_cost:.2f})."
         )
     if config.timeout is not None and config.timeout <= used_elapsed:
-        raise ValueError(
+        raise CliUsageError(
             f"--timeout ({config.timeout:g}s) must exceed active runtime ({used_elapsed:.1f}s)."
         )
 

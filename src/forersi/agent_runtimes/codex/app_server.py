@@ -90,6 +90,9 @@ class CodexAppServer:
         on_model_selection: Callable[[object, object], None] | None = None,
         on_subagent_changed: Callable[[], None] | None = None,
         on_subagent_thread: Callable[[str], None] | None = None,
+        on_tool_call_started: Callable[[], None] | None = None,
+        on_compaction_completed: Callable[[], None] | None = None,
+        on_prompt_usage: Callable[[int], None] | None = None,
         writable_roots: Sequence[str] = (),
     ) -> None:
         """Allocate a fresh capability token and empty RPC/turn tracking tables."""
@@ -99,6 +102,9 @@ class CodexAppServer:
         self.on_model_selection = on_model_selection
         self.on_subagent_changed = on_subagent_changed
         self.on_subagent_thread = on_subagent_thread
+        self.on_tool_call_started = on_tool_call_started
+        self.on_compaction_completed = on_compaction_completed
+        self.on_prompt_usage = on_prompt_usage
         self.writable_roots: tuple[str, ...] = tuple(dict.fromkeys(writable_roots))
         self.token = token_urlsafe(32)
         self.url: str | None = None
@@ -118,6 +124,7 @@ class CodexAppServer:
         self.preempted_turns: set[str] = set()
         self.in_flight_items: dict[str, str] = {}
         self.compacting: bool = False
+        self._active_compaction_notified: bool = False
         self.reconciled_turns: set[str] = set()
         self.active_subagent_turns: set[tuple[str, str]] = set()
         self.native_config: dict[str, Any] | None = None
@@ -849,6 +856,7 @@ class CodexAppServer:
             self.in_flight_items.clear()
             self.active_turn_ids.clear()
             self.compacting = False
+            self._active_compaction_notified = False
             self.active_subagent_turns.clear()
             self.collab_running_threads.clear()
             for response in self.requests.values():
@@ -949,6 +957,7 @@ class CodexAppServer:
                 self.on_model_selection(settings.get("model"), settings.get("effort"))
             return
         if method == "turn/started":
+            self._active_compaction_notified = False
             turn = parameters.get("turn")
             if isinstance(turn, dict) and isinstance(tid := turn.get("id"), str) and tid:
                 self.active_turn_ids.add(tid)
@@ -957,10 +966,39 @@ class CodexAppServer:
                     self.settled.notify_all()
             return
         if method == "thread/compacted":
-            if self.compacting:
-                self.compacting = False
+            was_compacting = self.compacting
+            already_notified = self._active_compaction_notified
+            self.compacting = False
+            self._active_compaction_notified = was_compacting and not already_notified
+            if was_compacting:
                 async with self.settled:
                     self.settled.notify_all()
+            if not already_notified and self.on_compaction_completed is not None:
+                self.on_compaction_completed()
+            return
+        if method == "thread/tokenUsage/updated":
+            if self.on_prompt_usage is not None:
+                token_usage = parameters.get("tokenUsage")
+                last_usage = (
+                    token_usage.get("last")
+                    if isinstance(token_usage, dict)
+                    else parameters.get("info", {}).get("last_token_usage")
+                    if isinstance(parameters.get("info"), dict)
+                    else None
+                )
+                if isinstance(last_usage, dict):
+                    raw_prompt = (
+                        last_usage.get("inputTokens")
+                        or last_usage.get("input_tokens")
+                        or last_usage.get("totalTokens")
+                        or last_usage.get("total_tokens")
+                    )
+                    if (
+                        isinstance(raw_prompt, int)
+                        and not isinstance(raw_prompt, bool)
+                        and raw_prompt > 0
+                    ):
+                        self.on_prompt_usage(raw_prompt)
             return
         if method == "item/started":
             if isinstance(started_tid := parameters.get("turnId"), str) and started_tid:
@@ -969,6 +1007,7 @@ class CodexAppServer:
             item_type = item.get("type")
             if item_type == "contextCompaction":
                 self.compacting = True
+                self._active_compaction_notified = False
             if item_type == "collabAgentToolCall":
                 self.sync_collab_agent_states(item)
             if item_type == "agentMessage":
@@ -979,6 +1018,12 @@ class CodexAppServer:
                 "id"
             ):
                 self.in_flight_items[str(item["id"])] = parameters["turnId"]
+            if (
+                item_type
+                not in (None, "userMessage", "agentMessage", "reasoning", "contextCompaction")
+                and self.on_tool_call_started is not None
+            ):
+                self.on_tool_call_started()
             client_id = item.get("clientId")
             if item_type == "userMessage" and client_id in self.pending_inputs:
                 self.bind_input(client_id, parameters["turnId"])
@@ -986,9 +1031,14 @@ class CodexAppServer:
         if method == "item/completed":
             item = parameters.get("item") or {}
             notify_settled = False
-            if item.get("type") == "contextCompaction" and self.compacting:
-                self.compacting = False
-                notify_settled = True
+            compaction_done = False
+            if item.get("type") == "contextCompaction":
+                if self.compacting:
+                    self.compacting = False
+                    notify_settled = True
+                if not self._active_compaction_notified:
+                    self._active_compaction_notified = True
+                    compaction_done = True
             if item.get("type") == "collabAgentToolCall":
                 self.sync_collab_agent_states(item)
             if item.get("id"):
@@ -998,6 +1048,8 @@ class CodexAppServer:
                     notify_settled = True
             if self.on_activity is not None:
                 self.on_activity(item.get("type") == "agentMessage")
+            if compaction_done and self.on_compaction_completed is not None:
+                self.on_compaction_completed()
             if notify_settled:
                 async with self.settled:
                     self.settled.notify_all()
@@ -1039,6 +1091,7 @@ class CodexAppServer:
 
         self.active_turn_ids.discard(turn_id)
         self.compacting = False
+        self._active_compaction_notified = False
         self.clear_turn_items(turn_id)
         completed = [client for client, target in self.pending_inputs.items() if target == turn_id]
         if (

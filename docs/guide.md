@@ -23,7 +23,7 @@ Pick between the three primary task and evolution workflows based on what you ar
 | `task-inference` | Direct single-layer run for LLM or deep-learning serving on a fixed model, accelerator chip, and workload | Stage and Roofline profiling first (`target_profile.md` and per-seat `runtime/eval/workers/<seat>/`), persistent compiler cache under `<cache-dir>/workflows/task-inference/`, and auto-mounted `skills/inference/` tools |
 | `rsi-default` (default when omitted) | Standard or long unattended run where workflow rules may become a bottleneck, or evolving a reusable `--workflow` folder from `--reference` runs | Launches a pre-seeded inner `task-default` or `task-inference` session with zero outer cold-start LLM overhead, keeps outer supervision sleeping at 0 tokens while progress is healthy, and evolves workflow prompts and hooks live when recurring process bottlenecks appear |
 
-ForeRSI also ships `forersi-maintain` for repository maintenance alongside `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge-live`, `sidecar-knowledge-distill`, and `sidecar-knowledge-survey` for blind verification, pool repair, live trajectory synthesis, cross-session distillation, and primary-source domain surveys.
+ForeRSI also ships `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge-live`, `sidecar-knowledge-distill`, and `sidecar-knowledge-survey` for blind verification, pool repair, live trajectory synthesis, cross-session distillation, and primary-source domain surveys (while Layer-3 repository maintenance lives as the interactive `.agents/skills/forersi-maintain/SKILL.md` skill).
 
 Launch `task-inference` directly in a single layer when you want every token focused on your serving cluster:
 
@@ -202,7 +202,7 @@ Pass `--knowledge` on the command line to snapshot read-only packages or `<pkg>/
 
 The Coordinator also discovers unmounted packages under `local/knowledge/` and `knowledge/`, and `--reference` runs inherit snapshots automatically.
 
-Built-in workflows pre-mount matching packages via `BaseWorkflow.knowledge`: `task-default` mounts `general`, `task-inference` mounts `general` and `inference`, `rsi-default` and `forersi-maintain` mount `workflows`, and `sidecar-knowledge-*` mounts `general/research-and-learning` plus parent snapshots.
+Built-in workflows pre-mount matching packages via `BaseWorkflow.knowledge`: `task-default` mounts `general`, `task-inference` mounts `general` and `inference`, `rsi-default` mounts `workflows`, and `sidecar-knowledge-*` mounts `general/research-and-learning` plus parent snapshots.
 
 Roles read full nine-section `<category>/<slug>.md` articles and `<category>/<slug>/` companion scripts beyond `index.md`.
 
@@ -448,9 +448,9 @@ You do not need to wait for a round to finish before changing course. Message th
 Enabled companion sidecars (`sidecar-checker`, `sidecar-watchdog`, and `sidecar-knowledge-live`) mount under `<session>/subworkflows/<sidecar>/` at zero tokens as soon as the task is published. Each keeps its own runtime state, transcripts, and workspaces inside that folder, while `sidecar-knowledge-live` publishes curated nine-section articles to `<session>/knowledge/`:
 
 - Watchdog circuit breaker: Sleeps at zero idle tokens during healthy runs. Routine wakeups inspect diffs, exit codes, queue backlogs, idle-hardware spinning, and expected versus measured trajectories, keeping healthy turns quiet (`normal`) while steering drifted turns with objective facts and repairing invalid pool records.
-- Watchdog periodic reflection: Runs every `watchdog_reflection_interval` cycles (default 5, 0 to disable; adjustable live and synced across `rsi-default` inner runs) to evaluate primary bottlenecks, gain magnitude, iteration speed, token/USD efficiency, tree diversity, and supervision spend share.
-- Live knowledge curation: `sidecar-knowledge-live` runs an opening pass after `#0` settles and then wakes on new progress or direct messages. `knowledge-1` edits an isolated private draft (`runtime/workflow/draft/`), checks path and relative-link safety, rebuilds recursive `index.md` files, and publishes atomically to `<session>/knowledge/`, while `Watchdog` spot-checks published cards asynchronously against primary evidence.
-- Non-blocking blind-spot scouting: Runs one bounded scout once `#0`, `target_profile.md`, and `reference_landmarks.json` settle (staying dormant on self-contained or ultra-short tasks), and scouts again on stagnation, disproof streaks, or Coordinator and Watchdog requests (routing outer `rsi-default` requests into `<inner_session>/knowledge/` and flagging unbenchmarked priors in Sections 5 and 6).
+- Watchdog periodic reflection: Runs every 5 patrol cycles to evaluate primary bottlenecks, gain magnitude, iteration speed, token/USD efficiency, tree diversity, and supervision spend share.
+- Live knowledge curation: `sidecar-knowledge-live` runs an opening pass after `#0` settles and then wakes on new progress or direct messages. `knowledge-1` edits `<session>/knowledge/` directly, checks symlink/link safety and the 25 KB card cap, rebuilds recursive `index.md` files atomically, and syncs FTS5 search, while `Watchdog` spot-checks cards asynchronously against primary evidence.
+- Non-blocking blind-spot scouting: Runs one bounded scout during the opening pass after `#0`, `target_profile.md`, and `reference_landmarks.json` settle, and scouts again on direct teammate, `Watchdog`, or `Coordinator` requests or calm periodic digests (routing outer `rsi-default` requests into `<inner_session>/knowledge/` and flagging unbenchmarked priors in Sections 5 and 6).
 - Standalone sidecar runs: Run `sidecar-watchdog --reference` externally to inspect any session, distill completed sessions with `sidecar-knowledge-distill`, or survey upstream repositories and papers with `sidecar-knowledge-survey`.
 
 <details>
@@ -460,7 +460,7 @@ By default, `Experimenter` seats run benchmarks from `runtime/eval/workers/<seat
 
 When benchmarks must run manually on an external cluster, set Experimenter concurrency to 0 (press `b` or ask the Coordinator) after in-flight runs finish. Once a candidate enters the experiment queue, open `<output-dir>/<session>/explorations/<id>/record.md` to inspect its workspace path (`workspaces/<id>/`) and benchmark request.
 
-After running the benchmark externally, save raw logs and diagnostic outputs under the node's `artifacts/` folder and message the Coordinator with the candidate ID, run label (such as `"fast"` or `"full"`), primary numeric metrics, pass/fail check flags, artifact paths, and elapsed time. The Coordinator records the `ExperimentResultRecord` through `relay_experiment_result` (the same schema `Experimenter` uses in `submit_result`) and wakes the owning `Explorer` immediately.
+After running the benchmark externally, save raw logs and diagnostic outputs under the node's `artifacts/` folder and message the Coordinator with the candidate ID, run label (such as `"fast"` or `"full"`), explicit `kind` (`"canonical"`, `"diagnostic"`, or `"early_stopped"`), primary numeric metrics with per-metric `direction` (`"higher"` or `"lower"`) and optional `unit`, pass/fail check flags, artifact paths, and elapsed time. The Coordinator records the `ExperimentResultRecord` through `relay_experiment_result` (the same schema `Experimenter` uses in `submit_result`) and wakes the owning `Explorer` immediately.
 
 </details>
 
@@ -487,7 +487,7 @@ Click `[Details]` or the alert headline on any terminal pane, or press `d` in `W
 
 Each exploration card places `#ID` on its top border and pairs total node runtime with phase durations across Explore, Queue, Experiment, and Review. Passive waits name what the branch is waiting on: queued for experiment, awaiting conclusion, monitoring inner run (`rsi-default`), queued for review, reviewing, awaiting closeout, awaiting quota, or sign in required.
 
-Each eligible Explorer seat starts with a real `#ID` (`Selecting`, displaying its live cognitive step across Studying sources, Reflecting, Selecting direction, or Experimenting with live minute timers) instead of a synthetic placeholder card. Double-clicking any active card, or pressing `Enter`, opens that seat's live terminal conversation.
+While an Explorer seat is researching in `STUDY` or diagnosing in `REFLECT` before opening a branch, the graph shows its live provisional card (`Studying sources` or `Reflecting` with live minute timers); once `open_node` registers the branch, it transitions directly into a real `#ID` card in `Exploring`. Double-clicking any active card, or pressing `Enter`, opens that seat's live terminal conversation.
 
 Cards align up to three metrics in `#0` condition order, leading each row with net gain over the strongest measured parent. Full `"valid"` runs appear green when improved, rose when regressed, and sky when flat; fast `"reference"` screens stay amber and turn rose on a drop.
 

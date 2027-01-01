@@ -22,7 +22,6 @@ Each built-in workflow documents its roles, directory conventions, and extension
 | Workflow | `rsi-default` | Default entry workflow that supervises inner task runs and evolves a workflow directory live | [rsi/default/README.md](../src/forersi/workflows/rsi/default/README.md) |
 | Task | `task-default` | Direct single-layer workflow for parallel exploration, benchmark runs, and blind verification | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
 | Task | `task-inference` | Direct single-layer workflow that profiles GPU limits and optimizes LLM serving engines | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
-| Infrastructure | `forersi-maintain` | Updates ForeRSI runtimes, terminal, workflows, and docs in Git worktrees | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
 | Sidecar | `sidecar-checker` | Reviews baselines, imports, and candidate promotions in a fresh session | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
 | Sidecar | `sidecar-watchdog` | Runs incremental circuit-breaker checks and periodic strategic reflections to steer or reset drifted workers | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
 | Sidecar | `sidecar-knowledge-live` | Curates settled empirical trajectories and scouts uncovered primary blind spots into `<session>/knowledge/` | [sidecar/knowledge/live/README.md](../src/forersi/workflows/sidecar/knowledge/live/README.md) |
@@ -205,7 +204,7 @@ Keyword-only parameters bound in `register_agent_tool` (`author=self`) stay in P
 
 Agent panes start in an isolated `self.agent_working_directory` inside the ForeRSI state directory so parent repositories' `AGENTS.md` or `CLAUDE.md` rules do not leak into task runs, while `self.working_directory` stays at the host launch directory.
 
-Set `binds_launch_repository_cwd = True` on a subclass only when agents work directly inside the launch repo and inherit its instructions, as `forersi-maintain` does.
+Set `binds_launch_repository_cwd = True` on a subclass only when custom agents work directly inside the launch repository and inherit its instructions.
 
 Write large artifacts or evaluation logs to disk and pass their path between workgroups instead of pasting transcripts into chat. Loopback MCP tools, `delegate_subagent`, and Pi's native hook fold outputs over 16 KB inline and save full logs under `<session>/runtime/tool_outputs/` (retaining up to 128 files or 64 MB). Codex, Claude Code, and Antigravity pair loopback MCP folding with their native CLI shell caps.
 
@@ -215,18 +214,18 @@ At clean step boundaries, check `check_boundary_rotation_due(agent)` and retire 
 
 Rotation onto a `-2` or `-3` successor seat happens only after two auto-compactions fire and context usage rebounds to the 55% high-water mark. Rotation is decoupled from candidate non-adoption, keeping active nodes, worktrees, and in-flight experiments bound to the logical seat.
 
-Anchor turns (Turn 1, 55% boundary rotation, model-quota failover, and task updates) deliver a single-source Turn-1 briefing under 12 KB with stable prefix bytes. In-place credential switches and `preempt_steer` preserve the live session without re-injecting `Turn1Briefing`, and `Checker` reviews stay zero-context:
+Anchor turns (Turn 1, boundary rotation, model-quota failover, and task updates) deliver a single deduplicated handoff block under 12 KB with stable prefix bytes. In-place credential switches and `preempt_steer` preserve the live session without re-injecting a Turn-1 handoff, and `Checker` reviews stay zero-context:
 
 | Lifecycle transition | Persisted files under `<session>/runtime/` | What carries forward |
 | --- | --- | --- |
-| Same-window auto-compaction (`< 2` compactions or `< 55%` refill) | Active raw transcript under `harnesses/` + `workflow/heritage/<workgroup>--<seat_base>_index.md` | System KV prefix stays untouched; a plain-language tail note points to the full raw transcript, active `operator_intent.md`, and working register so the agent re-reads firsthand context |
-| Post-2-compaction 55% boundary rotation or model-quota failover | Latest 3 shifts' raw transcripts under `harnesses/`, `workflow/heritage/<workgroup>--<seat_base>_index.md`, `registers/<seat>.md` | Direct full-read paths to the latest 3 shifts' lossless raw transcripts, a chronological index for earlier shifts on demand, complete seat register (with protected bottom scratchpad), and `< 12 KB` live pointers |
+| Same-window auto-compaction (below rotation watermark) | Active raw transcript under `harnesses/` + `workflow/heritage/<workgroup>--<seat_base>_index.md` | System KV prefix stays untouched; a single plain-language tail note points to the filtered text transcript, full raw transcript, active `operator_intent.md`, and live workspace anchors so the agent re-reads firsthand context |
+| Clean boundary rotation or model-quota failover | Latest 3 shifts' raw transcripts under `harnesses/` + `workflow/heritage/<workgroup>--<seat_base>_index.md` | Direct full-read paths to the latest 3 shifts' filtered and lossless raw transcripts, a chronological index for earlier shifts on demand, and one deduplicated `< 12 KB` handoff block of live disk anchors |
 
 ## Extend `TaskDefaultWorkflow`
 
 If your domain fits parallel exploration, benchmark evaluation, and blind promotion, subclass `TaskDefaultWorkflow` instead of building worker pools from scratch. Subclasses inherit the full exploration and evaluation runtime while letting you layer domain prompts, knowledge packages, and validation hooks:
 
-- Nonlinear 6-step `Explorer` StateGraph: Connects `STUDY`, `REFLECT`, `SELECT_DIRECTION`, `WORK`, `AWAIT_EXPERIMENT`, and `BLIND_CHECK`, allowing entry to `BLIND_CHECK` from `STUDY`, `SELECT_DIRECTION`, or `WORK`. Branches open isolated checkouts from any settled parent (`#0`, a frontier mature node, a historical node, a multi-parent merge, or a greenfield root) and reclaim checkouts after exporting `workspace.patch`.
+- Nonlinear 5-step `Explorer` StateGraph: Connects `STUDY`, `REFLECT`, `WORK`, `AWAIT_EXPERIMENT`, and `BLIND_CHECK`, allowing entry to `BLIND_CHECK` from `WORK`, `STUDY`, or `REFLECT` once a node is open. Branches open isolated checkouts directly from `STUDY`/`REFLECT` via `open_node` from any settled parent (`#0`, a frontier mature node, a historical node, a multi-parent merge, or a greenfield root) and reclaim checkouts after exporting `workspace.patch`.
 - Dual-engine primary research: Combines mounted nine-section `knowledge/` articles (plus `<category>/<slug>/` probes) with newly fetched external repos and papers in session-scoped `runtime/research/{repos,literature}` (falling back to `SharedCache` when offline pre-staged copies exist). Every role treats cards, skills, papers, vendor libraries, and prior records as falsifiable hypotheses; whenever a settled node disproves a cited card, `sidecar-knowledge-live` wakes immediately to revise or delete it in place.
 - First-principles modeling and clean rebuilds: Combines problem-structure modeling, architectural simplification from a clean parent or `#0`, cross-branch synthesis, and lock-free `STUDY` research. Inside `WORK`, explorers probe risky assumptions cheaply, queue experiments via `submit_experiment`, read raw logs and `artifacts/`, and route all acceptances or retirements through independent `Checker`.
 - Single-source SQLite lineage: `ExplorationPool` renders a structured `record.md` under 8 KB directly from `lineage.sqlite3` and projects the whole-tree overview into `explorations/exploration_map.md`.
@@ -281,13 +280,13 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             )
 ```
 
-Templates in `PACKAGE_DIR / "prompts"` override named blocks from `task-default` via `{% extends "task-default/explorer/work.j2" %}` (or `study.j2` / `select_direction.j2`).
+Templates in `PACKAGE_DIR / "prompts"` override named blocks from `task-default` via `{% extends "task-default/explorer/work.j2" %}` (or `study.j2` / `reflect.j2`).
 
-Built-in Turn-1 briefings and hot indexes summarize frontier line-count deltas against `#0`, largest modified modules, evaluation turnaround ratios, and `TaskConstraints` cadence settings. They also surface expected gains over strongest parents, unabsorbed stepping stones, top unclosed bottlenecks, and verified dead-end triples.
+Built-in handoff blocks and hot indexes summarize frontier line-count deltas against `#0`, largest modified modules, evaluation turnaround ratios, and `TaskConstraints` cadence settings. They also surface expected gains over strongest parents, unabsorbed stepping stones, top unclosed bottlenecks, and verified dead-end triples.
 
 ### Evaluation orchestration and stepping stones
 
-Each eligible `Explorer` slot receives its real `#N` (`status="selecting"`) and empty numeric workspace `workspaces/<N>/` at cycle start (legacy `<N>-<slug>/` checkouts remain compatible). Explorers copy or merge files directly from any settled parent directory under `workspaces/`, optionally record or update parent metadata anytime before settlement via `set_parents(parent_exploration_ids=[...])` (metadata-only, no auto-cloning), run optional pre-commit profiling via `submit_experiment` (returning to `SELECT_DIRECTION` or `STUDY` in `selecting`), or hand profiling/disproof work directly to `submit_for_check` for blind `Checker` settlement as `reference` or `retire`.
+Each `Explorer` slot researches read-only in `STUDY` (or `REFLECT`) and opens its real `#N` (`status="exploring"`) and numeric workspace `workspaces/<N>/` directly into `WORK` via `open_node` (legacy `<N>-<slug>/` checkouts remain compatible). Explorers copy or merge files directly from any settled parent directory under `workspaces/`, optionally update parent metadata anytime before settlement via `set_parents(parent_exploration_ids=[...])` (metadata-only, no auto-cloning), queue runs via `submit_experiment`, and settle via `submit_for_check` for blind `Checker` verification.
 
 `Experimenter` seats own benchmark orchestration inside per-seat `runtime/eval/workers/<seat>/` workspaces (isolated writes, peer-readable, with direct peer messaging). Each seat reads the full queue with `list_experiment_queue()`, runs single jobs, concurrent batches, or tiered fast-then-full checks, schedules `schedule_checkin` self-checks during background runs, and sleeps at zero tokens when idle.
 

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Typed exploration lineage models, execution-efficiency telemetry, and 1D active-work spans.
+"""Typed exploration lineage models and execution-efficiency telemetry.
 
 Owns the `ExplorationSubmission`, `ExplorationItem`, and `SessionProgress` domain contracts,
-execution-efficiency and evaluation-turnaround aggregators, and non-overlapping 1D active-work
-span interval algebra shared across `ExplorationPool` and runtime telemetry readers.
+execution-efficiency and evaluation-turnaround aggregators shared across `ExplorationPool` and
+runtime telemetry readers.
 """
 
 from __future__ import annotations
@@ -28,15 +28,12 @@ from pydantic import (
 )
 
 from forersi.workflow_runtimes.evaluation.report import (
-    ExecutionMode,
     ExperimentMetricResult,
     ExperimentResultRecord,
     MetricTarget,
     ResultVisibilityRole,
-    RetryEvaluationRecord,
-    StageEvaluationRecord,
 )
-from forersi.workflow_runtimes.types import BASELINE_ID, RequiredText, SingleLineText
+from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 
 __all__ = [
     "ACTIVE_EXPLORATION_STATUSES",
@@ -45,23 +42,17 @@ __all__ = [
     "EXPLORATION_NAME_FIELD_DESCRIPTION",
     "EXPLORATION_RECORD_FILENAME",
     "SETTLED_EXPLORATION_STATUSES",
-    "ExecutionEfficiencySummary",
     "ExplorationItem",
     "ExplorationItemStatus",
     "ExplorationNameInput",
     "ExplorationSubmission",
     "SessionProgress",
-    "claim_uncovered_active_work_window",
     "exploration_item_directory",
-    "format_item_execution_efficiency",
     "format_minute_duration",
     "format_seconds",
-    "latest_closed_overlap_end",
-    "merge_closed_active_work_interval",
     "normalize_external_ref_entry",
     "normalize_knowledge_ref_entry",
     "summarize_evaluation_turnaround_telemetry",
-    "summarize_execution_efficiency",
 ]
 
 EXPLORATIONS_DIR_NAME = "explorations"
@@ -129,7 +120,6 @@ def normalize_external_ref_entry(raw_entry: str) -> str:
 
 
 type ExplorationItemStatus = Literal[
-    "selecting",
     "pending_confirmation",
     "approved",
     "rejected",
@@ -143,7 +133,6 @@ type ExplorationItemStatus = Literal[
 
 ACTIVE_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
     {
-        "selecting",
         "pending_confirmation",
         "approved",
         "exploring",
@@ -214,10 +203,6 @@ class ExplorationSubmission(BaseModel):
             "Experimenter holds full authority to optimize execution, batching, tiering, and warm "
             "reuse); null when no experiment run is needed."
         ),
-    )
-    required_units: PositiveInt = Field(
-        default=1,
-        description="Number of units from experiment_resources.units required concurrently by the experiment.",
     )
     expected_duration_seconds: PositiveInt | None = Field(
         default=None,
@@ -316,13 +301,6 @@ class ExplorationItem(ExplorationSubmission):
         description="Path within the item's directory to its Markdown plan, design notes, experiments and conclusions.",
     )
     status: ExplorationItemStatus = "pending_confirmation"
-    direction_committed: bool = Field(
-        default=True,
-        description=(
-            "True once `submit_exploration_item` commits the direction into `WORK`; "
-            "False while auto-allocated in `selecting`."
-        ),
-    )
     branch_stop_reason: RequiredText | None = Field(
         default=None,
         description="Why the workflow stopped this branch early, independent of the item's status.",
@@ -358,24 +336,11 @@ class ExplorationItem(ExplorationSubmission):
     active_work_seconds: FiniteFloat | None = Field(
         default=None,
         ge=0,
-        description="Cumulative active work seconds spent executing turns, experiments, and reviews on this node (excluding parked/suspended idle spans).",
-    )
-    active_work_started_at_seconds: FiniteFloat | None = Field(
-        default=None,
-        ge=0,
-        description="Active session runtime in seconds when an in-flight turn or experiment span began on this node, or None when idle/settled.",
+        description="Optional legacy or externally recorded active work seconds for read-only compatibility.",
     )
     evaluation_step: PositiveInt | None = Field(
         default=None,
         description="1-based completion order of the latest evaluation across the session.",
-    )
-    prior_stage_evaluations: list[StageEvaluationRecord] = Field(
-        default_factory=list,
-        description="Archived stage evaluations preserved across `advance_experiment` iterations.",
-    )
-    prior_retry_evaluations: list[RetryEvaluationRecord] = Field(
-        default_factory=list,
-        description="Archived attempt timings preserved across `retry_experiment` resets.",
     )
     experiment_commands: list[RequiredText] = Field(
         default_factory=list,
@@ -394,10 +359,6 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         ge=0,
         description="Measured resource-unit-seconds (`wall_seconds * leased_units`) of the latest completed run.",
-    )
-    execution_mode: ExecutionMode | None = Field(
-        default=None,
-        description="Execution launch mode ('hot_reload', 'warm_reuse', or 'cold_start') of the latest evaluation.",
     )
     topology_key: SingleLineText = Field(
         default="default",
@@ -457,6 +418,24 @@ class ExplorationItem(ExplorationSubmission):
     checker_model: SingleLineText | None = None
     experimenter_name: SingleLineText | None = None
     experimenter_model: SingleLineText | None = None
+    experiment_claimed_by: SingleLineText | None = Field(
+        default=None,
+        description="Logical seat name of the Experimenter currently owning this queued or running evaluation.",
+    )
+    experiment_requested_label: SingleLineText | None = Field(
+        default=None,
+        description="Requested evaluation label/mode supplied when enqueuing this candidate.",
+    )
+    experiment_run_seq: int = Field(
+        default=0,
+        ge=0,
+        description="Monotonic per-node run counter determining `artifacts/run-NN` subdirectories.",
+    )
+    experiment_started_at_elapsed: FiniteFloat | None = Field(
+        default=None,
+        ge=0,
+        description="Active session elapsed seconds when an Experimenter claimed this evaluation.",
+    )
     workflow_source: SingleLineText | None = None
     submitted_workspace_fingerprint: SingleLineText | None = Field(
         default=None,
@@ -466,6 +445,14 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Deterministic content fingerprint captured when the latest measurement settled.",
     )
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_legacy_status(cls, value: object) -> object:
+        """Map retired `'selecting'` rows from legacy sessions transparently onto `'exploring'`."""
+        if value == "selecting":
+            return "exploring"
+        return value
 
     @field_validator("causal_notes")
     @classmethod
@@ -510,9 +497,9 @@ class ExplorationItem(ExplorationSubmission):
         return self.model_copy(update={"experiment_results": projected})
 
     def has_clean_experiment_result(self) -> bool:
-        """Return True when at least one non-early-stopped result passed all checks."""
+        """Return True when at least one canonical result passed all checks."""
         return any(
-            not rec.early_stopped and (not rec.checks or all(rec.checks.values()))
+            rec.kind == "canonical" and (not rec.checks or all(rec.checks.values()))
             for rec in self.experiment_results
         )
 
@@ -536,45 +523,14 @@ class ExplorationItem(ExplorationSubmission):
         return max(1, round(span)) if span > 0.0 else 0
 
     def total_experiment_seconds(self) -> int:
-        """Return cumulative measured benchmark wall-clock seconds across all stages and retries."""
-        prior_stage_secs = sum(
-            stage.effective_duration_seconds() for stage in self.prior_stage_evaluations
-        )
-        prior_retry_secs = sum(
-            retry.duration_seconds
-            for retry in self.prior_retry_evaluations
-            if retry.duration_seconds > 0
-        )
-        return prior_stage_secs + prior_retry_secs + self.current_experiment_seconds()
+        """Return measured benchmark wall-clock seconds for this node."""
+        return self.current_experiment_seconds()
 
     def total_experiment_unit_seconds(self) -> int:
-        """Return cumulative measured resource-unit-seconds across all stages and retries."""
-        unit_scale = max(1, self.required_units)
-        prior_stage_units = sum(
-            (
-                stage.unit_seconds
-                if stage.unit_seconds is not None and stage.unit_seconds > 0
-                else stage.effective_duration_seconds() * unit_scale
-            )
-            for stage in self.prior_stage_evaluations
-            if (stage.unit_seconds or stage.effective_duration_seconds()) > 0
-        )
-        prior_retry_units = sum(
-            (
-                retry.unit_seconds
-                if retry.unit_seconds is not None and retry.unit_seconds > 0
-                else retry.duration_seconds * unit_scale
-            )
-            for retry in self.prior_retry_evaluations
-            if (retry.unit_seconds or retry.duration_seconds) > 0
-        )
-        current_secs = self.current_experiment_seconds()
-        latest_units = (
-            self.experiment_unit_seconds
-            if self.experiment_unit_seconds is not None and self.experiment_unit_seconds > 0
-            else current_secs * unit_scale
-        )
-        return prior_stage_units + prior_retry_units + max(0, latest_units)
+        """Return measured resource-unit-seconds for this node."""
+        if self.experiment_unit_seconds is not None and self.experiment_unit_seconds > 0:
+            return int(self.experiment_unit_seconds)
+        return max(0, self.current_experiment_seconds())
 
     def node_lifespan_seconds(self, current_elapsed_seconds: float | None = None) -> int | None:
         """Return session-clock lifespan from node creation to settlement (or live clock)."""
@@ -598,220 +554,31 @@ class ExplorationItem(ExplorationSubmission):
         return max(1, round(raw_span)) if raw_span > 0.0 else 0
 
     def node_duration_seconds(self, current_elapsed_seconds: float | None = None) -> int | None:
-        """Return active work seconds spent on this node, falling back to session lifespan for legacy rows.
+        """Return node lifespan seconds (or legacy `active_work_seconds`), floored by experiment time.
 
-        Always respects `total_experiment_seconds()` as the physical lower bound so externally
-        relayed or fast-harness runs with explicit benchmark durations never under-report, while
-        excluding idle/parked spans when `active_work_seconds` is tracked.
+        Uses creation/evaluation/settlement timestamps (`started_at_seconds`, `measured_at_seconds`,
+        `completed_at_seconds`) with zero per-turn SQLite span writes. Preserves legacy
+        `active_work_seconds` on settled rows (or rows without `started_at_seconds`), while
+        ensuring resumed active rows keep advancing on `node_lifespan_seconds()` so live displays
+        and spot-check timers never freeze.
         """
         experiment_seconds = self.total_experiment_seconds()
-        allows_live_open_span = (
-            self.exploration_id == BASELINE_ID or self.status not in SETTLED_EXPLORATION_STATUSES
-        )
+        lifespan_secs = self.node_lifespan_seconds(current_elapsed_seconds)
         if self.active_work_seconds is not None:
             total_work = float(self.active_work_seconds)
-            if (
-                allows_live_open_span
-                and self.active_work_started_at_seconds is not None
-                and current_elapsed_seconds is not None
-            ):
-                total_work += max(
-                    0.0, float(current_elapsed_seconds) - float(self.active_work_started_at_seconds)
-                )
             work_secs = max(1, round(total_work)) if total_work > 0.0 else 0
-            return max(experiment_seconds, work_secs)
-        if (
-            allows_live_open_span
-            and self.active_work_started_at_seconds is not None
-            and current_elapsed_seconds is not None
-        ):
-            live_delta = max(
-                0.0, float(current_elapsed_seconds) - float(self.active_work_started_at_seconds)
-            )
-            work_secs = max(1, round(live_delta)) if live_delta > 0.0 else 0
-            return max(experiment_seconds, work_secs)
+            if self.status in SETTLED_EXPLORATION_STATUSES or lifespan_secs is None:
+                return max(experiment_seconds, work_secs)
+            return max(experiment_seconds, work_secs, lifespan_secs)
         if (
             self.status in SETTLED_EXPLORATION_STATUSES
             and self.reused_from
             and self.started_at_seconds is None
         ):
             return experiment_seconds if experiment_seconds > 0 else None
-        lifespan_secs = self.node_lifespan_seconds(current_elapsed_seconds)
         if lifespan_secs is not None:
             return max(experiment_seconds, lifespan_secs)
         return experiment_seconds if experiment_seconds > 0 else None
-
-
-@dataclass(frozen=True, slots=True)
-class ExecutionEfficiencySummary:
-    """Session-wide `hot_reload / warm_reuse / cold_start` hit counts and load-vs-eval time split."""
-
-    total_runs: int = 0
-    hot_reload_runs: int = 0
-    warm_reuse_runs: int = 0
-    cold_start_runs: int = 0
-    unclassified_runs: int = 0
-    timed_runs: int = 0
-    startup_load_seconds: float = 0.0
-    active_eval_seconds: float = 0.0
-
-    @property
-    def warm_or_hot_runs(self) -> int:
-        """Return runs avoiding cold service/weight reloads (`hot_reload + warm_reuse`)."""
-        return self.hot_reload_runs + self.warm_reuse_runs
-
-    @property
-    def classified_runs(self) -> int:
-        """Return runs with an explicit `execution_mode` tag."""
-        return self.hot_reload_runs + self.warm_reuse_runs + self.cold_start_runs
-
-    @property
-    def warm_or_hot_pct(self) -> float | None:
-        """Return percentage (`0..100`) of classified runs using `hot_reload` or `warm_reuse`."""
-        if self.classified_runs <= 0:
-            return None
-        return round(self.warm_or_hot_runs / self.classified_runs * 100.0, 1)
-
-    @property
-    def load_share_pct(self) -> float | None:
-        """Return percentage (`0..100`) of timed benchmark runtime spent in startup/load."""
-        span = self.startup_load_seconds + self.active_eval_seconds
-        if span <= 0.0:
-            return None
-        return round(self.startup_load_seconds / span * 100.0, 1)
-
-    def format_summary(self, *, is_zh: bool = False) -> str:
-        """Format a compact human-readable execution-mode and startup-vs-eval split clause."""
-        if self.total_runs <= 0:
-            return "暂无已记录的评测运行" if is_zh else "0 evaluation runs recorded"
-        hit_pct = self.warm_or_hot_pct
-        if hit_pct is not None:
-            if is_zh:
-                parts: list[str] = []
-                if self.hot_reload_runs:
-                    parts.append(f"热加载 {self.hot_reload_runs} 次")
-                if self.warm_reuse_runs:
-                    parts.append(f"常驻复用 {self.warm_reuse_runs} 次")
-                if self.cold_start_runs or not parts:
-                    parts.append(f"冷启动 {self.cold_start_runs} 次")
-                if self.unclassified_runs > 0:
-                    parts.append(f"未标注 {self.unclassified_runs} 次")
-                mode_clause = f"{'、'.join(parts)}（热/常驻复用率 {hit_pct:.0f}%）"
-            else:
-                parts = []
-                if self.hot_reload_runs:
-                    parts.append(
-                        f"{self.hot_reload_runs} hot reload{'s' if self.hot_reload_runs != 1 else ''}"
-                    )
-                if self.warm_reuse_runs:
-                    parts.append(
-                        f"{self.warm_reuse_runs} warm reuse{'s' if self.warm_reuse_runs != 1 else ''}"
-                    )
-                if self.cold_start_runs or not parts:
-                    parts.append(
-                        f"{self.cold_start_runs} cold start{'s' if self.cold_start_runs != 1 else ''}"
-                    )
-                if self.unclassified_runs > 0:
-                    parts.append(f"{self.unclassified_runs} unrecorded")
-                mode_clause = f"{', '.join(parts)} ({hit_pct:.0f}% reused)"
-        else:
-            mode_clause = (
-                f"共 {self.total_runs} 次评测（未记录启动模式）"
-                if is_zh
-                else f"{self.total_runs} run{'s' if self.total_runs != 1 else ''} (launch mode not recorded)"
-            )
-        span = self.startup_load_seconds + self.active_eval_seconds
-        if self.timed_runs > 0 and span > 0.0:
-            load_pct = round(self.startup_load_seconds / span * 100.0)
-            eval_pct = max(0, 100 - load_pct)
-            load_lbl = format_seconds(round(self.startup_load_seconds))
-            eval_lbl = format_seconds(round(self.active_eval_seconds))
-            time_clause = (
-                f"；启动加载 {load_lbl}（{load_pct}%），有效评测 {eval_lbl}（{eval_pct}%）"
-                if is_zh
-                else f"; startup {load_lbl} ({load_pct}%), active eval {eval_lbl} ({eval_pct}%)"
-            )
-        else:
-            time_clause = ""
-        return f"{mode_clause}{time_clause}"
-
-
-def summarize_execution_efficiency(
-    items: Sequence[ExplorationItem],
-) -> ExecutionEfficiencySummary:
-    """Aggregate session-native `hot_reload / warm_reuse / cold_start` counts and load/eval times."""
-    total_runs = 0
-    hot_n = 0
-    warm_n = 0
-    cold_n = 0
-    uncls_n = 0
-    timed_n = 0
-    load_secs = 0.0
-    eval_secs = 0.0
-
-    def tally(
-        mode: ExecutionMode | None,
-        load_s: float | None,
-        active_s: float | None,
-    ) -> None:
-        nonlocal total_runs, hot_n, warm_n, cold_n, uncls_n, timed_n, load_secs, eval_secs
-        total_runs += 1
-        if mode == "hot_reload":
-            hot_n += 1
-        elif mode == "warm_reuse":
-            warm_n += 1
-        elif mode == "cold_start":
-            cold_n += 1
-        else:
-            uncls_n += 1
-        if load_s is not None or active_s is not None:
-            timed_n += 1
-            if load_s is not None and load_s > 0.0:
-                load_secs += float(load_s)
-            if active_s is not None and active_s > 0.0:
-                eval_secs += float(active_s)
-
-    for item in items:
-        if item.reused_from is not None or item.status == "rejected":
-            continue
-        for stage in item.prior_stage_evaluations:
-            if (
-                stage.measurements
-                or stage.duration_seconds > 0
-                or stage.execution_mode is not None
-                or stage.startup_load_seconds is not None
-                or stage.active_eval_seconds is not None
-            ):
-                tally(
-                    stage.execution_mode,
-                    stage.startup_load_seconds,
-                    stage.active_eval_seconds,
-                )
-        has_current_eval = bool(
-            item.experiment_result is not None
-            or item.measurements
-            or item.execution_mode is not None
-            or item.startup_load_seconds is not None
-            or item.active_eval_seconds is not None
-            or (item.experiment_duration_seconds or 0) > 0
-        )
-        if has_current_eval:
-            tally(
-                item.execution_mode,
-                item.startup_load_seconds,
-                item.active_eval_seconds,
-            )
-
-    return ExecutionEfficiencySummary(
-        total_runs=total_runs,
-        hot_reload_runs=hot_n,
-        warm_reuse_runs=warm_n,
-        cold_start_runs=cold_n,
-        unclassified_runs=uncls_n,
-        timed_runs=timed_n,
-        startup_load_seconds=round(load_secs, 2),
-        active_eval_seconds=round(eval_secs, 2),
-    )
 
 
 def summarize_evaluation_turnaround_telemetry(
@@ -819,42 +586,32 @@ def summarize_evaluation_turnaround_telemetry(
     *,
     oldest_queued_wait_seconds: int = 0,
 ) -> str:
-    """Summarize domain-neutral `t_screen / t_full` ratio, startup share, warm/hot reuse, and queue wait."""
+    """Summarize domain-neutral `t_screen / t_full` ratio, startup share, and queue wait."""
     screen_durs: list[float] = []
     full_durs: list[float] = []
-
-    def record_run(
-        dur: float | None,
-        load_s: float | None,
-        active_s: float | None,
-        measurements: Sequence[ExperimentMetricResult],
-    ) -> None:
-        eff_dur = float(dur or 0.0) or (float(load_s or 0.0) + float(active_s or 0.0))
-        if eff_dur <= 0.0:
-            return
-        if any(m.status == "valid" and m.value is not None for m in measurements):
-            full_durs.append(eff_dur)
-        elif any(m.status == "reference" and m.value is not None for m in measurements):
-            screen_durs.append(eff_dur)
+    timed_n = 0
+    load_secs = 0.0
+    eval_secs = 0.0
 
     for item in items:
         if item.reused_from is not None or item.status == "rejected":
             continue
-        for st in item.prior_stage_evaluations:
-            record_run(
-                st.duration_seconds,
-                st.startup_load_seconds,
-                st.active_eval_seconds,
-                st.measurements,
-            )
-        record_run(
-            item.experiment_duration_seconds,
-            item.startup_load_seconds,
-            item.active_eval_seconds,
-            item.measurements,
+        if item.startup_load_seconds is not None or item.active_eval_seconds is not None:
+            timed_n += 1
+            if item.startup_load_seconds and item.startup_load_seconds > 0.0:
+                load_secs += float(item.startup_load_seconds)
+            if item.active_eval_seconds and item.active_eval_seconds > 0.0:
+                eval_secs += float(item.active_eval_seconds)
+        eff_dur = float(item.experiment_duration_seconds or 0.0) or (
+            float(item.startup_load_seconds or 0.0) + float(item.active_eval_seconds or 0.0)
         )
+        if eff_dur <= 0.0:
+            continue
+        if any(m.status == "valid" and m.value is not None for m in item.measurements):
+            full_durs.append(eff_dur)
+        elif any(m.status == "reference" and m.value is not None for m in item.measurements):
+            screen_durs.append(eff_dur)
 
-    exec_eff = summarize_execution_efficiency(items)
     recent_screen, recent_full = screen_durs[-8:], full_durs[-8:]
     t_screen = round(float(median(recent_screen))) if recent_screen else None
     t_full = round(float(median(recent_full))) if recent_full else None
@@ -873,64 +630,16 @@ def summarize_evaluation_turnaround_telemetry(
             f"recent `screen` median {t_screen}s (n={len(recent_screen)}, 0 `full` runs)"
         )
 
-    span = exec_eff.startup_load_seconds + exec_eff.active_eval_seconds
-    startup_share = (
-        (exec_eff.startup_load_seconds / span) if (exec_eff.timed_runs > 0 and span > 0.0) else None
-    )
+    span = load_secs + eval_secs
+    startup_share = (load_secs / span) if (timed_n > 0 and span > 0.0) else None
     if startup_share is not None:
         clauses.append(
-            f"startup/load share {round(startup_share * 100.0)}% ({round(exec_eff.startup_load_seconds)}s startup vs "
-            f"{round(exec_eff.active_eval_seconds)}s active eval across {exec_eff.timed_runs} timed run(s))"
-        )
-    if exec_eff.classified_runs > 0:
-        hit_pct = round(exec_eff.warm_or_hot_runs / exec_eff.classified_runs * 100.0)
-        clauses.append(
-            f"warm/hot reuse {hit_pct}% ({exec_eff.warm_or_hot_runs}/{exec_eff.classified_runs})"
+            f"startup/load share {round(startup_share * 100.0)}% ({round(load_secs)}s startup vs "
+            f"{round(eval_secs)}s active eval across {timed_n} timed run(s))"
         )
     if oldest_queued_wait_seconds > 0:
         clauses.append(f"oldest queued wait {oldest_queued_wait_seconds}s")
-    if not clauses:
-        return ""
-
-    flags: list[str] = []
-    if ratio is not None and ratio >= 0.55:
-        flags.append(
-            f"`t_screen/t_full`={ratio:.2f} (>=0.55: two separate passes spend nearly 2x wall-clock; "
-            "consider folding opening invariant/regression early-stop gates into a single-pass `full` pipeline or trimming `screen` cost)"
-        )
-    if startup_share is not None and startup_share >= 0.45:
-        flags.append(
-            f"startup/load={round(startup_share * 100.0)}% (>=45%: amortize via `<0.1s` offline-prechecked `warm_reuse`/`hot_reload` batches or single-pass progressive early-stop `full` runs)"
-        )
-    ref_dur = t_full or t_screen or 180
-    if oldest_queued_wait_seconds >= max(300, round(ref_dur * 1.5)):
-        flags.append(
-            f"oldest queued wait {oldest_queued_wait_seconds}s exceeds 1.5x median run ({ref_dur}s)"
-        )
-    return "; ".join(clauses) + (f" [{' ; '.join(flags)}]" if flags else "")
-
-
-def format_item_execution_efficiency(
-    item: ExplorationItem,
-    *,
-    is_zh: bool = False,
-) -> str:
-    """Format a compact per-node execution mode and startup/active-eval timing tag."""
-    mode_labels = (
-        {"hot_reload": "热加载", "warm_reuse": "常驻复用", "cold_start": "冷启动"}
-        if is_zh
-        else {"hot_reload": "hot reload", "warm_reuse": "warm reuse", "cold_start": "cold start"}
-    )
-    parts: list[str] = []
-    if item.execution_mode:
-        parts.append(mode_labels.get(item.execution_mode, item.execution_mode.replace("_", " ")))
-    if item.startup_load_seconds is not None or item.active_eval_seconds is not None:
-        load_s = round(float(item.startup_load_seconds or 0.0), 1)
-        act_s = round(float(item.active_eval_seconds or 0.0), 1)
-        parts.append(
-            f"加载 {load_s:g}s，评测 {act_s:g}s" if is_zh else f"load {load_s:g}s, eval {act_s:g}s"
-        )
-    return ("，" if is_zh else ", ").join(parts)
+    return "; ".join(clauses)
 
 
 @dataclass(frozen=True)
@@ -1015,91 +724,3 @@ def normalize_knowledge_ref_entry(
     if not rel_knowledge or rel_knowledge.lower().endswith("/index.md"):
         return "", False
     return rel_knowledge, explicit_disproved
-
-
-def merge_closed_active_work_interval(
-    intervals: Sequence[tuple[float, float]],
-    start: float,
-    end: float,
-) -> list[tuple[float, float]]:
-    """Merge `[start, end]` into sorted non-overlapping 1D closed intervals."""
-    lower_bound = round(max(0.0, min(float(start), float(end))), 3)
-    upper_bound = round(max(lower_bound, max(float(start), float(end))), 3)
-    if upper_bound <= lower_bound:
-        return list(intervals)
-    merged: list[tuple[float, float]] = []
-    inserted = False
-    for interval_start, interval_end in intervals:
-        if interval_end < lower_bound:
-            merged.append((interval_start, interval_end))
-        elif interval_start > upper_bound:
-            if not inserted:
-                merged.append((lower_bound, upper_bound))
-                inserted = True
-            merged.append((interval_start, interval_end))
-        else:
-            lower_bound = min(lower_bound, interval_start)
-            upper_bound = max(upper_bound, interval_end)
-    if not inserted:
-        merged.append((lower_bound, upper_bound))
-    return merged
-
-
-def claim_uncovered_active_work_window(
-    intervals: Sequence[tuple[float, float]],
-    start: float,
-    end: float,
-    *,
-    max_seconds: float | None = None,
-) -> tuple[float, list[tuple[float, float]]]:
-    """Claim up to `max_seconds` of uncovered 1D time inside `[start, end]` and merge claimed slices."""
-    lower_bound = round(max(0.0, float(start)), 3)
-    upper_bound = round(max(lower_bound, float(end)), 3)
-    budget = (
-        upper_bound - lower_bound
-        if max_seconds is None
-        else max(0.0, min(upper_bound - lower_bound, float(max_seconds)))
-    )
-    if upper_bound <= lower_bound or budget <= 0.0:
-        return 0.0, list(intervals)
-    remaining = budget
-    claimed = 0.0
-    cursor = lower_bound
-    claimed_slices: list[tuple[float, float]] = []
-    for interval_start, interval_end in intervals:
-        if interval_end <= cursor:
-            continue
-        if interval_start >= upper_bound:
-            break
-        if interval_start > cursor and remaining > 0.0:
-            gap_end = min(upper_bound, interval_start)
-            take = min(remaining, gap_end - cursor)
-            if take > 0.0:
-                claimed_slices.append((cursor, round(cursor + take, 3)))
-                claimed += take
-                remaining -= take
-        cursor = max(cursor, interval_end)
-    if cursor < upper_bound and remaining > 0.0:
-        take = min(remaining, upper_bound - cursor)
-        if take > 0.0:
-            claimed_slices.append((cursor, round(cursor + take, 3)))
-            claimed += take
-    updated = list(intervals)
-    for slice_start, slice_end in claimed_slices:
-        updated = merge_closed_active_work_interval(updated, slice_start, slice_end)
-    return round(claimed, 3), updated
-
-
-def latest_closed_overlap_end(
-    intervals: Sequence[tuple[float, float]],
-    start: float,
-    *,
-    upper_bound: float | None = None,
-) -> float | None:
-    """Return the latest closed-interval end strictly after `start` (optionally starting `< upper_bound`)."""
-    matched = [
-        interval_end
-        for interval_start, interval_end in intervals
-        if interval_end > start and (upper_bound is None or interval_start < upper_bound)
-    ]
-    return max(matched) if matched else None

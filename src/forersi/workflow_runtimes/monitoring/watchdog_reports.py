@@ -118,7 +118,7 @@ class WatchdogReports:
     def list(self, *, member_prefix: str | None = None) -> builtins.list[Path]:
         """Return resolved paths of published `.md` reports in submission order, skipping missing/linked files.
 
-        Consumed by `sidecar-watchdog` (prior review context), `forersi-maintain` (filtering
+        Consumed by `sidecar-watchdog` (prior review context) and `rsi-default` (workflow evolution).
         `Maintainer`-authored deliverable reports separately from `Watchdog`), and `WorkProgressApp`.
         """
         paths = (

@@ -62,16 +62,10 @@ from forersi.workflow_runtimes.exploration_pool.task import (
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
     CADENCE_DEFAULT_VALUES,
-    ExplorationCadencePolicy,
     read_latest_task_revision_with_number,
     resolve_exploration_cadence_policy,
 )
-from forersi.workflow_runtimes.handoffs.briefing import (
-    TURN1_DISK_VERIFICATION_CONTRACT,
-    Turn1Briefing,
-    VerifiedFact,
-    write_pending_turn1_briefing,
-)
+from forersi.workflow_runtimes.handoffs.briefing import write_pending_turn1_briefing
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentStepSubmissionError,
@@ -104,7 +98,6 @@ __all__ = [
     "bump_operator_intent_revision",
     "commit_coordinator_task_submission",
     "coordinator_transcript_paths",
-    "extract_operator_raw_texts",
     "format_operator_steering_directive",
     "format_task_comments",
     "is_task_charter_intent_source",
@@ -116,7 +109,6 @@ __all__ = [
     "resolve_coordinator_task_submission",
     "resume_pool_workflow",
     "rotate_coordinator_session",
-    "scrub_unauthorized_quota_switches",
     "stop_pool_workflow",
     "sync_live_session_record_flags",
 ]
@@ -149,10 +141,6 @@ class BaseCoordinatorAgent(BaseAgent):
     operator_chat_owned = True
     parse_task_tools = ExpectedToolCalls(step="parse_task", tools=frozenset({"submit_task"}))
     ROTATION_QUIET_SETTLE_SECONDS: ClassVar[float] = 1.2
-
-    def participates_in_node_active_work(self) -> bool:
-        """Operator intake and chat turns on `Coordinator` never bind or block exploration nodes."""
-        return False
 
     def __init__(
         self,
@@ -410,6 +398,26 @@ class BaseCoordinatorAgent(BaseAgent):
                 await task
         await super().close(retire=retire)
 
+    def coordinator_rotation_notice(self) -> str | None:
+        """Return a natural rotation heads-up when Coordinator reaches its compaction watermark."""
+        if self.operator_rotation_requested or self.operator_rotation_in_flight:
+            return None
+        rotation_reason = self.evaluate_window_lifecycle_decision().reason
+        if rotation_reason is None:
+            return None
+        threshold_phrase = (
+            "passed the 5-compaction ceiling"
+            if rotation_reason.startswith("post_compaction_ceiling_exceeded")
+            else "reached the post-4-compaction 55% context watermark"
+        )
+        return (
+            f"Heads-up: your Coordinator conversation has {threshold_phrase}. "
+            "After finishing your current turn, ask naturally in one plain sentence whether the "
+            "user would like to refresh the Coordinator conversation now (preserving all verbatim "
+            "user prompts, recent visible dialogue, and live ledgers), and call "
+            "`rotate_coordinator_session` once they agree."
+        )
+
     def request_operator_confirmed_rotation(self, *, from_ui: bool = False) -> dict[str, object]:
         """Arm an operator-confirmed lossless Coordinator refresh for execution on turn settle."""
         self.operator_rotation_requested = True
@@ -484,62 +492,31 @@ class BaseCoordinatorAgent(BaseAgent):
             return False
         return await self.execute_operator_confirmed_rotation()
 
-    def build_coordinator_handoff_briefing(self) -> Turn1Briefing:
-        """Assemble Payload Class 1 on-disk state anchors alongside deterministic user dialogue heritage."""
-        verified: list[VerifiedFact] = []
-        intent_file = operator_intent_file_path(self.workflow.session_directory)
-        if intent_file.is_file():
-            verified.append(
-                VerifiedFact(
-                    source=str(intent_file),
-                    fact="Live task requirements and active user notes.",
-                )
-            )
-        coord_reg = write_coordinator_register(
+    def build_coordinator_handoff_note(self) -> str:
+        """Refresh `coordinator_register.md` and return a concise Coordinator rotation note."""
+        write_coordinator_register(
             self.workflow,
             active_state=CoordinatorStep.RESIDENT_WATCH,
         )
-        if coord_reg.is_file():
-            verified.append(
-                VerifiedFact(
-                    source=str(coord_reg),
-                    fact="Persistent Coordinator working register across shifts (charter, budget, exploration map pointer).",
-                )
-            )
-        return Turn1Briefing(
-            kind="boundary",
-            clarified_stage_goal=(
-                "Seamless operator-confirmed Coordinator session continuation. Anchor first on "
-                "`operator_intent.md` and `coordinator_register.md`, then selectively inspect "
-                "the filtered transcript view(s), complete raw transcript ranges, and `_index.md` "
-                "shift directory index listed below so completed earlier requests are "
-                "distinguished from active open threads."
-            ),
-            applicable_principles=(
-                "Preserve natural partnership continuity and exact user preferences without "
-                "repeating already-answered setup questions.",
-                "Decode true user value into `operator_intent.md` and answer status "
-                "questions directly from live session state without interrupting healthy workers.",
-            ),
-            verified_code_and_env_facts=tuple(verified),
-            invariants_and_acceptance=(
-                TURN1_DISK_VERIFICATION_CONTRACT,
-                "Greet the user in one concise natural sentence confirming the refreshed "
-                "Coordinator window is ready and aligned with the latest active thread.",
-            ),
+        return (
+            "Operator-confirmed Coordinator refresh: preserve exact user preferences without "
+            "repeating already-answered setup questions, decode true user value into "
+            "`operator_intent.md`, answer status questions directly from live session state "
+            "without interrupting healthy workers, and greet the user in one concise natural "
+            "sentence confirming the refreshed window is ready."
         )
 
-    def build_store_recovery_handoff_briefing(self) -> Turn1Briefing:
-        """Include both `operator_intent.md` and `coordinator_register.md` on store recovery."""
-        return self.build_coordinator_handoff_briefing()
+    def build_store_recovery_handoff_note(self) -> str:
+        """Refresh `coordinator_register.md` and return the Coordinator store-recovery note."""
+        return self.build_coordinator_handoff_note()
 
     async def execute_operator_confirmed_rotation(self) -> bool:
-        """Archive the degraded Coordinator transcript, rebind in place, and deliver Class-1 heritage.
+        """Archive the degraded Coordinator transcript, rebind in place, and deliver flat handoff.
 
         Rotation flow:
             flush turn usage --> reset_conversation(allow_operator_chat_reset=True)
                              --> rebind_live_entry_pane(focus=False) on `forersi_entry`
-                             --> write_pending_turn1_briefing(kind="boundary", Class-1 heritage)
+                             --> write_pending_turn1_briefing(kind="boundary", note=...)
                              --> run_unstructured_turn("coordinator_handoff") into fresh window
         """
         if self.operator_rotation_in_flight or self.workflow.shutting_down:
@@ -549,7 +526,7 @@ class BaseCoordinatorAgent(BaseAgent):
         try:
             with suppress(OSError, ValueError, sqlite3.Error):
                 self.workflow.record_member_turn_usage(self)
-            briefing = self.build_coordinator_handoff_briefing()
+            handoff_note = self.build_coordinator_handoff_note()
             reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
             if not reset_ok:
                 return False
@@ -558,9 +535,9 @@ class BaseCoordinatorAgent(BaseAgent):
                 self.get_full_name(),
                 kind="boundary",
                 reason="operator_confirmed_coordinator_rotation",
+                note=handoff_note,
                 role=self.role_name,
                 planned=True,
-                briefing=briefing,
             )
             await self.run_unstructured_turn(
                 "Your Coordinator conversation was refreshed on user confirmation. Anchor first "
@@ -739,19 +716,17 @@ def build_default_healthy_role_skeleton(
     role_quotas: Sequence[tuple[str, int]],
     cross_family_roles: Collection[str] = ("Checker", "Watchdog"),
 ) -> dict[str, list[AgentAllocation]]:
-    """Build a 0-token healthy, Opus-free, cross-family-when-available role allocation skeleton."""
+    """Build a 0-token healthy, cross-family-when-available role allocation skeleton."""
     from forersi.agent_runtimes.account_profiles import (
         healthy_family_canonical_slugs,
         summarize_session_model_family_readiness,
     )
-    from forersi.workflow_runtimes.handoffs.roster import is_opus_model
 
     default_harness = canonical_harness_name(
         workflow.config.harness or workflow.default_agent_config.harness
     )
     entry_model = (workflow.config.entry_model or "").strip() or None
     entry_effort = workflow.config.entry_effort
-    allow_opus = is_opus_model(entry_model)
 
     rows = summarize_session_model_family_readiness(
         workflow.session_directory,
@@ -769,8 +744,6 @@ def build_default_healthy_role_skeleton(
             default_harness=default_harness,
             entry_model=entry_model,
         ):
-            if not allow_opus and is_opus_model(slug):
-                continue
             pair = (cand_harness, slug)
             if pair not in healthy_candidates:
                 healthy_candidates.append(pair)
@@ -857,11 +830,6 @@ def _format_default_role_skeleton_summary(workflow: TaskPoolWorkflow) -> str | N
         if "Watchdog" in available_roles:
             quotas.append(("Watchdog", 1))
         role_quotas: tuple[tuple[str, int], ...] = tuple(quotas)
-    elif workflow.workflow_name == "forersi-maintain":
-        quotas = [("Maintainer", 1), ("Checker", 1)]
-        if "Watchdog" in available_roles:
-            quotas.append(("Watchdog", 1))
-        role_quotas = tuple(quotas)
     elif "Explorer" in available_roles and "Checker" in available_roles:
         quotas = [("Explorer", 1)]
         if "Experimenter" in available_roles:
@@ -1024,130 +992,6 @@ def resolve_coordinator_task_submission(
         raise ToolError(f"Invalid task submission in `{resolved}`: {error}") from error
 
 
-_ELASTIC_SLOTS_USER_TOKENS: tuple[str, ...] = (
-    "elastic_slots",
-    "elastic-slots",
-    "elastic slots",
-    "弹性槽",
-    "弹性并发",
-    "弹性扩容",
-)
-
-
-def extract_operator_raw_texts(workflow: TaskPoolWorkflow) -> str:
-    """Collect raw `--task` file text and operator user turns (excluding Coordinator tool args)."""
-    chunks: list[str] = []
-    candidate_files: list[Path] = []
-    candidate_session_dirs: list[Path] = [workflow.session_directory]
-    if workflow.config.task is not None:
-        candidate_files.append(workflow.config.task.expanduser())
-    if (
-        outer_dir := read_parent_outer_session_dir(workflow.session_directory)
-    ) is not None and outer_dir.resolve() != workflow.session_directory.resolve():
-        candidate_session_dirs.append(outer_dir)
-    for sess_dir in candidate_session_dirs:
-        candidate_files.append(
-            sess_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "source_task.md"
-        )
-    seen_files: set[Path] = set()
-    for task_path in candidate_files:
-        resolved_task = task_path.expanduser().resolve()
-        if resolved_task in seen_files:
-            continue
-        seen_files.add(resolved_task)
-        if resolved_task.is_file():
-            with suppress(OSError, UnicodeDecodeError):
-                chunks.append(resolved_task.read_text(encoding="utf-8", errors="replace"))
-    seen_txs: set[Path] = set()
-    for sess_dir in candidate_session_dirs:
-        for tx_raw in coordinator_transcript_paths(sess_dir):
-            tx_path = Path(tx_raw).expanduser().resolve()
-            if tx_path in seen_txs or not tx_path.is_file():
-                continue
-            seen_txs.add(tx_path)
-            with suppress(OSError, UnicodeDecodeError):
-                for raw_line in tx_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                    stripped = raw_line.strip()
-                    if not stripped.startswith("{"):
-                        continue
-                    with suppress(json.JSONDecodeError):
-                        rec = json.loads(stripped)
-                        if not isinstance(rec, Mapping):
-                            continue
-                        rtype = str(rec.get("type") or "")
-                        if rtype == "USER_INPUT" and isinstance(rec.get("content"), str):
-                            chunks.append(rec["content"])
-                        elif (
-                            isinstance(msg := rec.get("message"), Mapping)
-                            and msg.get("role") == "user"
-                        ):
-                            content = msg.get("content")
-                            if isinstance(content, str):
-                                chunks.append(content)
-                            elif isinstance(content, list):
-                                for blk in content:
-                                    if isinstance(blk, Mapping) and blk.get("type") == "text":
-                                        chunks.append(str(blk.get("text") or ""))
-                        elif (
-                            rtype == "event_msg"
-                            and isinstance(pl := rec.get("payload"), Mapping)
-                            and pl.get("type") == "user_message"
-                        ):
-                            chunks.append(str(pl.get("message") or ""))
-    return "\n".join(chunks).lower()
-
-
-def scrub_unauthorized_quota_switches(
-    workflow: TaskPoolWorkflow,
-    task_submission: TaskSubmission,
-    effective_roles: Mapping[str, list[AgentAllocation]],
-) -> tuple[TaskSubmission, dict[str, list[AgentAllocation]]]:
-    """Keep default-off `elastic_slots` off unless user-authorized."""
-    team = task_submission.agent_team
-    has_model_elastic = team.elastic_slots is True or any(
-        alloc.elastic_slots is True
-        for allocs in (*team.roles.values(), *effective_roles.values())
-        for alloc in allocs
-    )
-    if workflow.config.elastic_slots or not has_model_elastic:
-        return task_submission, {k: list(v) for k, v in effective_roles.items()}
-
-    operator_text = extract_operator_raw_texts(workflow)
-    cleaned_effective = {k: list(v) for k, v in effective_roles.items()}
-    updated_sub = task_submission
-
-    if not any(tok in operator_text for tok in _ELASTIC_SLOTS_USER_TOKENS):
-        scrubbed_team_roles = {
-            rname: [
-                alloc.model_copy(update={"elastic_slots": None})
-                if alloc.elastic_slots is True
-                else alloc
-                for alloc in rallocs
-            ]
-            for rname, rallocs in team.roles.items()
-        }
-        cleaned_effective = {
-            rname: [
-                alloc.model_copy(update={"elastic_slots": None})
-                if alloc.elastic_slots is True
-                else alloc
-                for alloc in rallocs
-            ]
-            for rname, rallocs in cleaned_effective.items()
-        }
-        updated_sub = updated_sub.model_copy(
-            update={
-                "agent_team": team.model_copy(
-                    update={
-                        "elastic_slots": None if team.elastic_slots is True else team.elastic_slots,
-                        "roles": scrubbed_team_roles,
-                    }
-                )
-            }
-        )
-    return updated_sub, cleaned_effective
-
-
 def normalize_and_validate_team_allocations(
     workflow: TaskPoolWorkflow,
     roles: Mapping[str, Sequence[AgentAllocation]],
@@ -1196,13 +1040,13 @@ async def commit_coordinator_task_submission(
     before_backend_check: Callable[[], None] | None = None,
 ) -> tuple[TaskRevision | None, TaskRevision]:
     """Validate model/effort pairs, pricing, custom pre-checks, and backend auth, then commit quotas."""
-    explicit_cadence_fields = set(
-        task_submission.constraints.model_fields_set & set(CADENCE_CONSTRAINT_FIELDS)
+    explicit_cadence_fields = task_submission.constraints.model_fields_set & set(
+        CADENCE_CONSTRAINT_FIELDS
     )
     if (prior_task := workflow.task.current_task) is not None:
-        prior_constraints = prior_task.task_submission.constraints
+        # Carry forward cadence fields omitted from revision >= 2 edits instead of reverting to defaults.
         carried_cadence = {
-            field_name: getattr(prior_constraints, field_name)
+            field_name: getattr(prior_task.task_submission.constraints, field_name)
             for field_name in CADENCE_CONSTRAINT_FIELDS
             if field_name not in explicit_cadence_fields
         }
@@ -1235,13 +1079,6 @@ async def commit_coordinator_task_submission(
                 }
             )
             effective_roles = {**effective_roles, **preserved_sidecars}
-
-    task_submission, effective_roles = await asyncio.to_thread(
-        scrub_unauthorized_quota_switches,
-        workflow,
-        task_submission,
-        effective_roles,
-    )
 
     normalized_declared_roles = normalize_and_validate_team_allocations(
         workflow,
@@ -1334,21 +1171,14 @@ async def commit_coordinator_task_submission(
                 revision_payload=outer_rev_payload,
                 revision_number=outer_rev_num,
             )
-            inherited_cadence["watchdog_reflection_interval"] = (
-                outer_cadence.watchdog_reflection_interval
-            )
             for field_name in CADENCE_CONSTRAINT_FIELDS:
-                if field_name == "watchdog_reflection_interval":
-                    continue
                 outer_val = getattr(outer_cadence, field_name)
                 if (
                     outer_val != CADENCE_DEFAULT_VALUES[field_name]
                     or outer_rev_num > 1
                     or outer_cadence.has_overrides
-                    or field_name not in explicit_cadence_fields
                 ):
                     inherited_cadence[field_name] = outer_val
-            explicit_cadence_fields.update(inherited_cadence.keys())
         task_submission = task_submission.model_copy(
             update={
                 "constraints": task_submission.constraints.model_copy(
@@ -1445,62 +1275,43 @@ async def commit_coordinator_task_submission(
         async with workflow.agent_scheduler.role_quota_update(
             scheduler_roles,
             auto_compact_tokens=team.effective_auto_compact_tokens,
-            elastic_slots=team.elastic_slots,
         ):
             previous = workflow.task.current_task
-            force_new_revision = False
-            if previous is not None and explicit_cadence_fields:
-                wf_ckpt = getattr(workflow, "checkpoint", None)
-                if wf_ckpt is not None and any(
-                    getattr(wf_ckpt, f"{f}_override", None) is not None
-                    for f in explicit_cadence_fields
-                ):
-                    force_new_revision = True
-                eff_pol_fn: Callable[[], ExplorationCadencePolicy] | None = getattr(
-                    workflow, "effective_exploration_policy", None
-                )
-                if not force_new_revision and callable(eff_pol_fn):
-                    eff_pol = await asyncio.to_thread(eff_pol_fn)
-                    if eff_pol.has_overrides or any(
-                        getattr(eff_pol, f) != getattr(task_submission.constraints, f)
-                        for f in explicit_cadence_fields
-                    ):
-                        force_new_revision = True
-                list_inners: Callable[[], Sequence[Path]] | None = getattr(
-                    workflow, "list_existing_managed_inner_directories", None
-                )
-                if not force_new_revision and callable(list_inners):
-                    inner_dirs = list(await asyncio.to_thread(list_inners))
-                    if inner_dirs:
-
-                        def _has_divergent_inner_cadence() -> bool:
-                            for inner_dir in inner_dirs:
-                                inner_pol = resolve_exploration_cadence_policy(inner_dir)
-                                if inner_pol.has_overrides or any(
-                                    getattr(inner_pol, f) != getattr(task_submission.constraints, f)
-                                    for f in explicit_cadence_fields
-                                ):
-                                    return True
-                            return False
-
-                        force_new_revision = await asyncio.to_thread(_has_divergent_inner_cadence)
+            ckpt = getattr(workflow, "checkpoint", None)
+            fields_to_clear_override = [
+                field_name
+                for field_name in explicit_cadence_fields
+                if ckpt is not None
+                and hasattr(ckpt, f"{field_name}_override")
+                and getattr(ckpt, f"{field_name}_override", None) is not None
+            ]
             # `Task.publish_task` calls `notify_observers()` which mutates `asyncio.Event` `self.changed`
             # and therefore must execute on the event-loop thread.
             revision = workflow.task.publish_task(
                 task_submission,
                 allow_clear_stop=workflow.can_clear_task_stop,
-                explicit_cadence_fields=frozenset(explicit_cadence_fields),
-                force_new_revision=force_new_revision,
+                force_new_revision=bool(fields_to_clear_override),
             )
+            if fields_to_clear_override and ckpt is not None:
+                for field_name in fields_to_clear_override:
+                    setattr(ckpt, f"{field_name}_override", None)
+                workflow.save_checkpoint()
+                if callable(
+                    notify_dir := getattr(
+                        getattr(workflow, "explorers", None),
+                        "notify_direction_selection_limit_changed",
+                        None,
+                    )
+                ):
+                    notify_dir()
+                if "knowledge_curation_interval" in fields_to_clear_override:
+                    workflow.notify_knowledge_curation_progress()
             workflow.reconcile_watchdog_quota_overrides(revision)
             if applied_cli_budgets:
                 workflow.cli_cost_budget = None
                 workflow.cli_time_budget = None
             workflow.subworkflow_reparse_task = False
             workflow.can_clear_task_stop = False
-            if team.elastic_slots is not None:
-                workflow.config.elastic_slots = bool(team.elastic_slots)
-                await asyncio.to_thread(sync_live_session_record_flags, workflow)
     except ValueError as error:
         raise ToolError(f"Task declaration was not accepted: {error}") from error
     task_scope_changed = previous is not None and (

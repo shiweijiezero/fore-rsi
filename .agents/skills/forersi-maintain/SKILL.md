@@ -1,6 +1,6 @@
 ---
 name: forersi-maintain
-description: Default interactive Infrastructure-layer workflow for coding agents in fore-rsi (agy, codex, claude, pi), sharing scripts/verify_local.py and review standards with --workflow forersi-maintain. Activate on Turn 1 for ForeRSI runtime, workflow, prompt, TUI, terminal, CI, doc, or PR tasks; skip inside outputs/<session> runs on external tasks.
+description: Default interactive Infrastructure-layer workflow for coding agents in fore-rsi (agy, codex, claude, pi), sharing scripts/verify_local.py and review standards. Activate on Turn 1 for ForeRSI runtime, workflow, prompt, TUI, terminal, CI, doc, or PR tasks; skip inside outputs/<session> runs on external tasks.
 ---
 
 # ForeRSI Infrastructure-Layer Maintenance
@@ -23,7 +23,7 @@ Root `AGENTS.md` is already loaded in every `fore-rsi` session; do not duplicate
 
 ### 2. Implement in an isolated worktree, probe on real data in `<3 s`, and polish bilingual docs
 
-1. Develop inside an isolated Git worktree and maintain an in-place live working register (`.git/forersi_register.md` interactively or `runtime/registers/<member>.md` inside `--workflow forersi-maintain`), updating stale numbers without truncating active user intents or pitfalls. When running inside `--workflow forersi-maintain`, invoke the step exit MCP tool in the same turn as your prose report.
+1. Develop inside an isolated Git worktree and maintain an in-place live working register (`.git/forersi_register.md`), updating stale numbers without truncating active user intents or pitfalls.
 2. Follow PEP 8 `_name` for module-private internals paired with explicit `__all__` public contracts, guide roles via positive causal expectations over negative ban walls, and update paired EN/ZH reader docs in the same turn.
 3. Verify behavior with `<3 s` real-data probes under `./tmp/` (mounting real session stores, transcripts, subprocesses, or `1440px`/`375px` rendered screenshots) and delete `./tmp/` probes before committing. Never add isolated unit tests, fake fixtures, `read_text()` regex assertions, or mocks to `tests/`.
 4. Run fast pulse checks between milestones and full local verification once slices finish:

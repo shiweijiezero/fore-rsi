@@ -215,7 +215,7 @@ def _compute_chart_ctx_sync(
         res_a,
         base.name if base else "",
         lm,
-        build_resource_ledger(items, usage, include_stage_history=True),
+        build_resource_ledger(items, usage),
         tl if (tl and tl.has_lanes) else None,
     )
     return lm_sig, ctx
@@ -459,7 +459,6 @@ class ProgressChartsView(Static):
                     i.status,
                     i.measured_at_seconds,
                     i.completed_at_seconds,
-                    len(i.prior_stage_evaluations),
                     tuple((m.condition, m.metric, m.status, m.value) for m in i.measurements),
                 )
                 for i in items
@@ -499,7 +498,7 @@ class ProgressChartsView(Static):
             u.active_seconds if u else None,
             base.name if base else "",
             (),
-            build_resource_ledger(items, u, include_stage_history=True),
+            build_resource_ledger(items, u),
             None,
         )
         return 0, _meta_from_ctx(key, zh=zh, dark=dark, ctx=ctx)

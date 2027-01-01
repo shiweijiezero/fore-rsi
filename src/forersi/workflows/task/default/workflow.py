@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import sqlite3
 import sys
 from collections.abc import Coroutine, Mapping, Sequence
@@ -34,9 +33,6 @@ from forersi.agent_runtimes.usage.store import (
 )
 from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.sessions.location import (
-    read_session_workflow_record,
-)
 from forersi.utils.paths import remove_directory_tree
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes import HandoffSection
@@ -98,7 +94,6 @@ from .checkpoint import (
 )
 from .experimenter_driver import (
     ExperimenterDriver,
-    _is_diagnostic_or_early_stop_label,
     cleanup_eval_workers_on_stop,
     clear_eval_cleanup_marker,
     grant_eval_cleanup_trust,
@@ -482,105 +477,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             report_outcome=outcome_text,
         )
 
-    def is_greenfield_task(self) -> bool:
-        """Return `True` when the task's working directory has no pre-existing baseline codebase.
-
-        Checks the real launch `working_directory` (never the isolated empty `agent_working_directory`),
-        excludes ForeRSI outputs/caches and `--task` file itself, and returns `False` when `--reference`
-        sessions, existing external repo env paths, or remote Git/SSH codebase URLs are declared.
-        """
-        if self.reference_sessions:
-            return False
-        record = read_session_workflow_record(self.session_directory) or {}
-        raw_wd = record.get("working_directory")
-        root_wd = (
-            Path(raw_wd.strip()).expanduser().resolve()
-            if isinstance(raw_wd, str) and raw_wd.strip()
-            else self.working_directory
-        )
-        if root_wd is None or not root_wd.is_dir():
-            return False
-
-        task_file_resolved: Path | None = None
-        if self.config.task is not None:
-            with suppress(OSError, ValueError):
-                task_file_resolved = Path(self.config.task).expanduser().resolve()
-
-        ignored = {
-            ".git",
-            ".gitignore",
-            ".ds_store",
-            "readme.md",
-            "readme.txt",
-            "license",
-            "license.md",
-            "license.txt",
-            "outputs",
-            "cache",
-            "tmp",
-        }
-        session_root = self.session_directory.resolve()
-        cache_root = self.shared_cache.root.resolve()
-        with suppress(OSError):
-            for entry in root_wd.iterdir():
-                if entry.name.lower() in ignored or entry.name.startswith("."):
-                    continue
-                resolved_entry = entry.resolve()
-                if task_file_resolved is not None and resolved_entry == task_file_resolved:
-                    continue
-                if session_root.is_relative_to(resolved_entry) or cache_root.is_relative_to(
-                    resolved_entry
-                ):
-                    continue
-                return False
-
-        # Guard against brownfield tasks whose codebase lives remotely (Git/SSH URL or external repo env path).
-        repo_env_key_tokens = (
-            "repo",
-            "codebase",
-            "project",
-            "source",
-            "src",
-            "workspace",
-            "work_dir",
-            "target_dir",
-        )
-        rev = self.task.current_task
-        if rev is not None:
-            for env_key, env_val in rev.task_submission.environment_variables.items():
-                if not (isinstance(env_val, str) and env_val.strip()):
-                    continue
-                with suppress(OSError, ValueError):
-                    env_path = Path(env_val.strip()).expanduser().resolve()
-                    if (
-                        not env_path.is_dir()
-                        or env_path.is_relative_to(session_root)
-                        or env_path.is_relative_to(cache_root)
-                    ):
-                        continue
-                    key_low = str(env_key).lower()
-                    if (env_path / ".git").exists() or any(
-                        tok in key_low for tok in repo_env_key_tokens
-                    ):
-                        return False
-        text_blobs: list[str] = []
-        if rev is not None:
-            text_blobs.append(rev.task_submission.goal)
-            text_blobs.extend(rev.task_submission.task_comments)
-        elif task_file_resolved is not None and task_file_resolved.is_file():
-            with suppress(OSError, UnicodeError):
-                text_blobs.append(task_file_resolved.read_text(encoding="utf-8", errors="ignore"))
-        combined_low = "\n".join(text_blobs).lower()
-        return not (
-            re.search(
-                r"(?:\bgit\s+clone\b|\bgit@[^\s]+|\bssh://[^\s]+|\S+\.git\b|"
-                r"\b(?:clone|checkout|fork|pull|optimize|modify|fix|debug|benchmark)\b"
-                r"[^.\n]{0,80}https?://(?:github|gitlab)\.com/)",
-                combined_low,
-            )
-            is not None
-        )
-
     async def finalize_run_outcome(self) -> Literal[WorkflowState.STOPPED] | None:
         """Settle terminal stop vs resumable pause vs natural completion on exit."""
         task_stop = self.task.recorded_stop
@@ -604,7 +500,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             reason=f"Workflow finalized ({task_stop.cause}): {reason}",
             retire=False,
         )
-        self.experiments.fifo_queue.clear()
+        self.experiments.clear_pending_timers()
         worker_reason = redact_worker_budget_figures(reason)
         for item in self.exploration_pool.list():
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
@@ -738,7 +634,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return 1 if raw_cap is None else max(1, int(raw_cap))
 
     def effective_exploration_policy(self) -> ExplorationCadencePolicy:
-        """Resolve active synthesis concurrency, merge spacing, direction-selection concurrency, and knowledge thresholds."""
+        """Resolve active synthesis concurrency, merge spacing, and knowledge thresholds."""
         rev = self.task.current_task
         ckpt_data = self.checkpoint.model_dump(mode="json")
         policy = resolve_exploration_cadence_policy(
@@ -772,41 +668,51 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             (
                 "max_inflight_syntheses",
                 "min_non_merge_nodes_between_syntheses",
-                "max_concurrent_direction_selections",
                 "knowledge_curation_interval",
-                "watchdog_reflection_interval",
             ),
             previous=previous,
             current=current,
         )
-        self.explorers.notify_direction_selection_limit_changed()
+        if self.explorers.unpark_faulted_slots():
+            self.ensure_worker_pool_capacity()
 
     def apply_watchdog_exploration_policy(
         self,
         *,
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
-        max_concurrent_direction_selections: int | None = None,
         knowledge_curation_interval: int | None = None,
-        watchdog_reflection_interval: int | None = None,
     ) -> dict[str, int]:
-        """Atomically persist Watchdog-tuned synthesis, direction concurrency, knowledge, and reflection cadence overrides."""
+        """Atomically persist Watchdog-tuned synthesis and knowledge cadence overrides."""
         applied = self._apply_watchdog_cadence_overrides(
             max_inflight_syntheses=max_inflight_syntheses,
             min_non_merge_nodes_between_syntheses=min_non_merge_nodes_between_syntheses,
-            max_concurrent_direction_selections=max_concurrent_direction_selections,
             knowledge_curation_interval=knowledge_curation_interval,
-            watchdog_reflection_interval=watchdog_reflection_interval,
             persist_synthesis_fields=True,
         )
         if applied:
-            self.explorers.notify_direction_selection_limit_changed()
             self.explorers.wake_all()
             self.request_report_refresh()
         return applied
 
+    async def retire_active_node(
+        self,
+        exploration_id: str,
+        *,
+        reason: str,
+        sender: str,
+    ) -> bool:
+        """Single-owner retirement for an active exploration node (e.g. from Checker spot-check)."""
+        return await self.explorers.retire_active_node(
+            exploration_id,
+            reason=reason,
+            sender=sender,
+        )
+
     def on_coordinator_resumed(self) -> None:
         """Wake `Explorer` and `Experimenter` pools after `Coordinator.resume_workflow`."""
+        if self.explorers.unpark_faulted_slots():
+            self.ensure_worker_pool_capacity()
         self.explorers.wake_all()
         self.experiments.notify_queue()
 
@@ -1075,7 +981,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             it.exploration_id
             for it in items
             if it.exploration_id
-            and it.status in ("exploring", "selecting")
+            and it.status == "exploring"
             and (
                 bool(it.experiment_result)
                 or bool(it.measurements)
@@ -1285,14 +1191,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 ),
                 "experimenter_env_ready": self.experiments.env_ready,
                 "experimenter_pool_agents": self.experiments.snapshot_agent_names(),
-                "experimenter_checkins": self.experiments.snapshot_checkins(),
-                "experimenter_claims": self.experiments.snapshot_claims(),
-                "experiment_started_at_elapsed": (
-                    self.experiments.snapshot_experiment_started_at_elapsed()
-                ),
                 "explorer_pool_agents": self.explorers.snapshot_agent_names(),
-                "queued_experiments": self.experiments.snapshot_queue(),
-                "queued_run_dirs": self.experiments.snapshot_queued_run_dirs(),
                 "explorer_active_steps": self.explorers.snapshot_active_steps(),
                 "experiment_return_steps": self.explorers.snapshot_experiment_return_steps(),
                 "pending_checks": self.explorers.snapshot_pending_checks(),
@@ -1356,7 +1255,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         claimed = {
             s.suggested_direction
             for s in tuple(self.explorers.slots)
-            if not self.explorers.slot_has_committed_direction(s) and s.suggested_direction
+            if s.active_item_id is None and s.suggested_direction
         }
         for direction in cleaned:
             if direction not in claimed and direction not in self.checkpoint.requested_directions:
@@ -1480,7 +1379,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         *,
         sender: str = "coordinator",
     ) -> list[str]:
-        """Wake idle `Explorer` slots so `SELECT_DIRECTION` picks up `checkpoint.requested_directions`."""
+        """Wake idle `Explorer` slots so `STUDY` picks up `checkpoint.requested_directions`."""
         _ = sender
         if not notice.strip() or self.shutting_down:
             return []
@@ -1892,6 +1791,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             required_role_names=self.required_team_role_names,
         )
         if updated_quotas:
+            self.explorers.unpark_faulted_slots()
             self.ensure_worker_pool_capacity()
             if rev := self.task.current_task:
                 await self.checker_sidecar.ensure_ready_if_enabled(rev)
@@ -1985,12 +1885,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         evaluation_mode: EvaluationMode | None,
     ) -> None:
         """Validate physical submission contracts before queuing an experiment."""
-        if not item.direction_committed:
-            if evaluation_mode is not None and not (experiment_spec or "").strip():
-                raise WorkflowValidationError(
-                    "Pass a non-empty `experiment_spec` describing the profiling or diagnostic check to run on this pre-commit node."
-                )
-            return
         effective_record = (
             render_exploration_record_markdown(item) if record_markdown is None else record_markdown
         )
@@ -2020,11 +1914,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if outcome not in ("mature", "reference"):
             return
         if outcome == "mature":
-            if not item.direction_committed:
-                raise WorkflowValidationError(
-                    f"Cannot promote pre-commit node `#{item.exploration_id}` to `mature`; "
-                    "pre-commit nodes can only settle as `reference` or `retire`."
-                )
             if item.drifted_during_measurement() or (
                 item.verified_workspace_fingerprint
                 and item.submitted_workspace_fingerprint
@@ -2056,27 +1945,25 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 )
             if has_results:
                 if all(
-                    rec.early_stopped or any(v is False for v in rec.checks.values())
+                    rec.kind != "canonical" or any(v is False for v in rec.checks.values())
                     for rec in item.experiment_results
                 ):
                     raise WorkflowValidationError(
-                        f"Cannot promote `#{item.exploration_id}` to `mature` when every submitted "
-                        "experiment result is `early_stopped` or has failing checks."
+                        f"Cannot promote `#{item.exploration_id}` to `mature` without a passing "
+                        "`kind='canonical'` experiment result (diagnostic, early-stopped, or "
+                        "failing runs settle as `reference` or `revise`)."
                     )
+                canonical_labels = {
+                    rec.label for rec in item.experiment_results if rec.kind == "canonical"
+                }
                 latest_by_canonical_label: dict[str, Any] = {}
                 for rec in item.experiment_results:
-                    if not _is_diagnostic_or_early_stop_label(rec.label):
+                    if rec.label in canonical_labels and rec.kind != "diagnostic":
                         latest_by_canonical_label[rec.label] = rec
-                if not latest_by_canonical_label:
-                    raise WorkflowValidationError(
-                        f"Cannot promote `#{item.exploration_id}` to `mature` with only "
-                        "diagnostic/fast-screen/early-stop experiment results; settle as `reference` "
-                        "or send back with `revise` for a passing canonical `full` evaluation."
-                    )
                 failed_canonical = [
                     label
                     for label, rec in latest_by_canonical_label.items()
-                    if rec.early_stopped or any(v is False for v in rec.checks.values())
+                    if rec.kind != "canonical" or any(v is False for v in rec.checks.values())
                 ]
                 if failed_canonical:
                     labels_text = ", ".join(f"`{lbl}`" for lbl in failed_canonical)
@@ -2195,9 +2082,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "exploration_policy": policy,
             "max_inflight_syntheses": policy.max_inflight_syntheses,
             "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
-            "max_concurrent_direction_selections": policy.max_concurrent_direction_selections,
             "knowledge_curation_interval": policy.knowledge_curation_interval,
-            "watchdog_reflection_interval": policy.watchdog_reflection_interval,
         }
 
     def render_role_prompt(

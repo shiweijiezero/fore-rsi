@@ -222,14 +222,14 @@ def test_cli_check_parsing_and_boundary_validation(
         [
             "check",
             "--workflow",
-            "forersi-maintain",
+            "rsi-default",
             "--task",
             "house-prices-cpu",
             "--static-only",
         ]
     )
     assert parsed.session_action == "check"
-    assert parsed.workflow.workflow_name == "forersi-maintain"
+    assert parsed.workflow.workflow_name == "rsi-default"
     assert parsed.static_only is True
 
     parsed_detach = parse_args(["check", "--detach", "--allow-risk", "--workflow", "task-default"])
@@ -239,7 +239,7 @@ def test_cli_check_parsing_and_boundary_validation(
     assert parsed_detach.workflow.workflow_name == "task-default"
 
     cli_res = isolated_forersi_sandbox.run_cli(
-        ["check", "--workflow", "forersi-maintain", "--static-only"]
+        ["check", "--workflow", "rsi-default", "--static-only"]
     )
     assert cli_res.returncode == 0
     assert "PASSED" in cli_res.stdout
@@ -247,13 +247,12 @@ def test_cli_check_parsing_and_boundary_validation(
 
 
 def test_builtin_workflow_ast_discovery_and_lazy_exports() -> None:
-    """Discover all 9 built-in workflows via AST without eager imports and match lazy package exports."""
+    """Discover all 8 built-in workflows via manifest without eager imports and match lazy package exports."""
     discovered = discover_builtin_workflows()
     expected = {
         "task-default": forersi.TaskDefaultWorkflow,
         "task-inference": forersi.TaskInferenceWorkflow,
         "rsi-default": forersi.RsiDefaultWorkflow,
-        "forersi-maintain": forersi.ForersiMaintainWorkflow,
         "sidecar-checker": forersi.SidecarCheckerWorkflow,
         "sidecar-watchdog": forersi.SidecarWatchdogWorkflow,
         "sidecar-knowledge-live": forersi.SidecarKnowledgeLiveWorkflow,

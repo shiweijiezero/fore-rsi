@@ -80,7 +80,7 @@ The same `<slug>.md` and `<slug>/` layout covers five visibility scenarios witho
 
 `validate_knowledge_tree` and `validate_companion_overlay_tree` verify path safety, reject symlinks and unindexed files, check intra-package relative links, and confirm every companion or overlay folder matches an indexed card.
 
-During live, distill, and survey turns, `submit_knowledge_turn` edits inside an isolated private draft workspace (`runtime/workflow/draft/`), cleans bytecode, rebuilds affected recursive `index.md` files, verifies touched paths and links, and publishes atomically. `Watchdog` spot-checks published cards asynchronously against primary evidence.
+During live, distill, and survey turns, `knowledge-1` edits the target `knowledge/` directory directly and calls `submit_knowledge_turn` to clean bytecode, enforce symlink/link/25 KB bounds, rebuild affected recursive `index.md` files atomically, and sync SQLite FTS5. `Watchdog` spot-checks cards asynchronously against primary evidence.
 
 ## Mount packages and subtopic slices
 
@@ -114,4 +114,4 @@ ForeRSI ships 57 nine-section articles across four domain packages under `knowle
 | `general` | 18 / 18 | `task-default`, `task-inference` (`general/research-and-learning` on `sidecar-knowledge-*`) | Research meta-knowledge, falsifiable priors and fast probes, single-owner deep modules, structured concurrency, leakage-free validation, plain technical prose, and explanatory media |
 | `inference` | 19 / 19 | `task-inference` | Binding-radius hot reload, CUDA Graph bucketing, absorbed and sparse MLA with slot-0 guards, chunked linear attention, MoE overlap, block quantization, KV prefetch, speculative decoding, PD disaggregation, and KL parity gates |
 | `quantum` | 14 / 14 | Mount on demand (`--knowledge quantum`) | ZX-calculus phase teleportation, Cartan KAK and Quantum Shannon synthesis, SABRE routing, e-graph `T`-count reduction, temporary-AND adders, catalytic phase gradients, SelectSwap QROAM, and coherent syndrome decoding |
-| `workflows` | 6 / 6 | `rsi-default`, `forersi-maintain` | Candidate workflow packaging, hook delegation and fast rollback, live overlay vs relaunch boundaries, seat formations, adaptive evaluation ladders, and stepping-stone banking with Watchdog circuit breakers |
+| `workflows` | 6 / 6 | `rsi-default` | Candidate workflow packaging, hook delegation and fast rollback, live overlay vs relaunch boundaries, seat formations, adaptive evaluation ladders, and stepping-stone banking with Watchdog circuit breakers |

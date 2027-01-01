@@ -6,7 +6,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {{ global_situation_snapshot }}
 
 {% endif %}Use the verbatim contents of `{{ startup_task_file }}` inlined below (only call `read_file` on `{{ startup_task_file }}` if it was not inlined), explain your framing plainly in visible prose, and publish the charter via `submit_task` in this same turn:
-- CLI `--budget` / `--timeout`, the active backend, and the pre-filled cross-family role skeleton are already populated at 0 tokens: pass `agent_team.roles={}` and omit `effort` unless the user explicitly requested custom models or seat counts, keep USD dollar figures strictly in `constraints.cost_budget` (never inside worker-visible `goal` or `task_comments`), and keep `elastic_slots: null` unless requested.
+- CLI `--budget` / `--timeout`, the active backend, and the pre-filled cross-family role skeleton are already populated at 0 tokens: pass `agent_team.roles={}` and omit `effort` unless the user explicitly requested custom models or seat counts, and keep USD dollar figures strictly in `constraints.cost_budget` (never inside worker-visible `goal` or `task_comments`).
 {% if (session_skills is defined and session_skills) or (discoverable_skills is defined and discoverable_skills) %}- Skill pool (`AgentAllocation.skills` snapshots slugs):
 {% if session_skills is defined and session_skills %}  Snapshotted (`{{ session_skills_directory }}`):
 {% for skill in session_skills %}  - `{{ skill.slug }}`{% if skill.description %}: {{ skill.description }}{% endif %}

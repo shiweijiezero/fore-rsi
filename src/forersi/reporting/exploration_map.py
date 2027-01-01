@@ -26,11 +26,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     collect_workspace_code_footprint,
     find_unabsorbed_adoptable_nodes,
-    format_item_execution_efficiency,
     format_seconds,
     format_synthesis_cadence_summary,
     resolve_top_level_root_map,
-    summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import (
     UnabsorbedAdoptableNodes,
@@ -40,11 +38,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     ExplorationCadencePolicy,
     read_reference_landmarks,
     resolve_exploration_cadence_policy,
-)
-from forersi.workflow_runtimes.knowledge.shared_docs import (
-    TARGET_PROFILE_FILENAME,
-    extract_target_profile_top_bottleneck,
-    resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.knowledge.store import KnowledgeStore
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
@@ -57,8 +50,6 @@ from forersi.workflow_runtimes.monitoring.session_snapshot import (
 from forersi.workflow_runtimes.workspaces.provisioning import (
     is_imported_code_snapshot,
     is_populated_checkout_directory,
-    is_screen_verified_lookahead,
-    settled_trunk_exploration_ids,
 )
 
 from . import (
@@ -141,16 +132,7 @@ def write_exploration_map(
     counts: Counter[ExplorationItemStatus] = Counter(it.status for it in resolved)
     active_count = sum(counts[st] for st in ACTIVE_EXPLORATION_STATUSES)
     budget_line = _format_budget_line(directory, pool=pool, usage=usage, is_zh=is_zh)
-    exec_eff = summarize_execution_efficiency(resolved)
-    exec_line = (
-        (
-            f"评测复用与耗时：{exec_eff.format_summary(is_zh=True)}"
-            if is_zh
-            else f"Evaluation reuse & timing: {exec_eff.format_summary(is_zh=False)}"
-        )
-        if exec_eff.total_runs > 0
-        else None
-    )
+    exec_line: str | None = None
     cadence = resolve_exploration_cadence_policy(directory)
     cadence_line = (
         f"探索与合流节律策略：{cadence.format_summary(is_zh=True)}"
@@ -193,12 +175,6 @@ def write_exploration_map(
         for eid, it in by_id.items()
         if it.status == "retired" and is_imported_code_snapshot(pool, it)
     )
-    trunk_ids = settled_trunk_exploration_ids(pool, by_id)
-    lookahead_ids = frozenset(
-        it.exploration_id
-        for it in active
-        if it.exploration_id and is_screen_verified_lookahead(it.exploration_id, by_id, trunk_ids)
-    )
     settled = [
         it
         for it in resolved
@@ -234,13 +210,6 @@ def write_exploration_map(
         for it in (*displayed_mature, *displayed_reference, *displayed_settled)
         if it.exploration_id is not None
     }
-    active_populated_ids = frozenset(
-        it.exploration_id
-        for it in active
-        if it.exploration_id
-        and it.prior_stage_evaluations
-        and is_populated_checkout_directory(it.code_workspace_path)
-    )
     spot_check_ids = _read_active_spot_check_node_ids(directory)
 
     lines = _render_header(
@@ -323,9 +292,6 @@ def write_exploration_map(
     lines.extend(
         _render_active_lines(
             active,
-            lookahead_ids,
-            active_populated_ids,
-            directory,
             is_zh,
             spot_check_ids=spot_check_ids,
         )
@@ -727,16 +693,8 @@ def _render_hot_index(
     unabs: UnabsorbedAdoptableNodes | None = None,
     disproved_kb_by_card: Mapping[str, Sequence[str]] | None = None,
 ) -> list[str]:
-    resolved_session = session_dir.expanduser().resolve()
-    profile_p = resolve_session_brief_path(resolved_session, TARGET_PROFILE_FILENAME)
-    profile_rel = profile_p.relative_to(resolved_session).as_posix()
+    _ = session_dir
     rows: list[str] = []
-    if top_sink := extract_target_profile_top_bottleneck(resolved_session, max_chars=240):
-        rows.append(
-            f"- 头号未闭合瓶颈占比（`{profile_rel}`）：{top_sink}"
-            if is_zh
-            else f"- Top unclosed bottleneck (`{profile_rel}`): {top_sink}"
-        )
     if lineage_line := _format_lineage_diversity_line(items, by_id, is_zh=is_zh, root_map=root_map):
         rows.append(lineage_line)
     resolved_unabs = unabs if unabs is not None else find_unabsorbed_adoptable_nodes(items)
@@ -984,8 +942,6 @@ def _render_mature_lines(
             badges.append("Pareto")
         if is_stepping_stone_mature(item):
             badges.append("里程碑" if is_zh else "milestone")
-        if eff := format_item_execution_efficiency(item, is_zh=is_zh):
-            badges.append(eff)
         badge_s = f" [{' | '.join(badges)}]" if badges else ""
         body = _format_node_summary_body(eid, item=item, metrics=metrics, is_zh=is_zh)
         name = compact_report_cell(item.name, max_chars=_MAX_NODE_NAME_CHARS)
@@ -1052,9 +1008,6 @@ def _render_reference_lines(
 
 def _render_active_lines(
     active: Sequence[ExplorationItem],
-    lookahead_ids: frozenset[str],
-    active_populated_ids: frozenset[str],
-    directory: Path,
     is_zh: bool,
     *,
     spot_check_ids: AbstractSet[str] = frozenset(),
@@ -1063,7 +1016,7 @@ def _render_active_lines(
         return []
     lines = ["## 在途活跃分支" if is_zh else "## Live In-Flight Branches", ""]
     if len(active) > MAX_MAP_ACTIVE_ITEMS:
-        # Prioritize oldest in-flight experimenting/pending_confirmation/exploring branches over fresh selecting seats.
+        # Prioritize oldest in-flight pending_confirmation/experimenting/queued/exploring branches.
         prioritized = sorted(
             enumerate(active),
             key=lambda pair: (_ACTIVE_STATUS_PRIORITY.get(pair[1].status, 6), pair[0]),
@@ -1076,23 +1029,9 @@ def _render_active_lines(
         eid = item.exploration_id or ""
         name = compact_report_cell(item.name, max_chars=_MAX_NODE_NAME_CHARS)
         owner = item.explorer_name or item.workgroup_name or ("未分配" if is_zh else "unassigned")
-        note = ""
-        if item.prior_stage_evaluations and eid in active_populated_ids:
-            assert item.code_workspace_path is not None
-            st = item.prior_stage_evaluations[-1]
-            vals = "; ".join(
-                f"{m.condition}/{m.metric}={m.value:g} {m.unit}".strip()
-                for m in st.measurements
-                if m.value is not None
-            )[:120]
-            if eid in lookahead_ids:
-                lbl = f"阶段{st.stage}已筛查可前瞻分支" if is_zh else f"lookahead stage {st.stage}"
-                note = f" [{lbl}{f': {vals}' if vals else ''} | code: `{_rel_posix(Path(item.code_workspace_path), directory)}`]"
-            elif vals:
-                note = f" [{f'阶段{st.stage}' if is_zh else f'stage {st.stage}'}: {vals}]"
         spot_tag = (" (抽检中)" if is_zh else " (spot-checking)") if eid in spot_check_ids else ""
         lines.append(
-            f"- `#{eid}` {name} (`{item.status}`{spot_tag}, {owner}, {_parent_clause(item.parent_exploration_ids, is_zh)}){note}: {compact_report_cell(item.description, max_chars=_MAX_ACTIVE_DESC_CHARS)}"
+            f"- `#{eid}` {name} (`{item.status}`{spot_tag}, {owner}, {_parent_clause(item.parent_exploration_ids, is_zh)}): {compact_report_cell(item.description, max_chars=_MAX_ACTIVE_DESC_CHARS)}"
         )
     if len(active) > len(shown):
         om = len(active) - len(shown)

@@ -14,7 +14,6 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -29,27 +28,19 @@ if TYPE_CHECKING:
 TASK_DIR_NAME = "task"
 TASK_STOP_FILENAME = "stop.json"
 TASK_ELAPSED_FILENAME = "elapsed.json"
-TASK_CADENCE_REVISIONS_FILENAME = "cadence_revisions.json"
-KNOWLEDGE_CURATION_REQUESTS_FILENAME = "knowledge_curation_requests.json"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 DEFAULT_MAX_INFLIGHT_SYNTHESES = 2
 DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
-DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS = 2
 DEFAULT_KNOWLEDGE_CURATION_INTERVAL = 6
-DEFAULT_WATCHDOG_REFLECTION_INTERVAL = 5
 CADENCE_CONSTRAINT_FIELDS: tuple[str, ...] = (
     "max_inflight_syntheses",
     "min_non_merge_nodes_between_syntheses",
-    "max_concurrent_direction_selections",
     "knowledge_curation_interval",
-    "watchdog_reflection_interval",
 )
 CADENCE_DEFAULT_VALUES: Mapping[str, int] = {
     "max_inflight_syntheses": DEFAULT_MAX_INFLIGHT_SYNTHESES,
     "min_non_merge_nodes_between_syntheses": DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
-    "max_concurrent_direction_selections": DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
     "knowledge_curation_interval": DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
-    "watchdog_reflection_interval": DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
 }
 
 type MetricDirection = Literal["higher", "lower"]
@@ -79,34 +70,27 @@ __all__ = [
     "DEFAULT_KNOWLEDGE_CURATION_INTERVAL",
     "DEFAULT_MAX_INFLIGHT_SYNTHESES",
     "DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES",
-    "DEFAULT_WATCHDOG_REFLECTION_INTERVAL",
     "REFERENCE_LANDMARKS_FILENAME",
-    "TASK_CADENCE_REVISIONS_FILENAME",
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
     "TASK_STOP_FILENAME",
     "CostBudgetRemaining",
     "ExplorationCadencePolicy",
     "HarnessBudgetSpec",
-    "KnowledgeCurationRequest",
     "MetricDirection",
     "ReferenceLandmark",
     "ReferenceLandmarkKind",
     "TaskBudgets",
     "TaskStop",
     "compute_cost_budget_remaining",
-    "is_cadence_override_superseded",
-    "knowledge_curation_requests_path",
     "mark_landmarks_falsified_by_checker",
     "merge_harness_budget_spec",
     "normalize_budget_harness_key",
     "parse_task_budgets",
-    "pop_knowledge_curation_request",
     "read_latest_task_revision",
     "read_latest_task_revision_with_number",
     "read_reference_landmarks",
     "read_task_budgets",
-    "read_task_cadence_revisions",
     "read_task_stop",
     "resolve_default_knowledge_curation_interval",
     "resolve_effective_time_budget",
@@ -191,17 +175,15 @@ class TaskBudgets:
 
 @dataclass(frozen=True, slots=True)
 class ExplorationCadencePolicy:
-    """Resolved search-tree synthesis concurrency, merge spacing, direction-selection concurrency, knowledge, and Watchdog reflection cadence."""
+    """Resolved search-tree synthesis concurrency, merge spacing, and knowledge cadence."""
 
     max_inflight_syntheses: int = DEFAULT_MAX_INFLIGHT_SYNTHESES
     min_non_merge_nodes_between_syntheses: int = DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
-    max_concurrent_direction_selections: int = DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS
     knowledge_curation_interval: int = DEFAULT_KNOWLEDGE_CURATION_INTERVAL
-    watchdog_reflection_interval: int = DEFAULT_WATCHDOG_REFLECTION_INTERVAL
     has_overrides: bool = False
 
     def format_summary(self, *, is_zh: bool = False) -> str:
-        """Format active exploration cadence, knowledge, and Watchdog reflection thresholds."""
+        """Format active exploration cadence and knowledge thresholds."""
         if is_zh:
             merge_cap = (
                 "暂停多父合流"
@@ -211,18 +193,13 @@ class ExplorationCadencePolicy:
             kb_cap = (
                 "场内知识整理暂停"
                 if self.knowledge_curation_interval == 0
-                else f"每 {self.knowledge_curation_interval} 个节点整理知识"
-            )
-            wd_cap = (
-                "看门狗战略反思已关闭"
-                if self.watchdog_reflection_interval == 0
-                else f"看门狗每 {self.watchdog_reflection_interval} 次巡检做战略反思"
+                else "场内知识整理开启（三路语义唤醒）"
             )
             source = "（运行时已动态调整）" if self.has_overrides else ""
             return (
                 f"{merge_cap}，合流最小非合并间隔 "
                 f"{self.min_non_merge_nodes_between_syntheses}，"
-                f"{kb_cap}，{wd_cap}{source}"
+                f"{kb_cap}{source}"
             )
         merge_cap = (
             "multi-parent merges paused"
@@ -232,18 +209,13 @@ class ExplorationCadencePolicy:
         kb_cap = (
             "live knowledge curation paused"
             if self.knowledge_curation_interval == 0
-            else f"knowledge curation every {self.knowledge_curation_interval} nodes"
-        )
-        wd_cap = (
-            "watchdog strategic reflection off"
-            if self.watchdog_reflection_interval == 0
-            else f"watchdog strategic reflection every {self.watchdog_reflection_interval} check-ins"
+            else "live knowledge curation active (3-way semantic wakes)"
         )
         source = " (live override)" if self.has_overrides else ""
         return (
             f"{merge_cap}, min non-merge spacing "
             f"{self.min_non_merge_nodes_between_syntheses}, "
-            f"{kb_cap}, {wd_cap}{source}"
+            f"{kb_cap}{source}"
         )
 
 
@@ -789,46 +761,6 @@ def read_declared_knowledge_curation_interval(payload: Mapping[str, object] | No
     return None
 
 
-def count_active_or_configured_explorer_slots(
-    session_directory: Path | None = None,
-    *,
-    payload: Mapping[str, object] | None = None,
-) -> int:
-    """Return active or configured `Explorer` slot concurrency (`0` if unconfigured)."""
-    explorer_slots = 0
-    if session_directory is not None:
-        resolved = session_directory.expanduser().resolve()
-        states_file = resolved / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
-        if states_file.is_file():
-            with suppress(OSError, UnicodeError, json.JSONDecodeError):
-                raw_states = json.loads(states_file.read_text(encoding="utf-8"))
-                members = raw_states.get("members") if isinstance(raw_states, Mapping) else None
-                if isinstance(members, list):
-                    explorer_slots = sum(
-                        1
-                        for entry in members
-                        if isinstance(entry, Mapping)
-                        and entry.get("role") == "Explorer"
-                        and str(entry.get("state") or "").strip().lower()
-                        not in ("retired", "failed")
-                    )
-        if explorer_slots <= 0 and payload is None:
-            payload = read_latest_task_revision(resolved)
-
-    if explorer_slots <= 0 and isinstance(payload, Mapping):
-        sub = payload.get("task_submission", payload)
-        team = sub.get("agent_team") if isinstance(sub, Mapping) else None
-        roles = team.get("roles") if isinstance(team, Mapping) else None
-        raw_explorers = roles.get("Explorer") if isinstance(roles, Mapping) else None
-        if isinstance(raw_explorers, list):
-            for alloc in raw_explorers:
-                if isinstance(alloc, Mapping):
-                    quota = alloc.get("quota")
-                    if isinstance(quota, int) and not isinstance(quota, bool) and quota > 0:
-                        explorer_slots += quota
-    return explorer_slots
-
-
 def _extract_raw_time_budget(payload: Mapping[str, object] | None) -> float | None:
     """Return positive finite `constraints.time_budget` in seconds from `payload`, or `None`."""
     if not isinstance(payload, Mapping):
@@ -876,33 +808,9 @@ def resolve_default_knowledge_curation_interval(
     payload: Mapping[str, object] | None = None,
     explorer_slots: int | None = None,
 ) -> int:
-    """Resolve horizon-scaled default curation interval (`2..max(6, explorer_slots)` via `ProportionalPacingSnapshot`)."""
-    effective_payload = payload
-    if effective_payload is None and session_directory is not None:
-        effective_payload = read_latest_task_revision(session_directory.expanduser().resolve())
-    resolved_slots = (
-        max(1, int(explorer_slots))
-        if explorer_slots is not None
-        else max(
-            1,
-            count_active_or_configured_explorer_slots(
-                session_directory,
-                payload=effective_payload,
-            ),
-        )
-    )
-    time_budget = resolve_effective_time_budget(
-        session_directory,
-        payload=effective_payload,
-    )
-    if time_budget is None:
-        return max(DEFAULT_KNOWLEDGE_CURATION_INTERVAL, resolved_slots)
-    from forersi.workflow_runtimes.monitoring.budget_pacing import compute_proportional_pacing
-
-    return compute_proportional_pacing(
-        time_budget_seconds=time_budget,
-        explorer_slots=resolved_slots,
-    ).default_knowledge_curation_interval
+    """Return the default non-zero setting enabling 3-way semantic live knowledge curation (`0` disables)."""
+    _ = session_directory, payload, explorer_slots
+    return DEFAULT_KNOWLEDGE_CURATION_INTERVAL
 
 
 def parse_task_exploration_policy(
@@ -937,40 +845,8 @@ def parse_task_exploration_policy(
             minimum=0,
             default=DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
         ),
-        max_concurrent_direction_selections=_coerce_non_negative_int(
-            constraints.get("max_concurrent_direction_selections"),
-            minimum=1,
-            default=DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
-        ),
         knowledge_curation_interval=resolved_kb,
-        watchdog_reflection_interval=_coerce_non_negative_int(
-            constraints.get("watchdog_reflection_interval"),
-            minimum=0,
-            default=DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
-        ),
     )
-
-
-def read_task_revision_by_number(
-    session_directory: Path,
-    revision_number: int,
-) -> Mapping[str, object] | None:
-    """Load `<session>/runtime/task/revision_<revision_number>.json` when present."""
-    if revision_number < 1:
-        return None
-    candidate = (
-        session_directory
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / TASK_DIR_NAME
-        / f"revision_{revision_number}.json"
-    )
-    if not candidate.is_file():
-        return None
-    try:
-        payload = json.loads(candidate.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return None
-    return payload if isinstance(payload, Mapping) else None
 
 
 def read_latest_task_revision_with_number(
@@ -1000,53 +876,6 @@ def read_latest_task_revision(session_directory: Path) -> Mapping[str, object] |
     return payload
 
 
-def read_task_cadence_revisions(session_directory: Path) -> dict[str, int]:
-    """Read `{cadence_field: latest_explicit_revision_number}` from `runtime/task/cadence_revisions.json`."""
-    path = (
-        session_directory.expanduser().resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / TASK_DIR_NAME
-        / TASK_CADENCE_REVISIONS_FILENAME
-    )
-    if not path.is_file():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return {}
-    if not isinstance(raw, Mapping):
-        return {}
-    out: dict[str, int] = {}
-    for field_name in CADENCE_CONSTRAINT_FIELDS:
-        val = raw.get(field_name)
-        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
-            out[field_name] = int(val)
-    return out
-
-
-def is_cadence_override_superseded(
-    field_name: str,
-    *,
-    policy_revision: int,
-    latest_revision: int,
-    current_value: int | None,
-    recorded_value: int | None,
-    explicit_cadence_revisions: Mapping[str, int],
-    has_recorded_revision: bool | None = None,
-) -> bool:
-    """Return `True` when a newer `TaskRevision` explicitly set or changed `field_name` past `policy_revision`."""
-    if policy_revision <= 0 or latest_revision <= policy_revision:
-        return False
-    if explicit_cadence_revisions.get(field_name, 0) > policy_revision:
-        return True
-    has_recorded = (
-        (recorded_value is not None)
-        if has_recorded_revision is None
-        else bool(has_recorded_revision)
-    )
-    return has_recorded and current_value != recorded_value
-
-
 def resolve_exploration_cadence_policy(
     session_directory: Path,
     *,
@@ -1054,26 +883,14 @@ def resolve_exploration_cadence_policy(
     revision_number: int | None = None,
     checkpoint_data: Mapping[str, object] | None = None,
 ) -> ExplorationCadencePolicy:
-    """Resolve active `ExplorationCadencePolicy` across `revision_<N>.json` and `checkpoint.json`.
-
-    Single-owner precedence rule matching `ExperimentLeaseTable.sync_units_from_revision`:
-      1. Base defaults come from the latest `TaskRevision` (`TaskSubmission.constraints`).
-      2. Runtime overrides written by `Watchdog` into `<session>/runtime/workflow/checkpoint.json`
-         take precedence at `exploration_policy_revision` and survive newer `TaskRevision` edits
-         that only modify unrelated fields (such as budgets or role quotas), while any field
-         explicitly changed by `Coordinator` in a newer `revision_<M>.json` supersedes the older
-         override deterministically across both in-process workflows and cross-process readers.
-    """
+    """Resolve active `ExplorationCadencePolicy` from `revision_<N>.json` and plain `checkpoint.json` overrides."""
+    _ = revision_number
     resolved_dir = session_directory.expanduser().resolve()
-    if revision_payload is None:
-        latest_num, latest_payload = read_latest_task_revision_with_number(resolved_dir)
-    else:
-        latest_payload = revision_payload
-        latest_num = (
-            revision_number
-            if revision_number is not None
-            else read_latest_task_revision_with_number(resolved_dir)[0]
-        )
+    latest_payload = (
+        revision_payload
+        if revision_payload is not None
+        else read_latest_task_revision(resolved_dir)
+    )
     declared_now = parse_task_exploration_policy(
         latest_payload,
         session_directory=resolved_dir,
@@ -1097,140 +914,30 @@ def resolve_exploration_cadence_policy(
                 loaded_ckpt = None
         ckpt = loaded_ckpt if isinstance(loaded_ckpt, Mapping) else {}
 
-    raw_ovr_max = ckpt.get("max_inflight_syntheses_override")
-    raw_ovr_gap = ckpt.get("min_non_merge_nodes_between_syntheses_override")
-    raw_ovr_dir = ckpt.get("max_concurrent_direction_selections_override")
-    raw_ovr_kb = ckpt.get("knowledge_curation_interval_override")
-    raw_ovr_wd = ckpt.get("watchdog_reflection_interval_override")
-    ovr_max = (
-        int(raw_ovr_max)
-        if isinstance(raw_ovr_max, int) and not isinstance(raw_ovr_max, bool) and raw_ovr_max >= 0
-        else None
-    )
-    ovr_gap = (
-        int(raw_ovr_gap)
-        if isinstance(raw_ovr_gap, int) and not isinstance(raw_ovr_gap, bool) and raw_ovr_gap >= 0
-        else None
-    )
-    ovr_dir = (
-        int(raw_ovr_dir)
-        if isinstance(raw_ovr_dir, int) and not isinstance(raw_ovr_dir, bool) and raw_ovr_dir >= 1
-        else None
-    )
-    ovr_kb = (
-        int(raw_ovr_kb)
-        if isinstance(raw_ovr_kb, int) and not isinstance(raw_ovr_kb, bool) and raw_ovr_kb >= 0
-        else None
-    )
-    ovr_wd = (
-        int(raw_ovr_wd)
-        if isinstance(raw_ovr_wd, int) and not isinstance(raw_ovr_wd, bool) and raw_ovr_wd >= 0
-        else None
-    )
-    if (
-        ovr_max is None
-        and ovr_gap is None
-        and ovr_dir is None
-        and ovr_kb is None
-        and ovr_wd is None
-    ):
-        return declared_now
+    def _opt_int(key: str, *, minimum: int) -> int | None:
+        raw_val = ckpt.get(key)
+        if isinstance(raw_val, int) and not isinstance(raw_val, bool) and raw_val >= minimum:
+            return int(raw_val)
+        return None
 
-    raw_policy_rev = ckpt.get("exploration_policy_revision")
-    policy_rev = (
-        int(raw_policy_rev)
-        if isinstance(raw_policy_rev, int) and not isinstance(raw_policy_rev, bool)
-        else 0
-    )
-    if policy_rev > 0 and latest_num > policy_rev:
-        explicit_revs = read_task_cadence_revisions(resolved_dir)
-        recorded_payload = read_task_revision_by_number(resolved_dir, policy_rev)
-        declared_at_override = (
-            parse_task_exploration_policy(recorded_payload, session_directory=resolved_dir)
-            if recorded_payload is not None
-            else None
-        )
-        if is_cadence_override_superseded(
-            "max_inflight_syntheses",
-            policy_revision=policy_rev,
-            latest_revision=latest_num,
-            current_value=declared_now.max_inflight_syntheses,
-            recorded_value=(
-                declared_at_override.max_inflight_syntheses
-                if declared_at_override is not None
-                else None
-            ),
-            explicit_cadence_revisions=explicit_revs,
-        ):
-            ovr_max = None
-        if is_cadence_override_superseded(
-            "min_non_merge_nodes_between_syntheses",
-            policy_revision=policy_rev,
-            latest_revision=latest_num,
-            current_value=declared_now.min_non_merge_nodes_between_syntheses,
-            recorded_value=(
-                declared_at_override.min_non_merge_nodes_between_syntheses
-                if declared_at_override is not None
-                else None
-            ),
-            explicit_cadence_revisions=explicit_revs,
-        ):
-            ovr_gap = None
-        if is_cadence_override_superseded(
-            "max_concurrent_direction_selections",
-            policy_revision=policy_rev,
-            latest_revision=latest_num,
-            current_value=declared_now.max_concurrent_direction_selections,
-            recorded_value=(
-                declared_at_override.max_concurrent_direction_selections
-                if declared_at_override is not None
-                else None
-            ),
-            explicit_cadence_revisions=explicit_revs,
-        ):
-            ovr_dir = None
-        if is_cadence_override_superseded(
-            "knowledge_curation_interval",
-            policy_revision=policy_rev,
-            latest_revision=latest_num,
-            current_value=read_declared_knowledge_curation_interval(latest_payload),
-            recorded_value=read_declared_knowledge_curation_interval(recorded_payload),
-            explicit_cadence_revisions=explicit_revs,
-            has_recorded_revision=recorded_payload is not None,
-        ):
-            ovr_kb = None
-        if is_cadence_override_superseded(
-            "watchdog_reflection_interval",
-            policy_revision=policy_rev,
-            latest_revision=latest_num,
-            current_value=declared_now.watchdog_reflection_interval,
-            recorded_value=(
-                declared_at_override.watchdog_reflection_interval
-                if declared_at_override is not None
-                else None
-            ),
-            explicit_cadence_revisions=explicit_revs,
-        ):
-            ovr_wd = None
+    ovr_max = _opt_int("max_inflight_syntheses_override", minimum=0)
+    ovr_gap = _opt_int("min_non_merge_nodes_between_syntheses_override", minimum=0)
+    ovr_kb = _opt_int("knowledge_curation_interval_override", minimum=0)
+    if ovr_max is None and ovr_gap is None and ovr_kb is None:
+        return declared_now
 
     eff_max = ovr_max if ovr_max is not None else declared_now.max_inflight_syntheses
     eff_gap = ovr_gap if ovr_gap is not None else declared_now.min_non_merge_nodes_between_syntheses
-    eff_dir = ovr_dir if ovr_dir is not None else declared_now.max_concurrent_direction_selections
     eff_kb = ovr_kb if ovr_kb is not None else declared_now.knowledge_curation_interval
-    eff_wd = ovr_wd if ovr_wd is not None else declared_now.watchdog_reflection_interval
     has_overrides = (
         (ovr_max is not None and ovr_max != declared_now.max_inflight_syntheses)
         or (ovr_gap is not None and ovr_gap != declared_now.min_non_merge_nodes_between_syntheses)
-        or (ovr_dir is not None and ovr_dir != declared_now.max_concurrent_direction_selections)
         or (ovr_kb is not None and ovr_kb != declared_now.knowledge_curation_interval)
-        or (ovr_wd is not None and ovr_wd != declared_now.watchdog_reflection_interval)
     )
     return ExplorationCadencePolicy(
         max_inflight_syntheses=eff_max,
         min_non_merge_nodes_between_syntheses=eff_gap,
-        max_concurrent_direction_selections=eff_dir,
         knowledge_curation_interval=eff_kb,
-        watchdog_reflection_interval=eff_wd,
         has_overrides=has_overrides,
     )
 
@@ -1257,71 +964,3 @@ def read_task_stop(session_directory: Path) -> TaskStop | None:
         return TaskStop(**raw)
     except (json.JSONDecodeError, TypeError) as error:
         raise ValueError(f"Invalid task stop record at {stop_file}: {error}") from error
-
-
-@dataclass(frozen=True, slots=True)
-class KnowledgeCurationRequest:
-    """Coalesced cross-process knowledge flush and blind-spot scouting request."""
-
-    flush_unsettled_batch: bool = False
-    scout_focuses: tuple[str, ...] = ()
-    reason: str = ""
-
-    @property
-    def has_work(self) -> bool:
-        """Return `True` when an immediate curation flush or at least one scout focus is queued."""
-        return self.flush_unsettled_batch or bool(self.scout_focuses)
-
-
-def knowledge_curation_requests_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/workflow/knowledge_curation_requests.json`."""
-    return (
-        session_directory.expanduser().resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / KNOWLEDGE_CURATION_REQUESTS_FILENAME
-    )
-
-
-def _read_knowledge_curation_request_file(queue_file: Path) -> KnowledgeCurationRequest:
-    """Parse an existing `knowledge_curation_requests.json` file, returning an empty request on missing/corrupt data."""
-    if not queue_file.is_file():
-        return KnowledgeCurationRequest()
-    try:
-        raw = json.loads(queue_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return KnowledgeCurationRequest()
-    if not isinstance(raw, Mapping):
-        return KnowledgeCurationRequest()
-    flush_flag = raw.get("flush_unsettled_batch") is True
-    raw_focuses = raw.get("scout_focuses")
-    focuses: list[str] = []
-    if isinstance(raw_focuses, list):
-        for entry in raw_focuses:
-            if (
-                isinstance(entry, str)
-                and (cleaned := " ".join(entry.strip().split()))
-                and cleaned not in focuses
-            ):
-                focuses.append(cleaned)
-    raw_reason = raw.get("reason")
-    reason = " ".join(raw_reason.strip().split()) if isinstance(raw_reason, str) else ""
-    return KnowledgeCurationRequest(
-        flush_unsettled_batch=flush_flag,
-        scout_focuses=tuple(focuses),
-        reason=reason,
-    )
-
-
-def pop_knowledge_curation_request(session_directory: Path) -> KnowledgeCurationRequest | None:
-    """Atomically read and unlink pending `<session>/runtime/workflow/knowledge_curation_requests.json`."""
-    queue_file = knowledge_curation_requests_path(session_directory)
-    if not queue_file.is_file():
-        return None
-    with exclusive_file_lock(queue_file.with_suffix(".lock")):
-        if not queue_file.is_file():
-            return None
-        req = _read_knowledge_curation_request_file(queue_file)
-        with suppress(OSError):
-            queue_file.unlink(missing_ok=True)
-    return req if req.has_work else None

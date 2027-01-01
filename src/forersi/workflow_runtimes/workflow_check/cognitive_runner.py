@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import dataclasses
-import re
 import tempfile
 import time
 from collections.abc import Sequence
@@ -53,10 +52,6 @@ _REFERENCE_ARTIFACT_CANDIDATES: tuple[str, ...] = (
     "runtime/harnesses",
     "runtime/workflow/heritage",
 )
-_TASK_HARNESS_RE = re.compile(
-    r"(?:--harness\s+|harness\s*[:=]\s*`?|`)(pi|codex|claude|agy|antigravity)\b|\b(agy|antigravity)\b",
-    re.IGNORECASE,
-)
 _HARNESS_FALLBACK_ORDER: tuple[CanonicalHarness, ...] = ("pi", "antigravity", "codex", "claude")
 
 
@@ -82,17 +77,12 @@ async def run_workflow_cognitive_check(
         if (effective_config.workflow.task and effective_config.workflow.task.is_file())
         else bundle.task_path
     )
-    task_text = (
-        task_file.read_text(encoding="utf-8", errors="replace")
-        if (task_file and task_file.is_file())
-        else ""
-    )
     timeout_seconds = (
         effective_config.timeout
         if (effective_config.timeout and effective_config.timeout > 0)
         else DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS
     )
-    harness = await resolve_check_harness(effective_config, task_text=task_text)
+    harness = await resolve_check_harness(effective_config)
     model = (effective_config.workflow.entry_model or "").strip() or default_harness_model(harness)
 
     runtime_cls = get_agent_runtime_class(harness)
@@ -190,7 +180,7 @@ async def run_workflow_cognitive_check(
     )
 
 
-async def resolve_check_harness(config: Config, *, task_text: str = "") -> CanonicalHarness:
+async def resolve_check_harness(config: Config) -> CanonicalHarness:
     """Resolve an installed, signed-in CLI harness for Layer-2 pre-flight walkthrough."""
     model = (config.workflow.entry_model or "").strip() or None
     if config.workflow.harness is not None:
@@ -206,7 +196,6 @@ async def resolve_check_harness(config: Config, *, task_text: str = "") -> Canon
     }
     detected = detect_default_harness()
     raw_order = (
-        *(match.group(1) or match.group(2) for match in _TASK_HARNESS_RE.finditer(task_text)),
         *(("pi",) if model and "/" in model else ()),
         *(family_harnesses.get(infer_model_family("", model), ()) if model else ()),
         *((detected,) if detected is not None else ()),

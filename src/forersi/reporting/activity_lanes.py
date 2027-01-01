@@ -331,7 +331,6 @@ def _load_inputs(
                 it.started_at_seconds,
                 it.measured_at_seconds,
                 it.completed_at_seconds,
-                *(s.measured_at_seconds for s in it.prior_stage_evaluations),
             )
             if v is not None
         ),
@@ -469,27 +468,6 @@ def _extract_lanes(
             ewg, eag = _split_ref(it.experimenter_name, "Experimenter")
             _ensure(ewg, eag, fb="measuring")
             lease_key = (ewg, eag)
-            for stg in it.prior_stage_evaluations:
-                if (
-                    stg.measured_at_seconds is not None
-                    and (sd := stg.effective_duration_seconds()) > 0
-                ):
-                    s0, s1 = (
-                        project(max(0.0, float(stg.measured_at_seconds) - float(sd))),
-                        project(float(stg.measured_at_seconds)),
-                    )
-                    if s1 > s0:
-                        leases[lease_key].append(ActivitySpan(s0, s1, "measuring", eid, out, True))
-            for rt in it.prior_retry_evaluations:
-                if rt.measured_at_seconds is not None and rt.duration_seconds > 0:
-                    r0, r1 = (
-                        project(
-                            max(0.0, float(rt.measured_at_seconds) - float(rt.duration_seconds))
-                        ),
-                        project(float(rt.measured_at_seconds)),
-                    )
-                    if r1 > r0:
-                        leases[lease_key].append(ActivitySpan(r0, r1, "measuring", eid, out, True))
             dur = float(it.current_experiment_seconds())
             if t_meas is not None and dur > 0.0:
                 l0 = project(max(0.0, float(it.measured_at_seconds or 0.0) - dur))
@@ -498,9 +476,9 @@ def _extract_lanes(
             elif (
                 has_struct
                 and it.status == "experimenting"
-                and it.active_work_started_at_seconds is not None
+                and it.experiment_started_at_elapsed is not None
             ):
-                t_exp_start = project(float(it.active_work_started_at_seconds))
+                t_exp_start = project(float(it.experiment_started_at_elapsed))
                 if projected_inp_end > t_exp_start:
                     leases[lease_key].append(
                         ActivitySpan(

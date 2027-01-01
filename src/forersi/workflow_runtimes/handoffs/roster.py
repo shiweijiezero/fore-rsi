@@ -36,10 +36,8 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_mod
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
 
 __all__ = [
-    "KERNEL_INFERENCE_OR_RSI_KEYWORDS",
     "MAX_ON_DEMAND_PARALLEL_CHECKERS",
     "derive_checker_sidecar_allocations",
-    "is_opus_model",
     "read_saved_role_quota_caps",
     "reconcile_checkpoint_seat_rosters",
     "resolve_external_session_member_roster",
@@ -47,39 +45,12 @@ __all__ = [
 
 MAX_ON_DEMAND_PARALLEL_CHECKERS = 4
 
-KERNEL_INFERENCE_OR_RSI_KEYWORDS: tuple[str, ...] = (
-    "sglang",
-    "vllm",
-    "tensorrt",
-    "triton",
-    "cuda",
-    "rocm",
-    "maca",
-    "cutlass",
-    "flashinfer",
-    "tilelang",
-    "speculative decoding",
-    "kv cache",
-    "kv-cache",
-    "kernel",
-    "recursive self-improvement",
-    "算子",
-    "推理引擎",
-    "投机解码",
-)
-
-
-def is_opus_model(model: str | None) -> bool:
-    """Return `True` when `model` selects an Anthropic Claude Opus variant."""
-    return "opus" in (model or "").strip().lower()
-
 
 def derive_checker_sidecar_allocations(
     effective_roles: Mapping[str, Sequence[AgentAllocation]],
     *,
     default_harness: str,
     checker_required: bool = True,
-    avoid_opus: bool = False,
     max_parallel_checkers: int = MAX_ON_DEMAND_PARALLEL_CHECKERS,
 ) -> list[AgentAllocation]:
     """Derive `SidecarCheckerWorkflow` `Checker` allocations from parent `effective_roles`.
@@ -136,17 +107,7 @@ def derive_checker_sidecar_allocations(
         if a.quota != 0
     ]
 
-    if avoid_opus and checker_allocs:
-        non_opus_checkers = [a for a in checker_allocs if not is_opus_model(a.model)]
-        has_non_opus_donor = any(not is_opus_model(a.model) for a in authorized_donors)
-        if non_opus_checkers:
-            checker_allocs = non_opus_checkers
-        elif has_non_opus_donor:
-            checker_allocs = []
-
-    eligible_donors = [
-        a for a in authorized_donors if not (avoid_opus and is_opus_model(a.model))
-    ] or authorized_donors
+    eligible_donors = authorized_donors
     author_families = list(
         dict.fromkeys(alloc_family(a) for a in (author_allocs or eligible_donors))
     )
@@ -891,35 +852,6 @@ def _parse_parent_effective_roles(
     return parsed
 
 
-def _is_kernel_inference_or_rsi_payload(
-    parent_record: Mapping[str, object],
-    parent_payload: Mapping[str, object],
-) -> bool:
-    """Return `True` when persisted parent workflow metadata/goal targets kernels, serving, or RSI."""
-    wf_low = str(parent_record.get("workflow_name") or "").strip().lower()
-    if "inference" in wf_low or "rsi" in wf_low:
-        return True
-    raw_kb = parent_record.get("knowledge")
-    raw_sk = parent_record.get("skills")
-    mounted_tokens = {
-        str(entry).strip().lower()
-        for seq in (raw_kb, raw_sk)
-        if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes))
-        for entry in seq
-    }
-    if any("inference" in tok or "rsi" in tok for tok in mounted_tokens):
-        return True
-    goal = str(parent_payload.get("goal") or "")
-    raw_comments = parent_payload.get("task_comments")
-    comments = (
-        [str(c) for c in raw_comments if isinstance(c, str)]
-        if isinstance(raw_comments, list)
-        else []
-    )
-    haystack = " ".join((goal, *comments)).lower()
-    return any(keyword in haystack for keyword in KERNEL_INFERENCE_OR_RSI_KEYWORDS)
-
-
 def _derive_companion_caps_from_parent(
     parent_dir: Path,
     parent_payload: Mapping[str, object],
@@ -942,11 +874,9 @@ def _derive_companion_caps_from_parent(
         or parent_wf
         in (
             "rsi-default",
-            "forersi-maintain",
             "sidecar-checker",
         )
     )
-    avoid_opus = _is_kernel_inference_or_rsi_payload(parent_record, parent_payload)
 
     if sidecar_workflow_name == "sidecar-watchdog":
         wd_cap = sum(1 for a in effective_roles.get("Watchdog", ()) if a.quota != 0)
@@ -956,7 +886,6 @@ def _derive_companion_caps_from_parent(
         effective_roles,
         default_harness=default_harness,
         checker_required=checker_required,
-        avoid_opus=avoid_opus,
     )
     if sidecar_workflow_name == "sidecar-checker":
         if any(a.quota == "unlimited" for a in checker_allocs):

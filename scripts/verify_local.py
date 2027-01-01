@@ -4,7 +4,7 @@
 
 """Single-command local/remote verification and repo-hygiene script for ForeRSI.
 
-Shared by `.agents/skills/forersi-maintain/SKILL.md` and `--workflow forersi-maintain`.
+Used by `.agents/skills/forersi-maintain/SKILL.md` and local maintenance worktrees.
 
 Usage:
     uv run --no-sync python scripts/verify_local.py                      # auto-offload to configured remote server or serialized local verify

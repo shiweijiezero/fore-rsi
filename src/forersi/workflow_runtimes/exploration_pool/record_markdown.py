@@ -3,9 +3,9 @@
 
 """Deterministic `record.md` rendering, knowledge-ref extraction, and header parsing.
 
-Owns structured Markdown serialization and parsing for `ExplorationItem` records so `ExplorationPool`,
-empirical dossiers, live knowledge disproof wakes, and read-only TUI node tabs share one canonical
-layout independent of Pydantic domain model definitions in `models.py`.
+Owns structured Markdown serialization and parsing for `ExplorationItem` records so `ExplorationPool`
+and read-only TUI node tabs share one canonical layout independent of Pydantic domain model
+definitions in `models.py`.
 """
 
 from __future__ import annotations
@@ -49,16 +49,6 @@ _PROSE_KNOWLEDGE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_./:-])/?(?:[A-Za-z0-9_.:-]++/)*?(?:(?:runtime|local)/)?knowledge/"
     r"[A-Za-z0-9_-]++(?:/[A-Za-z0-9_-]++(?:\.[A-Za-z0-9_-]++)*+)++"
 )
-_KNOWLEDGE_DISPROOF_CUE_RE = re.compile(
-    r"(?:disprov|falsif|invalidat|contradict|outdated|supersed|counter-?evidence|"
-    r"refut(?:e[ds]?|ing)\s+(?:the\s+)?(?:card|claim|prior|assumption|premise|knowledge/|it\b|this\b)|"
-    r"(?:card|claim|prior|assumption|premise)\s+(?:is|was|were)\s+refuted|"
-    r"narrow(?:s|ed|ing)?\s+(?:the\s+)?(?:card|claim|scope|applicability|premise|assumption|boundary|knowledge/)|"
-    r"(?:card|claim|scope|applicability|premise|assumption)\s+(?:is|was|were|must\s+be|should\s+be)\s+narrowed|"
-    r"证伪|推翻|反证|不成立|失效|过时|"
-    r"收窄(?:了|该|此|原|旧)?\s*(?:卡|卡片|结论|前提|适用|范围|边界|knowledge/))",
-    re.IGNORECASE,
-)
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _FENCE_MARKER_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 _STRUCTURED_STATUS_LINE_RE = re.compile(
@@ -92,9 +82,8 @@ class ParsedExplorationRecord:
 def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool], ...]:
     """Collect deduplicated `(knowledge_path, is_disproved)` pairs across `knowledge_refs` and node notes.
 
-    Single source of truth consumed by `record_markdown`, `dossier`,
-    `sidecar-knowledge-live` instant disproof wakes, and TUI node views so both explicit
-    `knowledge_refs` submissions and `knowledge/<category>/<slug>.md` paths cited or disproved in
+    Single source of truth consumed by `record_markdown` and TUI node views so both explicit
+    `knowledge_refs` submissions and `knowledge/<category>/<slug>.md` paths cited in
     `causal_notes`, `branch_stop_reason`, `analysis_summary`, `probe_summary`, or `description`
     surface uniformly without modifying SQLite rows on read.
     """
@@ -117,29 +106,23 @@ def resolve_item_knowledge_refs(item: ExplorationItem) -> tuple[tuple[str, bool]
         )
         record_ref(norm_path, explicit_disproved)
 
-    for text_block, allow_prose_disproof in (
-        (item.checker_conclusion or "", True),
-        (item.causal_notes, True),
-        (item.branch_stop_reason or "", True),
-        (item.analysis_summary or "", True),
-        (item.probe_summary, True),
-        (item.description, False),
+    for text_block in (
+        item.checker_conclusion or "",
+        item.causal_notes,
+        item.branch_stop_reason or "",
+        item.analysis_summary or "",
+        item.probe_summary,
+        item.description,
     ):
         if not text_block or "knowledge/" not in text_block.replace("\\", "/").lower():
             continue
         norm_block = text_block.replace("\\", "/")
-        for clause in re.split(r"[\n;；。]+|\.\s+", norm_block):
-            if "knowledge/" not in clause.lower():
-                continue
-            clause_disproved = allow_prose_disproof and bool(
-                _KNOWLEDGE_DISPROOF_CUE_RE.search(clause)
+        for match in _PROSE_KNOWLEDGE_PATH_RE.finditer(norm_block):
+            norm_path, explicit_disproved = normalize_knowledge_ref_entry(
+                match.group(0),
+                allow_bare_category=False,
             )
-            for match in _PROSE_KNOWLEDGE_PATH_RE.finditer(clause):
-                norm_path, explicit_disproved = normalize_knowledge_ref_entry(
-                    match.group(0),
-                    allow_bare_category=False,
-                )
-                record_ref(norm_path, explicit_disproved or clause_disproved)
+            record_ref(norm_path, explicit_disproved)
 
     return tuple((path, disproved_by_path[path]) for path in ordered)
 
@@ -571,7 +554,7 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                         for p in rec.artifacts[:3]
                     )
                     bits.append(f"artifacts: {art_txt}")
-                label_tag = f"{rec.label} | early_stopped" if rec.early_stopped else rec.label
+                label_tag = rec.label if rec.kind == "canonical" else f"{rec.label} | {rec.kind}"
                 raw_res = f"- Result {_format_inline_code(f'[{label_tag}]')}: {'; '.join(bits) or 'recorded'}"
                 r_lines.append(_clip_prose_bytes(raw_res, max_bytes=res_line_budget))
             if len(explorer_results) > res_cap:
@@ -589,11 +572,6 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                     if m.value is None
                     else f"{m.value:g}{f' {m.unit}' if m.unit else ''}"
                 )
-                p_clause = (
-                    f", parent #{m.parents[0].exploration_id}: {m.parents[0].value:g}"
-                    if m.parents
-                    else ""
-                )
                 ev_clause = (
                     f", evidence: {_format_inline_code(_clip_prose_bytes(m.evidence, max_bytes=max(48, round(80 * scale)), strip_bold=False))}"
                     if m.evidence
@@ -601,7 +579,7 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                 )
                 raw_meas = (
                     f"- Measured {_format_inline_code(f'{m.condition} / {m.metric}')}: "
-                    f"{val_txt} (`{m.status}`{p_clause}{ev_clause})"
+                    f"{val_txt} (`{m.status}`{ev_clause})"
                 )
                 m_lines.append(_clip_prose_bytes(raw_meas, max_bytes=meas_line_budget))
             if len(item.measurements) > meas_cap:

@@ -23,7 +23,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | `task-inference` | 针对固定模型、加速卡芯片与负载的大模型或深度学习推理优化单层直跑 | 先建立分阶段热点与 Roofline 画像（`target_profile.md` 与各席位 `runtime/eval/workers/<seat>/`），持久化编译缓存至 `<cache-dir>/workflows/task-inference/`，并自动挂载内置 `skills/inference/` 五项加速技能 |
 | `rsi-default`（省略时默认） | 常规及数小时以上的无人值守任务，或基于 `--reference` 历史会话演进独立 `--workflow` 目录 | 无需额外的外层冷启动推理开销即可直接拉起预置好的内层 `task-default` 或 `task-inference` 会话（共享同一总预算），内层健康推进期外层保持 0 Token 静默休眠，仅在浮现流程摩擦或整波结算时唤醒演进工作流 |
 
-仓库自维护使用 `forersi-maintain`，独立审查、会话体检修复、运行期轨迹入库、跨会话经验提炼与多源领域调研可分别调用 `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge-live`、`sidecar-knowledge-distill` 与 `sidecar-knowledge-survey`。
+此外，独立审查、会话体检修复、运行期轨迹入库、跨会话经验提炼与多源领域调研可分别调用 `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge-live`、`sidecar-knowledge-distill` 与 `sidecar-knowledge-survey`（基础设施层自维护由交互式 `.agents/skills/forersi-maintain/SKILL.md` 技能承担）。
 
 希望把全部 Token 预算直接用于推理集群攻坚时，单层启动 `task-inference`：
 
@@ -198,7 +198,7 @@ forersi resume --session serving-opt --skill ./new-trace-skill --detach
 
 Coordinator 也会自动发现 `local/knowledge/` 与 `knowledge/` 下的可选知识包，`--reference` 接力会话则自动继承快照。
 
-内置工作流通过 `BaseWorkflow.knowledge` 预挂载对应包：`task-default` 挂 `general`，`task-inference` 挂 `general` 与 `inference`，`rsi-default` 与 `forersi-maintain` 挂 `workflows`，`sidecar-knowledge-*` 挂 `general/research-and-learning` 并继承宿主快照。
+内置工作流通过 `BaseWorkflow.knowledge` 预挂载对应包：`task-default` 挂 `general`，`task-inference` 挂 `general` 与 `inference`，`rsi-default` 挂 `workflows`，`sidecar-knowledge-*` 挂 `general/research-and-learning` 并继承宿主快照。
 
 各角色会从 `index.md` 深入打开九小节 `<category>/<slug>.md` 正文与同名 `<category>/<slug>/` 配套脚本。所有知识文章、探针、技能、论文、第三方库与前序记录都被视为可证伪假设：借鉴前先核对环境前提并在当前源码上用 15 秒内本地探针验证，前提变化时重新探验历史死路，推翻旧判断时记录反证交由 `knowledge-1` 原地修订或删除。
 
@@ -440,9 +440,9 @@ forersi resume --session /data/runs/sglang-round1
 已启用的伴随子工作流（`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge-live`）在任务发布时即以零 Token 预挂载到 `<session>/subworkflows/<sidecar>/`，各自保存运行状态与轨迹，其中 `sidecar-knowledge-live` 将九小节知识卡片原子发布到 `<session>/knowledge/`：
 
 - Watchdog 增量熔断：运行平稳时零 Token 休眠。常规唤醒核对代码差异、退出码、待测队列积压、算力空置下的干磨以及预期对比测量轨迹，健康回合保持 `normal` 免打扰，偏航回合即时同步客观事实纠偏并修正无效池记录。
-- Watchdog 周期反思：每满 `watchdog_reflection_interval` 周期（默认 5 轮，0 为关闭，可动态调整并同步至 `rsi-default` 内层会话），对照头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比做全局反思。
-- 实时知识整理：`sidecar-knowledge-live` 在 `#0` 结算后运行首轮整理，随后按新进展定时唤醒或响应队友消息。`knowledge-1` 在隔离的私有草稿目录（`runtime/workflow/draft/`）内修订卡片，校验路径与相对链接并重建各级 `index.md`，再原子发布到 `<session>/knowledge/`，由 `Watchdog` 异步对照原始证据抽查已发布卡片。
-- 非阻塞盲区拓荒：`#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后触发一次有界首轮拓荒（自包含或极短任务保持休眠），并在前沿停滞、探针连续证伪或收到 Coordinator / Watchdog 请求时再次拓荒（`rsi-default` 外层请求路由至 `<inner_session>/knowledge/`，未全量评测先验在第 5、6 节注明）。
+- Watchdog 周期反思：每满 5 轮巡检自动对照头号瓶颈、单节点增幅、波次迭代速度、Token/美元效率、树多样性与监督花费占比做全局反思。
+- 实时知识整理：`sidecar-knowledge-live` 在 `#0` 结算后运行首轮整理，随后按新进展定时唤醒或响应队友消息。`knowledge-1` 直接维护 `<session>/knowledge/`，校验符号链接、相对链接与 25 KB 单卡上限，原子重建各级 `index.md` 并同步 FTS5 索引，由 `Watchdog` 异步对照原始证据抽查卡片。
+- 非阻塞盲区拓荒：`#0`、`target_profile.md` 与 `reference_landmarks.json` 就绪后在首轮整理触发一次有界拓荒，随后在收到队友 / `Watchdog` / `Coordinator` 直接请求或平稳周期汇总时再次拓荒（`rsi-default` 外层请求路由至 `<inner_session>/knowledge/`，未全量评测先验在第 5、6 节注明）。
 - 外部独立运行：可用 `sidecar-watchdog --reference` 体检任意会话，用 `sidecar-knowledge-distill` 提炼持久知识包，或运行 `sidecar-knowledge-survey` 交叉调研外部源码与论文。
 
 <details>
@@ -452,7 +452,7 @@ forersi resume --session /data/runs/sglang-round1
 
 如果评测必须在外部隔离集群上由人工手动运行，可在在跑实验结束后把 Experimenter 并发数设为 0（按 `b` 调整或通知 Coordinator）。候选节点进入实验队列后，打开 `<output-dir>/<session>/explorations/<id>/record.md` 查看其工作区路径（`workspaces/<id>/`）与评测要求。
 
-在外部集群跑完评测后，将原始日志与产物放进该节点的 `artifacts/` 目录，并在聊天窗把节点编号、运行标签（如 `"fast"` 或 `"full"`）、核心数值指标、通过检查项、产物路径与耗时发给 Coordinator。Coordinator 会按与 `submit_result` 相同的结构调用 `relay_experiment_result` 落库，并立即唤醒对应的 `Explorer`。
+在外部集群跑完评测后，将原始日志与产物放进该节点的 `artifacts/` 目录，并在聊天窗把节点编号、运行标签（如 `"fast"` 或 `"full"`）、显式结果类型 `kind`（`"canonical"`、`"diagnostic"` 或 `"early_stopped"`）、带逐项 `direction`（`"higher"` 或 `"lower"`）与可选单位的核心数值指标、通过检查项、产物路径与耗时发给 Coordinator。Coordinator 会按与 `submit_result` 相同的结构调用 `relay_experiment_result` 落库，并立即唤醒对应的 `Explorer`。
 
 </details>
 
@@ -479,7 +479,7 @@ forersi resume --session /data/runs/sglang-round1
 
 探索图每张卡片在顶框标注 `#ID`，下方列出探索、排队、实验和审查耗时。被动等待直接写明对象：排队中、已测待结项、观察内层运行（`rsi-default`）、待审查、审查中、待结项确认、待配额或需登录。
 
-每个有资格启动的探索席位从零时刻起即展示真实 `#ID` 卡片（`选方向中`，并实时反映调研学习、反思复盘、选方向或实验中的当前阶段与分钟计时），不再生成虚拟占位卡。双击任意活跃卡片，或选中后按 `Enter`，即可切到该席位的实时终端对话窗格。
+探索席位在开出新分支前的只读 `STUDY` 或 `REFLECT` 阶段会展示实时临时卡片（显示调研学习或反思复盘及分钟计时）；调用 `open_node` 登记节点后即直接切换为真实 `#ID` 卡片并进入探索中。双击任意活跃卡片，或选中后按 `Enter`，即可切到该席位的实时终端对话窗格。
 
 卡片按 `#0` 工况顺序对齐展示最多三项指标，优先列出相对最强已测父节点的净变化：全量 `"valid"` 提升为绿、回退为玫红、持平为青，快筛 `"reference"` 保持琥珀色并在回退时将涨跌幅标为玫红。父节点非 `#0` 时宽屏附列相对 `#0` 的累计变化，方案页与实验数据页共用同一多工况表格并汇总角色归属与花费。
 

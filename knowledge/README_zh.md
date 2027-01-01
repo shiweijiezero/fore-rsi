@@ -76,7 +76,7 @@ local/knowledge/inference/
 
 `validate_knowledge_tree` 与 `validate_companion_overlay_tree` 校验路径安全，拒绝软链接与未收录文件，核对包内相对链接，并确认每个配套目录或本地叠加目录都对应已收录卡片。
 
-在 `live`、`distill` 与 `survey` 回合中，`submit_knowledge_turn` 在隔离的私有草稿工作区（`runtime/workflow/draft/`）内完成编辑，清理字节码残留，重建受影响的各级递归 `index.md`，校验涉及路径与链接后再原子发布。`Watchdog` 会异步对照原始证据抽查已发布卡片。
+在 `live`、`distill` 与 `survey` 回合中，`knowledge-1` 直接在目标 `knowledge/` 目录编辑卡片并调用 `submit_knowledge_turn` 清理字节码残留、校验软链接/相对链接与 25 KB 单卡上限、原子重建受影响的各级递归 `index.md` 并同步 SQLite FTS5。`Watchdog` 会异步对照原始证据抽查卡片。
 
 ## 挂载知识包与子专题切片
 
@@ -110,4 +110,4 @@ ForeRSI 在 `knowledge/` 下按领域主题内置四套知识包，共 57 篇九
 | `general` | 18 / 18 | `task-default`、`task-inference`（`sidecar-knowledge-*` 默认挂载 `general/research-and-learning`） | 三支柱元知识（守恒定律领域深学与跨学科拓荒、原子机制提纯与写时信念修订、可证伪先验与 `< 15 s` 严苛探针）、单一所有者深模块、结构化并发与事务持久化、零泄漏交叉验证、清晰技术写作及程序化教学与可视化媒体 |
 | `inference` | 19 / 19 | `task-inference` | 进程内绑定半径热替换、静态图分桶与池生命周期、吸收式与池化稀疏 MLA 及物理槽 0 守卫、分块 WY 线性注意力与混合状态池边界、MoE 通信重叠与跨岛无锁邮箱及对称 EP 容量守卫、块量化、分层 KV 预取、投机解码、分离式预填充解码，以及教师强制 KL 与 token 守恒校验 |
 | `quantum` | 14 / 14 | 按需挂载（`--knowledge quantum`） | ZX 演算相位传送与 Boyar-Peralta/PMH 线性奇偶提取、Cartan KAK 与量子香农酉矩阵综合、SABRE 双向路由与对易 DAG 化简、等价图饱和与相位多项式 `T` 门消减、临时逻辑与门测量退计算及双极加减法器、催化相位梯度与分段极小极大函数相位综合、SelectSwap QROAM 与 2√L 测量反查表、复合塔域 Karatsuba 乘法及相干伴随式解码与原位加性 FFT 陪集扫描 |
-| `workflows` | 6 / 6 | `rsi-default`、`forersi-maintain` | 自包含候选工作流目录契约、`WorkflowOverlay` 钩子委托与 `< 1 ms` 故障回滚、在线热切换与停机恢复及干净重开决策边界、节点外开销与单锚定席位编队、绑定半径热重载洁净状态核验、自适应评测阶梯与亲和聚簇早停队列，以及垫脚石谱系封存与看门狗一级熔断 |
+| `workflows` | 6 / 6 | `rsi-default` | 自包含候选工作流目录契约、`WorkflowOverlay` 钩子委托与 `< 1 ms` 故障回滚、在线热切换与停机恢复及干净重开决策边界、节点外开销与单锚定席位编队、绑定半径热重载洁净状态核验、自适应评测阶梯与亲和聚簇早停队列，以及垫脚石谱系封存与看门狗一级熔断 |

@@ -230,22 +230,6 @@ class WorkflowRunner:
         self.workflow.standby = standby
         self.workflow.cli_cost_budget = cli_cost_budget
         self.workflow.cli_time_budget = cli_time_budget
-        if resume and not standby:
-            # Break import cycle with workflow_runtimes.task.
-            from forersi.workflow_runtimes.exploration_pool.task import Task
-
-            task_store = getattr(self.workflow, "task", None)
-            if isinstance(task_store, Task) and task_store.current_task is not None:
-                sync_elastic = (
-                    workflow_config.elastic_slots
-                    if (
-                        elastic_slots_configured
-                        or record.get("elastic_slots") != workflow_config.elastic_slots
-                    )
-                    else None
-                )
-                if sync_elastic is not None:
-                    task_store.update_runtime_preferences(elastic_slots=sync_elastic)
         self.workflow.prior_state = self.prior_state
         if standby and isinstance(saved_reason, str) and saved_reason:
             self.workflow.stop_reason = saved_reason
@@ -681,8 +665,6 @@ class WorkflowRunner:
                     or "target_knowledge_dir" in checkpoint
                 ) and "knowledge_name" in checkpoint:
                     return "sidecar-knowledge-distill"
-                if "active_candidate_id" in checkpoint:
-                    return "forersi-maintain"
                 if "verification_number" in checkpoint:
                     return "sidecar-checker"
                 if "target_session" in checkpoint:
@@ -2150,17 +2132,7 @@ class WorkflowRunner:
         defer_portable_snapshot: bool = False,
     ) -> None:
         """Atomically write `runtime/workflow.json` with session identity, paths, config, and host PID."""
-        # Break import cycle with workflow_runtimes.task.
-        from forersi.workflow_runtimes.exploration_pool.task import Task
-
         workflow_config = self.workflow.config
-        task_store = getattr(self.workflow, "task", None)
-        if isinstance(task_store, Task):
-            task_store.reload_external_revisions()
-            if (current_revision := task_store.current_task) is not None:
-                revision_elastic = current_revision.task_submission.agent_team.elastic_slots
-                if revision_elastic is not None:
-                    workflow_config.elastic_slots = bool(revision_elastic)
 
         record_lock_path = (
             self.session_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow.json.lock"

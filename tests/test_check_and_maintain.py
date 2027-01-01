@@ -1,29 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""End-to-end contract checks for `forersi check` and `forersi-maintain` worktree slice relay."""
+"""End-to-end contract checks for `forersi check` static verification and read-only walkthrough."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import os
-import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
-from mcp.server.mcpserver.exceptions import ToolError
 
-import forersi
-from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.handoffs.register import (
-    build_and_persist_working_register,
-    working_register_path,
-)
 from forersi.workflow_runtimes.loader import discover_builtin_workflows
 from forersi.workflow_runtimes.workflow_check import (
     build_source_walkthrough_prompt,
@@ -31,20 +22,11 @@ from forersi.workflow_runtimes.workflow_check import (
     verify_all_builtin_workflows,
     verify_workflow_contracts,
 )
-from forersi.workflows.maintain.default.tools import (
-    MaintainerAgent,
-    MaintenanceTurnDecision,
-    commit_maintenance_turn,
-    create_maintenance_candidate,
-    prune_upstream_issue,
-)
 
 from .conftest import ForersiSandbox, write_cli_launcher
-from .test_stores_and_git_lineage import build_sample_submission, init_git_repo
 
 __all__ = [
     "test_all_builtin_workflows_and_broken_overlay_static_contract_check",
-    "test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse",
     "test_workflow_check_cli_readonly_source_walkthrough",
 ]
 
@@ -91,17 +73,18 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "records = json.loads(log_p.read_text(encoding='utf-8')) if log_p.is_file() else []\n"
         "records.append('agy')\n"
         "write_private_text(log_p, json.dumps(records))\n"
+        "verdict_json = json.dumps({'pillars': [\n"
+        "    {'number': 1, 'label': 'Goal & Deliverable Integrity', 'status': 'READY', 'summary': 'Verified real workflow.py:1.'},\n"
+        "    {'number': 2, 'label': 'Concurrency, State Machine & Rollback Safety', 'status': 'READY', 'summary': 'Verified real explorer_driver.py:1.'},\n"
+        "    {'number': 3, 'label': 'Prompt, Tool Contract & Principle Alignment', 'status': 'READY', 'summary': 'Verified real .j2 prompts.'},\n"
+        "]})\n"
         "result_obj = {\n"
         "    'model': 'gemini-4-carbon',\n"
         "    'status': 'SUCCESS',\n"
         "    'response': (\n"
-        "        '| Pillar | Verdict | Primary Source Evidence & Consequence (`path:line`) |\\n'\n"
-        "        '| --- | --- | --- |\\n'\n"
-        "        '| Pillar 1 | READY | Verified real `workflow.py:1`. |\\n'\n"
-        "        '| Pillar 2 | READY | Verified real `explorer_driver.py:1`. |\\n'\n"
-        "        '| Pillar 3 | READY | Verified real `.j2` prompts. |\\n\\n'\n"
         "        '## Findings\\n- Checked Pillar 2: BLOCKED criteria does not apply because lock releases cleanly.\\n'\n"
-        "        '- Verified clean read-only source walkthrough.\\n'\n"
+        "        '- Verified clean read-only source walkthrough.\\n\\n'\n"
+        "        f'```json\\n{verdict_json}\\n```\\n'\n"
         "    ),\n"
         "    'usage': {\n"
         "        'input_tokens': 50000,\n"
@@ -141,6 +124,11 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "records.append('pi')\n"
         "write_private_text(log_p, json.dumps(records))\n"
         "verdict_mode = 'RISK' if len(records) >= 3 else 'BLOCKED'\n"
+        "verdict_json = json.dumps({'pillars': [\n"
+        "    {'number': 1, 'label': 'Goal & Deliverable Integrity', 'status': 'READY', 'summary': 'Verified real workflow.py:1.'},\n"
+        "    {'number': 2, 'label': 'Concurrency, State Machine & Rollback Safety', 'status': verdict_mode, 'summary': 'Pacing finding in explorer_driver.py:1.'},\n"
+        "    {'number': 3, 'label': 'Prompt, Tool Contract & Principle Alignment', 'status': 'READY', 'summary': 'Prompt contract verified in state_machine.py:1.'},\n"
+        "]})\n"
         "print(json.dumps({\n"
         "    'type': 'message',\n"
         "    'message': {\n"
@@ -148,12 +136,8 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "        'provider': 'openai',\n"
         "        'model': 'gpt-5.4',\n"
         "        'content': (\n"
-        "            '| Pillar | Verdict | Primary Source Evidence & Consequence (`path:line`) |\\n'\n"
-        "            '| --- | --- | --- |\\n'\n"
-        "            '| Pillar 1 | READY | Verified real `workflow.py:1`. |\\n'\n"
-        "            f'| Pillar 2 | {verdict_mode} | Pacing finding in `explorer_driver.py:1`. |\\n'\n"
-        "            '| Pillar 3 | READY | Prompt contract verified in `state_machine.py:1`. |\\n\\n'\n"
-        "            '## Actionable Fixes\\n- Default pi walkthrough verified (`explorer_driver.py:1`).'\n"
+        "            '## Actionable Fixes\\n- Default pi walkthrough verified (`explorer_driver.py:1`).\\n\\n'\n"
+        "            f'```json\\n{verdict_json}\\n```\\n'\n"
         "        ),\n"
         "        'usage': {'input': 40000, 'cacheRead': 0, 'cacheWrite': 0, 'output': 1000},\n"
         "    },\n"
@@ -170,7 +154,7 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
 def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Verify all 9 built-in workflows pass Layer-1 checks and broken custom packages fail."""
+    """Verify all 8 built-in workflows pass Layer-1 checks and broken custom packages fail."""
     unrelated_cwd = isolated_forersi_sandbox.root / "unrelated_cwd"
     unrelated_cwd.mkdir(parents=True, exist_ok=True)
     write_private_text(unrelated_cwd / "AGENTS.md", "# Unrelated directory\n")
@@ -185,6 +169,8 @@ def test_all_builtin_workflows_and_broken_overlay_static_contract_check(
     bundles = verify_all_builtin_workflows()
     expected_names = set(discover_builtin_workflows())
     assert set(bundles) == expected_names
+    assert "forersi-maintain" not in bundles
+    assert len(bundles) == 8
     for wf_name, bundle in bundles.items():
         assert not bundle.violations, f"{wf_name} violations: {bundle.violations}"
         assert bundle.templates_checked > 0
@@ -319,7 +305,7 @@ async def test_workflow_check_cli_readonly_source_walkthrough(
         task_file = isolated_forersi_sandbox.root / "quantum_task.md"
         write_private_text(
             task_file,
-            "# Quantum Task\nAll roles run on `--harness agy` (`gemini-4-carbon`).\n",
+            "# Quantum Task\nOptimize circuit synthesis.\n",
         )
 
         invocations_log = isolated_forersi_sandbox.root / "check_cli_invocations.json"
@@ -332,13 +318,14 @@ async def test_workflow_check_cli_readonly_source_walkthrough(
         before_ref_exp_mtime = (ref_dir / "explorations").stat().st_mtime_ns
         before_out = snapshot_tree_stats(isolated_forersi_sandbox.output_dir)
 
-        # 1. With `--task` naming `--harness agy`, `forersi check` selects `agy`, exposes real
-        #    workflow & `--reference` directories read-only with zero copying, reports USD cost,
-        #    ignores inline prose `Pillar 2: BLOCKED` after a READY table, and mutates 0 bytes.
+        # 1. Explicit `--harness agy` exposes real workflow & `--reference` directories read-only
+        #    with zero copying, parses trailing JSON verdict, reports USD cost, and mutates 0 bytes.
         agy_res = isolated_forersi_sandbox.run_cli(
             [
                 "check",
                 "--detach",
+                "--harness",
+                "agy",
                 "--workflow",
                 "task-default",
                 "--task",
@@ -420,141 +407,3 @@ async def test_workflow_check_cli_readonly_source_walkthrough(
         bundle_a = verify_workflow_contracts("task-default")
         bundle_b = verify_workflow_contracts("task-default")
         assert bundle_a.source_dirs == bundle_b.source_dirs
-
-
-@pytest.mark.asyncio
-async def test_forersi_maintain_worktree_lifecycle_slice_relay_and_fast_pulse(
-    isolated_forersi_sandbox: ForersiSandbox,
-) -> None:
-    """Verify `forersi-maintain` PR safety default, worktree provisioning, slice relay, and fast pulse."""
-    async with asyncio.timeout(30.0):
-        repo_root = isolated_forersi_sandbox.root / "repo"
-        init_git_repo(repo_root)
-        write_private_text(repo_root / "src" / "core.py", "def run() -> int:\n    return 1\n")
-        write_private_text(repo_root / "src" / "app.py", "from core import run\n")
-        subprocess.run(["git", "-C", str(repo_root), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(repo_root), "commit", "-q", "-m", "seed"], check=True)
-
-        sess_dir = isolated_forersi_sandbox.output_dir / "maintain-relay"
-        wf = forersi.ForersiMaintainWorkflow(
-            WorkflowConfig(workflow_name="forersi-maintain"),
-            sess_dir,
-            cache_directory=isolated_forersi_sandbox.cache_dir,
-        )
-        assert wf.checkpoint.allow_remote_pr_actions is False
-        assert "Watchdog" in wf.companion_role_names
-        wf.task.publish_task(build_sample_submission("Consolidate core runtime cleanly."))
-
-        maintainer_cls = wf.agent_roles["Maintainer"]
-        maintainer = maintainer_cls(
-            "maintainer-1",
-            wf.workgroups.ensure("maintainers"),
-            AgentConfig(harness="pi", model="gpt-5.4"),
-            workflow=wf,
-        )
-        assert isinstance(maintainer, MaintainerAgent)
-
-        # 1. Verify root `upstream_issues.md` pruning and isolated Git worktree provisioning (#1).
-        issues_path = sess_dir / "upstream_issues.md"
-        write_private_text(
-            issues_path,
-            "# Upstream Platform Issues\n\n"
-            "- `src/core.py:1`: stale bug already fixed\n"
-            "- `src/app.py:1`: real open bug\n",
-        )
-        pruned = await prune_upstream_issue(str(issues_path), ["stale bug"], maintainer=maintainer)
-        assert pruned["removed_lines"] == 1
-        assert "stale bug" not in issues_path.read_text(encoding="utf-8")
-        assert "real open bug" in issues_path.read_text(encoding="utf-8")
-
-        created = await create_maintenance_candidate(
-            name="CoreConsolidation",
-            description="Minimal net-subtractive candidate worktree",
-            repository_path=str(repo_root),
-            maintainer=maintainer,
-        )
-        cid = str(created["candidate_id"])
-        worktree_dir = Path(str(created["worktree_path"]))
-        write_private_text(worktree_dir / "src" / "core.py", "def run() -> int:\n    return 2\n")
-
-        # 2. Verify `allow_remote_pr_actions=False` blocks `git push` / `gh pr`, and clean worktree promotes.
-        base_turn = MaintenanceTurnDecision(
-            action="promote_candidate",
-            candidate_id=cid,
-            commands_executed=["uv run --no-sync python scripts/verify_local.py"],
-            analysis_summary="Verified net-subtractive fix in isolated Git worktree.",
-        )
-        with pytest.raises(ToolError, match="allow_remote_pr_actions=False"):
-            commit_maintenance_turn(
-                maintainer,
-                base_turn.model_copy(update={"commands_executed": ["git push origin HEAD"]}),
-            )
-        committed = commit_maintenance_turn(maintainer, base_turn)
-        assert committed.candidate_id == cid
-
-        # 3. Enforce mature/`#0` parent anchor contract on `create_maintenance_candidate`.
-        retired_mid = wf.exploration_pool.add(
-            ExplorationItem(
-                name="RetiredMaintainTry",
-                description="Retired worktree",
-                parent_exploration_ids=["0"],
-                status="retired",
-            ),
-            task_revision_number=1,
-        )
-        with pytest.raises(ToolError, match="mature"):
-            await create_maintenance_candidate(
-                name="AnchorlessChild",
-                description="Reject retired-only parent in forersi-maintain.",
-                repository_path=str(repo_root),
-                parent_exploration_ids=[retired_mid],
-                maintainer=maintainer,
-            )
-        anchored_res = await create_maintenance_candidate(
-            name="AnchoredChild",
-            description="Branch cleanly from #0 while referencing retired attempt.",
-            repository_path=str(repo_root),
-            parent_exploration_ids=[retired_mid, "0"],
-            maintainer=maintainer,
-        )
-        assert anchored_res["provisioned_from_parent_id"] == "0"
-
-        # 5. Verify fast `verify_local.py --pulse` against a real persisted working register.
-        forersi_root = Path(__file__).resolve().parents[1]
-        write_private_text(
-            sess_dir / "operator_intent.md",
-            "# Operator Charter\n- Preserve cross-platform invariants.\n",
-        )
-        reg_file = working_register_path(sess_dir, "maintainers/maintainer-1")
-        build_and_persist_working_register(
-            sess_dir,
-            active_step="settle_turn",
-            active_member="maintainers/maintainer-1",
-            dynamic_sections=(
-                ("Pending Slices", ["- [DONE] slice-1", "- [PENDING] slice-2: verify pulse"]),
-            ),
-        )
-
-        started = time.perf_counter()
-        completed = subprocess.run(
-            [
-                sys.executable,
-                str(forersi_root / "scripts" / "verify_local.py"),
-                "--root",
-                str(worktree_dir),
-                "--pulse",
-                "--register-file",
-                str(reg_file),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=20.0,
-            check=False,
-        )
-        elapsed = time.perf_counter() - started
-        assert completed.returncode == 0, completed.stderr
-        assert elapsed < 15.0
-        assert "ForeRSI Fast Pulse" in completed.stdout
-        assert "Changed files: 1" in completed.stdout
-        assert str((sess_dir / "operator_intent.md").resolve()) in completed.stdout
-        await wf.close_workflow()

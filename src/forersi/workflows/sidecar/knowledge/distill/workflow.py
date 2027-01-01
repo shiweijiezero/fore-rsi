@@ -36,6 +36,7 @@ class SidecarKnowledgeDistillWorkflow(
     """Distill `--reference` session primary evidence into a 5-tier knowledge package and exit."""
 
     workflow_name = "sidecar-knowledge-distill"
+    requires_reference: ClassVar[bool] = True
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, COMMON_PROMPTS_DIR)
     checkpoint_cls = SidecarKnowledgeDistillCheckpoint
     session_concluded_reason = "Reference knowledge distillation completed."
@@ -61,7 +62,7 @@ class SidecarKnowledgeDistillWorkflow(
         return await super().run_workflow(workspace_id)
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Distill `--reference` sessions once via private draft into `target_knowledge_dir` and exit."""
+        """Distill `--reference` sessions directly into `target_knowledge_dir` and exit."""
         ref_dirs = self._validate_reference_sessions()
         ref_kb_dirs = [
             (rdir / "knowledge").resolve() for rdir in ref_dirs if (rdir / "knowledge").is_dir()
@@ -91,7 +92,6 @@ class SidecarKnowledgeDistillWorkflow(
                 "primary_node_lines": primary_lines,
                 "record_claim_lines": record_lines,
             },
-            register_lines=(f"- Reference session(s): {', '.join(f'`{d}`' for d in ref_dirs)}",),
         )
         async with self._steering_lock:
             self.checkpoint.distilled_session_dirs = [str(d) for d in ref_dirs]

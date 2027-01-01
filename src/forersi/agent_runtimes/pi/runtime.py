@@ -154,6 +154,7 @@ class PiAgentRuntime(AgentRuntime):
         self.remote_compacting = False
         self.remote_idle = True
         self.remote_active_tools = 0
+        self._last_ipc_compaction_events = 0
         self.last_editor_change_unix_ms: int | None = None
         self.tool_mcp.custom_route("/model", methods=["POST"])(self.on_model_event)
         self.tool_mcp.custom_route("/fold", methods=["POST"])(self.on_fold_tool_output)
@@ -545,6 +546,7 @@ class PiAgentRuntime(AgentRuntime):
         """Move `session.jsonl` to `archive-<hex>.jsonl` and clear cached session watermarks."""
         self.session_id = None
         self.live_auto_compact_tokens = None
+        self._last_ipc_compaction_events = 0
         record = self.session_directory / "session.jsonl"
         if not record.is_file():
             return False
@@ -557,6 +559,7 @@ class PiAgentRuntime(AgentRuntime):
         self.session_id = None
         self.live_auto_compact_tokens = None
         self.pending_settled_seq = None
+        self._last_ipc_compaction_events = 0
         record = self.session_directory / "session.jsonl"
         existed = record.is_file()
         record.unlink(missing_ok=True)
@@ -689,9 +692,20 @@ class PiAgentRuntime(AgentRuntime):
             "FORERSI_PLAYWRIGHT_MCP_URL": self.playwright_mcp_url,
         }
 
+    def _sync_ipc_compaction_events(self, raw_count: object) -> None:
+        """Emit event-driven compaction notifications when Pi's IPC compaction counter advances."""
+        if not isinstance(raw_count, int) or isinstance(raw_count, bool) or raw_count <= 0:
+            return
+        if raw_count > self._last_ipc_compaction_events:
+            delta = raw_count - self._last_ipc_compaction_events
+            self._last_ipc_compaction_events = raw_count
+            for _ in range(delta):
+                self.notify_compaction_completed()
+
     def _update_cached_ipc_state(self, state: Mapping[str, object]) -> None:
         """Synchronize cached compaction, idle, tool, and editor-change state from `GET /state`."""
         self.remote_compacting = bool(state.get("compacting"))
+        self._sync_ipc_compaction_events(state.get("compaction_events"))
         if isinstance(raw_idle := state.get("idle"), bool):
             self.remote_idle = raw_idle
         if isinstance(raw_tools := state.get("active_tools"), int) and not isinstance(
@@ -707,28 +721,6 @@ class PiAgentRuntime(AgentRuntime):
             self.last_editor_change_unix_ms = raw_editor_ms
         if self.headless_active:
             self.record_stream_activity(assistant_output=not self.remote_idle)
-
-    def has_active_foreground_work(self) -> bool:
-        """Return whether Pi is actively running a foreground tool or context compaction."""
-        return self.remote_compacting or self.remote_active_tools > 0
-
-    def is_compacting(self) -> bool:
-        """Return whether Pi is currently compacting conversation context."""
-        return self.remote_compacting
-
-    async def refresh_foreground_work_state(self) -> None:
-        """Re-poll `GET /state` while compaction or foreground tools keep `/complete-step` deferred."""
-        if (
-            not (self.remote_compacting or self.remote_active_tools > 0)
-            or self.ipc_endpoint is None
-            or self.closed
-        ):
-            return
-        with suppress(OSError, TimeoutError, httpx2.HTTPError, ValueError):
-            async with asyncio.timeout(2.0), self.ipc_client() as client:
-                response = await client.get("/state")
-                if response.status_code == 200 and isinstance(state := response.json(), dict):
-                    self._update_cached_ipc_state(state)
 
     def is_operator_turn_busy(self) -> bool:
         """Return whether Pi is running a workflow turn, manual operator turn, or compaction."""
@@ -917,6 +909,7 @@ class PiAgentRuntime(AgentRuntime):
                     self.remote_compacting = False
                     self.remote_active_tools = 0
                     self.remote_idle = True
+                    self._sync_ipc_compaction_events(result.get("compaction_events"))
                     if problem := result.get("input_required"):
                         raise RuntimeError(problem)
                     if error := result.get("error"):
@@ -924,6 +917,15 @@ class PiAgentRuntime(AgentRuntime):
                     if result["aborted"]:
                         raise RuntimeError("Pi's workflow turn was aborted.")
                     return
+
+    async def watch_post_completion_tool_calls(self) -> None:
+        """Arm Pi's in-process stray-tool guard once a single-exit step commits (zero polling)."""
+        await self.step_completed_event.wait()
+        if self.closed or not self.step_completed or self.ipc_endpoint is None:
+            return
+        with suppress(OSError, TimeoutError, httpx2.HTTPError, ValueError):
+            async with asyncio.timeout(5.0), self.ipc_client() as client:
+                await client.post("/complete-step", json={"on_stray_tool": True})
 
     async def interrupt_completed_turn(self, *, force: bool = False) -> None:
         """Settle an idle (or forced post-exit) Pi turn in place via `POST /complete-step`."""
@@ -1163,6 +1165,7 @@ class PiAgentRuntime(AgentRuntime):
         keeps secrets out of `argv` (`ps`) and `session.json` on every OS.
         """
         token = secrets.token_urlsafe(32)
+        self._last_ipc_compaction_events = 0
         token_file = self.get_agent_file_path(".ipc-token")
         write_private_text(token_file, token)
         endpoint: IpcEndpoint = {"token": token, "token_file": str(token_file)}

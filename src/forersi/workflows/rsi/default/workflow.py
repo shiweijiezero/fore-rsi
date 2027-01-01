@@ -71,8 +71,6 @@ from . import KNOWLEDGE_DIR, PROMPTS_DIR
 from .checkpoint import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
-    DEFAULT_OUTER_WAKE_EVENTS,
-    MIN_OUTER_WAKE_EVENTS,
     SUPERVISORS_WORKGROUP_NAME,
     RsiCheckpoint,
 )
@@ -402,9 +400,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             exclude_references=exclude_references,
             extra_refs=tuple(r.directory for r in self.reference_sessions),
         )
-
-    def default_outer_wave_events(self) -> int:
-        return max(DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS)
 
     def lead_saved_idle_state(self) -> str:
         return "waiting" if self.has_live_running_inner_session() else "sleeping"

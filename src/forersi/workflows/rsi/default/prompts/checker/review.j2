@@ -2,13 +2,9 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
-{{ change_ledger_headline | default("Objective change ledger vs clean v0: unavailable") }}
-{% if inner_telemetry_header is defined and inner_telemetry_header %}
+{% if inner_telemetry_header is defined and inner_telemetry_header %}{{ inner_telemetry_header }}
 
-{{ inner_telemetry_header }}
-{% endif %}
-
-Zero-history blind Workflow-layer review for task revision {{ revision }} (`{{ task_file }}`).
+{% endif %}Zero-history blind Workflow-layer review for task revision {{ revision }} (`{{ task_file }}`).
 - Target: `{{ "whole-session finish sign-off" if (is_finish is defined and is_finish) else (("workflow candidate #" ~ candidate.exploration_id ~ " (" ~ candidate.name ~ ")") if (candidate is defined and candidate) else "workflow candidate") }}`
 {% if candidate is defined and candidate %}- Candidate directory: `{{ candidate.code_workspace_path }}` (parents: {{ candidate.parent_exploration_ids | human_list(prefix="#", code=true) }})
 {% endif %}{% if baseline_path is defined and baseline_path %}- Clean `v0` baseline (`#0`): `{{ baseline_path }}`

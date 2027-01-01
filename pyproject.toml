@@ -48,7 +48,6 @@ dependencies = [
     "pydantic>=2.11,<3",
     "starlette>=0.48,<2",
     "textual>=8.2.8,<9",
-    "tyro>=1.0.17,<2",
     "uvicorn>=0.31.1,<1",
     "websockets>=17,<18",
 ]
@@ -74,7 +73,6 @@ workflow-runtimes = "forersi.workflow_runtimes.handoffs.prompt_filters:register_
 task-default = "forersi.workflows.task.default.workflow:TaskDefaultWorkflow"
 task-inference = "forersi.workflows.task.inference.workflow:TaskInferenceWorkflow"
 rsi-default = "forersi.workflows.rsi.default.workflow:RsiDefaultWorkflow"
-forersi-maintain = "forersi.workflows.maintain.default.workflow:ForersiMaintainWorkflow"
 sidecar-watchdog = "forersi.workflows.sidecar.watchdog.workflow:SidecarWatchdogWorkflow"
 sidecar-checker = "forersi.workflows.sidecar.checker.workflow:SidecarCheckerWorkflow"
 sidecar-knowledge-live = "forersi.workflows.sidecar.knowledge.live.workflow:SidecarKnowledgeLiveWorkflow"

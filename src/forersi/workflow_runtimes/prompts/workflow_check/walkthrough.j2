@@ -95,12 +95,14 @@ Read the real session artifacts listed above (`explorations/exploration_map.md`,
 
 ## Three-Pillar Gate Output
 
-Start directly with this Markdown table (`READY`=exit 0, `RISK`=exit 3, `BLOCKED`=exit 1), citing real `path:line` read firsthand:
+Write concise `## Findings` (`path:line`) and `## Actionable Fixes` (if any pillar is not `READY`), citing real `path:line` read firsthand. End your report with this exact trailing fenced JSON verdict block (`READY`=exit 0, `RISK`=exit 3, `BLOCKED`=exit 1):
 
-| Pillar | Verdict | Primary Source Evidence & Consequence (`path:line`) |
-| --- | --- | --- |
-| Pillar 1 (Goal & Deliverable Integrity) | READY / RISK / BLOCKED | ... |
-| Pillar 2 (Concurrency, State Machine & Rollback Safety) | READY / RISK / BLOCKED | ... |
-| Pillar 3 (Prompt, Tool Contract & Principle Alignment) | READY / RISK / BLOCKED | ... |
-
-Follow with concise `## Findings` (`path:line`) and `## Actionable Fixes` if any pillar is not `READY`.
+```json
+{
+  "pillars": [
+    {"number": 1, "label": "Goal & Deliverable Integrity", "status": "READY", "summary": "..."},
+    {"number": 2, "label": "Concurrency, State Machine & Rollback Safety", "status": "READY", "summary": "..."},
+    {"number": 3, "label": "Prompt, Tool Contract & Principle Alignment", "status": "READY", "summary": "..."}
+  ]
+}
+```

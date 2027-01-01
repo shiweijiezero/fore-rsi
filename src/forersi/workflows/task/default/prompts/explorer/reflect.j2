@@ -4,20 +4,19 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
 Reflection step (lock-free; task charter: `{{ operator_intent_path }}`).
-{% if active_item is defined and active_item %}{% if active_item.direction_committed %}- Active committed branch preserved across `reflect` and `work`: `#{{ active_item.exploration_id }}` ({{ active_item.name }}, workspace `{{ active_workspace_path or active_item.code_workspace_path }}`).
-{% else %}- Active pre-commit node `#{{ active_item.exploration_id }}` ({{ active_item.status }}, workspace `{{ active_workspace_path or active_item.code_workspace_path }}`).
-{% endif %}{% endif %}{% if feedback is defined and feedback %}- Trigger / Checker feedback: {{ feedback }}
+{% if active_item is defined and active_item %}- Active branch preserved across `reflect` and `work`: `#{{ active_item.exploration_id }}` ({{ active_item.name }}, workspace `{{ (active_workspace_path | default(none)) or active_item.code_workspace_path }}`).
+{% elif suggested_direction is defined and suggested_direction %}- Requested direction: {{ suggested_direction }}
+{% endif %}{% if feedback is defined and feedback %}- Trigger / Checker feedback: {{ feedback }}
 {% endif %}- Global exploration map (scan the full tree and timeline, not just the tail): `{{ exploration_map_path }}`{% if knowledge_index_exists | default(false) %} | Knowledge index: `{{ knowledge_store.directory }}/index.md`{% endif %}.
 {% if peer_slot_activities is defined and peer_slot_activities %}- Active peers: {{ peer_slot_activities | join("; ") }}.
-{% endif %}{% include "principles/periodic_principles_refresh.j2" %}
-Pause briefly for a focused root-cause and technical-selection audit before coding or pitching next (do not edit workspace files in this step):
+{% endif %}
+Pause briefly for a focused root-cause and technical-selection audit before coding or opening the next branch (do not edit workspace files in this step):
 1. Root-cause diagnosis from raw `artifacts/` and failed cases (not headline scores alone): classify clearly whether the missed expectation or stall stemmed from an implementation bug, proxy/eval mismatch, problem-method selection mismatch (wrong inductive bias, capacity, or library fit), a shared architectural assumption hitting a ceiling, or repetitive local micro-tweaking without fresh motivation evidence.
 2. First-principles de-anchoring and option reset: step outside the current shell to list unspoken non-rule assumptions shared by the trunk and public baselines; compare multiple structurally distinct alternative routes (cross-domain mechanisms, representation or training/formulation shifts, best-fit clean parent reuse, and allowed mature community libraries), optionally running one round of contrasting critique with read-only subagents on a major pivot, and name the exact domain-natural bottleneck check (profiling, cost/time share, failure attribution, or ablation upper bound) you will run first next.
 3. Carry the structural shift directly into your next step (message `knowledge/knowledge-1` or an affected teammate via `send_team_message(scope="member", ...)` right now if you disproved a card or uncovered a shared trap), then exit `reflect`:
-{% if active_item is defined and active_item and active_item.direction_committed %}   - `complete_reflection(summary=..., next_step="work")`: return to `#{{ active_item.exploration_id }}` with a clear structural fix.
+{% if active_item is defined and active_item %}   - `complete_reflection(summary=..., next_step="work")`: return to `#{{ active_item.exploration_id }}` with a clear structural fix.
    - `complete_reflection(summary=..., next_step="study")`: enter lock-free `study` first to survey alternative implementations, community discussions, and primary specs before pivoting or fixing.
    - `submit_for_check(exploration_id="{{ active_item.exploration_id }}", ...)`: settle `#{{ active_item.exploration_id }}` directly via `blind_check` without an extra `work` turn if the branch mechanism is disproved or already ready to settle.
-{% else %}   - `complete_reflection(summary=..., next_step="select_direction")`: move to `select_direction` with updated judgment (or call `submit_exploration_item` directly to enter `work`, or with `queue_experiment=true` if already ready to measure).
-   - `complete_reflection(summary=..., next_step="study")`: enter lock-free `study` first to survey multiple independent implementations, community discussions, and primary specs before pitching the next direction.
-   - `submit_for_check(...)`: settle a pre-commit probe node directly via `blind_check` when it already has code, experiment results, or `artifacts/` worth preserving as `reference` or retiring.
+{% else %}   - `open_node(...)`: open the next exploring node directly into `work` once your reflection has locked a clear structural route.
+   - `complete_reflection(summary=..., next_step="study")`: enter lock-free `study` first to survey multiple independent implementations, community discussions, and primary specs before opening the next node.
 {% endif %}

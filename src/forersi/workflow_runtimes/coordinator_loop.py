@@ -11,7 +11,7 @@ for workflows declaring `uses_resident_coordinator = True` (when `attached_paren
             +-- intent_notice ---------> mirror to Coordinator inbox & relay to active team (0 LLM tokens)
             +-- escalation_request ----> ARBITRATE_ESCALATION (`complete_escalation_arbitration`)
             +-- closeout_request ------> VERIFY_CLOSEOUT (`complete_closeout_verification`)
-            +-- 60s operator-idle + post-compaction high-water --> lossless `Turn1Briefing` auto-rotation
+            +-- 60s operator-idle + post-compaction high-water --> lossless flat handoff auto-rotation
 
 Courtesy yield invariant:
     Before dispatching any background `ARBITRATE_ESCALATION` or `VERIFY_CLOSEOUT` turn, checks
@@ -62,7 +62,6 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )
 from forersi.workflow_runtimes.monitoring.session_snapshot import build_session_overview
-from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.state_graph import ExpectedToolCalls, StateGraph, StepSpec
 
 if TYPE_CHECKING:
@@ -961,8 +960,6 @@ async def _dispatch_coordinator_event_turn(
         "primary_summary": primary_summary,
         "candidate_id": candidate_id,
         "candidate_context": candidate_context,
-        "compaction_reanchor_due": coordinator.compaction_reanchor_due,
-        "principle_reanchor_paths": resolve_principle_paths(("oversight", "eval")),
     }
     user_hdr = workflow.render_role_prompt(
         "common/user.j2",
@@ -985,6 +982,14 @@ async def _dispatch_coordinator_event_turn(
             workflow.session_directory,
         )
     try:
+        with suppress(OSError, ValueError, sqlite3.Error):
+            await asyncio.to_thread(workflow.record_member_turn_usage, coordinator)
+        if rotation_notice := coordinator.coordinator_rotation_notice():
+            coordinator.deliver_inbox_message(
+                rotation_notice,
+                sender="workflow",
+                coalesce_key="coordinator_rotation_notice",
+            )
         submitted = await coordinator.request_submission(
             merge_prompts([user_hdr, step_body]),
             expected_tools,
@@ -1022,6 +1027,8 @@ async def _maybe_auto_rotate_idle_coordinator(
         and (time.monotonic() - recent_activity_at) < _AUTO_ROTATE_IDLE_SECONDS
     ):
         return
+    with suppress(OSError, ValueError, sqlite3.Error):
+        await asyncio.to_thread(workflow.record_member_turn_usage, coordinator)
     trigger = coordinator.evaluate_window_lifecycle_decision().reason
     if trigger is None:
         return

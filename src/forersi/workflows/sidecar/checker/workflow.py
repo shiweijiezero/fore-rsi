@@ -327,7 +327,7 @@ class SidecarCheckerWorkflow(
         return None
 
     def active_work_pool(self) -> ExplorationPool | None:
-        """Attribute active verification spans onto the attached parent pool when mounted."""
+        """Return the attached parent's live `ExplorationPool` for status and clock lookups when mounted."""
         return self.effective_target_pool()
 
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:

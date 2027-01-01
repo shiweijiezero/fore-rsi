@@ -37,8 +37,8 @@ ForeRSI's workflow loader and overlay compiler isolate candidate code across thr
 Calling `load_workflow_class_from_directory` [1] imports the candidate workflow module inside a fresh synthetic package namespace. It executes the package initializer first so intra-package relative imports resolve cleanly without colliding in `sys.modules` across candidate generations. Let $P_{\text{cand}}$ denote the candidate's `prompts` folder and $P_{\text{base}}$ denote the parent workflow's `prompts_dirs` tuple. Template lookup for role $r$ and step $s$ resolves left-to-right across $(P_{\text{cand}}, *P_{\text{base}})$, while Jinja2's `PrefixLoader` [3] exposes explicit built-in workflow prefixes for non-recursive block inheritance:
 
 ```jinja2
-{% extends "task-default/explorer/select_direction.j2" %}
-{% block direction_extra_guidance %}
+{% extends "task-default/explorer/study.j2" %}
+{% block study_steps %}{{ super() }}
 State expected net gain over the active parent and measured bottleneck share upfront.
 {% endblock %}
 ```
@@ -67,7 +67,7 @@ Keep every candidate workflow directory self-contained so moving it to another h
 │   ├── index.md
 │   └── <category>/<slug>.md
 └── prompts/
-    └── explorer/select_direction.j2
+    └── explorer/study.j2
 ```
 
 Check every overridden attribute on the candidate `TaskDefaultWorkflow` subclass against the production overlay delegation contract [2, 4]:
@@ -155,7 +155,7 @@ Because accidental value exceptions from standard-library unpacking or numeric p
 
 ### Unprefixed Jinja2 `extends` Loops
 
-Writing `{% extends "explorer/select_direction.j2" %}` inside a candidate prompt directory matches the candidate's own template first and triggers recursion during `compile_workflow_overlay` [2, 3]. Always include the built-in workflow prefix such as `task-default/` or `task-inference/`.
+Writing `{% extends "explorer/study.j2" %}` (or `{% extends "explorer/work.j2" %}`) inside a candidate prompt directory matches the candidate's own template first and triggers recursion during `compile_workflow_overlay` [2, 3]. Always include the built-in workflow prefix such as `task-default/` or `task-inference/`.
 
 ### Ghost-Editing Inner Session Files Outside the Candidate Package
 

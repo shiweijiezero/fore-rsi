@@ -56,7 +56,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     format_seconds,
 )
-from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, read_task_stop
+from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
 from forersi.workflow_runtimes.handoffs.roster import (
     read_saved_role_quota_caps,
     reconcile_checkpoint_seat_rosters,
@@ -490,7 +490,7 @@ def read_companion_sidecar_bundle(
                 if published
                 else 0,
             )
-            reflect_interval = _wd_interval(session_directory, sidecar_dir, checkpoint)
+            reflect_interval = 5
             workgroup_deliveries["watchdogs"] = len(published)
             if latest_review > 0:
                 workgroup_notes["watchdogs"] = f"#{latest_review}" + (
@@ -980,7 +980,7 @@ class SidecarGraphPollCache:
         )
         intervs, iv = (
             set(_md_list(owner / "watchdog" / "interventions.json")),
-            _wd_interval(tdir or sdir, sdir, ckpt),
+            5,
         )
         by_report: dict[str, _CheckinMeta] = {}
         by_rev: dict[int, _CheckinMeta] = {}
@@ -1023,7 +1023,7 @@ class SidecarGraphPollCache:
 
         mat, exp = (
             sum(1 for it in items if it.status == "mature"),
-            sum(1 for it in items if it.status in ("exploring", "selecting")),
+            sum(1 for it in items if it.status == "exploring"),
         )
         runs = [
             it.exploration_id
@@ -1389,32 +1389,6 @@ def _checker_durs(cdir: Path) -> tuple[dict[str, tuple[str, str, float]], dict[s
                     for cid in _strs(cs):
                         by_it[cid] = (chk, mdl, el / len(cs))
     return by_it, cnts
-
-
-def _wd_interval(pdir: Path, wdir: Path, wckpt: Mapping[str, Any]) -> int:
-    if (ov := _strict_int(wckpt.get("watchdog_reflection_interval_override"))) is not None:
-        return max(0, ov)
-    for owner in (pdir, wdir):
-        if (
-            pov := _strict_int(_ckpt(owner).get("watchdog_reflection_interval_override"))
-        ) is not None:
-            return max(0, pov)
-        tdir, rev, latest = owner / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME, 1, None
-        while (c := tdir / f"revision_{rev}.json").is_file():
-            latest, rev = c, rev + 1
-        if (
-            latest
-            and (
-                ri := _strict_int(
-                    _as_map(_as_map(read_json_object(latest)).get("constraints")).get(
-                        "watchdog_reflection_interval"
-                    )
-                )
-            )
-            is not None
-        ):
-            return max(0, ri)
-    return 5
 
 
 def _clean_wd(raw: str, lang: UiLanguage) -> str:

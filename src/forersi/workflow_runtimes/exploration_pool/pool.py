@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import builtins
 import json
-import math
 import re
 import sqlite3
 import threading
@@ -26,13 +25,11 @@ from urllib.parse import quote
 
 from loguru import logger
 
+from forersi.sessions.location import rebase_workspace_path_string
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, remove_directory_tree, write_private_text
 from forersi.workflow_runtimes.evaluation.report import (
-    ExperimentMetricResult,
     ExperimentResultRecord,
     ResultVisibilityRole,
-    RetryEvaluationRecord,
-    StageEvaluationRecord,
     format_explorer_result_block,
 )
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import build_comparison_catalog
@@ -44,10 +41,7 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     ExplorationItem,
     ExplorationItemStatus,
     SessionProgress,
-    claim_uncovered_active_work_window,
     exploration_item_directory,
-    latest_closed_overlap_end,
-    merge_closed_active_work_interval,
 )
 from forersi.workflow_runtimes.exploration_pool.record_markdown import (
     record_markdown,
@@ -55,6 +49,7 @@ from forersi.workflow_runtimes.exploration_pool.record_markdown import (
 from forersi.workflow_runtimes.exploration_pool.sqlite_store import (
     ADDITIVE_EXPLORATION_COLUMNS,
     CREATE_EXPLORATIONS_TABLE_SQL,
+    CREATE_INVALIDATED_NODE_BACKUPS_TABLE_SQL,
     INSERT_EXPLORATION_SQL,
     SQLITE_BUSY_TIMEOUT_SECONDS,
     UPDATE_EXPLORATION_SQL,
@@ -270,8 +265,6 @@ class ExplorationPool:
         self.cached_items_by_id: dict[str, ExplorationItem] = {}
         self.cached_catalog: tuple[dict[str, object], ...] | None = None
         self.cached_catalog_landmarks: tuple[ReferenceLandmark, ...] | None = None
-        self.active_work_span_counts: dict[str, int] = {}
-        self.closed_active_work_spans: dict[str, list[tuple[float, float]]] = {}
         self.progress_field_cache: dict[str, tuple[object, DatabaseCommitToken | None]] = {}
         self._cached_progress_token: DatabaseCommitToken | None = None
         self._cached_session_progress: SessionProgress = SessionProgress()
@@ -523,7 +516,7 @@ class ExplorationPool:
     ) -> str:
         """Register a new exploration node, write its Markdown files, and return its assigned ID.
 
-        Called by `submit_exploration_item` when registering baseline `#0` or a candidate proposal.
+        Called by `open_node` when registering baseline `#0` or a candidate proposal.
         When `exploration.code_workspace_path` is `None` and `workspace_root` is supplied, allocates
         a matching `<workspace_root>/<id>/` directory atomically inside the same transaction.
 
@@ -641,7 +634,6 @@ class ExplorationPool:
         exploration.measured_at_seconds = item.measured_at_seconds
         exploration.completed_at_seconds = item.completed_at_seconds
         exploration.active_work_seconds = item.active_work_seconds
-        exploration.active_work_started_at_seconds = item.active_work_started_at_seconds
         exploration.evaluation_step = item.evaluation_step
         is_settled_insert = item.status in SETTLED_EXPLORATION_STATUSES and not item.cleanup_pending
         if is_settled_insert and self.on_settled is not None:
@@ -657,13 +649,14 @@ class ExplorationPool:
         reset_experiment: Literal["retry", "advance"] | None = None,
         record_entry: str | None = None,
         parent_entries: Mapping[str, str] | None = None,
+        _enqueue: tuple[str, int] | None = None,
         **fields: object,
     ) -> ExplorationItem:
         """Update an exploration node, refresh `record.md`, and append follow-ups.
 
-        Pass `reset_experiment="advance"` to archive the completed stage into
-        `prior_stage_evaluations`, or `reset_experiment="retry"` to archive superseded results
-        into `experiment_results.attempt-<n>.json` while resetting current-round evaluation fields.
+        Pass `reset_experiment="advance"` to keep prior measurements while starting an additional
+        evaluation round on the same workspace, or `reset_experiment="retry"` to archive superseded
+        results into `experiment_results.attempt-<n>.json` while resetting current-round evaluation fields.
 
         Write flow (atomic across SQLite and item files):
             BEGIN IMMEDIATE --> merge & validate `ExplorationItem` --> recheck parent DAG & ancestors
@@ -672,19 +665,54 @@ class ExplorationPool:
                 --> append optional `record_entry` and attributed follow-ups on ancestor items
                 --> COMMIT (or restore files via `ExitStack`) --> fire `on_update`
         """
-        if not (changes or fields or record_entry or parent_entries or reset_experiment):
+        if not (
+            changes or fields or record_entry or parent_entries or reset_experiment or _enqueue
+        ):
             return self.get(exploration_id)
         now = self.sample_elapsed_seconds()
         pending_retry_archive: tuple[int, builtins.list[dict[str, object]]] | None = None
         with self.write_transaction() as (database, undo):
             item = self.fetch_item(database, exploration_id)
             merged_changes: dict[str, object] = {}
+            if _enqueue is not None:
+                req_label, min_seq = _enqueue
+                if item.status == "experimenting" and item.experiment_claimed_by:
+                    raise ValueError(
+                        f"Exploration #{exploration_id} is already claimed by "
+                        f"`{item.experiment_claimed_by}`."
+                    )
+                if (
+                    not changes
+                    and not fields
+                    and reset_experiment is None
+                    and record_entry is None
+                    and parent_entries is None
+                    and item.status == "queued_for_experiment"
+                    and item.experiment_claimed_by is None
+                    and item.experiment_requested_label == req_label
+                    and item.experiment_run_seq > 0
+                    and item.experiment_run_seq >= min_seq
+                ):
+                    return item
             if reset_experiment is not None:
                 reset_changes, pending_retry_archive = self._reset_experiment_round(
                     item, reset_experiment
                 )
                 merged_changes.update(reset_changes)
             merged_changes.update({**(changes or {}), **fields})
+            if _enqueue is not None:
+                req_label, min_seq = _enqueue
+                next_seq = max(item.experiment_run_seq, max(0, int(min_seq))) + 1
+                merged_changes.update(
+                    {
+                        "status": "queued_for_experiment",
+                        "estimated_seconds": None,
+                        "experiment_claimed_by": None,
+                        "experiment_requested_label": req_label,
+                        "experiment_run_seq": next_seq,
+                        "experiment_started_at_elapsed": None,
+                    }
+                )
             is_prior_settled_reuse = (
                 bool(merged_changes.get("reused_from", item.reused_from))
                 and item.status in SETTLED_EXPLORATION_STATUSES
@@ -741,6 +769,18 @@ class ExplorationPool:
             )
 
             updated = candidate.model_copy(update=timing_patches) if timing_patches else candidate
+            if updated.status not in ("queued_for_experiment", "experimenting") and (
+                updated.experiment_claimed_by is not None
+                or updated.experiment_requested_label is not None
+                or updated.experiment_started_at_elapsed is not None
+            ):
+                updated = updated.model_copy(
+                    update={
+                        "experiment_claimed_by": None,
+                        "experiment_requested_label": None,
+                        "experiment_started_at_elapsed": None,
+                    }
+                )
             parents = self.resolve_validated_parent_entries(
                 database,
                 exploration_id=exploration_id,
@@ -786,25 +826,17 @@ class ExplorationPool:
         item: ExplorationItem,
         mode: Literal["retry", "advance"],
     ) -> tuple[dict[str, object], tuple[int, builtins.list[dict[str, object]]] | None]:
-        """Prepare prior stage/attempt history and reset current-round evaluation fields (pure SQLite, zero NFS I/O)."""
+        """Reset current-round evaluation fields and prepare retry result archiving (pure SQLite, zero NFS I/O)."""
         if item.cleanup_pending:
             raise ValueError(
                 "Confirm experiment resource cleanup before starting another evaluation round."
             )
-        if item.status not in ("exploring", "selecting"):
+        if item.status != "exploring":
             raise ValueError(
-                f"Can only {mode} an 'exploring' or 'selecting' node (got status={item.status!r} on #{item.exploration_id})."
+                f"Can only {mode} an 'exploring' node (got status={item.status!r} on #{item.exploration_id})."
             )
 
         assert item.exploration_id is not None
-        had_evaluation = bool(
-            item.experiment_result
-            or item.experiment_results
-            or item.measurements
-            or item.experiment_duration_seconds is not None
-            or item.execution_mode is not None
-        )
-
         changes: dict[str, object] = {
             "status": item.status,
             "experiment_result": None,
@@ -813,7 +845,6 @@ class ExplorationPool:
             "evaluation_step": None,
             "experiment_duration_seconds": None,
             "experiment_unit_seconds": None,
-            "execution_mode": None,
             "topology_key": "default",
             "startup_load_seconds": None,
             "active_eval_seconds": None,
@@ -823,103 +854,23 @@ class ExplorationPool:
             "verified_workspace_fingerprint": None,
             "analysis_summary": None,
         }
-        if mode == "retry":
-            # Only wipe measurements when retrying changed code; `mode="advance"` runs an additional
-            # condition/stage on the unchanged workspace and must keep earlier conditions visible.
-            # Preserve `causal_notes` across retries so failure observations and disproved card
-            # citations are never silently erased.
-            changes["measurements"] = []
-
-        duration_secs = item.current_experiment_seconds()
-        unit_secs = (
-            max(0, item.experiment_unit_seconds)
-            if item.experiment_unit_seconds is not None and item.experiment_unit_seconds > 0
-            else (duration_secs * max(1, item.required_units) if duration_secs > 0 else None)
-        )
         pending_retry_archive: tuple[int, builtins.list[dict[str, object]]] | None = None
-
         if mode == "advance":
             changes["expected_duration_seconds"] = None
-            if had_evaluation:
-                history = item.prior_stage_evaluations
-                already_archived_keys = {
-                    (m.condition, m.metric, m.value, m.status, m.evidence)
-                    for prior in history
-                    for m in prior.measurements
-                }
-                unarchived_measurements = [
-                    m
-                    for m in item.measurements
-                    if (m.condition, m.metric, m.value, m.status, m.evidence)
-                    not in already_archived_keys
-                ]
-                stage_number = history[-1].stage + 1 if history else 1
-                if (
-                    unarchived_measurements
-                    or duration_secs > 0
-                    or item.measured_at_seconds is not None
-                ):
-                    stage = StageEvaluationRecord(
-                        stage=stage_number,
-                        duration_seconds=duration_secs,
-                        unit_seconds=unit_secs,
-                        expected_duration_seconds=item.expected_duration_seconds,
-                        estimated_seconds=item.estimated_seconds,
-                        measured_at_seconds=item.measured_at_seconds,
-                        evaluation_step=item.evaluation_step,
-                        execution_mode=item.execution_mode,
-                        topology_key=item.topology_key or "default",
-                        startup_load_seconds=item.startup_load_seconds,
-                        active_eval_seconds=item.active_eval_seconds,
-                        profile_paths=list(item.profile_paths),
-                        measurements=unarchived_measurements,
-                    )
-                    changes["prior_stage_evaluations"] = [*history, stage]
         elif mode == "retry":
+            # Only wipe measurements when retrying changed code; preserve `causal_notes` across
+            # retries so failure observations and disproved card citations are never erased.
+            changes["measurements"] = []
             changes["experiment_results"] = []
-            changes["prior_stage_evaluations"] = []
             changes["checker_conclusion"] = None
             changes["checker_name"] = None
             changes["checker_model"] = None
-            retry_history = list(item.prior_retry_evaluations)
-            next_attempt = (retry_history[-1].attempt + 1) if retry_history else 1
-            folded_retries: builtins.list[RetryEvaluationRecord] = []
-            unit_scale = max(1, item.required_units)
-            for stage in item.prior_stage_evaluations:
-                stage_dur = stage.effective_duration_seconds()
-                stage_units = (
-                    stage.unit_seconds
-                    if stage.unit_seconds is not None and stage.unit_seconds > 0
-                    else (stage_dur * unit_scale if stage_dur > 0 else None)
-                )
-                if stage_dur > 0 or stage.measured_at_seconds is not None:
-                    folded_retries.append(
-                        RetryEvaluationRecord(
-                            attempt=next_attempt,
-                            duration_seconds=stage_dur,
-                            unit_seconds=stage_units,
-                            measured_at_seconds=stage.measured_at_seconds,
-                        )
-                    )
-                    next_attempt += 1
-            if had_evaluation:
-                if item.experiment_results:
-                    safe_payload = [
-                        rec.for_viewer("explorer").model_dump(mode="json")
-                        for rec in item.experiment_results
-                    ]
-                    pending_retry_archive = (next_attempt, safe_payload)
-                if duration_secs > 0 or item.measured_at_seconds is not None:
-                    folded_retries.append(
-                        RetryEvaluationRecord(
-                            attempt=next_attempt,
-                            duration_seconds=duration_secs,
-                            unit_seconds=unit_secs,
-                            measured_at_seconds=item.measured_at_seconds,
-                        )
-                    )
-            if folded_retries:
-                changes["prior_retry_evaluations"] = [*retry_history, *folded_retries]
+            if item.experiment_results:
+                safe_payload = [
+                    rec.for_viewer("explorer").model_dump(mode="json")
+                    for rec in item.experiment_results
+                ]
+                pending_retry_archive = (1, safe_payload)
 
         return changes, pending_retry_archive
 
@@ -987,7 +938,7 @@ class ExplorationPool:
                     "queued_for_experiment",
                     "experimenting",
                 ):
-                    updates["status"] = "exploring" if item.direction_committed else "selecting"
+                    updates["status"] = "exploring"
 
                 last_summary = next(
                     (
@@ -1015,7 +966,7 @@ class ExplorationPool:
                         (
                             rec.elapsed_seconds
                             for rec in reversed(candidate_records)
-                            if rec.elapsed_seconds is not None and not rec.early_stopped
+                            if rec.elapsed_seconds is not None and rec.kind == "canonical"
                         ),
                         None,
                     )
@@ -1038,111 +989,6 @@ class ExplorationPool:
                 if extra_updates_fn is not None:
                     updates.update(extra_updates_fn(item, all_candidate_results))
                 updates["experiment_results"] = all_candidate_results
-                if not transition_to_exploring:
-                    stage_dur_raw = updates.get("experiment_duration_seconds")
-                    if (
-                        isinstance(stage_dur_raw, int)
-                        and not isinstance(stage_dur_raw, bool)
-                        and stage_dur_raw >= 0
-                    ):
-                        stage_dur = stage_dur_raw
-                    else:
-                        rec_elapsed = next(
-                            (
-                                rec.elapsed_seconds
-                                for rec in reversed(candidate_records)
-                                if rec.elapsed_seconds is not None and rec.elapsed_seconds >= 0
-                            ),
-                            None,
-                        )
-                        stage_dur = (
-                            max(0, round(float(rec_elapsed))) if rec_elapsed is not None else 0
-                        )
-                    raw_unit_secs = updates.get(
-                        "experiment_unit_seconds", item.experiment_unit_seconds
-                    )
-                    stage_unit_secs = (
-                        max(0, raw_unit_secs)
-                        if isinstance(raw_unit_secs, int)
-                        and not isinstance(raw_unit_secs, bool)
-                        and raw_unit_secs > 0
-                        else (stage_dur * max(1, item.required_units) if stage_dur > 0 else None)
-                    )
-                    stage_labels = {rec.label for rec in candidate_records}
-                    merged_measurements = updates.get("measurements", item.measurements)
-                    stage_measurements = (
-                        [
-                            m
-                            for m in merged_measurements
-                            if isinstance(m, ExperimentMetricResult) and m.condition in stage_labels
-                        ]
-                        if isinstance(merged_measurements, Sequence)
-                        else []
-                    )
-                    raw_measured_at = updates.get("measured_at_seconds", item.measured_at_seconds)
-                    stage_measured_at = (
-                        float(raw_measured_at)
-                        if isinstance(raw_measured_at, int | float)
-                        and not isinstance(raw_measured_at, bool)
-                        else None
-                    )
-                    raw_eval_step = updates.get("evaluation_step", item.evaluation_step)
-                    stage_eval_step = (
-                        raw_eval_step
-                        if isinstance(raw_eval_step, int)
-                        and not isinstance(raw_eval_step, bool)
-                        and raw_eval_step >= 1
-                        else None
-                    )
-                    raw_topo = updates.get("topology_key", item.topology_key)
-                    stage_topo = (
-                        raw_topo if isinstance(raw_topo, str) and raw_topo.strip() else "default"
-                    )
-                    raw_startup = updates.get("startup_load_seconds", item.startup_load_seconds)
-                    stage_startup = (
-                        float(raw_startup)
-                        if isinstance(raw_startup, int | float)
-                        and not isinstance(raw_startup, bool)
-                        and float(raw_startup) >= 0.0
-                        else None
-                    )
-                    raw_active_eval = updates.get("active_eval_seconds", item.active_eval_seconds)
-                    stage_active_eval = (
-                        float(raw_active_eval)
-                        if isinstance(raw_active_eval, int | float)
-                        and not isinstance(raw_active_eval, bool)
-                        and float(raw_active_eval) >= 0.0
-                        else None
-                    )
-                    raw_profiles = updates.get("profile_paths", item.profile_paths)
-                    stage_profiles = (
-                        [p for p in raw_profiles if isinstance(p, str) and p.strip()]
-                        if isinstance(raw_profiles, Sequence) and not isinstance(raw_profiles, str)
-                        else []
-                    )
-                    history = item.prior_stage_evaluations
-                    stage_number = history[-1].stage + 1 if history else 1
-                    archived_stage = StageEvaluationRecord(
-                        stage=stage_number,
-                        duration_seconds=stage_dur,
-                        unit_seconds=stage_unit_secs,
-                        expected_duration_seconds=item.expected_duration_seconds,
-                        estimated_seconds=item.estimated_seconds,
-                        measured_at_seconds=stage_measured_at,
-                        evaluation_step=stage_eval_step,
-                        execution_mode=item.execution_mode,
-                        topology_key=stage_topo,
-                        startup_load_seconds=stage_startup,
-                        active_eval_seconds=stage_active_eval,
-                        profile_paths=stage_profiles,
-                        measurements=stage_measurements,
-                    )
-                    updates["prior_stage_evaluations"] = [*history, archived_stage]
-                    updates["experiment_duration_seconds"] = None
-                    updates["experiment_unit_seconds"] = None
-                    updates["startup_load_seconds"] = None
-                    updates["active_eval_seconds"] = None
-                    updates["estimated_seconds"] = None
 
                 updated = ExplorationItem.model_validate(
                     {
@@ -1152,6 +998,18 @@ class ExplorationPool:
                     },
                     context={"from_storage": True},
                 )
+                if updated.status not in ("queued_for_experiment", "experimenting") and (
+                    updated.experiment_claimed_by is not None
+                    or updated.experiment_requested_label is not None
+                    or updated.experiment_started_at_elapsed is not None
+                ):
+                    updated = updated.model_copy(
+                        update={
+                            "experiment_claimed_by": None,
+                            "experiment_requested_label": None,
+                            "experiment_started_at_elapsed": None,
+                        }
+                    )
                 database.execute(
                     UPDATE_EXPLORATION_SQL,
                     row_values(updated, session_directory=self.workspace),
@@ -1166,6 +1024,171 @@ class ExplorationPool:
             )
 
         return stamped_records
+
+    def enqueue_experiment_item(
+        self,
+        exploration_id: str,
+        *,
+        requested_label: str = "full",
+        min_run_seq: int = 0,
+        updates: Mapping[str, object] | None = None,
+        reset_experiment: Literal["retry", "advance"] | None = None,
+    ) -> ExplorationItem:
+        """Atomically enqueue `exploration_id` in one `BEGIN IMMEDIATE` transaction.
+
+        Combines optional metadata `updates`, prior-round archiving (`reset_experiment`),
+        `status="queued_for_experiment"`, cleared claim fields, `experiment_requested_label`,
+        and strictly monotonic `experiment_run_seq` in a single SQLite write so no concurrent
+        `Experimenter` claim can race between status transition and queue metadata stamping.
+        """
+        eid = exploration_id.strip().lstrip("#")
+        label = (requested_label or "full").strip() or "full"
+        return self.update(
+            eid,
+            updates,
+            reset_experiment=reset_experiment,
+            _enqueue=(label, max(0, int(min_run_seq))),
+        )
+
+    def claim_experiments(
+        self,
+        seat_name: str,
+        candidate_ids: Sequence[str],
+        *,
+        started_at_elapsed: float | None = None,
+    ) -> tuple[builtins.list[ExplorationItem], dict[str, str], builtins.list[str]]:
+        """Atomically claim queued candidates for `seat_name` in one `BEGIN IMMEDIATE` transaction.
+
+        Returns `(claimed_items, already_claimed_by, not_queued)`.
+        """
+        owner = seat_name.strip()
+        if not owner:
+            raise ValueError("`seat_name` must be non-empty.")
+        ordered_ids = list(
+            dict.fromkeys(clean for raw in candidate_ids if (clean := str(raw).strip().lstrip("#")))
+        )
+        if not ordered_ids:
+            return [], {}, []
+        now_elapsed = (
+            round(max(0.0, float(started_at_elapsed)), 3)
+            if started_at_elapsed is not None
+            else (
+                round(sampled, 3)
+                if (sampled := self.sample_elapsed_seconds()) is not None
+                else None
+            )
+        )
+        claimed: builtins.list[ExplorationItem] = []
+        already_claimed_by: dict[str, str] = {}
+        not_queued: builtins.list[str] = []
+        with self.write_transaction() as (database, _undo):
+            for cid in ordered_ids:
+                cursor = database.execute(
+                    """UPDATE explorations
+                       SET status = 'experimenting',
+                           experiment_claimed_by = ?,
+                           experimenter_name = ?,
+                           experiment_run_seq = CASE
+                               WHEN experiment_run_seq > 0 THEN experiment_run_seq
+                               ELSE 1
+                           END,
+                           experiment_started_at_elapsed = COALESCE(
+                               experiment_started_at_elapsed, ?
+                           )
+                       WHERE exploration_id = ?
+                         AND status IN ('queued_for_experiment', 'experimenting')
+                         AND (experiment_claimed_by IS NULL OR experiment_claimed_by = ?)""",
+                    (owner, owner, now_elapsed, cid, owner),
+                )
+                if cursor.rowcount == 1:
+                    claimed.append(self.fetch_item(database, cid))
+                    continue
+                row = database.execute(
+                    "SELECT status, experiment_claimed_by FROM explorations WHERE exploration_id = ?",
+                    (cid,),
+                ).fetchone()
+                if row is None or row["status"] not in ("queued_for_experiment", "experimenting"):
+                    not_queued.append(cid)
+                else:
+                    existing_owner = str(row["experiment_claimed_by"] or "").strip()
+                    if existing_owner:
+                        already_claimed_by[cid] = existing_owner
+                    else:
+                        not_queued.append(cid)
+        for claimed_item in claimed:
+            if claimed_item.exploration_id:
+                self._sync_node_record_file(
+                    claimed_item.exploration_id,
+                    fallback_before=claimed_item,
+                    only_if_exists=True,
+                )
+        return claimed, already_claimed_by, not_queued
+
+    def release_experiment_claims(
+        self,
+        *,
+        seat_name: str | None = None,
+        candidate_ids: Sequence[str] | None = None,
+    ) -> builtins.list[str]:
+        """Atomically release SQLite experiment claims for `seat_name` and/or `candidate_ids`."""
+        clean_seat = seat_name.strip() if seat_name else None
+        clean_ids = (
+            list(
+                dict.fromkeys(
+                    clean for raw in candidate_ids if (clean := str(raw).strip().lstrip("#"))
+                )
+            )
+            if candidate_ids is not None
+            else None
+        )
+        if clean_seat is None and not clean_ids:
+            return []
+        if clean_ids is not None and not clean_ids:
+            return []
+        released: builtins.list[str] = []
+        with self.write_transaction() as (database, _undo):
+            conditions: builtins.list[str] = []
+            params: builtins.list[object] = []
+            if clean_seat is not None:
+                conditions.append("experiment_claimed_by = ?")
+                params.append(clean_seat)
+            if clean_ids is not None:
+                placeholders = ", ".join("?" for _ in clean_ids)
+                conditions.append(f"exploration_id IN ({placeholders})")
+                params.extend(clean_ids)
+            where_sql = " AND ".join(conditions)
+            rows = database.execute(
+                f"SELECT exploration_id, status, experiment_claimed_by FROM explorations WHERE {where_sql}",
+                params,
+            ).fetchall()
+            for row in rows:
+                eid = str(row["exploration_id"])
+                status = str(row["status"])
+                had_claim = row["experiment_claimed_by"] is not None or status == "experimenting"
+                if not had_claim:
+                    continue
+                if status in ("queued_for_experiment", "experimenting"):
+                    database.execute(
+                        """UPDATE explorations
+                           SET status = 'queued_for_experiment',
+                               experiment_claimed_by = NULL,
+                               experiment_started_at_elapsed = NULL
+                           WHERE exploration_id = ?""",
+                        (eid,),
+                    )
+                else:
+                    database.execute(
+                        """UPDATE explorations
+                           SET experiment_claimed_by = NULL,
+                               experiment_requested_label = NULL,
+                               experiment_started_at_elapsed = NULL
+                           WHERE exploration_id = ?""",
+                        (eid,),
+                    )
+                released.append(eid)
+        for eid in released:
+            self._sync_node_record_file(eid, only_if_exists=True)
+        return released
 
     def remove_unsettled_baseline(self, *, allow_settled_bootstrap: bool = False) -> bool:
         """Delete an isolated `#0` row when zero derived nodes exist so bootstrap or a new team can recreate `#0`."""
@@ -1193,9 +1216,6 @@ class ExplorationPool:
                 (BASELINE_ID,),
             )
             removed_dir = self.item_directory(BASELINE_ID)
-        with self.cache_lock:
-            self.active_work_span_counts.pop(BASELINE_ID, None)
-            self.closed_active_work_spans.pop(BASELINE_ID, None)
         if removed_dir is not None and removed_dir.is_dir():
             remove_directory_tree(removed_dir, ignore_errors=True)
         return True
@@ -1212,23 +1232,14 @@ class ExplorationPool:
         checker_name: str | None = None,
         checker_model: str | None = None,
         checker_conclusion: str | None = None,
+        save_backup: bool = True,
+        invalidated_by: str = "",
     ) -> builtins.list[str]:
         """Mark distorted `"valid"` or `"reference"` measurements on `exploration_id` as `"failed"`.
 
-        When no `"valid"` or `"reference"` measurement remains on `exploration_id` across active or
-        prior stages (or when the node is retired without a replacement `checker_conclusion`),
-        archives unverified `analysis_summary`, `experiment_summary`, `reusable_contributions`,
-        and prior promotional `checker_conclusion` into `record.md` and clears those fields
-        atomically so both `Checker` and `Watchdog` invalidation paths leave identical failed-trace
-        lineage without leaking invalidated performance claims into `exploration_map.md` or
-        `report.md`.
-
-        Write flow (atomic across SQLite and item files):
-            BEGIN IMMEDIATE --> rewrite matching `"valid"`/`"reference"` rows to `status="failed", value=None`
-                --> retire non-`#0` nodes when `retire=True` or when a `mature` node is left without valid metrics
-                --> archive & clear unverified claims when zero `"valid"`/`"reference"` rows remain
-                --> rewrite `experiment_report*.json` & sync `record.md`
-                --> COMMIT --> fire `on_update`
+        Persists the pre-invalidation node snapshot into `invalidated_node_backups` inside the same
+        SQLite transaction so Watchdog, Checker spot-checks, and human undo share one crash-safe
+        reversible source of truth.
         """
         clean_reason = " ".join(reason.split()).strip()
         if not clean_reason:
@@ -1240,18 +1251,13 @@ class ExplorationPool:
         now = self.sample_elapsed_seconds()
         with self.write_transaction() as (database, undo):
             item = self.fetch_item(database, exploration_id)
-            (
-                new_measurements,
-                new_prior_evals,
-                affected_conditions,
-                active_changed,
-                prior_changed,
-            ) = downgrade_measurements_to_failed(
-                item.measurements,
-                item.prior_stage_evaluations,
-                tag_prefix="invalidated",
-                reason=clean_reason,
-                target_conditions=target_conds,
+            new_measurements, affected_conditions, active_changed = (
+                downgrade_measurements_to_failed(
+                    item.measurements,
+                    tag_prefix="invalidated",
+                    reason=clean_reason,
+                    target_conditions=target_conds,
+                )
             )
             removed_results = [
                 rec
@@ -1271,19 +1277,14 @@ class ExplorationPool:
             has_remaining_active_valid = any(m.status == "valid" for m in new_measurements) or (
                 not new_measurements
                 and any(
-                    not r.early_stopped and (not r.checks or all(r.checks.values()))
+                    r.kind == "canonical" and (not r.checks or all(r.checks.values()))
                     for r in remaining_results
                 )
             )
             has_remaining_active_usable = any(
                 m.status in ("valid", "reference") for m in new_measurements
             ) or bool(remaining_results)
-            has_remaining_prior_usable = any(
-                m.status in ("valid", "reference")
-                for stage in new_prior_evals
-                for m in stage.measurements
-            )
-            all_usable_gone = not has_remaining_active_usable and not has_remaining_prior_usable
+            all_usable_gone = not has_remaining_active_usable
 
             orig_analysis = (
                 pending_analysis_summary
@@ -1317,12 +1318,34 @@ class ExplorationPool:
             )
             if (
                 not active_changed
-                and not prior_changed
                 and not results_changed
                 and not needs_claim_scrub
                 and not needs_status_or_checker
             ):
                 return []
+
+            if save_backup:
+                snapshot_json = json.dumps(item.model_dump(mode="json"), ensure_ascii=False)
+                now_utc = datetime.now(UTC).isoformat(timespec="seconds")
+                database.execute(
+                    """INSERT INTO invalidated_node_backups
+                       (exploration_id, snapshot_json, reason, invalidated_by, invalidated_at_utc, restored)
+                       VALUES (?, ?, ?, ?, ?, 0)
+                       ON CONFLICT(exploration_id) DO UPDATE SET
+                           snapshot_json = excluded.snapshot_json,
+                           reason = excluded.reason,
+                           invalidated_by = excluded.invalidated_by,
+                           invalidated_at_utc = excluded.invalidated_at_utc,
+                           restored = 0
+                       WHERE invalidated_node_backups.restored = 1""",
+                    (
+                        exploration_id,
+                        snapshot_json,
+                        clean_reason,
+                        invalidated_by.strip(),
+                        now_utc,
+                    ),
+                )
 
             remaining_verified_fp = (
                 item.verified_workspace_fingerprint if has_remaining_active_usable else None
@@ -1394,7 +1417,6 @@ class ExplorationPool:
                     "status": new_status,
                     "branch_stop_reason": new_stop_reason,
                     "measurements": new_measurements,
-                    "prior_stage_evaluations": new_prior_evals,
                     "experiment_results": remaining_results,
                     "experiment_result": new_experiment_result,
                     "verified_workspace_fingerprint": remaining_verified_fp,
@@ -1426,6 +1448,18 @@ class ExplorationPool:
                 undo=undo,
             )
             updated = candidate.model_copy(update=timing_patches) if timing_patches else candidate
+            if updated.status not in ("queued_for_experiment", "experimenting") and (
+                updated.experiment_claimed_by is not None
+                or updated.experiment_requested_label is not None
+                or updated.experiment_started_at_elapsed is not None
+            ):
+                updated = updated.model_copy(
+                    update={
+                        "experiment_claimed_by": None,
+                        "experiment_requested_label": None,
+                        "experiment_started_at_elapsed": None,
+                    }
+                )
             database.execute(
                 UPDATE_EXPLORATION_SQL,
                 row_values(updated, session_directory=self.workspace),
@@ -1488,124 +1522,122 @@ class ExplorationPool:
                 self.on_settled()
         return affected_conditions
 
-    def restore_node_snapshot(
+    def restore_node(
         self,
         exploration_id: str,
         *,
-        status: str,
-        measurements: Sequence[Mapping[str, object]],
-        experiment_results: Sequence[Mapping[str, object]] | None = None,
-        experiment_result: str | None = None,
-        analysis_summary: str | None = None,
-        causal_notes: str | None = None,
-        experiment_summary: str | None = None,
-        reusable_contributions: Sequence[str] | None = None,
-        prior_stage_evaluations: Sequence[Mapping[str, object]] | None = None,
-        checker_conclusion: str | None = None,
-        verified_workspace_fingerprint: str | None = None,
-        branch_stop_reason: str | None = None,
-        completed_at_seconds: float | None = None,
         reason: str = "Restored prior node state after invalidation reversal.",
     ) -> bool:
-        """Atomically restore an invalidated node's status, measurements, metadata, and archived workspace."""
+        """Atomically restore `exploration_id` from its active SQLite `invalidated_node_backups` row."""
         clean_reason = " ".join(reason.split()).strip() or "Restored prior node state."
-        restored_measurements = [ExperimentMetricResult.model_validate(m) for m in measurements]
-        restored_results = (
-            [
-                ExperimentResultRecord.model_validate(r, context={"from_storage": True})
-                for r in experiment_results
-            ]
-            if experiment_results is not None
-            else None
-        )
-        restored_prior_stages = (
-            [StageEvaluationRecord.model_validate(s) for s in prior_stage_evaluations]
-            if prior_stage_evaluations is not None
-            else None
-        )
+        session_root = self.directory.parent
         with self.write_transaction() as (database, _undo):
-            item = self.fetch_item(database, exploration_id)
+            row = database.execute(
+                "SELECT snapshot_json FROM invalidated_node_backups "
+                "WHERE exploration_id = ? AND restored = 0",
+                (exploration_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            current_item = self.fetch_item(database, exploration_id)
+            raw_payload = json.loads(row["snapshot_json"])
+            if not isinstance(raw_payload, dict):
+                return False
+            allowed_fields = set(ExplorationItem.model_fields)
+            snapshot_payload = {k: v for k, v in raw_payload.items() if k in allowed_fields}
+            snapshot_payload["exploration_id"] = exploration_id
+
+            raw_ws = snapshot_payload.get("code_workspace_path")
+            if isinstance(raw_ws, str) and raw_ws.strip():
+                rebased_ws = rebase_workspace_path_string(
+                    raw_ws,
+                    session_root,
+                    exploration_id=exploration_id,
+                )
+                if (
+                    current_item.code_workspace_path
+                    and (not rebased_ws or not Path(rebased_ws).is_dir())
+                    and Path(current_item.code_workspace_path).is_dir()
+                ):
+                    snapshot_payload["code_workspace_path"] = current_item.code_workspace_path
+                elif rebased_ws:
+                    snapshot_payload["code_workspace_path"] = rebased_ws
+            elif current_item.code_workspace_path:
+                snapshot_payload["code_workspace_path"] = current_item.code_workspace_path
+
+            snapshot_payload["active_work_started_at_seconds"] = None
+            raw_restored_work = snapshot_payload.get("active_work_seconds")
+            restored_work_val = (
+                float(raw_restored_work)
+                if isinstance(raw_restored_work, int | float)
+                and not isinstance(raw_restored_work, bool)
+                else None
+            )
+            if current_item.active_work_seconds is not None or restored_work_val is not None:
+                snapshot_payload["active_work_seconds"] = round(
+                    max(
+                        float(current_item.active_work_seconds or 0.0),
+                        float(restored_work_val or 0.0),
+                    ),
+                    3,
+                )
+
             restored = ExplorationItem.model_validate(
-                {
-                    **item.model_dump(),
-                    "exploration_id": exploration_id,
-                    "status": status,
-                    "measurements": restored_measurements,
-                    "prior_stage_evaluations": (
-                        restored_prior_stages
-                        if restored_prior_stages is not None
-                        else item.prior_stage_evaluations
-                    ),
-                    "experiment_results": (
-                        restored_results
-                        if restored_results is not None
-                        else item.experiment_results
-                    ),
-                    "experiment_result": (
-                        experiment_result
-                        if experiment_result is not None
-                        else (
-                            "\n\n".join(format_explorer_result_block(r) for r in restored_results)
-                            if restored_results
-                            else item.experiment_result
-                        )
-                    ),
-                    "analysis_summary": (
-                        analysis_summary if analysis_summary is not None else item.analysis_summary
-                    ),
-                    "causal_notes": (
-                        causal_notes if causal_notes is not None else item.causal_notes
-                    ),
-                    "experiment_summary": (
-                        experiment_summary
-                        if experiment_summary is not None
-                        else item.experiment_summary
-                    ),
-                    "reusable_contributions": (
-                        []
-                        if status in ("retired", "rejected")
-                        else (
-                            list(reusable_contributions)
-                            if reusable_contributions is not None
-                            else list(item.reusable_contributions)
-                        )
-                    ),
-                    "checker_conclusion": (
-                        checker_conclusion
-                        if checker_conclusion is not None
-                        else item.checker_conclusion
-                    ),
-                    "verified_workspace_fingerprint": (
-                        verified_workspace_fingerprint
-                        if verified_workspace_fingerprint is not None
-                        else item.verified_workspace_fingerprint
-                    ),
-                    "branch_stop_reason": (
-                        None if status in ("mature", "reference") else branch_stop_reason
-                    ),
-                    "completed_at_seconds": (
-                        (
-                            completed_at_seconds
-                            if completed_at_seconds is not None
-                            else item.completed_at_seconds
-                        )
-                        if status in SETTLED_EXPLORATION_STATUSES
-                        else None
-                    ),
-                },
+                snapshot_payload,
                 context={"from_storage": True},
             )
+            if restored.parent_exploration_ids != current_item.parent_exploration_ids:
+                validate_parent_links(database, exploration_id, restored.parent_exploration_ids)
+            database.execute(UPDATE_EXPLORATION_SQL, row_values(restored))
             database.execute(
-                UPDATE_EXPLORATION_SQL,
-                row_values(restored, session_directory=self.workspace),
+                "UPDATE invalidated_node_backups SET restored = 1 WHERE exploration_id = ?",
+                (exploration_id,),
             )
         self._sync_node_record_file(
             exploration_id,
-            fallback_before=item,
+            fallback_before=current_item,
             extra_entry=clean_reason,
         )
+        self._maybe_restore_reclaimed_workspace(restored)
+        return True
+
+    def list_active_invalidation_backups(self) -> builtins.list[dict[str, object]]:
+        """Return active (unrestored) invalidation backup metadata from `lineage.sqlite3`."""
+        if not self.database_path.is_file():
+            return []
+        with suppress(sqlite3.OperationalError), self.connection() as database:
+            rows = database.execute(
+                "SELECT exploration_id, snapshot_json, reason, invalidated_by, invalidated_at_utc "
+                "FROM invalidated_node_backups WHERE restored = 0 ORDER BY invalidated_at_utc ASC"
+            ).fetchall()
+            out: builtins.list[dict[str, object]] = []
+            for row in rows:
+                prior_status = ""
+                with suppress(ValueError, TypeError):
+                    snap = json.loads(row["snapshot_json"])
+                    if isinstance(snap, dict):
+                        prior_status = str(snap.get("status") or "")
+                out.append(
+                    {
+                        "exploration_id": str(row["exploration_id"]),
+                        "prior_status": prior_status,
+                        "reason": str(row["reason"] or ""),
+                        "invalidated_by": str(row["invalidated_by"] or ""),
+                        "invalidated_at_utc": str(row["invalidated_at_utc"] or ""),
+                    }
+                )
+            return out
+        return []
+
+    def _maybe_restore_reclaimed_workspace(self, restored: ExplorationItem) -> None:
+        """Rematerialize `restored`'s archived Git snapshot if its non-retired checkout was reclaimed."""
         restored_ws_raw = restored.code_workspace_path
-        if restored_ws_raw and status != "retired" and not Path(restored_ws_raw).is_dir():
+        if (
+            restored.exploration_id
+            and restored_ws_raw
+            and restored.status != "retired"
+            and not Path(restored_ws_raw).is_dir()
+        ):
             from forersi.workflow_runtimes.exploration_pool.git_lineage import (
                 resolve_node_snapshot_ref,
             )
@@ -1613,15 +1645,14 @@ class ExplorationPool:
                 provision_workspace_from_parent,
             )
 
-            if resolve_node_snapshot_ref(self, exploration_id) is not None:
+            if resolve_node_snapshot_ref(self, restored.exploration_id) is not None:
                 with suppress(OSError, ValueError, RuntimeError):
                     provision_workspace_from_parent(
                         self,
-                        exploration_id,
+                        restored.exploration_id,
                         Path(restored_ws_raw),
                         overwrite_non_empty=False,
                     )
-        return True
 
     def _settle_candidate_timing_and_spans(
         self,
@@ -1635,7 +1666,8 @@ class ExplorationPool:
         measured_at_override: object,
         undo: ExitStack,
     ) -> dict[str, object]:
-        """Stamp `completed_at_seconds` and fold any open 1D active-work span when `candidate` settles."""
+        """Stamp `completed_at_seconds` when `candidate` transitions into a settled status."""
+        _ = exploration_id, undo
         if candidate.status not in SETTLED_EXPLORATION_STATUSES:
             return {}
         timing_patches: dict[str, object] = {}
@@ -1654,405 +1686,17 @@ class ExplorationPool:
             timing_patches["completed_at_seconds"] = round(
                 max(now, meas_ref, candidate.started_at_seconds or 0.0), 3
             )
-        with self.cache_lock:
-            previous_span_count = self.active_work_span_counts.get(exploration_id, 0)
-            previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
-            if candidate.active_work_started_at_seconds is not None:
-                span_start = float(candidate.active_work_started_at_seconds)
-                span_delta = 0.0
-                if now is not None and math.isfinite(now):
-                    end_val = round(max(span_start, now), 3)
-                    span_delta, merged_intervals = claim_uncovered_active_work_window(
-                        previous_intervals,
-                        span_start,
-                        end_val,
-                    )
-                    self.closed_active_work_spans[exploration_id] = merged_intervals
-                if (
-                    now is not None
-                    and math.isfinite(now)
-                    and "active_work_seconds" not in merged_changes
-                ):
-                    timing_patches["active_work_seconds"] = round(
-                        float(candidate.active_work_seconds or 0.0) + span_delta, 3
-                    )
-                timing_patches["active_work_started_at_seconds"] = None
-            self.active_work_span_counts.pop(exploration_id, None)
-
-        def restore_settle_spans() -> None:
-            with self.cache_lock:
-                if previous_span_count > 0:
-                    self.active_work_span_counts[exploration_id] = previous_span_count
-                self.restore_closed_active_work_spans(exploration_id, previous_intervals)
-
-        undo.callback(restore_settle_spans)
+            if (
+                "active_work_seconds" not in merged_changes
+                and candidate.active_work_seconds is not None
+                and candidate.started_at_seconds is not None
+            ):
+                timing_patches["active_work_seconds"] = None
         return timing_patches
 
     # ------------------------------------------------------------------
-    # 1D active-work span tracking and session progress mutations
+    # Session progress mutations
     # ------------------------------------------------------------------
-
-    def clear_open_active_work_spans(self) -> None:
-        """Fold any open active-work spans from a prior process or pause into `active_work_seconds`."""
-        if self.read_only:
-            return
-        with self.cache_lock:
-            self.active_work_span_counts.clear()
-            self.closed_active_work_spans.clear()
-        if not any(item.active_work_started_at_seconds is not None for item in self.list()):
-            return
-        now = self.sample_elapsed_seconds()
-        with self.write_transaction(notify=False) as (database, undo):
-            open_rows = database.execute(
-                "SELECT exploration_id FROM explorations "
-                "WHERE active_work_started_at_seconds IS NOT NULL"
-            ).fetchall()
-            for row in open_rows:
-                exploration_id = str(row["exploration_id"])
-                item = self.fetch_item(database, exploration_id)
-                span_start = item.active_work_started_at_seconds
-                if span_start is None:
-                    continue
-                updates: dict[str, object] = {"active_work_started_at_seconds": None}
-                if now is not None and math.isfinite(now):
-                    end_cap = (
-                        min(now, float(item.completed_at_seconds))
-                        if exploration_id != BASELINE_ID
-                        and item.status in SETTLED_EXPLORATION_STATUSES
-                        and item.completed_at_seconds is not None
-                        else now
-                    )
-                    delta = max(0.0, end_cap - float(span_start))
-                    updates["active_work_seconds"] = round(
-                        float(item.active_work_seconds or 0.0) + delta, 3
-                    )
-                self.persist_active_work_updates(database, undo, exploration_id, item, updates)
-
-    def begin_active_work_span(
-        self,
-        exploration_id: str | None,
-        *,
-        started_at_elapsed: float | None = None,
-        allow_settled: bool = False,
-    ) -> None:
-        """Open or reference-count a 1D active-work span on `exploration_id` on the session clock."""
-        if not exploration_id or self.read_only:
-            return
-        start_ts = (
-            float(started_at_elapsed)
-            if started_at_elapsed is not None
-            else self.sample_elapsed_seconds()
-        )
-        if start_ts is None or not math.isfinite(start_ts):
-            return
-        with self.cache_lock:
-            previous_count = self.active_work_span_counts.get(exploration_id, 0)
-            if previous_count > 0:
-                self.active_work_span_counts[exploration_id] = previous_count + 1
-        if previous_count > 0:
-            if started_at_elapsed is not None and start_ts is not None and math.isfinite(start_ts):
-                self.extend_active_work_span_start(
-                    exploration_id,
-                    start_ts,
-                    allow_settled=allow_settled,
-                )
-            return
-        with suppress(FileNotFoundError), self.write_transaction(notify=False) as (database, undo):
-            item = self.fetch_item(database, exploration_id)
-            if not allow_settled and item.status in SETTLED_EXPLORATION_STATUSES:
-                return
-            with self.cache_lock:
-                live_count = self.active_work_span_counts.get(exploration_id, 0)
-                previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
-                self.active_work_span_counts[exploration_id] = live_count + 1
-
-            def restore_begin_state() -> None:
-                with self.cache_lock:
-                    if live_count > 0:
-                        self.active_work_span_counts[exploration_id] = live_count
-                    else:
-                        self.active_work_span_counts.pop(exploration_id, None)
-                    self.restore_closed_active_work_spans(exploration_id, previous_intervals)
-
-            undo.callback(restore_begin_state)
-            if start_ts is not None and math.isfinite(start_ts):
-                requested_start = round(max(0.0, start_ts), 3)
-                if item.active_work_started_at_seconds is None:
-                    overlap_end = latest_closed_overlap_end(previous_intervals, requested_start)
-                    open_start = (
-                        max(requested_start, overlap_end)
-                        if overlap_end is not None
-                        else requested_start
-                    )
-                    pre_credit = 0.0
-                    if open_start > requested_start:
-                        pre_credit, merged_intervals = claim_uncovered_active_work_window(
-                            previous_intervals,
-                            requested_start,
-                            open_start,
-                        )
-                        with self.cache_lock:
-                            self.closed_active_work_spans[exploration_id] = merged_intervals
-                    updates: dict[str, object] = {"active_work_started_at_seconds": open_start}
-                    if pre_credit > 0.0:
-                        updates["active_work_seconds"] = round(
-                            float(item.active_work_seconds or 0.0) + pre_credit, 3
-                        )
-                    if (backdated := self.backdated_started_at(item, requested_start)) is not None:
-                        updates["started_at_seconds"] = backdated
-                    self.persist_active_work_updates(
-                        database,
-                        undo,
-                        exploration_id,
-                        item,
-                        updates,
-                        sync_progress=pre_credit > 0.0,
-                    )
-                elif started_at_elapsed is not None and requested_start < float(
-                    item.active_work_started_at_seconds
-                ):
-                    current_open = float(item.active_work_started_at_seconds)
-                    overlap_end = latest_closed_overlap_end(
-                        previous_intervals,
-                        requested_start,
-                        upper_bound=current_open,
-                    )
-                    new_open = min(
-                        current_open,
-                        max(requested_start, overlap_end)
-                        if overlap_end is not None
-                        else requested_start,
-                    )
-                    pre_credit = 0.0
-                    if new_open > requested_start:
-                        pre_credit, merged_intervals = claim_uncovered_active_work_window(
-                            previous_intervals,
-                            requested_start,
-                            new_open,
-                        )
-                        with self.cache_lock:
-                            self.closed_active_work_spans[exploration_id] = merged_intervals
-                    updates = {"active_work_started_at_seconds": new_open}
-                    if pre_credit > 0.0:
-                        updates["active_work_seconds"] = round(
-                            float(item.active_work_seconds or 0.0) + pre_credit, 3
-                        )
-                    if (backdated := self.backdated_started_at(item, requested_start)) is not None:
-                        updates["started_at_seconds"] = backdated
-                    self.persist_active_work_updates(
-                        database,
-                        undo,
-                        exploration_id,
-                        item,
-                        updates,
-                        sync_progress=pre_credit > 0.0,
-                        require_open_span=True,
-                    )
-
-    def extend_active_work_span_start(
-        self,
-        exploration_id: str | None,
-        started_at_elapsed: float,
-        *,
-        allow_settled: bool = False,
-    ) -> None:
-        """Widen an already-open 1D active-work span start backward to `started_at_elapsed`."""
-        if not exploration_id or self.read_only or not math.isfinite(started_at_elapsed):
-            return
-        requested_start = round(max(0.0, float(started_at_elapsed)), 3)
-        with suppress(FileNotFoundError), self.write_transaction(notify=False) as (database, undo):
-            item = self.fetch_item(database, exploration_id)
-            if not allow_settled and item.status in SETTLED_EXPLORATION_STATUSES:
-                return
-            if item.active_work_started_at_seconds is None:
-                updates_init: dict[str, object] = {
-                    "active_work_started_at_seconds": requested_start,
-                }
-                if (backdated := self.backdated_started_at(item, requested_start)) is not None:
-                    updates_init["started_at_seconds"] = backdated
-                self.persist_active_work_updates(
-                    database,
-                    undo,
-                    exploration_id,
-                    item,
-                    updates_init,
-                    sync_progress=False,
-                )
-                return
-            current_open = float(item.active_work_started_at_seconds)
-            if requested_start >= current_open:
-                return
-            with self.cache_lock:
-                previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
-            undo.callback(self.restore_closed_active_work_spans, exploration_id, previous_intervals)
-            overlap_end = latest_closed_overlap_end(
-                previous_intervals,
-                requested_start,
-                upper_bound=current_open,
-            )
-            new_open = min(
-                current_open,
-                max(requested_start, overlap_end) if overlap_end is not None else requested_start,
-            )
-            pre_credit = 0.0
-            if new_open > requested_start:
-                pre_credit, merged_intervals = claim_uncovered_active_work_window(
-                    previous_intervals,
-                    requested_start,
-                    new_open,
-                )
-                with self.cache_lock:
-                    self.closed_active_work_spans[exploration_id] = merged_intervals
-            updates: dict[str, object] = {"active_work_started_at_seconds": new_open}
-            if pre_credit > 0.0:
-                updates["active_work_seconds"] = round(
-                    float(item.active_work_seconds or 0.0) + pre_credit, 3
-                )
-            if (backdated := self.backdated_started_at(item, requested_start)) is not None:
-                updates["started_at_seconds"] = backdated
-            self.persist_active_work_updates(
-                database,
-                undo,
-                exploration_id,
-                item,
-                updates,
-                sync_progress=pre_credit > 0.0,
-                require_open_span=True,
-            )
-
-    def end_active_work_span(
-        self,
-        exploration_id: str | None,
-        *,
-        ended_at_elapsed: float | None = None,
-    ) -> None:
-        """Close one reference on `exploration_id`'s 1D active-work span; credit only on `1 -> 0`."""
-        if not exploration_id or self.read_only:
-            return
-        with self.cache_lock:
-            current_count = self.active_work_span_counts.get(exploration_id, 0)
-            if current_count > 1:
-                self.active_work_span_counts[exploration_id] = current_count - 1
-                return
-        end_ts = (
-            float(ended_at_elapsed)
-            if ended_at_elapsed is not None
-            else self.sample_elapsed_seconds()
-        )
-        with suppress(FileNotFoundError), self.write_transaction(notify=False) as (database, undo):
-            with self.cache_lock:
-                live_count = self.active_work_span_counts.get(exploration_id, 0)
-                if live_count > 1:
-                    self.active_work_span_counts[exploration_id] = live_count - 1
-                    return
-                previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
-                self.active_work_span_counts.pop(exploration_id, None)
-
-            def restore_span_state() -> None:
-                with self.cache_lock:
-                    if live_count > 0:
-                        self.active_work_span_counts[exploration_id] = live_count
-                    self.restore_closed_active_work_spans(exploration_id, previous_intervals)
-
-            undo.callback(restore_span_state)
-            item = self.fetch_item(database, exploration_id)
-            span_start = item.active_work_started_at_seconds
-            if span_start is None:
-                return
-            updates: dict[str, object] = {"active_work_started_at_seconds": None}
-            if end_ts is not None and math.isfinite(end_ts):
-                end_val = round(max(float(span_start), end_ts), 3)
-                claimed, merged_intervals = claim_uncovered_active_work_window(
-                    previous_intervals,
-                    float(span_start),
-                    end_val,
-                )
-                with self.cache_lock:
-                    self.closed_active_work_spans[exploration_id] = merged_intervals
-                updates["active_work_seconds"] = round(
-                    float(item.active_work_seconds or 0.0) + claimed, 3
-                )
-            self.persist_active_work_updates(database, undo, exploration_id, item, updates)
-
-    def claim_active_work_segment(
-        self,
-        exploration_id: str,
-        started_clock: float,
-        ended_clock: float,
-        *,
-        max_seconds: float | None = None,
-        earliest_started_at: float | None = None,
-        notify: bool = False,
-    ) -> float:
-        """Claim uncovered 1D active-work seconds on `exploration_id` within `[started_clock, ended_clock]`."""
-        if (
-            not exploration_id
-            or self.read_only
-            or not math.isfinite(started_clock)
-            or not math.isfinite(ended_clock)
-        ):
-            return 0.0
-        segment_start = max(0.0, float(started_clock))
-        segment_end = float(ended_clock)
-        if segment_end <= segment_start:
-            return 0.0
-        with suppress(FileNotFoundError), self.write_transaction(notify=notify) as (database, undo):
-            item = self.fetch_item(database, exploration_id)
-            if exploration_id != BASELINE_ID and item.status in SETTLED_EXPLORATION_STATUSES:
-                if (
-                    item.completed_at_seconds is None
-                    or float(item.completed_at_seconds) <= segment_start
-                ):
-                    return 0.0
-                segment_end = min(segment_end, float(item.completed_at_seconds))
-                if segment_end <= segment_start:
-                    return 0.0
-            with self.cache_lock:
-                previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
-            effective_intervals = previous_intervals
-            if item.active_work_started_at_seconds is not None:
-                open_start = float(item.active_work_started_at_seconds)
-                if open_start < segment_end:
-                    effective_intervals = merge_closed_active_work_interval(
-                        previous_intervals,
-                        open_start,
-                        segment_end,
-                    )
-            claimed, _ = claim_uncovered_active_work_window(
-                effective_intervals,
-                segment_start,
-                segment_end,
-                max_seconds=max_seconds,
-            )
-            if claimed <= 0.0:
-                return 0.0
-            closed_cap = (
-                min(segment_end, float(item.active_work_started_at_seconds))
-                if item.active_work_started_at_seconds is not None
-                else segment_end
-            )
-            _, new_closed = claim_uncovered_active_work_window(
-                previous_intervals,
-                segment_start,
-                closed_cap,
-                max_seconds=claimed,
-            )
-            with self.cache_lock:
-                self.closed_active_work_spans[exploration_id] = new_closed
-            undo.callback(self.restore_closed_active_work_spans, exploration_id, previous_intervals)
-            updates: dict[str, object] = {
-                "active_work_seconds": round(float(item.active_work_seconds or 0.0) + claimed, 3)
-            }
-            backdate_ref = (
-                float(earliest_started_at)
-                if earliest_started_at is not None and math.isfinite(earliest_started_at)
-                else segment_start
-            )
-            if (backdated := self.backdated_started_at(item, backdate_ref)) is not None:
-                updates["started_at_seconds"] = backdated
-            self.persist_active_work_updates(database, undo, exploration_id, item, updates)
-            return claimed
-        return 0.0
 
     def set_experiment_blocker(
         self,
@@ -2085,65 +1729,6 @@ class ExplorationPool:
                 "UPDATE session_progress SET experiment_blocker = ?, blocked_experiments = ? WHERE id = 1",
                 (normalized_reason, json.dumps(list(normalized_blocked))),
             )
-
-    @staticmethod
-    def backdated_started_at(
-        item: ExplorationItem,
-        candidate_start: float | None,
-    ) -> float | None:
-        """Return a clamped earlier `started_at_seconds` when `item` is eligible for backdating."""
-        if (
-            candidate_start is None
-            or not math.isfinite(candidate_start)
-            or (item.reused_from is not None and item.status in SETTLED_EXPLORATION_STATUSES)
-            or item.started_at_seconds is None
-        ):
-            return None
-        clamped = round(max(0.0, float(candidate_start)), 3)
-        return clamped if clamped < float(item.started_at_seconds) else None
-
-    def persist_active_work_updates(
-        self,
-        database: sqlite3.Connection,
-        undo: ExitStack,
-        exploration_id: str,
-        item: ExplorationItem,
-        updates: Mapping[str, object],
-        *,
-        sync_progress: bool = True,
-        require_open_span: bool = False,
-    ) -> None:
-        """Write active-work timing fields onto `explorations`."""
-        _ = undo, sync_progress
-        updated = item.model_copy(update=dict(updates))
-        where_clause = (
-            "WHERE exploration_id = ? AND active_work_started_at_seconds IS NOT NULL"
-            if require_open_span
-            else "WHERE exploration_id = ?"
-        )
-        database.execute(
-            f"UPDATE explorations SET "
-            f"active_work_seconds = ?, active_work_started_at_seconds = ?, started_at_seconds = ? "
-            f"{where_clause}",
-            (
-                updated.active_work_seconds,
-                updated.active_work_started_at_seconds,
-                updated.started_at_seconds,
-                exploration_id,
-            ),
-        )
-
-    def restore_closed_active_work_spans(
-        self,
-        exploration_id: str,
-        previous_intervals: builtins.list[tuple[float, float]],
-    ) -> None:
-        """Restore `closed_active_work_spans[exploration_id]` when a SQLite transaction rolls back."""
-        with self.cache_lock:
-            if previous_intervals:
-                self.closed_active_work_spans[exploration_id] = previous_intervals
-            else:
-                self.closed_active_work_spans.pop(exploration_id, None)
 
     def progress_field_unchanged(self, field_name: str, expected_value: object) -> bool:
         """Return True when `session_progress` already holds `expected_value` at the current commit token."""
@@ -2441,24 +2026,18 @@ class ExplorationPool:
                     row["name"]
                     for row in database.execute("PRAGMA table_info(explorations)").fetchall()
                 }
-                added_active_work_col = "active_work_seconds" not in existing_cols
                 for col_name, col_def in ADDITIVE_EXPLORATION_COLUMNS.items():
                     if col_name not in existing_cols:
                         database.execute(
                             f"ALTER TABLE explorations ADD COLUMN {col_name} {col_def}"
                         )
-                if added_active_work_col:
-                    now = self.sample_elapsed_seconds()
-                    if now is not None:
-                        database.execute(
-                            "UPDATE explorations "
-                            "SET active_work_seconds = ROUND(MAX(0.0, ? - started_at_seconds), 3) "
-                            "WHERE active_work_seconds IS NULL "
-                            "AND reused_from IS NULL "
-                            "AND started_at_seconds IS NOT NULL "
-                            "AND status NOT IN ('mature', 'reference', 'retired', 'rejected')",
-                            (now,),
-                        )
+                database.execute(
+                    "UPDATE explorations "
+                    "SET active_work_seconds = NULL "
+                    "WHERE active_work_seconds IS NOT NULL "
+                    "AND started_at_seconds IS NOT NULL "
+                    "AND status NOT IN ('mature', 'reference', 'retired', 'rejected')"
+                )
                 validate_exploration_schema(database)
                 database.execute(
                     """CREATE TABLE IF NOT EXISTS session_progress (
@@ -2470,6 +2049,7 @@ class ExplorationPool:
                     )"""
                 )
                 database.execute("INSERT OR IGNORE INTO session_progress (id) VALUES (1)")
+                database.execute(CREATE_INVALIDATED_NODE_BACKUPS_TABLE_SQL)
                 database.execute(
                     """CREATE INDEX IF NOT EXISTS numeric_exploration_ids ON explorations
                     (length(ltrim(exploration_id, '0')), ltrim(exploration_id, '0'))

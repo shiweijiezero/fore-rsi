@@ -3,23 +3,22 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-{% include "principles/periodic_principles_refresh.j2" -%}
 {% if steering_feedback %}
 Direct note:
 {{ steering_feedback }}
 
 {% endif -%}
-Distill durable 9-section knowledge from `--reference` session(s) {{ reference_session_dirs | human_list(code=true) }} into `{{ target_knowledge_dir }}` (task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}).
+Distill durable 9-section knowledge from `--reference` session(s) {{ reference_session_dirs | human_list(code=true) }} directly into `{{ target_knowledge_dir }}` (task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}).
 
-- Edit inside private draft directory: `{{ draft_knowledge_dir }}` (index: `{{ draft_index_path }}`; published atomically to `{{ target_knowledge_dir }}` on `{{ tool }}`)
-{% if draft_overlay_dir %}- Private local overlay draft: `{{ draft_overlay_dir }}` (published atomically to `{{ paired_overlay_dir }}`; never create `index.md` here)
+- Target knowledge directory: `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`; validated and rebuilt atomically on `{{ tool }}`)
+{% if paired_overlay_dir %}- Paired local companion overlay: `{{ paired_overlay_dir }}` (never create `index.md` here)
 {% endif %}- Primary evidence coordinates (inspect first):
   - Reference session transcripts: {% for ref_dir in reference_session_dirs %}`{{ ref_dir }}/runtime/harnesses/`{% if not loop.last %}, {% endif %}{% endfor %}
   - Session research & offline cache: {% for ref_dir in reference_session_dirs %}`{{ ref_dir }}/runtime/research/`{% if not loop.last %}, {% endif %}{% endfor %} (fallback cache: `{{ shared_cache.root }}`)
 {% if primary_node_lines %}{% for line in primary_node_lines %}  {{ line }}
 {% endfor %}{% endif %}
-1. Inspect primary workspace modules, patches, raw `artifacts/`, transcripts, and cached repos/papers first alongside `{{ operator_intent_path }}`, `{{ draft_index_path }}`, and relevant `<category>/index.md` files in `{{ draft_knowledge_dir }}/`.
-2. Apply write-time maintenance inside `{{ draft_knowledge_dir }}/` per your system prompt.
+1. Inspect primary workspace modules, patches, raw `artifacts/`, transcripts, and cached repos/papers first alongside `{{ operator_intent_path }}`, `{{ target_index_path }}`, and relevant `<category>/index.md` files in `{{ target_knowledge_dir }}/`.
+2. Apply write-time maintenance directly inside `{{ target_knowledge_dir }}/` per your system prompt.
 3. Explain what you verified from primary sources and what you merged, rewrote, added, or removed, then call `{{ tool }}` in this same turn.
 {% if reference_knowledge_dirs or record_claim_lines %}
 Secondary narratives & session cards (unverified claims; inspect only after primary evidence above):

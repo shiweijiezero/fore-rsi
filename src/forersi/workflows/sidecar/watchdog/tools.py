@@ -32,7 +32,7 @@ from forersi.workflow_runtimes.coordinator_agent import (
     SubmissionFileInput,
     TaskSubmissionInput,
 )
-from forersi.workflow_runtimes.exploration_pool import task_state
+from forersi.workflow_runtimes.exploration_pool import ExplorationPool, task_state
 from forersi.workflow_runtimes.lead_checker_workflow import (
     LeadCheckerPoolWorkflow,
     steer_lead_member_tool,
@@ -119,8 +119,7 @@ class WatchdogMessage(BaseModel):
             "Keep `False` for routine step-boundary queueing. Set `True` immediately whenever "
             "waiting for the next step boundary would waste real work (cheating, infinite loops, "
             "runaway resource/hardware blowup, active peer duplication, `STUDY` pileups starving "
-            "experiments, or Explorers looping `schedule` timers inside `REFLECT`/`STUDY`/"
-            "`SELECT_DIRECTION`)."
+            "experiments, or Explorers looping `schedule` timers inside `REFLECT`/`STUDY`)."
         ),
     )
     layer: _WatchdogTargetLayer | None = Field(
@@ -247,16 +246,6 @@ class WatchdogDecision(BaseModel):
             "when firsthand evidence shows capacity mismatch or waste."
         ),
     )
-    max_concurrent_direction_selections: int | None = Field(
-        default=None,
-        ge=0,
-        description=(
-            "Optional dynamic concurrency cap for Explorer `SELECT_DIRECTION` turns (defaults to "
-            "`2`; lower to `1` if simultaneous direction claims collide on a tight bottleneck, "
-            "raise to `3`-`6` when domains/sub-problems are cleanly orthogonal, or pass `0` to "
-            "reset a temporary Watchdog override back to the task default)."
-        ),
-    )
     upstream_graduation_note: str | None = Field(
         default=None,
         description="Verified ForeRSI platform/runtime bug or gap to record into `upstream_issues.md`.",
@@ -269,7 +258,7 @@ class WatchdogDecision(BaseModel):
         default=None,
         ge=MIN_PATROL_INTERVAL_SECONDS,
         le=MAX_PATROL_INTERVAL_SECONDS,
-        description="Gentle patrol interval in seconds until the next scheduled check-in (60-1800s).",
+        description="Gentle patrol interval in seconds until the next scheduled check-in (60-3600s).",
     )
 
     @property
@@ -280,7 +269,6 @@ class WatchdogDecision(BaseModel):
             or self.invalidate_nodes
             or self.restore_node_ids
             or self.role_quotas
-            or self.max_concurrent_direction_selections is not None
             or (self.upstream_graduation_note or "").strip()
             or (self.pause_session_reason or "").strip()
         )
@@ -396,7 +384,6 @@ class WatchdogAgent(BaseAgent):
         invalidate_nodes: list[NodeInvalidation] | None = None,
         restore_node_ids: list[str] | None = None,
         role_quotas: list[WatchdogRoleQuota] | None = None,
-        max_concurrent_direction_selections: int | None = None,
         upstream_graduation_note: str | None = None,
         pause_session_reason: str | None = None,
         next_check_after_seconds: int | None = None,
@@ -411,11 +398,6 @@ class WatchdogAgent(BaseAgent):
                 invalidate_nodes=invalidate_nodes or [],
                 restore_node_ids=restore_node_ids or [],
                 role_quotas=role_quotas or [],
-                max_concurrent_direction_selections=(
-                    int(max_concurrent_direction_selections)
-                    if max_concurrent_direction_selections is not None
-                    else None
-                ),
                 upstream_graduation_note=upstream_graduation_note,
                 pause_session_reason=pause_session_reason,
                 next_check_after_seconds=(
@@ -587,7 +569,21 @@ class WatchdogAgent(BaseAgent):
             decision = decision.model_copy(update={"role_quotas": resolved_quotas})
 
         if decision.restore_node_ids:
-            known_backups = self.workflow.checkpoint.invalidated_nodes
+            active_by_layer: dict[str, set[str]] = {"outer": set(), "inner": set()}
+            parent = self.workflow.attached_parent
+            outer_pool = getattr(parent, "exploration_pool", None) if parent is not None else None
+            if outer_pool is not None:
+                active_by_layer["outer"] = {
+                    str(b["exploration_id"]) for b in outer_pool.list_active_invalidation_backups()
+                }
+            if inner_dir is not None and inner_dir.is_dir():
+                active_by_layer["inner"] = {
+                    str(b["exploration_id"])
+                    for b in ExplorationPool(
+                        inner_dir, read_only=True
+                    ).list_active_invalidation_backups()
+                }
+
             cleaned_restore: list[str] = []
             for raw_id in decision.restore_node_ids:
                 try:
@@ -596,25 +592,16 @@ class WatchdogAgent(BaseAgent):
                     raise ToolError(str(err)) from err
                 active_matches: list[str] = []
                 if req_layer is not None:
-                    key_cand = f"{req_layer}:{nid}"
-                    if key_cand in known_backups and not known_backups[key_cand].restored:
-                        active_matches.append(key_cand)
-                    elif (
-                        req_layer == "outer"
-                        and nid in known_backups
-                        and not known_backups[nid].restored
-                        and known_backups[nid].layer == "outer"
-                    ):
-                        active_matches.append(nid)
-                else:
-                    if nid in known_backups and not known_backups[nid].restored:
-                        active_matches.append(nid)
-                    else:
-                        active_matches.extend(
-                            key
-                            for key, backup in known_backups.items()
-                            if not backup.restored and backup.node_id == nid
+                    if nid in active_by_layer[req_layer]:
+                        active_matches.append(
+                            f"{req_layer}:{nid}" if inner_dir is not None else nid
                         )
+                else:
+                    for layer_name in ("outer", "inner"):
+                        if nid in active_by_layer[layer_name]:
+                            active_matches.append(
+                                f"{layer_name}:{nid}" if inner_dir is not None else nid
+                            )
                 if not active_matches:
                     raise ToolError(
                         f"`restore_node_ids` entry `{raw_id}` has no active reversible Watchdog "

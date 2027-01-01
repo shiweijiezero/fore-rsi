@@ -49,11 +49,11 @@ from forersi.workflow_runtimes.knowledge.store import (
     INDEX_FILENAME,
     KNOWLEDGE_DIR_NAME,
     KnowledgeEntry,
-    copy_knowledge_tree,
     is_companion_overlay_only_dir,
     is_multi_package_collection_dir,
     locate_public_knowledge_anchor,
     read_snapshot_package_provenance,
+    rebuild_knowledge_index,
     resolve_sibling_local_overlay_dir,
     validate_companion_overlay_tree,
     validate_knowledge_tree,
@@ -853,7 +853,21 @@ def snapshot_session_knowledge(
         if prior_snap is not None and kb.source_directory.resolve() == dest_dir:
             overlay_relpaths.update(prior_snap.local_overlay_files)
         if kb.source_directory.resolve() != dest_dir:
-            copy_knowledge_tree(kb.source_directory, dest_dir)
+            if dest_dir.exists() or dest_dir.is_symlink():
+                remove_directory_tree(dest_dir)
+            dest_dir.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            shutil.copytree(
+                kb.source_directory.resolve(),
+                dest_dir,
+                symlinks=False,
+                ignore=lambda _d, names: {
+                    n
+                    for n in names
+                    if n in IGNORED_KNOWLEDGE_ASSET_NAMES or n.endswith((".pyc", ".pyo"))
+                },
+            )
+            if not (dest_dir / INDEX_FILENAME).is_file():
+                rebuild_knowledge_index(dest_dir)
             for overlay_dir in kb.overlay_directories:
                 overlay_relpaths.update(
                     _copy_companion_overlay_into_snapshot(overlay_dir, dest_dir)

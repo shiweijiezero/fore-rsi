@@ -31,7 +31,6 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
     provision_workspace_checkout,
 )
 from forersi.workflow_runtimes.workspaces.reclamation import (
-    WorkspaceReplacement,
     reclaim_retired_workspaces,
 )
 
@@ -198,6 +197,7 @@ def test_session_stores_and_git_lineage_lifecycle(
             description="Kernel tiling optimization",
             parent_exploration_ids=[id0],
             status="mature",
+            active_work_seconds=120.0,
             target_metrics=[
                 MetricTarget(
                     condition="c16",
@@ -221,7 +221,10 @@ def test_session_stores_and_git_lineage_lifecycle(
         task_revision_number=2,
     )
     assert pool.ancestor_ids(id3) == {id0, id1, id_ref, id2}
-    assert pool.get(id3).node_duration_seconds(500.0) == 120
+    # Legacy settled rows keep their stored `active_work_seconds`, whereas active rows advance with elapsed time.
+    assert pool.get(id2).node_duration_seconds(500.0) == 120
+    assert pool.get(id3).node_duration_seconds(80.0) == 120
+    assert pool.get(id3).node_duration_seconds(500.0) == 500
 
     assert snapshot_portable_git_lineage(session_dir) is True
     assert (session_dir / "runtime" / "git_lineage" / "lineage.bundle").is_file()
@@ -245,13 +248,3 @@ def test_session_stores_and_git_lineage_lifecycle(
     assert materialize_snapshot_ref_readonly(snap_ref, restored)
     assert (restored / "new_probe.py").read_text(encoding="utf-8") == "PROBE = True\n"
     assert compute_workspace_fingerprint(restored) == fp_before
-
-    ws_active = session_dir / "workspaces" / "3-active"
-    provision_workspace_checkout(ws0, ws_active)
-    write_private_text(ws_active / "local_wip.txt", "keep-on-rollback\n")
-    replacement = WorkspaceReplacement.prepare(pool, id1, ws_active)
-    assert replacement is not None
-    assert (ws_active / "new_probe.py").is_file()
-    replacement.restore()
-    assert (ws_active / "local_wip.txt").read_text(encoding="utf-8") == "keep-on-rollback\n"
-    assert not (ws_active / "new_probe.py").exists()

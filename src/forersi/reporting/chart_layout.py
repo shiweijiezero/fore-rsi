@@ -510,7 +510,6 @@ def build_chart_session_meta(
     usage: SessionUsageSummary | None = None,
     baseline_name: str = "",
     reference_lines: Sequence[tuple[str, float]] = (),
-    include_stage_history: bool = True,
     session_directory: Path | None = None,
     outer_session_directory: Path | None = None,
     dark_theme: bool = False,
@@ -557,9 +556,7 @@ def build_chart_session_meta(
         active_seconds=resolved_active,
         baseline_name=baseline_name,
         reference_lines=tuple((str(lbl), float(val)) for lbl, val in reference_lines),
-        resource_ledger=build_resource_ledger(
-            items, usage, include_stage_history=include_stage_history
-        ),
+        resource_ledger=build_resource_ledger(items, usage),
         activity_timeline=timeline if (timeline is not None and timeline.has_lanes) else None,
     )
 
@@ -942,8 +939,6 @@ def humanize_identifier(raw: str) -> str:
 def build_resource_ledger(
     items: Sequence[ExplorationItem],
     usage: SessionUsageSummary | None,
-    *,
-    include_stage_history: bool = True,
 ) -> tuple[NodeResourceEntry, ...]:
     live_elapsed = (
         usage.active_seconds
@@ -958,7 +953,6 @@ def build_resource_ledger(
         ncost, nturns, ntoks = (
             (float(nu.cost_usd), int(nu.turns), int(nu.total_tokens)) if nu else (0.0, 0, 0)
         )
-        uscale = max(1, item.required_units)
         settled = item.status in ("mature", "reference", "retired", "rejected")
         disqualified = item.status in ("retired", "rejected")
         placed = bool(
@@ -967,67 +961,19 @@ def build_resource_ledger(
             or item.measured_at_seconds is not None
             or settled
         )
-        specs: list[tuple[int | None, bool, float | None, int | None, int | None, int, int]] = []
-        if include_stage_history and item.prior_stage_evaluations:
-            for stg in item.prior_stage_evaluations:
-                stg_dur = stg.effective_duration_seconds()
-                stg_units = (
-                    stg.unit_seconds
-                    if stg.unit_seconds is not None
-                    else (stg_dur * uscale if stg_dur > 0 else 0)
-                )
-                specs.append(
-                    (
-                        stg.stage,
-                        True,
-                        stg.measured_at_seconds,
-                        stg.evaluation_step,
-                        stg_dur if stg_dur > 0 else None,
-                        max(1, stg_dur),
-                        max(0, stg_units),
-                    )
-                )
-            retry_units = sum(
-                (
-                    rt.unit_seconds
-                    if rt.unit_seconds is not None
-                    else (rt.duration_seconds * uscale if rt.duration_seconds > 0 else 0)
-                )
-                for rt in item.prior_retry_evaluations
+        specs: list[tuple[int | None, bool, float | None, int | None, int | None, int, int]] = [
+            (
+                None,
+                placed,
+                item.measured_at_seconds
+                if item.measured_at_seconds is not None
+                else (item.completed_at_seconds if settled else None),
+                item.evaluation_step,
+                item.node_duration_seconds(live_elapsed),
+                1,
+                max(0, item.total_experiment_unit_seconds()),
             )
-            ldur = item.current_experiment_seconds()
-            lu = (
-                item.experiment_unit_seconds
-                if item.experiment_unit_seconds is not None
-                else ldur * uscale
-            ) + retry_units
-            specs.append(
-                (
-                    None,
-                    placed,
-                    item.measured_at_seconds
-                    if item.measured_at_seconds is not None
-                    else item.completed_at_seconds,
-                    item.evaluation_step,
-                    ldur if ldur > 0 else item.node_duration_seconds(live_elapsed),
-                    max(1, ldur),
-                    max(0, lu),
-                )
-            )
-        else:
-            specs.append(
-                (
-                    None,
-                    placed,
-                    item.measured_at_seconds
-                    if item.measured_at_seconds is not None
-                    else (item.completed_at_seconds if settled else None),
-                    item.evaluation_step,
-                    item.node_duration_seconds(live_elapsed),
-                    1,
-                    max(0, item.total_experiment_unit_seconds()),
-                )
-            )
+        ]
         tot_w = sum(s[5] for s in specs)
         rc, rt, rtk = ncost, nturns, ntoks
         for pos, (stg, plc, mat, estep, ndur, wgt, comp_u) in enumerate(specs):

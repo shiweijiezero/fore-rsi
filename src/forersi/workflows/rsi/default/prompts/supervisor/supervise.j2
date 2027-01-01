@@ -8,7 +8,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% endif %}
 Supervision turn for task revision {{ revision }} (`{{ task_file }}`; woke on {{ (wake_reasons | default([])) | human_wake_reasons }}).
 - Active inner session: `{{ active_inner_session | default(none) or "none" }}` (observing candidate: `{{ ("#" ~ observing_candidate_id) if (observing_candidate_id is defined and observing_candidate_id) else "none (v0 active)" }}`).
-{% if live_v0_ledger_headline is defined and live_v0_ledger_headline %}- Live inner workflow vs clean `v0` (`{{ live_inner_workflow_dir }}`): {{ live_v0_ledger_headline }}.
+{% if live_inner_workflow_dir is defined and live_inner_workflow_dir %}- Live inner workflow directory: `{{ live_inner_workflow_dir }}`.
 {% endif %}{% if inner_exploration_map_path is defined and inner_exploration_map_path %}- Inner firsthand paths: exploration map `{{ inner_exploration_map_path }}`, live runtime checkpoint/overrides `{{ inner_checkpoint_path }}`.
 {% endif %}- Combined spend: {{ spend_telemetry | human_budget }}.
 {% if operator_intent_path is defined and operator_intent_path %}- Task charter: `{{ operator_intent_path }}`.
@@ -19,7 +19,6 @@ Supervision turn for task revision {{ revision }} (`{{ task_file }}`; woke on {{
 Feedback:
 {{ feedback }}
 {% endif %}
-{% include "principles/periodic_principles_refresh.j2" -%}
 Workflow versions in pool:
 {% for item in pool_items %}- `#{{ item.exploration_id }}` ({{ item.name }}, status `{{ item.status }}`, parents: {{ item.parent_exploration_ids | human_list(prefix="#", code=true) }}, dir `{{ item.code_workspace_path }}`)
 {% else %}- None registered yet (seed `#0` v0 or cold-start `v1/` first).

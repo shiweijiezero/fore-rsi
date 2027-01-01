@@ -105,7 +105,6 @@ def apply_agy_status_snapshot(
         if runtime.awaiting_background_tasks and prior_state == "idle":
             runtime.active_turn = True
             runtime.awaiting_background_tasks = False
-            runtime.background_wait_deadline = None
         runtime.record_stream_activity(assistant_output=(new_state == "working"))
         if runtime.awaiting_turn_start:
             runtime.acknowledge_turn_start()
@@ -149,7 +148,6 @@ def apply_agy_status_snapshot(
             runtime.awaiting_turn_start = False
             runtime.awaiting_start_deadline = None
             runtime.awaiting_background_tasks = False
-            runtime.background_wait_deadline = None
             runtime.active_turn = False
             runtime.pre_invocation_seen = False
             runtime.error_since = None
@@ -169,9 +167,6 @@ def apply_agy_status_snapshot(
         runtime.awaiting_turn_start = False
         runtime.awaiting_start_deadline = None
         runtime.awaiting_background_tasks = False
-        runtime.background_wait_deadline = None
-        runtime.background_wait_started_wall = 0.0
-        runtime.background_wait_started_mono = 0.0
         runtime.subagents.pending_step_spawns = 0
         runtime.active_turn = False
         runtime.workflow_turn_active = False
@@ -206,7 +201,6 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
             runtime.subagents.pending_step_spawns = 0
             runtime.record_stream_activity(assistant_output=False)
             if runtime.headless_active:
-                runtime.headless_awaiting_background = False
                 injected: list[dict[str, object]] = []
                 if (
                     not runtime.completed_step_cancelled
@@ -227,7 +221,6 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
             runtime.tui_preempt_cancelled = False
             runtime.pre_invocation_seen = True
             runtime.awaiting_background_tasks = False
-            runtime.background_wait_deadline = None
             runtime.idle_since = None
             runtime.error_since = None
             runtime.changed.notify_all()
@@ -239,6 +232,8 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
             tool_call = payload.get("toolCall")
             tool_name = str(tool_call.get("name") or "") if isinstance(tool_call, dict) else ""
             runtime.record_stream_activity(assistant_output=False)
+            if runtime.step_completed:
+                runtime.notify_post_completion_tool_call()
             if runtime.server_name and tool_name.startswith(
                 (
                     f"mcp_{runtime.server_name}_",
@@ -341,7 +336,6 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 # `run_agy_headless_turn_loop` owns `active_turn` and `workflow_turn_active`
                 # until the `agy --print` subprocess exits and unlocks `<conversation_id>.db`.
                 runtime.headless_in_flight_steps.clear()
-                runtime.headless_stop_received = True
                 if (
                     accepted
                     and reason in {"", "NO_TOOL_CALL", "INJECTED_RESPONSE"}
@@ -350,20 +344,12 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                     and runtime.has_ready_steers
                 ):
                     steered_msgs = [text.strip() for text in runtime.drain_unconsumed_steers()]
-                    runtime.headless_awaiting_background = False
                     runtime.changed.notify_all()
                     if runtime.on_model_selection_changed is not None:
                         runtime.on_model_selection_changed()
                     return JSONResponse(
                         {"decision": "continue", "reason": "\n\n".join(steered_msgs)}
                     )
-                runtime.headless_awaiting_background = bool(
-                    accepted
-                    and not fully_idle
-                    and not runtime.step_completed
-                    and not runtime.completed_step_cancelled
-                    and not runtime.headless_steer_preempted
-                )
                 if (
                     not accepted
                     and not runtime.headless_steer_preempted
@@ -392,7 +378,6 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 if not accepted:
                     runtime.failure = error_detail or f"Antigravity turn ended: {reason}."
                     runtime.awaiting_background_tasks = False
-                    runtime.background_wait_deadline = None
                     runtime.workflow_turn_active = False
                     runtime.completed_step_cancelled = False
                 elif (
@@ -403,7 +388,6 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                     or runtime.pending_input_count > 0
                 ):
                     runtime.awaiting_background_tasks = False
-                    runtime.background_wait_deadline = None
                 elif (
                     not fully_idle
                     and not runtime.step_completed
@@ -411,16 +395,9 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 ):
                     # Stage: `agy` backgrounds commands exceeding `WaitMsBeforeAsync` (10s) and
                     # prompts the model to pause its invocation until reactive task wakeup.
-                    now_mono = time.monotonic()
                     runtime.awaiting_background_tasks = True
-                    runtime.background_wait_started_wall = time.time()
-                    runtime.background_wait_started_mono = now_mono
-                    runtime.background_wait_deadline = (
-                        now_mono + runtime.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS
-                    )
                 else:
                     runtime.awaiting_background_tasks = False
-                    runtime.background_wait_deadline = None
                     runtime.workflow_turn_active = False
                     runtime.completed_step_cancelled = False
             runtime.changed.notify_all()

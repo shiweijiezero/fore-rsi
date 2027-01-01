@@ -79,12 +79,6 @@ def resolve_top_level_root_map(items: Sequence[ExplorationItem]) -> dict[str, st
     for eid, item in by_id.items():
         if eid == BASELINE_ID or item.status == "rejected":
             continue
-        if (
-            item.status == "selecting"
-            and not item.direction_committed
-            and not item.parent_exploration_ids
-        ):
-            continue
         cur_id = eid
         visited: set[str] = {cur_id}
         while True:
@@ -177,7 +171,7 @@ def validate_and_select_parent_anchors(
 
     Allows branching from any settled (`mature` or `retired`) parent node (`#0`, any historical
     node, or multi-parent synthesis) while rejecting nonexistent, `rejected`, unsettled active,
-    or `cleanup_pending` nodes. Pass `require_mature_anchor=True` (used by `forersi-maintain`)
+    or `cleanup_pending` nodes. Pass `require_mature_anchor=True` to require a `#0`/`mature`/`reference` anchor.
     to require at least one `'0'` or `mature` parent anchor. When `primary_parent_id` is omitted,
     physical workspace provisioning defaults to the first `mature` parent in `parents` (falling
     back to `parents[0]`).
@@ -488,7 +482,6 @@ def build_comparison_catalog(
 
 WATCHDOG_RESPAWN_STOP_PREFIX = "Watchdog circuit-breaker respawn:"
 SUPERSEDED_STOP_PREFIX = "Superseded by #"
-_SUBSTANTIVE_LOCAL_WORK_SECONDS = 300
 _ADMIN_LOCAL_RETIRE_PREFIXES: tuple[str, ...] = (
     "Retired locally after ",
     "Retired deterministically without cross-family continuation",
@@ -507,14 +500,13 @@ def _is_zero_hardware_local_retirement(item: ExplorationItem) -> bool:
     return (
         item.experiment_result is None
         and not item.measurements
-        and not item.prior_stage_evaluations
         and not item.experiment_commands
         and item.total_experiment_seconds() == 0
     )
 
 
 def _has_local_probe_disproof(item: ExplorationItem) -> bool:
-    """Return `True` when a zero-hardware retired node executed a real local probe or substantive work."""
+    """Return `True` when a zero-hardware retired node recorded real local-probe or artifact evidence."""
     if not _is_zero_hardware_local_retirement(item):
         return False
     if _is_superseded_zero_hw_draft(item):
@@ -522,26 +514,18 @@ def _has_local_probe_disproof(item: ExplorationItem) -> bool:
     stop_reason = (item.branch_stop_reason or "").strip()
     if stop_reason.startswith(_ADMIN_LOCAL_RETIRE_PREFIXES):
         return False
-    if (
+    return bool(
         item.probe_command.strip()
         or item.probe_summary.strip()
         or item.causal_notes.strip()
         or item.knowledge_refs
-    ):
-        return True
-    duration_secs = item.node_duration_seconds()
-    return duration_secs is not None and duration_secs >= _SUBSTANTIVE_LOCAL_WORK_SECONDS
+        or item.profile_paths
+        or any(rec.artifacts for rec in item.experiment_results)
+    )
 
 
 def is_unprobed_draft_retirement(item: ExplorationItem) -> bool:
-    """Return `True` strictly for zero-hardware `retired` nodes lacking local-probe evidence or substantive work.
-
-    Separates throwaway/cancelled empty drafts, queue deduplications (`Superseded by #...`), and
-    administrative harness/family aborts from real local-probe falsifications (`has_experiment=False`
-    backed by `probe_command`, `probe_summary`, `causal_notes`, `knowledge_refs`, or `>= 300s` of
-    active exploration work) so substantive local disproofs count normally toward external-reference
-    lag, `Watchdog` settled batches, and `sidecar-knowledge-live` curation.
-    """
+    """Return `True` strictly for zero-hardware `retired` nodes lacking local-probe or artifact evidence."""
     if item.checker_name is not None:
         return False
     return _is_zero_hardware_local_retirement(item) and not _has_local_probe_disproof(item)
@@ -640,8 +624,6 @@ def summarize_synthesis_cadence(
     for idx, item in enumerate(items):
         eid = (item.exploration_id or "").strip()
         if not eid or eid == BASELINE_ID:
-            continue
-        if not item.direction_committed:
             continue
         parents = _unique_parent_ids(item)
         is_merge = is_multi_parent_synthesis(parents, items_by_id)

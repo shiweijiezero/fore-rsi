@@ -3,19 +3,16 @@
 
 """Discover, validate, and instantiate built-in, plugin, directory, and file workflows.
 
-`cli/validation.py` and `sessions/host.py` resolve `--workflow` values through
-`discover_builtin_workflows()` and `load_workflow_class()` before allocating terminal or session
-resources, then call `create_workflow_runner()` inside the detached workflow host process. Every
-built-in workflow declares its own `workflow_name` on its `BaseWorkflow` subclass in
-`src/forersi/workflows/**/workflow.py` and is discovered via lightweight AST scanning (`<1ms`)
-without hard-coded name tables or heavy runtime imports.
+`cli/validation.py` and `sessions/host.py` resolve `--workflow` values through the static built-in
+manifest (`discover_builtin_workflows()`) and `load_workflow_class()` before allocating terminal or
+session resources, then call `create_workflow_runner()` inside the detached workflow host process.
+Candidate workflow directories are validated inside an ephemeral subprocess so untrusted workflow
+code never pollutes the host process `sys.modules`.
 """
 
 from __future__ import annotations
 
 import ast
-import functools
-import gc
 import importlib.util
 import inspect
 import itertools
@@ -23,10 +20,9 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import types
-import weakref
-from collections.abc import Collection
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -49,6 +45,7 @@ from forersi.utils.paths import (
     resolve_project_path,
     write_private_text,
 )
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.knowledge.store import KNOWLEDGE_DIR_NAME
 
 if TYPE_CHECKING:
@@ -69,6 +66,7 @@ __all__ = [
     "load_workflow_class_from_directory",
     "read_active_workflow_state",
     "scan_workflow_file_name",
+    "validate_candidate_workflow_subprocess",
     "validate_saved_workflow_session",
     "validate_workflow_spec",
     "workflow_requires_agent_runtime",
@@ -82,17 +80,7 @@ MAX_RETAINED_WORKFLOW_ARCHIVES = 5
 SLUG_CLEAN_RE = re.compile(r"[^A-Za-z0-9_]+")
 ARCHIVE_SEQ_PREFIX_RE = re.compile(r"^(\d+)(?:-|$)")
 
-
-@dataclass(frozen=True, slots=True)
-class _DynamicWorkflowPackageRecord:
-    """Weak reference and non-builtin snapshot roots tracked for one dynamically imported workflow."""
-
-    cls_ref: weakref.ReferenceType[type[BaseWorkflow]]
-    snapshot_dirs: tuple[Path, ...]
-
-
 BUILTIN_WORKFLOWS_ROOT = (Path(__file__).resolve().parents[1] / "workflows").resolve()
-LOADED_DYNAMIC_WORKFLOW_PACKAGES: dict[str, _DynamicWorkflowPackageRecord] = {}
 
 SKIPPED_WORKFLOW_COPY_NAMES: frozenset[str] = frozenset(
     {
@@ -112,7 +100,7 @@ SKIPPED_WORKFLOW_COPY_NAMES: frozenset[str] = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class BuiltinWorkflowDeclaration:
-    """Self-declared workflow identity scanned from a built-in `workflows/**/workflow.py` module."""
+    """Static manifest entry for one built-in `src/forersi/workflows/**/workflow.py` package."""
 
     workflow_name: str
     class_name: str
@@ -123,175 +111,219 @@ class BuiltinWorkflowDeclaration:
     requires_agent_runtime: bool = True
 
 
-@dataclass(frozen=True, slots=True)
-class ParsedWorkflowClassNode:
-    """Intermediate AST class record used while resolving cross-file built-in inheritance."""
-
-    class_name: str
-    module_qual: str
-    package_dir: Path
-    base_names: tuple[str, ...]
-    workflow_name: str | None
-    supports_standby: bool | None
-    has_agent_roles: bool | None
-    imported_symbols: tuple[tuple[str, str, str], ...] = ()
+_BUILTIN_WORKFLOW_SPECS: tuple[tuple[str, str, str, str, str | None], ...] = (
+    (
+        "task-default",
+        "TaskDefaultWorkflow",
+        "forersi.workflows.task.default.workflow:TaskDefaultWorkflow",
+        "task/default",
+        "forersi.workflows.task.default.checkpoint:load_checkpoint",
+    ),
+    (
+        "task-inference",
+        "TaskInferenceWorkflow",
+        "forersi.workflows.task.inference.workflow:TaskInferenceWorkflow",
+        "task/inference",
+        "forersi.workflows.task.default.checkpoint:load_checkpoint",
+    ),
+    (
+        "rsi-default",
+        "RsiDefaultWorkflow",
+        "forersi.workflows.rsi.default.workflow:RsiDefaultWorkflow",
+        "rsi/default",
+        None,
+    ),
+    (
+        "sidecar-checker",
+        "SidecarCheckerWorkflow",
+        "forersi.workflows.sidecar.checker.workflow:SidecarCheckerWorkflow",
+        "sidecar/checker",
+        None,
+    ),
+    (
+        "sidecar-watchdog",
+        "SidecarWatchdogWorkflow",
+        "forersi.workflows.sidecar.watchdog.workflow:SidecarWatchdogWorkflow",
+        "sidecar/watchdog",
+        None,
+    ),
+    (
+        "sidecar-knowledge-live",
+        "SidecarKnowledgeLiveWorkflow",
+        "forersi.workflows.sidecar.knowledge.live.workflow:SidecarKnowledgeLiveWorkflow",
+        "sidecar/knowledge/live",
+        None,
+    ),
+    (
+        "sidecar-knowledge-distill",
+        "SidecarKnowledgeDistillWorkflow",
+        "forersi.workflows.sidecar.knowledge.distill.workflow:SidecarKnowledgeDistillWorkflow",
+        "sidecar/knowledge/distill",
+        None,
+    ),
+    (
+        "sidecar-knowledge-survey",
+        "SidecarKnowledgeSurveyWorkflow",
+        "forersi.workflows.sidecar.knowledge.survey.workflow:SidecarKnowledgeSurveyWorkflow",
+        "sidecar/knowledge/survey",
+        None,
+    ),
+)
 
 
 def discover_builtin_workflows(
     root: Path | None = None,
 ) -> dict[str, BuiltinWorkflowDeclaration]:
-    """Discover all built-in workflows by AST-scanning self-declared `workflow_name` attributes.
-
-    Caches the AST scan per resolved `root` (defaulting to `BUILTIN_WORKFLOWS_ROOT`) and returns a
-    fresh `dict` copy so callers never re-scan `workflows/**/workflow.py` or mutate cached entries.
-    """
+    """Return built-in workflow declarations from the static manifest (verified by `verify_all_builtin_workflows`)."""
     resolved_root = root.expanduser().resolve() if root is not None else BUILTIN_WORKFLOWS_ROOT
-    return dict(_scan_builtin_workflows_cached(resolved_root))
-
-
-@functools.cache
-def _scan_builtin_workflows_cached(
-    resolved_root: Path,
-) -> tuple[tuple[str, BuiltinWorkflowDeclaration], ...]:
-    """AST-scan `resolved_root/**/workflow.py` once per process and cache immutable pairs."""
     if not resolved_root.is_dir():
-        return ()
-
-    parsed_by_qual: dict[tuple[str, str], ParsedWorkflowClassNode] = {}
-    parsed_by_name: dict[str, list[ParsedWorkflowClassNode]] = {}
-    ordered_nodes: list[ParsedWorkflowClassNode] = []
-    src_root = resolved_root.parents[1] if len(resolved_root.parents) >= 2 else resolved_root.parent
-
-    for wf_file in sorted(resolved_root.rglob("workflow.py")):
-        if wf_file.is_symlink() or any(
-            part in SKIPPED_WORKFLOW_COPY_NAMES for part in wf_file.relative_to(resolved_root).parts
-        ):
-            continue
-        rel_parts = wf_file.relative_to(src_root).with_suffix("").parts
-        module_qual = ".".join(rel_parts)
-        for node in parse_workflow_file_classes(
-            wf_file,
-            module_qual=module_qual,
-            package_dir=wf_file.parent.resolve(),
-        ):
-            ordered_nodes.append(node)
-            parsed_by_qual[(node.module_qual, node.class_name)] = node
-            parsed_by_name.setdefault(node.class_name, []).append(node)
-
-    def resolve_base_node(
-        cls_node: ParsedWorkflowClassNode,
-        base_name: str,
-    ) -> ParsedWorkflowClassNode | None:
-        if (same_mod := parsed_by_qual.get((cls_node.module_qual, base_name))) is not None:
-            return same_mod
-        for local_name, target_mod, original_name in cls_node.imported_symbols:
-            if local_name == base_name:
-                if (imported := parsed_by_qual.get((target_mod, original_name))) is not None:
-                    return imported
-                if (
-                    imported_wf := parsed_by_qual.get((f"{target_mod}.workflow", original_name))
-                ) is not None:
-                    return imported_wf
-        matches = parsed_by_name.get(base_name, ())
-        return matches[0] if len(matches) == 1 else None
-
-    def resolve_standby_opt(
-        cls_node: ParsedWorkflowClassNode,
-        seen: frozenset[tuple[str, str]] = frozenset(),
-    ) -> bool | None:
-        if cls_node.supports_standby is not None:
-            return cls_node.supports_standby
-        node_key = (cls_node.module_qual, cls_node.class_name)
-        next_seen = seen | {node_key}
-        for base in cls_node.base_names:
-            if base in ("TaskPoolWorkflow", "LeadCheckerPoolWorkflow", "KnowledgeWorkflowBase"):
-                return True
-            if base == "BaseWorkflow":
-                return False
-            parent = resolve_base_node(cls_node, base)
-            if parent is not None and (parent.module_qual, parent.class_name) not in next_seen:
-                resolved = resolve_standby_opt(parent, next_seen)
-                if resolved is not None:
-                    return resolved
-        return None
-
-    def resolve_standby(cls_node: ParsedWorkflowClassNode) -> bool:
-        return bool(resolve_standby_opt(cls_node))
-
-    def resolve_requires_runtime_opt(
-        cls_node: ParsedWorkflowClassNode,
-        seen: frozenset[tuple[str, str]] = frozenset(),
-    ) -> bool | None:
-        if cls_node.has_agent_roles is not None:
-            return cls_node.has_agent_roles
-        node_key = (cls_node.module_qual, cls_node.class_name)
-        next_seen = seen | {node_key}
-        for base in cls_node.base_names:
-            parent = resolve_base_node(cls_node, base)
-            if parent is not None and (parent.module_qual, parent.class_name) not in next_seen:
-                resolved = resolve_requires_runtime_opt(parent, next_seen)
-                if resolved is not None:
-                    return resolved
-        return None
-
-    def resolve_requires_runtime(cls_node: ParsedWorkflowClassNode) -> bool:
-        resolved = resolve_requires_runtime_opt(cls_node)
-        return resolved if resolved is not None else True
-
-    def resolve_checkpoint_module(
-        cls_node: ParsedWorkflowClassNode,
-        seen: frozenset[tuple[str, str]] = frozenset(),
-    ) -> str | None:
-        ckpt_py = cls_node.package_dir / "checkpoint.py"
-        if ckpt_py.is_file() and file_defines_function(ckpt_py, "load_checkpoint"):
-            pkg_qual = cls_node.module_qual.rpartition(".")[0]
-            return f"{pkg_qual}.checkpoint:load_checkpoint"
-        node_key = (cls_node.module_qual, cls_node.class_name)
-        next_seen = seen | {node_key}
-        for base in cls_node.base_names:
-            parent = resolve_base_node(cls_node, base)
-            if parent is not None and (parent.module_qual, parent.class_name) not in next_seen:
-                found = resolve_checkpoint_module(parent, next_seen)
-                if found is not None:
-                    return found
-        return None
-
+        return {}
     discovered: dict[str, BuiltinWorkflowDeclaration] = {}
-    for cls_node in ordered_nodes:
-        if not cls_node.workflow_name:
-            continue
-        wf_name = cls_node.workflow_name
-        target = f"{cls_node.module_qual}:{cls_node.class_name}"
-        prior = discovered.get(wf_name)
-        if prior is not None and prior.target != target:
-            raise RuntimeError(
-                f"Duplicate built-in workflow_name {wf_name!r} declared by {prior.target} and {target}."
+    for wf_name, class_name, target, rel_dir, checkpoint_module in _BUILTIN_WORKFLOW_SPECS:
+        pkg_dir = (resolved_root / rel_dir).resolve()
+        if (pkg_dir / "workflow.py").is_file():
+            discovered[wf_name] = BuiltinWorkflowDeclaration(
+                workflow_name=wf_name,
+                class_name=class_name,
+                target=target,
+                package_dir=pkg_dir,
+                checkpoint_module=checkpoint_module,
             )
-        discovered[wf_name] = BuiltinWorkflowDeclaration(
-            workflow_name=wf_name,
-            class_name=cls_node.class_name,
-            target=target,
-            package_dir=cls_node.package_dir,
-            checkpoint_module=resolve_checkpoint_module(cls_node),
-            supports_standby=resolve_standby(cls_node),
-            requires_agent_runtime=resolve_requires_runtime(cls_node),
-        )
-    return tuple(discovered.items())
+    return discovered
 
 
 def scan_workflow_file_name(workflow_file: Path) -> str | None:
     """Extract the self-declared `workflow_name` string literal from `workflow_file`, if present."""
     if not workflow_file.is_file():
         return None
-    classes = parse_workflow_file_classes(
-        workflow_file,
-        module_qual=workflow_file.stem,
-        package_dir=workflow_file.parent,
+    try:
+        tree = ast.parse(workflow_file.read_text(encoding="utf-8"), filename=str(workflow_file))
+    except (OSError, UnicodeError, SyntaxError):
+        return None
+    declared: str | None = None
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.ClassDef):
+            continue
+        for member in stmt.body:
+            value_node: ast.expr | None = None
+            if (
+                isinstance(member, ast.Assign)
+                and len(member.targets) == 1
+                and isinstance(member.targets[0], ast.Name)
+                and member.targets[0].id == "workflow_name"
+            ) or (
+                isinstance(member, ast.AnnAssign)
+                and isinstance(member.target, ast.Name)
+                and member.target.id == "workflow_name"
+            ):
+                value_node = member.value
+            if (
+                isinstance(value_node, ast.Constant)
+                and isinstance(value_node.value, str)
+                and value_node.value.strip()
+            ):
+                declared = value_node.value.strip()
+    return declared
+
+
+_CANDIDATE_VALIDATION_SCRIPT = """
+import json, sys
+from pathlib import Path
+from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
+from forersi.workflow_runtimes.workflow_check.static_contracts import verify_workflow_templates
+from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
+
+cand_dir = Path(sys.argv[1]).resolve()
+require_task_layer = sys.argv[2] == "1"
+try:
+    loaded_cls = load_workflow_class_from_directory(cand_dir)
+except Exception as error:
+    print(json.dumps({"stage": "import", "error": str(error)}))
+    raise SystemExit(1)
+
+wf_name = str(getattr(loaded_cls, "workflow_name", "") or "").strip()
+if require_task_layer:
+    low = wf_name.lower()
+    if low == "rsi-default" or low.startswith("sidecar-") or issubclass(loaded_cls, RsiDefaultWorkflow):
+        print(json.dumps({"stage": "layer", "error": f"must be a Task-layer workflow, not `{wf_name}`."}))
+        raise SystemExit(1)
+
+prompts_root = cand_dir / "prompts"
+if prompts_root.is_dir():
+    prompt_dirs = tuple(
+        dict.fromkeys(
+            [
+                prompts_root.resolve(),
+                *(Path(p).resolve() for p in getattr(loaded_cls, "prompts_dirs", ())),
+            ]
+        )
     )
-    for cls_node in reversed(classes):
-        if cls_node.workflow_name:
-            return cls_node.workflow_name
-    return None
+    _, violations = verify_workflow_templates(wf_name, prompt_dirs)
+    if violations:
+        print(json.dumps({"stage": "templates", "error": repr(violations)}))
+        raise SystemExit(1)
+"""
+
+
+def validate_candidate_workflow_subprocess(
+    candidate_dir: Path,
+    *,
+    label: str,
+    require_task_layer: bool = True,
+    timeout_seconds: float = 30.0,
+) -> None:
+    """Validate `<candidate_dir>/workflow.py` and `.j2` templates in an isolated Python subprocess.
+
+    Provides OS process isolation so untrusted or candidate workflow code never imports into or
+    pollutes the host process `sys.modules`. Raises `ValueError` with a descriptive message on failure.
+    """
+    resolved = candidate_dir.expanduser().resolve()
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                _CANDIDATE_VALIDATION_SCRIPT,
+                str(resolved),
+                "1" if require_task_layer else "0",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(
+            f"{label} validation timed out after {timeout_seconds:g}s in isolated subprocess."
+        ) from error
+    except OSError as error:
+        raise ValueError(
+            f"{label} failed to start isolated validation subprocess: {error}"
+        ) from error
+
+    if proc.returncode == 0:
+        return
+
+    detail = (proc.stderr or proc.stdout or "").strip()
+    for line in reversed((proc.stdout or "").splitlines()):
+        with suppress(json.JSONDecodeError, TypeError, ValueError):
+            payload = json.loads(line)
+            if isinstance(payload, dict) and "stage" in payload and "error" in payload:
+                stage = str(payload["stage"])
+                err = str(payload["error"])
+                if stage == "import":
+                    raise ValueError(f"{label} failed syntax/import load: {err}")
+                if stage == "layer":
+                    raise ValueError(f"{label} {err}")
+                if stage == "templates":
+                    raise ValueError(f"{label} failed template checks: {err}")
+                raise ValueError(f"{label} failed validation ({stage}): {err}")
+    raise ValueError(
+        f"{label} failed syntax/import load: {detail or f'exit code {proc.returncode}'}"
+    )
 
 
 def create_workflow_runner(
@@ -302,11 +334,7 @@ def create_workflow_runner(
     elastic_slots_configured: bool = False,
     drain_on_budget_configured: bool = False,
 ) -> WorkflowRunner:
-    """Resolve `config.workflow.workflow_name` and build the session's `WorkflowRunner`.
-
-    Called by the detached session host (`sessions/host.py`) to run or resume the selected
-    workflow inside `<output_dir>/<session>/`.
-    """
+    """Resolve `config.workflow.workflow_name` and build the session's `WorkflowRunner`."""
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     canonical = canonicalize_workflow_spec(config.workflow.workflow_name)
@@ -344,11 +372,7 @@ def canonicalize_workflow_spec(workflow_spec: str) -> str:
 
 
 def validate_workflow_spec(workflow_spec: str) -> None:
-    """Verify `workflow_spec` names a built-in, plugin, directory, `.py`, or `module:ClassName` workflow.
-
-    Called by `cli/validation.py` and `sessions/host.py` on the foreground launcher so built-in
-    workflows succeed without importing full workflow and MCP runtime dependencies twice.
-    """
+    """Verify `workflow_spec` names a built-in, plugin, directory, `.py`, or `module:ClassName` workflow."""
     spec = canonicalize_workflow_spec(workflow_spec)
     if spec in discover_builtin_workflows():
         return
@@ -474,12 +498,7 @@ def load_workflow_class_from_file(
     workflow_file: Path,
     class_name: str = "",
 ) -> type[BaseWorkflow]:
-    """Import `workflow_file` under a fresh synthetic package namespace and return its workflow class.
-
-    Mounting `<dir>/workflow.py` inside a synthetic package (`submodule_search_locations=[dir]`)
-    allows relative imports (`from .helpers import ...`) across sibling modules while isolating
-    multiple candidate workflow directories or live hot-reload snapshots in `sys.modules`.
-    """
+    """Import `workflow_file` under a fresh synthetic package namespace and return its workflow class."""
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
     resolved_file = workflow_file.expanduser().resolve()
@@ -487,7 +506,6 @@ def load_workflow_class_from_file(
         raise ValueError(f"Workflow file does not exist: {resolved_file}")
 
     package_dir = resolved_file.parent
-    evict_unreferenced_dynamic_workflow_packages()
     slug = SLUG_CLEAN_RE.sub("_", package_dir.name).strip("_") or "custom"
     seq = next(DYNAMIC_MODULE_SEQ)
     pkg_name = f"{DYNAMIC_WORKFLOW_PACKAGE_PREFIX}{slug}_{seq}"
@@ -580,8 +598,6 @@ def load_workflow_class_from_file(
 
         target_module = getattr(target, "__module__", "")
         if target_module != module.__name__ and not target_module.startswith(f"{pkg_name}."):
-            # Isolate imported external/built-in workflow classes in a fresh subclass owned by
-            # `module.__name__` so `bind_directory_workflow_assets` never mutates a built-in class.
             target = type(
                 target.__name__,
                 (target,),
@@ -605,229 +621,10 @@ def load_workflow_class_from_file(
             from forersi.utils.prompt_renderer import invalidate_prompt_template_snapshots
 
             invalidate_prompt_template_snapshots(dynamic_snapshot_dirs)
-        LOADED_DYNAMIC_WORKFLOW_PACKAGES[pkg_name] = _DynamicWorkflowPackageRecord(
-            cls_ref=weakref.ref(target),
-            snapshot_dirs=dynamic_snapshot_dirs,
-        )
         return target
     except BaseException:
         _remove_package_from_sys_modules(pkg_name)
         raise
-
-
-def dynamic_package_name_for_class(workflow_cls: type[BaseWorkflow]) -> str | None:
-    """Return the synthetic `forersi_workflow_pkg_*` root package owning `workflow_cls`, if any."""
-    module_name = getattr(workflow_cls, "__module__", "")
-    if not isinstance(module_name, str) or not module_name.startswith(
-        DYNAMIC_WORKFLOW_PACKAGE_PREFIX
-    ):
-        return None
-    return module_name.partition(".")[0]
-
-
-def _is_cell_internal_to_package(
-    cell: types.CellType,
-    *,
-    pkg_dicts: set[int],
-    parent_referrers_id: int,
-) -> bool:
-    """Return True when `cell` is referenced only by functions whose globals live inside `pkg_dicts`."""
-    cell_owners = gc.get_referrers(cell)
-    cell_owners_id = id(cell_owners)
-    for owner in cell_owners:
-        if id(owner) == parent_referrers_id or isinstance(owner, types.FrameType):
-            continue
-        if not isinstance(owner, tuple):
-            return False
-        owner_refs = gc.get_referrers(owner)
-        for fn in owner_refs:
-            if id(fn) == cell_owners_id or isinstance(fn, types.FrameType):
-                continue
-            if not (isinstance(fn, types.FunctionType) and id(fn.__globals__) in pkg_dicts):
-                return False
-    return True
-
-
-def is_dynamic_workflow_package_referenced(
-    pkg_name: str,
-    target_cls: type[BaseWorkflow] | None = None,
-    *,
-    ignore_referrers: Collection[object] = (),
-) -> bool:
-    """Return `True` when any live caller, instance, subclass, or submodule user outside `pkg_name` holds it."""
-    if target_cls is not None and target_cls.__subclasses__():
-        return True
-    pkg_modules = [
-        module
-        for name, module in list(sys.modules.items())
-        if name == pkg_name or name.startswith(f"{pkg_name}.")
-    ]
-    if not pkg_modules:
-        return False
-    pkg_dicts = {id(module.__dict__) for module in pkg_modules if hasattr(module, "__dict__")}
-    pkg_ids = {id(module) for module in pkg_modules}
-    internal_classes: list[type] = []
-    internal_class_ids: set[int] = set()
-    internal_class_meta_ids: set[int] = set()
-    for module in pkg_modules:
-        for val in module.__dict__.values():
-            if isinstance(val, type):
-                val_mod = getattr(val, "__module__", "")
-                if val_mod == pkg_name or val_mod.startswith(f"{pkg_name}."):
-                    internal_classes.append(val)
-                    internal_class_ids.add(id(val))
-                    internal_class_meta_ids.add(id(val.__mro__))
-                    # `type.__dict__` yields a fresh `mappingproxy`; capture the real underlying
-                    # class dict via `gc.get_referents(val)` so methods bound to `val` don't
-                    # register as external referrers.
-                    for referent in gc.get_referents(val):
-                        if isinstance(referent, dict):
-                            internal_class_meta_ids.add(id(referent))
-    if any(cls.__subclasses__() for cls in internal_classes):
-        return True
-
-    ignored_ids = (
-        pkg_dicts
-        | pkg_ids
-        | internal_class_ids
-        | internal_class_meta_ids
-        | {id(sys.modules), id(pkg_modules), id(internal_classes), id(ignore_referrers)}
-        | {id(obj) for obj in ignore_referrers}
-    )
-    if target_cls is not None:
-        ignored_ids |= {id(target_cls), id(target_cls.__mro__)}
-        for referent in gc.get_referents(target_cls):
-            if isinstance(referent, dict):
-                ignored_ids.add(id(referent))
-
-    internal_frames = {
-        "is_dynamic_workflow_package_referenced",
-        "evict_unreferenced_dynamic_workflow_packages",
-        "_has_external_referrers",
-    }
-    active_list_ids: set[int] = set()
-    visited_fn_ids: set[int] = set()
-
-    def _has_external_referrers(obj: object, *, owner_cls: type | None = None) -> bool:
-        referrers = gc.get_referrers(obj)
-        referrers_id = id(referrers)
-        active_list_ids.add(referrers_id)
-        try:
-            for ref in referrers:
-                ref_id = id(ref)
-                if ref_id in ignored_ids or ref_id in active_list_ids:
-                    continue
-                if owner_cls is not None:
-                    if getattr(ref, "__objclass__", None) is owner_cls:
-                        continue
-                    if isinstance(ref, tuple) and ref == owner_cls.__mro__:
-                        continue
-                if isinstance(ref, types.FrameType):
-                    if ref.f_code.co_name in internal_frames:
-                        continue
-                    return True
-                if isinstance(ref, types.CellType):
-                    if _is_cell_internal_to_package(
-                        ref,
-                        pkg_dicts=pkg_dicts,
-                        parent_referrers_id=referrers_id,
-                    ):
-                        continue
-                    return True
-                if isinstance(ref, types.FunctionType) and id(ref.__globals__) in pkg_dicts:
-                    if ref_id in visited_fn_ids:
-                        continue
-                    visited_fn_ids.add(ref_id)
-                    if _has_external_referrers(ref):
-                        return True
-                    continue
-                if isinstance(ref, types.MethodType) and id(ref.__func__.__globals__) in pkg_dicts:
-                    return True
-                return True
-            return False
-        finally:
-            active_list_ids.discard(referrers_id)
-
-    if target_cls is not None and _has_external_referrers(target_cls, owner_cls=target_cls):
-        return True
-    for cls in internal_classes:
-        if cls is not target_cls and _has_external_referrers(cls, owner_cls=cls):
-            return True
-    for module in pkg_modules:
-        if _has_external_referrers(module):
-            return True
-        if hasattr(module, "__dict__") and _has_external_referrers(module.__dict__):
-            return True
-
-    # In CPython 3.12+/3.13, fast-local frame slots are not returned by `gc.get_referrers`;
-    # scan live stack frames across threads so an active caller holding a submodule, class,
-    # function, method, or instance prevents premature eviction.
-    watched_ids = (
-        pkg_ids
-        | pkg_dicts
-        | internal_class_ids
-        | ({id(target_cls)} if target_cls is not None else set())
-    )
-    ignored_value_ids = {id(obj) for obj in ignore_referrers}
-    for top_frame in sys._current_frames().values():
-        frame: types.FrameType | None = top_frame
-        while frame is not None:
-            if frame.f_code.co_name not in internal_frames:
-                if id(frame.f_globals) in pkg_dicts:
-                    return True
-                for val in frame.f_locals.values():
-                    val_id = id(val)
-                    if val_id in ignored_value_ids:
-                        continue
-                    if val_id in watched_ids or id(type(val)) in internal_class_ids:
-                        return True
-                    if isinstance(val, types.FunctionType) and id(val.__globals__) in pkg_dicts:
-                        return True
-                    if (
-                        isinstance(val, types.MethodType)
-                        and id(val.__func__.__globals__) in pkg_dicts
-                    ):
-                        return True
-            frame = frame.f_back
-    return False
-
-
-def pop_dynamic_package_modules(pkg_name: str) -> int:
-    """Remove `pkg_name` and all `pkg_name.*` submodules from `sys.modules` and release stale snapshots."""
-    record = LOADED_DYNAMIC_WORKFLOW_PACKAGES.pop(pkg_name, None)
-    removed_count = _remove_package_from_sys_modules(pkg_name)
-    if record is not None and record.snapshot_dirs:
-        active_dirs = tuple(
-            active_dir
-            for remaining in LOADED_DYNAMIC_WORKFLOW_PACKAGES.values()
-            for active_dir in remaining.snapshot_dirs
-        )
-        stale_dirs = tuple(
-            candidate_dir
-            for candidate_dir in record.snapshot_dirs
-            if not candidate_dir.is_relative_to(BUILTIN_WORKFLOWS_ROOT)
-            and not any(
-                candidate_dir == active_dir
-                or candidate_dir.is_relative_to(active_dir)
-                or active_dir.is_relative_to(candidate_dir)
-                for active_dir in active_dirs
-            )
-        )
-        if stale_dirs:
-            from forersi.utils.prompt_renderer import invalidate_prompt_template_snapshots
-
-            invalidate_prompt_template_snapshots(stale_dirs)
-    return removed_count
-
-
-def evict_unreferenced_dynamic_workflow_packages() -> int:
-    """Evict superseded `forersi_workflow_pkg_*` packages from `sys.modules` with zero external references."""
-    evicted = 0
-    for pkg_name, record in list(LOADED_DYNAMIC_WORKFLOW_PACKAGES.items()):
-        target_cls = record.cls_ref()
-        if not is_dynamic_workflow_package_referenced(pkg_name, target_cls):
-            evicted += pop_dynamic_package_modules(pkg_name)
-    return evicted
 
 
 COMPANION_ROLE_WORKFLOW_NAMES: dict[str, str] = {
@@ -901,7 +698,6 @@ def _workflow_transition_target_key(
     *,
     base_dir: Path,
 ) -> str:
-    """Normalize a workflow transition endpoint into a comparable directory or canonical spec key."""
     resolved_dir = resolve_local_workflow_directory(spec, base_dir=base_dir)
     if resolved_dir is not None:
         return str(resolved_dir)
@@ -919,14 +715,7 @@ def archive_prior_session_workflow(
     action: str,
     switched_at_elapsed_seconds: float | None = None,
 ) -> dict[str, object] | None:
-    """Archive `session_dir`'s previously active local workflow directory before switching or reloading.
-
-    Inspects `<session>/runtime/active_workflow.json` and `<session>/runtime/workflow.json` to
-    locate the previously active workflow spec. When that spec differs from `next_workflow_spec`,
-    snapshots any local workflow directory under `<session>/runtime/workflow_archive/<seq>-<slug>/`
-    and appends provenance to `<session>/runtime/workflow_archive/history.jsonl`. Deduplicates
-    consecutive identical transitions so a hot-switch followed by host reload logs only once.
-    """
+    """Archive `session_dir`'s previously active local workflow directory before switching or reloading."""
     if not session_dir.is_dir():
         return None
     next_spec_str = str(next_workflow_spec).strip()
@@ -1211,116 +1000,3 @@ def sanitize_archive_slug(raw_name: str) -> str:
     chars = [ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in raw_name.strip()]
     collapsed = "".join(chars).strip("-")
     return collapsed[:40] or "workflow"
-
-
-def _resolve_import_from_module(
-    current_module_qual: str,
-    node: ast.ImportFrom,
-) -> str:
-    """Resolve an `ast.ImportFrom` statement to its fully qualified module name."""
-    if node.level == 0:
-        return node.module or ""
-    parts = current_module_qual.split(".")
-    parent_parts = parts[: -node.level] if node.level <= len(parts) else []
-    if node.module:
-        return ".".join([*parent_parts, node.module])
-    return ".".join(parent_parts)
-
-
-def parse_workflow_file_classes(
-    workflow_file: Path,
-    *,
-    module_qual: str,
-    package_dir: Path,
-) -> list[ParsedWorkflowClassNode]:
-    """Parse top-level class declarations from `workflow_file` via Python `ast` without importing."""
-    try:
-        tree = ast.parse(workflow_file.read_text(encoding="utf-8"), filename=str(workflow_file))
-    except (OSError, UnicodeError, SyntaxError):
-        return []
-
-    imported_symbols_list: list[tuple[str, str, str]] = []
-    for stmt in tree.body:
-        if isinstance(stmt, ast.ImportFrom):
-            resolved_mod = _resolve_import_from_module(module_qual, stmt)
-            if not resolved_mod:
-                continue
-            for alias in stmt.names:
-                if alias.name == "*":
-                    continue
-                local_name = alias.asname or alias.name
-                imported_symbols_list.append((local_name, resolved_mod, alias.name))
-    imported_symbols = tuple(imported_symbols_list)
-
-    results: list[ParsedWorkflowClassNode] = []
-    for stmt in tree.body:
-        if not isinstance(stmt, ast.ClassDef):
-            continue
-        base_names: list[str] = []
-        for base in stmt.bases:
-            unwrapped = base.value if isinstance(base, ast.Subscript) else base
-            if isinstance(unwrapped, ast.Name):
-                base_names.append(unwrapped.id)
-            elif isinstance(unwrapped, ast.Attribute):
-                base_names.append(unwrapped.attr)
-        if not base_names:
-            continue
-
-        declared_name: str | None = None
-        declared_standby: bool | None = None
-        has_roles: bool | None = None
-        for member in stmt.body:
-            attr_name: str | None = None
-            value_node: ast.expr | None = None
-            if (
-                isinstance(member, ast.Assign)
-                and len(member.targets) == 1
-                and isinstance(member.targets[0], ast.Name)
-            ):
-                attr_name = member.targets[0].id
-                value_node = member.value
-            elif isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
-                attr_name = member.target.id
-                value_node = member.value
-            if attr_name is None or value_node is None:
-                continue
-            if (
-                attr_name == "workflow_name"
-                and isinstance(value_node, ast.Constant)
-                and isinstance(value_node.value, str)
-                and value_node.value.strip()
-            ):
-                declared_name = value_node.value.strip()
-            elif (
-                attr_name == "supports_standby"
-                and isinstance(value_node, ast.Constant)
-                and isinstance(value_node.value, bool)
-            ):
-                declared_standby = value_node.value
-            elif attr_name == "agent_roles" and isinstance(value_node, ast.Dict):
-                has_roles = len(value_node.keys) > 0
-
-        results.append(
-            ParsedWorkflowClassNode(
-                class_name=stmt.name,
-                module_qual=module_qual,
-                package_dir=package_dir,
-                base_names=tuple(base_names),
-                workflow_name=declared_name,
-                supports_standby=declared_standby,
-                has_agent_roles=has_roles,
-                imported_symbols=imported_symbols,
-            )
-        )
-    return results
-
-
-def file_defines_function(python_file: Path, function_name: str) -> bool:
-    """Return True when `python_file` defines a top-level `def <function_name>(...)`."""
-    try:
-        tree = ast.parse(python_file.read_text(encoding="utf-8"), filename=str(python_file))
-    except (OSError, UnicodeError, SyntaxError):
-        return False
-    return any(
-        isinstance(stmt, ast.FunctionDef) and stmt.name == function_name for stmt in tree.body
-    )

@@ -65,7 +65,6 @@ body:
         - task-default
         - task-inference
         - rsi-default
-        - forersi-maintain
         - sidecar-watchdog
         - sidecar-checker
         - sidecar-knowledge

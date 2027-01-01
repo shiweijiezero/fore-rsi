@@ -1,18 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Minimal `SidecarWatchdogCheckpoint`, intervention follow-through, and reversible invalidation log."""
+"""Minimal `SidecarWatchdogCheckpoint` and reversible invalidation log."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from forersi.agent_runtimes.usage.summary import TokenUsage, format_token_count, format_usd
-from forersi.workflow_runtimes.exploration_pool import SETTLED_EXPLORATION_STATUSES
 from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,
@@ -21,23 +20,13 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     collect_richer_session_usage,
     compute_oversight_spend_breakdown,
 )
-from forersi.workflow_runtimes.monitoring.session_snapshot import SessionSnapshot
 
 WATCHDOGS_WORKGROUP_NAME = "watchdogs"
 WATCHDOG_CAUSAL_RESET_FILENAME = ".watchdog-causal-reset"
 DEFAULT_PATROL_INTERVAL_SECONDS = 1800
 MIN_PATROL_INTERVAL_SECONDS = 60
-MAX_PATROL_INTERVAL_SECONDS = 1800
-MAX_BACKOFF_PATROL_INTERVAL_SECONDS = 3600
+MAX_PATROL_INTERVAL_SECONDS = 3600
 _MAX_CHECKIN_HISTORY_SAMPLES = 24
-_SUBMITTED_OR_SETTLED_STATUSES = frozenset(
-    {
-        "queued_for_experiment",
-        "experimenting",
-        "pending_confirmation",
-        *SETTLED_EXPLORATION_STATUSES,
-    }
-)
 
 type WatchdogActionKind = Literal[
     "observe",
@@ -52,54 +41,15 @@ type WatchdogActionKind = Literal[
 __all__ = [
     "CHECKPOINT_FILENAME",
     "DEFAULT_PATROL_INTERVAL_SECONDS",
-    "MAX_BACKOFF_PATROL_INTERVAL_SECONDS",
     "MAX_PATROL_INTERVAL_SECONDS",
     "MIN_PATROL_INTERVAL_SECONDS",
     "WATCHDOGS_WORKGROUP_NAME",
     "WATCHDOG_CAUSAL_RESET_FILENAME",
-    "InvalidatedNodeBackup",
     "SidecarWatchdogCheckpoint",
     "WatchdogActionKind",
-    "WatchdogInterventionRecord",
-    "compute_adaptive_patrol_interval_seconds",
     "format_watchdog_self_telemetry",
     "normalize_watchdog_member_key",
-    "reconcile_pending_interventions",
-    "snapshot_activity_counts",
 ]
-
-
-def compute_adaptive_patrol_interval_seconds(
-    base_interval_seconds: int,
-    *,
-    consecutive_clean_patrols: int,
-) -> int:
-    """Apply smooth bounded backoff to `base_interval_seconds` across consecutive clean patrols."""
-    base = max(MIN_PATROL_INTERVAL_SECONDS, int(base_interval_seconds))
-    streak = max(0, int(consecutive_clean_patrols))
-    if streak == 0:
-        return base
-    multiplier = min(3.0, 1.0 + 0.5 * streak)
-    ceiling = max(
-        float(base),
-        min(
-            float(MAX_BACKOFF_PATROL_INTERVAL_SECONDS),
-            max(base * 3.0, float(MAX_PATROL_INTERVAL_SECONDS)),
-        ),
-    )
-    return max(
-        MIN_PATROL_INTERVAL_SECONDS,
-        min(round(ceiling), round(base * multiplier)),
-    )
-
-
-def snapshot_activity_counts(snapshot: SessionSnapshot | None) -> tuple[int, int]:
-    """Return monotonic `(settled_count, submitted_or_settled_count)` from `snapshot`."""
-    if snapshot is None:
-        return 0, 0
-    settled = snapshot.settled_items
-    submitted = sum(1 for node in snapshot.nodes if node.status in _SUBMITTED_OR_SETTLED_STATUSES)
-    return settled, submitted
 
 
 def normalize_watchdog_member_key(raw_key: str) -> str:
@@ -110,46 +60,6 @@ def normalize_watchdog_member_key(raw_key: str) -> str:
     return cleaned.strip("'\"` \t\r\n")
 
 
-class WatchdogInterventionRecord(BaseModel):
-    """Lightweight baseline for one prior Watchdog action awaiting cross-turn follow-through."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    review_number: int
-    kind: str
-    target: str
-    summary: str
-    layer: Literal["inner", "outer"] = "outer"
-    baseline_step: str = ""
-    baseline_tool_calls: int = 0
-    baseline_turn_started_at: float | None = None
-
-
-class InvalidatedNodeBackup(BaseModel):
-    """Reversible pre-invalidation snapshot of one exploration node backed by firsthand evidence."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    node_id: str
-    layer: Literal["inner", "outer"] = "outer"
-    review_number: int
-    timestamp_utc: str
-    evidence: str
-    inspected_paths: list[str] = Field(default_factory=list)
-    prior_status: str
-    prior_measurements: list[dict[str, Any]] = Field(default_factory=list)
-    prior_experiment_results: list[dict[str, Any]] = Field(default_factory=list)
-    prior_experiment_result: str | None = None
-    prior_analysis_summary: str | None = None
-    prior_causal_notes: str = ""
-    prior_experiment_summary: str | None = None
-    prior_reusable_contributions: list[str] = Field(default_factory=list)
-    prior_prior_stage_evaluations: list[dict[str, Any]] = Field(default_factory=list)
-    prior_checker_conclusion: str | None = None
-    prior_verified_workspace_fingerprint: str | None = None
-    prior_branch_stop_reason: str | None = None
-    prior_completed_at_seconds: float | None = None
-    restored: bool = False
 
 
 class WatchdogCheckinSample(BaseModel):
@@ -189,19 +99,12 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
 
     review_number: int = 0
     opening_reality_check_done: bool = False
-    next_check_after_seconds: int = DEFAULT_PATROL_INTERVAL_SECONDS
+    next_check_after_seconds: int | None = None
     next_check_at_epoch: float | None = None
     fault_backoff_until_epoch: float | None = None
-    consecutive_clean_patrols: int = 0
-    last_activity_settled_count: int | None = None
-    last_activity_submitted_count: int | None = None
-    last_inner_activity_settled_count: int | None = None
-    last_inner_activity_submitted_count: int | None = None
     last_summary: str = ""
     last_action_kind: WatchdogActionKind = "observe"
     observed_node_ids: list[str] = Field(default_factory=list)
-    pending_interventions: list[WatchdogInterventionRecord] = Field(default_factory=list)
-    invalidated_nodes: dict[str, InvalidatedNodeBackup] = Field(default_factory=dict)
     reflection_count: int = 0
     last_reflection_review_number: int = 0
     checkin_history: list[WatchdogCheckinSample] = Field(default_factory=list)
@@ -248,100 +151,10 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
             self.checkin_history = self.checkin_history[-_MAX_CHECKIN_HISTORY_SAMPLES:]
 
     def reset_for_causal_replacement(self) -> None:
-        """Clear prior observation and pending-intervention state on causal replacement."""
-        self.pending_interventions.clear()
+        """Clear prior observation state on causal replacement."""
         self.pending_wake_reasons.clear()
         self.fault_backoff_until_epoch = None
-        self.consecutive_clean_patrols = 0
         self.last_action_kind = "observe"
-        self.last_activity_settled_count = None
-        self.last_activity_submitted_count = None
-        self.last_inner_activity_settled_count = None
-        self.last_inner_activity_submitted_count = None
-
-
-def reconcile_pending_interventions(
-    records: Sequence[WatchdogInterventionRecord],
-    *,
-    snapshot: SessionSnapshot,
-    inner_snapshot: SessionSnapshot | None = None,
-) -> tuple[list[str], list[WatchdogInterventionRecord]]:
-    """Check whether prior Watchdog actions landed on disk against outer and managed inner snapshots."""
-    if not records:
-        return [], []
-    outer_members = {m.member: m for m in snapshot.members}
-    inner_members = {m.member: m for m in inner_snapshot.members} if inner_snapshot else {}
-    outer_nodes = {n.exploration_id: n for n in snapshot.nodes}
-    inner_nodes = {n.exploration_id: n for n in inner_snapshot.nodes} if inner_snapshot else {}
-    followups: list[str] = []
-    still_open: list[WatchdogInterventionRecord] = []
-
-    for rec in records:
-        if rec.kind in ("message", "urgent_message", "restart"):
-            member = (
-                inner_members.get(rec.target)
-                if rec.layer == "inner"
-                else (outer_members.get(rec.target) or inner_members.get(rec.target))
-            )
-            if member is None:
-                followups.append(
-                    f"Check-in #{rec.review_number} ({rec.kind} -> {rec.target}: {rec.summary}): "
-                    "seat is no longer active."
-                )
-                continue
-            same_turn = (
-                member.state == "running"
-                and member.step == rec.baseline_step
-                and member.turn_started_at_seconds == rec.baseline_turn_started_at
-            )
-            still_dormant = (
-                rec.kind in ("message", "urgent_message")
-                and member.state in ("sleeping", "waiting", "idle")
-                and member.tool_calls == rec.baseline_tool_calls
-                and member.turn_started_at_seconds == rec.baseline_turn_started_at
-            )
-            if same_turn:
-                followups.append(
-                    f"Check-in #{rec.review_number} ({rec.kind} -> {rec.target}: {rec.summary}): "
-                    f"still inside prior {member.step or 'active'} turn; awaiting delivery/step boundary."
-                )
-                still_open.append(rec)
-                continue
-            if still_dormant:
-                followups.append(
-                    f"Check-in #{rec.review_number} ({rec.kind} -> {rec.target}: {rec.summary}): "
-                    f"seat is still {member.state} (unconsumed); keeping follow-up open."
-                )
-                still_open.append(rec)
-                continue
-            tx_note = f", transcript `{member.transcript_path}`" if member.transcript_path else ""
-            followups.append(
-                f"Check-in #{rec.review_number} ({rec.kind} -> {rec.target}: {rec.summary}): "
-                f"seat is now {member.state} on {member.step or 'idle'}{tx_note}."
-            )
-        elif rec.kind == "invalidate":
-            raw_target = rec.target
-            nid = raw_target.split(":", 1)[-1].lstrip("#")
-            node_map = inner_nodes if rec.layer == "inner" else outer_nodes
-            node = node_map.get(nid)
-            status = node.status if node is not None else "missing"
-            layer_tag = f"{rec.layer} " if inner_snapshot is not None else ""
-            if node is not None and status not in ("retired", "rejected"):
-                followups.append(
-                    f"Check-in #{rec.review_number} invalidation of {layer_tag}#{nid} "
-                    f"({rec.summary}): still pending on disk (current status={status})."
-                )
-                still_open.append(rec)
-            else:
-                followups.append(
-                    f"Check-in #{rec.review_number} invalidation of {layer_tag}#{nid} "
-                    f"({rec.summary}): current status={status}."
-                )
-        else:
-            followups.append(
-                f"Check-in #{rec.review_number} ({rec.kind} -> {rec.target}): {rec.summary}."
-            )
-    return followups, still_open
 
 
 def format_watchdog_self_telemetry(
@@ -398,14 +211,9 @@ def format_watchdog_self_telemetry(
         gaps.append(now_ts - window[-1].wall_epoch)
     avg_gap = f"{round(sum(gaps) / len(gaps))}s" if gaps else "first check-in"
 
-    clean_streak_clause = (
-        f", {checkpoint.consecutive_clean_patrols} clean patrol(s) in a row"
-        if checkpoint.consecutive_clean_patrols > 0
-        else ""
-    )
     return (
         f"Watchdog self-audit (check-in #{review_number}): spend {format_usd(watchdog_usage.cost_usd)} "
         f"({format_token_count(watchdog_usage.total_tokens)} tokens, {wd_share}% of session "
         f"{format_usd(total_usage.cost_usd)}); recent {len(window)} check-in(s): avg gap {avg_gap}, "
-        f"{interventions} intervention(s), {reports} published report(s){clean_streak_clause}."
+        f"{interventions} intervention(s), {reports} published report(s)."
     )

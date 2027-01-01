@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import importlib
 import inspect
 import json
@@ -166,7 +168,6 @@ def verify_state_graph(
     registered_tools: set[str],
     *,
     prompt_env: Environment | None = None,
-    check_orphan_submits: bool = True,
 ) -> list[str]:
     """Verify `StateGraph` reachability, reset-origin liveness, template existence, and exit tools."""
     tag = f"[{graph.name}]"
@@ -207,21 +208,26 @@ def verify_state_graph(
             f"{tag} Livelock trap: {sorted(map(str, trapped))} cannot reach {sorted(map(str, origins))}."
         )
 
-    all_exit_tools = {tool for spec in graph.specs.values() for tool in spec.exit_tools}
     for state, spec in graph.specs.items():
         if missing_tools := set(spec.exit_tools) - registered_tools:
             issues.append(
                 f"{tag} State `{state}` has unregistered exit_tools {sorted(missing_tools)}."
             )
-    if check_orphan_submits and (
-        orphan_submits := {
-            tool
-            for tool in registered_tools
-            if tool.startswith(("submit_", "complete_")) and tool not in all_exit_tools
-        }
-    ):
-        issues.append(f"{tag} Orphan submit MCP tool(s) unbound: {sorted(orphan_submits)}")
     return issues
+
+
+def _list_fastmcp_tools(mcp_server: Any) -> list[Any]:
+    """Invoke public `mcp_server.list_tools()` cleanly whether or not an asyncio loop is active."""
+
+    def _run_list() -> list[Any]:
+        return list(asyncio.run(mcp_server.list_tools()))
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return _run_list()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(_run_list).result()
 
 
 def extract_and_lint_mcp_schemas(
@@ -229,7 +235,7 @@ def extract_and_lint_mcp_schemas(
     role_name: str,
     agent: BaseAgent,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """Compile live FastMCP tools for `agent` and validate JSON schema invariants."""
+    """Compile live FastMCP tools for `agent` and validate JSON schema invariants via public `list_tools()`."""
     tag = f"[{workflow_name}::{role_name}]"
     runtime_tools = list(agent.agent_runtime.tools)
     issues: list[str] = []
@@ -243,24 +249,25 @@ def extract_and_lint_mcp_schemas(
         return {}, issues
     try:
         mcp_server = create_tool_mcp(runtime_tools)
+        listed_tools = _list_fastmcp_tools(mcp_server)
     except Exception as error:
         return {}, [*issues, f"{tag} FastMCP compile failed: {error}"]
 
     schemas: dict[str, dict[str, Any]] = {}
-    tool_manager = getattr(mcp_server, "_tool_manager", None)
-    for tool in tool_manager.list_tools() if tool_manager is not None else ():
+    for tool in listed_tools:
         if not (tool.description or "").strip():
             issues.append(f"{tag} Tool `{tool.name}` lacks description.")
+        input_schema = tool.input_schema
         try:
-            json.dumps(tool.parameters)
+            json.dumps(input_schema)
         except TypeError as error:
             issues.append(f"{tag} Tool `{tool.name}` non-JSON schema: {error}")
             continue
-        properties = tool.parameters.get("properties")
+        properties = input_schema.get("properties")
         if not isinstance(properties, Mapping):
             issues.append(f"{tag} Tool `{tool.name}` lacks `properties`.")
             properties = {}
-        required_keys = tuple(tool.parameters.get("required", ()))
+        required_keys = tuple(input_schema.get("required", ()))
         if missing_required := set(required_keys) - set(properties):
             issues.append(f"{tag} Tool `{tool.name}` missing required {sorted(missing_required)}.")
         schemas[tool.name] = {"required": required_keys, "properties": dict(properties)}
@@ -465,35 +472,30 @@ def _verify_loaded_workflow(
         hygiene = check_workflow_hygiene(package_dir, knowledge_source="builtin")
         violations.extend(f"[{workflow_name}::hygiene] {item}" for item in hygiene.violations)
 
-    workflow_obj: BaseWorkflow | None = None
-    for reference_names in ((), ("synthetic-ref",)):
-        if reference_names:
-            synthetic_runtime = outputs_dir / "synthetic-ref" / "runtime"
-            synthetic_runtime.mkdir(parents=True, exist_ok=True)
-            (synthetic_runtime / "workflow.json").write_text(
-                '{"session_name":"synthetic-ref","workflow_name":"task-default","state":"stopped"}\n',
-                encoding="utf-8",
-            )
-        try:
-            workflow_config = WorkflowConfig(
-                workflow_name=workflow_name,
-                task=effective_task,
-                references=reference_names,
-                skills=tuple(skills),
-                knowledge=tuple(knowledge),
-            )
-            workflow_obj = WorkflowRunner(
-                workflow_cls,
-                workflow_config,
-                f"check-{workflow_name}",
-                outputs_dir,
-                cache_dir=cache_dir,
-            ).workflow
-            break
-        except ValueError as error:
-            if reference_names or "--reference" not in str(error):
-                raise
-    assert workflow_obj is not None
+    reference_names: tuple[str, ...] = ()
+    if getattr(workflow_cls, "requires_reference", False):
+        synthetic_runtime = outputs_dir / "synthetic-ref" / "runtime"
+        synthetic_runtime.mkdir(parents=True, exist_ok=True)
+        (synthetic_runtime / "workflow.json").write_text(
+            '{"session_name":"synthetic-ref","workflow_name":"task-default","state":"stopped"}\n',
+            encoding="utf-8",
+        )
+        reference_names = ("synthetic-ref",)
+
+    workflow_config = WorkflowConfig(
+        workflow_name=workflow_name,
+        task=effective_task,
+        references=reference_names,
+        skills=tuple(skills),
+        knowledge=tuple(knowledge),
+    )
+    workflow_obj = WorkflowRunner(
+        workflow_cls,
+        workflow_config,
+        f"check-{workflow_name}",
+        outputs_dir,
+        cache_dir=cache_dir,
+    ).workflow
 
     role_schemas: dict[str, dict[str, dict[str, Any]]] = {}
     probe_agent_config = AgentConfig()
@@ -579,7 +581,6 @@ def _verify_loaded_workflow(
                 graph,
                 non_coord_tools,
                 prompt_env=prompt_env,
-                check_orphan_submits=False,
             )
             violations.extend(graph_issues)
             if graph_exits and not any("unregistered exit_tools" in msg for msg in graph_issues):

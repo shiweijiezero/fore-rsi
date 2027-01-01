@@ -38,10 +38,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationPool,
-    format_item_execution_efficiency,
     format_minute_duration,
     format_seconds,
-    summarize_execution_efficiency,
 )
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import build_comparison_catalog
 from forersi.workflow_runtimes.exploration_pool.task import TaskBudgets
@@ -149,7 +147,7 @@ def _write_task_report_with_status(
         usage = collect_session_usage(directory, items=items)
 
     baseline_index, groups = build_report_comparison_groups(
-        items, include_stage_history=True, current_elapsed_seconds=usage.active_seconds
+        items, current_elapsed_seconds=usage.active_seconds
     )
     is_zh = contains_cjk(goal)
     paused = bool(outcome)
@@ -333,14 +331,12 @@ def format_report_metric_value(value: object) -> str:
 def build_report_comparison_groups(
     items: Sequence[ExplorationItem],
     *,
-    include_stage_history: bool = True,
     current_elapsed_seconds: float | None = None,
 ) -> tuple[int | None, dict[ComparisonKey, list[Observation]]]:
     """Group measurements, keep comparable series, and drop duplicate `#0`-only reference rows."""
     item_list = list(items)
     baseline_index, raw_groups = group_measurements(
         item_list,
-        include_stage_history=include_stage_history,
         current_elapsed_seconds=current_elapsed_seconds,
     )
     return baseline_index, _filter_report_groups(comparable_groups(item_list, raw_groups))
@@ -409,7 +405,7 @@ def summarize_session_yield(
         1
         for it in item_list
         for rec in it.experiment_results
-        if rec.early_stopped or any(not ok for ok in rec.checks.values())
+        if rec.kind == "early_stopped" or any(not ok for ok in rec.checks.values())
     )
 
     best_gain: float | None = None
@@ -506,7 +502,6 @@ def _render_comparisons(
             items=items,
             usage=usage,
             baseline_name=baseline_name,
-            include_stage_history=True,
             session_directory=session_directory,
         )
         if staging is not None
@@ -873,12 +868,8 @@ def _build_efficiency_context(
     combined_usage: SessionUsageSummary | None,
     effective_elapsed_seconds: float | None = None,
 ) -> dict[str, object] | None:
-    exec_eff = summarize_execution_efficiency(items) if items else None
-    if (
-        usage.is_empty
-        and (combined_usage is None or combined_usage.is_empty)
-        and (exec_eff is None or exec_eff.total_runs == 0)
-    ):
+    _ = items
+    if usage.is_empty and (combined_usage is None or combined_usage.is_empty):
         return None
     b = budgets or TaskBudgets()
     bullets: list[str] = []
@@ -913,12 +904,6 @@ def _build_efficiency_context(
             )
         else:
             bullets.append(f"实验评测耗时：{wall}" if is_zh else f"Experiment compute: {wall}")
-    if exec_eff and exec_eff.total_runs > 0:
-        bullets.append(
-            f"评测复用与耗时：{exec_eff.format_summary(is_zh=True)}"
-            if is_zh
-            else f"Evaluation reuse and timing: {exec_eff.format_summary(is_zh=False)}"
-        )
 
     tot = usage.total
     if tot.total_tokens > 0:
@@ -1079,20 +1064,14 @@ def _fmt_node_duration(item: ExplorationItem, dur: int | None, is_zh: bool) -> s
 
 
 def _experiment_outcome(item: ExplorationItem, is_zh: bool, paused: bool) -> str:
-    eff = format_item_execution_efficiency(item, is_zh=is_zh)
-    suf = f" [{eff}]" if eff else ""
     if item.experiment_summary:
-        return f"{item.experiment_summary}{suf}"
+        return item.experiment_summary
     if item.measurements:
-        return ("见下方测量表" if is_zh else "See measurements") + suf
+        return "见下方测量表" if is_zh else "See measurements"
     if item.experiment_results:
         parts: list[str] = []
         for rec in item.experiment_results[-3:]:
-            tag = (
-                f"{rec.label}|{'提前停止' if is_zh else 'early_stopped'}"
-                if rec.early_stopped
-                else rec.label
-            )
+            tag = rec.label if rec.kind == "canonical" else f"{rec.label}|{rec.kind}"
             detail_bits: list[str] = []
             if rec.checks:
                 passed = sum(1 for ok in rec.checks.values() if ok)
@@ -1123,13 +1102,17 @@ def _experiment_outcome(item: ExplorationItem, is_zh: bool, paused: bool) -> str
             elif not detail_bits:
                 detail_bits.append(
                     ("提前停止" if is_zh else "early stopped")
-                    if rec.early_stopped
-                    else ("已完成" if is_zh else "completed")
+                    if rec.kind == "early_stopped"
+                    else (
+                        ("诊断切片" if is_zh else "diagnostic")
+                        if rec.kind == "diagnostic"
+                        else ("已完成" if is_zh else "completed")
+                    )
                 )
             parts.append(f"[{tag}] {'; '.join(detail_bits)}")
-        return ("; ".join(parts)) + suf
+        return "; ".join(parts)
     if item.experiment_result:
-        return ("见探索记录" if is_zh else "See exploration record") + suf
+        return "见探索记录" if is_zh else "See exploration record"
     prev = ""
     if item.exploration_id != BASELINE_ID and item.target_metrics:
         ep = [
@@ -1162,10 +1145,6 @@ def _experiment_outcome(item: ExplorationItem, is_zh: bool, paused: bool) -> str
             if paused
             else ("排队中" if is_zh else "Queued")
         ) + prev
-    if any(s.measurements for s in item.prior_stage_evaluations):
-        return "见下方测量表" if is_zh else "See measurements"
-    if item.prior_stage_evaluations:
-        return "见探索记录" if is_zh else "See exploration record"
     if item.status in {"rejected", "retired", "reference", "mature"}:
         return "未测量" if is_zh else "Not measured"
     return ("待测量" if is_zh else "Pending measurement") + prev

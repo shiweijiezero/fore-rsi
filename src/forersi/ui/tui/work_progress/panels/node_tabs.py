@@ -417,23 +417,17 @@ def render_provisional_proposal_view(
 
 def _provisional_stage_desc(step: str, is_zh: bool) -> str:
     c = step.strip().lower()
-    if c == "select_direction":
-        return (
-            "该席位正在对比当前成熟前沿分支与主瓶颈，确定下一轮探索假设、父节点起点与预期目标。"
-            if is_zh
-            else "Comparing mature frontier branches and open bottlenecks to choose the next hypothesis, parent anchor, and target metrics."
-        )
     if c == "reflect":
         return (
-            "该席位正在对照上一轮真实结果与审查结论做反思复盘，梳理预期偏离原因并更新后续判断；完成后将转入调研学习或选方向。"
+            "该席位正在对照上一轮真实结果与审查结论做反思复盘，梳理预期偏离原因并更新后续判断；完成后将转入调研学习或开新节点。"
             if is_zh
-            else "Reflecting on recent outcomes and Checker conclusions to reconcile missed expectations and update assumptions before moving to study or direction selection."
+            else "Reflecting on recent outcomes and Checker conclusions to reconcile missed expectations and update assumptions before moving to study or opening the next node."
         )
     if c in STUDY_STEPS:
         return (
-            "该席位正在通读目标代码库、剖析产物与外部一手文献源码，梳理关键瓶颈与验证边界；完成后将立项并登记正式 #ID 节点。"
+            "该席位正在通读目标代码库、剖析产物与外部一手文献源码，对比前沿分支与主瓶颈；完成后将直接调用 open_node 登记 #ID 并进入编码。"
             if is_zh
-            else "Studying the target codebase, profiles, and primary external sources to map bottlenecks before registering a formal #ID node."
+            else "Studying the target codebase, profiles, frontier branches, and primary external sources to map bottlenecks before opening a formal #ID node."
         )
     if c in BASELINE_STEPS:
         return (
@@ -938,13 +932,8 @@ def _render_measurements(details: ProgressDetails, item: ExplorationItem) -> lis
         refs = [*pids, BASELINE_ID]
 
     by_cond: dict[str, list[ExperimentMetricResult]] = defaultdict(list)
-    ctrls: list[tuple[str, str, list]] = []
     for r in item.measurements:
         by_cond[r.condition].append(r)
-        if r.parents:
-            ctrls.append(
-                (r.condition, f"{r.metric} ({compact_metric_unit(r.unit) or r.unit})", r.parents)
-            )
 
     aw, multi = details.available_content_width(), len(by_cond) > 1
     mh, me = details.collapsible_section_heading(
@@ -1006,8 +995,6 @@ def _render_measurements(details: ProgressDetails, item: ExplorationItem) -> lis
         )
         groups.append((hd, rows))
     blocks: list[RenderableType] = [*header_blocks, *_aligned_comparison_tables(hdrs, groups, aw)]
-    if ctrls:
-        blocks.extend((Text(""), *_collapsible_controls(details, ctrls)))
     return blocks
 
 
@@ -1088,16 +1075,13 @@ def _ref_comp_cell(
             item,
             key,
             by_id,
-            same_run_controls=res.parents,
             allow_reference=True,
             candidate_is_reference=(res.status == "reference"),
         )
         if pid != BASELINE_ID
         else None
     )
-    if (ctrl := next((c for c in res.parents if c.exploration_id == pid), None)) is not None:
-        ref_v, ref_st = ctrl.value, ("reference" if res.status == "reference" else "valid")
-    elif pid == BASELINE_ID:
+    if pid == BASELINE_ID:
         if (b := baselines.get(key)) is not None:
             ref_v, ref_st = (
                 b.value,
@@ -1178,30 +1162,6 @@ def _collapsible_commands(details: ProgressDetails, commands: list[str]) -> list
             ct.append("$ " if li == 0 else "  ", style=(f"bold {COLOR_BLUE}" if li == 0 else ""))
             ct.append(ln + ("\n" if li + 1 < len(ls) else ""))
     return [hd, DisclosureBody(MaxWidthBlock(ct, max_width=TABLE_MAX_WIDTH))]
-
-
-def _collapsible_controls(
-    details: ProgressDetails, entries: list[tuple[str, str, list]]
-) -> list[RenderableType]:
-    cnt = sum(len(p) for _, _, p in entries)
-    hd, exp = details.collapsible_section_heading(
-        details.app.tr("Parent controls"),
-        section_key="node:controls",
-        subtitle=str(cnt),
-        default_expanded=False,
-    )
-    if not exp:
-        return [hd]
-    b = Text()
-    for i, (cond, mlbl, parents) in enumerate(entries):
-        if i:
-            b.append("\n")
-        b.append(f"{cond}  {mlbl}\n", style="bold")
-        for p in parents:
-            b.append(f"  #{p.exploration_id}  ", style=f"bold {COLOR_BLUE}")
-            b.append(f"{p.value}")
-            b.append(f"  {p.evidence}\n", style="dim")
-    return [hd, DisclosureBody(MaxWidthBlock(b, max_width=PROSE_MAX_WIDTH))]
 
 
 def _role_owner(role_lbl: str, agent: str | None, model: str, acct: str = "") -> str:

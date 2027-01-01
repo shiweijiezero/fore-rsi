@@ -147,10 +147,9 @@ COLOR_LAVENDER = "#7c3aed"
 COLOR_SLATE = "#64748b"
 
 ACTIVE_STATUSES: frozenset[DisplayStatus] = frozenset(
-    {"selecting", "pending_confirmation", "approved", "exploring", "experimenting"}
+    {"pending_confirmation", "approved", "exploring", "experimenting"}
 )
 STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
-    "selecting": ("Selecting", COLOR_BLUE),
     "pending_confirmation": ("Queued for review", COLOR_SKY),
     "approved": ("Approved", COLOR_GREEN),
     "rejected": ("Rejected", "default"),
@@ -213,7 +212,6 @@ SUPERVISE_STEPS: frozenset[str] = frozenset(
     {"supervise", "supervise_workflow", "scope_and_design", "diagnose_inner", "evolve_or_observe"}
 )
 _PROVISIONAL_STEPS: dict[str, tuple[str, str, str]] = {
-    "select_direction": ("Selecting direction", "Selecting", "选方向"),
     "reflect": ("Reflecting", "Reflecting", "反思复盘"),
     "study": ("Studying sources", "Studying", "调研学习"),
     "study_primary": ("Studying sources", "Studying", "调研学习"),
@@ -288,16 +286,6 @@ def measurement_parent_gains(
     allowed = ("valid", "reference") if allow_reference else ("valid",)
     gains, seen_roots = [], set()
     for dpid in dict.fromkeys(item.parent_exploration_ids):
-        if (
-            ctrl := next((c for c in measurement.parents if c.exploration_id == dpid), None)
-        ) is not None:
-            if (
-                d := _rep.relative_improvement_percent(
-                    measurement, ctrl.value, allow_reference=allow_reference
-                )
-            ) is not None:
-                gains.append(d)
-            continue
         q, vis = [dpid], set()
         while q:
             pid = q.pop(0)
@@ -494,7 +482,7 @@ def provisional_step_label(step: str, language: UiLanguage, *, mini: bool = Fals
     if sp := _PROVISIONAL_STEPS.get(c):
         return (sp[2] if language == "zh" else sp[1]) if mini else translate(sp[0], language)
     words = [w for w in c.replace("-", "_").split("_") if w]
-    return " ".join(words).capitalize() if words else translate("Selecting direction", language)
+    return " ".join(words).capitalize() if words else translate("Studying sources", language)
 
 
 def compact_node_owner_badge(
@@ -1531,7 +1519,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Auditing codebase & eval rules…": "摸底代码架构与评测基准…",
     "Studying framework…": "熟悉代码库与评估规范…",
     "Preparing #0 baseline…": "准备 #0 基线…",
-    "Selecting direction…": "拟定新探索方向…",
     "Reflecting…": "反思复盘中…",
     "Implementing {item}…": "代码实现 {item}…",
     "Implementing…": "代码实现中…",
@@ -1721,8 +1708,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Workflow log": "运行日志",
     "Recent workflow.log error excerpt": "workflow.log 尾部异常摘录",
     "New node": "新节点",
-    "Selecting": "选方向中",
-    "Selecting direction": "选方向中",
     "Reflecting": "反思复盘中",
     "Studying sources": "调研学习中",
     "Preparing baseline": "准备基线中",

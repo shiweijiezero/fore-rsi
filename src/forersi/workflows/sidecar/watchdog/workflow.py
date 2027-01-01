@@ -20,11 +20,6 @@ from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_path
 from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
-from forersi.workflow_runtimes.exploration_pool.task_state import (
-    DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
-    read_latest_task_revision_with_number,
-    resolve_exploration_cadence_policy,
-)
 from forersi.workflow_runtimes.handoffs.register import build_operator_intent_pointer_lines
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     OPERATOR_INTENT_FILENAME,
@@ -244,36 +239,6 @@ class SidecarWatchdogWorkflow(
                 sections.insert(0, ("Monitored Target Session Directives", tuple(target_lines)))
         return tuple(sections)
 
-    def effective_watchdog_reflection_interval(
-        self,
-        target_dir: Path | None = None,
-        *,
-        inner_dir: Path | None = None,
-    ) -> int:
-        """Resolve periodic strategic reflection cadence (`0` disables periodic reflection)."""
-        resolved_target = (
-            target_dir or self.resolve_target_session_dir() or self.session_directory
-        ).resolve()
-        latest_num, latest_payload = read_latest_task_revision_with_number(resolved_target)
-        if latest_num > 0:
-            return resolve_exploration_cadence_policy(
-                resolved_target,
-                revision_payload=latest_payload,
-                revision_number=latest_num,
-            ).watchdog_reflection_interval
-        if inner_dir is not None:
-            inner_num, inner_payload = read_latest_task_revision_with_number(inner_dir)
-            if inner_num > 0:
-                return resolve_exploration_cadence_policy(
-                    inner_dir,
-                    revision_payload=inner_payload,
-                    revision_number=inner_num,
-                ).watchdog_reflection_interval
-        own_rev = self.task.current_task
-        if own_rev is not None:
-            return max(0, int(own_rev.task_submission.constraints.watchdog_reflection_interval))
-        return DEFAULT_WATCHDOG_REFLECTION_INTERVAL
-
     def extra_prompt_context(self) -> dict[str, Any]:
         """Expose target-session paths and inherited parent overlay variables."""
         parent = self.attached_parent
@@ -304,10 +269,6 @@ class SidecarWatchdogWorkflow(
             ).resolve(),
             "upstream_graduation_path": resolve_session_brief_path(
                 target_root, UPSTREAM_GRADUATION_FILENAME
-            ),
-            "watchdog_reflection_interval": self.effective_watchdog_reflection_interval(
-                target_root,
-                inner_dir=inner_dir,
             ),
         }
 

@@ -25,10 +25,7 @@ from statistics import median
 from time import monotonic
 from typing import TYPE_CHECKING, NamedTuple
 
-from forersi.agent_runtimes.usage.saved_transcript import (
-    count_member_tool_breakdown,
-    count_member_tool_calls,
-)
+from forersi.agent_runtimes.usage.saved_transcript import count_member_tool_calls
 from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     collect_session_usage,
@@ -88,7 +85,6 @@ __all__ = [
     "collect_session_telemetry_metrics",
     "collect_target_accessible_directories",
     "compute_touched_file_line_deltas",
-    "count_member_tool_breakdown",
     "count_member_tool_calls",
     "extract_dead_end_triples",
     "filter_non_report_primary_paths",
@@ -383,7 +379,8 @@ def capture_session_snapshot(session_directory: Path) -> SessionSnapshot:
             for exp_rec in it.experiment_results:
                 rec_status = (
                     "reference"
-                    if exp_rec.early_stopped or any(v is False for v in exp_rec.checks.values())
+                    if exp_rec.kind != "canonical"
+                    or any(v is False for v in exp_rec.checks.values())
                     else "valid"
                 )
                 for mk, mv in exp_rec.metrics.items():
@@ -622,13 +619,7 @@ def _top_level_root_id(
 
 def _format_lineage_summary(nodes: Sequence[NodeSnapshot]) -> str:
     """Render a compact single-line root-lineage concentration summary for non-baseline nodes."""
-    non_baseline = [
-        n
-        for n in nodes
-        if n.exploration_id != BASELINE_ID
-        and n.status != "rejected"
-        and not (n.status == "selecting" and not n.parent_ids)
-    ]
+    non_baseline = [n for n in nodes if n.exploration_id != BASELINE_ID and n.status != "rejected"]
     if not non_baseline:
         return ""
     parent_map = {n.exploration_id: n.parent_ids for n in nodes if n.status != "rejected"}

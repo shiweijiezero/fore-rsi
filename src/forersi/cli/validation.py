@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Validate CLI subcommand and option combinations before session execution."""
+"""Validate semantic CLI constraints and emit exit-code-2 usage errors."""
+
+from __future__ import annotations
 
 import math
 import sys
@@ -12,16 +14,7 @@ from typing import NoReturn
 from forersi.config import Config
 from forersi.utils.paths import safe_expanduser
 
-NEW_SESSION_ONLY_OPTIONS = frozenset(
-    {
-        "--task",
-        "--harness",
-        "--reference",
-        "--attach-inner",
-    }
-)
-
-RESUME_OVERRIDE_OPTIONS = frozenset(
+RESUME_OVERRIDE_OPTIONS: frozenset[str] = frozenset(
     {
         "--workflow",
         "--skill",
@@ -43,107 +36,69 @@ RESUME_OVERRIDE_OPTIONS = frozenset(
     }
 )
 
-CHECK_REJECTED_OPTIONS = frozenset(
+_SSH_REJECTED_OPTIONS: frozenset[str] = RESUME_OVERRIDE_OPTIONS | frozenset(
     {
-        "--session",
-        "--ssh",
+        "--task",
+        "--harness",
+        "--reference",
         "--attach-inner",
-        "--account-profile",
-        "--account-pool",
-        "--account-concurrency-cap",
-        "--max-attempts",
-        "--elastic-slots",
-        "--no-elastic-slots",
-        "--drain-on-budget",
-        "--no-drain-on-budget",
-        "--pause-after-cost",
     }
 )
 
-RUN_ONLY_OPTIONS = NEW_SESSION_ONLY_OPTIONS | RESUME_OVERRIDE_OPTIONS
-
 __all__ = [
     "RESUME_OVERRIDE_OPTIONS",
-    "supplied_option_names",
+    "CliUsageError",
+    "usage_error",
     "validate_config",
 ]
 
 
-def _usage_error(message: str) -> NoReturn:
+class CliUsageError(ValueError):
+    """CLI syntax or cross-option usage error that must exit with status 2."""
+
+
+def usage_error(message: str) -> NoReturn:
     """Print a CLI usage error to stderr and exit with status 2."""
     print(f"forersi: {message}", file=sys.stderr)
     raise SystemExit(2)
 
 
-def validate_config(config: Config, arguments: Sequence[str]) -> None:
-    """Validate cross-option constraints on `config`, exiting with status 2 on usage errors.
+def validate_config(config: Config) -> None:
+    """Validate semantic and cross-option invariants on a parsed `Config`.
 
-    Called by `forersi.cli.parser.parse_args`. Preserves `session_action = None` when the
-    positional command is omitted so `main` can reopen an existing session when re-running its
-    matching launch command while rejecting conflicting `--workflow` / `--task` / `--harness` flags.
+    Called by `forersi.cli.parser.parse_args`. Subcommand-level flag legality is enforced
+    by `argparse` subparsers; this function validates numeric bounds, `--ssh` restrictions,
+    session/reference/task/attach-inner targets, and skill/knowledge/account specs.
+    Raises `CliUsageError` on any violation.
     """
-    supplied_options = supplied_option_names(arguments)
-    run_options = supplied_options & RUN_ONLY_OPTIONS
-    new_only_options = supplied_options & NEW_SESSION_ONLY_OPTIONS
+    explicit = config.explicit_fields
 
-    # Stage 1: check subcommand vs flag compatibility and session name syntax.
-    if "--static-only" in supplied_options and config.session_action != "check":
-        _usage_error("--static-only is only valid with 'forersi check'.")
-    if (
-        "--allow-risk" in supplied_options or config.allow_risk
-    ) and config.session_action != "check":
-        _usage_error("--allow-risk is only valid with 'forersi check'.")
+    # Stage 1: numeric bounds and subcommand/SSH cross-option invariants.
     if config.timeout is not None and (not math.isfinite(config.timeout) or config.timeout <= 0):
-        _usage_error("--timeout must be a positive number of seconds.")
+        raise CliUsageError("--timeout must be a positive number of seconds.")
     if config.budget is not None and (not math.isfinite(config.budget) or config.budget <= 0):
-        _usage_error("--budget must be a positive USD amount.")
-    if (
-        "--pause-after-cost" in supplied_options or config.pause_after_cost is not None
-    ) and config.session_action not in (None, "run", "resume"):
-        _usage_error("--pause-after-cost is only valid with 'forersi run' or 'forersi resume'.")
+        raise CliUsageError("--budget must be a positive USD amount.")
     if config.pause_after_cost is not None and (
         not math.isfinite(config.pause_after_cost) or config.pause_after_cost <= 0
     ):
-        _usage_error("--pause-after-cost must be a positive USD amount.")
-    if config.session_action == "check":
-        rejected_check = sorted(
-            (supplied_options & CHECK_REJECTED_OPTIONS)
-            | ({"--session"} if config.session is not None else set())
-            | ({"--ssh"} if config.ssh is not None else set())
-        )
-        if rejected_check:
-            _usage_error(f"check does not accept {', '.join(rejected_check)}.")
-    if config.session_action == "resume" and new_only_options:
-        _usage_error(f"resume does not accept {', '.join(sorted(new_only_options))}.")
-    if config.session_action not in (None, "run", "resume", "check") and (
-        run_options or "--detach" in supplied_options
-    ):
-        rejected = sorted(run_options | ({"--detach"} & supplied_options))
-        _usage_error(f"{config.session_action} does not accept {', '.join(rejected)}.")
-
-    if config.session_action == "list" and config.session is not None:
-        _usage_error("list does not accept --session.")
+        raise CliUsageError("--pause-after-cost must be a positive USD amount.")
 
     if config.session_action in {"stop", "delete"} and config.session is None:
         target_hint = "NAME" if config.ssh is not None else "NAME | DIR"
-        _usage_error(f"{config.session_action} requires --session {target_hint}.")
+        raise CliUsageError(f"{config.session_action} requires --session {target_hint}.")
 
     if config.ssh is not None:
         cleaned_ssh = config.ssh.strip()
         if not cleaned_ssh or cleaned_ssh.startswith("-"):
-            _usage_error("--ssh requires a valid host target.")
+            raise CliUsageError("--ssh requires a valid host target.")
         config.ssh = cleaned_ssh
-        if config.session_action in {"run", "delete"}:
-            _usage_error(f"{config.session_action} does not accept --ssh.")
-        if run_options:
-            _usage_error(f"--ssh does not accept {', '.join(sorted(run_options))}.")
+        if disallowed_ssh := sorted(explicit & _SSH_REJECTED_OPTIONS):
+            raise CliUsageError(f"--ssh does not accept {', '.join(disallowed_ssh)}.")
         if config.detach and config.session_action != "resume":
-            _usage_error("--ssh only accepts --detach with 'resume'.")
+            raise CliUsageError("--ssh only accepts --detach with 'resume'.")
         if config.session is not None:
             # Lazy import to keep `--help`/`--version` CLI startup lightweight.
-            from forersi.sessions.location import (
-                is_valid_terminal_session_name,
-            )
+            from forersi.sessions.location import is_valid_terminal_session_name
 
             trimmed_remote_session = config.session.strip().rstrip("/\\")
             if (
@@ -151,23 +106,22 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                 or Path(trimmed_remote_session).name != trimmed_remote_session
                 or not is_valid_terminal_session_name(trimmed_remote_session)
             ):
-                _usage_error(
+                raise CliUsageError(
                     "--session with --ssh must be a valid single remote session name "
                     "(1-64 ASCII letters, numbers, '.', '_', or '-')."
                 )
             config.session = trimmed_remote_session
 
     if config.ssh is None and config.session is not None:
-        # Lazy import to keep `--help`/`--version` CLI startup lightweight.
         from forersi.sessions.location import is_valid_terminal_session_name
 
         cleaned_session = config.session.strip()
         if not cleaned_session:
-            _usage_error("--session cannot be empty.")
+            raise CliUsageError("--session cannot be empty.")
         expanded_session = safe_expanduser(cleaned_session)
         leaf_session_name = expanded_session.resolve().name
         if not leaf_session_name:
-            _usage_error(f"Invalid --session path: {config.session!r}.")
+            raise CliUsageError(f"Invalid --session path: {config.session!r}.")
         is_explicit_session_path = (
             "/" in cleaned_session
             or "\\" in cleaned_session
@@ -175,7 +129,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             or expanded_session.is_absolute()
         )
         if not is_explicit_session_path and not is_valid_terminal_session_name(cleaned_session):
-            _usage_error(
+            raise CliUsageError(
                 f"Session name {cleaned_session!r} may only contain ASCII letters, "
                 "numbers, '.', '_', and '-' (1-64 characters, excluding 'help')."
             )
@@ -184,21 +138,21 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             and config.session_action in (None, "run", "resume")
             and not is_valid_terminal_session_name(leaf_session_name)
         ):
-            _usage_error(
+            raise CliUsageError(
                 f"Directory name {leaf_session_name!r} is not a valid ForeRSI session name "
                 "(use 1-64 ASCII letters, numbers, '.', '_', or '-', excluding 'help'; "
                 f"rename {expanded_session} first)."
             )
         config.session = cleaned_session
 
+    # Stage 2: validate references, task, workflow spec, attach-inner, skills, knowledge, and accounts.
     if config.workflow.references:
-        # Lazy imports to keep CLI startup fast when `--reference` is not supplied.
         from forersi.sessions.manager import read_session_bindings
         from forersi.sessions.portability import inspect_cli_session_target
         from forersi.utils.paths import resolve_project_path
 
         bindings = read_session_bindings()
-        explicit_output_dir = "--output-dir" in supplied_options
+        explicit_output_dir = "--output-dir" in explicit
         resolved_output_dir = resolve_project_path(config.output_dir)
         target_inspected = None
         if config.session_action != "check":
@@ -211,11 +165,11 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                     allow_new_directory=config.session_action in (None, "run"),
                 )
             except (OSError, ValueError) as error:
-                _usage_error(str(error))
+                raise CliUsageError(str(error)) from error
         for reference_name in config.workflow.references:
             cleaned_reference = reference_name.strip()
             if not cleaned_reference or not safe_expanduser(cleaned_reference).resolve().name:
-                _usage_error(f"Invalid --reference session target {reference_name!r}.")
+                raise CliUsageError(f"Invalid --reference session target {reference_name!r}.")
             try:
                 inspected_reference = inspect_cli_session_target(
                     cleaned_reference,
@@ -227,16 +181,16 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                     allow_bound_fallback=True,
                 )
             except (OSError, ValueError) as error:
-                _usage_error(str(error))
+                raise CliUsageError(str(error)) from error
             if (
                 target_inspected is not None
                 and inspected_reference.session_directory == target_inspected.session_directory
             ):
-                _usage_error(f"--reference cannot point to the current session {reference_name!r}.")
+                raise CliUsageError(
+                    f"--reference cannot point to the current session {reference_name!r}."
+                )
 
-    # Stage 2: verify task file existence and pluggable workflow / harness names early.
     if config.workflow.task is not None:
-        # Lazy import to keep `--help`/`--version` CLI startup lightweight.
         from forersi.workflow_runtimes.exploration_pool.starter_tasks import (
             available_builtin_task_names,
             resolve_task_path,
@@ -248,11 +202,10 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             builtin_hint = (
                 f" (built-in starter tasks: {', '.join(builtin_names)})" if builtin_names else ""
             )
-            _usage_error(f"Task file not found: {config.workflow.task}{builtin_hint}")
+            raise CliUsageError(f"Task file not found: {config.workflow.task}{builtin_hint}")
         config.workflow.task = resolved_task
 
-    if "--workflow" in supplied_options:
-        # Lazy import to avoid scanning workflow plugins during fast CLI parsing.
+    if "--workflow" in explicit:
         from forersi.workflow_runtimes.loader import (
             canonicalize_workflow_spec,
             validate_workflow_spec,
@@ -264,11 +217,11 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             )
             validate_workflow_spec(config.workflow.workflow_name)
         except ValueError as error:
-            _usage_error(str(error))
+            raise CliUsageError(str(error)) from error
 
-    if "--attach-inner" in supplied_options or config.workflow.attach_inner is not None:
+    if "--attach-inner" in explicit or config.workflow.attach_inner is not None:
         if not (config.workflow.attach_inner or "").strip():
-            _usage_error("--attach-inner cannot be empty.")
+            raise CliUsageError("--attach-inner cannot be empty.")
         from contextlib import suppress
 
         from forersi.sessions.manager import read_session_bindings
@@ -288,15 +241,15 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         try:
             outer_cls = load_workflow_class(config.workflow.workflow_name)
         except ValueError as error:
-            _usage_error(str(error))
+            raise CliUsageError(str(error)) from error
         if not issubclass(outer_cls, RsiDefaultWorkflow):
-            _usage_error(
+            raise CliUsageError(
                 f"--attach-inner requires 'rsi-default' (or a subclass), "
                 f"not {config.workflow.workflow_name!r}."
             )
 
         bindings = read_session_bindings()
-        explicit_output_dir = "--output-dir" in supplied_options
+        explicit_output_dir = "--output-dir" in explicit
         resolved_output_dir = resolve_project_path(config.output_dir)
         try:
             target_inspected = inspect_cli_session_target(
@@ -316,15 +269,15 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                 allow_bound_fallback=True,
             )
         except (OSError, ValueError) as error:
-            _usage_error(str(error))
+            raise CliUsageError(str(error)) from error
         inner_dir = inspected_inner.session_directory.resolve()
         if inner_dir == target_inspected.session_directory.resolve():
-            _usage_error(
+            raise CliUsageError(
                 f"--attach-inner cannot point to the current session "
                 f"{config.workflow.attach_inner!r}."
             )
         if not inspected_inner.saved_record_exists:
-            _usage_error(
+            raise CliUsageError(
                 f"--attach-inner target {config.workflow.attach_inner!r} has no "
                 "saved session record (runtime/workflow.json)."
             )
@@ -342,7 +295,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             except (OSError, ValueError):
                 continue
             if ref_inspected.session_directory.resolve() == inner_dir:
-                _usage_error(
+                raise CliUsageError(
                     f"--attach-inner target {config.workflow.attach_inner!r} cannot "
                     "also be passed as a read-only --reference."
                 )
@@ -366,14 +319,14 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                     disallowed_cls_name = str(getattr(saved_cls, "workflow_name", "") or "").strip()
         if disallowed_inner:
             bad_wf = disallowed_cls_name or inner_wf_name or inner_spec or "rsi-default"
-            _usage_error(
+            raise CliUsageError(
                 f"--attach-inner target {inner_dir.name!r} uses workflow "
                 f"{bad_wf!r}; attach a Task-layer session instead."
             )
         try:
             ensure_inner_session_attachable(inner_dir, target_inspected.session_directory.resolve())
         except ValueError as error:
-            _usage_error(str(error))
+            raise CliUsageError(str(error)) from error
         config.workflow.attach_inner = str(inner_dir)
         if config.workflow.task is None and config.detach:
             inherited_task = inner_dir / "runtime" / "task" / "source_task.md"
@@ -381,7 +334,6 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                 config.workflow.task = inherited_task.resolve()
 
     if config.workflow.skills:
-        # Lazy import to keep `--help`/`--version` CLI startup lightweight when `--skill` is omitted.
         from forersi.workflow_runtimes.knowledge.skills import resolve_skill_specs
 
         try:
@@ -391,10 +343,9 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             )
             config.workflow.skills = tuple(str(skill.source_directory) for skill in resolved_skills)
         except (OSError, ValueError) as error:
-            _usage_error(str(error))
+            raise CliUsageError(str(error)) from error
 
     if config.workflow.knowledge:
-        # Lazy import to keep `--help`/`--version` CLI startup lightweight when `--knowledge` is omitted.
         from forersi.workflow_runtimes.knowledge.resolver import resolve_knowledge_specs
 
         try:
@@ -407,16 +358,15 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                 for kb in resolved_kbs
             )
         except (OSError, ValueError) as error:
-            _usage_error(str(error))
+            raise CliUsageError(str(error)) from error
 
     if config.workflow.harness is not None:
-        # Lazy import to keep CLI validation lightweight when `--harness` is omitted.
         from forersi.agent_runtimes import canonical_harness_name
 
         try:
             canonical_harness_name(config.workflow.harness)
         except ValueError as error:
-            _usage_error(str(error))
+            raise CliUsageError(str(error)) from error
 
     if config.workflow.entry_effort is not None and (
         config.session_action in (None, "run", "check") or config.workflow.harness is not None
@@ -428,7 +378,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         supported = HARNESS_SUPPORTED_EFFORTS[resolved_harness]
         if config.workflow.entry_effort not in supported:
             supported_list = ", ".join(sorted(supported))
-            _usage_error(
+            raise CliUsageError(
                 f"Harness {resolved_harness!r} does not support --effort "
                 f"{config.workflow.entry_effort!r} (supported: {supported_list})."
             )
@@ -437,7 +387,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         type(config.workflow.account_concurrency_cap) is not int
         or config.workflow.account_concurrency_cap < 1
     ):
-        _usage_error("--account-concurrency-cap must be at least 1.")
+        raise CliUsageError("--account-concurrency-cap must be at least 1.")
 
     if config.workflow.account_pools:
         from forersi.agent_runtimes.account_profiles import (
@@ -463,7 +413,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                         default_harness=config.workflow.harness_or_default,
                     )
         except ValueError as error:
-            _usage_error(str(error))
+            raise CliUsageError(str(error)) from error
 
     if config.workflow.account_profiles:
         from forersi.agent_runtimes.account_profiles import (
@@ -489,7 +439,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                         default_harness=config.workflow.harness_or_default,
                     )
         except ValueError as error:
-            _usage_error(str(error))
+            raise CliUsageError(str(error)) from error
 
 
 def _extract_prefixed_spec_groups(specs: Sequence[str]) -> tuple[str, ...]:
@@ -509,14 +459,3 @@ def _extract_prefixed_spec_groups(specs: Sequence[str]) -> tuple[str, ...]:
                     if ":" in stripped:
                         prefixed.append(stripped)
     return tuple(prefixed)
-
-
-def supplied_option_names(arguments: Sequence[str]) -> set[str]:
-    """Return normalized `--flag` names supplied in `arguments` before `--`."""
-    names: set[str] = set()
-    for argument in arguments:
-        if argument == "--":
-            break
-        if argument.startswith("-"):
-            names.add(argument.partition("=")[0].replace("_", "-"))
-    return names

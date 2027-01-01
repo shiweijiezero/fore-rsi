@@ -1084,7 +1084,6 @@ async def publish_attached_sidecar_submission(
     async with sub_wf.agent_scheduler.role_quota_update(
         effective,
         auto_compact_tokens=new_submission.agent_team.effective_auto_compact_tokens,
-        elastic_slots=new_submission.agent_team.elastic_slots,
     ):
         sub_wf.task.publish_task(new_submission)
 

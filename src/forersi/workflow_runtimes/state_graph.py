@@ -41,7 +41,6 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
 
 __all__ = [
-    "MAX_PROGRESS_CONTINUATION_GRANTS",
     "ExpectedToolCalls",
     "InboxMessage",
     "StateGraph",
@@ -287,12 +286,9 @@ type ToolSubmissionStatus = Literal["submitted", "not_submitted", "exceed_limit_
 type StepCallOutcome = ToolSubmissionStatus | Literal["interrupted"]
 
 
-MAX_PROGRESS_CONTINUATION_GRANTS = 8
-
-
 @dataclass
 class StepToolCalls:
-    """Track accepted tool calls, per-attempt progress baselines, and unrecovered `ToolError`s."""
+    """Track accepted tool calls and unrecovered `ToolError`s for one workflow step."""
 
     expected: ExpectedToolCalls
     attempt_number: int
@@ -302,16 +298,6 @@ class StepToolCalls:
     tool_errors: list[tuple[str, str]] = field(default_factory=list)
     unrecovered_tool_error: tuple[str, str] | None = None
     successful_mcp_calls_in_attempt: int = 0
-    idle_attempts: int = 1
-    continuation_grants: int = 0
-    attempt_baseline_calls: int = 0
-    attempt_baseline_member_tools: int = 0
-    attempt_baseline_non_mcp_tools: int = 0
-    attempt_baseline_workspace_sig: str = ""
-    attempt_baseline_conversation: str = ""
-    attempt_baseline_tools: int = 0
-    error_snapshot_non_mcp_tools: int = 0
-    error_snapshot_workspace_sig: str = ""
     in_flight_exit_tools: set[str] = field(default_factory=set)
     exit_tool_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -679,6 +665,14 @@ def build_step_submission_tool(agent: BaseAgent, model_cls: type[BaseModel]) -> 
                     f"while validating `{tool_name}`."
                 )
             agent.active_step_result = parsed
+            if not step_calls.expected.allow_multiple:
+                return {
+                    "ok": True,
+                    "status": (
+                        f"Step `{step_calls.expected.step}` submitted cleanly. "
+                        "End this turn without further edits or tool calls."
+                    ),
+                }
             return {"ok": True}
         finally:
             step_calls.in_flight_exit_tools.discard(tool_name)

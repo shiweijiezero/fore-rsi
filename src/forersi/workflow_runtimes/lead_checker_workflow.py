@@ -4,11 +4,11 @@
 """Shared 3-role (`Coordinator` + `Lead` + blind `Checker`) workflow runtime and checkpointing.
 
 Workflows built around one continuous warm lead role paired with an independent blind `Checker`
-(such as `RsiDefaultWorkflow` with `Supervisor` + `Checker` and `ForersiMaintainWorkflow` with
-`Maintainer` + `Checker`) share the same standby/resume lifecycle, cross-vendor model diversification, quota
-failover, steering inbox buffering, and crash-safe `checkpoint.json` persistence on top of
-`TaskPoolWorkflow`. `LeadCheckerPoolWorkflow` owns those mechanics in one workflow-neutral base
-class so concrete workflows only implement their domain tools, prompts, and subflow decisions.
+(such as `RsiDefaultWorkflow` with `Supervisor` + `Checker`) share the same standby/resume lifecycle,
+cross-vendor model diversification, quota failover, steering inbox buffering, and crash-safe
+`checkpoint.json` persistence on top of `TaskPoolWorkflow`. `LeadCheckerPoolWorkflow` owns those
+mechanics in one workflow-neutral base class so concrete workflows only implement their domain
+tools, prompts, and subflow decisions.
 """
 
 from __future__ import annotations
@@ -74,10 +74,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskStop, TaskSubmission
 from forersi.workflow_runtimes.handoffs.briefing import (
     HandoffSection,
-    Turn1Briefing,
-    VerifiedFact,
     archive_unspawned_member_retirement,
-    build_default_boundary_briefing,
     check_boundary_rotation_due,
     finalize_quota_failover_handoff,
     prepare_quota_failover_successor,
@@ -108,8 +105,6 @@ CHECKERS_WORKGROUP_NAME = "checkers"
 CHECKPOINT_FILENAME = "checkpoint.json"
 _MAX_ROLE_MEMBER_ACQUIRE_ATTEMPTS = 16
 _ROLE_MEMBER_ACQUIRE_TIMEOUT_SECONDS = 300.0
-_MAX_CHECKER_TURN_ATTEMPTS = 24
-_MAX_CHECKER_TURN_RECOVERY_SECONDS = 7200.0
 
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
@@ -501,14 +496,10 @@ class LeadCheckerPoolWorkflow[
         active_donors = [
             alloc for allocs in normalized.values() for alloc in allocs if alloc.quota != 0
         ]
-        avoid_opus = "rsi" in (self.workflow_name or "").lower()
-        eligible_donors = [
-            a for a in active_donors if not (avoid_opus and "opus" in (a.model or "").lower())
-        ] or active_donors
         if not checker_allocations and lead_allocations:
             lead_fam = alloc_family(lead_allocations[0])
             chosen = next(
-                (a for a in eligible_donors if alloc_family(a) != lead_fam),
+                (a for a in active_donors if alloc_family(a) != lead_fam),
                 lead_allocations[0],
             )
             normalized[checker_role] = [
@@ -526,7 +517,7 @@ class LeadCheckerPoolWorkflow[
         ):
             lead_fam = alloc_family(lead_allocations[0])
             cross_donor = next(
-                (a for a in eligible_donors if alloc_family(a) != lead_fam),
+                (a for a in active_donors if alloc_family(a) != lead_fam),
                 None,
             )
             if cross_donor is not None:
@@ -940,7 +931,6 @@ class LeadCheckerPoolWorkflow[
     async def close_workflow(self) -> None:
         """Persist checkpoint, freeze the active task clock, and wake waiting monitors on shutdown."""
         if self.was_activated and not self.standby and not self.storage_abandoned:
-            self.exploration_pool.clear_open_active_work_spans()
             self.save_checkpoint()
         await super().close_workflow()
         self.closeout_verdict_event.set()
@@ -1168,35 +1158,18 @@ class LeadCheckerPoolWorkflow[
         self.checkpoint.checker_name = checker.agent_name
         return cast("CheckerT", checker)
 
-    def build_quota_failover_briefing(
+    def build_quota_failover_note(
         self,
         exhausted_agent: BaseAgent,
         *,
         reason: str,
-    ) -> Turn1Briefing:
-        """Build a 4D `kind='boundary'` Turn-1 handoff briefing before quota failover onto `-2/-3`."""
-        base = build_default_boundary_briefing(exhausted_agent, kind="boundary")
+    ) -> str:
+        """Build a concise plain-text handoff note before quota failover onto `-2/-3`."""
         prior_full = exhausted_agent.get_full_name()
-        ckpt_path = str((self.workflow_runtime_directory / CHECKPOINT_FILENAME).resolve())
-        verified_facts: list[VerifiedFact] = [
-            VerifiedFact(
-                source=ckpt_path,
-                fact=(
-                    f"`{prior_full}` hit model quota ({reason}); durable checkpoint, working "
-                    "register, and on-disk workspace state remain authoritative."
-                ),
-            ),
-            *(
-                VerifiedFact(source=ckpt_path, fact=line)
-                for line in exhausted_agent.handoff_state_lines()[:6]
-                if line.strip()
-            ),
-            *base.verified_code_and_env_facts,
-        ]
-        return base.model_copy(
-            update={
-                "verified_code_and_env_facts": tuple(verified_facts[:16]),
-            }
+        ckpt_path = (self.workflow_runtime_directory / CHECKPOINT_FILENAME).resolve()
+        return (
+            f"`{prior_full}` hit model quota ({reason}); durable checkpoint `{ckpt_path}` "
+            "and on-disk workspace state remain authoritative."
         )
 
     def _over_quota_retirement_order(self, member: BaseAgent) -> tuple[int, int]:
@@ -1217,7 +1190,7 @@ class LeadCheckerPoolWorkflow[
         *,
         persist_checkpoint: bool = True,
     ) -> bool:
-        """Retire an idle over-quota lead or checker member, preserving 4D handoff onto `-2/-3` when lead quota remains."""
+        """Retire an idle over-quota lead or checker member, preserving lossless handoff onto `-2/-3` when lead quota remains."""
         if not member.can_retire_if_over_quota():
             return False
         prior_name = member.agent_name
@@ -1381,16 +1354,16 @@ class LeadCheckerPoolWorkflow[
         fallback_agent: BaseAgent | None = None,
         sync_target_scheduler: Any | None = None,
     ) -> bool:
-        """Mark the exhausted agent's model depleted; replace onto `-2/-3` with 4D heritage when backup quota exists."""
+        """Mark the exhausted agent's model depleted; replace onto `-2/-3` with lossless shift heritage when backup quota exists."""
         exhausted_agent = error.agent or fallback_agent
         prior_name = exhausted_agent.agent_name if exhausted_agent is not None else ""
         prior_full = exhausted_agent.get_full_name() if exhausted_agent is not None else ""
         successor_name = ""
-        failover_briefing: Turn1Briefing | None = None
+        failover_note = ""
         had_saved_history = False
 
         async def assign_successor_before_replace() -> None:
-            nonlocal successor_name, failover_briefing, had_saved_history
+            nonlocal successor_name, failover_note, had_saved_history
             if exhausted_agent is None:
                 return
             workgroup = exhausted_agent.workgroup
@@ -1408,8 +1381,7 @@ class LeadCheckerPoolWorkflow[
                     workgroup.saved_member_names.append(prior_name)
                 return
             if exhausted_agent.role_name != "Checker":
-                failover_briefing = await asyncio.to_thread(
-                    self.build_quota_failover_briefing,
+                failover_note = self.build_quota_failover_note(
                     exhausted_agent,
                     reason=str(error),
                 )
@@ -1452,7 +1424,7 @@ class LeadCheckerPoolWorkflow[
                     prior_full=prior_full,
                     successor_short=successor_name,
                     error=error,
-                    briefing=failover_briefing,
+                    note=failover_note,
                 )
             logger.warning("Failing over after model quota exhaustion: {}", error)
         return replaced
@@ -1473,12 +1445,13 @@ class LeadCheckerPoolWorkflow[
         is_stopping: Callable[[], bool] | None = None,
         retry_delay_seconds: float = 30.0,
     ) -> tuple[CheckerT, VerdictT]:
-        """Execute `invoke(checker)` with transient backoff, up to 2 fresh blank-slate respawns, and quota failover."""
+        """Execute `invoke(checker)` with bounded retries (`config.max_attempts`), quota failover, and at most 1 blank-slate respawn."""
+        max_attempts = max(1, int(self.config.max_attempts))
         transient_failures = 0
         local_respawns = 0
+        quota_failovers = 0
+        closed_races = 0
         lead_label = self.lead_role_cls.role_name
-        max_total_attempts = max(_MAX_CHECKER_TURN_ATTEMPTS, self.config.max_attempts * 4)
-        recovery_deadline = time.monotonic() + _MAX_CHECKER_TURN_RECOVERY_SECONDS
 
         def _workflow_stopping() -> bool:
             return (
@@ -1495,11 +1468,7 @@ class LeadCheckerPoolWorkflow[
             else:
                 await self._retire_faulted_checker_member(target, reason=reason)
 
-        for total_attempt in range(max_total_attempts):
-            if total_attempt > 0 and _workflow_stopping():
-                raise asyncio.CancelledError(
-                    "Checker turn interrupted because session is stopping."
-                )
+        while True:
             active_checker: CheckerT | None = None
             backoff_sleep_seconds: float | None = None
             try:
@@ -1532,9 +1501,7 @@ class LeadCheckerPoolWorkflow[
                         active_checker,
                         f"Closed/terminal Checker runtime on {active_checker.get_full_name()}: {transient_error}",
                     )
-                if total_attempt + 1 >= max_total_attempts or time.monotonic() >= recovery_deadline:
-                    raise
-                if transient_failures >= self.config.max_attempts:
+                if transient_failures >= max_attempts:
                     verified = (
                         active_checker.ensure_model_verified_from_history()
                         if active_checker is not None
@@ -1542,7 +1509,7 @@ class LeadCheckerPoolWorkflow[
                     )
                     if (
                         explicit_checker is None
-                        and local_respawns < 2
+                        and local_respawns < 1
                         and not _workflow_stopping()
                         and is_conversation_local_turn_fault(
                             transient_error,
@@ -1560,19 +1527,18 @@ class LeadCheckerPoolWorkflow[
                         continue
                     raise
                 logger.warning(
-                    "Checker audit interrupted by transient error (recovery {}/{}); retrying in {:.0f}s without rerunning {}: {}",
+                    "Checker audit interrupted by transient error ({}/{}); retrying in {:.0f}s without rerunning {}: {}",
                     transient_failures,
-                    self.config.max_attempts,
+                    max_attempts,
                     retry_delay_seconds,
                     lead_label,
                     transient_error,
                 )
-                remaining_budget = max(0.0, recovery_deadline - time.monotonic())
-                backoff_sleep_seconds = min(retry_delay_seconds, remaining_budget)
+                backoff_sleep_seconds = retry_delay_seconds
             except AgentQuotaExhaustedError as quota_error:
+                quota_failovers += 1
                 if (
-                    total_attempt + 1 >= max_total_attempts
-                    or time.monotonic() >= recovery_deadline
+                    quota_failovers > max(max_attempts, 4)
                     or explicit_checker is not None
                     or not await self.failover_exhausted_agent(
                         quota_error,
@@ -1585,20 +1551,20 @@ class LeadCheckerPoolWorkflow[
                 if after_quota_failover is not None:
                     await after_quota_failover()
             except (AgentTurnError, RuntimeError) as turn_error:
-                if isinstance(turn_error, RuntimeError) and _workflow_stopping():
+                stopping = _workflow_stopping()
+                if isinstance(turn_error, RuntimeError) and stopping:
                     raise asyncio.CancelledError(
                         "Checker turn interrupted because session is stopping."
                     ) from None
-                stopping = _workflow_stopping()
-                if total_attempt + 1 >= max_total_attempts or time.monotonic() >= recovery_deadline:
-                    raise
                 if (
                     isinstance(turn_error, RuntimeError)
                     and explicit_checker is None
+                    and closed_races < 2
                     and is_closed_runtime_turn_race(
                         turn_error, active_checker, workflow_stopping=stopping
                     )
                 ):
+                    closed_races += 1
                     if (
                         active_checker is not None
                         and active_checker.agent_name in active_checker.workgroup.agents
@@ -1613,24 +1579,23 @@ class LeadCheckerPoolWorkflow[
                 if (
                     explicit_checker is None
                     and not stopping
+                    and local_respawns < 1
                     and is_conversation_local_turn_fault(turn_error, model_verified=verified)
                 ):
+                    local_respawns += 1
                     if active_checker is not None:
                         await _retire_checker(
                             active_checker,
                             f"Conversation-local Checker fault: {turn_error}",
                         )
-                    if local_respawns < 2:
-                        local_respawns += 1
-                        logger.warning(
-                            "Checker {} hit conversation-local turn fault ({}); archived usage and retrying ({}/2) in a fresh blank-slate Checker session.",
-                            active_checker.get_full_name()
-                            if active_checker is not None
-                            else "sidecar-checker",
-                            turn_error,
-                            local_respawns,
-                        )
-                        continue
+                    logger.warning(
+                        "Checker {} hit conversation-local turn fault ({}); retrying once in a fresh blank-slate Checker session.",
+                        active_checker.get_full_name()
+                        if active_checker is not None
+                        else "sidecar-checker",
+                        turn_error,
+                    )
+                    continue
                 raise
             finally:
                 if on_attempt_end is not None:
@@ -1643,9 +1608,10 @@ class LeadCheckerPoolWorkflow[
                     await release_checker(active_checker)
             if backoff_sleep_seconds is not None and backoff_sleep_seconds > 0.0:
                 await asyncio.sleep(backoff_sleep_seconds)
-        raise RuntimeError(
-            f"Exhausted {max_total_attempts} resilient Checker turn attempts without a verdict."
-        )
+            if _workflow_stopping():
+                raise asyncio.CancelledError(
+                    "Checker turn interrupted because session is stopping."
+                )
 
     async def _retire_faulted_checker_member(
         self,
@@ -2047,7 +2013,7 @@ class LeadCheckerPoolWorkflow[
         allow_active_worktree_relay: bool = False,
         force_relay: bool = False,
         relay_reason: str = "",
-        relay_briefing: Turn1Briefing | None = None,
+        relay_note: str = "",
     ) -> bool:
         """Rotate `agent` at a settled cycle boundary or active-worktree slice relay."""
         if (
@@ -2099,7 +2065,7 @@ class LeadCheckerPoolWorkflow[
             agent,
             reason=effective_reason
             or f"after {agent.observed_compaction_events} context compaction(s)",
-            briefing=relay_briefing,
+            note=relay_note,
         )
         if successor_name not in workgroup.saved_member_names:
             workgroup.saved_member_names.append(successor_name)
@@ -2329,9 +2295,9 @@ class LeadCheckerPoolWorkflow[
         previous: TaskRevision | None,
         current: TaskRevision | None,
     ) -> None:
-        """Yield Watchdog knowledge and reflection cadence overrides when a newer revision edits `TaskConstraints`."""
+        """Yield Watchdog knowledge cadence override when a newer revision edits `TaskConstraints`."""
         self._sync_checkpoint_cadence_overrides(
-            ("knowledge_curation_interval", "watchdog_reflection_interval"),
+            ("knowledge_curation_interval",),
             previous=previous,
             current=current,
         )

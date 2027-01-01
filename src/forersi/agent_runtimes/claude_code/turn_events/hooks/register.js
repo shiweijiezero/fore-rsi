@@ -92,6 +92,22 @@ export function register(on) {
     : next(e));
   on('classic.Elicitation', ($, e, next) => activeTurn?.workflow
     ? { block: 'No operator is available to answer this request.' } : next(e));
+  on('classic.PreToolUse', async ($, e, next) => {
+    if (!e?.agentId && activeTurn?.workflow) {
+      try {
+        await report($, { event: 'tool_start', turnId: activeTurn.id });
+      } catch {
+        // Ignore transient loopback reporting failures so tool execution proceeds.
+      }
+    }
+    return next(e);
+  });
+  on('classic.PostCompact', ($, e, next) => {
+    if (!e?.agentId) {
+      void report($, { event: 'compacted' }).catch(() => {});
+    }
+    return next(e);
+  });
   on('turn.complete', async ($, e, next) => {
     if (!e.agentId) {
       if (activeTurn?.id === e.turnId) activeTurn = undefined;
