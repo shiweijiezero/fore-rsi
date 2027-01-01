@@ -470,18 +470,19 @@ def _render_latex_math(expr: str, *, depth: int, max_depth: int) -> str:
                             position = opt_align[1]
                         if col_spec := extract_balanced_group(text, position):
                             position = col_spec[1]
-                    elif delimiters := _DELIMITED_MATRIX_ENVIRONMENTS.get(env_name):
-                        if env_body := _extract_environment_body(text, position, env_name):
-                            body_text, next_pos = env_body
-                            rendered_env = _render_delimited_matrix(
-                                body_text,
-                                delimiters[0],
-                                delimiters[1],
-                                depth=depth + 1,
-                                max_depth=max_depth,
-                            )
-                            output_parts.append(rendered_env)
-                            position = next_pos
+                    elif (delimiters := _DELIMITED_MATRIX_ENVIRONMENTS.get(env_name)) and (
+                        env_body := _extract_environment_body(text, position, env_name)
+                    ):
+                        body_text, next_pos = env_body
+                        rendered_env = _render_delimited_matrix(
+                            body_text,
+                            delimiters[0],
+                            delimiters[1],
+                            depth=depth + 1,
+                            max_depth=max_depth,
+                        )
+                        output_parts.append(rendered_env)
+                        position = next_pos
                 continue
             if command_name == "end":
                 if env_group := extract_balanced_group(text, position):
