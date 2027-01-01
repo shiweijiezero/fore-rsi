@@ -195,6 +195,8 @@ HIGH_SIGNAL_SUBMISSION_KEYS = (
     "note",
     "message",
 )
+
+
 _SAFE_VIEW_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SOURCE_LINE_KEY = "_frsi_source_line"
 _FILE_STATS_CACHE_LOCK = threading.Lock()

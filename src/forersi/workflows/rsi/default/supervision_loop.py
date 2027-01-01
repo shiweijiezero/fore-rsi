@@ -43,6 +43,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     SETTLED_EXPLORATION_STATUSES,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.exploration_pool.task import read_task_active_windows
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
 from forersi.workflow_runtimes.handoffs.prompt_filters import format_human_metrics_summary
 from forersi.workflow_runtimes.handoffs.turn_errors import (
@@ -61,7 +62,7 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     build_checker_header,
     build_status_header,
-    collect_session_telemetry_metrics,
+    capture_session_snapshot,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
@@ -772,12 +773,12 @@ def _default_outer_sleep_seconds(workflow: RsiDefaultWorkflow) -> float:
 
 
 def _read_inner_elapsed_seconds(inner_dir: Path | None) -> float | None:
-    """Read the managed inner session's active `elapsed_seconds` clock (excluding inner quota pauses)."""
+    """Read the managed inner session's active `elapsed_seconds` clock from `elapsed.json`."""
     if inner_dir is None or not inner_dir.is_dir():
         return None
     with suppress(OSError, ValueError, RuntimeError):
-        raw = collect_session_telemetry_metrics(inner_dir).get("elapsed_seconds")
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        raw, _ = read_task_active_windows(inner_dir)
+        if raw is not None:
             return max(0.0, float(raw))
     return None
 
@@ -864,8 +865,8 @@ async def _sleep_until_macro_wakeup(
         ):
             return ["inner_upstream_issues_updated"], None, last_pre_paused_alert
         snap = (
-            await workflow.inner_monitor.snapshot_async(workflow.checkpoint.active_inner_session)
-            if workflow.checkpoint.active_inner_session
+            await asyncio.to_thread(capture_session_snapshot, inner_dir)
+            if inner_dir is not None
             else None
         )
         if snap is not None:

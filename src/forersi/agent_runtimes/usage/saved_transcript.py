@@ -994,6 +994,8 @@ def list_saved_member_transcript_files(
                     ):
                         add_path(transcript_path, is_active=(conversation_id == active_id))
         elif runtime_cls.harness_name == "pi":
+            from forersi.agent_runtimes.pi.usage import resolve_active_pi_transcript
+
             member_dir = runtime_cls.member_file_path(session_directory, workgroup_name, agent_name)
             with suppress(OSError):
                 if member_dir.is_dir():
@@ -1003,7 +1005,9 @@ def list_saved_member_transcript_files(
                     )
                     for path in archived:
                         add_path(path)
-                    add_path(member_dir / "session.jsonl", is_active=True)
+                    active_pi = resolve_active_pi_transcript(member_dir)
+                    if active_pi is not None:
+                        add_path(active_pi, is_active=True)
                     for path in sorted(member_dir.glob("*.jsonl"), key=_safe_mtime):
                         add_path(path)
         elif runtime_cls.harness_name == "claude":

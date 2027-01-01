@@ -13,7 +13,7 @@ from deployment_planner import plan_workflow_deployment
 
 
 def run_falsification_probe() -> None:
-    """Verify clean relaunch on truncated node 0, live overlay, and stop-and-resume routing."""
+    """Verify clean relaunch on truncated node 0, candidate rejection, and step-boundary switch."""
     started = time.perf_counter()
     db = sqlite3.connect(":memory:")
     db.execute(
@@ -28,35 +28,37 @@ def run_falsification_probe() -> None:
         """
     )
 
-    # Case 1: Falsify hot-switch when node 0 timed out at 410/500 requests (survivorship bias).
+    # Case 1: Falsify switch when node 0 timed out at 410/500 requests (survivorship bias).
     db.execute("INSERT INTO nodes VALUES (0, 'mature', 410, 1, 1)")
     corrupted = plan_workflow_deployment(
         db,
         expected_requests=500,
-        changed_symbols={"effective_team_roles", "knowledge", "skills"},
+        candidate_valid=True,
     )
     assert corrupted.mode == "clean_relaunch"
     assert not corrupted.baseline_clean
 
-    # Case 2: Clean node 0 + single-track knowledge/skills/quota edits -> live_overlay.
+    # Case 2: Clean node 0 + invalid candidate -> reject_candidate before touching inner session.
     db.execute("UPDATE nodes SET completed_requests = 500, timed_out = 0 WHERE node_id = 0")
-    live = plan_workflow_deployment(
+    rejected = plan_workflow_deployment(
         db,
         expected_requests=500,
-        changed_symbols={"effective_team_roles", "knowledge", "skills", "explorer_quota_cap"},
+        candidate_valid=False,
     )
-    assert live.mode == "live_overlay"
+    assert rejected.mode == "reject_candidate"
+    assert rejected.baseline_clean
+    assert not rejected.candidate_valid
 
-    # Case 3: Clean node 0 + structural agent_roles edit -> stop_and_resume with drain check.
-    structural = plan_workflow_deployment(
+    # Case 3: Clean node 0 + validated immutable candidate -> step_boundary_switch with drain check.
+    switched = plan_workflow_deployment(
         db,
         expected_requests=500,
-        changed_symbols={"agent_roles", "extra_subflow_workers"},
+        candidate_valid=True,
         in_flight_remaining_seconds=40.0,
         in_flight_rerun_seconds=600.0,
     )
-    assert structural.mode == "stop_and_resume"
-    assert "Drain active run" in structural.rationale
+    assert switched.mode == "step_boundary_switch"
+    assert "Drain active run" in switched.rationale
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     print(json.dumps({"ok": True, "elapsed_ms": round(elapsed_ms, 3)}))

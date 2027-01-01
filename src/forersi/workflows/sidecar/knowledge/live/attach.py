@@ -13,6 +13,7 @@ Wakeup lifecycle (zero idle polling, zero online Checker loop):
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -24,7 +25,11 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
-from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    NATIVE_SEARCH_HARNESSES,
+    NETWORK_REACHABILITY_ENV_VAR,
+    probe_network_reachability,
+)
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import (
     await_attached_subworkflow_startup,
@@ -407,9 +412,22 @@ class AttachedKnowledgeLiveSidecar:
                 closeout_due=closeout_due,
                 explicit_flush=explicit_flush,
             )
-            parent_ckpt = getattr(self.parent, "checkpoint", None)
-            parent_net = (getattr(parent_ckpt, "network_reachability", "") or "").strip()
-            net_state = parent_net or await asyncio.to_thread(probe_network_reachability)
+            env_net = os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
+            if env_net in ("open", "search_only", "offline"):
+                net_state = env_net
+            else:
+                parent_ckpt = getattr(self.parent, "checkpoint", None)
+                parent_net = (getattr(parent_ckpt, "network_reachability", "") or "").strip()
+                if parent_net == "offline":
+                    parent_net = ""
+                has_native_search = (
+                    canonical_harness_name(sub_wf.default_agent_config.harness)
+                    in NATIVE_SEARCH_HARNESSES
+                )
+                net_state = parent_net or await asyncio.to_thread(
+                    probe_network_reachability,
+                    has_native_search=has_native_search,
+                )
 
             outcome = await sub_wf.curate_live_turn(
                 sub_wf.active_workspace_id,
@@ -531,7 +549,6 @@ class AttachedKnowledgeLiveSidecar:
                 assert isinstance(sub_base, SidecarKnowledgeLiveWorkflow)
                 sub_base.attached_parent = self.parent
                 sub_base.attached_ready = ready_event
-                sub_base.cached_standby_targets = self.parent.cached_standby_targets
                 sub_base.parent_prompts_dirs = prompts_dirs
                 sub_base.on_session_knowledge_refreshed()
                 sub_base.on_operator_interrupt = self.notify_progress

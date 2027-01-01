@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
@@ -84,33 +85,35 @@ class AgySubagentCursor:
     pending_step_anchor: int = -1
     last_child_mtime_check_mono: float = 0.0
     cached_child_mtime: float = 0.0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def reset_watermark(self, conversation_files: Sequence[Path]) -> None:
         """Advance the live subagent cursor past pre-restart transcript history on launch/resume."""
-        self.session_spawned = 0
-        self.known_ids.clear()
-        self.running_ids.clear()
-        self.latest_planner_step_index = -1
-        self.pending_step_spawns = 0
-        self.pending_step_anchor = -1
-        self.last_child_mtime_check_mono = 0.0
-        self.cached_child_mtime = 0.0
-        if not conversation_files:
-            self.cursor_path = None
-            self.cursor_ino = 0
-            self.cursor_offset = 0
-            return
-        primary = conversation_files[0]
-        try:
-            st = primary.stat()
-        except OSError:
-            self.cursor_path = None
-            self.cursor_ino = 0
-            self.cursor_offset = 0
-            return
-        self.cursor_path = primary
-        self.cursor_ino = st.st_ino
-        self.cursor_offset = st.st_size
+        with self._lock:
+            self.session_spawned = 0
+            self.known_ids.clear()
+            self.running_ids.clear()
+            self.latest_planner_step_index = -1
+            self.pending_step_spawns = 0
+            self.pending_step_anchor = -1
+            self.last_child_mtime_check_mono = 0.0
+            self.cached_child_mtime = 0.0
+            if not conversation_files:
+                self.cursor_path = None
+                self.cursor_ino = 0
+                self.cursor_offset = 0
+                return
+            primary = conversation_files[0]
+            try:
+                st = primary.stat()
+            except OSError:
+                self.cursor_path = None
+                self.cursor_ino = 0
+                self.cursor_offset = 0
+                return
+            self.cursor_path = primary
+            self.cursor_ino = st.st_ino
+            self.cursor_offset = st.st_size
 
     def inspect(
         self,
@@ -120,6 +123,63 @@ class AgySubagentCursor:
         include_child_mtime: bool = False,
     ) -> tuple[int, int, float]:
         """Incrementally scan newly appended `transcript.jsonl` bytes for active subagent state."""
+        with self._lock:
+            return self._inspect_locked(
+                conversation_files,
+                id_file=id_file,
+                include_child_mtime=include_child_mtime,
+            )
+
+    def clear_pending_spawns(self) -> None:
+        """Reset in-flight pre-tool subagent spawn reservations under `self._lock`."""
+        with self._lock:
+            self.pending_step_spawns = 0
+
+    def pending_spawn_count(self) -> int:
+        """Return the current in-flight subagent spawn reservation count under `self._lock`."""
+        with self._lock:
+            return self.pending_step_spawns
+
+    def active_count_with_pending(
+        self,
+        conversation_files: Sequence[Path],
+        *,
+        id_file: Path,
+    ) -> int:
+        """Inspect transcript and return `active_on_disk + pending_step_spawns` under one lock."""
+        with self._lock:
+            _, active_on_disk, _ = self._inspect_locked(
+                conversation_files,
+                id_file=id_file,
+                include_child_mtime=False,
+            )
+            return active_on_disk + self.pending_step_spawns
+
+    def try_reserve_spawn(
+        self,
+        *,
+        active_on_disk: int,
+        ephemeral_active: int,
+        max_subagents: int,
+    ) -> tuple[bool, int]:
+        """Atomically refresh step anchor, check `max_subagents`, and reserve one spawn slot."""
+        with self._lock:
+            if self.latest_planner_step_index != self.pending_step_anchor:
+                self.pending_step_spawns = 0
+                self.pending_step_anchor = self.latest_planner_step_index
+            active_total = active_on_disk + self.pending_step_spawns + ephemeral_active
+            if active_total >= max_subagents:
+                return (False, active_total)
+            self.pending_step_spawns += 1
+            return (True, active_total)
+
+    def _inspect_locked(
+        self,
+        conversation_files: Sequence[Path],
+        *,
+        id_file: Path,
+        include_child_mtime: bool = False,
+    ) -> tuple[int, int, float]:
         if conversation_files:
             primary = conversation_files[0]
             try:

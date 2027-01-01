@@ -51,12 +51,13 @@ __all__ = [
     "SKIPPED_SKILL_WALK_DIRS",
     "agy_isolated_homes_root",
     "agy_isolated_workflow_homes_root",
+    "agy_member_workspace_path",
     "assign_unique_skill_slugs",
     "build_isolated_harness_env",
     "collect_leaf_skill_dirs",
-    "cwd_has_repo_local_skills",
     "isolated_harness_cli_flags",
     "isolated_harness_env_unsets",
+    "loopback_no_proxy_overrides",
     "remove_isolated_agy_home",
     "remove_isolated_agy_workflow_homes",
     "stage_isolated_agy_home",
@@ -157,14 +158,7 @@ _HARNESS_OWN_BASE_URL_VARS: dict[str, frozenset[str]] = {
     "pi": frozenset(BASE_URL_OVERRIDE_ENV_VARS),
 }
 _VALID_ENV_MODES: frozenset[str] = frozenset({"oauth", "default", "quota_probe", "api_key"})
-_PROXY_ENV_VARS: tuple[str, ...] = (
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-)
+_PROXY_ENV_VARS_LOWER: frozenset[str] = frozenset({"http_proxy", "https_proxy", "all_proxy"})
 _LOOPBACK_NO_PROXY_ENTRIES: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 _PLURAL_TO_SINGULAR_KEY_ENV: dict[str, str] = {
     "GEMINI_API_KEYS": "GEMINI_API_KEY",
@@ -196,7 +190,6 @@ _DEFAULT_BASE_URL_ENV_BY_HARNESS: dict[str, str] = {
 _HARNESS_CLI_ISOLATION_FLAGS: dict[str, tuple[str, ...]] = {
     "claude": ("--strict-mcp-config", "--setting-sources", ""),
     "pi": (
-        "--no-context-files",
         "--no-mcp",
         "--no-skills",
         "--no-prompt-templates",
@@ -313,20 +306,6 @@ _CODEX_ISOLATED_CONFIG_STRIP_KEYS: tuple[str, ...] = (
 )
 
 
-def cwd_has_repo_local_skills(cwd: Path) -> bool:
-    """Return whether `cwd` (or any ancestor up to its enclosing Git root) has repo-local skills."""
-    resolved_cwd = cwd.expanduser().resolve()
-    git_root = resolve_enclosing_git_root(resolved_cwd)
-    for directory in (resolved_cwd, *resolved_cwd.parents):
-        if (directory / ".agents" / "skills").is_dir() or (
-            directory / ".gemini" / "skills"
-        ).is_dir():
-            return True
-        if directory == git_root or not directory.is_relative_to(git_root):
-            break
-    return False
-
-
 def _normalize_harness(harness: str) -> str:
     """Normalize a harness name (`'agy'` -> `'antigravity'`) without reverse runtime imports."""
     lowered = harness.strip().lower()
@@ -338,14 +317,31 @@ def _normalize_harness(harness: str) -> str:
 # -------------------------------------------------------------------------
 
 
-def _ensure_loopback_no_proxy(env: dict[str, str]) -> None:
-    """Ensure loopback hosts bypass configured HTTP(S)/ALL proxies in both `NO_PROXY` and `no_proxy`."""
-    if not any((env.get(var) or "").strip() for var in _PROXY_ENV_VARS):
-        return
+def loopback_no_proxy_overrides(
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return `NO_PROXY` overrides bypassing configured proxies for loopback hosts.
+
+    Matches proxy and `no_proxy` keys case-insensitively (e.g. `Http_Proxy`/`No_Proxy` on Windows),
+    and returns a single canonical `{"NO_PROXY": value}` key on Windows (`os.name == "nt"`) to avoid
+    duplicate-cased keys in child process environment dicts.
+    """
+    source_env = os.environ if base_env is None else base_env
+    if not any(
+        key.lower() in _PROXY_ENV_VARS_LOWER and (val or "").strip()
+        for key, val in source_env.items()
+    ):
+        return {}
     merged: list[str] = []
     seen_lower: set[str] = set()
-    for key in ("NO_PROXY", "no_proxy"):
-        raw = env.get(key) or ""
+    no_proxy_values: list[str] = []
+    for canonical in ("NO_PROXY", "no_proxy"):
+        if canonical in source_env:
+            no_proxy_values.append(source_env[canonical] or "")
+    for key, val in source_env.items():
+        if key not in ("NO_PROXY", "no_proxy") and key.lower() == "no_proxy":
+            no_proxy_values.append(val or "")
+    for raw in no_proxy_values:
         for token in raw.split(","):
             cleaned = token.strip()
             if cleaned and cleaned.lower() not in seen_lower:
@@ -356,8 +352,9 @@ def _ensure_loopback_no_proxy(env: dict[str, str]) -> None:
             seen_lower.add(host.lower())
             merged.append(host)
     value = ",".join(merged)
-    env["NO_PROXY"] = value
-    env["no_proxy"] = value
+    if os.name == "nt":
+        return {"NO_PROXY": value}
+    return {"NO_PROXY": value, "no_proxy": value}
 
 
 def build_isolated_harness_env(
@@ -408,7 +405,13 @@ def build_isolated_harness_env(
             if key.startswith(("ANTIGRAVITY_", "FORERSI_AGY_")):
                 env.pop(key, None)
 
-    _ensure_loopback_no_proxy(env)
+    no_proxy_updates = loopback_no_proxy_overrides(env)
+    if no_proxy_updates:
+        if os.name == "nt":
+            for key in tuple(env):
+                if key != "NO_PROXY" and key.lower() == "no_proxy":
+                    env.pop(key, None)
+        env.update(no_proxy_updates)
 
     if clean_mode != "api_key":
         return env
@@ -732,6 +735,21 @@ def agy_isolated_workflow_homes_root(
     return agy_isolated_homes_root(home=home) / f"wf-{digest}"
 
 
+def agy_member_workspace_path(
+    workflow_directory: Path,
+    member_stem: str,
+    *,
+    home: Path | None = None,
+) -> Path:
+    """Return a host-local member workspace under `user_state_dir()` outside any repo tree.
+
+    Keeping `member_workspace` outside `<repo>/outputs/<session>/...` prevents `agy` from walking
+    up into an enclosing repository (such as `fore-rsi/AGENTS.md` or `.agents/skills/forersi-maintain`)
+    when an isolated session CWD uses `member_workspace` as `cwd`, without forging a fake `.git/HEAD`.
+    """
+    return agy_isolated_workflow_homes_root(workflow_directory, home=home) / f"ws-{member_stem}"
+
+
 def stage_isolated_agy_home(
     source_home: Path,
     temp_root: Path,
@@ -745,7 +763,7 @@ def stage_isolated_agy_home(
 
     When `isolate_host_config=True` (workflow seats & ephemeral turns), blocks host `.agents/`,
     `.gemini/GEMINI.md`, `.gemini/mcp_config.json`, and `.gemini/config/{skills,plugins,rules,mcp*}`.
-    When `isolate_host_config=False` (isolated profile wrapper homes owned by `provisioning.py`),
+    When `isolate_host_config=False` (isolated profile wrapper homes owned by `profile_store.py`),
     mirrors non-auth `.gemini/*` entries while isolating `antigravity-cli` onto `cli_dir`.
     """
     isolated_home = (
@@ -778,11 +796,14 @@ def stage_isolated_agy_home(
     isolated_gemini = _ensure_private_real_dir(isolated_home / ".gemini")
 
     source_gemini = resolved_source / ".gemini"
-    target_cli_dir = (cli_dir or (source_gemini / "antigravity-cli")).expanduser()
-    target_cli_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    link_directory(
-        isolated_gemini / "antigravity-cli", target_cli_dir.resolve(), replace_stale=True
-    )
+    if signed_out and cli_dir is None:
+        _ensure_private_real_dir(isolated_gemini / "antigravity-cli")
+    else:
+        target_cli_dir = (cli_dir or (source_gemini / "antigravity-cli")).expanduser()
+        target_cli_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        link_directory(
+            isolated_gemini / "antigravity-cli", target_cli_dir.resolve(), replace_stale=True
+        )
     gemini_skip = (
         _AGY_ISOLATED_GEMINI_SKIP_NAMES
         if isolate_host_config
@@ -894,7 +915,7 @@ def remove_isolated_agy_workflow_homes(
     *,
     home: Path | None = None,
 ) -> None:
-    """Delete all member isolated Antigravity home wrappers owned by `workflow_directory`."""
+    """Delete all member isolated Antigravity home wrappers and workspaces owned by `workflow_directory`."""
     wf_root = agy_isolated_workflow_homes_root(workflow_directory, home=home)
     if not wf_root.is_dir():
         return
@@ -904,6 +925,9 @@ def remove_isolated_agy_workflow_homes(
                 unlink_link_or_junction(member_root)
                 continue
             if member_root.is_dir():
+                if member_root.name.startswith("ws-"):
+                    remove_directory_tree(member_root, ignore_errors=True)
+                    continue
                 remove_isolated_agy_home(member_root / "agy_home")
                 with suppress(OSError):
                     member_root.rmdir()

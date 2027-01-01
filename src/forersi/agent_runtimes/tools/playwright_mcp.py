@@ -29,6 +29,7 @@ from forersi.agent_runtimes.ephemeral import (
     terminate_ephemeral_tree,
 )
 from forersi.agent_runtimes.installation import resolve_cli_executable
+from forersi.agent_runtimes.isolation import loopback_no_proxy_overrides
 from forersi.config import user_state_dir
 from forersi.utils.paths import (
     open_lock_file_handle,
@@ -61,15 +62,6 @@ _PROBE_HTTP_TIMEOUT_SECONDS = 1.5
 _PROCESS_WAIT_TIMEOUT_SECONDS = 2.0
 _STDERR_SNIPPET_LIMIT = 240
 _LOOPBACK_HOST = "127.0.0.1"
-_LOOPBACK_NO_PROXY_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
-_PROXY_ENV_KEYS: tuple[str, ...] = (
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-)
 _PLAYWRIGHT_MCP_PACKAGE = "@playwright/mcp@latest"
 _MCP_INITIALIZE_PAYLOAD = json.dumps(
     {
@@ -168,6 +160,7 @@ class SharedPlaywrightMcpServer:
         self._process: asyncio.subprocess.Process | None = None
         self._job: WindowsProcessJob | None = None
         self._stderr_drain_task: asyncio.Task[None] | None = None
+        self._bg_start_task: asyncio.Task[str | None] | None = None
         self._url: str | None = None
         self._unavailable = False
         self._closed = False
@@ -183,6 +176,33 @@ class SharedPlaywrightMcpServer:
     def is_running(self) -> bool:
         """Return whether the shared `@playwright/mcp` subprocess is currently live."""
         return self.url is not None
+
+    def start_background(self) -> None:
+        """Schedule lazy background bootstrap/startup without blocking the caller's critical path."""
+        if (
+            self._closed
+            or self._unavailable
+            or is_offline_verification_sandbox()
+            or self.url is not None
+        ):
+            return
+        if self._bg_start_task is not None and not self._bg_start_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _run_bg_start() -> str | None:
+            try:
+                return await self.start()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.debug("Background Playwright MCP startup failed cleanly: {}", error)
+                return None
+
+        self._bg_start_task = loop.create_task(_run_bg_start())
 
     async def start(self) -> str | None:
         """Start the shared server lazily under a single-flight lock, degrading cleanly to `None`.
@@ -366,6 +386,12 @@ class SharedPlaywrightMcpServer:
         """Deterministically reap any in-flight bootstrap subprocess, Node MCP server, and Chromium descendants."""
         self._closed = True
         self._closed_event.set()
+        bg_task, self._bg_start_task = self._bg_start_task, None
+        if bg_task is not None:
+            if not bg_task.done():
+                bg_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await bg_task
         async with self._lock:
             await self._terminate_locked()
 
@@ -914,22 +940,7 @@ def _reserve_loopback_port() -> int:
 def _build_server_environment() -> dict[str, str]:
     """Copy `os.environ` while ensuring `127.0.0.1` bypasses configured HTTP/HTTPS proxies."""
     env = dict(os.environ)
-    if any((env.get(var) or "").strip() for var in _PROXY_ENV_KEYS):
-        merged: list[str] = []
-        seen_lower: set[str] = set()
-        for key in ("NO_PROXY", "no_proxy"):
-            for token in (env.get(key) or "").split(","):
-                cleaned = token.strip()
-                if cleaned and cleaned.lower() not in seen_lower:
-                    seen_lower.add(cleaned.lower())
-                    merged.append(cleaned)
-        for host in _LOOPBACK_NO_PROXY_HOSTS:
-            if host.lower() not in seen_lower:
-                seen_lower.add(host.lower())
-                merged.append(host)
-        joined = ",".join(merged)
-        env["NO_PROXY"] = joined
-        env["no_proxy"] = joined
+    env.update(loopback_no_proxy_overrides(env))
     return env
 
 

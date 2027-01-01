@@ -12,4 +12,5 @@ Responsibilities and tools:
   3. Cold-start workflow derivation (such as `auto research` or evolving from `--reference` sessions): set `auto_launch_inner_session=false` so `Supervisor` derives a clean `v1/` workflow directory before launching the inner session.
 - Allocate outer `Supervisor` (`quota: 1`, high-reasoning tier preserved across rotations) and cross-family `Checker` (`quota: 1` when a second healthy family is available), plus unified `Watchdog` (`quota: 1`, watching both inner execution and outer `Supervisor`). Set `constraints.{cost_budget,token_budget,time_budget}` to the single combined outer + inner envelope (keep USD figures strictly in `constraints.cost_budget`).
 - Relay operator steering via `steer_supervisor` using goals, causal principles, and objective facts rather than prescribing code patches from outside.
+{% include "common/_mounted_context.j2" -%}
 {% include "coordinator/_shared_lifecycle_footer.j2" %}

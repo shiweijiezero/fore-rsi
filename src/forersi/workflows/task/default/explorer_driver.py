@@ -30,7 +30,10 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.exploration_pool import task_state as _ts
 from forersi.workflow_runtimes.handoffs import briefing as _br
 from forersi.workflow_runtimes.handoffs import turn_errors as _te
-from forersi.workflow_runtimes.knowledge.shared_docs import probe_network_reachability
+from forersi.workflow_runtimes.knowledge.shared_docs import (
+    NATIVE_SEARCH_HARNESSES,
+    probe_network_reachability,
+)
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.workspaces import reclamation as _reclaim
 from forersi.workflows.sidecar.checker.checker import PublicationCandidateSpec
@@ -1063,8 +1066,18 @@ class ExplorerPoolDriver:
     ) -> str:
         """Assemble the active 5-step prompt with mtime-sorted `SharedCache` and visible peer state."""
         wf, pool = self.workflow, self.workflow.exploration_pool
-        if not wf.checkpoint.network_reachability:
-            wf.checkpoint.network_reachability = await asyncio.to_thread(probe_network_reachability)
+        has_native_search = (
+            canonical_harness_name(agent.agent_runtime.agent_config.harness)
+            in NATIVE_SEARCH_HARNESSES
+        )
+        net_state = await asyncio.to_thread(
+            probe_network_reachability,
+            has_native_search=has_native_search,
+        )
+        if net_state != "offline":
+            wf.checkpoint.network_reachability = net_state
+        elif wf.checkpoint.network_reachability == "offline":
+            wf.checkpoint.network_reachability = ""
         items = pool.list()
         hdr = {
             "viewer_workgroup": agent.workgroup.workgroup_name,
@@ -1075,6 +1088,7 @@ class ExplorerPoolDriver:
         is_opening_baseline = not wf.has_baseline_item()
         ctx: dict[str, Any] = {
             "feedback": slot.feedback,
+            "network_reachability": net_state,
             **agent.seat_prompt_knowledge_context(wf.knowledge_store),
             "peer_slot_activities": collect_peer_slot_activities(
                 self.slots, items, viewer_slot_index=slot.slot_index

@@ -222,6 +222,7 @@ class BaseAgent:
     operator_chat_owned: ClassVar[bool] = False
     mounts_session_skills: ClassVar[bool] = True
     mounts_session_knowledge: ClassVar[bool] = True
+    mounts_playwright_mcp: ClassVar[bool] = False
     enables_knowledge_search: ClassVar[bool] = False
     allows_team_messaging: ClassVar[bool] = True
     turn_timeout_seconds: ClassVar[float | None] = DEFAULT_TURN_SAFETY_TIMEOUT_SECONDS
@@ -355,11 +356,13 @@ class BaseAgent:
             context_scope_root=workflow.context_scope_root,
         )
         self.agent_runtime.operator_chat_owned = self.operator_chat_owned
+        self.agent_runtime.allow_playwright_mcp = self.mounts_playwright_mcp
         self.agent_runtime.desired_pane_tool_calls = max(
             0,
             workflow.member_tool_call_counts.get(self.get_full_name(), 0),
         )
         self.agent_runtime.skill_directories = self.mounted_skill_directories()
+        self.agent_runtime.warm_playwright_mcp_if_allowed()
         self.agent_runtime.bind_terminal_scope(
             terminal_session_name=workflow.terminal_session_name,
             inner_session_name=workflow.subworkflow_pane_prefix,
@@ -463,12 +466,20 @@ class BaseAgent:
         )
         if not requested:
             return all_skills
-        requested_set = set(requested)
-        return tuple(
-            skill
-            for skill in all_skills
-            if skill.slug in requested_set or skill.name in requested_set
-        )
+        by_slug = {skill.slug: skill for skill in all_skills}
+        by_name: dict[str, list[SnapshottedSkill]] = {}
+        for skill in all_skills:
+            if skill.name:
+                by_name.setdefault(skill.name, []).append(skill)
+        matched_slugs: set[str] = set()
+        for token in requested:
+            if token in by_slug:
+                matched_slugs.add(token)
+                continue
+            name_matches = by_name.get(token, ())
+            if len(name_matches) == 1:
+                matched_slugs.add(name_matches[0].slug)
+        return tuple(skill for skill in all_skills if skill.slug in matched_slugs)
 
     def mounted_skill_directories(self) -> tuple[Path, ...]:
         """Return physical `<session>/runtime/skills/skills/<slug>` directories mounted onto this member."""
@@ -579,36 +590,21 @@ class BaseAgent:
 
     def seat_prompt_knowledge_context(self, base_store: "KnowledgeStore") -> dict[str, Any]:
         """Build per-seat `knowledge_store`, `mounted_knowledge`, and `mounted_knowledge_slices` variables."""
-        from forersi.workflow_runtimes.knowledge.store import list_knowledge_companion_files
-
         slices = self.mounted_knowledge_slices()
         mounted_kbs = self.mounted_knowledge()
         scoped_store = self.seat_knowledge_store(base_store)
-        slice_entries: list[dict[str, Any]] = []
-        for kb, sub, focus_dir in slices:
-            comp_files = list_knowledge_companion_files(kb.directory, category=sub)
-            kb_root_resolved = kb.directory.resolve()
-            rel_comp_files = tuple(
-                (
-                    comp_file.resolve().relative_to(kb_root_resolved).as_posix()
-                    if comp_file.resolve().is_relative_to(kb_root_resolved)
-                    else comp_file.resolve().as_posix()
-                )
-                for comp_file in comp_files[:12]
-            )
-            slice_entries.append(
-                {
-                    "slug": kb.slug,
-                    "name": kb.name,
-                    "subtopic": sub,
-                    "spec": f"{kb.slug}/{sub}" if sub else kb.slug,
-                    "directory": kb.directory,
-                    "focus_directory": focus_dir,
-                    "index_path": kb.index_path,
-                    "companion_files": rel_comp_files,
-                    "companion_total": len(comp_files),
-                }
-            )
+        slice_entries: list[dict[str, Any]] = [
+            {
+                "slug": kb.slug,
+                "name": kb.name,
+                "subtopic": sub,
+                "spec": f"{kb.slug}/{sub}" if sub else kb.slug,
+                "directory": kb.directory,
+                "focus_directory": focus_dir,
+                "index_path": kb.index_path,
+            }
+            for kb, sub, focus_dir in slices
+        ]
         out: dict[str, Any] = {
             "knowledge_store": scoped_store,
             "mounted_knowledge": mounted_kbs,

@@ -21,13 +21,12 @@ from forersi.agent_runtimes.ephemeral import (
     terminate_ephemeral_tree,
     wait_for_leader_exit,
 )
+from forersi.agent_runtimes.isolation import loopback_no_proxy_overrides
 from forersi.utils.paths import write_private_text
 
 from .auth_gate import (
-    ensure_agy_headless_auth,
     invalidate_agy_headless_auth,
     is_agy_session_auth_error,
-    write_agy_auth_stamp,
 )
 from .customizations import resolve_agy_model_args, sanitize_composer_prompt
 from .ephemeral import format_agy_stream_user_input
@@ -104,9 +103,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 runtime.workflow_turn_active = True
                 runtime.awaiting_turn_start = True
                 runtime.awaiting_start_deadline = (
-                    time.monotonic()
-                    + HEADLESS_AUTH_TIMEOUT_SECONDS
-                    + runtime.START_ACK_TIMEOUT_SECONDS
+                    time.monotonic() + runtime.START_ACK_TIMEOUT_SECONDS
                 )
                 runtime.completed_step_cancelled = False
                 runtime.headless_steer_preempted = False
@@ -122,21 +119,6 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 executable,
                 prompt,
             )
-            await asyncio.wait_for(
-                ensure_agy_headless_auth(
-                    executable,
-                    env,
-                    cancel_check=lambda: runtime.closed or runtime.completed_step_cancelled,
-                    on_auth_state_change=lambda ok: runtime.notify_auth_required(not ok),
-                ),
-                timeout=HEADLESS_AUTH_TIMEOUT_SECONDS,
-            )
-            async with runtime.changed:
-                runtime.awaiting_turn_start = True
-                runtime.awaiting_start_deadline = (
-                    time.monotonic() + runtime.START_ACK_TIMEOUT_SECONDS
-                )
-                runtime.changed.notify_all()
             runtime.active_process_started_wall = time.time()
             process, job = await spawn_headless_tree(
                 command,
@@ -246,7 +228,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 runtime.headless_process = None
                 runtime.headless_job = None
                 runtime.headless_in_flight_steps.clear()
-                runtime.subagents.pending_step_spawns = 0
+                runtime.subagents.clear_pending_spawns()
                 if not cleanup_cancelled:
                     try:
                         await asyncio.to_thread(runtime.sync_owned_conversations)
@@ -257,7 +239,6 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
 
             rc = process.returncode if process.returncode is not None else -1
             invalidate_auth = False
-            stamp_auth_ok = False
             async with runtime.changed:
                 runtime.active_turn = False
                 was_cancelled = runtime.completed_step_cancelled or runtime.headless_steer_preempted
@@ -299,8 +280,6 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                         runtime.failure = "Antigravity exited before starting the turn."
                     if is_agy_session_auth_error(runtime.failure):
                         invalidate_auth = True
-                    elif runtime.failure is None and rc == 0:
-                        stamp_auth_ok = True
                 if runtime.failure is not None or (
                     not runtime.has_ready_steers and not runtime.queue
                 ):
@@ -313,13 +292,6 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     environment=env,
                 )
                 runtime.notify_auth_required(True)
-            elif stamp_auth_ok:
-                await asyncio.to_thread(
-                    write_agy_auth_stamp,
-                    executable,
-                    status="ok",
-                    environment=env,
-                )
             if runtime.on_model_selection_changed is not None:
                 runtime.on_model_selection_changed()
     except Exception as error:
@@ -369,7 +341,7 @@ async def stop_agy_headless_turn(runtime: AntigravityAgentRuntime) -> None:
         runtime.headless_in_flight_steps.clear()
         runtime.headless_steer_preempted = False
         runtime.headless_stop_error = None
-        runtime.subagents.pending_step_spawns = 0
+        runtime.subagents.clear_pending_spawns()
         if runtime.headless_active:
             runtime.queue.clear()
             runtime.awaiting_turn_start = False
@@ -466,6 +438,7 @@ def build_agy_headless_command(
             env.pop(env_key, None)
         else:
             env[env_key] = env_value
+    env.update(loopback_no_proxy_overrides(env))
     if os.name == "nt" and (runner_dir := env.get(RUNNER_DIR_ENV, "").strip()):
         current_path = env.get("PATH", "")
         existing = {os.path.normcase(entry) for entry in current_path.split(os.pathsep) if entry}
@@ -476,7 +449,6 @@ def build_agy_headless_command(
 
 HEADLESS_STDIN_WRITE_TIMEOUT_SECONDS = 15.0
 HEADLESS_STREAM_POLL_INTERVAL_SECONDS = 30.0
-HEADLESS_AUTH_TIMEOUT_SECONDS = 120.0
 HEADLESS_LEADER_EXIT_TIMEOUT_SECONDS = 3.0
 HEADLESS_STDERR_DRAIN_TIMEOUT_SECONDS = 2.0
 HEADLESS_PROCESS_WAIT_TIMEOUT_SECONDS = 2.0
@@ -575,7 +547,6 @@ async def _handle_headless_turn_result_stdin(
             )
         except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
             await asyncio.to_thread(runtime.sync_owned_conversations)
-            await asyncio.to_thread(write_agy_auth_stamp, executable, status="ok", environment=env)
             async with runtime.changed:
                 runtime.pending_delivery = None
                 runtime.awaiting_turn_start = False
@@ -587,14 +558,13 @@ async def _handle_headless_turn_result_stdin(
 
     # 2. Current turn settled cleanly: release `wait_for_settle()` and park the warm daemon at 0 CPU.
     await asyncio.to_thread(runtime.sync_owned_conversations)
-    await asyncio.to_thread(write_agy_auth_stamp, executable, status="ok", environment=env)
     async with runtime.changed:
         runtime.active_turn = False
         runtime.pending_delivery = None
         runtime.awaiting_turn_start = False
         runtime.awaiting_start_deadline = None
         runtime.headless_in_flight_steps.clear()
-        runtime.subagents.pending_step_spawns = 0
+        runtime.subagents.clear_pending_spawns()
         if not runtime.queue and not runtime.has_ready_steers:
             runtime.workflow_turn_active = False
         runtime.changed.notify_all()
@@ -797,7 +767,7 @@ async def apply_agy_headless_stream_line(
     if not isinstance(event, dict):
         return None
 
-    bind_stream_conversation_id(runtime, event.get("conversation_id"))
+    await bind_stream_conversation_id(runtime, event.get("conversation_id"))
     kind = event.get("event")
     if kind == "init":
         async with runtime.changed:
@@ -821,7 +791,7 @@ async def apply_agy_headless_stream_line(
                     runtime.changed.notify_all()
         step_conv_id = step.get("conversation_id")
         if step_conv_id and step_conv_id != event.get("conversation_id"):
-            bind_stream_conversation_id(runtime, step_conv_id)
+            await bind_stream_conversation_id(runtime, step_conv_id)
         step_type = str(step.get("step_type") or "")
         state = str(step.get("state") or "").upper()
         if step_type in {"tool", "subagent"} or "subagent_info" in step:
@@ -852,7 +822,7 @@ async def apply_agy_headless_stream_line(
         res = event.get("result")
         if not isinstance(res, dict):
             return None
-        bind_stream_conversation_id(runtime, res.get("conversation_id"))
+        await bind_stream_conversation_id(runtime, res.get("conversation_id"))
         if runtime.pending_delivery is not None or runtime.awaiting_turn_start:
             async with runtime.changed:
                 if runtime.pending_delivery is not None or runtime.awaiting_turn_start:
@@ -870,6 +840,20 @@ async def apply_agy_headless_stream_line(
     return None
 
 
-def bind_stream_conversation_id(runtime: AntigravityAgentRuntime, raw_id: object) -> None:
-    """Persist and own a newly reported `conversation_id` UUID from `stream-json` onto `runtime`."""
-    runtime.bind_conversation_id(raw_id)
+async def bind_stream_conversation_id(runtime: AntigravityAgentRuntime, raw_id: object) -> None:
+    """Persist and own a newly reported `conversation_id` UUID from `stream-json` off-loop."""
+    sync_plan = runtime.register_conversation_id(raw_id)
+    if sync_plan is None:
+        return
+    normalized_id, id_changed, in_flight = sync_plan
+    has_owned = await asyncio.to_thread(
+        runtime.finish_conversation_sync,
+        normalized_id,
+        write_id_file=id_changed,
+        in_flight=in_flight,
+    )
+    runtime.apply_conversation_sync_result(
+        normalized_id,
+        id_changed=id_changed,
+        has_owned_transcript=has_owned,
+    )

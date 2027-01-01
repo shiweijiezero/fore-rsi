@@ -1,58 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Select workflow deployment mode from SQLite node 0 integrity and candidate hook scope.
+"""Select inner workflow deployment mode from SQLite node 0 integrity and candidate validity.
 
 Decision flow:
     plan_workflow_deployment --> _check_baseline_zero_integrity(lineage.sqlite3)
-                             --> check changed_symbols against STRUCTURAL_RELOAD_TRIGGERS
-                             --> emit live_overlay | stop_and_resume | clean_relaunch
+                             --> check candidate_valid & active_workflow.json rollback history
+                             --> emit step_boundary_switch | reject_candidate | clean_relaunch
 """
 
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Set
 from dataclasses import dataclass
 from typing import Literal
 
 __all__ = [
-    "OVERLAY_DELEGATED_HOOKS",
-    "STRUCTURAL_RELOAD_TRIGGERS",
+    "ACTIVE_WORKFLOW_FILENAME",
     "DeploymentDecision",
     "DeploymentMode",
     "plan_workflow_deployment",
 ]
 
-DeploymentMode = Literal["live_overlay", "stop_and_resume", "clean_relaunch"]
-
-OVERLAY_DELEGATED_HOOKS: frozenset[str] = frozenset(
-    {
-        "workflow_name",
-        "prompts_dirs",
-        "skills",
-        "knowledge",
-        "knowledge_dirs",
-        "explorer_quota_cap",
-        "extra_prompt_context",
-        "effective_team_roles",
-        "extra_role_tools",
-        "compaction_reanchor_paths",
-        "handoff_sections",
-        "validate_direction_submission",
-        "validate_exploration_submission",
-        "validate_experiment_report",
-        "validate_conclusion_submission",
-    }
-)
-STRUCTURAL_RELOAD_TRIGGERS: frozenset[str] = frozenset(
-    {
-        "__init__",
-        "agent_roles",
-        "extra_subflow_workers",
-        "run_workflow",
-    }
-)
+DeploymentMode = Literal["step_boundary_switch", "reject_candidate", "clean_relaunch"]
+ACTIVE_WORKFLOW_FILENAME = "active_workflow.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +32,7 @@ class DeploymentDecision:
 
     mode: DeploymentMode
     baseline_clean: bool
-    overlay_compatible: bool
+    candidate_valid: bool
     rationale: str
 
 
@@ -69,48 +40,48 @@ def plan_workflow_deployment(
     connection: sqlite3.Connection,
     *,
     expected_requests: int,
-    changed_symbols: Set[str],
+    candidate_valid: bool,
     in_flight_remaining_seconds: float = 0.0,
     in_flight_rerun_seconds: float = 0.0,
 ) -> DeploymentDecision:
-    """Select the lightest sound deployment mode for a candidate workflow directory.
+    """Select the lightest sound deployment mode for an immutable candidate workflow directory.
 
     Flow:
         _check_baseline_zero_integrity --> if invalid: return clean_relaunch
-                                       --> intersect changed_symbols with STRUCTURAL_RELOAD_TRIGGERS
-                                             +-- empty ------> return live_overlay
-                                             +-> non-empty --> return stop_and_resume (+ drain hint)
+                                       --> check candidate_valid
+                                             +-- False --> return reject_candidate
+                                             +-> True ---> return step_boundary_switch (+ drain hint)
 
-    Called by an outer `rsi-default` seat before mutating `runtime/.workflow-switch` or
-    stopping an inner session. Performs read-only SQLite queries without mutating `connection`.
+    Called by an outer `rsi-default` seat before invoking `switch_inner_workflow` (which updates
+    `runtime/active_workflow.json`) or stopping an inner session. Read-only on `connection`.
     """
     baseline_ok, baseline_note = _check_baseline_zero_integrity(connection, expected_requests)
-    structural_edits = sorted(changed_symbols & STRUCTURAL_RELOAD_TRIGGERS)
-    overlay_ok = len(structural_edits) == 0
 
     if not baseline_ok:
         return DeploymentDecision(
             mode="clean_relaunch",
             baseline_clean=False,
-            overlay_compatible=overlay_ok,
+            candidate_valid=candidate_valid,
             rationale=f"Corrupted node 0 requires clean relaunch: {baseline_note}",
         )
-    if overlay_ok:
+    if not candidate_valid:
         return DeploymentDecision(
-            mode="live_overlay",
+            mode="reject_candidate",
             baseline_clean=True,
-            overlay_compatible=True,
-            rationale="Verified node 0 and overlay-scoped edits qualify for .workflow-switch.",
+            candidate_valid=False,
+            rationale="Candidate workflow failed pre-switch syntax, import, or template validation.",
         )
     should_drain = 0.0 < in_flight_remaining_seconds < 0.25 * in_flight_rerun_seconds
     drain_note = (
-        "Drain active run before stopping." if should_drain else "Stop immediately and resume."
+        "Drain active run before switching."
+        if should_drain
+        else "Eligible for immediate switch_inner_workflow."
     )
     return DeploymentDecision(
-        mode="stop_and_resume",
+        mode="step_boundary_switch",
         baseline_clean=True,
-        overlay_compatible=False,
-        rationale=f"Structural edits {structural_edits} require host reload. {drain_note}",
+        candidate_valid=True,
+        rationale=f"Verified node 0 and validated immutable workflow directory. {drain_note}",
     )
 
 

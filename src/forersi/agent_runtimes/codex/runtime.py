@@ -48,7 +48,7 @@ from forersi.agent_runtimes.codex.app_server import (
     CodexAppServerError,
     codex_context_config_overrides,
     configured_codex_model,
-    read_codex_effective_config,
+    read_codex_config_toml,
     resolve_codex_auto_compact_tokens,
 )
 from forersi.agent_runtimes.codex.threads import (
@@ -168,7 +168,7 @@ class CodexAgentRuntime(AgentRuntime):
         self.last_codex_home: Path | None = None
         self.last_profile_home: Path | None = None
         self.launched_system_prompt: str | None = None
-        self.launched_directories: tuple[Path, ...] = self.accessible_directories()
+        self.launched_directories: tuple[Path, ...] = ()
         self.launched_skill_directories: tuple[Path, ...] = self.skill_directories
         self.abort_in_progress = False
         self.abort_done_event = asyncio.Event()
@@ -528,7 +528,6 @@ class CodexAgentRuntime(AgentRuntime):
             self.launched_max_subagents != self.agent_config.max_subagents
             or self.launched_context_settings != current_context
             or self.launched_system_prompt != self.effective_system_prompt()
-            or self.launched_directories != self.accessible_directories()
             or self.launched_skill_directories != self.skill_directories
         ):
             self.config_restart_pending = True
@@ -652,6 +651,22 @@ class CodexAgentRuntime(AgentRuntime):
             sqlite_homes=tuple(homes),
         )
         await self.close_app_server()
+
+    async def try_reset_conversation_in_place(self) -> bool | None:
+        """Archive the active Codex thread and open a fresh `thread/start` on the warm `app-server`."""
+        server = self.app_server
+        if server is None or not self.has_live_headless_process() or self.turn_active:
+            return None
+        try:
+            with suppress(OSError):
+                await asyncio.to_thread(self.snapshot_active_thread)
+            archived = await self.archive_active_conversation()
+            self.launched_system_prompt = self.effective_system_prompt()
+            await self.bind_conversation(server, existing=None)
+            return archived
+        except (OSError, TimeoutError, WebSocketException, CodexAppServerError, sqlite3.Error):
+            await self.close_app_server()
+            return None
 
     async def archive_active_conversation(self) -> bool:
         """Archive the active Codex thread and clear in-memory thread handles."""
@@ -1262,11 +1277,7 @@ class CodexAgentRuntime(AgentRuntime):
                 cwd=resolved_cwd,
             )
             env_overrides["CODEX_HOME"] = str(merged_home)
-            native = await read_codex_effective_config(
-                executable,
-                codex_home=merged_home,
-                cwd=resolved_cwd,
-            )
+            native = read_codex_config_toml(merged_home, cwd=resolved_cwd)
             context_overrides = codex_context_config_overrides(
                 native,
                 merged_home,

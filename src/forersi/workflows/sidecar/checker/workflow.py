@@ -990,6 +990,7 @@ class SidecarCheckerWorkflow(
                         if member.state == AgentState.RUNNING and await member.preempt_and_steer(
                             cleaned_msg,
                             sender=effective_sender,
+                            queue_if_idle=False,
                         ):
                             self._preempted_in_turn.setdefault(member.agent_name, []).append(
                                 cleaned_msg

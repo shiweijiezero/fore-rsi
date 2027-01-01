@@ -1192,25 +1192,36 @@ async def check_team_backends_ready(
         for allocation in allocations
         if allocation.quota != 0
     }
-    installed_harnesses: set[str] = set()
+    unique_harnesses = list(dict.fromkeys(h for h, _ in distinct_targets))
+    install_results = await asyncio.gather(
+        *(get_agent_runtime_class(h).ensure_installed() for h in unique_harnesses),
+        return_exceptions=True,
+    )
+    for target_harness, install_res in zip(unique_harnesses, install_results, strict=True):
+        if isinstance(install_res, BaseException):
+            if isinstance(install_res, (OSError, CalledProcessError, RuntimeError)):
+                return f"could not install or locate {target_harness!r} CLI: {install_res}"
+            raise install_res
+
+    standby_results = await asyncio.gather(
+        *(
+            get_agent_runtime_class(target_harness).can_open_standby(
+                model=model,
+                session_dir=workflow.session_directory,
+            )
+            for target_harness, model in distinct_targets
+        )
+    )
+
     is_top_level_workflow = getattr(workflow, "attached_parent", None) is None
     entry_harness = canonical_harness_name(
         workflow.config.harness or workflow.default_agent_config.harness
     )
     entry_model = workflow.config.entry_model
 
-    for target_harness, model in distinct_targets:
+    for (target_harness, model), ready in zip(distinct_targets, standby_results, strict=True):
         runtime_class = get_agent_runtime_class(target_harness)
-        if target_harness not in installed_harnesses:
-            try:
-                await runtime_class.ensure_installed()
-            except (OSError, CalledProcessError, RuntimeError) as error:
-                return f"could not install or locate {target_harness!r} CLI: {error}"
-            installed_harnesses.add(target_harness)
-        if not await runtime_class.can_open_standby(
-            model=model,
-            session_dir=workflow.session_directory,
-        ):
+        if not ready:
             workflow.set_harness_auth_required(runtime_class.harness_name, True)
             return (
                 f"{target_harness!r} credentials (or workspace trust) are missing for model {model!r}. "

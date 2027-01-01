@@ -125,6 +125,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     harness_name = "claude"
     has_native_web_fetch: ClassVar[bool] = True
     supports_ephemeral_subagent = True
+    supports_ephemeral_budget = True
     START_ACK_TIMEOUT_SECONDS = 30.0
 
     def __init__(
@@ -165,7 +166,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.launched_max_subagents: int | None = agent_config.max_subagents
         self.launched_context_settings: int = agent_config.auto_compact_tokens
         self.launched_tool_names: tuple[str, ...] = tuple(tool.__name__ for tool in self.tools)
-        self.launched_directories: tuple[Path, ...] = self.accessible_directories()
+        self.launched_directories: tuple[Path, ...] = ()
         self.launched_skill_directories: tuple[Path, ...] = self.skill_directories
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
@@ -320,12 +321,24 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             session_env_overrides=self.member_session_key_overrides(),
         )
         self.profile_environment.update(context_env)
+        skill_plugin_dir: Path | None = None
+        if self.skill_directories:
+            from forersi.workflow_runtimes.knowledge.skills import (
+                ensure_claude_skill_plugin_dir,
+                session_skills_root,
+            )
+
+            skill_plugin_dir = ensure_claude_skill_plugin_dir(
+                self.skill_directories,
+                base_root=session_skills_root(self.workflow_directory),
+            )
         disallowed_tools = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"]
         if self.agent_config.max_subagents == 0:
             disallowed_tools.extend(["Task", "Agent"])
         permission_flags = role_tool_permission_flags(
             "claude",
             writable=True,
+            allow_skills=skill_plugin_dir is not None,
             extra_allowed=tuple(f"mcp__forersi__{tool.__name__}" for tool in self.tools),
             extra_disallowed=disallowed_tools,
         )
@@ -363,18 +376,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             options.extend(["--autocompact", str(auto_compact_window)])
         if self.agent_config.effort is not None:
             options.extend(["--effort", self.agent_config.effort])
-        skill_plugin_dir: Path | None = None
-        if self.skill_directories:
-            from forersi.workflow_runtimes.knowledge.skills import ensure_claude_skill_plugin_dir
-
-            skill_plugin_dir = ensure_claude_skill_plugin_dir(self.skill_directories)
-            if skill_plugin_dir is not None:
-                options.extend(["--plugin-dir", str(skill_plugin_dir)])
-                if not any(
-                    skill_plugin_dir.is_relative_to(accessible)
-                    for accessible in self.launched_directories
-                ):
-                    options.extend(["--add-dir", str(skill_plugin_dir)])
+        if skill_plugin_dir is not None:
+            options.extend(["--plugin-dir", str(skill_plugin_dir)])
+            if not any(
+                skill_plugin_dir.is_relative_to(accessible)
+                for accessible in self.launched_directories
+            ):
+                options.extend(["--add-dir", str(skill_plugin_dir)])
         if disable_slash_commands_when_no_skills and skill_plugin_dir is None:
             options.append("--disable-slash-commands")
         instructions = self._write_instructions_unless_frozen(system_prompt)
@@ -449,6 +457,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "--verbose",
             "--include-hook-events",
             "--forward-subagent-text",
+            *(("--allow-account-switch",) if "--resume" in common_options else ()),
             *common_options,
         ]
         if instructions.is_file() and instructions.stat().st_size > 0:
@@ -1438,7 +1447,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             self.launched_max_subagents != self.agent_config.max_subagents
             or self.launched_context_settings != current_context
             or self.launched_tool_names != current_tools
-            or self.launched_directories != self.accessible_directories()
             or self.launched_skill_directories != self.skill_directories
         ):
             self.config_restart_pending = True
@@ -1984,6 +1992,53 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         return await cached_account_auth_probe(cache_key, executable, watched, probe)
 
     @classmethod
+    async def resolve_ephemeral_model(
+        cls,
+        executable: Path,
+        *,
+        model: str | None = None,
+        timeout_seconds: float | None = None,
+        context_scope_root: Path | None = None,
+    ) -> str | None:
+        """Resolve Claude Code's effective model locally from profile config without spawning a CLI."""
+        _ = executable, timeout_seconds
+        cwd = (context_scope_root or Path.cwd()).expanduser().resolve()
+        _, _, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
+            "claude",
+            cwd=cwd,
+            context_scope_root=context_scope_root,
+            extra_directories=(),
+            prompt="resolve_ephemeral_model",
+            model=model,
+            profile_id=None,
+        )
+        profile = resolve_profile_config_dir("claude", effective_profile).resolve()
+        selected_model, _, _ = resolve_claude_launch_context(
+            profile,
+            cwd,
+            requested_model=model,
+            resuming_in_place=False,
+            session_env_overrides=key_overrides,
+        )
+        if selected_model:
+            return selected_model
+        if model and model.strip():
+            return model.strip()
+        from forersi.agent_runtimes.claude_code.context_window import load_claude_context_settings
+
+        settings, effective_env, _ = load_claude_context_settings(
+            profile,
+            cwd,
+            session_env_overrides=key_overrides,
+        )
+        raw_default = (
+            effective_env.get("ANTHROPIC_MODEL")
+            or settings.get("model")
+            or effective_env.get("ANTHROPIC_DEFAULT_MODEL")
+        )
+        return raw_default.strip() if isinstance(raw_default, str) and raw_default.strip() else None
+
+    @classmethod
     async def run_ephemeral_subagent(
         cls,
         executable: Path,
@@ -1996,6 +2051,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         extra_directories: Sequence[Path] = (),
         skill_directories: Sequence[Path] = (),
         read_only: bool = False,
+        max_cost_usd: float | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
@@ -2027,59 +2083,79 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         disallowed = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "Task", "Agent"]
         if read_only:
             disallowed.extend(["WebSearch", "WebFetch"])
-        skill_plugin_dir: Path | None = None
-        if skill_directories:
-            from forersi.workflow_runtimes.knowledge.skills import ensure_claude_skill_plugin_dir
-
-            skill_plugin_dir = ensure_claude_skill_plugin_dir(skill_directories)
-        extra_candidates = (
-            (*extra_directories, skill_plugin_dir)
-            if skill_plugin_dir is not None
-            else tuple(extra_directories)
-        )
-        resolved_extra_dirs = tuple(
-            Path(item).expanduser().resolve() for item in extra_candidates if Path(item).exists()
-        )
-        add_dir_args: list[str] = []
-        for directory in dict.fromkeys(resolved_extra_dirs):
-            add_dir_args.extend(["--add-dir", str(directory)])
-        if skill_plugin_dir is not None:
-            add_dir_args.extend(["--plugin-dir", str(skill_plugin_dir)])
-        if read_only and not resolved_extra_dirs:
-            permission_flags: tuple[str, ...] = ("--permission-mode", "dontAsk", "--tools", "")
-        else:
-            permission_flags = role_tool_permission_flags(
-                "claude",
-                writable=writable,
-                extra_disallowed=disallowed,
-            )
-        cmd = [
-            str(executable),
-            "-p",
-            "--output-format",
-            "json",
-            "--no-session-persistence",
-            *(("--bare",) if key_entry is not None and not skill_directories else ()),
-            *permission_flags,
-            *isolated_harness_cli_flags("claude"),
-            *add_dir_args,
-            *([] if skill_plugin_dir is not None else ["--disable-slash-commands"]),
-        ]
         settings_payload = build_claude_isolated_settings_payload(
             profile,
             scope_root,
             writable=writable,
         )
-        if selected_model is not None:
-            cmd.extend(["--model", selected_model])
-        if auto_compact_window is not None:
-            cmd.extend(["--autocompact", str(auto_compact_window)])
-        if effort is not None:
-            cmd.extend(["--effort", effort])
         with TemporaryDirectory(prefix="forersi-claude-sub-") as tmp_dir:
-            launch_cmd = list(cmd)
+            tmp_path = Path(tmp_dir)
+            skill_plugin_dir: Path | None = None
+            if skill_directories:
+                from forersi.workflow_runtimes.knowledge.skills import (
+                    ensure_claude_skill_plugin_dir,
+                )
+
+                skill_plugin_dir = ensure_claude_skill_plugin_dir(
+                    skill_directories,
+                    base_root=tmp_path / "skills-plugin",
+                )
+            extra_candidates = (
+                (*extra_directories, skill_plugin_dir)
+                if skill_plugin_dir is not None
+                else tuple(extra_directories)
+            )
+            resolved_extra_dirs = tuple(
+                Path(item).expanduser().resolve()
+                for item in extra_candidates
+                if Path(item).exists()
+            )
+            add_dir_args: list[str] = []
+            for directory in dict.fromkeys(resolved_extra_dirs):
+                add_dir_args.extend(["--add-dir", str(directory)])
+            if skill_plugin_dir is not None:
+                add_dir_args.extend(["--plugin-dir", str(skill_plugin_dir)])
+            if read_only and not resolved_extra_dirs:
+                permission_flags: tuple[str, ...] = ("--permission-mode", "dontAsk", "--tools", "")
+            else:
+                permission_flags = role_tool_permission_flags(
+                    "claude",
+                    writable=writable,
+                    allow_skills=skill_plugin_dir is not None,
+                    extra_disallowed=disallowed,
+                )
+            effective_env = apply_harness_profile_environment(
+                "claude",
+                profile_id=effective_profile,
+                extra_overrides={**context_env, **key_overrides},
+            )
+            use_bare = (
+                key_entry is not None
+                and bool(effective_env.get("ANTHROPIC_API_KEY", "").strip())
+                and not effective_env.get("ANTHROPIC_AUTH_TOKEN", "").strip()
+                and not skill_directories
+            )
+            launch_cmd = [
+                str(executable),
+                "-p",
+                "--output-format",
+                "json",
+                "--no-session-persistence",
+                *(("--bare",) if use_bare else ()),
+                *(("--max-budget-usd", f"{max_cost_usd:.6f}") if max_cost_usd is not None else ()),
+                *permission_flags,
+                *isolated_harness_cli_flags("claude"),
+                *add_dir_args,
+                *([] if skill_plugin_dir is not None else ["--disable-slash-commands"]),
+            ]
+            if selected_model is not None:
+                launch_cmd.extend(["--model", selected_model])
+            if auto_compact_window is not None:
+                launch_cmd.extend(["--autocompact", str(auto_compact_window)])
+            if effort is not None:
+                launch_cmd.extend(["--effort", effort])
             if settings_payload:
-                settings_file = Path(tmp_dir) / "settings.json"
+                settings_file = tmp_path / "settings.json"
                 write_private_text(
                     settings_file,
                     json.dumps(settings_payload, ensure_ascii=False) + "\n",
@@ -2089,11 +2165,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 launch_cmd,
                 cwd=cwd,
                 stdin_text=prompt,
-                env=apply_harness_profile_environment(
-                    "claude",
-                    profile_id=effective_profile,
-                    extra_overrides={**context_env, **key_overrides},
-                ),
+                env=effective_env,
                 timeout_seconds=timeout_seconds,
             )
         effective_fallback = selected_model or model
@@ -2114,6 +2186,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 )
             return replace(parsed, timed_out=True)
         parsed = parse_claude_ephemeral_json(stdout, fallback_model=effective_fallback)
+        if parsed.budget_exceeded:
+            return parsed
         if code != 0 and not parsed.output:
             detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
             raise EphemeralSubagentError(
@@ -2236,6 +2310,8 @@ def parse_claude_ephemeral_json(
             is_priced = est_ok
 
     result_text = str(parsed.get("result") or "").strip()
+    subtype = str(parsed.get("subtype") or "").strip().lower()
+    budget_exceeded = subtype == "error_max_budget_usd"
     result = EphemeralSubagentResult(
         harness="claude",
         model=detected_model,
@@ -2247,10 +2323,13 @@ def parse_claude_ephemeral_json(
         output_tokens=output_tokens,
         provider_cost_usd=provider_cost,
         completed_rounds=num_turns,
+        budget_exceeded=budget_exceeded,
         accumulated_cost_usd=accumulated_cost,
         is_priced=is_priced,
         peak_input_tokens=peak_input,
     )
+    if budget_exceeded:
+        return result
     if parsed.get("is_error") is True:
         raise EphemeralSubagentError(
             f"Ephemeral `claude -p` returned an error: {parsed.get('result') or raw_text}",

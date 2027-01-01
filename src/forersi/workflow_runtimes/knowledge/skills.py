@@ -20,6 +20,7 @@ mirrors, and managed `rsi-default` inner sessions stay self-contained.
 
 from __future__ import annotations
 
+import atexit
 import functools
 import hashlib
 import json
@@ -34,6 +35,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
+from tempfile import mkdtemp
 
 from forersi.agent_runtimes.isolation import (
     SKIPPED_SKILL_WALK_DIRS as _SKIPPED_SKILL_WALK_DIRS,
@@ -80,6 +82,18 @@ CLAUDE_PLUGIN_JSON_FILENAME = "plugin.json"
 
 _SOURCE_REPO_ROOT = Path(__file__).resolve().parents[4]
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_PROCESS_CLAUDE_SHARDS_DIR: Path | None = None
+
+
+def _process_claude_skill_shards_root() -> Path:
+    """Return a process-scoped temp root for ad-hoc Claude skill shards, removed at process exit."""
+    global _PROCESS_CLAUDE_SHARDS_DIR
+    if _PROCESS_CLAUDE_SHARDS_DIR is not None and _PROCESS_CLAUDE_SHARDS_DIR.is_dir():
+        return _PROCESS_CLAUDE_SHARDS_DIR
+    root = Path(mkdtemp(prefix="forersi-claude-skill-shards-")).resolve()
+    _PROCESS_CLAUDE_SHARDS_DIR = root
+    atexit.register(remove_directory_tree, root, ignore_errors=True)
+    return root
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,11 +298,12 @@ def discover_available_skills(
     """Discover all valid leaf skills across `local/skills/`, `skills/`, user config, and packaged roots."""
     base_wd = (working_directory or Path.cwd()).expanduser().resolve()
     roots = candidate_skill_roots(base_wd)
-    raw_matches: list[tuple[Path, str, str, str]] = []
+    raw_matches: list[tuple[Path, str, str, str, str]] = []
     seen_dirs: set[Path] = set()
-    seen_names: set[str] = set()
+    seen_rel_keys: set[str] = set()
 
     for tier, root_dir in roots:
+        resolved_root = root_dir.resolve()
         for leaf_dir in _collect_leaf_skill_dirs(root_dir):
             resolved_dir = leaf_dir.resolve()
             if resolved_dir in seen_dirs:
@@ -299,28 +314,46 @@ def discover_available_skills(
                 continue
             skill_file = resolved_dir / SKILL_FILENAME
             name, description = parse_skill_frontmatter(skill_file)
-            norm_name = _sanitize_skill_slug(name or resolved_dir.name).lower()
+            rel_path = resolved_dir.relative_to(resolved_root).as_posix()
+            rel_key = rel_path.lower()
             seen_dirs.add(resolved_dir)
-            if norm_name and norm_name in seen_names:
+            if rel_key in seen_rel_keys:
                 continue
-            if norm_name:
-                seen_names.add(norm_name)
-            raw_matches.append((resolved_dir, tier, name, description))
+            seen_rel_keys.add(rel_key)
+            raw_matches.append((resolved_dir, tier, name, description, rel_path))
 
     if not raw_matches:
         return ()
-    slugs = _assign_unique_skill_slugs([directory for directory, _, _, _ in raw_matches])
-    return tuple(
-        ResolvedSkill(
-            slug=slug,
-            name=name,
-            description=description,
-            source_directory=directory,
-            skill_file=directory / SKILL_FILENAME,
-            origin=tier,
+    dir_counts: dict[str, int] = {}
+    name_counts: dict[str, int] = {}
+    for resolved_dir, _, name, _, _ in raw_matches:
+        dir_key = _sanitize_skill_slug(resolved_dir.name).lower()
+        name_key = _sanitize_skill_slug(name or resolved_dir.name).lower()
+        dir_counts[dir_key] = dir_counts.get(dir_key, 0) + 1
+        name_counts[name_key] = name_counts.get(name_key, 0) + 1
+
+    results: list[ResolvedSkill] = []
+    for resolved_dir, tier, name, description, rel_path in raw_matches:
+        leaf_slug = _sanitize_skill_slug(resolved_dir.name)
+        dir_key = leaf_slug.lower()
+        name_key = _sanitize_skill_slug(name or resolved_dir.name).lower()
+        display_slug = (
+            rel_path
+            if (dir_counts.get(dir_key, 0) > 1 or name_counts.get(name_key, 0) > 1)
+            and "/" in rel_path
+            else leaf_slug
         )
-        for (directory, tier, name, description), slug in zip(raw_matches, slugs, strict=True)
-    )
+        results.append(
+            ResolvedSkill(
+                slug=display_slug,
+                name=name,
+                description=description,
+                source_directory=resolved_dir,
+                skill_file=resolved_dir / SKILL_FILENAME,
+                origin=tier,
+            )
+        )
+    return tuple(results)
 
 
 def load_snapshotted_session_skills(session_directory: Path) -> tuple[SnapshottedSkill, ...]:
@@ -407,40 +440,21 @@ def snapshot_session_skills(
 
     merged_by_slug: dict[str, SnapshottedSkill] = {}
     slug_by_source: dict[str, str] = {}
-    slug_by_name: dict[str, str] = {}
-    stale_duplicate_dirs: list[Path] = []
     for item in existing:
-        norm_existing_name = _sanitize_skill_slug(item.name or item.slug).lower()
-        canonical_slug = slug_by_name.get(norm_existing_name)
-        if canonical_slug is not None and canonical_slug != item.slug:
-            base_prefix = f"{canonical_slug}-"
-            if item.slug.startswith(base_prefix) and item.slug[len(base_prefix) :].isdecimal():
-                stale_duplicate_dirs.append(item.directory)
-                continue
         merged_by_slug[item.slug] = item
         slug_by_source[item.source_directory] = item.slug
-        if norm_existing_name:
-            slug_by_name.setdefault(norm_existing_name, item.slug)
-    for stale_dir in stale_duplicate_dirs:
-        if stale_dir.exists() and not stale_dir.is_symlink():
-            remove_directory_tree(stale_dir, ignore_errors=True)
 
     for skill in resolved_skills:
         source_str = str(skill.source_directory.resolve())
-        norm_skill_name = _sanitize_skill_slug(skill.name or skill.slug).lower()
         if source_str in slug_by_source:
             target_slug = slug_by_source[source_str]
-        elif norm_skill_name and norm_skill_name in slug_by_name:
-            target_slug = slug_by_name[norm_skill_name]
         elif skill.slug not in merged_by_slug:
             target_slug = skill.slug
         else:
             existing_item = merged_by_slug[skill.slug]
-            norm_existing = _sanitize_skill_slug(existing_item.name or existing_item.slug).lower()
             if (
                 existing_item.source_directory == source_str
                 or skill.source_directory.resolve() == existing_item.directory.resolve()
-                or norm_existing == norm_skill_name
             ):
                 target_slug = skill.slug
             else:
@@ -462,8 +476,6 @@ def snapshot_session_skills(
         )
         merged_by_slug[target_slug] = snapshotted
         slug_by_source[source_str] = target_slug
-        if norm_skill_name:
-            slug_by_name[norm_skill_name] = target_slug
 
     if not additive:
         active_slugs = set(merged_by_slug)
@@ -531,7 +543,7 @@ def ensure_claude_skill_plugin_dir(
     shard_parent = (
         inferred_root / "shards"
         if inferred_root is not None
-        else (user_config_dir() / ".runtime-skill-shards")
+        else _process_claude_skill_shards_root()
     )
     shard_root = (shard_parent / f"plugin-{digest}").resolve()
     shard_skills = shard_root / "skills"

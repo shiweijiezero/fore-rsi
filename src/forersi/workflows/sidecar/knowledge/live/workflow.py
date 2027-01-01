@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -15,6 +16,7 @@ from typing import ClassVar
 
 from pydantic import Field
 
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.evaluation.metrics import EXPLORATION_MAP_FILENAME
@@ -27,6 +29,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     is_unprobed_draft_retirement,
 )
 from forersi.workflow_runtimes.knowledge.shared_docs import (
+    NATIVE_SEARCH_HARNESSES,
+    NETWORK_REACHABILITY_ENV_VAR,
     TARGET_PROFILE_FILENAME,
     probe_network_reachability,
     resolve_session_brief_path,
@@ -412,8 +416,20 @@ class SidecarKnowledgeLiveWorkflow(
                 lambda: has_settled_baseline(read_pool_items_safe(target_session))
             )
         )
-        clean_net = (network_reachability or "").strip()
-        net_state = clean_net or await asyncio.to_thread(probe_network_reachability)
+        env_net = os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
+        if env_net in ("open", "search_only", "offline"):
+            net_state = env_net
+        else:
+            clean_net = (network_reachability or "").strip()
+            if clean_net == "offline":
+                clean_net = ""
+            has_native_search = (
+                canonical_harness_name(self.default_agent_config.harness) in NATIVE_SEARCH_HARNESSES
+            )
+            net_state = clean_net or await asyncio.to_thread(
+                probe_network_reachability,
+                has_native_search=has_native_search,
+            )
         primary_lines, record_lines = await asyncio.to_thread(
             collect_primary_node_coordinates,
             target_session,

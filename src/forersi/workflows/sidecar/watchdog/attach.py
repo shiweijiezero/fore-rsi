@@ -193,7 +193,6 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
         ) -> None:
             assert isinstance(sub_base, SidecarWatchdogWorkflow)
             sub_base.attached_parent = parent
-            sub_base.cached_standby_targets = parent.cached_standby_targets
             sub_base.parent_prompts_dirs = bound_prompts
             sub_base.synced_parent_revision = bound_rev
             sub_base.synced_watchdog_allocations = bound_allocs

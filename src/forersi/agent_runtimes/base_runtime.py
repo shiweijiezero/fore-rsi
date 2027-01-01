@@ -53,6 +53,9 @@ from forersi.agent_runtimes.account_profiles import (
     session_key_launch_overrides,
     session_member_credential_tag,
 )
+from forersi.agent_runtimes.account_profiles.thinking_scrubber import (
+    sanitize_cross_org_thinking_signatures,
+)
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
@@ -60,6 +63,7 @@ from forersi.agent_runtimes.ephemeral import (
     merge_ephemeral_results,
     unpriced_budget_model_error,
 )
+from forersi.agent_runtimes.isolation import loopback_no_proxy_overrides
 from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.lifecycle.pane_activation import get_pane_activation_manager
 from forersi.agent_runtimes.quota_monitor import schedule_session_pool_quota_probe
@@ -334,6 +338,7 @@ class AgentRuntime(ABC):
         self.extra_directories: tuple[Path, ...] = tuple(
             dict.fromkeys(Path(directory).expanduser().resolve() for directory in extra_directories)
         )
+        self._frozen_accessible_directories: tuple[Path, ...] | None = None
         self.skill_directories: tuple[Path, ...] = ()
         self.extra_env_overrides: dict[str, str | None] = {}
         self.terminal_id: str | None = None
@@ -347,7 +352,9 @@ class AgentRuntime(ABC):
         self.on_seal_discarded_usage: Callable[[MemberUsage | None], None] | None = None
         self.ephemeral_subagent_count: Callable[[], int] | None = None
         self.tool_mcp_host = tool_mcp_host
+        self.allow_playwright_mcp: bool = False
         self.playwright_mcp_url: str | None = None
+        self._playwright_mcp_decided: bool = False
         self.tools = tuple(tools)
         self.tool_mcp = create_tool_mcp(self.tools)
         self.harness_directory = self.harness_dir(workflow_directory)
@@ -537,6 +544,9 @@ class AgentRuntime(ABC):
         if headless_only or dormant or not self.is_entry_pane:
             try:
                 await self._prepare_member_oauth_lease_and_quotas()
+                await self._scrub_cross_org_thinking_if_credential_changed(
+                    prior_stamp=self.launched_profile_stamp
+                )
                 await self.tool_mcp_host.publish(
                     self.tool_mcp,
                     address_file=self.mcp_address_file(),
@@ -573,6 +583,9 @@ class AgentRuntime(ABC):
         try:
             # Step 2: Expose this member's MCP tools on loopback and write its `.mcp-url` file.
             await self._prepare_member_oauth_lease_and_quotas()
+            await self._scrub_cross_org_thinking_if_credential_changed(
+                prior_stamp=self.launched_profile_stamp
+            )
             await self.tool_mcp_host.publish(
                 self.tool_mcp,
                 address_file=self.mcp_address_file(),
@@ -722,6 +735,9 @@ class AgentRuntime(ABC):
                 if self.workspace_id is None:
                     raise RuntimeError("Start the runtime before dispatching a workflow turn.")
                 await self._prepare_member_oauth_lease_and_quotas()
+                await self._scrub_cross_org_thinking_if_credential_changed(
+                    prior_stamp=self.launched_profile_stamp
+                )
                 if not self.is_entry_pane:
                     await manager.acquire_headless_turn_permit(self)
                     try:
@@ -772,6 +788,9 @@ class AgentRuntime(ABC):
         try:
             await asyncio.to_thread(self._ensure_agent_working_directory_exists)
             await self._prepare_member_oauth_lease_and_quotas()
+            await self._scrub_cross_org_thinking_if_credential_changed(
+                prior_stamp=self.launched_profile_stamp
+            )
             await self.ensure_playwright_mcp_url()
             await self.open_conversation()
             command = self.build_launch_command(
@@ -1042,6 +1061,8 @@ class AgentRuntime(ABC):
             )
             async with self.preempt_lock, self.message_lock:
                 purged = await self._purge_and_seal_unsettled_locked()
+                self._frozen_accessible_directories = None
+                self._playwright_mcp_decided = False
                 self.last_prompt_accepted = False
                 self.pending_missing_session_briefing_reason = None
                 self._pushed_dormant_signature = None
@@ -1051,13 +1072,24 @@ class AgentRuntime(ABC):
                 await self.rebind_live_entry_pane(focus=False)
             return purged
 
+    async def try_reset_conversation_in_place(self) -> bool | None:
+        """Reset to a zero-history native thread on an already-warm headless daemon without restart.
+
+        Returns `True`/`False` (whether a prior conversation was archived) when the warm process
+        was kept alive on a fresh thread/session, or `None` to fall back to stop + archive + suspend.
+        """
+        return None
+
     async def reset_conversation(self) -> bool:
         """Archive the active native conversation so the next turn starts from clean zero context.
 
         Rotation flow:
             hold `self.lifecycle` --> check `was_live_entry` --> hold `self.preempt_lock`, `self.message_lock`
-                --> `prepare_for_conversation_reset()` --> `archive_active_conversation()`
-                --> suspend non-dormant pane --> rebind live entry pane without stealing focus
+                +-- warm headless daemon supports in-place fresh thread (`Codex` / `Pi`)
+                |     --> `try_reset_conversation_in_place()` (zero process restart)
+                +-- otherwise
+                      --> `prepare_for_conversation_reset()` --> `archive_active_conversation()`
+                      --> suspend non-dormant pane --> rebind live entry pane without stealing focus
         """
         async with self.lifecycle:
             was_live_entry = (
@@ -1068,6 +1100,21 @@ class AgentRuntime(ABC):
                 and self.current_pane_state not in STANDBY_ENTRY_PANE_STATES
             )
             async with self.preempt_lock, self.message_lock:
+                self._frozen_accessible_directories = None
+                self._playwright_mcp_decided = False
+                if (
+                    self.headless_active
+                    and self.has_live_headless_process()
+                    and not self.is_entry_pane
+                    and not self.closed
+                    and not self.config_restart_pending
+                    and not self.profile_reload_pending
+                ):
+                    in_place = await self.try_reset_conversation_in_place()
+                    if in_place is not None:
+                        self.pending_delivery = None
+                        self._pushed_dormant_signature = None
+                        return in_place
                 await self.prepare_for_conversation_reset()
                 archived = await self.archive_active_conversation()
                 if self.workspace_id is not None and (archived or not self.dormant):
@@ -1610,6 +1657,81 @@ class AgentRuntime(ABC):
             return True
         return self.profile_reload_pending
 
+    def _credential_identity_path(self) -> Path:
+        """Return the per-member persisted `(profile_id, cred_tag)` marker path for `claude`/`pi`."""
+        return self.get_agent_file_path(".cred-identity")
+
+    def _scrub_and_record_credential_identity_sync(
+        self,
+        *,
+        prior_stamp: tuple[str, int, int, str] | None,
+        current_stamp: tuple[str, int, int, str],
+    ) -> int:
+        """Scrub `claude`/`pi` thinking signatures on `(profile_id, cred_tag)` change and persist it.
+
+        Must be called while holding `self.lifecycle` with no live CLI process running. Handles
+        in-process credential changes, cross-process resumes, and legacy pre-upgrade conversations
+        lacking `.cred-identity`; only advances `.cred-identity` when scrubbing completes without
+        read/write errors so failed scrubs retry on the next lifecycle boundary.
+        """
+        normalized = normalize_budget_harness_key(self.harness_name)
+        if normalized not in ("claude", "pi"):
+            return 0
+        current_identity = (current_stamp[0], current_stamp[3])
+        marker_path = self._credential_identity_path()
+        persisted_identity: tuple[str, str] | None = None
+        if marker_path.is_file():
+            with suppress(OSError, UnicodeError):
+                raw = marker_path.read_text(encoding="utf-8", errors="replace").strip()
+                if "\t" in raw:
+                    saved_profile, _, saved_tag = raw.partition("\t")
+                    persisted_identity = (saved_profile, saved_tag)
+        in_memory_changed = (
+            prior_stamp is not None and (prior_stamp[0], prior_stamp[3]) != current_identity
+        )
+        persisted_changed = (
+            persisted_identity is not None and persisted_identity != current_identity
+        )
+        legacy_untracked = persisted_identity is None and self.has_saved_conversation()
+        scrubbed = 0
+        if in_memory_changed or persisted_changed or legacy_untracked:
+            try:
+                scrubbed = sanitize_cross_org_thinking_signatures(
+                    normalized,
+                    self.workflow_directory,
+                    self.workgroup_name,
+                    self.agent_name,
+                    force=True,
+                    raise_on_error=True,
+                )
+            except (OSError, UnicodeError) as error:
+                logger.warning(
+                    "Cross-org thinking scrub incomplete for {}/{}; retaining previous credential marker: {}",
+                    self.workgroup_name,
+                    self.agent_name,
+                    error,
+                )
+                return 0
+        if in_memory_changed or persisted_changed or persisted_identity is None:
+            with suppress(OSError):
+                write_private_text(marker_path, f"{current_identity[0]}\t{current_identity[1]}\n")
+        return scrubbed
+
+    async def _scrub_cross_org_thinking_if_credential_changed(
+        self,
+        *,
+        prior_stamp: tuple[str, int, int, str] | None = None,
+    ) -> int:
+        """Offload `claude`/`pi` cross-org thinking scrubbing via `asyncio.to_thread` (caller holds `lifecycle`)."""
+        if normalize_budget_harness_key(self.harness_name) not in ("claude", "pi"):
+            return 0
+        current_stamp = self.current_credential_stamp()
+        return await asyncio.to_thread(
+            self._scrub_and_record_credential_identity_sync,
+            prior_stamp=prior_stamp,
+            current_stamp=current_stamp,
+        )
+
     def acknowledge_profile_reload(self) -> None:
         """Clear pending config/profile reload flags after starting or reconnecting onto active credentials."""
         self.launched_profile_stamp = self.current_credential_stamp()
@@ -1658,21 +1780,30 @@ class AgentRuntime(ABC):
                         return False
                     if self.headless_active and not self.dormant:
                         await self.suspend_to_dormant_pane()
-                await asyncio.to_thread(
-                    self.prepare_dormant_identity,
-                    system_prompt=self.effective_system_prompt(),
-                )
-                self.acknowledge_profile_reload()
-                return True
+                    await self._scrub_cross_org_thinking_if_credential_changed(
+                        prior_stamp=prior_stamp
+                    )
+                    await asyncio.to_thread(
+                        self.prepare_dormant_identity,
+                        system_prompt=self.effective_system_prompt(),
+                    )
+                    self.acknowledge_profile_reload()
+                    return True
             self.config_restart_pending = True
             self.profile_reload_pending = True
             return await self.reconnect(initial_state=self.current_pane_state)
-        await asyncio.to_thread(
-            self.prepare_dormant_identity,
-            system_prompt=self.effective_system_prompt(),
-        )
-        self.acknowledge_profile_reload()
-        return True
+        async with self.lifecycle:
+            if self.closed:
+                return False
+            if not self.dormant:
+                await self.suspend_to_dormant_pane()
+            await self._scrub_cross_org_thinking_if_credential_changed(prior_stamp=prior_stamp)
+            await asyncio.to_thread(
+                self.prepare_dormant_identity,
+                system_prompt=self.effective_system_prompt(),
+            )
+            self.acknowledge_profile_reload()
+            return True
 
     def effective_working_directory(self) -> Path:
         """Return the directory passed as process `cwd` for panes and headless background turns."""
@@ -1717,6 +1848,7 @@ class AgentRuntime(ABC):
                 and not self.has_saved_conversation()
             ):
                 return False
+            prior_stamp = self.launched_profile_stamp
             was_dormant = self.dormant
             target_dormant = (not self.is_entry_pane) or was_dormant
             if self.pane_id is not None:
@@ -1728,6 +1860,9 @@ class AgentRuntime(ABC):
                 async with self.preempt_lock, self.message_lock:
                     await self.suspend_to_dormant_pane()
                 if target_dormant:
+                    await self._scrub_cross_org_thinking_if_credential_changed(
+                        prior_stamp=prior_stamp
+                    )
                     await asyncio.to_thread(
                         self.prepare_dormant_identity,
                         system_prompt=self.effective_system_prompt(),
@@ -2059,7 +2194,15 @@ class AgentRuntime(ABC):
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 
     def accessible_directories(self) -> tuple[Path, ...]:
-        """Return minimal deduplicated resolved directories exposed to the CLI runtime via `--add-dir`."""
+        """Return the deduplicated directory tuple exposed via `--add-dir`.
+
+        Freezes only once this member holds a live or saved conversation so active warm KV caches
+        never restart due to transient subdirectory churn under `<session>`, while pre-Turn-1
+        setups, `reset_conversation()`, and newly provisioned external roots (`private_eval`,
+        inner RSI sessions, external `#0` workspaces) remain accurately included.
+        """
+        if self._frozen_accessible_directories is not None:
+            return self._frozen_accessible_directories
         resolved_workflow = self.workflow_directory.resolve()
         # `extra_directories` supplied by `workflow_accessible_directories()` already owns session
         # root exposure (including `exclude_private_eval=True` splitting). Fall back to
@@ -2072,16 +2215,45 @@ class AgentRuntime(ABC):
             for directory in (*base_roots, *self.skill_directories)
             if directory == resolved_workflow or directory.exists()
         ]
-        return prune_covered_directories(candidates)
+        computed = prune_covered_directories(candidates)
+        if (
+            self.has_saved_conversation()
+            or self.has_live_headless_process()
+            or self.has_live_pane_process()
+        ):
+            self._frozen_accessible_directories = computed
+        return computed
 
     def set_extra_directories(self, directories: Sequence[Path]) -> None:
-        """Update `extra_directories` and notify `refresh_agent_config()` when effective coverage changes."""
+        """Update `extra_directories`, preserving warm-conversation freeze for in-session churn.
+
+        Compares against `self._frozen_accessible_directories` (or `self.launched_directories`
+        when a live process already launched before freezing). Ignores subdirectories already
+        covered by the baseline roots (avoiding mid-session restarts and KV-cache invalidation),
+        but clears `_frozen_accessible_directories` and flags `config_restart_pending = True` on
+        live processes when a genuinely new external root outside the baseline appears on disk.
+        """
         normalized = prune_covered_directories(directories)
-        previous_accessible = self.accessible_directories()
-        if normalized != self.extra_directories:
-            self.extra_directories = normalized
-            if self.accessible_directories() != previous_accessible:
-                self.refresh_agent_config()
+        self.extra_directories = normalized
+        baseline = self._frozen_accessible_directories or tuple(
+            getattr(self, "launched_directories", ())
+        )
+        if not baseline:
+            return
+        resolved_workflow = self.workflow_directory.resolve()
+        for candidate in normalized:
+            if not candidate.exists():
+                continue
+            if candidate == resolved_workflow or any(
+                candidate.is_relative_to(root) for root in baseline
+            ):
+                continue
+            # A genuinely new external root outside the baseline roots appeared on disk;
+            # unfreeze and schedule a safe next-turn restart when a live process is active.
+            self._frozen_accessible_directories = None
+            if self.has_live_headless_process() or self.has_live_pane_process():
+                self.config_restart_pending = True
+            return
 
     def refresh_agent_config(self) -> None:
         """Sync on-disk role/instruction files when `self.agent_config` is updated mid-session."""
@@ -2139,17 +2311,51 @@ class AgentRuntime(ABC):
     # Shared MCP stdio bridge, member file paths, pane management, and rollback
     # -------------------------------------------------------------------------
 
+    def warm_playwright_mcp_if_allowed(self) -> None:
+        """Kick off background `@playwright/mcp` warmup strictly for allowed non-native-fetch roles."""
+        if self.has_native_web_fetch or not self.allow_playwright_mcp:
+            return
+        from forersi.agent_runtimes.tools.playwright_mcp import resolve_playwright_mcp_server
+
+        server = resolve_playwright_mcp_server(self.tool_mcp_host)
+        if server is not None:
+            server.start_background()
+
+    PLAYWRIGHT_FIRST_TURN_WAIT_SECONDS: ClassVar[float] = 2.0
+
     async def ensure_playwright_mcp_url(self) -> str | None:
-        """Lazily attach the session's shared Playwright MCP endpoint for non-native harnesses."""
-        if self.has_native_web_fetch:
+        """Attach `@playwright/mcp` frozen per conversation lifecycle to preserve KV-cache stability.
+
+        - Disallowed roles and harnesses with native web fetch always receive `None`.
+        - Once decided for this runtime/conversation (`_playwright_mcp_decided`), never flips
+          `None -> url` mid-conversation (preventing tool-list prefix invalidation), while still
+          allowing `forersi resume` to re-attach on a fresh runtime instance.
+        - On the first check for allowed roles, waits briefly (bounded, without swallowing
+          `CancelledError`) for background warmup so Playwright mounts cleanly without stalling.
+        """
+        if self.has_native_web_fetch or not self.allow_playwright_mcp:
             self.playwright_mcp_url = None
+            self._playwright_mcp_decided = True
             return None
+        if self._playwright_mcp_decided:
+            return self.playwright_mcp_url
         from forersi.agent_runtimes.tools.playwright_mcp import resolve_playwright_mcp_server
 
         server = resolve_playwright_mcp_server(self.tool_mcp_host)
         if server is None:
+            self._playwright_mcp_decided = True
             return self.playwright_mcp_url
-        self.playwright_mcp_url = await server.start()
+        if server.url is not None:
+            self.playwright_mcp_url = server.url
+            self._playwright_mcp_decided = True
+            return self.playwright_mcp_url
+        server.start_background()
+        bg_task = getattr(server, "_bg_start_task", None)
+        if bg_task is not None and not bg_task.done():
+            await asyncio.wait({bg_task}, timeout=self.PLAYWRIGHT_FIRST_TURN_WAIT_SECONDS)
+        if server.url is not None:
+            self.playwright_mcp_url = server.url
+        self._playwright_mcp_decided = True
         return self.playwright_mcp_url
 
     def tool_stdio_server(self) -> dict[str, object]:
@@ -2376,6 +2582,13 @@ class AgentRuntime(ABC):
             )
             if augmented_path and augmented_path != os.environ.get("PATH", ""):
                 pane_environment["PATH"] = augmented_path
+        effective_pane_env = dict(os.environ)
+        for env_key, env_value in pane_environment.items():
+            if env_value is None:
+                effective_pane_env.pop(env_key, None)
+            else:
+                effective_pane_env[env_key] = env_value
+        pane_environment.update(loopback_no_proxy_overrides(effective_pane_env))
         pane = await ensure_terminal_pane(
             self.terminal_session_name,
             key=self.pane_key,
@@ -3153,7 +3366,7 @@ def resolve_ephemeral_subagent_auth(
             "refusing to fall back to host OAuth credentials."
         )
     effective_profile = (
-        None
+        SIGNED_OUT_PROFILE_ID
         if key_entry is not None
         else (
             "default"

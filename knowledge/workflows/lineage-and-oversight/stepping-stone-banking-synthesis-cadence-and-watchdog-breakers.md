@@ -145,7 +145,7 @@ Stepping-stone banking and primary-evidence Watchdog circuit breakers proved dir
 
 | Campaign Stage | Preserved Stepping Stones (`status="reference"` class) | Absorbed Into Later Condition Leaders | Synthesis Outcome & Key Watchdog Circuit Breakers |
 | --- | --- | --- | --- |
-| Stage 1 (`34` new non-baseline nodes) | 4 non-baseline (`#3, #4, #6, #7`) | 3 / 4 formally absorbed (`#3, #4, #6 -> #9/#11/#12/#13`; `#7` had 0 mature children, 4-NIC setup reused in `#11`) | 11/17 multi-parent retired during early merge storm; Watchdog Review #1 falsified `#26` dead-branch code and set `min_quiet_seconds=360` |
+| Stage 1 (`34` new non-baseline nodes) | 4 non-baseline (`#3, #4, #6, #7`) | 3 / 4 formally absorbed (`#3, #4, #6 -> #9/#11/#12/#13`; `#7` had 0 mature children, 4-NIC setup reused in `#11`) | 11/17 multi-parent retired during early merge storm; Watchdog Review #1 falsified `#26` dead-branch code and widened `next_check_after_seconds` to 360 s |
 | Stage 2 (`117` new nodes) | 5 (`#15, #54, #210, #217, #221`) | 2 / 5 directly (`#15 -> #47`, `#217 -> #232`) | Bounded merges achieved 11/14 mature; Review #14 repaired orphaned slot quota deadlock; Review #177 preempted 7-compaction subset-merge spin (`#211`) |
 | Stage 3 (`83` new nodes) | 6 (`#20, #23, #27, #32, #34, #73`) | 6 / 6 (100% absorbed into `#31, #38, #43, #81`) | 2-to-5-parent syntheses drove final `+67.9% / +60.5% / +77.9%` leaders; Review #90 demoted `#22` after raw `prefill_hit` KL exposed `k3_kl_max=48.06` poisoning `#57` and `#59` |
 

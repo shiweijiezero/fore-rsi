@@ -851,7 +851,6 @@ class AttachedCheckerSidecar:
                 assert isinstance(sub_base, SidecarCheckerWorkflow)
                 sub_base.attached_parent = self.parent
                 sub_base.attached_ready = ready_event
-                sub_base.cached_standby_targets = self.parent.cached_standby_targets
                 sub_base.parent_prompts_dirs = prompts_dirs
                 self.subworkflow = sub_base
 

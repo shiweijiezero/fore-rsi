@@ -38,11 +38,15 @@ def sanitize_cross_org_thinking_signatures(
     old_profile: SavedAccountProfile | None = None,
     new_profile: SavedAccountProfile | None = None,
     force: bool = False,
+    raise_on_error: bool = False,
 ) -> int:
     """Scrub incompatible cross-org thinking blocks and signatures from Pi and Claude JSONL (#20/#27).
 
-    Called by `account_pool._commit_seat_profile_lease` whenever a seat switches OAuth profiles.
+    Called by `account_pool._commit_seat_profile_lease` whenever a seat switches OAuth profiles,
+    and by `AgentRuntime` under `self.lifecycle` before resuming on changed credentials.
     Returns the total number of stripped thinking blocks and signature fields across rewritten files.
+    When `raise_on_error=True`, re-raises the first `(OSError, UnicodeError)` after attempting all
+    targets so callers can defer advancing their credential-identity marker until scrubbing completes.
     """
     normalized = normalize_budget_harness_key(harness_key)
     if workflow_directory is None or (
@@ -63,17 +67,25 @@ def sanitize_cross_org_thinking_signatures(
             if (candidate := harness_dir / stem / "session.jsonl").is_file()
         ]
     else:
-        targets = _collect_claude_scrub_targets(harness_dir, stems, old_profile=old_profile)
+        targets = _collect_claude_scrub_targets(
+            harness_dir, stems, old_profile=old_profile, raise_on_error=raise_on_error
+        )
 
     drop_all_thinking = normalized == "claude"
     total_removed = 0
+    first_error: Exception | None = None
     seen_paths: set[Path] = set()
     for path in targets:
-        resolved = path.resolve()
+        try:
+            resolved = path.resolve()
+        except OSError as error:
+            if first_error is None:
+                first_error = error
+            continue
         if resolved in seen_paths:
             continue
         seen_paths.add(resolved)
-        with suppress(OSError, UnicodeError):
+        try:
             lines = resolved.read_text(encoding="utf-8").splitlines()
             rewritten: list[str] = []
             file_removed = 0
@@ -98,6 +110,11 @@ def sanitize_cross_org_thinking_signatures(
             if file_removed:
                 write_private_text(resolved, "\n".join(rewritten) + "\n")
                 total_removed += file_removed
+        except (OSError, UnicodeError) as error:
+            if first_error is None:
+                first_error = error
+    if raise_on_error and first_error is not None:
+        raise first_error
     return total_removed
 
 
@@ -192,6 +209,7 @@ def _collect_claude_scrub_targets(
     stems: Sequence[str],
     *,
     old_profile: SavedAccountProfile | None,
+    raise_on_error: bool = False,
 ) -> list[Path]:
     """Collect workflow-owned, unbound Turn-1 native profile, and subagent Claude JSONL files."""
     targets: list[Path] = []
@@ -215,8 +233,11 @@ def _collect_claude_scrub_targets(
                 matched_for_stem = True
             owned_subagents = project_dir / conversation_id / "subagents"
             if owned_subagents.is_dir():
-                with suppress(OSError):
+                if raise_on_error:
                     targets.extend(sorted(owned_subagents.glob("*.jsonl")))
+                else:
+                    with suppress(OSError):
+                        targets.extend(sorted(owned_subagents.glob("*.jsonl")))
             native_roots: list[Path] = []
             raw_native_profile = str(binding.get("native_profile") or "").strip()
             if raw_native_profile:
@@ -236,7 +257,11 @@ def _collect_claude_scrub_targets(
                         if native_subagents.is_dir():
                             targets.extend(sorted(native_subagents.glob("*.jsonl")))
         if not matched_for_stem and project_dir.is_dir():
-            with suppress(OSError):
+            if raise_on_error:
                 targets.extend(sorted(project_dir.glob("*.jsonl")))
                 targets.extend(sorted(project_dir.glob("*/subagents/*.jsonl")))
+            else:
+                with suppress(OSError):
+                    targets.extend(sorted(project_dir.glob("*.jsonl")))
+                    targets.extend(sorted(project_dir.glob("*/subagents/*.jsonl")))
     return targets

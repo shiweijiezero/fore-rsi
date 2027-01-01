@@ -14,7 +14,6 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal
 
-from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -499,6 +498,7 @@ class KnowledgeAgent(BaseAgent):
     """Sole `Knowledge` writer editing target `knowledge/` directly with atomic index rebuilds."""
 
     role_name = "Knowledge"
+    mounts_playwright_mcp = True
     enables_knowledge_search = True
     curation_tools = ExpectedToolCalls(
         step="curate_knowledge",
@@ -619,8 +619,27 @@ class KnowledgeAgent(BaseAgent):
 
     async def submit_knowledge_turn(
         self,
-        summary: str,
-        inspected_primary_paths: list[str],
+        summary: Annotated[
+            str,
+            Field(
+                min_length=1,
+                description=(
+                    "Concise factual summary of 9-section articles merged, rewritten, added, or "
+                    "deleted (or why zero durable cards warranted change)."
+                ),
+            ),
+        ],
+        inspected_primary_paths: Annotated[
+            list[str],
+            Field(
+                min_length=1,
+                description=(
+                    "Existing primary on-disk evidence files inspected firsthand during this turn "
+                    "(workspace source modules, raw `artifacts/`, raw transcripts, or cloned repos "
+                    "/ unpacked literature in `runtime/research/`)."
+                ),
+            ),
+        ],
     ) -> dict[str, object]:
         """Validate symlinks/links/25KB cap directly on target `knowledge/`, rebuild indexes, and sync FTS5."""
         self.require_tool_submission("submit_knowledge_turn")
@@ -1226,10 +1245,8 @@ class KnowledgeWorkflowBase[
         interpreted_intent: str | None = None,
         expanded_checks: list[str] | None = None,
     ) -> None:
-        """Persist `steer_knowledge` intent, steer an active `knowledge-1` turn in place, or queue once."""
+        """Persist `steer_knowledge` intent, preempt-and-steer an active `knowledge-1` turn, or queue once."""
         from forersi.workflow_runtimes.base_agent import AgentState
-        from forersi.workflow_runtimes.handoffs.turn_errors import TURN_RUNTIME_EXCEPTIONS
-        from forersi.workflow_runtimes.state_graph import format_direct_speaker_note
 
         cleaned = note.strip()
         merged_msg = format_operator_steering_directive(
@@ -1241,20 +1258,11 @@ class KnowledgeWorkflowBase[
         lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
         leads = lead_group.members_of_role(self.lead_role_cls) if lead_group is not None else []
         if merged_msg and leads and leads[0].state == AgentState.RUNNING:
-            steered_msg = format_direct_speaker_note(
-                BaseAgent.sender_label(self.coordinator),
+            steered_in_place = await leads[0].preempt_and_steer(
                 merged_msg,
-                multi_speaker=False,
+                sender=self.coordinator,
+                queue_if_idle=False,
             )
-            try:
-                async with asyncio.timeout(5.0):
-                    steered_in_place = await leads[0].send_message(
-                        steered_msg,
-                        mode="steer",
-                        sender=self.coordinator,
-                    )
-            except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
-                logger.warning("Could not steer {} in place: {}", leads[0].get_full_name(), error)
         async with self._steering_lock:
             self.checkpoint.steering_revision += 1
             await asyncio.to_thread(

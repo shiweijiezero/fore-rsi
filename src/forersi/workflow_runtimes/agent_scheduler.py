@@ -1537,11 +1537,26 @@ class AgentScheduler:
             quotas_mutated = self.transfer_depleted_role_quotas()
             if newly_exhausted or quotas_mutated:
                 self.notify_quota_state_changed()
-            return all(
+            slot_roles_ok = all(
                 self.has_healthy_role_quota(role)
                 for role, rs in self._slots.items()
                 if role not in self.entry_roles and any(spec.quota != 0 for spec in rs.values())
             )
+            companions_ok = all(
+                any(
+                    not self.is_pair_exhausted(
+                        canonical_harness_name(alloc.harness)
+                        if alloc.harness is not None
+                        else self.default_harness,
+                        alloc.model,
+                    )
+                    for alloc in comp_allocs
+                    if alloc.quota != 0
+                )
+                for comp_allocs in self.companion_allocations.values()
+                if any(alloc.quota != 0 for alloc in comp_allocs)
+            )
+            return slot_roles_ok and companions_ok
 
     def reconcile_harness_budget_exhaustion(self, still_exhausted: Mapping[str, str]) -> list[str]:
         """Clear previously budget-exhausted harnesses absent from `still_exhausted` and restore quotas."""

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import threading
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
@@ -38,6 +39,7 @@ from forersi.utils.paths import (
     read_unique_lines,
     write_private_text,
 )
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, wrap_windows_batch_command
 
 __all__ = [
     "CODEX_THREAD_TABLES",
@@ -372,82 +374,80 @@ def _evict_rollout_dir_index_cache(root: Path) -> None:
                 CODEX_ROLLOUT_DIR_INDEX_CACHE.pop(key, None)
 
 
-def _purge_codex_native_sqlite_threads(
+def _delete_native_codex_threads_cli(
+    codex_homes: Sequence[Path],
     sqlite_homes: Sequence[Path],
     thread_ids: Sequence[str],
 ) -> None:
-    """Delete unreferenced zero-progress `thread_ids` from Codex native `state*.sqlite` stores."""
+    """Delegate zero-progress Codex thread deletion to native `codex delete --force <uuid>`."""
+    from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+
     clean_ids = tuple(dict.fromkeys(tid.strip() for tid in thread_ids if tid and tid.strip()))
     if not clean_ids:
         return
-    placeholders = ", ".join("?" for _ in clean_ids)
-    seen_dbs: set[Path] = set()
-    for sqlite_dir in sqlite_homes:
-        if not sqlite_dir.is_dir():
-            continue
-        db_candidates: list[Path] = []
+    executable = CodexAgentRuntime.find_executable()
+    if executable is None:
+        return
+    resolved_codex_homes: list[Path] = []
+    seen_homes: set[Path] = set()
+    for candidate in codex_homes:
         with suppress(OSError):
-            db_candidates = sorted(sqlite_dir.glob("state*.sqlite"))
-        for db_path in db_candidates:
-            try:
-                resolved_db = db_path.resolve()
-                if resolved_db in seen_dbs or not resolved_db.is_file():
-                    continue
-                seen_dbs.add(resolved_db)
-            except OSError:
-                continue
-            try:
-                with closing(sqlite3.connect(db_path, timeout=5.0, isolation_level=None)) as conn:
-                    conn.execute("PRAGMA busy_timeout = 5000")
-                    conn.execute("PRAGMA foreign_keys = ON")
-                    with closing(
-                        conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-                    ) as cursor:
-                        existing_tables = {str(r[0]) for r in cursor.fetchall()}
-                    if "threads" not in existing_tables and not (
-                        existing_tables
-                        & {
-                            "thread_dynamic_tools",
-                            "thread_attachments",
-                            "guardian_review_feedback",
-                            "thread_read_receipts",
-                            "thread_spawn_edges",
-                            "session_model_ids",
-                        }
-                    ):
-                        continue
-                    with immediate_sqlite_transaction(conn):
-                        for child_table in (
-                            "thread_dynamic_tools",
-                            "thread_attachments",
-                            "guardian_review_feedback",
-                            "thread_read_receipts",
-                        ):
-                            if child_table in existing_tables:
-                                conn.execute(
-                                    f"DELETE FROM {child_table} WHERE thread_id IN ({placeholders})",
-                                    clean_ids,
-                                )
-                        if "thread_spawn_edges" in existing_tables:
-                            conn.execute(
-                                f"DELETE FROM thread_spawn_edges "
-                                f"WHERE parent_thread_id IN ({placeholders}) "
-                                f"OR child_thread_id IN ({placeholders})",
-                                (*clean_ids, *clean_ids),
-                            )
-                        if "session_model_ids" in existing_tables:
-                            conn.execute(
-                                f"DELETE FROM session_model_ids WHERE session_id IN ({placeholders})",
-                                clean_ids,
-                            )
-                        if "threads" in existing_tables:
-                            conn.execute(
-                                f"DELETE FROM threads WHERE id IN ({placeholders})",
-                                clean_ids,
-                            )
-            except (OSError, sqlite3.Error) as error:
-                logger.debug(
-                    "Failed to purge Codex native SQLite threads in {}: {}", db_path, error
+            resolved = candidate.expanduser().resolve()
+            if resolved.is_dir() and resolved not in seen_homes:
+                seen_homes.add(resolved)
+                resolved_codex_homes.append(resolved)
+    resolved_sqlite_homes: list[Path] = []
+    seen_sqlite: set[Path] = set()
+    for candidate in sqlite_homes:
+        with suppress(OSError):
+            resolved = candidate.expanduser().resolve()
+            if resolved.is_dir() and resolved not in seen_sqlite:
+                seen_sqlite.add(resolved)
+                resolved_sqlite_homes.append(resolved)
+    if not resolved_codex_homes:
+        resolved_codex_homes = list(resolved_sqlite_homes)
+
+    home_pairs: list[tuple[Path, Path | None]] = []
+    seen_pairs: set[tuple[Path, Path | None]] = set()
+    for home_dir in resolved_codex_homes:
+        pair = (home_dir, None)
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            home_pairs.append(pair)
+        for sqlite_dir in resolved_sqlite_homes:
+            if sqlite_dir != home_dir:
+                sep_pair = (home_dir, sqlite_dir)
+                if sep_pair not in seen_pairs:
+                    seen_pairs.add(sep_pair)
+                    home_pairs.append(sep_pair)
+
+    for home_dir, sqlite_dir in home_pairs:
+        env = {**os.environ, "CODEX_HOME": str(home_dir)}
+        if sqlite_dir is not None:
+            env["CODEX_SQLITE_HOME"] = str(sqlite_dir)
+        else:
+            env.pop("CODEX_SQLITE_HOME", None)
+        for tid in clean_ids:
+            cmd = wrap_windows_batch_command(
+                [
+                    str(executable),
+                    "delete",
+                    "--force",
+                    "-c",
+                    "allow_symlinked_codex_home=true",
+                    tid,
+                ]
+            )
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    cmd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10.0,
+                    check=False,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
                 )
 
 
@@ -578,6 +578,13 @@ def discard_member_thread(workflow: Path, record: Path) -> bool:
                 env_sqlite_path = Path(env_sqlite).expanduser()
                 if env_sqlite_path not in recorded_sqlite_homes:
                     recorded_sqlite_homes.append(env_sqlite_path)
+            # Run native `codex delete --force <uuid>` BEFORE fallback rollout unlink so Codex
+            # locates the rollout & deletes its native SQLite metadata cleanly first.
+            _delete_native_codex_threads_cli(
+                recorded_homes,
+                recorded_sqlite_homes,
+                unreferenced_ids,
+            )
             for candidate_home in recorded_homes:
                 if not candidate_home.is_dir():
                     continue
@@ -595,7 +602,6 @@ def discard_member_thread(workflow: Path, record: Path) -> bool:
                 if unlinked_any:
                     _evict_rollout_dir_index_cache(candidate_home / "sessions")
                     _evict_rollout_dir_index_cache(candidate_home / "archived_sessions")
-            _purge_codex_native_sqlite_threads(recorded_sqlite_homes, unreferenced_ids)
     return removed_row or had_file
 
 

@@ -934,7 +934,11 @@ async def _deliver_watchdog_message_on_workflow(
             if (
                 urgent
                 and parent.coordinator.state == AgentState.RUNNING
-                and await parent.coordinator.preempt_and_steer(plain_text, sender=sender)
+                and await parent.coordinator.preempt_and_steer(
+                    plain_text,
+                    sender=sender,
+                    queue_if_idle=False,
+                )
             ):
                 return True
             effective_key = coalesce_key or "watchdog_message"
@@ -1025,7 +1029,11 @@ async def _deliver_watchdog_message_on_workflow(
         if (
             urgent
             and matched_agent.state == AgentState.RUNNING
-            and await matched_agent.preempt_and_steer(plain_text, sender=sender)
+            and await matched_agent.preempt_and_steer(
+                plain_text,
+                sender=sender,
+                queue_if_idle=False,
+            )
         ):
             return True
         delivered = await matched_owner.deliver_agent_notice(

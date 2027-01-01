@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from contextlib import suppress
@@ -71,12 +72,12 @@ from forersi.agent_runtimes.antigravity.telemetry.webhook_events import (
 )
 from forersi.agent_runtimes.isolation import (
     agy_isolated_workflow_homes_root,
-    cwd_has_repo_local_skills,
+    agy_member_workspace_path,
     stage_isolated_agy_home,
 )
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
-from forersi.sessions.location import is_isolated_session_cwd
+from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV, is_isolated_session_cwd
 from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
     append_unique_lines,
@@ -187,7 +188,10 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.conversation_id: str | None = None
         self.transcript_published = False
         self.expected_launch_id: str | None = None
-        self.member_workspace = self.get_agent_file_path(".workspace")
+        self.member_workspace = agy_member_workspace_path(
+            self.workflow_directory,
+            self.get_agent_file_path("").name,
+        )
         self.settings_file = self.get_agent_file_path(".settings.json")
         self.status_file = self.get_agent_file_path(".status.json")
         self.id_file = self.get_agent_file_path(".id")
@@ -214,9 +218,11 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.completed_step_cancelled = False
         self.last_recorded_cost_usd: float | None = None
         self.cost_by_conversation: dict[str, float] | None = None
+        self._status_cost_lock = threading.Lock()
+        self._conv_sync_lock = threading.RLock()
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
-        self.launched_directories: tuple[Path, ...] = self.accessible_directories()
+        self.launched_directories: tuple[Path, ...] = ()
         self.launched_skill_directories: tuple[Path, ...] = self.skill_directories
         self.has_mounted_skills = False
         self.headless_process: asyncio.subprocess.Process | None = None
@@ -305,10 +311,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         return super().effective_auto_compact_tokens()
 
     def effective_working_directory(self) -> Path:
-        """Use `<member>.workspace` as `cwd` under isolated `session-cwds/` or repo-local skills."""
-        if is_isolated_session_cwd(self.agent_working_directory) or cwd_has_repo_local_skills(
-            self.agent_working_directory
-        ):
+        """Keep the member's real `agent_working_directory` as `cwd`, using `.workspace` only under empty `session-cwds/`."""
+        if is_isolated_session_cwd(self.agent_working_directory):
             self.member_workspace.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
             return self.member_workspace.resolve()
         return self.agent_working_directory
@@ -344,7 +348,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.awaiting_turn_start = False
             self.awaiting_start_deadline = None
             self.awaiting_background_tasks = False
-            self.subagents.pending_step_spawns = 0
+            self.subagents.clear_pending_spawns()
             self.completed_step_cancelled = False
             self.failure = None
             self.changed.notify_all()
@@ -367,8 +371,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
         Host personal skills/plugins under `~/.agents` and `~/.gemini/config/{skills,plugins}` are
         blocked by `stage_isolated_agy_home()` in `launch_environment()`. When `skill_directories`
-        is empty, passes `--disable-slash-commands` (matching headless/ephemeral runs) and runs
-        from clean `member_workspace` whenever the target repo contains `.agents/skills/`.
+        is empty, passes `--disable-slash-commands` (matching headless/ephemeral runs).
         """
         has_mounted_skills = self.prepare_member_customizations(system_prompt=system_prompt)
         self.acknowledge_profile_reload()
@@ -434,6 +437,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             **profile_overrides,
             **isolated_home_overrides,
             **self.member_session_key_overrides(),
+            CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
             "AGY_ADC_AUTH": "true" if adc_enabled else None,
             "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
                 "AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens)
@@ -728,32 +732,37 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def archive_active_id_file(self, current_id: str | None = None) -> bool:
         """Sync owned conversations, append `current_id` to `.history-ids`, and unlink `.id`."""
-        resolved_id = current_id if current_id is not None else self.native_session_id()
-        self.sync_owned_conversations(resolved_id)
-        with suppress(OSError):
-            self.snapshot_active_conversation()
-        if resolved_id is not None:
-            self.record_history_id(resolved_id)
-        self._clear_active_id_state(self.conversation_files())
-        if resolved_id is not None:
-            archived_dir = agy_member_conversations_dir(self.id_file) / resolved_id
-            if archived_dir.is_dir() and not is_link_or_junction(archived_dir):
-                prune_oversized_agy_step_outputs(archived_dir, skip_recent_seconds=0.0)
-        return resolved_id is not None
+        with self._conv_sync_lock:
+            resolved_id = current_id if current_id is not None else self.native_session_id()
+            self.sync_owned_conversations(resolved_id)
+            with suppress(OSError):
+                self.snapshot_active_conversation()
+            if resolved_id is not None:
+                self.record_history_id(resolved_id)
+            self._clear_active_id_state(self.conversation_files())
+            if resolved_id is not None:
+                archived_dir = agy_member_conversations_dir(self.id_file) / resolved_id
+                if archived_dir.is_dir() and not is_link_or_junction(archived_dir):
+                    prune_oversized_agy_step_outputs(archived_dir, skip_recent_seconds=0.0)
+            return resolved_id is not None
 
     async def purge_unsettled_conversation_files(self) -> bool:
         """Delete a zero-progress Turn-1 `.id` and its stub `conversations/<member>/<uuid>` tree."""
-        resolved_id = self.native_session_id()
-        had_binding = self.id_file.is_file() or resolved_id is not None
-        self.id_file.unlink(missing_ok=True)
-        self.status_file.unlink(missing_ok=True)
+        with self._conv_sync_lock:
+            resolved_id = self.native_session_id()
+            had_binding = self.id_file.is_file() or resolved_id is not None
+            self.id_file.unlink(missing_ok=True)
+            self.status_file.unlink(missing_ok=True)
+            self._clear_active_id_state(self.conversation_files())
         purged_dir = await asyncio.to_thread(
-            purge_agy_unsettled_conversation,
-            self.id_file,
+            self._purge_unsettled_conversation_locked,
             resolved_id,
         )
-        self._clear_active_id_state(self.conversation_files())
         return had_binding or purged_dir
+
+    def _purge_unsettled_conversation_locked(self, resolved_id: str | None) -> bool:
+        with self._conv_sync_lock:
+            return purge_agy_unsettled_conversation(self.id_file, resolved_id)
 
     async def _preempt_active_turn(
         self,
@@ -795,7 +804,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                         preempt_proc = self.headless_process
                         preempt_job = self.headless_job
                     elif self.active_turn or self.awaiting_turn_start:
-                        # Close pre-spawn race while `ensure_agy_headless_auth` or spawn is running.
+                        # Close pre-spawn race while headless command setup or spawn is running.
+                        self.headless_awaiting_background = False
                         self.headless_steer_preempted = True
                     elif self.headless_runner_task is None or self.headless_runner_task.done():
                         self.awaiting_turn_start = True
@@ -1187,7 +1197,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.awaiting_turn_start = False
             self.awaiting_start_deadline = None
             self.awaiting_background_tasks = False
-            self.subagents.pending_step_spawns = 0
+            self.subagents.clear_pending_spawns()
             self.active_turn = False
             self.workflow_turn_active = False
             self.failure = None
@@ -1264,13 +1274,11 @@ class AntigravityAgentRuntime(AgentRuntime):
         if self.closed or self.dormant:
             return 0
         if not self.headless_active and self.status_active_subagents is not None:
-            return self.status_active_subagents + self.subagents.pending_step_spawns
-        _, active_on_disk, _ = self.subagents.inspect(
+            return self.status_active_subagents + self.subagents.pending_spawn_count()
+        return self.subagents.active_count_with_pending(
             self.conversation_files(),
             id_file=self.id_file,
-            include_child_mtime=False,
         )
-        return active_on_disk + self.subagents.pending_step_spawns
 
     def sync_owned_conversations(
         self,
@@ -1278,50 +1286,95 @@ class AntigravityAgentRuntime(AgentRuntime):
         in_flight: bool = False,
     ) -> None:
         """Bind native `brain/<uuid>` trees into `<session>/runtime/harnesses/agy/conversations/`."""
-        bind_agy_member_conversations(
-            self.id_file,
-            self.conversation_id,
-            *extra_ids,
-            in_flight=in_flight,
-        )
+        with self._conv_sync_lock:
+            bind_agy_member_conversations(
+                self.id_file,
+                self.conversation_id,
+                *extra_ids,
+                in_flight=in_flight,
+            )
 
     def snapshot_active_conversation(self) -> None:
         """Mirror only this member's active Antigravity conversation and its subagents."""
-        snapshot_agy_active_conversation(self.id_file, self.conversation_id)
+        with self._conv_sync_lock:
+            snapshot_agy_active_conversation(self.id_file, self.conversation_id)
 
-    def bind_conversation_id(self, raw_id: object) -> bool:
-        """Normalize, persist, and immediately link a newly reported `conversation_id` UUID."""
-        if not isinstance(raw_id, str) or not raw_id.strip():
-            return False
+    def register_conversation_id(self, raw_id: object) -> tuple[str, bool, bool] | None:
+        """Pure in-memory UUID bind; return `(normalized_id, changed, in_flight)` if disk sync is needed."""
+        if self.closed or not isinstance(raw_id, str) or not raw_id.strip():
+            return None
         try:
             normalized = str(UUID(raw_id.strip()))
         except ValueError:
-            return False
+            return None
         changed = normalized != self.conversation_id
         if changed:
             self.conversation_id = normalized
             self.transcript_published = False
             self._last_inflight_conv_sync_mono = 0.0
-            write_private_text(self.id_file, normalized + "\n")
-        if changed or not self.transcript_published:
-            in_flight = self.workflow_turn_active or self.active_turn
-            now_mono = time.monotonic()
-            if not changed and in_flight and (now_mono - self._last_inflight_conv_sync_mono) < 5.0:
+        if not changed and self.transcript_published:
+            return None
+        in_flight = self.workflow_turn_active or self.active_turn
+        now_mono = time.monotonic()
+        if not changed and in_flight and (now_mono - self._last_inflight_conv_sync_mono) < 5.0:
+            return None
+        self._last_inflight_conv_sync_mono = now_mono
+        return (normalized, changed, in_flight)
+
+    def finish_conversation_sync(
+        self,
+        normalized_id: str,
+        *,
+        write_id_file: bool,
+        in_flight: bool,
+    ) -> bool:
+        """Persist `.id`, sync owned brain trees off-loop, and return whether transcript is owned."""
+        with self._conv_sync_lock:
+            if self.closed or self.conversation_id != normalized_id:
                 return False
-            self._last_inflight_conv_sync_mono = now_mono
+            if write_id_file:
+                write_private_text(self.id_file, normalized_id + "\n")
             self.sync_owned_conversations(in_flight=in_flight)
+            if self.closed or self.conversation_id != normalized_id:
+                return False
             resolved_wf = self.workflow_directory.resolve()
-            owned_dir = agy_member_conversations_dir(self.id_file) / normalized
-            has_owned_transcript = (
-                owned_dir / ".system_generated" / "logs" / "transcript.jsonl"
-            ).is_file() or any(
+            owned_dir = agy_member_conversations_dir(self.id_file) / normalized_id
+            return (owned_dir / ".system_generated" / "logs" / "transcript.jsonl").is_file() or any(
                 transcript_path.resolve().is_relative_to(resolved_wf)
                 for transcript_path in self.conversation_files()
             )
-            if has_owned_transcript:
-                self.transcript_published = True
-            if (changed or has_owned_transcript) and self.on_model_selection_changed is not None:
-                self.on_model_selection_changed()
+
+    def apply_conversation_sync_result(
+        self,
+        normalized_id: str,
+        *,
+        id_changed: bool,
+        has_owned_transcript: bool,
+    ) -> None:
+        """Commit `transcript_published` and notify UI callbacks back on the event loop."""
+        if self.closed or self.conversation_id != normalized_id:
+            return
+        if has_owned_transcript:
+            self.transcript_published = True
+        if (id_changed or has_owned_transcript) and self.on_model_selection_changed is not None:
+            self.on_model_selection_changed()
+
+    def bind_conversation_id(self, raw_id: object) -> bool:
+        """Normalize, persist, and immediately link a newly reported `conversation_id` UUID."""
+        sync_plan = self.register_conversation_id(raw_id)
+        if sync_plan is None:
+            return False
+        normalized, changed, in_flight = sync_plan
+        has_owned_transcript = self.finish_conversation_sync(
+            normalized,
+            write_id_file=changed,
+            in_flight=in_flight,
+        )
+        self.apply_conversation_sync_result(
+            normalized,
+            id_changed=changed,
+            has_owned_transcript=has_owned_transcript,
+        )
         return changed
 
     def conversation_files(self) -> tuple[Path, ...]:
@@ -1578,11 +1631,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         write_private_text(mcp_path, rendered)
 
     def refresh_agent_config(self) -> None:
-        """Update `.agents/skills.json` and role rule (freezing resumed prefix) and schedule restart on drift."""
-        if (
-            self.launched_directories != self.accessible_directories()
-            or self.launched_skill_directories != self.skill_directories
-        ):
+        """Update `.agents/skills.json` and role rule (freezing resumed prefix) and schedule restart on skill drift."""
+        if self.launched_skill_directories != self.skill_directories:
             self.config_restart_pending = True
         self.sync_profile_reload_if_needed()
         freeze_role_rule = bool(self.native_session_id() or self.has_saved_conversation())
@@ -1604,13 +1654,14 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def record_status_cost(self, total_usd: float) -> None:
         """Persist cumulative USD cost across active and rotated `agy` conversations to `<member>.cost.json`."""
-        self.cost_by_conversation, self.last_recorded_cost_usd = record_agy_conversation_cost(
-            self.get_agent_file_path(".cost.json"),
-            conversation_key=(self.native_session_id() or self.conversation_id or "_active"),
-            total_usd=total_usd,
-            cost_by_conversation=self.cost_by_conversation,
-            last_recorded_cost_usd=self.last_recorded_cost_usd,
-        )
+        with self._status_cost_lock:
+            self.cost_by_conversation, self.last_recorded_cost_usd = record_agy_conversation_cost(
+                self.get_agent_file_path(".cost.json"),
+                conversation_key=(self.native_session_id() or self.conversation_id or "_active"),
+                total_usd=total_usd,
+                cost_by_conversation=self.cost_by_conversation,
+                last_recorded_cost_usd=self.last_recorded_cost_usd,
+            )
 
     @classmethod
     async def run_ephemeral_subagent(
@@ -1668,4 +1719,5 @@ class AntigravityAgentRuntime(AgentRuntime):
             extra_directories=extra_directories,
             skill_directories=skill_directories,
             read_only=read_only,
+            context_scope_root=context_scope_root,
         )

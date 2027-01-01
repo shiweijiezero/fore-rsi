@@ -56,7 +56,6 @@ _TRANSIENT_RELOCATED_RUNTIME_NAMES = frozenset(
     {
         ".resume-request",
         ".stop-request",
-        ".workflow-switch",
         ".workflow-boot.log",
     }
 )

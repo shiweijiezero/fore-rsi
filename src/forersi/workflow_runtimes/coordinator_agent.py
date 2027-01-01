@@ -620,7 +620,6 @@ class BaseCoordinatorAgent(BaseAgent):
                     {
                         "viewer_workgroup": self.workgroup.workgroup_name,
                         "viewer_member": self.get_full_name(),
-                        "include_shared_messages": False,
                     },
                 ),
                 self.workflow.render_role_prompt(
@@ -1213,7 +1212,11 @@ async def commit_coordinator_task_submission(
         except ValueError as error:
             raise ToolError(f"Task declaration was not accepted: {error}") from error
 
-    from forersi.workflow_runtimes.knowledge.resolver import parse_knowledge_slice_spec
+    from forersi.workflow_runtimes.knowledge.resolver import (
+        parse_knowledge_slice_spec,
+        resolve_knowledge_specs,
+    )
+    from forersi.workflow_runtimes.knowledge.skills import resolve_skill_specs
 
     explicit_extra_kbs = [
         cleaned
@@ -1232,13 +1235,14 @@ async def commit_coordinator_task_submission(
     }
     missing_alloc_kbs: list[str] = []
     for spec in alloc_kb_specs:
+        parsed_pkg: str | None = None
         try:
-            pkg_tok, _ = parse_knowledge_slice_spec(spec)
-        except ValueError as error:
-            raise ToolError(f"Task declaration was not accepted: {error}") from error
-        if (
-            pkg_tok not in workflow.agent_scheduler.available_session_knowledge_names
-            and pkg_tok.lower() not in available_kbs_lower
+            parsed_pkg, _ = parse_knowledge_slice_spec(spec)
+        except ValueError:
+            parsed_pkg = None
+        if parsed_pkg is None or (
+            parsed_pkg not in workflow.agent_scheduler.available_session_knowledge_names
+            and parsed_pkg.lower() not in available_kbs_lower
         ):
             missing_alloc_kbs.append(spec)
     kbs_to_snapshot = list(dict.fromkeys([*explicit_extra_kbs, *missing_alloc_kbs]))
@@ -1252,15 +1256,118 @@ async def commit_coordinator_task_submission(
         except ValueError as error:
             raise ToolError(f"Task declaration was not accepted: {error}") from error
 
+    def _normalize_roles_mount_specs(
+        roles_map: Mapping[str, Sequence[AgentAllocation]],
+    ) -> dict[str, list[AgentAllocation]]:
+        skill_by_slug: dict[str, str] = {}
+        skill_slugs_by_name: dict[str, list[str]] = {}
+        skill_by_source: dict[Path, str] = {}
+        for snap_skill in workflow.session_skills:
+            skill_by_slug[snap_skill.slug] = snap_skill.slug
+            if snap_skill.name:
+                skill_slugs_by_name.setdefault(snap_skill.name, []).append(snap_skill.slug)
+            if snap_skill.source_directory:
+                skill_by_source[Path(snap_skill.source_directory).expanduser().resolve()] = (
+                    snap_skill.slug
+                )
+        skill_by_unique_name = {
+            name: slugs[0] for name, slugs in skill_slugs_by_name.items() if len(slugs) == 1
+        }
+        kb_by_lower: dict[str, str] = {}
+        kb_by_source: dict[Path, str] = {}
+        for snap_kb in workflow.session_knowledge:
+            kb_by_lower[snap_kb.slug.lower()] = snap_kb.slug
+            kb_by_lower.setdefault(snap_kb.name.lower(), snap_kb.slug)
+            if snap_kb.source_directory:
+                kb_by_source[Path(snap_kb.source_directory).expanduser().resolve()] = snap_kb.slug
+
+        normalized_roles: dict[str, list[AgentAllocation]] = {}
+        for role_name, allocs in roles_map.items():
+            updated_allocs: list[AgentAllocation] = []
+            for alloc in allocs:
+                norm_skills: list[str] = []
+                for raw_skill in alloc.skills:
+                    cleaned = raw_skill.strip()
+                    if not cleaned:
+                        continue
+                    if cleaned in skill_by_slug:
+                        norm_skills.append(skill_by_slug[cleaned])
+                        continue
+                    if cleaned in skill_by_unique_name:
+                        norm_skills.append(skill_by_unique_name[cleaned])
+                        continue
+                    resolved_skills = resolve_skill_specs(
+                        (cleaned,),
+                        working_directory=workflow.working_directory,
+                    )
+                    for resolved in resolved_skills:
+                        slug = skill_by_source.get(
+                            resolved.source_directory.resolve(),
+                            resolved.slug,
+                        )
+                        norm_skills.append(slug)
+
+                norm_kbs: list[str] = []
+                for raw_kb in alloc.knowledge:
+                    cleaned = raw_kb.strip()
+                    if not cleaned:
+                        continue
+                    parsed_pkg_sub: tuple[str, str | None] | None = None
+                    try:
+                        parsed_pkg_sub = parse_knowledge_slice_spec(cleaned)
+                    except ValueError:
+                        parsed_pkg_sub = None
+                    if parsed_pkg_sub is not None and parsed_pkg_sub[0].lower() in kb_by_lower:
+                        canon_pkg = kb_by_lower[parsed_pkg_sub[0].lower()]
+                        sub_tok = parsed_pkg_sub[1]
+                        norm_kbs.append(f"{canon_pkg}/{sub_tok}" if sub_tok else canon_pkg)
+                        continue
+                    resolved_kbs = resolve_knowledge_specs(
+                        (cleaned,),
+                        working_directory=workflow.working_directory,
+                    )
+                    for resolved in resolved_kbs:
+                        canon_pkg = kb_by_source.get(
+                            resolved.source_directory.resolve(),
+                            kb_by_lower.get(resolved.slug.lower(), resolved.slug),
+                        )
+                        norm_kbs.append(
+                            f"{canon_pkg}/{resolved.subtopic}" if resolved.subtopic else canon_pkg
+                        )
+
+                dedup_skills = list(dict.fromkeys(norm_skills))
+                dedup_kbs = list(dict.fromkeys(norm_kbs))
+                if dedup_skills != list(alloc.skills) or dedup_kbs != list(alloc.knowledge):
+                    updated_allocs.append(
+                        alloc.model_copy(update={"skills": dedup_skills, "knowledge": dedup_kbs})
+                    )
+                else:
+                    updated_allocs.append(alloc)
+            normalized_roles[role_name] = updated_allocs
+        return normalized_roles
+
+    try:
+        effective_roles = await asyncio.to_thread(_normalize_roles_mount_specs, effective_roles)
+        normalized_team_roles = await asyncio.to_thread(
+            _normalize_roles_mount_specs,
+            task_submission.agent_team.roles,
+        )
+        if normalized_team_roles != task_submission.agent_team.roles:
+            task_submission = task_submission.model_copy(
+                update={
+                    "agent_team": task_submission.agent_team.model_copy(
+                        update={"roles": normalized_team_roles}
+                    )
+                }
+            )
+    except ValueError as error:
+        raise ToolError(f"Task declaration was not accepted: {error}") from error
+
     try:
         team = task_submission.agent_team
-        effective_with_overrides = workflow.apply_surviving_watchdog_quota_overrides(
+        scheduler_roles = workflow.apply_surviving_watchdog_quota_overrides(
             effective_roles,
             declared_roles=team.roles,
-        )
-        scheduler_roles = await workflow.with_standby_harness_allocations(
-            effective_with_overrides,
-            constraints=task_submission.constraints,
         )
         async with workflow.agent_scheduler.role_quota_update(
             scheduler_roles,
@@ -1513,7 +1620,7 @@ def record_operator_intent(
     if not cleaned:
         return None
     existing_path = operator_intent_file_path(session_directory)
-    target = resolve_session_brief_path(session_directory, OPERATOR_INTENT_FILENAME, for_write=True)
+    target = resolve_session_brief_path(session_directory, OPERATOR_INTENT_FILENAME)
     target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
     header = (

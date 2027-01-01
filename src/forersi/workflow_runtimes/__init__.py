@@ -99,7 +99,6 @@ if TYPE_CHECKING:
         LeadCheckerPoolWorkflow,
     )
     from forersi.workflow_runtimes.monitoring.session_snapshot import (
-        SessionMonitor,
         SessionSnapshot,
         build_checker_header,
         build_monitored_session_context,
@@ -170,7 +169,6 @@ LAZY_EXPORTS = {
     "ReferenceBenchmark": "forersi.workflow_runtimes.exploration_pool.task:ReferenceBenchmark",
     "ReferenceSession": "forersi.workflow_runtimes.base_workflow:ReferenceSession",
     "ResolvedKnowledge": "forersi.workflow_runtimes.knowledge.resolver:ResolvedKnowledge",
-    "SessionMonitor": "forersi.workflow_runtimes.monitoring.session_snapshot:SessionMonitor",
     "SessionSnapshot": "forersi.workflow_runtimes.monitoring.session_snapshot:SessionSnapshot",
     "SessionUsageSummary": "forersi.agent_runtimes.usage.summary:SessionUsageSummary",
     "SharedCache": "forersi.workflow_runtimes.base_workflow:SharedCache",
@@ -265,7 +263,6 @@ __all__ = [
     "ReferenceBenchmark",
     "ReferenceSession",
     "ResolvedKnowledge",
-    "SessionMonitor",
     "SessionSnapshot",
     "SessionUsageSummary",
     "SharedCache",

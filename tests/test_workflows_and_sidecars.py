@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""End-to-end lifecycle tests for built-in workflows, sidecars, `--reference`, and `.workflow-switch`."""
+"""End-to-end lifecycle tests for built-in workflows, sidecars, `--reference`, and workflow switching."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ from forersi.workflow_runtimes.loader import (
 from forersi.workflow_runtimes.monitoring.activity_log import read_activity_records
 from forersi.workflow_runtimes.monitoring.session_snapshot import (
     build_status_header,
-    collect_session_telemetry_metrics,
+    capture_session_snapshot,
 )
 from forersi.workflow_runtimes.workspaces.reclamation import archive_pool_item_workspace
 from forersi.workflows.rsi.default.tools import (
@@ -700,9 +700,9 @@ async def test_task_default_full_lifecycle_with_attached_checker_and_watchdog(
         assert not (sess_dir / "watchdog" / "published.json").exists()
 
         # 3. Verify unified read-only snapshot metrics and factual header.
-        metrics = collect_session_telemetry_metrics(sess_dir)
-        assert int(metrics["nodes_total"]) >= 2
-        assert int(metrics["baseline_settled"]) == 1
+        snap_metrics = capture_session_snapshot(sess_dir)
+        assert snap_metrics.total_nodes >= 2
+        assert snap_metrics.baseline_settled is True
         telemetry_hdr = build_status_header(sess_dir)
         assert "Session `" in telemetry_hdr
         assert "Global exploration map" in telemetry_hdr

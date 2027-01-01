@@ -10,19 +10,17 @@ counters, aggregating both the target session and its attached `subworkflows/*` 
 
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 import sqlite3
 import subprocess
 import threading
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from statistics import median
-from time import monotonic
 from typing import TYPE_CHECKING, NamedTuple
 
 from forersi.agent_runtimes.usage.saved_transcript import count_member_tool_calls
@@ -76,14 +74,12 @@ __all__ = [
     "CacheSubdirs",
     "MemberSnapshot",
     "NodeSnapshot",
-    "SessionMonitor",
     "SessionSnapshot",
     "build_checker_header",
     "build_monitored_session_context",
     "build_session_overview",
     "build_status_header",
     "capture_session_snapshot",
-    "collect_session_telemetry_metrics",
     "collect_target_accessible_directories",
     "compute_touched_file_line_deltas",
     "count_member_tool_calls",
@@ -1009,28 +1005,6 @@ def build_session_overview(workflow: BaseWorkflow) -> str:
     )
 
 
-def collect_session_telemetry_metrics(session_directory: Path) -> dict[str, int | float | str]:
-    """Return flat numeric counters derived directly from `capture_session_snapshot`."""
-    snap = capture_session_snapshot(session_directory)
-    return {
-        "state": snap.state,
-        "nodes_total": snap.total_nodes,
-        "mature_nodes": snap.mature_items,
-        "settled_nodes": snap.settled_items,
-        "active_nodes": len(snap.active_nodes),
-        "baseline_settled": int(snap.baseline_settled),
-        "live_running_agents": snap.live_running_agents,
-        "elapsed_seconds": round(snap.usage.active_seconds or 0.0),
-        "total_cost_usd": round(snap.usage.total.cost_usd, 6),
-        "total_tokens": snap.usage.total.total_tokens,
-        "uses_eval_pool": int(snap.eval_workers_dir is not None or snap.total_nodes > 0),
-        "formal_evaluations": sum(
-            1 for n in snap.nodes if any(st == "valid" for _, _, st in n.metrics)
-        ),
-        "off_node_spend_share_pct": 0.0,
-    }
-
-
 def write_workflow_telemetry_summary(
     session_directory: Path,
     summary_lines: Sequence[str],
@@ -1063,92 +1037,6 @@ def build_monitored_session_context(
     if not snap.exists:
         return None
     return snap.to_dict()
-
-
-class SessionMonitor:
-    """Minimal zero-LLM watcher over session directories backed solely by `capture_session_snapshot`."""
-
-    def __init__(self, output_dir: Path) -> None:
-        self.output_dir = output_dir.resolve()
-
-    def snapshot(self, session_ref: str | None) -> SessionSnapshot | None:
-        if not session_ref or not session_ref.strip():
-            return None
-        _, _, session_dir = resolve_monitored_session_target(self.output_dir, session_ref.strip())
-        return capture_session_snapshot(session_dir)
-
-    async def snapshot_async(self, session_ref: str | None) -> SessionSnapshot | None:
-        if not session_ref or not session_ref.strip():
-            return None
-        return await asyncio.to_thread(self.snapshot, session_ref)
-
-    async def wait_for_wakeup(
-        self,
-        session_ref: str | None,
-        *,
-        extra_session_refs: Sequence[str] = (),
-        timeout_seconds: float | None = None,
-        wake_after_events: int = 1,
-        interrupt_event: asyncio.Event | None = None,
-        on_poll: Callable[[], None] | None = None,
-    ) -> tuple[SessionSnapshot | None, list[str]]:
-        """Sleep at 0 tokens until settled progress, terminal exit, interrupt, or timeout."""
-        if timeout_seconds is None and interrupt_event is None:
-            raise ValueError(
-                "wait_for_wakeup requires either `timeout_seconds` or `interrupt_event` to bound waiting."
-            )
-        targets = [r.strip() for r in (session_ref, *extra_session_refs) if r and r.strip()]
-        primary_ref = targets[0] if targets else ""
-        baselines: dict[str, SessionSnapshot] = {}
-        primary: SessionSnapshot | None = None
-        for ref in targets:
-            snap = await self.snapshot_async(ref)
-            if snap is not None:
-                if primary is None:
-                    primary = snap
-                baselines[ref] = snap
-
-        deadline = (
-            monotonic() + max(0.0, float(timeout_seconds)) if timeout_seconds is not None else None
-        )
-        event_target = max(1, int(wake_after_events))
-        while True:
-            if interrupt_event is not None and interrupt_event.is_set():
-                return primary, ["operator_or_stop_signal"]
-            if callable(on_poll):
-                on_poll()
-            for ref in targets:
-                cur = await self.snapshot_async(ref)
-                if cur is None:
-                    continue
-                if ref == primary_ref:
-                    primary = cur
-                base = baselines.get(ref)
-                if base is None:
-                    baselines[ref] = cur
-                    continue
-                if cur.active_workflow_status in (
-                    "rolled_back",
-                    "rejected",
-                    "rollback_failed",
-                ) and (cur.active_workflow_status != base.active_workflow_status):
-                    return primary, [f"overlay_{cur.active_workflow_status}"]
-                if base.state == "running" and cur.state != "running":
-                    return primary, [f"inner_session_{cur.state}"]
-                if not base.baseline_settled and cur.baseline_settled:
-                    return primary, ["baseline_settled"]
-                if cur.settled_items - base.settled_items >= event_target:
-                    return primary, ["inner_progress_advanced"]
-                if cur.watchdog_reports_count > base.watchdog_reports_count:
-                    return primary, ["inner_watchdog_report_published"]
-            if deadline is not None and monotonic() >= deadline:
-                return primary, ["scheduled_check_window"]
-            sleep_for = 1.0 if deadline is None else min(1.0, max(0.05, deadline - monotonic()))
-            if interrupt_event is not None:
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(interrupt_event.wait(), timeout=sleep_for)
-            else:
-                await asyncio.sleep(sleep_for)
 
 
 def resolve_monitored_session_target(output_dir: Path, session_ref: str) -> tuple[str, Path, Path]:

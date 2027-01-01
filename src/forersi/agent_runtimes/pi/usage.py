@@ -157,11 +157,26 @@ def latest_pi_prompt_tokens(member_dir: Path) -> int:
 
 
 def resolve_active_pi_transcript(member_dir: Path) -> Path | None:
-    """Return the currently bound Pi `session.jsonl`, ignoring `archive-*.jsonl` rotations."""
+    """Return the currently bound active Pi `.jsonl` transcript, ignoring `archive-*` / `scope-*`."""
     if not member_dir.is_dir():
         return None
     session_file = member_dir / "session.jsonl"
-    return session_file if session_file.is_file() else None
+    if session_file.is_file():
+        return session_file
+    candidates: list[tuple[int, str, Path]] = []
+    with suppress(OSError):
+        for entry in member_dir.glob("*.jsonl"):
+            if (
+                entry.is_file()
+                and not entry.name.startswith("archive-")
+                and not entry.name.startswith("scope-")
+            ):
+                with suppress(OSError):
+                    candidates.append((entry.stat().st_mtime_ns, entry.name, entry))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[-1][2]
 
 
 def resolve_pi_transcripts(member_dir: Path) -> tuple[Path, ...]:

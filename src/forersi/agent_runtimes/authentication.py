@@ -205,59 +205,53 @@ def role_tool_permission_flags(
     harness: str,
     *,
     writable: bool,
+    allow_skills: bool = False,
     extra_allowed: Sequence[str] = (),
     extra_disallowed: Sequence[str] = (),
 ) -> tuple[str, ...]:
-    """Derive native CLI tool permission flags from role capability (`writable` vs read-only).
+    """Derive Claude Code CLI tool permission flags from role capability (`writable` vs read-only).
 
-    Single source of truth across harness adapters:
-    - `claude`: pairs `--permission-mode dontAsk` with explicit `--allowedTools` (and
-      `--disallowedTools` when needed) so zero-config environments never deadlock on writes
-      or shell commands and never use `--dangerously-skip-permissions`, while read-only roles
-      keep `Read,Glob,Grep,LS` to inspect firsthand artifacts.
-    - `codex`: selects `--sandbox workspace-write` vs `--sandbox read-only`.
-    - `pi`: passes `--no-approve`, restricting read-only roles to `--tools read,grep,find,ls`.
-    - `antigravity`: enables `--sandbox` for read-only roles and leaves writable defaults clean.
+    Pairs `--permission-mode dontAsk` with explicit `--allowedTools` (including `"Skill"` when
+    skills are mounted) and `--disallowedTools` so zero-config environments never deadlock on
+    writes, shell commands, or skill invocations without using `--dangerously-skip-permissions`.
     """
     norm = normalize_budget_harness_key(harness)
-    if norm == "claude":
-        base_allowed = (
+    if norm != "claude":
+        raise ValueError(f"role_tool_permission_flags only supports 'claude'; got {harness!r}.")
+    base_allowed = (
+        (
+            *_CLAUDE_READ_ONLY_TOOLS,
+            *_CLAUDE_WRITE_TOOLS,
+            *_CLAUDE_WEB_TOOLS,
+            *_CLAUDE_SUBAGENT_TOOLS,
+        )
+        if writable
+        else _CLAUDE_READ_ONLY_TOOLS
+    )
+    if allow_skills:
+        base_allowed = (*base_allowed, "Skill")
+    disallowed = tuple(
+        dict.fromkeys(
             (
-                *_CLAUDE_READ_ONLY_TOOLS,
-                *_CLAUDE_WRITE_TOOLS,
-                *_CLAUDE_WEB_TOOLS,
-                *_CLAUDE_SUBAGENT_TOOLS,
-            )
-            if writable
-            else _CLAUDE_READ_ONLY_TOOLS
-        )
-        disallowed = tuple(
-            dict.fromkeys(
-                (
-                    *(() if writable else _CLAUDE_WRITE_TOOLS),
-                    *(s.strip() for s in extra_disallowed if s and s.strip()),
-                )
+                *(() if writable else _CLAUDE_WRITE_TOOLS),
+                *(s.strip() for s in extra_disallowed if s and s.strip()),
             )
         )
-        disallowed_set = set(disallowed)
-        allowed = tuple(
-            t
-            for t in dict.fromkeys(
-                (*base_allowed, *(s.strip() for s in extra_allowed if s and s.strip()))
-            )
-            if t not in disallowed_set
+    )
+    disallowed_set = set(disallowed)
+    allowed = tuple(
+        t
+        for t in dict.fromkeys(
+            (*base_allowed, *(s.strip() for s in extra_allowed if s and s.strip()))
         )
-        return (
-            "--permission-mode",
-            "dontAsk",
-            *([f"--allowedTools={','.join(allowed)}"] if allowed else ()),
-            *([f"--disallowedTools={','.join(disallowed)}"] if disallowed else ()),
-        )
-    if norm == "codex":
-        return ("--sandbox", "workspace-write" if writable else "read-only")
-    if norm == "pi":
-        return ("--no-approve",) if writable else ("--no-approve", "--tools", "read,grep,find,ls")
-    return () if (norm != "antigravity" or writable) else ("--sandbox",)
+        if t not in disallowed_set
+    )
+    return (
+        "--permission-mode",
+        "dontAsk",
+        *([f"--allowedTools={','.join(allowed)}"] if allowed else ()),
+        *([f"--disallowedTools={','.join(disallowed)}"] if disallowed else ()),
+    )
 
 
 def normalize_and_validate_harness_model_effort(

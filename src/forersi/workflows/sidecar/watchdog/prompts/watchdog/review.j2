@@ -28,5 +28,5 @@ Check-in #{{ review_number }} on `{{ target_session_directory }}`{% if inner_ses
 3. Compare reality against expectation across incremental deltas and cumulative `#0` trajectory: confirm prior interventions landed on disk, inspect any long `work` turn with zero submitted experiments firsthand, check evaluation saturation/early-stopping/concurrency caps and lineage/codebase health, and wake teammates with direct factual evidence only when real action is warranted.
 {%- endif %}
 
-Explain your findings plainly in visible prose matching the task's language, then call `submit_watchdog_audit` ({% if standalone_readonly_mode %}provide a forensic `summary` with empty action fields{% else %}leave `summary=""` when healthy and choose a calm `next_check_after_seconds`, or apply only needed interventions{% endif %}).
+Explain your findings plainly in visible prose matching the task's language, then call `submit_watchdog_audit` listing at least one existing firsthand primary file (source code, raw `artifacts/`, `transcript.jsonl`, or eval script, never summary reports alone) in `inspected_paths` ({% if standalone_readonly_mode %}provide a forensic `summary` with empty action fields{% else %}leave `summary=""` when healthy and choose a calm `next_check_after_seconds`, or apply only needed interventions{% endif %}).
 {% block extra_review_guidance %}{% endblock %}

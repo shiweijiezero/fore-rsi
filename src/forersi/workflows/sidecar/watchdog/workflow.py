@@ -24,7 +24,7 @@ from forersi.workflow_runtimes.handoffs.register import build_operator_intent_po
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     OPERATOR_INTENT_FILENAME,
     TARGET_PROFILE_FILENAME,
-    UPSTREAM_GRADUATION_FILENAME,
+    UPSTREAM_ISSUES_FILENAME,
     resolve_session_brief_path,
 )
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
@@ -268,7 +268,7 @@ class SidecarWatchdogWorkflow(
                 target_root / EXPLORATIONS_DIR_NAME / EXPLORATION_MAP_FILENAME
             ).resolve(),
             "upstream_graduation_path": resolve_session_brief_path(
-                target_root, UPSTREAM_GRADUATION_FILENAME
+                target_root, UPSTREAM_ISSUES_FILENAME
             ),
         }
 

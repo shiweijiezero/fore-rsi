@@ -6,6 +6,7 @@
 import asyncio
 import json
 import os
+import tomllib
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
@@ -38,7 +39,7 @@ __all__ = [
     "CodexAppServerError",
     "codex_context_config_overrides",
     "configured_codex_model",
-    "read_codex_effective_config",
+    "read_codex_config_toml",
     "resolve_codex_auto_compact_tokens",
 ]
 
@@ -1240,30 +1241,27 @@ def configured_codex_model(
     return raw_default.strip() if isinstance(raw_default, str) and raw_default.strip() else None
 
 
-async def read_codex_effective_config(
-    executable: Path,
-    *,
+def read_codex_config_toml(
     codex_home: Path,
-    cwd: Path,
+    *,
+    cwd: Path | None = None,
 ) -> dict[str, Any]:
-    """Read Codex's resolved config via `app-server` `config/read` (`{}` if unavailable)."""
-    resolved_home = codex_home.expanduser().resolve()
-    resolved_cwd = cwd.expanduser().resolve()
-    server = CodexAppServer()
-    try:
-        await server.start(
-            executable,
-            ["-c", "allow_symlinked_codex_home=true"],
-            codex_home=str(resolved_home),
-        )
-        native = (await server.request("config/read", {"cwd": str(resolved_cwd)}))["config"]
-        if isinstance(native, dict):
-            return dict(native)
-    except (OSError, ValueError, TimeoutError, WebSocketException, CodexAppServerError):
-        pass
-    finally:
-        await server.close()
-    return {}
+    """Read Codex `config.toml` directly via stdlib `tomllib.loads` without spawning `app-server`."""
+    merged: dict[str, Any] = {}
+    candidates: list[Path] = [codex_home.expanduser().resolve() / "config.toml"]
+    if cwd is not None:
+        resolved_cwd = cwd.expanduser().resolve()
+        project_cfg = resolved_cwd / ".codex" / "config.toml"
+        if project_cfg.is_file():
+            candidates.append(project_cfg)
+    for config_path in candidates:
+        if not config_path.is_file():
+            continue
+        with suppress(OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            parsed = tomllib.loads(config_path.read_text(encoding="utf-8-sig"))
+            if isinstance(parsed, dict):
+                merged.update(parsed)
+    return merged
 
 
 def codex_context_config_overrides(

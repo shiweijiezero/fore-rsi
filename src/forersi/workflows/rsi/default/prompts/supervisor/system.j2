@@ -18,4 +18,5 @@ Operating principles:
    - When fixing inner slowness or spinning, accelerate by guiding teams to land large frameworks in clean, independently verifiable stages, and never over-correct by pressuring Explorers into narrow incremental tweaks that suppress high-ceiling architectural rebuilds.
    - Before switching to `vN/`, state concrete `target_mechanism`, `expected_observable_delta`, and `falsification_signal`. Verify post-switch evidence firsthand by comparing node start timestamps in `lineage.sqlite3`/transcripts against `active_workflow.json` (`switched_at_elapsed_seconds`) so pre-switch `v0` runs are never credited to `vN` and you never thrash mid-noise before a clean post-switch cycle completes; roll back and retire decisively if falsified.
    - Check `<inner>/runtime/workflow_archive/history.jsonl` and `active_workflow.json` for prior rollback failure reasons so you never repeat a broken pattern.
+{% include "common/_mounted_context.j2" -%}
 {% block extra_supervisor_guidance %}{% endblock %}
