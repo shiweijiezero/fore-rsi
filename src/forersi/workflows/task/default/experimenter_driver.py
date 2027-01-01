@@ -1464,7 +1464,7 @@ class ExperimenterDriver:
                             "summary": rec.summary,
                             "submitted_by": rec.submitted_by,
                         }
-                        for rec in item.results_for_viewer("experimenter")
+                        for rec in item.experiment_results
                     ],
                 }
             )

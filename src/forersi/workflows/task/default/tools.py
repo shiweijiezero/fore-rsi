@@ -928,7 +928,6 @@ class ExplorerAgent(BaseAgent):
         target_metrics: list[MetricTarget] | None = None,
         probe_command: str | None = None,
         probe_summary: str | None = None,
-        parent_notes: list[ParentExplorationNote] | None = None,
         parent_exploration_ids: list[str] | None = None,
         causal_notes: str | None = None,
         external_refs: list[str] | None = None,
@@ -944,7 +943,6 @@ class ExplorerAgent(BaseAgent):
                 target_metrics=target_metrics,
                 probe_command=probe_command,
                 probe_summary=probe_summary,
-                parent_notes=parent_notes,
                 parent_exploration_ids=parent_exploration_ids,
                 causal_notes=causal_notes,
                 external_refs=external_refs,
@@ -961,7 +959,6 @@ class ExplorerAgent(BaseAgent):
         target_metrics: list[MetricTarget] | None,
         probe_command: str | None,
         probe_summary: str | None,
-        parent_notes: list[ParentExplorationNote] | None,
         parent_exploration_ids: list[str] | None,
         causal_notes: str | None,
         external_refs: list[str] | None,
@@ -1593,7 +1590,7 @@ class ExperimenterAgent(BaseAgent):
             cid = entry.candidate_id.strip().lstrip("#")
             self._record_turn_candidate_id(cid)
             try:
-                item = self.workflow.exploration_pool.get(cid, viewer="experimenter")
+                item = self.workflow.exploration_pool.get(cid)
             except FileNotFoundError as error:
                 raise ToolError(str(error)) from error
             if item.status in ("retired", "rejected"):
@@ -1621,7 +1618,7 @@ class ExperimenterAgent(BaseAgent):
             except DOMAIN_TOOL_ERRORS as error:
                 # Re-check whether the candidate was retired concurrently during `record_result`.
                 with suppress(FileNotFoundError):
-                    live_after = self.workflow.exploration_pool.get(cid, viewer="experimenter")
+                    live_after = self.workflow.exploration_pool.get(cid)
                     if live_after.status in ("retired", "rejected"):
                         self.workflow.experiments.remove_from_queue(cid)
                         skipped_retired.append(

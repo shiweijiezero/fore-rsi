@@ -395,6 +395,8 @@ def run_fast_pulse_check(
     resolved_root: Path,
     *,
     register_file: Path | None = None,
+    export_handoff_path: Path | None = None,
+    emit_pulse_stdout: bool = True,
 ) -> int:
     """Print `<2s` zero-token host context watermark, register, `base -> current` footprint, and standards."""
     _ensure_forersi_importable(resolved_root)
@@ -447,21 +449,14 @@ def run_fast_pulse_check(
         lines.append(diff_stat)
     for rel, base_n, cur_n, tag in deltas[:24]:
         lines.append(f"  {rel}: {base_n} -> {cur_n} ({cur_n - base_n:+d}, {tag})")
-    active_register = (
-        register_file.expanduser().resolve()
-        if register_file is not None
-        else _discover_default_register_file(resolved_root)
-    )
-    if active_register is not None and active_register.is_file():
-        lines.extend(
-            [
-                "",
-                f"Register: {active_register}",
-                active_register.read_text(encoding="utf-8", errors="replace").strip(),
-            ]
-        )
+    if register_file is not None and register_file.is_file():
+        lines.extend(["", register_file.read_text(encoding="utf-8", errors="replace").strip()])
     summary_text = "\n".join(lines).rstrip() + "\n"
-    print(summary_text, end="")
+    if export_handoff_path is not None:
+        export_handoff_path.parent.mkdir(parents=True, exist_ok=True)
+        export_handoff_path.write_text(summary_text, encoding="utf-8")
+    if emit_pulse_stdout:
+        print(summary_text, end="")
     return 0
 
 

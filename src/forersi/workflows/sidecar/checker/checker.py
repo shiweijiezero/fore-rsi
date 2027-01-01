@@ -977,7 +977,7 @@ class CheckerAgent(BaseAgent):
                     f"Candidate #{cid} has outcome={verdict.outcome!r}; route next_step to "
                     "'study' or 'reflect' (use outcome='revise' to keep working on it)."
                 )
-            item = pool.get(cid, viewer="checker")
+            item = pool.get(cid)
             if verdict.outcome == "revise" and verdict.next_step not in (
                 "work",
                 "reflect",

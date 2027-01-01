@@ -839,9 +839,7 @@ async def _sleep_until_macro_wakeup(
 
     inner_dir = _resolve_active_inner_dir(workflow)
     pre_settled_ids = await asyncio.to_thread(_settled_non_baseline_ids, inner_dir)
-    wave_target = max(
-        workflow.default_outer_wave_events(), workflow.checkpoint.wake_after_inner_events
-    )
+    wave_target = max(1, int(workflow.checkpoint.wake_after_inner_events))
     was_running = workflow.has_live_running_inner_session()
     if was_running:
         last_pre_paused_alert = None

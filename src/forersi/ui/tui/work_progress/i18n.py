@@ -975,7 +975,9 @@ def summarize_pause_reason(
             default_note_en="Host OS disk space, disk quota, or I/O failure; inspect workflow.log.",
         )
     if cat == TurnErrorCategory.QUOTA_EXHAUSTED:
-        return _diagnose_quota(raw, low, zh, now_epoch, quota_inspection, actor, _mk)
+        return _diagnose_quota(
+            raw, low, zh, now_epoch, quota_inspection, actor, exhausted_harnesses, _mk
+        )
     if cat == TurnErrorCategory.AUTH_REQUIRED:
         t = "需要完成账号登录" if zh else "Sign-in required"
         return _mk(

@@ -1223,7 +1223,6 @@ async def delegate_subagent(
                 f"working_directory {cwd} is outside this role's accessible directories."
             )
     from forersi.workflow_runtimes.evaluation.report import (
-        PRIVILEGED_RESULT_ROLES,
         _is_private_eval_path,
         private_eval_directory_for_session,
     )
@@ -1233,7 +1232,7 @@ async def delegate_subagent(
         (session_root / WorkflowConfig.RUNTIME_DIR_NAME / "private_eval").resolve(),
     )
     caller_role = str(getattr(caller, "role_name", "") or "").strip().lower()
-    if caller_role not in PRIVILEGED_RESULT_ROLES and (
+    if caller_role not in {"experimenter", "checker", "watchdog"} and (
         any(cwd.is_relative_to(priv_root) for priv_root in private_eval_roots)
         or _is_private_eval_path(str(cwd))
     ):

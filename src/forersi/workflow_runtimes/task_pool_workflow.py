@@ -77,9 +77,6 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     TaskStop,
     check_team_backends_ready,
 )
-from forersi.workflow_runtimes.exploration_pool.task_state import (
-    normalize_budget_harness_key,
-)
 from forersi.workflow_runtimes.handoffs.briefing import HandoffSection
 from forersi.workflow_runtimes.handoffs.turn_errors import TURN_RUNTIME_EXCEPTIONS
 from forersi.workflow_runtimes.knowledge.shared_docs import (
@@ -2228,36 +2225,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         )
         self._wake_report_publishers()
 
-    def _collect_usage_for_items(
-        self,
-        items: Sequence[ExplorationItem],
-        *,
-        active_seconds: float | None,
-        role_names: Sequence[str],
-        snap_by_node: Mapping[str, Any],
-        snap_watermarks: Mapping[str, Any],
-        snap_ephemeral: Sequence[Any],
-    ) -> SessionUsageSummary:
-        """Collect pure-Python session usage against already-snapshotted pool items and watermarks."""
-        usage = collect_session_usage(
-            self.session_directory,
-            role_names=role_names,
-            active_seconds=active_seconds,
-            items=items,
-            by_node=snap_by_node,
-            member_watermarks=snap_watermarks,
-        )
-        if snap_ephemeral:
-            usage = build_session_usage_summary(
-                (*usage.members, *snap_ephemeral),
-                by_node=usage.by_node,
-                member_watermarks=usage.member_watermarks,
-                active_seconds=usage.active_seconds,
-                experiment_seconds=usage.experiment_seconds,
-                experiment_unit_seconds=usage.experiment_unit_seconds,
-            )
-        return usage
-
     async def refresh_exploration_map(
         self,
         *,
@@ -2279,20 +2246,28 @@ class TaskPoolWorkflow(BaseWorkflow):
                 and self.exploration_map_path.is_file()
             ):
                 return True
-            snap_by_node, snap_watermarks, snap_ephemeral = self.snapshot_usage_collection_inputs()
+            self.ensure_node_usage_loaded()
             active_secs = self.task.elapsed_seconds
             role_names = tuple(self.agent_roles.keys())
+            role_lookup = {name.lower(): name for name in role_names}
             captured_seq = max(1, self.report_dirty_seq)
 
             def _render_lightweight() -> SessionUsageSummary:
                 items = self.exploration_pool.list()
-                usage = self._collect_usage_for_items(
-                    items,
+                live_members, subworkflows, exp_secs, exp_unit_secs = (
+                    collect_live_session_components(
+                        self.session_directory,
+                        role_names=role_names,
+                        items=items,
+                    )
+                )
+                usage = self.usage_ledger.reconcile_collected_components(
+                    live_members,
+                    subworkflows=subworkflows,
+                    role_lookup=role_lookup,
                     active_seconds=active_secs,
-                    role_names=role_names,
-                    snap_by_node=snap_by_node,
-                    snap_watermarks=snap_watermarks,
-                    snap_ephemeral=snap_ephemeral,
+                    experiment_seconds=exp_secs,
+                    experiment_unit_seconds=exp_unit_secs,
                 )
                 self.render_session_exploration_map(
                     self.exploration_pool,
@@ -2315,10 +2290,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                 logger.warning("Could not refresh {}: {}", self.exploration_map_path, error)
                 return False
             else:
-                self.commit_collected_usage_snapshot(
-                    usage_snapshot,
-                    active_seconds=self.task.elapsed_seconds,
-                )
+                self.persist_and_notify_usage(self.usage_ledger.cached_summary or usage_snapshot)
                 if effective_outcome is None and not self.shutting_down:
                     self.schedule_portable_harness_snapshot()
                 self.map_flushed_seq = max(self.map_flushed_seq, captured_seq)

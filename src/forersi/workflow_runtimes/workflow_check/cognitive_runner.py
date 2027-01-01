@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import dataclasses
-import re
 import shutil
 import tempfile
 import time
@@ -86,7 +85,7 @@ async def run_workflow_cognitive_check(
         if (effective_config.timeout and effective_config.timeout > 0)
         else DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS
     )
-    harness = await resolve_check_harness(effective_config, task_text=task_text)
+    harness = await resolve_check_harness(effective_config)
     if effective_config.workflow.entry_effort is not None:
         supported_efforts = HARNESS_SUPPORTED_EFFORTS[harness]
         if effective_config.workflow.entry_effort not in supported_efforts:
