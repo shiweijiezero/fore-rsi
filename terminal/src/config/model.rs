@@ -1966,18 +1966,6 @@ delay_seconds = {}
     }
 
     #[test]
-    fn missing_onboarding_shows_setup() {
-        let config = Config::default();
-        assert!(config.should_show_onboarding());
-    }
-
-    #[test]
-    fn onboarding_false_skips_setup() {
-        let config: Config = toml::from_str("onboarding = false").unwrap();
-        assert!(!config.should_show_onboarding());
-    }
-
-    #[test]
     fn server_headless_size_defaults_and_parses() {
         let default_config = Config::default();
         assert_eq!(

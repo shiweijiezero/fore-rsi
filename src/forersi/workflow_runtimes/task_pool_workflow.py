@@ -196,8 +196,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.coordinator: Any = None
         self.coordinator_wake_event = asyncio.Event()
         self.coordinator_settled_event_ids: list[str] = []
-        self.coordinator_decision_log: list[str] = []
-        self.coordinator_open_watchpoints: list[str] = []
         self.active_event = asyncio.Event()
         self.was_activated = False
         self.awaiting_operator_update = False
@@ -991,10 +989,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         )
         sub = revision.task_submission
         team = sub.agent_team
-        if sub.constraints.auto_resume_on_quota_reset is not None:
-            self.config.auto_resume_on_quota_reset = bool(
-                sub.constraints.auto_resume_on_quota_reset
-            )
         if team.elastic_slots is not None:
             self.config.elastic_slots = bool(team.elastic_slots)
         effective = await self.with_standby_harness_allocations(
@@ -1028,14 +1022,7 @@ class TaskPoolWorkflow(BaseWorkflow):
     async def on_external_task_revision(self, revision: TaskRevision) -> None:
         """Apply externally persisted `TaskRevision` updates (such as live UI budget/model edits)."""
         await self.apply_saved_task_quotas(revision)
-        has_revision_auto_resume = (
-            revision.task_submission.constraints.auto_resume_on_quota_reset is not None
-        )
-        sync_live_session_record_flags(
-            self,
-            sync_auto_resume=has_revision_auto_resume,
-            auto_resume_configured=has_revision_auto_resume,
-        )
+        sync_live_session_record_flags(self)
         self.request_report_refresh()
 
     def extra_prompt_context(self) -> dict[str, Any]:
@@ -1602,10 +1589,6 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     async def activate_from_coordinator(self) -> None:
         """Promote a standby or awaiting-update workflow into live `RUNNING` execution."""
-        if self.standby or self.stop_reason:
-            from forersi.workflow_runtimes.handoffs.quota_recovery import activate_due_quota_profile
-
-            activate_due_quota_profile(self.session_directory)
         self.task.reload_external_revisions()
         if self.task.current_task is not None and not self.subworkflow_reparse_task:
             await self.apply_saved_task_quotas(self.task.current_task)
@@ -2558,10 +2541,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 for eid in getattr(checkpoint, "coordinator_settled_event_ids", ())
                 if isinstance(eid, str)
             )
-        )
-        self.coordinator_decision_log = list(getattr(checkpoint, "coordinator_decision_log", ()))
-        self.coordinator_open_watchpoints = list(
-            getattr(checkpoint, "coordinator_open_watchpoints", ())
         )
         self.agent_scheduler.agent_name_counters.update(checkpoint.agent_name_counters)
         if checkpoint.coordinator_name:

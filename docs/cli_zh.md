@@ -99,7 +99,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 
 ## 工作流与 Agent 参数
 
-下表中的生效时机列标明了每个参数可用于新建启动、`resume` 恢复覆盖还是 `check` 预检。命令行的布尔开关用于当次开启对应功能；会话运行起来后，可在 `Work progress` 的账号与预算面板开关自动续跑，或在聊天窗通知 Coordinator 开关弹性并发槽位。
+下表中的生效时机列标明了每个参数可用于新建启动、`resume` 恢复覆盖还是 `check` 预检。命令行的布尔开关用于当次开启对应功能；会话运行起来后，可在聊天窗通知 Coordinator 开关弹性并发槽位。
 
 | 参数 | 默认值 | 生效时机 | 说明 |
 | --- | --- | --- | --- |
@@ -115,7 +115,6 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--effort LEVEL` | 后端默认 | 启动 / 恢复 / 预检 | 入口角色或 `check` 只读走查的推理强度档位（`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`；`agy` 默认 `high`，其余后端默认 `medium`） |
 | `--max-attempts INT` | `3` | 启动 / 恢复 | 必选工具调用、方向提案、代码审查或结束核验的最大重试次数（至少为 `1`） |
 | `--elastic-slots` | `False` | 启动 / 恢复 | 允许角色在前序成员等待下游实验或审查时，按需弹性扩展至最高 2 倍并发槽位 |
-| `--auto-resume-on-quota-reset` | `False` | 启动 / 恢复 | 在服务商滚动额度重置到期后自动从断点续跑，并在宿主进程意外终止时自动拉起 |
 
 每条 `--account-profile` 参数以 `0600` 权限写入 `<session>/runtime/harnesses/<harness>/account_profiles.json`，不改写宿主机全局 `active.json`。可传入启用账号列表（如 `codex:default,acct-99a1b2c3`），也可单传 `<seat>=<profile>` 固定指定席位及其 `-2`、`-3` 换班后代（其余席位继续共享其他已保存账号）；在 `resume` 时传 `<seat>=all` 可解除单席位固定，传 `agy:all` 则恢复启用全部已保存账号并清空旧绑定：
 

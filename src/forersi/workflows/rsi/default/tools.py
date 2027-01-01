@@ -29,7 +29,7 @@ from forersi.agent_runtimes.authentication import (
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig, user_pricing_path
 from forersi.reporting import BASELINE_ID
-from forersi.sessions.host import HOST_STARTUP_TIMEOUT_SECONDS
+from forersi.sessions.host import HOST_STARTUP_TIMEOUT_SECONDS, detached_session_process_env
 from forersi.sessions.manager import find_terminal_session, stop_workflow_and_terminal
 from forersi.sessions.snapshots import snapshot_active_workflow_overlay
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
@@ -62,7 +62,6 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     find_unpriced_budget_models,
     write_discovered_landmarks,
 )
-from forersi.workflow_runtimes.handoffs.quota_recovery import detached_recovery_process_env
 from forersi.workflow_runtimes.knowledge.resolver import (
     resolve_knowledge_specs,
     snapshot_session_knowledge,
@@ -941,7 +940,7 @@ async def run_detached_inner_cli(
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(cwd),
-                env=detached_recovery_process_env(),
+                env=detached_session_process_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=stdio_target,  # type: ignore[arg-type]
                 stderr=stdio_target,  # type: ignore[arg-type]
@@ -1148,7 +1147,6 @@ async def _validate_inner_submission(
         workflow,
         inner_submission,
         raw_roles,
-        disk_auto_resume=bool(workflow.config.auto_resume_on_quota_reset),
     )
     scrubbed = normalize_and_validate_team_allocations(
         workflow, scrubbed, error_prefix="Inner task declaration was not accepted"

@@ -20,7 +20,6 @@ from forersi.workflow_runtimes.coordinator_agent import operator_intent_file_pat
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
 from forersi.workflow_runtimes.handoffs.turn_errors import (
-    AgentKickedTurnError,
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
     is_closed_runtime_turn_race,
@@ -183,10 +182,6 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
             )
             transient_failures = 0
             completed_turn = True
-        except AgentKickedTurnError:
-            workflow.save_checkpoint()
-            wake_reasons = ("watchdog_kick_respawn",)
-            continue
         except AgentTransientTurnError as err:
             transient_failures += 1
             if transient_failures >= workflow.config.max_attempts:

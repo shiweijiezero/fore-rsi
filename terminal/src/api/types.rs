@@ -4,7 +4,6 @@ pub mod agents;
 pub mod commands;
 pub mod common;
 pub mod events;
-pub mod integrations;
 pub(crate) mod operations;
 pub mod panes;
 pub mod response;
@@ -17,7 +16,6 @@ pub use agents::*;
 pub use commands::*;
 pub use common::*;
 pub use events::*;
-pub use integrations::*;
 pub use panes::*;
 pub use response::*;
 pub use server::*;
@@ -41,7 +39,6 @@ pub struct Request {
 operations::define_operations! {
     Ping(PingParams) => "ping", false, false;
     ServerStop(EmptyParams) => "server.stop", false, false;
-    ServerLiveHandoff(ServerLiveHandoffParams) => "server.live_handoff", false, false;
     ServerReloadConfig(EmptyParams) => "server.reload_config", true, true;
     ServerSshAgentRegister(ServerSshAgentRegisterParams) => "server.ssh_agent.register", false, false;
     ServerAgentManifests(EmptyParams) => "server.agent_manifests", false, false;
@@ -121,9 +118,6 @@ operations::define_operations! {
     EventsSubscribe(EventsSubscribeParams) => "events.subscribe", false, false;
     EventsWait(EventsWaitParams) => "events.wait", false, false;
     PaneWaitForOutput(PaneWaitForOutputParams) => "pane.wait_for_output", false, false;
-    IntegrationList(EmptyParams) => "integration.list", false, true;
-    IntegrationInstall(IntegrationInstallParams) => "integration.install", false, true;
-    IntegrationUninstall(IntegrationUninstallParams) => "integration.uninstall", false, false;
     PaneEnsure(PaneEnsureParams) => "pane.ensure", true, false;
     PaneRemove(PaneRemoveParams) => "pane.remove", true, false;
 }

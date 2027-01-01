@@ -30,8 +30,7 @@ pub(super) fn command() -> Command {
         .subcommand(agent_command())
         .subcommand(pane_command())
         .subcommand(terminal_command())
-        .subcommand(session_command())
-        .subcommand(integration_command());
+        .subcommand(session_command());
     configure_help(command, 0)
 }
 
@@ -123,17 +122,11 @@ fn server_command() -> Command {
             Command::new("start")
                 .about("Start or reuse a background server without opening a terminal"),
         )
-        .subcommand(super::server::live_handoff_command())
         .subcommand(Command::new("stop").about("Stop the running server"))
         .subcommand(Command::new("reload-config").about("Reload config in the running server"))
         .subcommand(
             Command::new("agent-manifests")
                 .about("Show active agent detection manifests")
-                .arg(json_flag()),
-        )
-        .subcommand(
-            Command::new("update-agent-manifests")
-                .about("Fetch and reload agent detection manifests")
                 .arg(json_flag()),
         )
         .subcommand(
@@ -236,42 +229,6 @@ fn session_command() -> Command {
         )
 }
 
-fn integration_command() -> Command {
-    Command::new("integration")
-        .about("Manage built-in agent integrations")
-        .subcommand(
-            Command::new("install")
-                .about("Install an integration")
-                .arg(integration_target_arg()),
-        )
-        .subcommand(
-            Command::new("uninstall")
-                .about("Uninstall an integration")
-                .arg(integration_target_arg()),
-        )
-        .subcommand(
-            Command::new("status")
-                .about("Show integration status")
-                .arg(flag("outdated-only")),
-        )
-}
-
-fn integration_target_arg() -> Arg {
-    Arg::new("target")
-        .value_name("TARGET")
-        .required(true)
-        .value_parser(integration_target_values())
-}
-
-fn integration_target_values() -> Vec<&'static str> {
-    let mut values: Vec<&'static str> = crate::api::types::IntegrationTarget::ALL
-        .into_iter()
-        .map(crate::integration::integration_target_label)
-        .collect();
-    values.extend_from_slice(crate::integration::EXPERIMENTAL_INTEGRATION_TARGET_LABELS);
-    values
-}
-
 fn json_flag() -> Arg {
     flag("json")
 }
@@ -336,12 +293,6 @@ mod tests {
         cmd.get_arguments()
             .find(|arg| arg.get_long() == Some(option))
             .unwrap_or_else(|| panic!("missing --{option}"))
-    }
-
-    fn argument<'a>(cmd: &'a Command, id: &str) -> &'a Arg {
-        cmd.get_arguments()
-            .find(|arg| arg.get_id() == id)
-            .unwrap_or_else(|| panic!("missing argument {id}"))
     }
 
     fn collect_subcommand_paths(
@@ -427,30 +378,6 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(shells.contains(&"zsh".to_string()));
         assert!(shells.contains(&"fish".to_string()));
-    }
-
-    #[test]
-    fn spec_matches_all_integration_targets() {
-        let cmd = super::command();
-        let install = command_path(&cmd, &["integration", "install"]);
-        let mut expected: Vec<String> = crate::api::types::IntegrationTarget::ALL
-            .map(crate::integration::integration_target_label)
-            .map(str::to_string)
-            .to_vec();
-        expected.extend(
-            crate::integration::EXPERIMENTAL_INTEGRATION_TARGET_LABELS
-                .iter()
-                .map(|label| (*label).to_string()),
-        );
-        assert_eq!(
-            argument(install, "target")
-                .get_value_parser()
-                .possible_values()
-                .unwrap()
-                .map(|value| value.get_name().to_string())
-                .collect::<Vec<_>>(),
-            expected
-        );
     }
 
     #[test]

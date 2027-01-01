@@ -462,7 +462,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_media_player_reports_invalid_media() {
-        let _lock = crate::integration::integration_env_lock();
+        let _lock = crate::config::test_env_lock();
         let path = temp_sound_path();
         std::fs::write(&path, b"not an mp3").unwrap();
         let script = windows_media_player_script_with_timeout(2);

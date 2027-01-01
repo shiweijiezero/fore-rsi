@@ -1,18 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Agent turn fault taxonomy, error classification, and workspace specimen archival on kick."""
+"""Agent turn fault taxonomy and error classification."""
 
 from __future__ import annotations
 
 import asyncio
 import re
 import sqlite3
-import subprocess
-import tempfile
-from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path
 from subprocess import CalledProcessError
 from typing import TYPE_CHECKING
 
@@ -31,34 +27,14 @@ from forersi.agent_runtimes.account_profiles import (
     parse_burst_retry_delay_seconds,
 )
 from forersi.agent_runtimes.antigravity.customizations import is_known_agy_model
-from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_bytes
-from forersi.workflow_runtimes.exploration_pool.git_lineage import (
-    MAX_SNAPSHOT_UNTRACKED_FILE_BYTES,
-    MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES,
-    collect_validated_extra_paths,
-)
-from forersi.workflow_runtimes.handoffs.briefing import KickDirective
-from forersi.workflow_runtimes.workspaces.patches import (
-    assemble_and_write_patch,
-    collect_directory_fallback_diff,
-)
-from forersi.workflow_runtimes.workspaces.provisioning import (
-    clean_git_subprocess_env,
-    is_populated_checkout_directory,
-    resolve_git_head,
-    run_git,
-)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
-
-EMPTY_GIT_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 __all__ = [
     "BURST_RATE_LIMIT_RE",
     "CONTEXT_OVERFLOW_RE",
     "DETERMINISTIC_MODEL_ARG_RE",
-    "EMPTY_GIT_TREE_SHA",
     "GENERIC_QUOTA_EXCEEDED_RE",
     "INVALID_API_KEY_RE",
     "INVALID_MODEL_RE",
@@ -70,14 +46,12 @@ __all__ = [
     "TURN_RUNTIME_EXCEPTIONS",
     "UPSTREAM_TRANSIENT_RE",
     "AgentContextOverflowError",
-    "AgentKickedTurnError",
     "AgentNonRetryableTurnError",
     "AgentQuotaExhaustedError",
     "AgentStepSubmissionError",
     "AgentTransientTurnError",
     "AgentTurnError",
     "MemberTurnFaultGuard",
-    "archive_and_reset_git_workspace",
     "classify_turn_error",
     "extract_quota_errors",
     "extract_turn_faults",
@@ -87,7 +61,6 @@ __all__ = [
     "is_missing_native_session_error",
     "is_preempt_interruption_error",
     "isolate_local_worker_fault",
-    "snapshot_git_workspace_patch",
 ]
 
 TURN_RUNTIME_EXCEPTIONS = (
@@ -254,22 +227,6 @@ class AgentQuotaExhaustedError(AgentTurnError):
         self.quota_reported = quota_reported
 
 
-class AgentKickedTurnError(AgentTurnError):
-    """Raised out-of-band when a supervisor aborts a poisoned turn via `kick_and_respawn`."""
-
-    def __init__(
-        self,
-        directive: KickDirective,
-        *,
-        agent: BaseAgent | None = None,
-    ) -> None:
-        """Record `directive` and `agent` so the owning subflow immediately respawns Turn 1."""
-        label = agent.get_full_name() if agent is not None else "agent"
-        super().__init__(f"{label} turn kicked and respawned: {directive.reason}")
-        self.directive = directive
-        self.agent = agent
-
-
 # ------------------------------------------------------------------
 # Read-only fault classification and exception-group extraction
 # ------------------------------------------------------------------
@@ -301,8 +258,6 @@ def classify_turn_error(
          found`, `408`/`429`/`500`/`502`/`503`/`504`/`529`, overload, or burst `RESOURCE_EXHAUSTED`.
       5. `AgentTransientTurnError` (`2.0s` base): local socket, IPC, or stream transport glitches.
     """
-    if isinstance(error, AgentKickedTurnError):
-        return error, 0.0
     if isinstance(error, AgentQuotaExhaustedError):
         return error, 0.0
     if isinstance(error, AgentContextOverflowError):
@@ -422,9 +377,7 @@ def is_missing_native_session_error(error: BaseException) -> bool:
 
 def is_preempt_interruption_error(typed_error: AgentTurnError) -> bool:
     """Return `True` only when `typed_error` matches a cancellation or transport abort from `preempt_and_steer`."""
-    if isinstance(
-        typed_error, (AgentQuotaExhaustedError, AgentContextOverflowError, AgentKickedTurnError)
-    ):
+    if isinstance(typed_error, (AgentQuotaExhaustedError, AgentContextOverflowError)):
         return False
     if isinstance(typed_error, AgentNonRetryableTurnError):
         return bool(_PREEMPT_CANCEL_TURN_RE.search(str(typed_error)))
@@ -445,7 +398,7 @@ def is_conversation_local_turn_fault(
     include_exhausted_transient: bool = False,
 ) -> bool:
     """Return `True` when `error` is scoped to one poisoned conversation rather than global auth, quota, or model configuration."""
-    if isinstance(error, (AgentQuotaExhaustedError, AgentKickedTurnError)):
+    if isinstance(error, AgentQuotaExhaustedError):
         return False
     if isinstance(error, (AgentStepSubmissionError, AgentContextOverflowError)):
         return True
@@ -601,155 +554,3 @@ def extract_turn_faults(error: BaseException) -> list[AgentTurnError]:
             collected.extend(nested)
         return collected
     return []
-
-
-# ------------------------------------------------------------------
-# Dirty Git workspace specimen archival and reset on kick
-# ------------------------------------------------------------------
-
-
-def snapshot_git_workspace_patch(
-    workspace_path: Path,
-    archive_patch_path: Path,
-    *,
-    base_checkout: Path | None = None,
-    base_git_commit: str | None = None,
-    base_parent_id: str | None = None,
-    max_untracked_file_bytes: int = MAX_SNAPSHOT_UNTRACKED_FILE_BYTES,
-    max_untracked_total_bytes: int = MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES,
-) -> bool:
-    """Export a lossless workspace diff to `archive_patch_path` with zero real Git index or `HEAD` mutation.
-
-    Compatible with linked `git worktree` checkouts (where `.git` is a regular file), standalone
-    Git repositories, and non-Git directories. Uses a fresh temporary `GIT_INDEX_FILE` populated via
-    `git read-tree` plus bounded untracked files so subsequent probe file deletions never leave `AD`
-    entries in the live workspace index.
-    """
-    resolved = workspace_path.expanduser().resolve()
-    if not resolved.is_dir():
-        return False
-    archive_target = archive_patch_path.expanduser().resolve()
-
-    if not (resolved / ".git").exists():
-        checkout_populated = is_populated_checkout_directory(resolved)
-        if base_checkout is not None and base_checkout.expanduser().is_dir():
-            status_hdr, diff_blocks, added_paths = collect_directory_fallback_diff(
-                resolved,
-                valid_base_checkout=base_checkout.expanduser().resolve(),
-                base_parent_id=base_parent_id,
-                checkout_is_populated=checkout_populated,
-            )
-        else:
-            with tempfile.TemporaryDirectory(prefix="forersi-empty-base-") as empty_dir:
-                status_hdr, diff_blocks, added_paths = collect_directory_fallback_diff(
-                    resolved,
-                    valid_base_checkout=Path(empty_dir).resolve(),
-                    base_parent_id=base_parent_id,
-                    checkout_is_populated=checkout_populated,
-                )
-        if not diff_blocks and not added_paths:
-            return False
-        archive_target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
-        assemble_and_write_patch(
-            resolved,
-            archive_target,
-            status_header=status_hdr,
-            diff_blocks=diff_blocks,
-            untracked_rel_paths=added_paths,
-        )
-        return archive_target.is_file()
-
-    base_env = clean_git_subprocess_env()
-    head_rev = resolve_git_head(resolved)
-    verified_base: str | None = None
-    if base_git_commit and base_git_commit.strip():
-        candidate_commit = base_git_commit.strip()
-        with suppress(OSError, subprocess.SubprocessError):
-            check_commit = run_git(
-                resolved,
-                ["cat-file", "-e", f"{candidate_commit}^{{commit}}"],
-                env=base_env,
-                timeout=5,
-            )
-            if check_commit.returncode == 0:
-                verified_base = candidate_commit
-
-    extra_paths = collect_validated_extra_paths(
-        resolved,
-        has_head=(head_rev is not None),
-        base_env=base_env,
-        max_untracked_file_bytes=max_untracked_file_bytes,
-        max_untracked_total_bytes=max_untracked_total_bytes,
-        skip_oversized=True,
-    ).extra_paths
-    diff_target = verified_base or head_rev or EMPTY_GIT_TREE_SHA
-
-    try:
-        with tempfile.TemporaryDirectory(prefix="forersi-patch-index-") as temp_dir:
-            index_env = {**base_env, "GIT_INDEX_FILE": str(Path(temp_dir) / "index")}
-            if head_rev is not None:
-                run_git(resolved, ["read-tree", head_rev], env=index_env, timeout=30, check=True)
-                run_git(resolved, ["add", "-u"], env=index_env, timeout=60, check=True)
-            else:
-                run_git(resolved, ["read-tree", "--empty"], env=index_env, timeout=15, check=True)
-            if extra_paths:
-                encoded_paths = b"\x00".join(
-                    rel_path.encode("utf-8", errors="surrogateescape") for rel_path in extra_paths
-                )
-                run_git(
-                    resolved,
-                    ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                    git_flags=("--literal-pathspecs",),
-                    input_bytes=encoded_paths,
-                    env=index_env,
-                    timeout=60,
-                    check=True,
-                    binary=True,
-                )
-            diff_res = run_git(
-                resolved,
-                ["diff", "--binary", "--no-ext-diff", "--cached", diff_target],
-                git_flags=("-c", "core.quotepath=false", "-c", "core.autocrlf=false"),
-                env=index_env,
-                timeout=60,
-                binary=True,
-            )
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-    if diff_res.returncode != 0 or not diff_res.stdout:
-        return False
-    archive_target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
-    write_private_bytes(archive_target, diff_res.stdout)
-    return True
-
-
-def archive_and_reset_git_workspace(
-    workspace_path: Path,
-    archive_patch_path: Path | None = None,
-    *,
-    base_checkout: Path | None = None,
-    base_git_commit: str | None = None,
-) -> bool:
-    """Export any dirty diff from `workspace_path` to `archive_patch_path`, then reset to `HEAD`.
-
-    Called off the event loop by `BaseAgent.kick_and_respawn`. Uses `snapshot_git_workspace_patch`
-    over a temporary `GIT_INDEX_FILE` before `git reset --hard HEAD` and `git clean -fdx` restore
-    a clean checkout.
-    """
-    resolved = workspace_path.expanduser().resolve()
-    if not resolved.is_dir():
-        return False
-    if archive_patch_path is not None:
-        snapshot_git_workspace_patch(
-            resolved,
-            archive_patch_path,
-            base_checkout=base_checkout,
-            base_git_commit=base_git_commit,
-        )
-    if not (resolved / ".git").exists():
-        return False
-    base_env = clean_git_subprocess_env()
-    reset_res = run_git(resolved, ["reset", "--hard", "HEAD"], env=base_env)
-    clean_res = run_git(resolved, ["clean", "-fdx"], env=base_env)
-    return reset_res.returncode == 0 and clean_res.returncode == 0

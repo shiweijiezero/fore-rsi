@@ -126,8 +126,6 @@ class WorkflowConfig:
     max_attempts: Annotated[int, arg(prefix_name=False)] = 3
     # Allow opening up to 2x role slots while earlier members passively await queued or running downstream work.
     elastic_slots: Annotated[bool, arg(prefix_name=False)] = False
-    # Automatically resume a quota-paused session on rolling quota reset and recover unexpected host kills.
-    auto_resume_on_quota_reset: Annotated[bool, arg(prefix_name=False)] = False
 
     def __post_init__(self) -> None:
         """Validate positive retry threshold and normalize comma-separated `--reference` names."""

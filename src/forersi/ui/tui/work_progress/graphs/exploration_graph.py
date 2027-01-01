@@ -86,7 +86,6 @@ from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
 )
 from forersi.ui.tui.work_progress.i18n import (
     ACTIVE_STATUSES,
-    COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
     COLOR_LAVENDER,
@@ -122,7 +121,6 @@ _WD_ACTIONS = {
     "repair_pool": ("!", "Pool repair", COLOR_ROSE),
     "invalidate": ("!", "Pool repair", COLOR_ROSE),
     "demote": ("!", "Pool repair", COLOR_ROSE),
-    "kick_respawn": ("↻", "Seat respawn", COLOR_AMBER),
     "preempt_steer": ("⚡", "Preempt steer", COLOR_BLUE),
     "queue_steer": ("▸", "Step steer", COLOR_SKY),
     "observe": ("✓", "Healthy pulse", COLOR_GREEN),

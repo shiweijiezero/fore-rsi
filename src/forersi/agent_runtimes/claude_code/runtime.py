@@ -1314,8 +1314,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 )
             return True
 
-    async def kick_and_archive_conversation(self) -> bool:
-        """Kill any active Claude process tree out-of-band and archive `.session` to history."""
+    async def abort_and_archive_turn(self) -> bool:
+        """Kill any hung Claude process tree out-of-band on turn timeout and archive `.session` to history."""
         async with self.preempt_lock:
             had_in_flight_turn = (
                 self.turn_in_progress
@@ -1353,7 +1353,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     await self.finalize_kicked_pane_and_permits()
                 async with self.changed:
                     self.failure = (
-                        "Claude Code workflow turn terminated by kick_and_respawn."
+                        "Claude Code workflow turn terminated by wall-clock turn timeout abort."
                         if had_in_flight_turn
                         else None
                     )

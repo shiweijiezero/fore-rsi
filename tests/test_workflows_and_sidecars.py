@@ -296,7 +296,6 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                    tp.parent.mkdir(parents=True, exist_ok=True)\n"
         "                    tp.write_text('# Target Profile\\n- HBM roof calibrated.\\n', encoding='utf-8')\n"
         "                    res = await client.call_tool('complete_study', {\n"
-        "                        'orthogonal_parallel_tracks': 1,\n"
         "                        'summary': 'Cold-start ceiling synthesized.',\n"
         "                        'no_external_benchmarks': True,\n"
         "                        'next_step': 'select_direction',\n"

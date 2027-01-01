@@ -44,7 +44,6 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     DEFAULT_WATCHDOG_REFLECTION_INTERVAL,
-    DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS,
     REFERENCE_LANDMARKS_FILENAME,
     TASK_CADENCE_REVISIONS_FILENAME,
     TASK_DIR_NAME,
@@ -206,15 +205,6 @@ class TaskConstraints(BaseModel):
             "('agy' / 'antigravity', 'codex', 'claude', 'pi')."
         ),
     )
-    auto_resume_on_quota_reset: Annotated[bool, Field(strict=True)] | None = Field(
-        default=None,
-        description=(
-            "Optional override controlling whether the session automatically resumes from checkpoint "
-            "after a rolling provider/model quota window resets (defaults to workflow config "
-            "`--auto-resume-on-quota-reset`, `false` when omitted or null so reset quota is never "
-            "consumed unexpectedly)."
-        ),
-    )
     max_inflight_syntheses: Annotated[int, Field(strict=True, ge=0)] = Field(
         default=DEFAULT_MAX_INFLIGHT_SYNTHESES,
         description=(
@@ -261,16 +251,6 @@ class TaskConstraints(BaseModel):
             "reflections (`review_number % watchdog_reflection_interval == 0`; defaults to `5`; "
             "set to `0` on short fast-iteration sprints to keep lean incremental circuit-breaker "
             "check-ins active without extra strategic reflection overhead)."
-        ),
-    )
-    work_checkin_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
-        default=DEFAULT_WORK_CHECKIN_INTERVAL_SECONDS,
-        description=(
-            "Initial prior seconds before delivering one non-preemptive, neutral two-sided "
-            "self-check nudge during an Explorer `WORK` stretch (defaults to `1800` = 30m; set "
-            "to `0` to disable). Smoothly transitions from this initial prior to the session's "
-            "own trimmed mean `WORK` duration as settled nodes accumulate, firing at most once "
-            "per continuous `WORK` stretch."
         ),
     )
 
@@ -556,7 +536,6 @@ class Task:
     def update_runtime_preferences(
         self,
         *,
-        auto_resume_on_quota_reset: bool | None = None,
         elastic_slots: bool | None = None,
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
@@ -583,11 +562,6 @@ class Task:
             explicit_cadence: list[str] = []
             current_constraints = current.task_submission.constraints
             active_policy = resolve_exploration_cadence_policy(self.session_directory)
-            if (
-                auto_resume_on_quota_reset is not None
-                and current_constraints.auto_resume_on_quota_reset != auto_resume_on_quota_reset
-            ):
-                constraint_updates["auto_resume_on_quota_reset"] = auto_resume_on_quota_reset
             if add_time_budget_seconds is not None:
                 delta_t = float(add_time_budget_seconds)
                 if delta_t <= 0.0:

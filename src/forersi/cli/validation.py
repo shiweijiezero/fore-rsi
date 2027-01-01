@@ -33,8 +33,6 @@ RESUME_OVERRIDE_OPTIONS = frozenset(
         "--max-attempts",
         "--elastic-slots",
         "--no-elastic-slots",
-        "--auto-resume-on-quota-reset",
-        "--no-auto-resume-on-quota-reset",
         "--timeout",
         "--budget",
         "--pause-after-cost",
@@ -50,8 +48,6 @@ CHECK_REJECTED_OPTIONS = frozenset(
         "--max-attempts",
         "--elastic-slots",
         "--no-elastic-slots",
-        "--auto-resume-on-quota-reset",
-        "--no-auto-resume-on-quota-reset",
         "--pause-after-cost",
     }
 )

@@ -55,10 +55,6 @@ from forersi.agent_runtimes.ephemeral import (
     merge_ephemeral_results,
     unpriced_budget_model_error,
 )
-from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
-    VendorCacheProfile,
-    resolve_vendor_cache_profile,
-)
 from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.lifecycle.pane_activation import get_pane_activation_manager
 from forersi.agent_runtimes.quota_monitor import schedule_session_pool_quota_probe
@@ -97,8 +93,7 @@ type MessageDeliveryMode = Literal["queue", "steer"]
 AGENT_STATE_METADATA_KEY = "forersi_state"
 AGENT_WAIT_TARGET_METADATA_KEY = "forersi_wait_target"
 LOOPBACK_MCP_TIMEOUT_SECONDS = 86_400
-_MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 15.0
-_MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 1_800.0
+_HEADLESS_DAEMON_KEEPALIVE_SECONDS = 900.0
 _MAX_EPHEMERAL_FAILOVER_ATTEMPTS = 12
 _MIN_EPHEMERAL_BURST_BACKOFF_SECONDS = 1.0
 _LINGERING_TURN_POLL_SECONDS = 0.5
@@ -853,15 +848,8 @@ class AgentRuntime(ABC):
                         self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
                         manager.register(self)
                     self._cancel_headless_keepalive_timer()
-                    keepalive_s = max(
-                        _MIN_HEADLESS_DAEMON_KEEPALIVE_SECONDS,
-                        min(
-                            _MAX_HEADLESS_DAEMON_KEEPALIVE_SECONDS,
-                            self._calibrated_cache_horizon_seconds(),
-                        ),
-                    )
                     self._headless_keepalive_task = asyncio.create_task(
-                        self._reap_expired_headless_daemon(keepalive_s)
+                        self._reap_expired_headless_daemon(_HEADLESS_DAEMON_KEEPALIVE_SECONDS)
                     )
                     return
             await self.suspend_to_dormant_pane()
@@ -1016,8 +1004,8 @@ class AgentRuntime(ABC):
         await self.send_message(message, mode="steer", sender=sender)
         return True
 
-    async def kick_and_archive_conversation(self) -> bool:
-        """Kill any in-flight CLI process tree out-of-band and archive its native conversation.
+    async def abort_and_archive_turn(self) -> bool:
+        """Kill any hung CLI process tree out-of-band on wall-clock turn timeout and archive its native conversation.
 
         Operates under `self.preempt_lock` without waiting for `wait_for_settle()` or
         `foreground_turn_lock`. Moves the active session record into `.history-*` / `archive-*.jsonl`
@@ -1864,17 +1852,6 @@ class AgentRuntime(ABC):
             if self.live_model_selection and self.live_model_selection[0]
             else None
         ) or self.agent_config.model
-
-    def vendor_cache_profile(self) -> VendorCacheProfile:
-        """Resolve the nominal KV/prefix-cache retention profile for this runtime's backend."""
-        return resolve_vendor_cache_profile(
-            self.harness_name,
-            self.active_model_identifier(),
-        )
-
-    def _calibrated_cache_horizon_seconds(self) -> float:
-        """Return the nominal keepalive horizon (`seconds`) for idle warm headless daemons."""
-        return self.vendor_cache_profile().nominal_horizon_seconds
 
     def tool_output_spill_directory(self) -> Path:
         """Return `<session>/runtime/tool_outputs` storing unfiltered oversized tool/command logs."""

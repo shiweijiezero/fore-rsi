@@ -842,12 +842,8 @@ pub struct AppState {
     pub host_terminal_appearance: Option<HostAppearance>,
     /// True when the foreground host explicitly reported appearance via Mode 2031.
     pub host_terminal_appearance_explicit: bool,
-    /// Cached integration recommendations and detection manifest summaries.
-    pub integration_recommendations: Vec<crate::integration::IntegrationRecommendation>,
+    /// Cached detection manifest summaries.
     pub agent_manifest_summaries: Vec<crate::detect::manifest::AgentManifestSummary>,
-    /// Cached remote detection manifest update diagnostics for runtime/API status.
-    #[cfg(test)]
-    pub agent_manifest_update_status: crate::detect::manifest_update::ManifestUpdateStatus,
     /// Session-modal terminal popup. This is intentionally outside workspace layouts.
     pub(crate) popup_pane: Option<PopupPaneState>,
     /// Resolved host terminal default colors for theming embedded panes.
@@ -880,15 +876,6 @@ impl AppState {
 
     pub(crate) fn refresh_agent_manifest_summaries(&mut self) {
         self.agent_manifest_summaries = crate::detect::manifest::manifest_summaries();
-    }
-
-    pub(crate) fn integration_updates_available(&self) -> bool {
-        self.integration_recommendations
-            .iter()
-            .any(|recommendation| {
-                recommendation.state == crate::integration::IntegrationStatusKind::Outdated
-                    && recommendation.needs_install()
-            })
     }
 
     /// Rows and columns a pane being created at `placement` will have once its
@@ -1070,11 +1057,7 @@ impl AppState {
             },
             host_terminal_appearance: None,
             host_terminal_appearance_explicit: false,
-            integration_recommendations: Vec::new(),
             agent_manifest_summaries: Vec::new(),
-            #[cfg(test)]
-            agent_manifest_update_status:
-                crate::detect::manifest_update::ManifestUpdateStatus::default(),
             popup_pane: None,
             host_terminal_theme: TerminalTheme::default(),
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),

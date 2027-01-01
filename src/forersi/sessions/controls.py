@@ -4,8 +4,8 @@
 """Single-writer session control mutations delegated by UI surfaces and CLI helpers.
 
 Centralizes operator pause threshold persistence, root/child resume and stop requests,
-Coordinator conversation rotation requests, quota auto-resume toggles, and live budget/task
-revision writes so read-only viewers (`ui/tui/`, `ui/web/`) never mutate session stores directly.
+Coordinator conversation rotation requests, and live budget/task revision writes so
+read-only viewers (`ui/tui/`, `ui/web/`) never mutate session stores directly.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import sys
 from contextlib import suppress
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     normalize_harness_usage_map,
 )
+from forersi.sessions.host import spawn_detached_session_resume
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.coordinator_agent import record_operator_intent
@@ -31,13 +33,6 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     TaskSubmission,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
-from forersi.workflow_runtimes.handoffs.quota_recovery import (
-    set_quota_auto_resume_enabled,
-    spawn_detached_host_guardian,
-    spawn_detached_quota_resume_watcher,
-    spawn_detached_session_resume,
-    stop_detached_recovery_helpers,
-)
 from forersi.workflow_runtimes.monitoring import budget_pacing as _bp
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
@@ -48,7 +43,6 @@ __all__ = [
     "persist_session_budget_revision",
     "resume_child_session",
     "resume_root_session",
-    "set_session_quota_auto_resume",
     "sync_task_store_usage",
     "terminate_root_session",
     "write_coordinator_rotate_request",
@@ -246,11 +240,6 @@ def write_coordinator_rotate_request(session_directory: Path, agent_name: str) -
         write_private_text(request_file, f"{agent_name}\n")
 
 
-def set_session_quota_auto_resume(session_directory: Path, enabled: bool) -> None:
-    """Persist the per-session quota auto-resume toggle and reconcile recovery helpers."""
-    set_quota_auto_resume_enabled(session_directory, enabled)
-
-
 def sync_task_store_usage(task_store: Task, usage: SessionUsageSummary) -> None:
     """Mirror live `SessionUsageSummary` totals and per-harness counters onto `task_store`."""
     total = usage.total
@@ -377,11 +366,8 @@ def persist_session_budget_revision(
     output_dir: Path,
     updated_submission: TaskSubmission,
     record_updates: dict[str, object],
-    is_remote_ssh: bool,
-    auto_resume_on_quota: bool,
     workflow_state: WorkflowState | None,
     resume_after: bool,
-    pause_diag_kind: str | None,
     pause_at_cost_usd: float | None = None,
     intent_note: str = "",
 ) -> TaskRevision:
@@ -450,12 +436,16 @@ def persist_session_budget_revision(
             source="Operator intent update (TUI)",
             relay_to_team=True,
         )
-    if not is_remote_ssh:
-        if auto_resume_on_quota:
-            if workflow_state == WorkflowState.RUNNING:
-                spawn_detached_host_guardian(session_directory.name, session_directory)
-            elif not resume_after and pause_diag_kind == "quota":
-                spawn_detached_quota_resume_watcher(session_directory.name, session_directory)
-        else:
-            stop_detached_recovery_helpers(session_directory)
     return revision
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--finalize-paused-stop":
+        target_directory = Path(sys.argv[2]).resolve()
+        workflow_class = WorkflowRunner.resolve_saved_workflow_class(target_directory)
+        asyncio.run(
+            workflow_class.finalize_paused_session_stop(target_directory, "Stopped from UI")
+        )
+        WorkflowRunner.stop_request_path(target_directory).unlink(missing_ok=True)
+        raise SystemExit(0)
+    raise SystemExit(2)

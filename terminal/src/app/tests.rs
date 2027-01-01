@@ -289,28 +289,35 @@ fn unchanged_git_status_drain_has_no_render_impact() {
 #[test]
 fn internal_event_drain_limits_work_per_tick() {
     let mut app = test_app();
+    app.state.workspaces = vec![crate::workspace::Workspace::test_new("drain")];
+    app.state.ensure_test_terminals();
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+        .attached_terminal_id
+        .clone();
     for i in 0..=APP_EVENT_DRAIN_LIMIT {
         app.event_tx
-            .try_send(AppEvent::AgentDetectionManifestsUpdated {
-                updated: Vec::new(),
-                activated: Vec::new(),
-                status: crate::detect::manifest_update::ManifestUpdateStatus {
-                    last_result: Some(format!("checked-{i}")),
-                    ..Default::default()
-                },
+            .try_send(AppEvent::HookStateReported {
+                pane_id,
+                source: "test".into(),
+                agent_label: "codex".into(),
+                state: AgentState::Working,
+                message: Some(format!("checked-{i}")),
+                seq: None,
+                session_ref: None,
             })
             .unwrap();
     }
 
     assert!(app.drain_internal_events());
 
-    let expected_result = format!("checked-{}", APP_EVENT_DRAIN_LIMIT - 1);
+    let expected = format!("checked-{}", APP_EVENT_DRAIN_LIMIT - 1);
     assert_eq!(
-        app.state
-            .agent_manifest_update_status
-            .last_result
-            .as_deref(),
-        Some(expected_result.as_str())
+        app.state.terminals[&terminal_id]
+            .hook_authority
+            .as_ref()
+            .and_then(|h| h.message.as_deref()),
+        Some(expected.as_str())
     );
     assert!(app.event_rx.try_recv().is_ok());
 }
@@ -318,15 +325,22 @@ fn internal_event_drain_limits_work_per_tick() {
 #[test]
 fn api_request_drains_all_pending_internal_events_before_reading_state() {
     let mut app = test_app();
+    app.state.workspaces = vec![crate::workspace::Workspace::test_new("drain")];
+    app.state.ensure_test_terminals();
+    let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+    let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+        .attached_terminal_id
+        .clone();
     for i in 0..=APP_EVENT_DRAIN_LIMIT {
         app.event_tx
-            .try_send(AppEvent::AgentDetectionManifestsUpdated {
-                updated: Vec::new(),
-                activated: Vec::new(),
-                status: crate::detect::manifest_update::ManifestUpdateStatus {
-                    last_result: Some(format!("checked-{i}")),
-                    ..Default::default()
-                },
+            .try_send(AppEvent::HookStateReported {
+                pane_id,
+                source: "test".into(),
+                agent_label: "codex".into(),
+                state: AgentState::Working,
+                message: Some(format!("checked-{i}")),
+                seq: None,
+                session_ref: None,
             })
             .unwrap();
     }
@@ -338,13 +352,13 @@ fn api_request_drains_all_pending_internal_events_before_reading_state() {
     let response: serde_json::Value = serde_json::from_str(&response).unwrap();
 
     assert_eq!(response["result"]["type"], "ok");
-    let expected_result = format!("checked-{APP_EVENT_DRAIN_LIMIT}");
+    let expected = format!("checked-{APP_EVENT_DRAIN_LIMIT}");
     assert_eq!(
-        app.state
-            .agent_manifest_update_status
-            .last_result
-            .as_deref(),
-        Some(expected_result.as_str())
+        app.state.terminals[&terminal_id]
+            .hook_authority
+            .as_ref()
+            .and_then(|h| h.message.as_deref()),
+        Some(expected.as_str())
     );
     assert!(app.event_rx.try_recv().is_err());
 }
@@ -521,7 +535,6 @@ fn reload_config_updates_live_state() {
     std::env::set_var(crate::config::CONFIG_PATH_ENV_VAR, &path);
 
     let mut app = test_app();
-    app.next_agent_manifest_update_check = Some(Instant::now());
     let report = app.reload_config();
 
     assert_eq!(report.status, crate::config::ConfigReloadStatus::Applied);
@@ -552,8 +565,6 @@ fn reload_config_updates_live_state() {
         app.state.new_terminal_cwd,
         crate::config::NewTerminalCwdConfig::Home
     );
-    assert!(!app.update_manifest_check_enabled);
-    assert!(app.next_agent_manifest_update_check.is_none());
     assert!(app.state.config_diagnostic.is_none());
     let toast = app.state.toast.as_ref().unwrap();
     assert_eq!(toast.kind, crate::app::state::ToastKind::Info);
@@ -1886,7 +1897,6 @@ fn headless_next_loop_deadline_ignores_resize_poll() {
     let mut app = test_app();
     let now = Instant::now();
     app.session_save_deadline = Some(now + Duration::from_secs(2));
-    app.next_agent_manifest_update_check = Some(now + Duration::from_secs(6));
 
     assert_eq!(
         app.next_headless_loop_deadline_with_git_refresh(now, false, true),
@@ -1900,7 +1910,6 @@ fn headless_next_loop_deadline_returns_none_when_resize_poll_is_only_deadline() 
     let now = Instant::now();
     app.config_diagnostic_deadline = None;
     app.toast_deadline = None;
-    app.next_agent_manifest_update_check = None;
     app.session_save_deadline = None;
     app.state.workspaces.clear();
 
@@ -2190,13 +2199,9 @@ async fn full_internal_event_queue_eventually_applies_working_to_idle_transition
 
     for i in 0..APP_EVENT_CHANNEL_CAPACITY {
         app.event_tx
-            .try_send(AppEvent::AgentDetectionManifestsUpdated {
-                updated: Vec::new(),
-                activated: Vec::new(),
-                status: crate::detect::manifest_update::ManifestUpdateStatus {
-                    last_result: Some(format!("checked-{i}")),
-                    ..Default::default()
-                },
+            .try_send(AppEvent::TerminalCwdReported {
+                pane_id,
+                cwd: std::path::PathBuf::from(format!("/tmp/cap-{i}")),
             })
             .unwrap();
     }

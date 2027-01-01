@@ -235,7 +235,15 @@ fn client_shell_graphics_follow_final_shell_origin_and_local_overlay_visibility(
     assert!(visible.contains("a=t,t=d"));
     assert!(visible.contains("\u{1b}[2;27H"));
 
-    state.overlay = Some(ClientShellOverlay::Onboarding);
+    state.overlay = Some(ClientShellOverlay::ConfirmClose(
+        ClientConfirmCloseOverlay {
+            workspace_id: "ws_1".into(),
+            close_group: false,
+            tab_target: None,
+            title: "close".into(),
+            detail: "confirm".into(),
+        },
+    ));
     let uncovered = state.compose(106, 20).expect("overlay frame");
     assert!(
         !String::from_utf8_lossy(&uncovered.graphics.clone().into_inline_bytes()).contains("a=d")
@@ -1423,13 +1431,11 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             state.set_snapshot(Box::new(snap.clone()));
             state.set_pane_surface(surface());
 
-            // Check minimum sidebar width (18) with integration attention badge: footer controls must
+            // Check minimum sidebar width (18): footer controls must
             // never overlap each other or the collapse toggle.
             state.sidebar_width = 18;
             state.sidebar_width_manual = true;
-            let mut attention_snap = snap.clone();
-            attention_snap.integration_updates_available = true;
-            state.set_snapshot(Box::new(attention_snap));
+            state.set_snapshot(Box::new(snap.clone()));
             let mut narrow_surface = surface();
             narrow_surface.projection_revision = snap.revision;
             state.set_pane_surface(narrow_surface);

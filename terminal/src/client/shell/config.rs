@@ -157,21 +157,14 @@ impl ClientShellConfig {
             switch_ascii_input_source_in_prefix: config
                 .experimental
                 .switch_ascii_input_source_in_prefix,
-            local_config_path: crate::config::config_path(),
             preferences_path: None,
             preferences: preferences::ClientChromePreferences::default(),
             startup_config_diagnostic: None,
-            startup_onboarding: false,
         }
     }
 
     pub(crate) fn with_startup_config_diagnostic(mut self, diagnostic: Option<String>) -> Self {
         self.startup_config_diagnostic = diagnostic;
-        self
-    }
-
-    pub(crate) fn with_startup_onboarding(mut self, show: bool) -> Self {
-        self.startup_onboarding = show;
         self
     }
 

@@ -61,7 +61,6 @@ type _WatchdogTargetLayer = Literal["inner", "outer"]
 __all__ = [
     "CoordinatorAgent",
     "NodeInvalidation",
-    "SeatRestart",
     "WatchdogAgent",
     "WatchdogDecision",
     "WatchdogMessage",
@@ -187,50 +186,6 @@ class NodeInvalidation(BaseModel):
         return self
 
 
-class SeatRestart(BaseModel):
-    """Restart a wedged, looping, or corrupted seat cleanly."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    target: SingleLineText = Field(
-        description="Target `<workgroup>/<agent>` (or short name, optionally prefixed with `inner:` / `outer:`) to restart."
-    )
-    reason: RequiredText = Field(
-        description="Firsthand evidence explaining why this seat is stuck."
-    )
-    preserve_node: bool = Field(
-        default=True,
-        description="Keep the seat's active node workspace when `True`; retire and reset when `False`.",
-    )
-    requires_restudy: bool = Field(
-        default=False,
-        description="Route a restarted Explorer into primary study before picking new edits.",
-    )
-    layer: _WatchdogTargetLayer | None = Field(
-        default=None,
-        description="Optional target layer (`'inner'` or `'outer'`) on two-layer `rsi-default` runs.",
-    )
-
-    @field_validator("target", mode="before")
-    @classmethod
-    def _normalize_target(cls, raw_target: object) -> object:
-        if not isinstance(raw_target, str):
-            return raw_target
-        cleaned = normalize_watchdog_member_key(raw_target)
-        if not cleaned:
-            raise ValueError("`target` cannot be empty.")
-        return cleaned
-
-    @model_validator(mode="after")
-    def _extract_layer_prefix(self) -> Self:
-        layer, target = _parse_layered_ref(self.target, self.layer)
-        if not target:
-            raise ValueError("`target` cannot be empty.")
-        self.layer = layer
-        self.target = target
-        return self
-
-
 class WatchdogRoleQuota(BaseModel):
     """Halt a low-ROI sidecar (`quota=0`) or repair broken capacity without micromanaging formations."""
 
@@ -284,10 +239,6 @@ class WatchdogDecision(BaseModel):
         default_factory=list,
         description="Node IDs previously invalidated by Watchdog to restore if proved a false positive.",
     )
-    restart_seats: list[SeatRestart] = Field(
-        default_factory=list,
-        description="Stuck or looping seats to restart cleanly.",
-    )
     role_quotas: list[WatchdogRoleQuota] = Field(
         default_factory=list,
         description=(
@@ -326,7 +277,6 @@ class WatchdogDecision(BaseModel):
             self.messages
             or self.invalidate_nodes
             or self.restore_node_ids
-            or self.restart_seats
             or self.role_quotas
             or self.max_concurrent_direction_selections is not None
             or (self.upstream_graduation_note or "").strip()
@@ -442,7 +392,6 @@ class WatchdogAgent(BaseAgent):
         messages: list[WatchdogMessage] | None = None,
         invalidate_nodes: list[NodeInvalidation] | None = None,
         restore_node_ids: list[str] | None = None,
-        restart_seats: list[SeatRestart] | None = None,
         role_quotas: list[WatchdogRoleQuota] | None = None,
         max_concurrent_direction_selections: int | None = None,
         upstream_graduation_note: str | None = None,
@@ -458,7 +407,6 @@ class WatchdogAgent(BaseAgent):
                 messages=messages or [],
                 invalidate_nodes=invalidate_nodes or [],
                 restore_node_ids=restore_node_ids or [],
-                restart_seats=restart_seats or [],
                 role_quotas=role_quotas or [],
                 max_concurrent_direction_selections=(
                     int(max_concurrent_direction_selections)
@@ -497,7 +445,7 @@ class WatchdogAgent(BaseAgent):
         target_dir = self.workflow.resolve_target_session_dir()
         inner_dir = self.workflow.resolve_managed_inner_session_dir(target_dir)
 
-        if decision.messages or decision.restart_seats:
+        if decision.messages:
             targets = _resolve_steerable_target_members(self.workflow)
             has_inner = inner_dir is not None and inner_dir.is_dir()
 
@@ -575,40 +523,9 @@ class WatchdogAgent(BaseAgent):
                     )
                 )
 
-            resolved_restarts: list[SeatRestart] = []
-            for entry in decision.restart_seats:
-                resolved_layer, resolved_seat = _resolve_layered_target(
-                    "restart_seats", entry.target, entry.layer
-                )
-                preemptable = _preemptable_roles_for_layer(
-                    self.workflow,
-                    resolved_layer,
-                    target_dir=target_dir,
-                    inner_dir=inner_dir,
-                )
-                role_map = targets.inner_roles if resolved_layer == "inner" else targets.outer_roles
-                seat_role = _infer_role_from_seat(resolved_seat, role_map.get(resolved_seat, ""))
-                if seat_role not in preemptable:
-                    allowed_roles = ", ".join(f"`{r}`" for r in sorted(preemptable)) or "(none)"
-                    raise ToolError(
-                        f"`restart_seats` cannot restart `{resolved_layer}:{resolved_seat}` "
-                        f"(role `{seat_role or 'unknown'}`); only preemptable roles ({allowed_roles}) "
-                        f"can be restarted on the `{resolved_layer}` layer. Use `messages` instead."
-                    )
-                resolved_restarts.append(
-                    SeatRestart(
-                        target=resolved_seat,
-                        reason=entry.reason,
-                        preserve_node=entry.preserve_node,
-                        requires_restudy=entry.requires_restudy,
-                        layer=resolved_layer,
-                    )
-                )
-
             decision = decision.model_copy(
                 update={
                     "messages": resolved_messages,
-                    "restart_seats": resolved_restarts,
                 }
             )
 
@@ -747,35 +664,6 @@ def _infer_role_from_seat(canonical_seat: str, explicit_role: str = "") -> str:
     if canonical_seat.lower() == "global/coordinator" or short == "coordinator":
         return "Coordinator"
     return _WORKGROUP_TO_ROLE.get(wg, "")
-
-
-def _preemptable_roles_for_layer(
-    workflow: SidecarWatchdogWorkflow,
-    layer: _WatchdogTargetLayer,
-    *,
-    target_dir: Path | None,
-    inner_dir: Path | None,
-) -> frozenset[str]:
-    if layer == "inner":
-        if inner_dir is None or not inner_dir.is_dir():
-            return frozenset()
-        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-
-        with suppress(OSError, ValueError, KeyError, TypeError):
-            return WorkflowRunner.resolve_saved_workflow_class(
-                inner_dir
-            ).watchdog_preemptable_role_names
-        return frozenset()
-    if workflow.attached_parent is not None:
-        return workflow.attached_parent.watchdog_preemptable_role_names
-    if target_dir is not None and target_dir.is_dir():
-        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-
-        with suppress(OSError, ValueError, KeyError, TypeError):
-            return WorkflowRunner.resolve_saved_workflow_class(
-                target_dir
-            ).watchdog_preemptable_role_names
-    return frozenset()
 
 
 def _resolve_steerable_target_members(

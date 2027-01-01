@@ -44,8 +44,6 @@ from forersi.agent_runtimes.usage.store import (
     workgroup_rank,
 )
 from forersi.agent_runtimes.usage.transcript_heritage import (
-    FORERSI_INJECTED_END,
-    FORERSI_INJECTED_START,
     TranscriptTurnRecord,
     inspect_transcript_principle_reads,
     is_synthetic_api_error_record,
@@ -1497,11 +1495,7 @@ def _pick_user_turn_headline(lines: Sequence[str]) -> str:
     if not non_empty:
         return ""
     stripped_body = strip_injected_prompt_wrappers("\n".join(lines))
-    candidate_lines = [ln.strip() for ln in stripped_body.splitlines() if ln.strip()]
-    if not candidate_lines:
-        candidate_lines = [
-            ln for ln in non_empty if ln not in (FORERSI_INJECTED_START, FORERSI_INJECTED_END)
-        ]
+    candidate_lines = [ln.strip() for ln in stripped_body.splitlines() if ln.strip()] or non_empty
     for stripped in candidate_lines:
         if stripped.startswith(("Read only the primary files", "Read only the task declaration")):
             continue

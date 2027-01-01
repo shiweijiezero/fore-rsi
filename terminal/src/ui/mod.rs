@@ -3,7 +3,6 @@ pub(crate) mod render_signal;
 
 use ratatui::layout::Rect;
 
-mod onboarding;
 mod panes;
 mod scrollbar;
 mod sidebar;
@@ -12,11 +11,6 @@ mod tab_surface;
 mod text;
 mod widgets;
 
-pub(crate) use self::onboarding::{
-    onboarding_welcome_continue_rect, ONBOARDING_DESCRIPTION, ONBOARDING_HELP_LABEL,
-    ONBOARDING_HELP_SUFFIX, ONBOARDING_NEXT, ONBOARDING_PREFIX_SUFFIX, ONBOARDING_SUBTITLE,
-    ONBOARDING_TITLE,
-};
 use self::panes::resize_popup_pane;
 pub(crate) use self::panes::{
     apply_pane_chrome, dormant_copy_motion_target, dormant_logical_line_at_viewport_row,
@@ -41,7 +35,6 @@ pub(crate) use self::tab_surface::{
     tab_surface_cursor, tab_surface_hyperlinks, TabSurfaceLayout, TabSurfaceTarget, TabSurfaceView,
 };
 pub(crate) use self::text::truncate_end;
-pub(crate) use self::widgets::modal_stack_areas;
 
 use crate::app::AppState;
 use crate::terminal::TerminalRuntimeRegistry;

@@ -256,7 +256,7 @@ class BaseWorkflow(ABC):
     companion_role_names: ClassVar[frozenset[str]] = frozenset()
     companion_role_activity_kinds: ClassVar[Mapping[str, RoleActivityKind]] = {}
     # Role names eligible for inbound `sidecar-watchdog` `preempt_and_steer` and
-    # `kick_and_respawn` actions. Read by `execute_watchdog_steers`, `execute_watchdog_kick`,
+    # `preempt_and_steer` actions. Read by `execute_watchdog_steers` and `sidecar-watchdog`.
     # `sidecar-watchdog` target validation, and `forersi check` orchestration IR extraction.
     watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset()
     workflow_package_dir: ClassVar[Path | None] = None
@@ -3639,7 +3639,6 @@ class BaseWorkflow(ABC):
             entry_effort=effort if effort is not None else self.config.entry_effort,
             max_attempts=max_attempts if max_attempts is not None else self.config.max_attempts,
             elastic_slots=self.config.elastic_slots,
-            auto_resume_on_quota_reset=self.config.auto_resume_on_quota_reset,
         )
         if not self.storage_abandoned:
             self.runtime_directory.mkdir(parents=True, exist_ok=True)

@@ -1004,14 +1004,6 @@ impl ClientShellState {
             self.navigate_workspace_id = None;
             outcome.repaint = true;
         }
-        if matches!(self.overlay, Some(ClientShellOverlay::Onboarding)) {
-            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                && crate::client::shell::contains(self.hits.overlay_primary, point)
-            {
-                self.complete_onboarding(outcome);
-            }
-            return;
-        }
         if self.url_click_consumes_until_up {
             match mouse.kind {
                 MouseEventKind::Drag(MouseButton::Left) => return,
@@ -1666,17 +1658,8 @@ impl ClientShellState {
                 } else if crate::client::shell::contains(self.hits.overlay_cancel, point)
                     || !crate::client::shell::contains(self.hits.settings_popup, point)
                 {
-                    let installing = matches!(
-                        self.overlay,
-                        Some(ClientShellOverlay::Settings(ClientSettingsOverlay {
-                            installing_integrations: true,
-                            ..
-                        }))
-                    );
-                    if !installing {
-                        self.cancel_settings_overlay();
-                        outcome.repaint = true;
-                    }
+                    self.cancel_settings_overlay();
+                    outcome.repaint = true;
                 }
             }
             return;

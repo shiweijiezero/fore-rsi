@@ -120,13 +120,10 @@ from forersi.workflow_runtimes.exploration_pool.task import (
     TaskRevision,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import HarnessBudgetSpec
-from forersi.workflow_runtimes.handoffs.quota_recovery import (
-    effective_quota_auto_resume_enabled,
-    read_saved_paused_at_epoch,
-)
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     OperatorPauseState,
     read_operator_pause_state,
+    read_saved_paused_at_epoch,
 )
 from forersi.workflow_runtimes.subworkflows import (
     resolve_enclosing_parent_session_dir,
@@ -241,7 +238,6 @@ class BudgetModalSnapshot:
     alternate_label: str
     latest_revision: TaskRevision | None
     elapsed_seconds: float
-    auto_resume_on_quota: bool
     default_harness: str
     remote_ssh_target: str | None
     owns_local_harness_storage: bool
@@ -310,7 +306,6 @@ def load_budget_modal_snapshot(
     language: UiLanguage,
     pause_diag: PauseDiagnostic | None,
     quota_notices: tuple[QuotaNoticeSnapshot, ...] = (),
-    fallback_auto_resume: bool = False,
 ) -> BudgetModalSnapshot:
     """Load all budget modal disk, SQLite, and Keychain state off the UI thread in one pass."""
     rsess = resolve_root_owning_session_dir(session_directory)
@@ -390,9 +385,6 @@ def load_budget_modal_snapshot(
         alternate_label=WorkflowRunner.display_session_name(alt) if alt else "",
         latest_revision=lrev,
         elapsed_seconds=float(store.elapsed_seconds),
-        auto_resume_on_quota=effective_quota_auto_resume_enabled(
-            rsess, fallback_enabled=fallback_auto_resume
-        ),
         default_harness=def_h,
         remote_ssh_target=rem_t,
         owns_local_harness_storage=owns,
@@ -430,7 +422,6 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         quota_notices: tuple[QuotaNoticeSnapshot, ...] = (),
         root_session_directory: Path | None = None,
         child_session_directories: Sequence[Path] = (),
-        fallback_auto_resume: bool = False,
     ) -> None:
         super().__init__()
         _ = session_directory, root_session_directory, child_session_directories
@@ -441,7 +432,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             pause_diag,
             quota_notices,
         )
-        self.fallback_auto_resume, self.account_pool_mutated = fallback_auto_resume, False
+        self.account_pool_mutated = False
         self._active_quotas: dict[str, AccountQuota] = {}
         self.session_directory, self.root_session_directory = (
             snap.resolved_session,
@@ -453,10 +444,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         )
         self._session_label, self._alternate_label = snap.session_label, snap.alternate_label
         self.latest_revision, self._elapsed_seconds = snap.latest_revision, snap.elapsed_seconds
-        self.auto_resume_on_quota, self.default_harness = (
-            snap.auto_resume_on_quota,
-            snap.default_harness,
-        )
+        self.default_harness = snap.default_harness
         self.remote_ssh_target, self.is_remote_ssh = (
             snap.remote_ssh_target,
             snap.remote_ssh_target is not None,
@@ -494,7 +482,6 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         self.expanded_key_harnesses = {
             hk for hk, auth in self._session_auth.items() if auth.mode == "api_key"
         }
-        self._initial_auto_resume = self.auto_resume_on_quota
         self._initial_role_specs: dict[int, str] = {}
         self._initial_hb_specs: dict[str, tuple[str, str]] = {}
         self._initial_time_spec = ""
@@ -745,13 +732,6 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             else (
                 "▴ Collapse per-backend caps" if self.caps_expanded else "▸ Expand per-backend caps"
             )
-        )
-
-    def auto_resume_toggle_label(self) -> Text:
-        return bracket_button_label(
-            ("✓ 已开启" if self.auto_resume_on_quota else "○ 已关闭")
-            if self.is_zh
-            else ("✓ Enabled" if self.auto_resume_on_quota else "○ Disabled")
         )
 
     def compose(self) -> ComposeResult:
@@ -1122,15 +1102,6 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                     id="in-operator-intent",
                     classes="role-input",
                 )
-        with Horizontal(classes="field-row -inline-narrow"):
-            yield Label(
-                bilingual_text(zh, "额度重置自动续跑", "Quota auto-resume"), classes="field-label"
-            )
-            yield Button(
-                self.auto_resume_toggle_label(),
-                id="toggle-quota-autoresume",
-                classes="quick-btn",
-            )
 
     def _compose_footer(self) -> ComposeResult:
         zh = self.is_zh
@@ -1309,11 +1280,6 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self._adjust_role(btn.role_index, btn.delta)
         elif self._apply_limit_action(bid):
             return
-        elif bid == "toggle-quota-autoresume":
-            self.auto_resume_on_quota = not self.auto_resume_on_quota
-            self.query_one(
-                "#toggle-quota-autoresume", Button
-            ).label = self.auto_resume_toggle_label()
         elif isinstance(btn, _StandbyHarnessButton):
             for i in range(len(self.role_keys)):
                 inp = self.query_one(f"#in-role-{i}", Input)
@@ -1406,7 +1372,6 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             language=self.language,
             pause_diag=self.pause_diag,
             quota_notices=self.quota_notices,
-            fallback_auto_resume=self.fallback_auto_resume,
         )
         self._pool_snapshot, self.account_statuses = snap.pool_snapshot, dict(snap.account_statuses)
         self._session_auth, self._pi_providers = (
@@ -1733,8 +1698,6 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 constraint_updates["token_budget"] = new_tok
             if not is_newer_base or raw_hb_inputs != self._initial_hb_specs:
                 constraint_updates["harness_budgets"] = new_hb
-            if not is_newer_base or self.auto_resume_on_quota != self._initial_auto_resume:
-                constraint_updates["auto_resume_on_quota_reset"] = self.auto_resume_on_quota
             upd_sub = sub.model_copy(
                 update={
                     "constraints": sub.constraints.model_copy(update=constraint_updates),
@@ -1742,14 +1705,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 }
             )
             self.latest_revision = base_revision
-            effective_auto_resume = (
-                bool(upd_sub.constraints.auto_resume_on_quota_reset)
-                if upd_sub.constraints.auto_resume_on_quota_reset is not None
-                else self.auto_resume_on_quota
-            )
             rec_upd: dict[str, object] = {
-                "auto_resume_on_quota_reset": effective_auto_resume,
-                "auto_resume_configured": True,
                 **resolve_migrated_entry_harness_updates(
                     new_roles,
                     default_harness=self.default_harness,
@@ -1762,11 +1718,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 output_dir=self.output_dir,
                 updated_submission=upd_sub,
                 record_updates=rec_upd,
-                is_remote_ssh=(not self.owns_local_harness_storage),
-                auto_resume_on_quota=effective_auto_resume,
                 workflow_state=self.workflow_state,
                 resume_after=resume_after,
-                pause_diag_kind=(self.pause_diag.kind if self.pause_diag else None),
                 pause_at_cost_usd=new_pause,
                 intent_note=intent,
             )

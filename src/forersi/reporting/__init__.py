@@ -33,7 +33,7 @@ from forersi.workflow_runtimes.evaluation.metrics import (
     relative_improvement_percent,
     resolve_parent_metric_anchors,
 )
-from forersi.workflow_runtimes.handoffs.quota_recovery import (
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
     AUTH_STOP_KEYWORDS,
     ROLLING_QUOTA_KEYWORDS,
     is_controlled_operator_stop_reason,

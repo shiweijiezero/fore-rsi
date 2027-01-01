@@ -16,10 +16,8 @@ from forersi.config import AgentConfig, CanonicalHarness, WorkflowConfig
 if TYPE_CHECKING:
     from forersi.agent_runtimes.base_runtime import AgentRuntime
     from forersi.agent_runtimes.lifecycle.cache_lifecycle import (
-        VendorCacheProfile,
         WindowLifecycleDecision,
         evaluate_window_lifecycle,
-        resolve_vendor_cache_profile,
     )
     from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 
@@ -41,10 +39,8 @@ LAZY_RUNTIME_EXPORTS: dict[str, str] = {
     "AgentRuntime": "forersi.agent_runtimes.base_runtime:AgentRuntime",
     "AgentTool": "forersi.agent_runtimes.tools.tool_mcp:AgentTool",
     "ToolMcpHost": "forersi.agent_runtimes.tools.tool_mcp:ToolMcpHost",
-    "VendorCacheProfile": "forersi.agent_runtimes.lifecycle.cache_lifecycle:VendorCacheProfile",
     "WindowLifecycleDecision": "forersi.agent_runtimes.lifecycle.cache_lifecycle:WindowLifecycleDecision",
     "evaluate_window_lifecycle": "forersi.agent_runtimes.lifecycle.cache_lifecycle:evaluate_window_lifecycle",
-    "resolve_vendor_cache_profile": "forersi.agent_runtimes.lifecycle.cache_lifecycle:resolve_vendor_cache_profile",
 }
 
 __all__ = [
@@ -53,14 +49,12 @@ __all__ = [
     "AgentRuntime",
     "AgentTool",
     "ToolMcpHost",
-    "VendorCacheProfile",
     "WindowLifecycleDecision",
     "canonical_harness_name",
     "create_agent_runtime",
     "evaluate_window_lifecycle",
     "find_saved_member_harnesses",
     "get_agent_runtime_class",
-    "resolve_vendor_cache_profile",
 ]
 
 

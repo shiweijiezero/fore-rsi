@@ -158,21 +158,10 @@ class StateGraph[StateT: StrEnum]:
         target: StateT,
         *,
         trigger: str = "step_exit",
-        is_kick_reset: bool = False,
-        preserve_in_place: bool = False,
     ) -> TransitionRecord[StateT]:
-        """Verify `current -> target` is declared (or targets a valid `reset_origins` on kick reset)."""
+        """Verify `current -> target` is declared in this `StateGraph`."""
         current_spec = self.get(current)
         self.get(target)
-        if is_kick_reset:
-            if target not in self.reset_origins and not (
-                preserve_in_place and target == current and current_spec.template is not None
-            ):
-                allowed = ", ".join(sorted(str(s) for s in self.reset_origins))
-                raise StateTransitionError(
-                    f"Kick reset in {self.name!r} must target a clean origin ({allowed}), got {target!r}."
-                )
-            return TransitionRecord(previous_state=current, next_state=target, trigger=trigger)
         if target not in current_spec.allowed_next:
             allowed = ", ".join(sorted(str(s) for s in current_spec.allowed_next))
             raise StateTransitionError(

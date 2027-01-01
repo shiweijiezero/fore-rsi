@@ -95,7 +95,6 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
 OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
-_MAX_COORDINATOR_DECISION_LOG_ENTRIES = 64
 
 __all__ = [
     "BaseCoordinatorAgent",
@@ -252,27 +251,10 @@ class BaseCoordinatorAgent(BaseAgent):
         ]
         return cleaned_summary, cleaned_dirs
 
-    def _append_coordinator_decision_log(self, entry: str) -> None:
-        log = self.workflow.coordinator_decision_log
-        log.append(entry)
-        if len(log) > _MAX_COORDINATOR_DECISION_LOG_ENTRIES:
-            del log[:-_MAX_COORDINATOR_DECISION_LOG_ENTRIES]
-
-    def _finalize_coordinator_settlement(
-        self,
-        step: CoordinatorStep,
-        log_label: str,
-        cleaned_summary: str,
-    ) -> None:
-        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
-        self._append_coordinator_decision_log(f"[{stamp}] {log_label}: {cleaned_summary}")
+    def _finalize_coordinator_settlement(self, step: CoordinatorStep) -> None:
         if self.active_coordinator_event_ids:
             self.workflow.record_settled_coordinator_events(self.active_coordinator_event_ids)
-        write_coordinator_register(
-            self.workflow,
-            active_state=step,
-            open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
-        )
+        write_coordinator_register(self.workflow, active_state=step)
         self.workflow.save_checkpoint()
 
     async def complete_escalation_arbitration(
@@ -302,9 +284,7 @@ class BaseCoordinatorAgent(BaseAgent):
                 cleaned_directions,
                 source_summary=cleaned_summary,
             )
-        self._finalize_coordinator_settlement(
-            CoordinatorStep.ARBITRATE_ESCALATION, "ARBITRATE_ESCALATION", cleaned_summary
-        )
+        self._finalize_coordinator_settlement(CoordinatorStep.ARBITRATE_ESCALATION)
         return {"arbitrated": True, "summary": cleaned_summary}
 
     async def complete_checkpoint_review(
@@ -313,16 +293,11 @@ class BaseCoordinatorAgent(BaseAgent):
         *,
         aligned_with_user_intent: bool = True,
         followup_directions: list[str] | None = None,
-        open_watchpoints: list[str] | None = None,
     ) -> dict[str, object]:
         """Settle `REVIEW_CHECKPOINT` after auditing stage alignment against original user intent and budget."""
         cleaned_summary, cleaned_directions = self._prepare_coordinator_settlement(
             "complete_checkpoint_review", summary, followup_directions
         )
-        if open_watchpoints is not None:
-            self.workflow.coordinator_open_watchpoints = [
-                wp.strip() for wp in open_watchpoints if wp and wp.strip()
-            ]
         if not aligned_with_user_intent or cleaned_directions:
             if cleaned_directions:
                 self.workflow.enqueue_coordinator_followup_directions(
@@ -333,12 +308,7 @@ class BaseCoordinatorAgent(BaseAgent):
                 cleaned_summary,
                 sender=self.get_full_name(),
             )
-        status_tag = "aligned" if aligned_with_user_intent else "course-corrected"
-        self._finalize_coordinator_settlement(
-            CoordinatorStep.REVIEW_CHECKPOINT,
-            f"REVIEW_CHECKPOINT ({status_tag})",
-            cleaned_summary,
-        )
+        self._finalize_coordinator_settlement(CoordinatorStep.REVIEW_CHECKPOINT)
         return {"reviewed": True, "aligned_with_user_intent": bool(aligned_with_user_intent)}
 
     async def complete_closeout_verification(
@@ -404,7 +374,6 @@ class BaseCoordinatorAgent(BaseAgent):
                 )
         if not approved and not cleaned_directions:
             cleaned_directions = [cleaned_summary]
-        verdict_tag = "approved" if approved else "rejected_for_followup"
         verified_cid = self.active_closeout_candidate_id
         current_pending_cid = self.workflow.pending_closeout_candidate_id()
         concurrent_newer_closeout = (
@@ -426,11 +395,6 @@ class BaseCoordinatorAgent(BaseAgent):
             ):
                 if hasattr(ckpt, field_name):
                     saved_pending_fields[field_name] = getattr(ckpt, field_name)
-        cid_clause = f" #{verified_cid}" if verified_cid else ""
-        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%SZ")
-        self._append_coordinator_decision_log(
-            f"[{stamp}] VERIFY_CLOSEOUT ({verdict_tag}{cid_clause}): {cleaned_summary}"
-        )
         result = await self.workflow.apply_coordinator_closeout_verdict(
             approved=bool(approved),
             summary=cleaned_summary,
@@ -455,7 +419,6 @@ class BaseCoordinatorAgent(BaseAgent):
         write_coordinator_register(
             self.workflow,
             active_state=CoordinatorStep.VERIFY_CLOSEOUT,
-            open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
         )
         if restored_pending or recorded_missing:
             self.workflow.save_checkpoint()
@@ -540,13 +503,12 @@ class BaseCoordinatorAgent(BaseAgent):
         coord_reg = write_coordinator_register(
             self.workflow,
             active_state=CoordinatorStep.RESIDENT_WATCH,
-            open_watchpoints=tuple(self.workflow.coordinator_open_watchpoints),
         )
         if coord_reg.is_file():
             verified.append(
                 VerifiedFact(
                     source=str(coord_reg),
-                    fact="Persistent Coordinator working register across shifts (charter, budget, exploration map pointer, open watchpoints).",
+                    fact="Persistent Coordinator working register across shifts (charter, budget, exploration map pointer).",
                 )
             )
         return Turn1Briefing(
@@ -1070,15 +1032,6 @@ _ELASTIC_SLOTS_USER_TOKENS: tuple[str, ...] = (
     "弹性并发",
     "弹性扩容",
 )
-_AUTO_RESUME_USER_TOKENS: tuple[str, ...] = (
-    "auto_resume_on_quota_reset",
-    "auto-resume-on-quota-reset",
-    "auto_resume",
-    "auto-resume",
-    "自动续跑",
-    "额度重置自动恢复",
-    "配额重置自动恢复",
-)
 
 
 def extract_operator_raw_texts(workflow: TaskPoolWorkflow) -> str:
@@ -1148,33 +1101,22 @@ def scrub_unauthorized_quota_switches(
     workflow: TaskPoolWorkflow,
     task_submission: TaskSubmission,
     effective_roles: Mapping[str, list[AgentAllocation]],
-    *,
-    disk_auto_resume: bool | None,
 ) -> tuple[TaskSubmission, dict[str, list[AgentAllocation]]]:
-    """Keep default-off `elastic_slots` and `auto_resume_on_quota_reset` off unless user-authorized."""
+    """Keep default-off `elastic_slots` off unless user-authorized."""
     team = task_submission.agent_team
     has_model_elastic = team.elastic_slots is True or any(
         alloc.elastic_slots is True
         for allocs in (*team.roles.values(), *effective_roles.values())
         for alloc in allocs
     )
-    has_model_auto_resume = (
-        disk_auto_resume is None
-        and not workflow.config.auto_resume_on_quota_reset
-        and task_submission.constraints.auto_resume_on_quota_reset is True
-    )
-    if not (not workflow.config.elastic_slots and has_model_elastic) and not has_model_auto_resume:
+    if workflow.config.elastic_slots or not has_model_elastic:
         return task_submission, {k: list(v) for k, v in effective_roles.items()}
 
     operator_text = extract_operator_raw_texts(workflow)
     cleaned_effective = {k: list(v) for k, v in effective_roles.items()}
     updated_sub = task_submission
 
-    if (
-        not workflow.config.elastic_slots
-        and has_model_elastic
-        and not any(tok in operator_text for tok in _ELASTIC_SLOTS_USER_TOKENS)
-    ):
+    if not any(tok in operator_text for tok in _ELASTIC_SLOTS_USER_TOKENS):
         scrubbed_team_roles = {
             rname: [
                 alloc.model_copy(update={"elastic_slots": None})
@@ -1200,15 +1142,6 @@ def scrub_unauthorized_quota_switches(
                         "elastic_slots": None if team.elastic_slots is True else team.elastic_slots,
                         "roles": scrubbed_team_roles,
                     }
-                )
-            }
-        )
-
-    if has_model_auto_resume and not any(tok in operator_text for tok in _AUTO_RESUME_USER_TOKENS):
-        updated_sub = updated_sub.model_copy(
-            update={
-                "constraints": updated_sub.constraints.model_copy(
-                    update={"auto_resume_on_quota_reset": None}
                 )
             }
         )
@@ -1263,9 +1196,6 @@ async def commit_coordinator_task_submission(
     before_backend_check: Callable[[], None] | None = None,
 ) -> tuple[TaskRevision | None, TaskRevision]:
     """Validate model/effort pairs, pricing, custom pre-checks, and backend auth, then commit quotas."""
-    # Break import cycle with quota_recovery -> workflow_runtimes.
-    from forersi.workflow_runtimes.handoffs.quota_recovery import quota_auto_resume_preference
-
     explicit_cadence_fields = set(
         task_submission.constraints.model_fields_set & set(CADENCE_CONSTRAINT_FIELDS)
     )
@@ -1306,17 +1236,11 @@ async def commit_coordinator_task_submission(
             )
             effective_roles = {**effective_roles, **preserved_sidecars}
 
-    disk_auto_resume = (
-        await asyncio.to_thread(quota_auto_resume_preference, workflow.session_directory)
-        if workflow.task.current_task is None
-        else (True if workflow.config.auto_resume_on_quota_reset else None)
-    )
     task_submission, effective_roles = await asyncio.to_thread(
         scrub_unauthorized_quota_switches,
         workflow,
         task_submission,
         effective_roles,
-        disk_auto_resume=disk_auto_resume,
     )
 
     normalized_declared_roles = normalize_and_validate_team_allocations(
@@ -1335,28 +1259,6 @@ async def commit_coordinator_task_submission(
         }
     )
 
-    if workflow.task.current_task is None:
-        if disk_auto_resume is not None:
-            workflow.config.auto_resume_on_quota_reset = disk_auto_resume
-            if task_submission.constraints.auto_resume_on_quota_reset is None:
-                task_submission = task_submission.model_copy(
-                    update={
-                        "constraints": task_submission.constraints.model_copy(
-                            update={"auto_resume_on_quota_reset": disk_auto_resume}
-                        )
-                    }
-                )
-        elif (
-            workflow.config.auto_resume_on_quota_reset
-            and task_submission.constraints.auto_resume_on_quota_reset is None
-        ):
-            task_submission = task_submission.model_copy(
-                update={
-                    "constraints": task_submission.constraints.model_copy(
-                        update={"auto_resume_on_quota_reset": True}
-                    )
-                }
-            )
     was_reparse = bool(getattr(workflow, "subworkflow_reparse_task", False))
     usage_summary = await asyncio.to_thread(workflow.collect_usage)
     effective_budget = await asyncio.to_thread(
@@ -1596,22 +1498,9 @@ async def commit_coordinator_task_submission(
                 workflow.cli_time_budget = None
             workflow.subworkflow_reparse_task = False
             workflow.can_clear_task_stop = False
-            has_submission_auto_resume = (
-                task_submission.constraints.auto_resume_on_quota_reset is not None
-            )
-            if has_submission_auto_resume:
-                workflow.config.auto_resume_on_quota_reset = bool(
-                    task_submission.constraints.auto_resume_on_quota_reset
-                )
             if team.elastic_slots is not None:
                 workflow.config.elastic_slots = bool(team.elastic_slots)
-            if has_submission_auto_resume or team.elastic_slots is not None:
-                await asyncio.to_thread(
-                    sync_live_session_record_flags,
-                    workflow,
-                    sync_auto_resume=has_submission_auto_resume,
-                    auto_resume_configured=has_submission_auto_resume,
-                )
+                await asyncio.to_thread(sync_live_session_record_flags, workflow)
     except ValueError as error:
         raise ToolError(f"Task declaration was not accepted: {error}") from error
     task_scope_changed = previous is not None and (
@@ -1686,7 +1575,6 @@ async def commit_coordinator_task_submission(
             write_coordinator_register,
             workflow,
             active_state=CoordinatorStep.RESIDENT_WATCH,
-            open_watchpoints=tuple(workflow.coordinator_open_watchpoints),
         )
     except (OSError, sqlite3.Error, ValueError) as error:
         logger.warning(
@@ -1911,33 +1799,12 @@ def stop_pool_workflow(
     return {"stopping": True, "mode": mode, "reason": reason}
 
 
-def sync_live_session_record_flags(
-    workflow: TaskPoolWorkflow,
-    *,
-    sync_auto_resume: bool = True,
-    auto_resume_configured: bool = False,
-) -> None:
-    """Persist `auto_resume_on_quota_reset` and `elastic_slots` into `runtime/workflow.json` and sync helpers."""
-    # Break import cycle with quota_recovery -> workflow_runtimes.
-    from forersi.workflow_runtimes.handoffs.quota_recovery import (
-        spawn_detached_host_guardian,
-        stop_detached_recovery_helpers,
+def sync_live_session_record_flags(workflow: TaskPoolWorkflow) -> None:
+    """Persist `elastic_slots` into `runtime/workflow.json`."""
+    WorkflowRunner.update_session_record_fields(
+        workflow.session_directory,
+        {"elastic_slots": workflow.config.elastic_slots},
     )
-
-    updates: dict[str, object] = {"elastic_slots": workflow.config.elastic_slots}
-    if sync_auto_resume:
-        updates["auto_resume_on_quota_reset"] = workflow.config.auto_resume_on_quota_reset
-        if auto_resume_configured or workflow.config.auto_resume_on_quota_reset:
-            updates["auto_resume_configured"] = True
-    WorkflowRunner.update_session_record_fields(workflow.session_directory, updates)
-    if sync_auto_resume:
-        if workflow.config.auto_resume_on_quota_reset and not workflow.standby:
-            spawn_detached_host_guardian(
-                workflow.session_directory.name,
-                workflow.session_directory,
-            )
-        elif not workflow.config.auto_resume_on_quota_reset:
-            stop_detached_recovery_helpers(workflow.session_directory)
 
 
 def format_task_comments(raw_comments: Sequence[str] | str | None) -> str:

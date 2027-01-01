@@ -27,8 +27,6 @@ from forersi.agent_runtimes.usage.store import parse_member_seat_and_generation
 from forersi.utils.paths import write_private_text
 
 __all__ = [
-    "FORERSI_INJECTED_END",
-    "FORERSI_INJECTED_START",
     "TranscriptTurnRecord",
     "format_transcript_file_stats",
     "inspect_transcript_principle_reads",
@@ -41,17 +39,8 @@ __all__ = [
     "resolve_logical_seat_identity",
     "strip_codex_synthetic_user_boilerplate",
     "strip_injected_prompt_wrappers",
-    "wrap_injected_prompt_block",
 ]
 
-FORERSI_INJECTED_START = "<!-- forersi:injected:start -->"
-FORERSI_INJECTED_END = "<!-- forersi:injected:end -->"
-_INJECTED_HTML_BLOCK_RE = re.compile(
-    rf"{re.escape(FORERSI_INJECTED_START)}"
-    rf"(?:[^<]++|<(?!{re.escape(FORERSI_INJECTED_END[1:])}|{re.escape(FORERSI_INJECTED_START[1:])}))*+"
-    rf"{re.escape(FORERSI_INJECTED_END)}",
-    flags=re.DOTALL,
-)
 _FOCUS_PREFIX_RE = re.compile(r"^\[Focus:[^\]]*\]\s*")
 SYSTEM_REMINDER_BLOCK_RE = re.compile(
     r"<system-reminder>(?:[^<]++|<(?!/system-reminder>|system-reminder>))*+</system-reminder>",
@@ -95,6 +84,13 @@ _INJECTED_PROMPT_TAIL_MARKERS = (
     "\n# Live Working Register",
     "\n# Active Task Requirements",
     "\n# Task Requirements Update",
+    "\n## Task Requirements (`operator_intent.md`)",
+    "\n# Resident Coordinator Register (",
+    "\nUpdated guidance for this session:",
+    "\nYour earlier conversation context was just compacted.",
+    "\nYour conversation just compacted at ",
+    "\nContext window watermark reached after 2 compactions (",
+    "\nContext window reached the post-2-compaction 55% watermark (",
 )
 FAST_SKIP_LINE_MARKERS = (
     '"type":"GENERIC"',
@@ -249,16 +245,6 @@ class TranscriptTurnRecord:
     end_line: int = 0
 
 
-def wrap_injected_prompt_block(block: str) -> str:
-    """Wrap a runtime-injected prompt block in canonical delimiters for lossless transcript stripping."""
-    cleaned = block.strip()
-    if not cleaned:
-        return ""
-    if cleaned.startswith(FORERSI_INJECTED_START) and cleaned.endswith(FORERSI_INJECTED_END):
-        return cleaned
-    return f"{FORERSI_INJECTED_START}\n{cleaned}\n{FORERSI_INJECTED_END}"
-
-
 def strip_codex_synthetic_user_boilerplate(raw_text: str) -> str:
     """Strip Codex CLI's synthetic `AGENTS.md` `<INSTRUCTIONS>` and `<environment_context>` user blocks."""
     without_agents = _CODEX_AGENTS_MD_BLOCK_RE.sub("", raw_text)
@@ -270,8 +256,7 @@ def strip_injected_prompt_wrappers(raw_text: str) -> str:
     unwrapped = extract_user_request(raw_text)
     without_reminders = SYSTEM_REMINDER_BLOCK_RE.sub("", unwrapped)
     without_tags = CLAUDE_LOCAL_COMMAND_TAG_RE.sub("", without_reminders)
-    without_codex = strip_codex_synthetic_user_boilerplate(without_tags)
-    cleaned = _INJECTED_HTML_BLOCK_RE.sub("", without_codex).strip()
+    cleaned = strip_codex_synthetic_user_boilerplate(without_tags)
     while True:
         probe = _FOCUS_PREFIX_RE.sub("", cleaned, count=1)
         if not probe.startswith(_INJECTED_TURN1_OR_COMPACTION_PREFIXES):
@@ -283,6 +268,18 @@ def strip_injected_prompt_wrappers(raw_text: str) -> str:
             if pos >= 0:
                 line_end = cleaned.find("\n", pos)
                 cand_end = len(cleaned) if line_end < 0 else line_end
+                # Also skip any immediately following `- ...` bullet list under the marker.
+                while cand_end < len(cleaned):
+                    next_nl = cleaned.find("\n", cand_end + 1)
+                    next_line = (
+                        cleaned[cand_end + 1 :]
+                        if next_nl < 0
+                        else cleaned[cand_end + 1 : next_nl]
+                    )
+                    if next_line.lstrip().startswith("- "):
+                        cand_end = len(cleaned) if next_nl < 0 else next_nl
+                    else:
+                        break
                 cut_after = max(cut_after, cand_end)
         if cut_after >= 0:
             cleaned = cleaned[cut_after:].strip()

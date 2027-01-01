@@ -31,8 +31,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
 
-from forersi.workflow_runtimes.handoffs.quota_recovery import is_controlled_operator_stop_reason
 from forersi.workflow_runtimes.handoffs.turn_errors import extract_turn_faults
+from forersi.workflow_runtimes.monitoring.budget_pacing import is_controlled_operator_stop_reason
 from forersi.workflow_runtimes.monitoring.member_snapshot import read_preserved_pause_member_states
 from forersi.workflow_runtimes.types import WorkflowState
 

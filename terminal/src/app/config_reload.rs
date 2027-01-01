@@ -1,10 +1,8 @@
 //! Live `config.toml` reload diffing.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use super::{
-    background_update_check_enabled, custom_commands, state, theme_sync::theme_runtime_config, App,
-};
+use super::{custom_commands, state, theme_sync::theme_runtime_config, App};
 use crate::config::{Config, ConfigReloadReport, ConfigReloadStatus};
 
 impl App {
@@ -162,23 +160,6 @@ impl App {
 
         if !invalid_section("advanced") {
             self.state.pane_scrollback_limit_bytes = config.advanced.scrollback_limit_bytes;
-        }
-
-        if !invalid_section("update") {
-            let now = Instant::now();
-            let previous_manifest_check_enabled = self.update_manifest_check_enabled;
-            self.update_manifest_check_enabled = config.update.manifest_check;
-
-            if !self.update_manifest_check_enabled {
-                self.next_agent_manifest_update_check = None;
-            } else if !previous_manifest_check_enabled
-                && background_update_check_enabled(
-                    self.policy.background_updates,
-                    self.update_manifest_check_enabled,
-                )
-            {
-                self.next_agent_manifest_update_check = Some(now);
-            }
         }
 
         if !invalid_section("terminal") {

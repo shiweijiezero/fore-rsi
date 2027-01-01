@@ -73,7 +73,6 @@ from forersi.utils.terminal import (
 )
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, TASK_STOP_FILENAME
-from forersi.workflow_runtimes.handoffs.quota_recovery import quota_auto_resume_preference
 from forersi.workflow_runtimes.handoffs.roster import resolve_external_session_member_roster
 from forersi.workflow_runtimes.monitoring.budget_pacing import operator_pause_state_path
 from forersi.workflow_runtimes.types import WorkflowState
@@ -225,7 +224,7 @@ class RemoteSessionMirror:
         self.process: asyncio.subprocess.Process | None = None
         self._stderr_drain: _StderrTailDrain | None = None
         self.synced_task_files: dict[str, tuple[str, int] | None] = {}
-        self.synced_preferences: dict[str, tuple[bool | None, str | None, str | None]] = {}
+        self.synced_preferences: dict[str, tuple[str | None, str | None]] = {}
         self.synced_operator_pause: dict[str, bytes | None] = {}
         self.synced_operator_intent: dict[str, bytes | None] = {}
         self.mounted_workspace_id: str | None = None
@@ -675,19 +674,17 @@ class RemoteSessionMirror:
             cur_prefs = _read_local_workflow_preferences(target_root)
             prev_prefs = self.synced_preferences.get(scope)
             if prev_prefs is not None and cur_prefs != prev_prefs:
-                auto_res, harness, model = cur_prefs
+                harness, model = cur_prefs
                 pref_cmd: dict[str, object] = {
                     "cmd": "update_workflow_preferences",
                     "subworkflow": scope,
                     "harness": harness,
                     "entry_model": model,
                 }
-                if auto_res is not None:
-                    pref_cmd["auto_resume_on_quota_reset"] = auto_res
 
                 def _commit_prefs(
                     target_scope: str = scope,
-                    prefs: tuple[bool | None, str | None, str | None] = cur_prefs,
+                    prefs: tuple[str | None, str | None] = cur_prefs,
                 ) -> None:
                     self.synced_preferences[target_scope] = prefs
 
@@ -1683,8 +1680,7 @@ def _encode_remote_responder_stdin_line() -> bytes:
 
 def _read_local_workflow_preferences(
     workflow_directory: Path,
-) -> tuple[bool | None, str | None, str | None]:
-    auto_resume = quota_auto_resume_preference(workflow_directory)
+) -> tuple[str | None, str | None]:
     harness = entry_model = None
     rec_file = (
         workflow_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
@@ -1701,7 +1697,7 @@ def _read_local_workflow_preferences(
                 if isinstance(raw.get("entry_model"), str) and raw["entry_model"]
                 else None
             )
-    return (auto_resume, harness, entry_model)
+    return (harness, entry_model)
 
 
 def _operator_pause_target_root(root_dir: Path, local_rel: str) -> Path | None:

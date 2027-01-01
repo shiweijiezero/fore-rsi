@@ -41,7 +41,7 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
                                    --> screen kernels/slices fast --> verify warm-server parity
                                    --> synthesize orthogonal `mature` wins into one customized inference codebase
         sidecar-checker        --> 1-step isolated cross-family blind `Checker` verification
-        sidecar-watchdog       --> zero-idle-token Priority-0 `Watchdog` pulse circuit-breaker (`kick_and_respawn`, `preempt_and_steer`)
+        sidecar-watchdog       --> zero-idle-token Priority-0 `Watchdog` pulse circuit-breaker (`preempt_and_steer`)
         sidecar-knowledge-live --> zero-idle-token empirical `Knowledge` curation into `<session>/knowledge/`
     """
 

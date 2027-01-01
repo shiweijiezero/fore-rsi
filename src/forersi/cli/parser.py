@@ -28,8 +28,6 @@ _NO_VALUE_FLAGS: frozenset[str] = frozenset(
         "--allow-risk",
         "--elastic-slots",
         "--no-elastic-slots",
-        "--auto-resume-on-quota-reset",
-        "--no-auto-resume-on-quota-reset",
     }
 )
 

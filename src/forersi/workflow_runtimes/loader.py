@@ -65,7 +65,6 @@ __all__ = [
     "copy_workflow_tree",
     "create_workflow_runner",
     "discover_builtin_workflows",
-    "evict_dynamic_workflow_package",
     "load_workflow_class",
     "load_workflow_class_from_directory",
     "read_active_workflow_state",
@@ -300,7 +299,6 @@ def create_workflow_runner(
     *,
     resume: bool = False,
     standby: bool = False,
-    auto_resume_configured: bool = False,
     elastic_slots_configured: bool = False,
 ) -> WorkflowRunner:
     """Resolve `config.workflow.workflow_name` and build the session's `WorkflowRunner`.
@@ -321,7 +319,6 @@ def create_workflow_runner(
         resume=resume,
         standby=standby,
         workflow_spec=canonical,
-        auto_resume_configured=auto_resume_configured,
         elastic_slots_configured=elastic_slots_configured,
         cli_cost_budget=config.budget,
         cli_time_budget=config.timeout,
@@ -699,7 +696,6 @@ def is_dynamic_workflow_package_referenced(
 
     internal_frames = {
         "is_dynamic_workflow_package_referenced",
-        "evict_dynamic_workflow_package",
         "evict_unreferenced_dynamic_workflow_packages",
         "_has_external_referrers",
     }
@@ -816,25 +812,6 @@ def pop_dynamic_package_modules(pkg_name: str) -> int:
 
             invalidate_prompt_template_snapshots(stale_dirs)
     return removed_count
-
-
-def evict_dynamic_workflow_package(
-    workflow_cls: type[BaseWorkflow],
-    *,
-    force: bool = False,
-    ignore_referrers: Collection[object] = (),
-) -> int:
-    """Evict `workflow_cls`'s synthetic `forersi_workflow_pkg_*` modules from `sys.modules` when unused."""
-    pkg_name = dynamic_package_name_for_class(workflow_cls)
-    if pkg_name is None:
-        return 0
-    if not force and is_dynamic_workflow_package_referenced(
-        pkg_name,
-        workflow_cls,
-        ignore_referrers=ignore_referrers,
-    ):
-        return 0
-    return pop_dynamic_package_modules(pkg_name)
 
 
 def evict_unreferenced_dynamic_workflow_packages() -> int:
