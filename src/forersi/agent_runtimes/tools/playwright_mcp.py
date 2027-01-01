@@ -29,6 +29,7 @@ from forersi.agent_runtimes.ephemeral import (
     terminate_ephemeral_tree,
 )
 from forersi.agent_runtimes.installation import resolve_cli_executable
+from forersi.agent_runtimes.isolation import loopback_no_proxy_overrides
 from forersi.config import user_state_dir
 from forersi.utils.paths import (
     open_lock_file_handle,
@@ -61,15 +62,6 @@ _PROBE_HTTP_TIMEOUT_SECONDS = 1.5
 _PROCESS_WAIT_TIMEOUT_SECONDS = 2.0
 _STDERR_SNIPPET_LIMIT = 240
 _LOOPBACK_HOST = "127.0.0.1"
-_LOOPBACK_NO_PROXY_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
-_PROXY_ENV_KEYS: tuple[str, ...] = (
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-)
 _PLAYWRIGHT_MCP_PACKAGE = "@playwright/mcp@latest"
 _MCP_INITIALIZE_PAYLOAD = json.dumps(
     {
@@ -948,22 +940,7 @@ def _reserve_loopback_port() -> int:
 def _build_server_environment() -> dict[str, str]:
     """Copy `os.environ` while ensuring `127.0.0.1` bypasses configured HTTP/HTTPS proxies."""
     env = dict(os.environ)
-    if any((env.get(var) or "").strip() for var in _PROXY_ENV_KEYS):
-        merged: list[str] = []
-        seen_lower: set[str] = set()
-        for key in ("NO_PROXY", "no_proxy"):
-            for token in (env.get(key) or "").split(","):
-                cleaned = token.strip()
-                if cleaned and cleaned.lower() not in seen_lower:
-                    seen_lower.add(cleaned.lower())
-                    merged.append(cleaned)
-        for host in _LOOPBACK_NO_PROXY_HOSTS:
-            if host.lower() not in seen_lower:
-                seen_lower.add(host.lower())
-                merged.append(host)
-        joined = ",".join(merged)
-        env["NO_PROXY"] = joined
-        env["no_proxy"] = joined
+    env.update(loopback_no_proxy_overrides(env))
     return env
 
 

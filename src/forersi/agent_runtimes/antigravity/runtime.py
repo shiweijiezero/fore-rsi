@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from contextlib import suppress
@@ -217,6 +218,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.completed_step_cancelled = False
         self.last_recorded_cost_usd: float | None = None
         self.cost_by_conversation: dict[str, float] | None = None
+        self._status_cost_lock = threading.Lock()
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
         self.launched_directories: tuple[Path, ...] = ()
@@ -1291,39 +1293,73 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Mirror only this member's active Antigravity conversation and its subagents."""
         snapshot_agy_active_conversation(self.id_file, self.conversation_id)
 
-    def bind_conversation_id(self, raw_id: object) -> bool:
-        """Normalize, persist, and immediately link a newly reported `conversation_id` UUID."""
+    def register_conversation_id(self, raw_id: object) -> tuple[str, bool, bool] | None:
+        """Pure in-memory UUID bind; return `(normalized_id, changed, in_flight)` if disk sync is needed."""
         if not isinstance(raw_id, str) or not raw_id.strip():
-            return False
+            return None
         try:
             normalized = str(UUID(raw_id.strip()))
         except ValueError:
-            return False
+            return None
         changed = normalized != self.conversation_id
         if changed:
             self.conversation_id = normalized
             self.transcript_published = False
             self._last_inflight_conv_sync_mono = 0.0
-            write_private_text(self.id_file, normalized + "\n")
-        if changed or not self.transcript_published:
-            in_flight = self.workflow_turn_active or self.active_turn
-            now_mono = time.monotonic()
-            if not changed and in_flight and (now_mono - self._last_inflight_conv_sync_mono) < 5.0:
-                return False
-            self._last_inflight_conv_sync_mono = now_mono
-            self.sync_owned_conversations(in_flight=in_flight)
-            resolved_wf = self.workflow_directory.resolve()
-            owned_dir = agy_member_conversations_dir(self.id_file) / normalized
-            has_owned_transcript = (
-                owned_dir / ".system_generated" / "logs" / "transcript.jsonl"
-            ).is_file() or any(
-                transcript_path.resolve().is_relative_to(resolved_wf)
-                for transcript_path in self.conversation_files()
-            )
-            if has_owned_transcript:
-                self.transcript_published = True
-            if (changed or has_owned_transcript) and self.on_model_selection_changed is not None:
-                self.on_model_selection_changed()
+        if not changed and self.transcript_published:
+            return None
+        in_flight = self.workflow_turn_active or self.active_turn
+        now_mono = time.monotonic()
+        if not changed and in_flight and (now_mono - self._last_inflight_conv_sync_mono) < 5.0:
+            return None
+        self._last_inflight_conv_sync_mono = now_mono
+        return (normalized, changed, in_flight)
+
+    def finish_conversation_sync(
+        self,
+        normalized_id: str,
+        *,
+        write_id_file: bool,
+        in_flight: bool,
+    ) -> bool:
+        """Persist `.id`, sync owned brain trees off-loop, and return whether transcript is owned."""
+        if write_id_file:
+            write_private_text(self.id_file, normalized_id + "\n")
+        self.sync_owned_conversations(in_flight=in_flight)
+        resolved_wf = self.workflow_directory.resolve()
+        owned_dir = agy_member_conversations_dir(self.id_file) / normalized_id
+        return (owned_dir / ".system_generated" / "logs" / "transcript.jsonl").is_file() or any(
+            transcript_path.resolve().is_relative_to(resolved_wf)
+            for transcript_path in self.conversation_files()
+        )
+
+    def apply_conversation_sync_result(
+        self,
+        *,
+        id_changed: bool,
+        has_owned_transcript: bool,
+    ) -> None:
+        """Commit `transcript_published` and notify UI callbacks back on the event loop."""
+        if has_owned_transcript:
+            self.transcript_published = True
+        if (id_changed or has_owned_transcript) and self.on_model_selection_changed is not None:
+            self.on_model_selection_changed()
+
+    def bind_conversation_id(self, raw_id: object) -> bool:
+        """Normalize, persist, and immediately link a newly reported `conversation_id` UUID."""
+        sync_plan = self.register_conversation_id(raw_id)
+        if sync_plan is None:
+            return False
+        normalized, changed, in_flight = sync_plan
+        has_owned_transcript = self.finish_conversation_sync(
+            normalized,
+            write_id_file=changed,
+            in_flight=in_flight,
+        )
+        self.apply_conversation_sync_result(
+            id_changed=changed,
+            has_owned_transcript=has_owned_transcript,
+        )
         return changed
 
     def conversation_files(self) -> tuple[Path, ...]:
@@ -1603,13 +1639,14 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def record_status_cost(self, total_usd: float) -> None:
         """Persist cumulative USD cost across active and rotated `agy` conversations to `<member>.cost.json`."""
-        self.cost_by_conversation, self.last_recorded_cost_usd = record_agy_conversation_cost(
-            self.get_agent_file_path(".cost.json"),
-            conversation_key=(self.native_session_id() or self.conversation_id or "_active"),
-            total_usd=total_usd,
-            cost_by_conversation=self.cost_by_conversation,
-            last_recorded_cost_usd=self.last_recorded_cost_usd,
-        )
+        with self._status_cost_lock:
+            self.cost_by_conversation, self.last_recorded_cost_usd = record_agy_conversation_cost(
+                self.get_agent_file_path(".cost.json"),
+                conversation_key=(self.native_session_id() or self.conversation_id or "_active"),
+                total_usd=total_usd,
+                cost_by_conversation=self.cost_by_conversation,
+                last_recorded_cost_usd=self.last_recorded_cost_usd,
+            )
 
     @classmethod
     async def run_ephemeral_subagent(

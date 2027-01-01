@@ -57,6 +57,7 @@ __all__ = [
     "collect_leaf_skill_dirs",
     "isolated_harness_cli_flags",
     "isolated_harness_env_unsets",
+    "loopback_no_proxy_overrides",
     "remove_isolated_agy_home",
     "remove_isolated_agy_workflow_homes",
     "stage_isolated_agy_home",
@@ -323,14 +324,17 @@ def _normalize_harness(harness: str) -> str:
 # -------------------------------------------------------------------------
 
 
-def _ensure_loopback_no_proxy(env: dict[str, str]) -> None:
-    """Ensure loopback hosts bypass configured HTTP(S)/ALL proxies in both `NO_PROXY` and `no_proxy`."""
-    if not any((env.get(var) or "").strip() for var in _PROXY_ENV_VARS):
-        return
+def loopback_no_proxy_overrides(
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return `NO_PROXY`/`no_proxy` overrides bypassing configured proxies for loopback hosts."""
+    source_env = os.environ if base_env is None else base_env
+    if not any((source_env.get(var) or "").strip() for var in _PROXY_ENV_VARS):
+        return {}
     merged: list[str] = []
     seen_lower: set[str] = set()
     for key in ("NO_PROXY", "no_proxy"):
-        raw = env.get(key) or ""
+        raw = source_env.get(key) or ""
         for token in raw.split(","):
             cleaned = token.strip()
             if cleaned and cleaned.lower() not in seen_lower:
@@ -341,8 +345,7 @@ def _ensure_loopback_no_proxy(env: dict[str, str]) -> None:
             seen_lower.add(host.lower())
             merged.append(host)
     value = ",".join(merged)
-    env["NO_PROXY"] = value
-    env["no_proxy"] = value
+    return {"NO_PROXY": value, "no_proxy": value}
 
 
 def build_isolated_harness_env(
@@ -393,7 +396,7 @@ def build_isolated_harness_env(
             if key.startswith(("ANTIGRAVITY_", "FORERSI_AGY_")):
                 env.pop(key, None)
 
-    _ensure_loopback_no_proxy(env)
+    env.update(loopback_no_proxy_overrides(env))
 
     if clean_mode != "api_key":
         return env
@@ -745,7 +748,7 @@ def stage_isolated_agy_home(
 
     When `isolate_host_config=True` (workflow seats & ephemeral turns), blocks host `.agents/`,
     `.gemini/GEMINI.md`, `.gemini/mcp_config.json`, and `.gemini/config/{skills,plugins,rules,mcp*}`.
-    When `isolate_host_config=False` (isolated profile wrapper homes owned by `provisioning.py`),
+    When `isolate_host_config=False` (isolated profile wrapper homes owned by `profile_store.py`),
     mirrors non-auth `.gemini/*` entries while isolating `antigravity-cli` onto `cli_dir`.
     """
     isolated_home = (

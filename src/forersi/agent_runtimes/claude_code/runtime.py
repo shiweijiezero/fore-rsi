@@ -321,12 +321,24 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             session_env_overrides=self.member_session_key_overrides(),
         )
         self.profile_environment.update(context_env)
+        skill_plugin_dir: Path | None = None
+        if self.skill_directories:
+            from forersi.workflow_runtimes.knowledge.skills import (
+                ensure_claude_skill_plugin_dir,
+                session_skills_root,
+            )
+
+            skill_plugin_dir = ensure_claude_skill_plugin_dir(
+                self.skill_directories,
+                base_root=session_skills_root(self.workflow_directory),
+            )
         disallowed_tools = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"]
         if self.agent_config.max_subagents == 0:
             disallowed_tools.extend(["Task", "Agent"])
         permission_flags = role_tool_permission_flags(
             "claude",
             writable=True,
+            allow_skills=skill_plugin_dir is not None,
             extra_allowed=tuple(f"mcp__forersi__{tool.__name__}" for tool in self.tools),
             extra_disallowed=disallowed_tools,
         )
@@ -364,24 +376,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             options.extend(["--autocompact", str(auto_compact_window)])
         if self.agent_config.effort is not None:
             options.extend(["--effort", self.agent_config.effort])
-        skill_plugin_dir: Path | None = None
-        if self.skill_directories:
-            from forersi.workflow_runtimes.knowledge.skills import (
-                ensure_claude_skill_plugin_dir,
-                session_skills_root,
-            )
-
-            skill_plugin_dir = ensure_claude_skill_plugin_dir(
-                self.skill_directories,
-                base_root=session_skills_root(self.workflow_directory),
-            )
-            if skill_plugin_dir is not None:
-                options.extend(["--plugin-dir", str(skill_plugin_dir)])
-                if not any(
-                    skill_plugin_dir.is_relative_to(accessible)
-                    for accessible in self.launched_directories
-                ):
-                    options.extend(["--add-dir", str(skill_plugin_dir)])
+        if skill_plugin_dir is not None:
+            options.extend(["--plugin-dir", str(skill_plugin_dir)])
+            if not any(
+                skill_plugin_dir.is_relative_to(accessible)
+                for accessible in self.launched_directories
+            ):
+                options.extend(["--add-dir", str(skill_plugin_dir)])
         if disable_slash_commands_when_no_skills and skill_plugin_dir is None:
             options.append("--disable-slash-commands")
         instructions = self._write_instructions_unless_frozen(system_prompt)
@@ -2120,6 +2121,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 permission_flags = role_tool_permission_flags(
                     "claude",
                     writable=writable,
+                    allow_skills=skill_plugin_dir is not None,
                     extra_disallowed=disallowed,
                 )
             effective_env = apply_harness_profile_environment(

@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from starlette.requests import ClientDisconnect, Request
@@ -27,6 +29,16 @@ __all__ = [
 
 ACTIVE_TURN_STATES = frozenset({"working", "tool_use", "reviewing"})
 SETTLED_COMPOSER_STATES = frozenset({"idle", "error"})
+
+
+@dataclass(slots=True)
+class _StatusDiskPlan:
+    """Deferred disk work extracted while holding `runtime.changed` for off-loop execution."""
+
+    conv_sync: tuple[str, bool, bool] | None = None
+    full_sync: bool = False
+    cost_usd: float | None = None
+    notify_ui: bool = False
 
 
 def mount_agy_webhook_routes(runtime: AntigravityAgentRuntime) -> None:
@@ -50,8 +62,9 @@ async def handle_agy_status_event(runtime: AntigravityAgentRuntime, request: Req
         return Response(status_code=204)
     if isinstance(snapshot, dict):
         async with runtime.changed:
-            apply_agy_status_snapshot(runtime, snapshot)
+            plan = _apply_agy_status_snapshot_in_memory(runtime, snapshot)
             runtime.changed.notify_all()
+        await _execute_status_disk_plan_off_loop(runtime, plan)
     return Response(status_code=204)
 
 
@@ -72,11 +85,23 @@ def apply_agy_status_snapshot(
     snapshot: dict[str, object],
 ) -> None:
     """Reconcile `snapshot` from `native_status.py` into member readiness, turn, and cost state."""
-    runtime.bind_conversation_id(snapshot.get("conversation_id"))
+    plan = _apply_agy_status_snapshot_in_memory(runtime, snapshot)
+    has_owned = _run_status_disk_plan_sync(runtime, plan)
+    _finish_status_disk_notifications(runtime, plan, has_owned_transcript=has_owned)
+
+
+def _apply_agy_status_snapshot_in_memory(
+    runtime: AntigravityAgentRuntime,
+    snapshot: dict[str, object],
+) -> _StatusDiskPlan:
+    """Pure in-memory reconciliation of `snapshot`; returns disk work to run outside `runtime.changed`."""
+    plan = _StatusDiskPlan(
+        conv_sync=runtime.register_conversation_id(snapshot.get("conversation_id"))
+    )
 
     new_state = str(snapshot.get("agent_state") or "").strip()
     if not new_state:
-        return
+        return plan
     prior_state = runtime.agent_state
     runtime.agent_state = new_state
     raw_pending = snapshot.get("pending_input_count", 0)
@@ -92,7 +117,7 @@ def apply_agy_status_snapshot(
 
     cost_val = snapshot.get("cost_usd")
     if isinstance(cost_val, int | float) and cost_val > 0:
-        runtime.record_status_cost(float(cost_val))
+        plan.cost_usd = float(cost_val)
 
     if new_state == "idle" and (
         runtime.expected_launch_id is None or runtime.conversation_id == runtime.expected_launch_id
@@ -131,9 +156,8 @@ def apply_agy_status_snapshot(
             if runtime.workflow_turn_active and not runtime.has_ready_steers:
                 runtime.workflow_turn_active = False
                 runtime.completed_step_cancelled = False
-            runtime.sync_owned_conversations()
-            if runtime.on_model_selection_changed is not None:
-                runtime.on_model_selection_changed()
+            plan.full_sync = True
+            plan.notify_ui = True
     elif new_state == "error" and runtime.workflow_turn_active:
         now = time.monotonic()
         if runtime.error_since is None:
@@ -152,9 +176,8 @@ def apply_agy_status_snapshot(
             runtime.pre_invocation_seen = False
             runtime.error_since = None
             runtime.workflow_turn_active = False
-            runtime.sync_owned_conversations()
-            if runtime.on_model_selection_changed is not None:
-                runtime.on_model_selection_changed()
+            plan.full_sync = True
+            plan.notify_ui = True
 
     if (
         runtime.tool_confirmation_pending
@@ -170,9 +193,67 @@ def apply_agy_status_snapshot(
         runtime.subagents.pending_step_spawns = 0
         runtime.active_turn = False
         runtime.workflow_turn_active = False
+        plan.full_sync = True
+        plan.notify_ui = True
+
+    return plan
+
+
+def _run_status_disk_plan_sync(
+    runtime: AntigravityAgentRuntime,
+    plan: _StatusDiskPlan,
+) -> bool:
+    """Execute deferred `.cost.json`, `.id`, and `sync_owned_conversations()` disk I/O."""
+    if plan.cost_usd is not None:
+        runtime.record_status_cost(plan.cost_usd)
+    has_owned = False
+    if plan.conv_sync is not None:
+        normalized_id, id_changed, in_flight = plan.conv_sync
+        has_owned = runtime.finish_conversation_sync(
+            normalized_id,
+            write_id_file=id_changed,
+            in_flight=(False if plan.full_sync else in_flight),
+        )
+    elif plan.full_sync:
         runtime.sync_owned_conversations()
-        if runtime.on_model_selection_changed is not None:
-            runtime.on_model_selection_changed()
+    return has_owned
+
+
+def _finish_status_disk_notifications(
+    runtime: AntigravityAgentRuntime,
+    plan: _StatusDiskPlan,
+    *,
+    has_owned_transcript: bool,
+) -> None:
+    """Commit `transcript_published` and fire UI callback once on the event loop."""
+    id_changed = plan.conv_sync[1] if plan.conv_sync is not None else False
+    if has_owned_transcript:
+        runtime.transcript_published = True
+    if (
+        plan.notify_ui or id_changed or has_owned_transcript
+    ) and runtime.on_model_selection_changed is not None:
+        runtime.on_model_selection_changed()
+
+
+async def _execute_status_disk_plan_off_loop(
+    runtime: AntigravityAgentRuntime,
+    plan: _StatusDiskPlan,
+) -> None:
+    """Offload deferred status-event disk I/O to `asyncio.to_thread` outside `runtime.changed`."""
+    has_owned = False
+    if plan.cost_usd is not None or plan.conv_sync is not None or plan.full_sync:
+        has_owned = await asyncio.to_thread(_run_status_disk_plan_sync, runtime, plan)
+    _finish_status_disk_notifications(runtime, plan, has_owned_transcript=has_owned)
+
+
+def _inspect_active_subagents_on_disk(runtime: AntigravityAgentRuntime) -> int:
+    """Scan newly appended transcript bytes off-loop and return active on-disk subagent count."""
+    _, active_on_disk, _ = runtime.subagents.inspect(
+        runtime.conversation_files(),
+        id_file=runtime.id_file,
+        include_child_mtime=False,
+    )
+    return active_on_disk
 
 
 async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Request) -> Response:
@@ -193,8 +274,14 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
     if not isinstance(payload, dict):
         return JSONResponse({})
     event_name = str(payload.get("hookEventName") or "")
+
+    response_payload: dict[str, object] = {}
+    disk_plan = _StatusDiskPlan()
+    needs_subagent_limit_check = False
+    max_subagents_limit = 0
+
     async with runtime.changed:
-        runtime.bind_conversation_id(payload.get("conversationId"))
+        disk_plan.conv_sync = runtime.register_conversation_id(payload.get("conversationId"))
 
         if event_name == "PreInvocation":
             runtime.acknowledge_turn_start()
@@ -212,23 +299,21 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                         for text in runtime.drain_unconsumed_steers()
                     ]
                     runtime.changed.notify_all()
-                if runtime.on_model_selection_changed is not None:
-                    runtime.on_model_selection_changed()
+                disk_plan.notify_ui = True
                 if injected:
-                    return JSONResponse({"injectSteps": injected})
-                return JSONResponse({})
-            runtime.active_turn = True
-            runtime.tui_preempt_cancelled = False
-            runtime.pre_invocation_seen = True
-            runtime.awaiting_background_tasks = False
-            runtime.idle_since = None
-            runtime.error_since = None
-            runtime.changed.notify_all()
-            if runtime.on_model_selection_changed is not None:
-                runtime.on_model_selection_changed()
-            return JSONResponse({})
+                    response_payload = {"injectSteps": injected}
+            else:
+                runtime.active_turn = True
+                runtime.tui_preempt_cancelled = False
+                runtime.pre_invocation_seen = True
+                runtime.awaiting_background_tasks = False
+                runtime.background_wait_deadline = None
+                runtime.idle_since = None
+                runtime.error_since = None
+                runtime.changed.notify_all()
+                disk_plan.notify_ui = True
 
-        if event_name == "PreToolUse":
+        elif event_name == "PreToolUse":
             tool_call = payload.get("toolCall")
             tool_name = str(tool_call.get("name") or "") if isinstance(tool_call, dict) else ""
             runtime.record_stream_activity(assistant_output=False)
@@ -242,76 +327,40 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                     f"{runtime.server_name}/",
                 )
             ):
-                return JSONResponse({"decision": "allow"})
-            if (
+                response_payload = {"decision": "allow"}
+            elif (
                 tool_name in {"invoke_subagent", "browser_subagent"}
                 and (max_sub := runtime.agent_config.max_subagents) is not None
             ):
                 if max_sub <= 0:
-                    return JSONResponse(
-                        {
-                            "decision": "deny",
-                            "reason": (
-                                "Subagents are disabled for this role (`max_subagents=0`); "
-                                "complete the work directly in this session."
-                            ),
-                        }
-                    )
-                _, active_on_disk, _ = runtime.subagents.inspect(
-                    runtime.conversation_files(),
-                    id_file=runtime.id_file,
-                    include_child_mtime=False,
-                )
-                if (
-                    runtime.subagents.latest_planner_step_index
-                    != runtime.subagents.pending_step_anchor
-                ):
-                    runtime.subagents.pending_step_spawns = 0
-                    runtime.subagents.pending_step_anchor = (
-                        runtime.subagents.latest_planner_step_index
-                    )
-                ephemeral_active = (
-                    runtime.ephemeral_subagent_count()
-                    if runtime.ephemeral_subagent_count is not None
-                    else 0
-                )
-                active_total = (
-                    active_on_disk + runtime.subagents.pending_step_spawns + ephemeral_active
-                )
-                if active_total >= max_sub:
-                    return JSONResponse(
-                        {
-                            "decision": "deny",
-                            "reason": (
-                                f"Role subagent limit reached ({active_total}/{max_sub} active "
-                                f"subagents; `max_subagents={max_sub}`). Wait for an active "
-                                "subagent to finish before invoking another."
-                            ),
-                        }
-                    )
-                runtime.subagents.pending_step_spawns += 1
-                if runtime.on_model_selection_changed is not None:
-                    runtime.on_model_selection_changed()
-                return JSONResponse({"decision": "allow"})
-            if runtime.workflow_turn_active and tool_name in {
+                    response_payload = {
+                        "decision": "deny",
+                        "reason": (
+                            "Subagents are disabled for this role (`max_subagents=0`); "
+                            "complete the work directly in this session."
+                        ),
+                    }
+                else:
+                    needs_subagent_limit_check = True
+                    max_subagents_limit = max_sub
+            elif runtime.workflow_turn_active and tool_name in {
                 "ask_question",
                 "ask_permission",
                 "ask_custom_permission",
                 "ask_user",
                 "ask_user_question",
             }:
-                return JSONResponse(
-                    {
-                        "decision": "deny",
-                        "reason": (
-                            "Interactive question and permission forms are unavailable during "
-                            "automated workflow turns; proceed autonomously or use team tools."
-                        ),
-                    }
-                )
-            return JSONResponse({"decision": "allow"})
+                response_payload = {
+                    "decision": "deny",
+                    "reason": (
+                        "Interactive question and permission forms are unavailable during "
+                        "automated workflow turns; proceed autonomously or use team tools."
+                    ),
+                }
+            else:
+                response_payload = {"decision": "allow"}
 
-        if event_name == "Stop":
+        elif event_name == "Stop":
             reason = str(payload.get("terminationReason") or "")
             error_detail = str(payload.get("error") or "").strip()
             fully_idle = payload.get("fullyIdle") is not False
@@ -345,64 +394,107 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 ):
                     steered_msgs = [text.strip() for text in runtime.drain_unconsumed_steers()]
                     runtime.changed.notify_all()
-                    if runtime.on_model_selection_changed is not None:
-                        runtime.on_model_selection_changed()
-                    return JSONResponse(
-                        {"decision": "continue", "reason": "\n\n".join(steered_msgs)}
-                    )
-                if (
-                    not accepted
-                    and not runtime.headless_steer_preempted
-                    and runtime.headless_process is not None
-                ):
-                    runtime.headless_stop_error = (
-                        error_detail or f"Antigravity turn ended: {reason}."
-                    )
-                if runtime.on_model_selection_changed is not None:
-                    runtime.on_model_selection_changed()
-                return JSONResponse({})
-            runtime.active_turn = False
-            runtime.pre_invocation_seen = False
-            runtime.idle_since = None
-            runtime.error_since = None
-            if reason == "USER_CANCELED" and runtime.tui_preempt_cancelled:
-                runtime.tui_preempt_cancelled = False
-            if accepted:
-                runtime.acknowledge_turn_start()
-            else:
-                runtime.awaiting_turn_start = False
-                runtime.awaiting_start_deadline = None
-            if fully_idle:
-                runtime.sync_owned_conversations()
-            if runtime.workflow_turn_active:
-                if not accepted:
-                    runtime.failure = error_detail or f"Antigravity turn ended: {reason}."
-                    runtime.awaiting_background_tasks = False
-                    runtime.workflow_turn_active = False
-                    runtime.completed_step_cancelled = False
-                elif (
-                    runtime.awaiting_turn_start
-                    or runtime.has_ready_steers
-                    or runtime.tui_preempt_cancelled
-                    or runtime.pending_delivery == "steer"
-                    or runtime.pending_input_count > 0
-                ):
-                    runtime.awaiting_background_tasks = False
-                elif (
-                    not fully_idle
-                    and not runtime.step_completed
-                    and not runtime.completed_step_cancelled
-                ):
-                    # Stage: `agy` backgrounds commands exceeding `WaitMsBeforeAsync` (10s) and
-                    # prompts the model to pause its invocation until reactive task wakeup.
-                    runtime.awaiting_background_tasks = True
+                    disk_plan.notify_ui = True
+                    response_payload = {"decision": "continue", "reason": "\n\n".join(steered_msgs)}
                 else:
-                    runtime.awaiting_background_tasks = False
-                    runtime.workflow_turn_active = False
-                    runtime.completed_step_cancelled = False
-            runtime.changed.notify_all()
-            if runtime.on_model_selection_changed is not None:
-                runtime.on_model_selection_changed()
-            return JSONResponse({})
+                    runtime.headless_awaiting_background = bool(
+                        accepted
+                        and not fully_idle
+                        and not runtime.step_completed
+                        and not runtime.completed_step_cancelled
+                        and not runtime.headless_steer_preempted
+                    )
+                    if (
+                        not accepted
+                        and not runtime.headless_steer_preempted
+                        and runtime.headless_process is not None
+                    ):
+                        runtime.headless_stop_error = (
+                            error_detail or f"Antigravity turn ended: {reason}."
+                        )
+                    disk_plan.notify_ui = True
+            else:
+                runtime.active_turn = False
+                runtime.pre_invocation_seen = False
+                runtime.idle_since = None
+                runtime.error_since = None
+                if reason == "USER_CANCELED" and runtime.tui_preempt_cancelled:
+                    runtime.tui_preempt_cancelled = False
+                if accepted:
+                    runtime.acknowledge_turn_start()
+                else:
+                    runtime.awaiting_turn_start = False
+                    runtime.awaiting_start_deadline = None
+                if fully_idle:
+                    disk_plan.full_sync = True
+                if runtime.workflow_turn_active:
+                    if not accepted:
+                        runtime.failure = error_detail or f"Antigravity turn ended: {reason}."
+                        runtime.awaiting_background_tasks = False
+                        runtime.background_wait_deadline = None
+                        runtime.workflow_turn_active = False
+                        runtime.completed_step_cancelled = False
+                    elif (
+                        runtime.awaiting_turn_start
+                        or runtime.has_ready_steers
+                        or runtime.tui_preempt_cancelled
+                        or runtime.pending_delivery == "steer"
+                        or runtime.pending_input_count > 0
+                    ):
+                        runtime.awaiting_background_tasks = False
+                        runtime.background_wait_deadline = None
+                    elif (
+                        not fully_idle
+                        and not runtime.step_completed
+                        and not runtime.completed_step_cancelled
+                    ):
+                        # Stage: `agy` backgrounds commands exceeding `WaitMsBeforeAsync` (10s) and
+                        # prompts the model to pause its invocation until reactive task wakeup.
+                        now_mono = time.monotonic()
+                        runtime.awaiting_background_tasks = True
+                        runtime.background_wait_started_wall = time.time()
+                        runtime.background_wait_started_mono = now_mono
+                        runtime.background_wait_deadline = (
+                            now_mono + runtime.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS
+                        )
+                    else:
+                        runtime.awaiting_background_tasks = False
+                        runtime.background_wait_deadline = None
+                        runtime.workflow_turn_active = False
+                        runtime.completed_step_cancelled = False
+                runtime.changed.notify_all()
+                disk_plan.notify_ui = True
 
-    return JSONResponse({})
+    if needs_subagent_limit_check:
+        await _execute_status_disk_plan_off_loop(runtime, disk_plan)
+        active_on_disk = await asyncio.to_thread(_inspect_active_subagents_on_disk, runtime)
+        notify_allowed = False
+        async with runtime.changed:
+            if runtime.subagents.latest_planner_step_index != runtime.subagents.pending_step_anchor:
+                runtime.subagents.pending_step_spawns = 0
+                runtime.subagents.pending_step_anchor = runtime.subagents.latest_planner_step_index
+            ephemeral_active = (
+                runtime.ephemeral_subagent_count()
+                if runtime.ephemeral_subagent_count is not None
+                else 0
+            )
+            active_total = active_on_disk + runtime.subagents.pending_step_spawns + ephemeral_active
+            if active_total >= max_subagents_limit:
+                response_payload = {
+                    "decision": "deny",
+                    "reason": (
+                        f"Role subagent limit reached ({active_total}/{max_subagents_limit} active "
+                        f"subagents; `max_subagents={max_subagents_limit}`). Wait for an active "
+                        "subagent to finish before invoking another."
+                    ),
+                }
+            else:
+                runtime.subagents.pending_step_spawns += 1
+                notify_allowed = True
+                response_payload = {"decision": "allow"}
+        if notify_allowed and runtime.on_model_selection_changed is not None:
+            runtime.on_model_selection_changed()
+        return JSONResponse(response_payload)
+
+    await _execute_status_disk_plan_off_loop(runtime, disk_plan)
+    return JSONResponse(response_payload)

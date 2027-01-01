@@ -53,6 +53,9 @@ from forersi.agent_runtimes.account_profiles import (
     session_key_launch_overrides,
     session_member_credential_tag,
 )
+from forersi.agent_runtimes.account_profiles.thinking_scrubber import (
+    sanitize_cross_org_thinking_signatures,
+)
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentError,
@@ -60,6 +63,7 @@ from forersi.agent_runtimes.ephemeral import (
     merge_ephemeral_results,
     unpriced_budget_model_error,
 )
+from forersi.agent_runtimes.isolation import loopback_no_proxy_overrides
 from forersi.agent_runtimes.lifecycle.context_window import resolve_auto_compact_tokens
 from forersi.agent_runtimes.lifecycle.pane_activation import get_pane_activation_manager
 from forersi.agent_runtimes.quota_monitor import schedule_session_pool_quota_probe
@@ -466,6 +470,9 @@ class AgentRuntime(ABC):
         Called by `AgentScheduler.create_agent` once a role/model slot is granted. Serialized by
         `self.lifecycle`; refuses to run after `close()`.
         """
+        if self.closed:
+            raise RuntimeError("This runtime was closed and cannot start again.")
+        await self._scrub_cross_org_thinking_if_credential_changed()
         async with self.lifecycle:
             if self.closed:
                 raise RuntimeError("This runtime was closed and cannot start again.")
@@ -697,6 +704,11 @@ class AgentRuntime(ABC):
 
     async def ensure_turn_ready(self) -> None:
         """Wake a dormant member and hold a headless or PTY permit before dispatching a prompt."""
+        if self.closed:
+            raise RuntimeError("This runtime was closed and cannot execute a turn.")
+        await self._scrub_cross_org_thinking_if_credential_changed(
+            prior_stamp=self.launched_profile_stamp
+        )
         manager = get_pane_activation_manager(self.terminal_session_name)
         async with self.lifecycle:
             if self.closed:
@@ -855,6 +867,9 @@ class AgentRuntime(ABC):
                 if self.profile_reload_pending and not self.turn_active:
                     await self.reconnect(initial_state=self.current_pane_state)
             return
+        await self._scrub_cross_org_thinking_if_credential_changed(
+            prior_stamp=self.launched_profile_stamp
+        )
         async with self.lifecycle:
             if self.closed or self.workspace_id is None or self.has_live_pane_process():
                 return
@@ -1560,6 +1575,13 @@ class AgentRuntime(ABC):
             self.agent_name,
             default_model=self.agent_config.model,
         )
+        if normalized in ("claude", "pi"):
+            bound_stamp = self.current_credential_stamp()
+            await asyncio.to_thread(
+                write_private_text,
+                self._credential_identity_path(),
+                f"{bound_stamp[0]}\t{bound_stamp[3]}\n",
+            )
 
     def resolve_member_oauth_profile_id(self, *, allow_preempt: bool = True) -> str:
         """Resolve this member seat's sticky isolated OAuth `profile_id` in `<0.05ms` read-only."""
@@ -1641,12 +1663,80 @@ class AgentRuntime(ABC):
             return True
         return self.profile_reload_pending
 
+    def _credential_identity_path(self) -> Path:
+        """Return the per-member persisted `(profile_id, cred_tag)` marker path for `claude`/`pi`."""
+        return self.get_agent_file_path(".cred-identity")
+
+    def _scrub_and_record_credential_identity_sync(
+        self,
+        *,
+        prior_stamp: tuple[str, int, int, str] | None,
+        current_stamp: tuple[str, int, int, str],
+    ) -> int:
+        """Scrub `claude`/`pi` thinking signatures on `(profile_id, cred_tag)` change and persist it."""
+        normalized = normalize_budget_harness_key(self.harness_name)
+        if normalized not in ("claude", "pi"):
+            return 0
+        current_identity = (current_stamp[0], current_stamp[3])
+        marker_path = self._credential_identity_path()
+        persisted_identity: tuple[str, str] | None = None
+        if marker_path.is_file():
+            with suppress(OSError, UnicodeError):
+                raw = marker_path.read_text(encoding="utf-8", errors="replace").strip()
+                if "\t" in raw:
+                    saved_profile, _, saved_tag = raw.partition("\t")
+                    persisted_identity = (saved_profile, saved_tag)
+        in_memory_changed = (
+            prior_stamp is not None and (prior_stamp[0], prior_stamp[3]) != current_identity
+        )
+        persisted_changed = (
+            persisted_identity is not None and persisted_identity != current_identity
+        )
+        scrubbed = 0
+        if in_memory_changed or persisted_changed:
+            scrubbed = sanitize_cross_org_thinking_signatures(
+                normalized,
+                self.workflow_directory,
+                self.workgroup_name,
+                self.agent_name,
+                force=True,
+            )
+        if (
+            in_memory_changed
+            or persisted_changed
+            or (persisted_identity is None and self.has_saved_conversation())
+        ):
+            with suppress(OSError):
+                write_private_text(marker_path, f"{current_identity[0]}\t{current_identity[1]}\n")
+        return scrubbed
+
+    async def _scrub_cross_org_thinking_if_credential_changed(
+        self,
+        *,
+        prior_stamp: tuple[str, int, int, str] | None = None,
+    ) -> int:
+        """Offload `claude`/`pi` cross-org thinking scrubbing via `asyncio.to_thread` outside locks."""
+        if normalize_budget_harness_key(self.harness_name) not in ("claude", "pi"):
+            return 0
+        current_stamp = self.current_credential_stamp()
+        return await asyncio.to_thread(
+            self._scrub_and_record_credential_identity_sync,
+            prior_stamp=prior_stamp,
+            current_stamp=current_stamp,
+        )
+
     def acknowledge_profile_reload(self) -> None:
         """Clear pending config/profile reload flags after starting or reconnecting onto active credentials."""
-        self.launched_profile_stamp = self.current_credential_stamp()
+        current_stamp = self.current_credential_stamp()
+        self.launched_profile_stamp = current_stamp
         self._launched_session_key_entry = self.resolve_member_api_key_entry()
         self.config_restart_pending = False
         self.profile_reload_pending = False
+        if normalize_budget_harness_key(self.harness_name) in ("claude", "pi"):
+            marker_path = self._credential_identity_path()
+            if not marker_path.is_file():
+                with suppress(OSError):
+                    write_private_text(marker_path, f"{current_stamp[0]}\t{current_stamp[3]}\n")
 
     async def try_reload_mid_turn_credentials(self) -> bool:
         """Reload member credentials without pausing when profile/keys changed or one pool key hit cap."""
@@ -1689,6 +1779,7 @@ class AgentRuntime(ABC):
                         return False
                     if self.headless_active and not self.dormant:
                         await self.suspend_to_dormant_pane()
+                await self._scrub_cross_org_thinking_if_credential_changed(prior_stamp=prior_stamp)
                 await asyncio.to_thread(
                     self.prepare_dormant_identity,
                     system_prompt=self.effective_system_prompt(),
@@ -1697,7 +1788,9 @@ class AgentRuntime(ABC):
                 return True
             self.config_restart_pending = True
             self.profile_reload_pending = True
+            await self._scrub_cross_org_thinking_if_credential_changed(prior_stamp=prior_stamp)
             return await self.reconnect(initial_state=self.current_pane_state)
+        await self._scrub_cross_org_thinking_if_credential_changed(prior_stamp=prior_stamp)
         await asyncio.to_thread(
             self.prepare_dormant_identity,
             system_prompt=self.effective_system_prompt(),
@@ -1738,6 +1831,11 @@ class AgentRuntime(ABC):
             lifecycle --> closed? raise --> no workspace or retryable prompt/session? return False
                       --> [message_lock] release_runtime(fast=True) --> open_runtime(...) --> True
         """
+        if self.closed:
+            raise RuntimeError("This runtime was closed and cannot reconnect.")
+        await self._scrub_cross_org_thinking_if_credential_changed(
+            prior_stamp=self.launched_profile_stamp
+        )
         async with self.lifecycle:
             if self.closed:
                 raise RuntimeError("This runtime was closed and cannot reconnect.")
@@ -2478,6 +2576,13 @@ class AgentRuntime(ABC):
             )
             if augmented_path and augmented_path != os.environ.get("PATH", ""):
                 pane_environment["PATH"] = augmented_path
+        effective_pane_env = dict(os.environ)
+        for env_key, env_value in pane_environment.items():
+            if env_value is None:
+                effective_pane_env.pop(env_key, None)
+            else:
+                effective_pane_env[env_key] = env_value
+        pane_environment.update(loopback_no_proxy_overrides(effective_pane_env))
         pane = await ensure_terminal_pane(
             self.terminal_session_name,
             key=self.pane_key,
@@ -3255,7 +3360,7 @@ def resolve_ephemeral_subagent_auth(
             "refusing to fall back to host OAuth credentials."
         )
     effective_profile = (
-        None
+        SIGNED_OUT_PROFILE_ID
         if key_entry is not None
         else (
             "default"

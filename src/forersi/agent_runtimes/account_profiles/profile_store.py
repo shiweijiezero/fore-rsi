@@ -36,6 +36,7 @@ from forersi.agent_runtimes.isolation import (
     CLAUDE_SECRET_ENV_KEYS,
     PI_AMBIENT_KEY_ENV_VARS,
     isolated_harness_env_unsets,
+    loopback_no_proxy_overrides,
     remove_isolated_agy_home,
     stage_isolated_agy_home,
 )
@@ -1649,6 +1650,7 @@ def apply_harness_profile_environment(
             env.pop(key, None)
         else:
             env[key] = value
+    env.update(loopback_no_proxy_overrides(env))
     return env
 
 

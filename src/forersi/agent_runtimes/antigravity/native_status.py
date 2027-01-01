@@ -341,8 +341,27 @@ def _replace_path(source: Path, destination: Path) -> None:
             time.sleep(retry_delay)
 
 
+def _send_windows_named_pipe(socket_path: str, payload: bytes) -> bool:
+    """Send one newline-delimited JSON-RPC frame to `forersi-terminal`'s Windows named pipe."""
+    pipe_path = (
+        socket_path if socket_path.startswith("\\\\.\\pipe\\") else f"\\\\.\\pipe\\{socket_path}"
+    )
+    for retry_delay in (0.05, 0.1, 0.15, None):
+        try:
+            with open(pipe_path, "r+b", buffering=0) as pipe:
+                pipe.write(payload)
+                pipe.read(4096)
+                return True
+        except OSError as error:
+            if getattr(error, "winerror", None) == 231 and retry_delay is not None:
+                time.sleep(retry_delay)
+                continue
+            return False
+    return False
+
+
 def report_herdr_session(conversation_id: str, transcript_path: str) -> bool:
-    """Report the active Antigravity conversation ID to `forersi-terminal` via POSIX socket or Win32 named pipe."""
+    """Report the active Antigravity conversation ID to `forersi-terminal` over local IPC."""
     if os.environ.get("HERDR_ENV") != "1":
         return False
     socket_path = os.environ.get("HERDR_SOCKET_PATH", "").strip()
@@ -359,38 +378,25 @@ def report_herdr_session(conversation_id: str, transcript_path: str) -> bool:
     }
     if transcript_path:
         params["agent_session_path"] = transcript_path
-    request = json.dumps(
-        {
-            "id": f"herdr:antigravity_cli:{seq}",
-            "method": "pane.report_agent_session",
-            "params": params,
-        }
-    )
-    frame = (request + "\n").encode("utf-8")
-    if os.name == "nt":
-        pipe_path = (
-            socket_path if socket_path.startswith("\\\\.\\pipe\\") else rf"\\.\pipe\{socket_path}"
+    payload = (
+        json.dumps(
+            {
+                "id": f"herdr:antigravity_cli:{seq}",
+                "method": "pane.report_agent_session",
+                "params": params,
+            }
         )
-        try:
-            with suppress(ImportError):
-                import _winapi
-
-                if hasattr(_winapi, "WaitNamedPipe"):
-                    _winapi.WaitNamedPipe(pipe_path, 300)
-            with open(pipe_path, "r+b", buffering=0) as pipe:
-                pipe.write(frame)
-                pipe.flush()
-                pipe.read(4096)
-                return True
-        except OSError:
-            return False
+        + "\n"
+    ).encode("utf-8")
+    if os.name == "nt":
+        return _send_windows_named_pipe(socket_path, payload)
     if not hasattr(socket, "AF_UNIX"):
         return False
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(0.3)
             client.connect(socket_path)
-            client.sendall(frame)
+            client.sendall(payload)
             client.recv(4096)
             return True
     except OSError:

@@ -21,6 +21,7 @@ from forersi.agent_runtimes.ephemeral import (
     terminate_ephemeral_tree,
     wait_for_leader_exit,
 )
+from forersi.agent_runtimes.isolation import loopback_no_proxy_overrides
 from forersi.utils.paths import write_private_text
 
 from .auth_gate import (
@@ -437,6 +438,7 @@ def build_agy_headless_command(
             env.pop(env_key, None)
         else:
             env[env_key] = env_value
+    env.update(loopback_no_proxy_overrides(env))
     if os.name == "nt" and (runner_dir := env.get(RUNNER_DIR_ENV, "").strip()):
         current_path = env.get("PATH", "")
         existing = {os.path.normcase(entry) for entry in current_path.split(os.pathsep) if entry}
@@ -764,7 +766,7 @@ async def apply_agy_headless_stream_line(
     if not isinstance(event, dict):
         return None
 
-    bind_stream_conversation_id(runtime, event.get("conversation_id"))
+    await bind_stream_conversation_id(runtime, event.get("conversation_id"))
     kind = event.get("event")
     if kind == "init":
         async with runtime.changed:
@@ -788,7 +790,7 @@ async def apply_agy_headless_stream_line(
                     runtime.changed.notify_all()
         step_conv_id = step.get("conversation_id")
         if step_conv_id and step_conv_id != event.get("conversation_id"):
-            bind_stream_conversation_id(runtime, step_conv_id)
+            await bind_stream_conversation_id(runtime, step_conv_id)
         step_type = str(step.get("step_type") or "")
         state = str(step.get("state") or "").upper()
         if step_type in {"tool", "subagent"} or "subagent_info" in step:
@@ -819,7 +821,7 @@ async def apply_agy_headless_stream_line(
         res = event.get("result")
         if not isinstance(res, dict):
             return None
-        bind_stream_conversation_id(runtime, res.get("conversation_id"))
+        await bind_stream_conversation_id(runtime, res.get("conversation_id"))
         if runtime.pending_delivery is not None or runtime.awaiting_turn_start:
             async with runtime.changed:
                 if runtime.pending_delivery is not None or runtime.awaiting_turn_start:
@@ -837,6 +839,19 @@ async def apply_agy_headless_stream_line(
     return None
 
 
-def bind_stream_conversation_id(runtime: AntigravityAgentRuntime, raw_id: object) -> None:
-    """Persist and own a newly reported `conversation_id` UUID from `stream-json` onto `runtime`."""
-    runtime.bind_conversation_id(raw_id)
+async def bind_stream_conversation_id(runtime: AntigravityAgentRuntime, raw_id: object) -> None:
+    """Persist and own a newly reported `conversation_id` UUID from `stream-json` off-loop."""
+    sync_plan = runtime.register_conversation_id(raw_id)
+    if sync_plan is None:
+        return
+    normalized_id, id_changed, in_flight = sync_plan
+    has_owned = await asyncio.to_thread(
+        runtime.finish_conversation_sync,
+        normalized_id,
+        write_id_file=id_changed,
+        in_flight=in_flight,
+    )
+    runtime.apply_conversation_sync_result(
+        id_changed=id_changed,
+        has_owned_transcript=has_owned,
+    )
