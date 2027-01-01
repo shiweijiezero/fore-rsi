@@ -5,17 +5,16 @@
 
 from __future__ import annotations
 
-import dataclasses
 import re
 from collections.abc import Mapping, Sequence
-from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from jinja2 import Undefined
-from pydantic import BaseModel
-
 from forersi.utils.prompt_renderer import (
+    format_human_kv,
+    format_human_list,
+    format_human_scalar,
+    normalize_prompt_value,
     register_prompt_filters,
     register_prompt_prefix_resolver,
 )
@@ -97,103 +96,6 @@ def register_workflow_prompt_extensions() -> None:
         scan_declared_name=_scan_declared_workflow_name,
         shared_fallback_dirs=((_WORKFLOW_RUNTIMES_ROOT / "prompts").resolve(),),
     )
-
-
-def normalize_prompt_value(value: object) -> Any:
-    """Unwrap Pydantic models, dataclasses, `Path`s, `Enum`s, and sets into plain Python containers."""
-    if isinstance(value, Undefined):
-        value._fail_with_undefined_error()
-    if isinstance(value, BaseModel):
-        return value.model_dump(mode="json")
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return dataclasses.asdict(value)
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, (set, frozenset)):
-        return sorted((normalize_prompt_value(item) for item in value), key=str)
-    if isinstance(value, Mapping):
-        return {
-            str(key): normalize_prompt_value(val) for key, val in value.items() if not callable(val)
-        }
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        return [normalize_prompt_value(item) for item in value]
-    return value
-
-
-def format_human_scalar(value: object, *, code: bool = False) -> str:
-    """Format one scalar value cleanly in everyday English without JSON `true`/`false`/`null` noise."""
-    val = normalize_prompt_value(value)
-    if val is None:
-        return "none"
-    if isinstance(val, bool):
-        return "yes" if val else "no"
-    if isinstance(val, float):
-        text = f"{val:,.4f}".rstrip("0").rstrip(".") if abs(val) < 1000 else f"{val:,.2f}"
-        return f"`{text}`" if code else text
-    if isinstance(val, int):
-        text = f"{val:,}"
-        return f"`{text}`" if code else text
-    text = str(val).strip()
-    if not text:
-        return "none"
-    return f"`{text}`" if code and not (text.startswith("`") and text.endswith("`")) else text
-
-
-def format_human_list(
-    value: object,
-    empty: str = "none",
-    *,
-    code: bool = False,
-    conjunction: str = "and",
-    prefix: str = "",
-) -> str:
-    """Render a sequence of items as natural prose (`a, b, and c`) rather than `["a", "b", "c"]`."""
-    val = normalize_prompt_value(value)
-    if val is None:
-        return empty
-    if isinstance(val, str):
-        cleaned = val.strip()
-        if not cleaned:
-            return empty
-        rendered = f"{prefix}{cleaned}"
-        return f"`{rendered}`" if code and not rendered.startswith("`") else rendered
-    if isinstance(val, Mapping):
-        return format_human_kv(val, empty=empty)
-    if not isinstance(val, Sequence):
-        return format_human_scalar(val, code=code)
-
-    parts: list[str] = []
-    for item in val:
-        if isinstance(item, Mapping):
-            item_txt = format_human_kv(item, empty="")
-        elif isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
-            item_txt = format_human_list(item, empty="", code=code, conjunction=conjunction)
-        else:
-            raw_txt = str(item).strip() if item is not None else ""
-            if not raw_txt:
-                continue
-            prefixed = (
-                f"{prefix}{raw_txt}" if prefix and not raw_txt.startswith(prefix) else raw_txt
-            )
-            item_txt = (
-                f"`{prefixed}`"
-                if code and not (prefixed.startswith("`") and prefixed.endswith("`"))
-                else prefixed
-            )
-        if item_txt:
-            parts.append(item_txt)
-
-    if not parts:
-        return empty
-    if len(parts) == 1:
-        return parts[0]
-    if not conjunction:
-        return ", ".join(parts)
-    if len(parts) == 2:
-        return f"{parts[0]} {conjunction} {parts[1]}"
-    return f"{', '.join(parts[:-1])}, {conjunction} {parts[-1]}"
 
 
 def format_single_wake_reason(raw_reason: str) -> str:
@@ -413,31 +315,3 @@ def format_human_metrics_summary(value: object) -> str:
             val_s = f"{m_val}{unit_s}" if m_val is not None else "null"
             items.append(f"`{cond} / {metric}` = {val_s} ({status}){ev_s}")
     return "; ".join(items)
-
-
-def format_human_kv(value: object, empty: str = "none") -> str:
-    """Format an arbitrary mapping into natural readable `key=value` prose without JSON braces."""
-    val = normalize_prompt_value(value)
-    if val is None or val == {} or val == []:
-        return empty
-    if isinstance(val, str):
-        return val.strip() or empty
-    if isinstance(val, Sequence):
-        return format_human_list(val, empty=empty)
-    if not isinstance(val, Mapping):
-        return format_human_scalar(val)
-
-    parts: list[str] = []
-    for raw_k, raw_v in val.items():
-        if raw_v in (None, "", [], {}):
-            continue
-        label = str(raw_k).replace("_", " ")
-        if isinstance(raw_v, Mapping):
-            v_txt = "(" + format_human_kv(raw_v, empty="") + ")"
-        elif isinstance(raw_v, Sequence) and not isinstance(raw_v, (str, bytes)):
-            v_txt = format_human_list(raw_v, empty="none", conjunction="")
-        else:
-            v_txt = format_human_scalar(raw_v)
-        if v_txt and v_txt != "()":
-            parts.append(f"{label}: {v_txt}")
-    return ", ".join(parts) if parts else empty

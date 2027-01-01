@@ -2054,22 +2054,35 @@ class BaseAgent:
                             helper_error,
                         )
             finally:
+                if ephemeral_workflow_steers and self.agent_runtime.steers:
+                    remaining_steers = [
+                        entry
+                        for entry in self.agent_runtime.steers
+                        if not (
+                            str(entry.get("sender") or "") == "workflow"
+                            and str(entry.get("message") or "") in ephemeral_workflow_steers
+                        )
+                    ]
+                    if len(remaining_steers) != len(self.agent_runtime.steers):
+                        self.agent_runtime.steers.clear()
+                        self.agent_runtime.steers.extend(remaining_steers)
+                if timed_out and self.agent_runtime.steers:
+                    rescued_steers: list[InboxMessage] = [
+                        {
+                            "sender": str(entry["sender"]),
+                            "message": str(entry["message"]),
+                        }
+                        for entry in self.agent_runtime.steers
+                    ]
+                    self.agent_runtime.steers.clear()
+                    self.inbox = coalesce_inbox_messages(
+                        [*rescued_steers, *self.inbox],
+                        max_messages=self.MAX_INBOX_MESSAGES,
+                    )
                 try:
                     if timed_out:
                         await self._abort_timed_out_turn(timeout_seconds=effective_timeout or 0.0)
                 finally:
-                    if ephemeral_workflow_steers and self.agent_runtime.steers:
-                        remaining_steers = [
-                            entry
-                            for entry in self.agent_runtime.steers
-                            if not (
-                                str(entry.get("sender") or "") == "workflow"
-                                and str(entry.get("message") or "") in ephemeral_workflow_steers
-                            )
-                        ]
-                        if len(remaining_steers) != len(self.agent_runtime.steers):
-                            self.agent_runtime.steers.clear()
-                            self.agent_runtime.steers.extend(remaining_steers)
                     self.collect_undelivered_messages(turn_settled=settled_cleanly)
         if self.state == AgentState.RUNNING:
             await self.set_state(self.idle_state)

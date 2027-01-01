@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Pure generic Jinja2 template rendering, in-memory snapshot caching, and extension hooks."""
+"""Pure generic Jinja2 template rendering, in-memory snapshot caching, generic filters, and extension hooks."""
 
 from __future__ import annotations
 
 import dataclasses
+import importlib.metadata
 import os
 import threading
 from collections import OrderedDict
@@ -32,8 +33,12 @@ from forersi.utils.paths import safe_expanduser
 
 __all__ = [
     "build_prompt_environment",
+    "format_human_kv",
+    "format_human_list",
+    "format_human_scalar",
     "invalidate_prompt_template_snapshots",
     "merge_prompts",
+    "normalize_prompt_value",
     "prompt_json_default",
     "register_prompt_filters",
     "register_prompt_prefix_resolver",
@@ -47,12 +52,161 @@ _FORERSI_PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 _SNAPSHOT_SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
     {"__pycache__", ".git", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
 )
+_PROMPT_EXTENSIONS_ENTRY_POINT_GROUP = "forersi.prompt_extensions"
 
 _EXTENSION_LOCK = threading.RLock()
+_ENTRY_POINTS_LOADED = False
 _REGISTERED_FILTERS: dict[str, Callable[..., Any]] = {}
 _DISCOVER_PREFIXES_FN: Callable[[], Mapping[str, Path]] | None = None
 _SCAN_DECLARED_NAME_FN: Callable[[Path], str | None] | None = None
 _SHARED_FALLBACK_DIRS: tuple[Path, ...] = ()
+
+
+def normalize_prompt_value(value: object) -> Any:
+    """Unwrap Pydantic models, dataclasses, `Path`s, `Enum`s, and sets into plain Python containers."""
+    if isinstance(value, Undefined):
+        value._fail_with_undefined_error()
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, (set, frozenset)):
+        return sorted((normalize_prompt_value(item) for item in value), key=str)
+    if isinstance(value, Mapping):
+        return {
+            str(key): normalize_prompt_value(val) for key, val in value.items() if not callable(val)
+        }
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return [normalize_prompt_value(item) for item in value]
+    return value
+
+
+def format_human_scalar(value: object, *, code: bool = False) -> str:
+    """Format one scalar value cleanly in everyday English without JSON `true`/`false`/`null` noise."""
+    val = normalize_prompt_value(value)
+    if val is None:
+        return "none"
+    if isinstance(val, bool):
+        return "yes" if val else "no"
+    if isinstance(val, float):
+        text = f"{val:,.4f}".rstrip("0").rstrip(".") if abs(val) < 1000 else f"{val:,.2f}"
+        return f"`{text}`" if code else text
+    if isinstance(val, int):
+        text = f"{val:,}"
+        return f"`{text}`" if code else text
+    text = str(val).strip()
+    if not text:
+        return "none"
+    return f"`{text}`" if code and not (text.startswith("`") and text.endswith("`")) else text
+
+
+def format_human_list(
+    value: object,
+    empty: str = "none",
+    *,
+    code: bool = False,
+    conjunction: str = "and",
+    prefix: str = "",
+) -> str:
+    """Render a sequence of items as natural prose (`a, b, and c`) rather than `["a", "b", "c"]`."""
+    val = normalize_prompt_value(value)
+    if val is None:
+        return empty
+    if isinstance(val, str):
+        cleaned = val.strip()
+        if not cleaned:
+            return empty
+        rendered = f"{prefix}{cleaned}"
+        return f"`{rendered}`" if code and not rendered.startswith("`") else rendered
+    if isinstance(val, Mapping):
+        return format_human_kv(val, empty=empty)
+    if not isinstance(val, Sequence):
+        return format_human_scalar(val, code=code)
+
+    parts: list[str] = []
+    for item in val:
+        if isinstance(item, Mapping):
+            item_txt = format_human_kv(item, empty="")
+        elif isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
+            item_txt = format_human_list(item, empty="", code=code, conjunction=conjunction)
+        else:
+            raw_txt = str(item).strip() if item is not None else ""
+            if not raw_txt:
+                continue
+            prefixed = (
+                f"{prefix}{raw_txt}" if prefix and not raw_txt.startswith(prefix) else raw_txt
+            )
+            item_txt = (
+                f"`{prefixed}`"
+                if code and not (prefixed.startswith("`") and prefixed.endswith("`"))
+                else prefixed
+            )
+        if item_txt:
+            parts.append(item_txt)
+
+    if not parts:
+        return empty
+    if len(parts) == 1:
+        return parts[0]
+    if not conjunction:
+        return ", ".join(parts)
+    if len(parts) == 2:
+        return f"{parts[0]} {conjunction} {parts[1]}"
+    return f"{', '.join(parts[:-1])}, {conjunction} {parts[-1]}"
+
+
+def format_human_kv(value: object, empty: str = "none") -> str:
+    """Format an arbitrary mapping into natural readable `key=value` prose without JSON braces."""
+    val = normalize_prompt_value(value)
+    if val is None or val == {} or val == []:
+        return empty
+    if isinstance(val, str):
+        return val.strip() or empty
+    if isinstance(val, Sequence):
+        return format_human_list(val, empty=empty)
+    if not isinstance(val, Mapping):
+        return format_human_scalar(val)
+
+    parts: list[str] = []
+    for raw_k, raw_v in val.items():
+        if raw_v in (None, "", [], {}):
+            continue
+        label = str(raw_k).replace("_", " ")
+        if isinstance(raw_v, Mapping):
+            v_txt = "(" + format_human_kv(raw_v, empty="") + ")"
+        elif isinstance(raw_v, Sequence) and not isinstance(raw_v, (str, bytes)):
+            v_txt = format_human_list(raw_v, empty="none", conjunction="")
+        else:
+            v_txt = format_human_scalar(raw_v)
+        if v_txt and v_txt != "()":
+            parts.append(f"{label}: {v_txt}")
+    return ", ".join(parts) if parts else empty
+
+
+_DEFAULT_GENERIC_FILTERS: Mapping[str, Callable[..., Any]] = {
+    "human_list": format_human_list,
+    "human_kv": format_human_kv,
+}
+
+
+def _ensure_prompt_extensions_loaded() -> None:
+    """Lazily invoke registered `forersi.prompt_extensions` entry points once without upward imports."""
+    global _ENTRY_POINTS_LOADED
+    with _EXTENSION_LOCK:
+        if _ENTRY_POINTS_LOADED:
+            return
+        _ENTRY_POINTS_LOADED = True
+    for ep in importlib.metadata.entry_points(group=_PROMPT_EXTENSIONS_ENTRY_POINT_GROUP):
+        try:
+            hook = ep.load()
+            if callable(hook):
+                hook()
+        except Exception as error:
+            logger.debug("Skipping prompt extension entry point {}: {}", ep.name, error)
 
 
 def register_prompt_filters(filters: Mapping[str, Callable[..., Any]]) -> None:
@@ -69,15 +223,20 @@ def register_prompt_prefix_resolver(
 ) -> None:
     """Register domain-layer template prefix discovery and shared fallback prompt roots."""
     global _DISCOVER_PREFIXES_FN, _SCAN_DECLARED_NAME_FN, _SHARED_FALLBACK_DIRS
+    should_invalidate = False
     with _EXTENSION_LOCK:
         if discover_prefixes is not None:
             _DISCOVER_PREFIXES_FN = discover_prefixes
         if scan_declared_name is not None:
+            if scan_declared_name is not _SCAN_DECLARED_NAME_FN:
+                should_invalidate = True
             _SCAN_DECLARED_NAME_FN = scan_declared_name
         if shared_fallback_dirs:
             _SHARED_FALLBACK_DIRS = tuple(
                 safe_expanduser(path).resolve() for path in shared_fallback_dirs
             )
+    if should_invalidate:
+        _TEMPLATE_SNAPSHOT_STORE.invalidate()
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +266,7 @@ class _TemplateSnapshotStore:
 
     def snapshot_directory(self, directory: Path) -> _DirectoryTemplateSnapshot:
         """Return the cached snapshot for `directory`, capturing it from disk on first access."""
+        _ensure_prompt_extensions_loaded()
         resolved = safe_expanduser(directory).resolve()
         with self._lock:
             cached = self._snapshots.get(resolved)
@@ -357,6 +517,7 @@ def _build_environment_with_loaders(
     extra_filters: Mapping[str, Callable[..., Any]] | None = None,
 ) -> Environment:
     """Attach registered domain prefixes, shared fallbacks, JSON policy, and registered filters."""
+    _ensure_prompt_extensions_loaded()
     with _EXTENSION_LOCK:
         discover_fn = _DISCOVER_PREFIXES_FN
         shared_dirs = _SHARED_FALLBACK_DIRS
@@ -389,6 +550,7 @@ def _build_environment_with_loaders(
         "default": prompt_json_default,
         "ensure_ascii": False,
     }
+    environment.filters.update(_DEFAULT_GENERIC_FILTERS)
     environment.filters.update(registered_filters)
     if extra_filters:
         environment.filters.update(extra_filters)
@@ -401,6 +563,7 @@ def build_prompt_environment(
     extra_filters: Mapping[str, Callable[..., Any]] | None = None,
 ) -> Environment:
     """Build a `StrictUndefined` Jinja2 `Environment` backed solely by in-memory template snapshots."""
+    _ensure_prompt_extensions_loaded()
     paths = [
         safe_expanduser(directory).resolve()
         for directory in search_dirs

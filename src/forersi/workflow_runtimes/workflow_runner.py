@@ -333,42 +333,53 @@ class WorkflowRunner:
         with suppress(OSError):
             stop_request.unlink(missing_ok=True)
 
-        # Stage: materialize isolated `session-cwds/<uuid>` only on actual launch (never in `__init__`)
-        # and drop stale resume/stop requests before publishing this host's identity.
-        await asyncio.to_thread(self.workflow.ensure_agent_working_directory)
         orphan_cleanup_task: asyncio.Task[int] | None = None
-        if not self.workflow.standby:
-            orphan_cleanup_task = asyncio.create_task(
-                asyncio.to_thread(
-                    self.workflow.cleanup_orphaned_session_cwds,
-                    self.workflow.session_uuid,
-                )
-            )
-        self.resume_request_path(self.session_dir).unlink(missing_ok=True)
-        self.stop_request_path(self.session_dir).unlink(missing_ok=True)
-        self.workflow.coordinator_rotate_request_path(self.session_dir).unlink(missing_ok=True)
-        if self.workflow.standby and self.prior_state is not None:
-            self.write_session_record(
-                self.prior_state,
-                process,
-                standby=True,
-                defer_portable_snapshot=True,
-            )
-        else:
-            self.write_session_record(
-                WorkflowState.RUNNING,
-                process,
-                defer_portable_snapshot=True,
-            )
-        await asyncio.to_thread(
-            snapshot_portable_session_assets,
-            self.session_dir,
-            task_path=self.workflow.config.task,
-            workflow_spec=self.workflow_spec,
-        )
         try:
-            if self.owns_mcp_host:
-                async with self.workflow.tool_mcp_host.serve():
+            # Stage: materialize isolated `session-cwds/<uuid>` only on actual launch (never in `__init__`)
+            # and drop stale resume/stop requests before publishing this host's identity.
+            await asyncio.to_thread(self.workflow.ensure_agent_working_directory)
+            if not self.workflow.standby:
+                orphan_cleanup_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        self.workflow.cleanup_orphaned_session_cwds,
+                        self.workflow.session_uuid,
+                    )
+                )
+            self.resume_request_path(self.session_dir).unlink(missing_ok=True)
+            self.stop_request_path(self.session_dir).unlink(missing_ok=True)
+            self.workflow.coordinator_rotate_request_path(self.session_dir).unlink(missing_ok=True)
+            if self.workflow.standby and self.prior_state is not None:
+                self.write_session_record(
+                    self.prior_state,
+                    process,
+                    standby=True,
+                    defer_portable_snapshot=True,
+                )
+            else:
+                self.write_session_record(
+                    WorkflowState.RUNNING,
+                    process,
+                    defer_portable_snapshot=True,
+                )
+            await asyncio.to_thread(
+                snapshot_portable_session_assets,
+                self.session_dir,
+                task_path=self.workflow.config.task,
+                workflow_spec=self.workflow_spec,
+            )
+            try:
+                if self.owns_mcp_host:
+                    async with self.workflow.tool_mcp_host.serve():
+                        if on_started is not None:
+                            on_started()
+                        outcome = await self.run_supervised_workflow(
+                            workspace_id,
+                            process,
+                            stop_request,
+                            lease_token=lease_token,
+                            process_created_at=process_created_at,
+                        )
+                else:
                     if on_started is not None:
                         on_started()
                     outcome = await self.run_supervised_workflow(
@@ -378,57 +389,58 @@ class WorkflowRunner:
                         lease_token=lease_token,
                         process_created_at=process_created_at,
                     )
+            except BaseException as error:
+                final_state, swallow = self.workflow._run_settlement.resolve_exception_state(
+                    self.workflow,
+                    error,
+                    stop_marker_exists=stop_request.is_file(),
+                )
+                # Invariant: never recreate `runtime/workflow.json` if the session directory was deleted
+                # or superseded by another host while this process was shutting down.
+                if not self.workflow.storage_abandoned and self.record_path.is_file():
+                    record_proc = None if self.workflow.standby else process
+                    self.write_session_record(
+                        final_state,
+                        record_proc,
+                        defer_portable_snapshot=True,
+                    )
+                    with suppress(OSError, ValueError):
+                        await asyncio.to_thread(
+                            snapshot_portable_session_assets,
+                            self.session_dir,
+                            task_path=self.workflow.config.task,
+                            workflow_spec=self.workflow_spec,
+                        )
+                if not swallow:
+                    raise
+                return final_state
             else:
-                if on_started is not None:
-                    on_started()
-                outcome = await self.run_supervised_workflow(workspace_id, process, stop_request)
-        except BaseException as error:
-            final_state, swallow = self.workflow._run_settlement.resolve_exception_state(
-                self.workflow,
-                error,
-                stop_marker_exists=stop_request.is_file(),
-            )
-            # Invariant: never recreate `runtime/workflow.json` if the session directory was deleted
-            # or superseded by another host while this process was shutting down.
-            if not self.workflow.storage_abandoned and self.record_path.is_file():
-                record_proc = None if self.workflow.standby else process
-                self.write_session_record(
-                    final_state,
-                    record_proc,
-                    defer_portable_snapshot=True,
+                final_state = self.workflow._run_settlement.apply_before_persistence(
+                    self.workflow,
+                    fallback_outcome=outcome,
+                    stop_marker_exists=stop_request.is_file(),
                 )
-                with suppress(OSError, ValueError):
-                    await asyncio.to_thread(
-                        snapshot_portable_session_assets,
-                        self.session_dir,
-                        task_path=self.workflow.config.task,
-                        workflow_spec=self.workflow_spec,
+                if not self.workflow.storage_abandoned and self.record_path.is_file():
+                    record_proc = None if self.workflow.standby else process
+                    self.write_session_record(
+                        final_state,
+                        record_proc,
+                        defer_portable_snapshot=True,
                     )
-            if not swallow:
-                raise
-            return final_state
-        else:
-            final_state = self.workflow._run_settlement.apply_before_persistence(
-                self.workflow,
-                fallback_outcome=outcome,
-                stop_marker_exists=stop_request.is_file(),
-            )
-            if not self.workflow.storage_abandoned and self.record_path.is_file():
-                record_proc = None if self.workflow.standby else process
-                self.write_session_record(
-                    final_state,
-                    record_proc,
-                    defer_portable_snapshot=True,
-                )
-                with suppress(OSError, ValueError):
-                    await asyncio.to_thread(
-                        snapshot_portable_session_assets,
-                        self.session_dir,
-                        task_path=self.workflow.config.task,
-                        workflow_spec=self.workflow_spec,
-                    )
-            return final_state
+                    with suppress(OSError, ValueError):
+                        await asyncio.to_thread(
+                            snapshot_portable_session_assets,
+                            self.session_dir,
+                            task_path=self.workflow.config.task,
+                            workflow_spec=self.workflow_spec,
+                        )
+                return final_state
         finally:
+            clear_host_heartbeat(
+                self.session_dir,
+                pid=process.pid,
+                lease_token=lease_token,
+            )
             if orphan_cleanup_task is not None and not orphan_cleanup_task.done():
                 orphan_cleanup_task.cancel()
             if orphan_cleanup_task is not None:

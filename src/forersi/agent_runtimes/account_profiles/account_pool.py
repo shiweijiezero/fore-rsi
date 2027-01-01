@@ -1558,9 +1558,10 @@ def failover_member_oauth_profile(
 
     # Phase 1 (unlocked): pre-read live occupancy and concurrency cap.
     occ_path = active_occupancy_path(normalized, home=home)
+    occ_file_exists = occ_path.is_file()
     live_occ: Mapping[str, Mapping[str, object]] | None = (
         read_live_occupancy_entries(normalized, home=home, now=base_now)
-        if occ_path.is_file()
+        if occ_file_exists
         else None
     )
     cap = effective_account_concurrency_cap(lease_dir)
@@ -1575,6 +1576,21 @@ def failover_member_oauth_profile(
             pool = describe_session_oauth_pool(normalized, lease_dir, home=home, now=base_now)
             by_id = {profile.profile_id: profile for profile in pool.enabled_profiles}
             old_profile = by_id.get(exhausted_profile_id)
+            leases = _parse_leases(payload.get("seat_leases"))
+            healthy_ids = {
+                p.profile_id
+                for p in pool.enabled_profiles
+                if p.profile_id != exhausted_profile_id
+                and is_profile_quota_healthy(normalized, p, model=model, home=home, now=base_now)
+            }
+            effective_occ = _overlay_session_leases_on_occupancy(
+                live_occ,
+                leases,
+                session_dir=lease_dir,
+                healthy_ids=healthy_ids,
+                now=base_now,
+                occ_file_exists=occ_file_exists,
+            )
             chosen, assessment, _ = _desired_seat_profile(
                 normalized,
                 pool,
@@ -1586,10 +1602,9 @@ def failover_member_oauth_profile(
                 now=base_now,
                 exclude_ids={exhausted_profile_id},
                 allow_switch=True,
-                entries_override=live_occ,
+                entries_override=effective_occ,
                 concurrency_cap=cap,
             )
-            leases = _parse_leases(payload.get("seat_leases"))
             if chosen is None:
                 if not _any_profile_only_burst_cooling(
                     normalized, pool.enabled_profiles, model=model, home=home, now=base_now

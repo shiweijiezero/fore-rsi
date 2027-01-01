@@ -350,7 +350,7 @@ def check_boundary_rotation_due(agent: BaseAgent) -> str | None:
     """Return the trigger reason when a non-Explorer stateful role reaches the 4-compaction 55% watermark (force 5)."""
     rt = agent.agent_runtime
     if (
-        agent.role_name == "Checker"
+        agent.role_name in ("Checker", "Explorer")
         or rt.operator_chat_owned
         or rt.is_entry_pane
         or rt.closed

@@ -358,7 +358,26 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         workflow.checkpoint.last_review_elapsed_seconds = round(workflow.task.elapsed_seconds, 3)
         workflow.checkpoint.last_reviewed_issues_bytes = _inner_issues_bytes(inner_dir)
         if decision.first_lap_hypothesis is not None:
-            workflow.checkpoint.first_lap_hypothesis = decision.first_lap_hypothesis
+            new_hyp = decision.first_lap_hypothesis
+            if new_hyp.switched_at_elapsed <= 0.0:
+                prev_hyp = workflow.checkpoint.first_lap_hypothesis
+                preserved_elapsed: float | None = None
+                if (
+                    prev_hyp is not None
+                    and prev_hyp.switched_at_elapsed > 0.0
+                    and Path(prev_hyp.switched_workflow_dir).expanduser().resolve()
+                    == Path(new_hyp.switched_workflow_dir).expanduser().resolve()
+                ):
+                    preserved_elapsed = prev_hyp.switched_at_elapsed
+                else:
+                    preserved_elapsed = await asyncio.to_thread(
+                        _read_inner_elapsed_seconds, inner_dir
+                    )
+                if preserved_elapsed is not None and preserved_elapsed > 0.0:
+                    new_hyp = new_hyp.model_copy(
+                        update={"switched_at_elapsed": round(float(preserved_elapsed), 3)}
+                    )
+            workflow.checkpoint.first_lap_hypothesis = new_hyp
         if decision.observing_candidate_id is not None:
             workflow.checkpoint.observing_candidate_id = decision.observing_candidate_id
         active_hyp = workflow.checkpoint.first_lap_hypothesis

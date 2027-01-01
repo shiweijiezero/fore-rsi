@@ -67,6 +67,9 @@ forersi = "forersi.__main__:cli"
 fore-rsi = "forersi.__main__:cli"
 frsi = "forersi.__main__:cli"
 
+[project.entry-points."forersi.prompt_extensions"]
+workflow-runtimes = "forersi.workflow_runtimes.handoffs.prompt_filters:register_workflow_prompt_extensions"
+
 [project.entry-points."forersi.workflows"]
 task-default = "forersi.workflows.task.default.workflow:TaskDefaultWorkflow"
 task-inference = "forersi.workflows.task.inference.workflow:TaskInferenceWorkflow"
