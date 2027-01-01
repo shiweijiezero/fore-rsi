@@ -736,7 +736,12 @@ class PauseDetailModal(ModalScreen[str | None]):
             hdr.append(f"  ({ctx.display_name})", style=_i18n.COLOR_SKY)
 
         def _btn(lbl: str, bid: str, prim: bool = False) -> Button:
-            w = Button(Text(f"[{lbl.strip()}]"), id=bid, classes="" if prim else "pause-detail-btn")
+            w = Button(
+                Text(f"[{lbl.strip()}]"),
+                id=bid,
+                classes="" if prim else "pause-detail-btn",
+                compact=True,
+            )
             w.can_focus = False
             return w
 

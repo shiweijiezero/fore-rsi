@@ -75,13 +75,14 @@ from forersi.utils.paths import (
 )
 from forersi.utils.process import read_stream_line
 from forersi.utils.terminal import (
-    PANE_FOCUS_EVENTS,
-    PANE_FOCUS_SUBSCRIPTIONS,
-    can_subscribe_terminal_events,
     ensure_terminal_pane,
     query_outer_pane_views,
     remove_terminal_pane,
-    subscribe_terminal_events,
+)
+from forersi.utils.terminal_focus import (
+    TerminalFocusEvent,
+    TerminalFocusSubscription,
+    get_terminal_focus_hub,
 )
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool.task_state import (
@@ -264,7 +265,7 @@ class RemoteSessionMirror:
         self._rejected_command_fingerprints: set[tuple[tuple[str, object], ...]] = set()
         self._pending_reconnect_commands: list[tuple[dict[str, object], Callable[[], None]]] = []
         self.pane_sync_task: asyncio.Task[None] | None = None
-        self.pane_focus_task: asyncio.Task[None] | None = None
+        self._pane_focus_subscription: TerminalFocusSubscription | None = None
         self.pane_sync_pending = False
         self._closing = False
         self._ssh_error_marker = (
@@ -1009,33 +1010,14 @@ class RemoteSessionMirror:
         self.pane_sync_pending = True
         if self.pane_sync_task is None or self.pane_sync_task.done():
             self.pane_sync_task = asyncio.create_task(self._drain_member_pane_sync())
-        if self.pane_focus_task is None or self.pane_focus_task.done():
-            self.pane_focus_task = asyncio.create_task(self._watch_member_pane_focus())
+        if self._pane_focus_subscription is None or self._pane_focus_subscription.closed:
+            self._pane_focus_subscription = get_terminal_focus_hub(
+                self.local_session_name
+            ).subscribe(self._on_member_pane_focus, coalesce=True)
 
-    async def _watch_member_pane_focus(self) -> None:
-        prior_viewed: frozenset[str] | None = None
-        while self.mounted_workspace_id is not None and self.process is not None:
-            try:
-                if can_subscribe_terminal_events(self.local_session_name):
-                    async for env in subscribe_terminal_events(
-                        self.local_session_name, PANE_FOCUS_SUBSCRIPTIONS
-                    ):
-                        if self.mounted_workspace_id is None or self.process is None:
-                            return
-                        if env.get("event") in PANE_FOCUS_EVENTS:
-                            self.schedule_member_pane_sync()
-                else:
-                    await asyncio.sleep(0.6)
-                    viewed_now, _ = await query_outer_pane_views(self.local_session_name)
-                    if viewed_now != prior_viewed:
-                        prior_viewed = viewed_now
-                        self.schedule_member_pane_sync()
-            except asyncio.CancelledError:
-                raise
-            except (OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
-                pass
-            if self.mounted_workspace_id is not None and self.process is not None:
-                await asyncio.sleep(0.5)
+    def _on_member_pane_focus(self, _event: TerminalFocusEvent) -> None:
+        if self.mounted_workspace_id is not None and self.process is not None:
+            self.schedule_member_pane_sync()
 
     async def _drain_member_pane_sync(self) -> None:
         while self.pane_sync_pending:
@@ -1459,16 +1441,17 @@ class RemoteSessionMirror:
                 await drain.close()
 
     async def cancel_member_pane_sync(self) -> None:
-        """Cancel any in-flight background member pane hydration or focus listener tasks cleanly."""
+        """Cancel any in-flight background member pane hydration or focus subscription cleanly."""
         self.pane_sync_pending = False
         active_task, self.pane_sync_task = self.pane_sync_task, None
-        focus_task, self.pane_focus_task = self.pane_focus_task, None
-        for task in (focus_task, active_task):
-            if task is not None:
-                if not task.done():
-                    task.cancel()
-                with suppress(asyncio.CancelledError, Exception):
-                    await task
+        focus_sub, self._pane_focus_subscription = self._pane_focus_subscription, None
+        if focus_sub is not None:
+            await focus_sub.aclose()
+        if active_task is not None:
+            if not active_task.done():
+                active_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await active_task
 
     async def close(self) -> None:
         """Close the persistent SSH stdio connection without stopping the remote workflow."""

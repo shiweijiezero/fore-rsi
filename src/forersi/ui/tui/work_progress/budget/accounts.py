@@ -163,21 +163,23 @@ class HarnessAccountStatus:
 class SavedProfileButton(Button):
     def __init__(self, profile: SavedAccountProfile, *, is_zh: bool = False) -> None:
         super().__init__(
-            bracket_button_label(_bi(is_zh, "⇄ 切换", "⇄ Switch")), classes="quick-btn"
+            bracket_button_label(_bi(is_zh, "⇄ 切换", "⇄ Switch")),
+            classes="quick-btn",
+            compact=True,
         )
         self.profile = profile
 
 
 class SavedProfileDeleteButton(Button):
     def __init__(self, profile: SavedAccountProfile) -> None:
-        super().__init__(Text("[×]"), classes="step-btn")
+        super().__init__(Text("[×]"), classes="step-btn", compact=True)
         self.profile = profile
 
 
 class SavedProfilePoolToggleButton(Button):
     def __init__(self, profile: SavedAccountProfile, *, in_pool: bool, is_zh: bool = False) -> None:
         raw = _bi(is_zh, "✓ 并发池" if in_pool else "+ 入池", "✓ In pool" if in_pool else "+ Pool")
-        super().__init__(bracket_button_label(raw), classes="quick-btn")
+        super().__init__(bracket_button_label(raw), classes="quick-btn", compact=True)
         self.profile, self.in_pool = profile, in_pool
 
 
@@ -197,7 +199,7 @@ class DesktopAgyActionButton(Button):
                 if activate
                 else _bi(is_zh, "+ 收录并入并发池", "+ Add to pool")
             )
-        super().__init__(bracket_button_label(raw), classes="quick-btn")
+        super().__init__(bracket_button_label(raw), classes="quick-btn", compact=True)
         self.activate, self.already_saved, self.add_to_pool = activate, already_saved, add_to_pool
 
 
@@ -211,7 +213,9 @@ class SeatAssignmentCycleButton(Button):
         per_node_scope: bool = False,
     ) -> None:
         super().__init__(
-            bracket_button_label(_bi(is_zh, "⇄ 换号", "⇄ Account")), classes="quick-btn"
+            bracket_button_label(_bi(is_zh, "⇄ 换号", "⇄ Account")),
+            classes="quick-btn",
+            compact=True,
         )
         self.seat, self.per_node_scope = seat, per_node_scope
         self.next_profile_id = _next_profile_id(seat, profiles)
@@ -221,7 +225,9 @@ class SeatAssignmentAutoButton(Button):
     def __init__(
         self, seat: SeatAccountBinding, *, is_zh: bool, per_node_scope: bool = False
     ) -> None:
-        super().__init__(bracket_button_label(_bi(is_zh, "自动", "Auto")), classes="quick-btn")
+        super().__init__(
+            bracket_button_label(_bi(is_zh, "自动", "Auto")), classes="quick-btn", compact=True
+        )
         self.seat, self.per_node_scope = seat, per_node_scope
 
 
@@ -230,6 +236,7 @@ class SeatAssignmentResetAllButton(Button):
         super().__init__(
             bracket_button_label(_bi(is_zh, "全部恢复自动分流", "Reset all to Auto")),
             classes="quick-btn",
+            compact=True,
         )
         self.harness, self.disabled = harness, not has_pins
 

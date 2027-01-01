@@ -14,7 +14,7 @@ PauseDetailModal {
         max-height: 26;
         background: $background;
         color: $text;
-        border: round #64748b;
+        border: round $text-muted;
         padding: 1 2;
     }
 
@@ -73,45 +73,48 @@ PauseDetailModal {
         min-width: 0;
         margin-left: 1;
         padding: 0;
-        border: none !important;
+        border: none;
         tint: transparent;
-        text-style: bold !important;
+        text-style: bold;
     }
 
     #pause-detail-recover {
-        background: #2563eb !important;
-        color: #ffffff !important;
+        background: $primary;
+        color: #ffffff;
     }
 
     #pause-detail-recover:hover,
-    #pause-detail-recover:focus {
-        background: #1d4ed8 !important;
-        color: #ffffff !important;
+    #pause-detail-recover:focus,
+    #pause-detail-recover.-active {
+        background: $primary-darken-1;
+        color: #ffffff;
     }
 
     .pause-detail-btn {
-        background: $background !important;
-        color: #2f6fed !important;
+        background: $background;
+        color: $primary;
     }
 
     #pause-detail-member,
     #pause-detail-inner {
-        color: #0891b2 !important;
+        color: $secondary;
     }
 
     #pause-detail-close {
-        color: $text-muted !important;
+        color: $text-muted;
     }
 
     .pause-detail-btn:hover,
-    .pause-detail-btn:focus {
-        background: $background !important;
-        color: #60a5fa !important;
+    .pause-detail-btn:focus,
+    .pause-detail-btn.-active {
+        background: $background;
+        color: $primary-lighten-1;
     }
 
     #pause-detail-close:hover,
-    #pause-detail-close:focus {
-        background: $background !important;
-        color: $text !important;
+    #pause-detail-close:focus,
+    #pause-detail-close.-active {
+        background: $background;
+        color: $text;
     }
 }

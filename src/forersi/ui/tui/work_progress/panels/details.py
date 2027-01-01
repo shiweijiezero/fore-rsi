@@ -16,14 +16,14 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from rich.console import Group, RenderableType
 from rich.markdown import Markdown
-from rich.segment import Segment
 from rich.style import Style
 from rich.syntax import Syntax
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import ContentSwitcher, Tab, Tabs
+from textual.containers import Vertical, VerticalScroll
+from textual.reactive import reactive
+from textual.widgets import TabbedContent, TabPane, Tabs
 
 from forersi.ui.tui.work_progress.graphs.dag_layout import ProvisionalNode
 from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
@@ -69,15 +69,12 @@ from forersi.ui.tui.work_progress.panels.node_tabs import (
 )
 from forersi.ui.tui.work_progress.panels.overview_tab import (
     OVERVIEW_NOTE_CELLS,
-    active_prenode_activities,
     render_overview_view,
 )
-from forersi.ui.tui.work_progress.session.node_timing import provisional_timing_signature
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.knowledge.shared_docs import MESSAGE_HEADER_RE
 from forersi.workflow_runtimes.knowledge.store import HTML_COMMENT_RE
-from forersi.workflow_runtimes.types import BASELINE_ID
 
 if TYPE_CHECKING:
     from forersi.ui.tui.work_progress.app import WorkProgressApp
@@ -236,11 +233,12 @@ def _file_kind_and_lexer(suffix: str) -> tuple[str, str]:
 
 
 class ProgressDetails(Vertical):
-    """Render session-wide tabs and node detail panes with off-thread file caching."""
+    """Declarative `TabbedContent` detail panel with off-thread file and workspace I/O caches."""
+
+    active_tab: reactive[DetailTabId] = reactive("overview-tab", init=False)
 
     def __init__(self) -> None:
         super().__init__(id="details")
-        self.tab: DetailTabId = "overview-tab"
         self.node_tab: NodeTabId = "proposal-tab"
         self.pinned_session_tab = True
         self.section_states: dict[str, bool] = {}
@@ -255,33 +253,32 @@ class ProgressDetails(Vertical):
         self.workspace_progress_cache: OrderedDict[
             Path, tuple[float, LiveWorkspaceProgress | None]
         ] = OrderedDict()
-        self.markdown_cache: OrderedDict[str, Markdown] = OrderedDict()
-        self.disclosed_lines_cache: dict[tuple[object, ...], list[list[Segment]]] = {}
-        self.pane_signatures: dict[str, object] = {}
-        self.pane_render_history: dict[str, list[tuple[object, int, RenderableType]]] = {}
-        self.overview_static_cache: (
-            tuple[object, list[RenderableType], list[RenderableType]] | None
-        ) = None
-        self.overview_benchmark_cache: tuple[object, object] | None = None
-        self._next_render_token, self.last_resize_width, self.read_error = 1, -1, ""
+        self.last_resize_width, self.read_error = -1, ""
+
+    @property
+    def tab(self) -> DetailTabId:
+        return self.active_tab
+
+    @tab.setter
+    def tab(self, value: DetailTabId) -> None:
+        self.active_tab = value
 
     @property
     def app(self) -> WorkProgressApp:
         return cast("WorkProgressApp", super().app)
 
     def compose(self) -> ComposeResult:
-        with Horizontal(id="detail-bar"):
-            tabs = Tabs(
-                *(Tab(self.app.tr(lbl), id=tid) for tid, _, _, lbl in _TAB_META), id="detail-tabs"
-            )
-            tabs.can_focus = False
-            yield tabs
-        with ContentSwitcher(initial="overview-pane", id="detail-switcher"):
-            for _, pane_id, body_id, _ in _TAB_META:
-                pane = DetailScroll(id=pane_id, classes="detail-pane")
-                pane.can_focus = False
-                with pane:
-                    yield SelectableBody(id=body_id)
+        with TabbedContent(initial="overview-tab", id="detail-tabs-content"):
+            for tid, pane_id, body_id, lbl in _TAB_META:
+                with TabPane(self.app.tr(lbl), id=tid):
+                    pane = DetailScroll(id=pane_id, classes="detail-pane")
+                    pane.can_focus = False
+                    with pane:
+                        yield SelectableBody(id=body_id)
+
+    def on_mount(self) -> None:
+        tc = self.query_one("#detail-tabs-content", TabbedContent)
+        tc.query_one(Tabs).can_focus = False
 
     def reset_node_state(self) -> None:
         for k in [k for k in self.section_states if k.startswith("node:")]:
@@ -316,32 +313,6 @@ class ProgressDetails(Vertical):
     def on_mouse_scroll_right(self, event: events.MouseScrollRight) -> None:
         event.stop()
 
-    def _cached_pane(self, pane_id: str, sig: object) -> tuple[int, RenderableType] | None:
-        entries = self.pane_render_history.get(pane_id) or []
-        for idx, (s, tok, rend) in enumerate(entries):
-            if s == sig:
-                if idx != len(entries) - 1:
-                    entries.append(entries.pop(idx))
-                return (tok, rend)
-        return None
-
-    def update_pane_if_changed(
-        self, pane_id: str, body_id: str, sig: object, content: RenderableType
-    ) -> None:
-        if self.pane_signatures.get(pane_id) == sig:
-            return
-        self.pane_signatures[pane_id] = sig
-        if (hit := self._cached_pane(pane_id, sig)) is not None:
-            tok, resolved = hit
-        else:
-            tok, resolved = self._next_render_token, content
-            self._next_render_token += 1
-            hist = self.pane_render_history.setdefault(pane_id, [])
-            if len(hist) >= 6:
-                hist.pop(0)
-            hist.append((sig, tok, resolved))
-        self.query_one(f"#{body_id}", SelectableBody).set_renderable(resolved, cache_token=tok)
-
     def sync_tabs_for_selection(self, *, node_clicked: bool = False) -> None:
         app, sel = self.app, self.app.selected
         is_wd, is_prov = app.selected_watchdog_report is not None, isinstance(sel, ProvisionalNode)
@@ -349,16 +320,21 @@ class ProgressDetails(Vertical):
         has_prop = has_item or is_prov
         is_kb = isinstance(sel, KnowledgeCardNode)
         has_sh, has_kb = bool(app.shared_entries), bool(app.knowledge_entries)
-        for tid, vis in (
-            ("#overview-tab", True),
-            ("#cost-tab", True),
-            ("#shared-tab", has_sh),
-            ("#knowledge-tab", has_kb),
-            ("#proposal-tab", has_prop),
-            ("#experiment", has_item),
-            ("#watchdog-tab", is_wd),
-        ):
-            self.query_one(tid, Tab).display = vis
+        tc = self.query_one("#detail-tabs-content", TabbedContent)
+        with tc.prevent(TabbedContent.TabActivated):
+            for tid, vis in (
+                ("overview-tab", True),
+                ("cost-tab", True),
+                ("shared-tab", has_sh),
+                ("knowledge-tab", has_kb),
+                ("proposal-tab", has_prop),
+                ("experiment", has_item),
+                ("watchdog-tab", is_wd),
+            ):
+                if vis:
+                    tc.show_tab(tid)
+                else:
+                    tc.hide_tab(tid)
 
         valid_sess = (
             self.tab in ("overview-tab", "cost-tab")
@@ -395,10 +371,9 @@ class ProgressDetails(Vertical):
         else:
             self.tab = "proposal-tab" if is_prov else self.node_tab
 
-        tabs = self.query_one("#detail-tabs", Tabs)
-        if tabs.active != self.tab:
-            with tabs.prevent(Tabs.TabActivated):
-                tabs.active = self.tab
+        if tc.active != self.tab:
+            with tc.prevent(TabbedContent.TabActivated):
+                tc.active = self.tab
 
     def on_resize(self, event: events.Resize) -> None:
         if event.size.width > 0 and event.size.width != self.last_resize_width:
@@ -414,176 +389,23 @@ class ProgressDetails(Vertical):
     def available_content_width(self) -> int:
         return max(32, (self.size.width or self.app.size.width or TABLE_MAX_WIDTH) - 5)
 
-    def _acct_sig(self) -> tuple[object, ...]:
-        ms = self.app.team_snapshot.members
-        return (
-            self.app.team_snapshot.oauth_pools,
-            tuple((m.workgroup, m.agent, m.account_profile, m.account_label) for m in ms),
-        )
-
     def show_selection(self) -> None:
-        """Switch `#detail-switcher` to the active tab and refresh its body only if changed."""
+        """Synchronize `TabbedContent` visibility and render the active tab body."""
         self.sync_tabs_for_selection()
-        pane_id, body_id = TAB_PANES[self.tab]
-        switcher = self.query_one("#detail-switcher", ContentSwitcher)
-        if switcher.current != pane_id:
-            switcher.current = pane_id
-
-        app, w = self.app, self.available_content_width()
-        scope = (app.session_directory, app.is_root_view, app.language)
-        sec_sig = tuple(sorted(self.section_states.items()))
-        pt = app.resolve_pause_alerts().active_bar_target
-        p_sig = pt.diagnostic if pt is not None else app.current_pause_diagnostic()
-
+        _, body_id = TAB_PANES[self.tab]
+        body_widget = self.query_one(f"#{body_id}", SelectableBody)
         if self.tab == "overview-tab":
-            cv = getattr(app, "charts_view", None)
-            base_sig = tuple(
-                (k, b.value, b.source.exploration_id) for k, b in sorted(app.baselines.items())
-            )
-            sig: object = (
-                scope,
-                w,
-                app.task_goal,
-                app.workflow_state,
-                app.stop_reason,
-                app.task_stop,
-                app.show_live_progress,
-                round(app.usage_summary.active_seconds or 0.0) // 60,
-                p_sig,
-                app.has_task_report,
-                tuple(app.report_paths),
-                app.session_progress,
-                app.team_snapshot.explorer_slots,
-                tuple(active_prenode_activities(self)),
-                app.active_nodes_timing_signature(include_minutes=True),
-                app.pool_version,
-                len(app.items),
-                app.root_inner_sessions if app.is_root_view else (),
-                getattr(app, "inner_experiment_pulse", None) if app.is_root_view else None,
-                getattr(app, "resource_telemetry", None),
-                base_sig,
-                self._acct_sig(),
-                getattr(cv, "chart_kind", "milestones"),
-                getattr(cv, "y_mode", "raw"),
-                sec_sig,
-            )
-            if self.pane_signatures.get(pane_id) != sig:
-                hit = self._cached_pane(pane_id, sig)
-                self.update_pane_if_changed(
-                    pane_id, body_id, sig, hit[1] if hit else render_overview_view(self)
-                )
-            return
+            body_widget.set_renderable(render_overview_view(self))
+        elif self.tab == "cost-tab":
+            body_widget.set_renderable(render_cost_view(self, self.app.usage_summary))
+        elif self.tab == "shared-tab":
+            body_widget.set_renderable(self.render_shared_view())
+        elif self.tab == "knowledge-tab":
+            body_widget.set_renderable(self.render_knowledge_view())
+        else:
+            body_widget.set_renderable(self._render_node_tab_content())
 
-        if self.tab == "cost-tab":
-            u, tb = app.usage_summary, app.task_budgets
-            mem_sig = tuple(
-                (m.workgroup, m.agent, m.role, m.harness, m.models, m.usage) for m in u.members
-            )
-            item_sig = tuple((it.exploration_id, it.name, it.reused_from) for it in app.items)
-            eff_spent = getattr(app, "pause_effective_spent_usd", None)
-            seg = getattr(app, "pause_segment_usd", None)
-            budget_sig = (
-                tb.time_budget,
-                tb.token_budget,
-                tb.cost_budget,
-                getattr(app, "pause_at_cost_usd", None),
-                round(eff_spent, 2) if eff_spent is not None else None,
-                (round(seg[0], 2), round(seg[1], 2)) if isinstance(seg, tuple) else None,
-                tuple(sorted(tb.harness_budgets.items())),
-            )
-            sig = (
-                scope,
-                w,
-                u.total,
-                tuple(u.by_harness.items()),
-                tuple(u.by_role.items()),
-                tuple(u.by_model.items()),
-                budget_sig,
-                app.team_snapshot.quota_notices,
-                self._acct_sig(),
-                app.workflow_state,
-                app.stop_reason,
-                p_sig,
-                u.experiment_seconds,
-                u.experiment_unit_seconds,
-                round(u.active_seconds or 0.0),
-                mem_sig,
-                tuple(u.by_node.items()),
-                item_sig,
-                u.unpriced_models,
-                getattr(app, "resource_telemetry", None),
-                app.active_nodes_timing_signature(include_minutes=True),
-                sec_sig,
-            )
-            if self.pane_signatures.get(pane_id) != sig:
-                self.update_pane_if_changed(pane_id, body_id, sig, render_cost_view(self, u))
-            return
-
-        if self.tab == "shared-tab":
-            esigs = tuple(
-                (e.key, self.file_cache.get(e.path, (0, 0))[0], self.file_errors.get(e.path, ""))
-                for e in app.shared_entries
-                if self.is_shared_entry_expanded(e)
-            )
-            sig = (
-                scope,
-                tuple(app.shared_entries),
-                frozenset(self.expanded_shared_keys),
-                frozenset(self.toggled_shared_keys),
-                esigs,
-                sec_sig,
-            )
-            if self.pane_signatures.get(pane_id) != sig:
-                self.update_pane_if_changed(pane_id, body_id, sig, self.render_shared_view())
-            return
-
-        if self.tab == "knowledge-tab":
-            esigs = tuple(
-                (
-                    k,
-                    self.file_cache.get(e.path, (0, 0))[:2],
-                    self.file_errors.get(e.path, ""),
-                    tuple(
-                        (
-                            a.relative_path,
-                            a.origin,
-                            ak in self.expanded_knowledge_asset_keys,
-                            self.file_cache.get(a.path, (0, 0))[:2]
-                            if ak in self.expanded_knowledge_asset_keys
-                            else (a.mtime_ns, a.size_bytes),
-                            self.file_errors.get(a.path, "")
-                            if ak in self.expanded_knowledge_asset_keys
-                            else "",
-                        )
-                        for a in e.companion_assets
-                        for ak in (_asset_key(k, a.relative_path),)
-                    ),
-                )
-                for e in app.knowledge_entries
-                if (k := e.unique_key) in self.expanded_knowledge_keys
-            )
-            sig = (
-                scope,
-                tuple(app.knowledge_entries),
-                frozenset(self.expanded_knowledge_keys),
-                frozenset(self.expanded_knowledge_asset_keys),
-                esigs,
-                sec_sig,
-            )
-            if self.pane_signatures.get(pane_id) != sig:
-                self.update_pane_if_changed(pane_id, body_id, sig, self.render_knowledge_view())
-            return
-
-        self._show_node_tab(pane_id, body_id, scope, w, sec_sig)
-
-    def _show_node_tab(
-        self,
-        pane_id: str,
-        body_id: str,
-        scope: tuple[object, ...],
-        w: int,
-        sec_sig: tuple[object, ...],
-    ) -> None:
+    def _render_node_tab_content(self) -> RenderableType:
         app, sel = self.app, self.app.selected
         if (rep := app.selected_watchdog_report) is not None and (
             self.tab == "watchdog-tab" or app.selected_exploration_item is None
@@ -597,130 +419,37 @@ class ProgressDetails(Vertical):
                 num = extract_watchdog_review_number(rep, fallback=fb)
             tkey = "Review report" if app.is_checker_report_view else "Watchdog report"
             cached, stamp = self.file_cache.get(rep), app.report_timestamps.get(rep, "")
-            sig: object = (
-                scope,
-                rep,
-                num,
-                tkey,
-                stamp,
-                tuple(app.report_paths),
-                cached[:2] if cached else None,
-                self.read_error,
-                sec_sig,
-            )
-            if self.pane_signatures.get(pane_id) != sig:
-                if self.read_error:
-                    body: RenderableType = Text(f"{app.tr('Cannot read file')}: {self.read_error}")
-                elif cached is not None and cached[3] is not None:
-                    body = self.render_watchdog_markdown_sections(
-                        number=num if num is not None else 0,
-                        raw_text=cached[2],
-                        fallback_markdown=cached[3],
-                    )
-                else:
-                    body = Text(f"  {app.tr('Loading report…')}", style="dim")
-                self.update_pane_if_changed(
-                    pane_id,
-                    body_id,
-                    sig,
-                    Group(section_heading(f"{app.tr(tkey)} #{num}", stamp), Text(""), body),
+            if self.read_error:
+                body: RenderableType = Text(f"{app.tr('Cannot read file')}: {self.read_error}")
+            elif cached is not None and cached[3] is not None:
+                body = self.render_watchdog_markdown_sections(
+                    number=num if num is not None else 0,
+                    raw_text=cached[2],
+                    fallback_markdown=cached[3],
                 )
-            return
+            else:
+                body = Text(f"  {app.tr('Loading report…')}", style="dim")
+            return Group(section_heading(f"{app.tr(tkey)} #{num}", stamp), Text(""), body)
 
         if isinstance(sel, ProvisionalNode):
             el_s, has_e = app.resolve_provisional_timing(sel)
-            mu = next(
-                (
-                    m
-                    for m in app.usage_summary.members
-                    if m.agent == sel.agent and (not sel.workgroup or m.workgroup == sel.workgroup)
-                ),
-                None,
+            return render_provisional_proposal_view(
+                self, sel, elapsed_seconds=el_s, has_elapsed=has_e
             )
-            sig = (
-                scope,
-                w,
-                sel,
-                app.show_live_progress,
-                app.is_completed_session,
-                provisional_timing_signature(el_s, has_elapsed=has_e),
-                mu.usage if mu else None,
-                sec_sig,
-            )
-            if self.pane_signatures.get(pane_id) != sig:
-                self.update_pane_if_changed(
-                    pane_id,
-                    body_id,
-                    sig,
-                    render_provisional_proposal_view(
-                        self, sel, elapsed_seconds=el_s, has_elapsed=has_e
-                    ),
-                )
-            return
 
         if (item := app.selected_exploration_item) is None:
-            self.update_pane_if_changed(pane_id, body_id, (scope, None), Text(""))
-            return
+            return Text("")
 
-        vis = app.node_visual(item)
-        tsig = app.resolve_item_phase_timings(
-            item, status=vis.status, subphase=vis.subphase
-        ).display_signature()
-        bsig = tuple(
-            (k, b.value, b.source.exploration_id)
-            for k, b in sorted(app.effective_baselines.items())
-        )
-        pids = set(item.parent_exploration_ids) | {BASELINE_ID}
-        psig = tuple(it for eid, it in app.effective_items_by_id.items() if eid in pids)
-        nu = (
-            app.usage_summary.by_node.get(item.exploration_id)
-            if item.exploration_id is not None
-            else None
-        )
-        ns = app.node_inner_sessions.get(item.exploration_id or "", ())
-        base_node_sig = (
-            scope,
-            w,
-            item,
-            vis.label,
-            vis.spot_checking,
-            vis.spot_checker,
-            tsig,
-            bsig,
-            psig,
-            nu,
-            ns,
-            self._acct_sig(),
-            sec_sig,
-        )
         if self.tab == "experiment":
-            if self.pane_signatures.get(pane_id) != base_node_sig:
-                self.update_pane_if_changed(
-                    pane_id, body_id, base_node_sig, render_experiments_view(self, item)
-                )
-            return
-        rp = self.item_record_path(item)
-        rc = self.file_cache.get(rp) if rp is not None else None
-        rerr = self.file_errors.get(rp, "") if rp is not None else ""
-        ws_prog = self.cached_workspace_progress(item)
-        prop_sig = (
-            base_node_sig,
-            vis.blocker,
-            app.team_snapshot.members,
-            rc[:2] if rc else None,
-            rerr,
-            ws_prog,
-        )
-        if self.pane_signatures.get(pane_id) != prop_sig:
-            self.update_pane_if_changed(
-                pane_id, body_id, prop_sig, render_proposal_view(self, item)
-            )
+            return render_experiments_view(self, item)
+        return render_proposal_view(self, item)
 
-    @on(Tabs.TabActivated, "#detail-tabs")
-    async def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
-        if event.tab.id is None or event.tab.id not in TAB_PANES:
+    @on(TabbedContent.TabActivated, "#detail-tabs-content")
+    async def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        pane_id = event.pane.id if event.pane is not None else None
+        if pane_id is None or pane_id not in TAB_PANES:
             return
-        tab_id = cast("DetailTabId", event.tab.id)
+        tab_id = cast("DetailTabId", pane_id)
         self.tab = tab_id
         self.pinned_session_tab = self.tab in SESSION_TABS
         if tab_id in ("proposal-tab", "experiment"):
@@ -836,14 +565,12 @@ class ProgressDetails(Vertical):
 
     def _kb_disclosure(self, e: KnowledgeEntry, ek: str) -> DisclosureBody:
         tr = self.app.tr
-        doc_sig = (self.file_cache.get(e.path, (0, 0))[:2], self.file_errors.get(e.path, ""))
         eb: list[RenderableType] = [
             MaxWidthBlock(
                 self.render_disclosed_document(e.path, fallback=e.summary, title=e.title),
                 max_width=PROSE_MAX_WIDTH,
             )
         ]
-        asigs = []
         if e.companion_assets:
             eb.extend(
                 (
@@ -875,15 +602,6 @@ class ProgressDetails(Vertical):
                 if aexp:
                     ca = self.file_cache.get(a.path)
                     aerr = self.file_errors.get(a.path, "")
-                    asigs.append(
-                        (
-                            a.relative_path,
-                            a.origin,
-                            True,
-                            *(ca[:2] if ca else (a.mtime_ns, a.size_bytes)),
-                            aerr,
-                        )
-                    )
                     prev: RenderableType = (
                         Text(f"{tr('Cannot read file')}: {aerr}", style=COLOR_ROSE)
                         if aerr
@@ -913,8 +631,6 @@ class ProgressDetails(Vertical):
                             Group(prev, Text(""), cbtn), max_width=mw, rail_text="  │ "
                         )
                     )
-                else:
-                    asigs.append((a.relative_path, a.origin, False, a.mtime_ns, a.size_bytes))
         eb.extend(
             (
                 Text(""),
@@ -926,11 +642,7 @@ class ProgressDetails(Vertical):
                 ),
             )
         )
-        return DisclosureBody(
-            Group(*eb),
-            cache_key=("kb_entry", ek, doc_sig, tuple(asigs), self.app.language),
-            cache_store=self.disclosed_lines_cache,
-        )
+        return DisclosureBody(Group(*eb))
 
     def scroll_anchor_if_above(
         self, pane_id: str, body_id: str, header_action: str, *, before_scroll_y: float
@@ -1005,21 +717,7 @@ class ProgressDetails(Vertical):
                 if exp:
                     fb = tr("Loading file…")
                     body = self.render_disclosed_message_channel(e.path, fallback=fb)
-                    fsig = self.file_cache.get(e.path, (0, 0))[:2]
-                    ferr = self.file_errors.get(e.path, "")
-                    ckey = (
-                        ("shared", e.key, fsig, ferr, self.app.language)
-                        if (fsig != (0, 0) or ferr)
-                        else None
-                    )
-                    parts.append(
-                        DisclosureBody(
-                            body,
-                            max_width=PROSE_MAX_WIDTH,
-                            cache_key=ckey,
-                            cache_store=self.disclosed_lines_cache,
-                        )
-                    )
+                    parts.append(DisclosureBody(body, max_width=PROSE_MAX_WIDTH))
                 elif e.summary:
                     lead = summarize_lead_text(
                         strip_markdown_inline(e.summary), OVERVIEW_NOTE_CELLS
@@ -1169,15 +867,7 @@ class ProgressDetails(Vertical):
         return res[0] if (res := self.app.resolve_item_record_path(item)) is not None else None
 
     def cached_markdown(self, source: str) -> Markdown:
-        norm = normalize_prose_markdown(source)
-        if (c := self.markdown_cache.get(norm)) is not None:
-            self.markdown_cache.move_to_end(norm)
-            return c
-        rend = CleanMarkdown(norm)
-        self.markdown_cache[norm] = rend
-        while len(self.markdown_cache) > 256:
-            self.markdown_cache.popitem(last=False)
-        return rend
+        return CleanMarkdown(normalize_prose_markdown(source))
 
     async def cache_markdown_file(
         self,
@@ -1196,15 +886,17 @@ class ProgressDetails(Vertical):
             tuple[int, int] | None,
             str,
             RenderableType | None,
-            tuple[str, Markdown] | None,
         ]:
             try:
                 st = path.stat()
                 sig = (st.st_mtime_ns, st.st_size)
             except OSError:
-                return ("missing", None, "", None, None)
+                return ("missing", None, "", None)
             if prev_sig is not None and sig == prev_sig:
-                return ("unchanged", sig, "", None, None)
+                return ("unchanged", sig, "", None)
+            eff = root
+            if eff is None and resolve_root_parent_depth > 0:
+                eff = path.parents[resolve_root_parent_depth - 1].resolve()
             if allow_binary:
                 raw, is_bin = read_companion_preview(path, root)
                 if is_bin:
@@ -1213,13 +905,12 @@ class ProgressDetails(Vertical):
                         sig,
                         "",
                         CleanMarkdown(f"*({st.st_size:,} bytes binary file)*"),
-                        None,
                     )
             else:
                 raw = read_document(path, root)
             stripped = raw.strip()
             if not stripped:
-                return ("loaded", sig, raw, None, None)
+                return ("loaded", sig, raw, None)
             if record_item is not None:
                 norm_r = normalize_prose_markdown(
                     clean_inline_record_markdown(raw, item=record_item)
@@ -1228,11 +919,10 @@ class ProgressDetails(Vertical):
                     "loaded",
                     sig,
                     raw,
-                    None,
-                    (norm_r, CleanMarkdown(norm_r)) if norm_r.strip() else None,
+                    CleanMarkdown(norm_r) if norm_r.strip() else None,
                 )
             if path.suffix.lower() in (".md", ".markdown"):
-                return ("loaded", sig, raw, CleanMarkdown(stripped), None)
+                return ("loaded", sig, raw, CleanMarkdown(stripped))
             ls = stripped.splitlines()
             prev = (
                 "\n".join(ls[:240]) + f"\n\n# … ({len(ls) - 240} more lines in {path.name})"
@@ -1251,23 +941,17 @@ class ProgressDetails(Vertical):
                     word_wrap=True,
                     background_color="default",
                 ),
-                None,
             )
 
         try:
-            outcome, sig, txt, doc, pre = await asyncio.to_thread(_work)
+            outcome, sig, txt, doc = await asyncio.to_thread(_work)
             had_err = bool(self.file_errors.pop(path, ""))
             if outcome == "missing" or sig is None:
                 return (self.file_cache.pop(path, None) is not None or had_err, "")
             if outcome == "unchanged":
                 if path in self.file_cache:
                     self.file_cache.move_to_end(path)
-                return (had_err, "")
-            if pre is not None:
-                self.markdown_cache[pre[0]] = pre[1]
-                self.markdown_cache.move_to_end(pre[0])
-                while len(self.markdown_cache) > 256:
-                    self.markdown_cache.popitem(last=False)
+                return (False, "")
             self.file_cache[path] = (sig[0], sig[1], txt, doc)
             self.file_cache.move_to_end(path)
             while len(self.file_cache) > _MAX_FILE_CACHE:

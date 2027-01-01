@@ -16,11 +16,11 @@ from weakref import WeakKeyDictionary
 
 from loguru import logger
 
-from forersi.utils.terminal import (
-    PANE_FOCUS_SUBSCRIPTIONS,
-    can_subscribe_terminal_events,
-    subscribe_terminal_events,
-    terminal_session_snapshot,
+from forersi.utils.terminal import terminal_session_snapshot
+from forersi.utils.terminal_focus import (
+    TerminalFocusEvent,
+    TerminalFocusSubscription,
+    get_terminal_focus_hub,
 )
 
 if TYPE_CHECKING:
@@ -75,7 +75,7 @@ class PaneActivationManager:
         )
         self.turn_permit_holders: set[AgentRuntime] = set()
         self.headless_permit_holders: set[AgentRuntime] = set()
-        self.listener_task: asyncio.Task[None] | None = None
+        self._focus_subscription: TerminalFocusSubscription | None = None
         self.background_tasks: set[asyncio.Task[None]] = set()
         self._snapshot_refresh_lock = asyncio.Lock()
         self._last_snapshot_refresh_at = 0.0
@@ -102,8 +102,14 @@ class PaneActivationManager:
                 self.viewed_pane_ids.discard(stale_pane_id)
                 self.dormant_text_loaded_by_pane.pop(stale_pane_id, None)
         self.runtimes_by_pane[runtime.pane_id] = runtime
-        if self.listener_task is None or self.listener_task.done():
-            self.listener_task = asyncio.create_task(self.watch_focus_events())
+        if self._focus_subscription is None or self._focus_subscription.closed:
+            hub = get_terminal_focus_hub(self.terminal_session_name)
+            self._focus_subscription = hub.subscribe(
+                self._on_focus_event,
+                coalesce=False,
+                emit_initial=True,
+                poll_on_unchanged=True,
+            )
 
     def unregister(self, runtime: AgentRuntime) -> None:
         """Remove `runtime` from focus tracking, release any turn permit, and stop idle listeners."""
@@ -126,9 +132,9 @@ class PaneActivationManager:
     def close(self) -> None:
         """Mark this manager closed and cancel its focus listener and pending background tasks."""
         self.closed = True
-        listener, self.listener_task = self.listener_task, None
-        if listener is not None and not listener.done():
-            listener.cancel()
+        sub, self._focus_subscription = self._focus_subscription, None
+        if sub is not None:
+            sub.close()
         for task in list(self.background_tasks):
             if not task.done():
                 task.cancel()
@@ -249,37 +255,18 @@ class PaneActivationManager:
                     self.dormant_text_loaded_by_pane = next_loaded
                 self._last_snapshot_refresh_at = time.monotonic()
 
-    async def watch_focus_events(self) -> None:
-        """Watch focus events via `herdr.sock` or cross-platform snapshot polling."""
-        await self.refresh_snapshot_views()
-        while not self.closed and self.runtimes_by_pane:
-            try:
-                if can_subscribe_terminal_events(self.terminal_session_name):
-                    async for envelope in subscribe_terminal_events(
-                        self.terminal_session_name,
-                        PANE_FOCUS_SUBSCRIPTIONS,
-                    ):
-                        if self.closed or not self.runtimes_by_pane:
-                            return
-                        event_type = envelope.get("event")
-                        data = envelope.get("data")
-                        pane_id = str(data.get("pane_id") or "") if isinstance(data, dict) else ""
-                        if event_type in ("pane_focused", "tab_focused", "workspace_focused"):
-                            await self.handle_focus_change(pane_id)
-                        elif event_type == "pane_closed" and pane_id:
-                            self.viewed_pane_ids.discard(pane_id)
-                else:
-                    await self.handle_focus_change()
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                logger.debug(
-                    "Pane focus listener for {} disconnected: {}",
-                    self.terminal_session_name,
-                    error,
-                )
-            if not self.closed and self.runtimes_by_pane:
-                await asyncio.sleep(1.0)
+    async def _on_focus_event(self, event: TerminalFocusEvent) -> None:
+        """Handle unified focus events from `TerminalFocusHub`."""
+        if self.closed or not self.runtimes_by_pane:
+            return
+        if event.event_type == "initial":
+            await self.refresh_snapshot_views()
+        elif event.event_type in ("pane_focused", "tab_focused", "workspace_focused"):
+            await self.handle_focus_change(event.pane_id)
+        elif event.event_type == "pane_closed" and event.pane_id:
+            self.viewed_pane_ids.discard(event.pane_id)
+        elif event.event_type in ("poll_changed", "poll_tick"):
+            await self.handle_focus_change()
 
     def schedule_task(self, coro: Coroutine[Any, Any, None]) -> None:
         """Schedule a background hibernation/activation coroutine with strong task retention."""
