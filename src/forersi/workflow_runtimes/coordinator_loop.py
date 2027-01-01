@@ -534,6 +534,14 @@ def write_coordinator_register(
         for wp in open_watchpoints:
             lines.append(f"- {wp}")
 
+    decision_log = list(getattr(workflow, "coordinator_decision_log", ()))
+    if decision_log:
+        lines.extend(["", "## Decision Log"])
+        for entry in decision_log:
+            cleaned_entry = str(entry).strip()
+            if cleaned_entry:
+                lines.append(f"- {cleaned_entry}")
+
     write_private_text(register_file, "\n".join(lines).rstrip() + "\n")
     return register_file
 

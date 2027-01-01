@@ -242,6 +242,18 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         clean_wf = inner_workflow.strip() if inner_workflow and inner_workflow.strip() else None
         if clean_wf is not None:
             _reject_disallowed_inner_workflow_spec(clean_wf, field_name="inner_workflow")
+        clean_inner_task_file = (
+            inner_task_file.strip() if inner_task_file and inner_task_file.strip() else None
+        )
+        if inner_roles and clean_inner_task_file is not None:
+            raise ToolError(
+                "`inner_roles` cannot be combined with `inner_task_file` in `submit_task`: "
+                "`inner_roles` pre-builds `<inner>/runtime/task/revision_1.json` directly from "
+                "`task_submission` for 0-token launch (which would bypass `inner_task_file`), "
+                "whereas `inner_task_file` is parsed by the inner session's own Coordinator. "
+                "Omit `inner_task_file` to pre-stage `inner_roles` at 0 tokens, or omit "
+                "`inner_roles` so the inner Coordinator parses `inner_task_file` directly."
+            )
         raw_attach = (
             attach_inner_session.strip()
             if attach_inner_session and attach_inner_session.strip()
@@ -314,8 +326,10 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             workflow.checkpoint.staged_inner_workflow = clean_wf
         if normalized_roles:
             workflow.checkpoint.staged_inner_roles = normalized_roles
-        if inner_task_file and inner_task_file.strip():
-            workflow.checkpoint.staged_inner_task_file = inner_task_file.strip()
+            workflow.checkpoint.staged_inner_task_file = None
+        if clean_inner_task_file is not None:
+            workflow.checkpoint.staged_inner_task_file = clean_inner_task_file
+            workflow.checkpoint.staged_inner_roles = {}
         if auto_launch_inner_session is not None:
             workflow.checkpoint.auto_launch_inner_session = bool(auto_launch_inner_session)
         workflow.save_checkpoint()
@@ -1211,6 +1225,20 @@ async def stage_managed_inner_session_files(
         )
         if not explicit_task.is_file():
             raise ToolError(f"`inner_task_file` does not exist: {explicit_task}")
+    has_explicit_submission = inner_task_submission is not None or bool(
+        submission_file and submission_file.strip()
+    )
+    if (
+        explicit_task is not None
+        and not has_explicit_submission
+        and workflow.checkpoint.staged_inner_roles
+    ):
+        raise ToolError(
+            "`inner_task_file` cannot be staged alongside `staged_inner_roles` without "
+            "`inner_task_submission` or `submission_file`: pre-staged `inner_roles` would "
+            "either be dropped or overwrite `inner_task_file`. Pass `inner_task_submission` "
+            "or `submission_file` alongside `inner_task_file`, or omit `inner_task_file`."
+        )
     inner_dir.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
     pointer = write_parent_outer_session_pointer(inner_dir, workflow.session_directory)
     with suppress(OSError, ValueError):
@@ -1223,7 +1251,7 @@ async def stage_managed_inner_session_files(
         )
 
     base_sub: TaskSubmission | None = None
-    if inner_task_submission is not None or bool(submission_file and submission_file.strip()):
+    if has_explicit_submission:
         base_sub = resolve_coordinator_task_submission(
             inner_task_submission, submission_file, session_directory=workflow.session_directory
         )
