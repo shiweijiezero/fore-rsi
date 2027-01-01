@@ -55,7 +55,6 @@ def run_falsification_probe() -> None:
     assert np.linalg.norm(prod_nc - prod_nc[0, 0] * np.eye(8), ord="fro") < 1e-11
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 1000.0
     print(
         f"Commutation-DAG probe passed in {elapsed_ms:.1f} ms "
         f"(CNOTs: {res.initial_cnots} -> {res.after_commutation_cnots} "

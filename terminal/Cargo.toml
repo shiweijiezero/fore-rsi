@@ -12,7 +12,7 @@ keywords = ["terminal", "tui", "ai", "agents", "multiplexer"]
 categories = ["command-line-utilities"]
 include = [
     "src/**/*",
-    "assets/sounds/*",
+    "assets/**/*",
     "scripts/ensure_zig.py",
     "README.md",
     "LICENSE",

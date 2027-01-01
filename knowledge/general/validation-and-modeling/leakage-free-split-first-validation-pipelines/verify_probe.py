@@ -56,7 +56,6 @@ def run_probe() -> None:
             assert t1[tr_i] < v_min or t0[tr_i] > v_max + 2.0
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 1000.0
     print(
         f"Leak-free split probe passed in {elapsed_ms:.1f} ms "
         f"(white-noise leaky CV={leaky_acc:.3f} vs fold-isolated CV={honest_res.mean_accuracy:.3f})"

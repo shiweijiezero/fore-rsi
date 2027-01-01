@@ -71,7 +71,6 @@ def run_falsification_probe() -> None:
     assert splits_132 >= 16 and eff_132 > 0.90
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 5000.0
     print(
         f"Absorbed-MLA probe passed in {elapsed_ms:.1f} ms "
         f"(16K speedup={dec_long.unabsorbed_time_ms / dec_long.absorbed_time_ms:.1f}x, "

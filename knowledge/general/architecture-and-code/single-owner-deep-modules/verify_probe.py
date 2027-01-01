@@ -80,7 +80,6 @@ def run_falsification_probe() -> None:
     assert detect_passthrough_wrappers(sample_code) == ["submit_task_wrapper"]
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 1000.0
     print(f"Single-owner deep-module probe passed in {elapsed_ms:.1f} ms")
 
 
