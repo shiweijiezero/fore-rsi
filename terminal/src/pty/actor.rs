@@ -2,6 +2,9 @@
 /// Rust API admission, and both Unix and Windows PTY actors.
 pub(crate) const MAX_PTY_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
+pub(crate) const BRACKETED_PASTE_START_BYTES: &[u8] = b"\x1b[200~";
+pub(crate) const BRACKETED_PASTE_END_BYTES: &[u8] = b"\x1b[201~";
+
 /// Returns whether `bytes` is a short preemptive control key (`Esc`, `Ctrl+C`,
 /// `Ctrl+D`, `Ctrl+\`, `Ctrl+Z`, or their Kitty CSI u encodings) that must
 /// bypass bulk paste queues instead of head-of-line blocking.
@@ -19,6 +22,73 @@ pub(crate) fn is_preempt_control_bytes(bytes: &[u8]) -> bool {
             | b"\x1b[92;5u"
             | b"\x1b[122;5u"
     )
+}
+
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .rposition(|window| window == needle)
+}
+
+/// Returns whether the already-written prefix `&bytes[..written_offset]` entered
+/// bracketed paste mode (`\x1b[200~`) without yet writing the matching terminator
+/// (`\x1b[201~`).
+pub(crate) fn prefix_has_unclosed_bracketed_paste(bytes: &[u8], written_offset: usize) -> bool {
+    let written = &bytes[..written_offset.min(bytes.len())];
+    let Some(last_start) = rfind_subslice(written, BRACKETED_PASTE_START_BYTES) else {
+        return false;
+    };
+    match rfind_subslice(written, BRACKETED_PASTE_END_BYTES) {
+        None => true,
+        Some(last_end) => last_end < last_start,
+    }
+}
+
+/// Returns a chunk length `<= max_len` that avoids splitting a multi-byte UTF-8
+/// code point (falling back to `max_len` only on non-UTF-8 continuation runs).
+#[cfg(any(windows, test))]
+pub(crate) fn utf8_safe_chunk_len(bytes: &[u8], max_len: usize) -> usize {
+    if bytes.len() <= max_len {
+        return bytes.len();
+    }
+    let mut cut = max_len;
+    let floor = max_len.saturating_sub(3);
+    while cut > floor && (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
+        cut -= 1;
+    }
+    if cut == 0 || (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
+        max_len
+    } else {
+        cut
+    }
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::{prefix_has_unclosed_bracketed_paste, utf8_safe_chunk_len};
+
+    #[test]
+    fn detects_unclosed_bracketed_paste_prefix() {
+        let payload = b"\x1b[200~hello world\x1b[201~";
+        assert!(!prefix_has_unclosed_bracketed_paste(payload, 0));
+        assert!(!prefix_has_unclosed_bracketed_paste(payload, 3));
+        assert!(prefix_has_unclosed_bracketed_paste(payload, 6));
+        assert!(prefix_has_unclosed_bracketed_paste(payload, 12));
+        assert!(!prefix_has_unclosed_bracketed_paste(payload, payload.len()));
+    }
+
+    #[test]
+    fn utf8_safe_chunk_len_never_splits_multibyte_codepoints() {
+        let text = "ab你好cd".as_bytes();
+        // 'a'(1) + 'b'(1) + '你'(3) = 5; cutting at 3 or 4 must back up to 2.
+        assert_eq!(utf8_safe_chunk_len(text, 3), 2);
+        assert_eq!(utf8_safe_chunk_len(text, 4), 2);
+        assert_eq!(utf8_safe_chunk_len(text, 5), 5);
+        assert_eq!(utf8_safe_chunk_len(text, 64), text.len());
+    }
 }
 
 #[cfg(unix)]
@@ -39,7 +109,10 @@ mod windows {
     use tokio::sync::{mpsc, oneshot};
     use tracing::{debug, warn};
 
-    use super::{is_preempt_control_bytes, MAX_PTY_INPUT_BYTES};
+    use super::{
+        is_preempt_control_bytes, prefix_has_unclosed_bracketed_paste, utf8_safe_chunk_len,
+        BRACKETED_PASTE_END_BYTES, MAX_PTY_INPUT_BYTES,
+    };
 
     const SUBMISSION_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
     const MAX_PRIORITY_WRITES: usize = 256;
@@ -432,6 +505,13 @@ mod windows {
         run_writer_with_priority(writer, write_rx, &priority_writes);
     }
 
+    fn has_priority_writes(priority_writes: &Arc<Mutex<VecDeque<Bytes>>>) -> bool {
+        !priority_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    }
+
     fn drain_priority_writes(
         writer: &mut impl Write,
         priority_writes: &Arc<Mutex<VecDeque<Bytes>>>,
@@ -460,7 +540,10 @@ mod windows {
             let result = match command {
                 PtyIoWriteCommand::PriorityWake => Ok(()),
                 PtyIoWriteCommand::Write(bytes) => {
-                    write_chunked_with_priority(writer, &bytes, priority_writes, None)
+                    match write_chunked_with_priority(writer, &bytes, priority_writes, None) {
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Ok(()),
+                        other => other,
+                    }
                 }
                 PtyIoWriteCommand::SubmissionPart {
                     bytes,
@@ -473,9 +556,12 @@ mod windows {
                     } else {
                         write_chunked_with_priority(writer, &bytes, priority_writes, deadline)
                     };
-                    let failed = result
-                        .as_ref()
-                        .is_err_and(|err| err.kind() != std::io::ErrorKind::TimedOut);
+                    let failed = result.as_ref().is_err_and(|err| {
+                        !matches!(
+                            err.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                        )
+                    });
                     // Wake synchronous shutdown directly; it may be blocking the executor
                     // worker that would otherwise receive the async acknowledgement.
                     drop(enter_completion);
@@ -533,9 +619,12 @@ mod windows {
                         }
                         .await
                     };
-                    let failed = result
-                        .as_ref()
-                        .is_err_and(|err| err.kind() != std::io::ErrorKind::TimedOut);
+                    let failed = result.as_ref().is_err_and(|err| {
+                        !matches!(
+                            err.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                        )
+                    });
                     let _ = reply.send(result);
                     if failed {
                         break;
@@ -601,17 +690,29 @@ mod windows {
         priority_writes: &Arc<Mutex<VecDeque<Bytes>>>,
         deadline: Option<Instant>,
     ) -> std::io::Result<()> {
-        if bytes.len() <= WINDOWS_PTY_WRITE_CHUNK_BYTES {
-            return write_and_flush(writer, bytes);
-        }
-        for (idx, chunk) in bytes.chunks(WINDOWS_PTY_WRITE_CHUNK_BYTES).enumerate() {
-            if idx > 0 {
-                drain_priority_writes(writer, priority_writes)?;
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            if offset > 0 {
+                if has_priority_writes(priority_writes) {
+                    if prefix_has_unclosed_bracketed_paste(bytes, offset) {
+                        write_and_flush(writer, BRACKETED_PASTE_END_BYTES)?;
+                    }
+                    drain_priority_writes(writer, priority_writes)?;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "bulk PTY write preempted by control key",
+                    ));
+                }
                 if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    if prefix_has_unclosed_bracketed_paste(bytes, offset) {
+                        let _ = write_and_flush(writer, BRACKETED_PASTE_END_BYTES);
+                    }
                     return Err(input_submission_timed_out());
                 }
             }
-            writer.write_all(chunk)?;
+            let chunk_len = utf8_safe_chunk_len(&bytes[offset..], WINDOWS_PTY_WRITE_CHUNK_BYTES);
+            writer.write_all(&bytes[offset..offset + chunk_len])?;
+            offset += chunk_len;
         }
         writer.flush()
     }

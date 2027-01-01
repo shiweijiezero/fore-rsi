@@ -792,9 +792,11 @@ class RemoteSessionMirror:
 
                     def _commit_op_intent(
                         target_scope: str = scope,
+                        expected_prev: bytes | None = prev_intent,
                         raw_intent: bytes = cur_intent,
                     ) -> None:
-                        self.synced_operator_intent[target_scope] = raw_intent
+                        if self.synced_operator_intent.get(target_scope) == expected_prev:
+                            self.synced_operator_intent[target_scope] = raw_intent
 
                     intent_cmd: dict[str, object] = {
                         "cmd": "set_operator_intent",
@@ -815,11 +817,14 @@ class RemoteSessionMirror:
     def _capture_unsent_reconnect_commands(self) -> None:
         """Preserve unsent local diff-based control edits before a reconnect snapshot resets baselines."""
         workflow_roots = _iter_mirror_workflow_roots(self.mirror_directory)
-        existing_payloads = [cmd for cmd, _ in self._pending_reconnect_commands]
+        existing_fps = {
+            self._command_fingerprint(cmd) for cmd, _ in self._pending_reconnect_commands
+        }
         for command, commit in self._collect_state_diff_control_commands(workflow_roots):
-            if command not in existing_payloads:
+            fp = self._command_fingerprint(command)
+            if fp not in existing_fps:
                 self._pending_reconnect_commands.append((command, commit))
-                existing_payloads.append(command)
+                existing_fps.add(fp)
 
     def _collect_local_control_commands(
         self,

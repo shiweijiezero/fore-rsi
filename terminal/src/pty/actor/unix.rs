@@ -10,7 +10,10 @@ use bytes::Bytes;
 use tokio::sync::mpsc::{self, error::TryRecvError as DataTryRecvError};
 use tracing::{debug, warn};
 
-use super::{is_preempt_control_bytes, MAX_PTY_INPUT_BYTES};
+use super::{
+    is_preempt_control_bytes, prefix_has_unclosed_bracketed_paste, BRACKETED_PASTE_END_BYTES,
+    MAX_PTY_INPUT_BYTES,
+};
 use crate::pty::fd;
 
 const ACTOR_COMMAND_BUFFER: usize = 1024;
@@ -453,17 +456,41 @@ impl PtyIoActorRunner {
             );
             return;
         }
+        let mut insert_at = queued_priority;
         if queued_priority == 0 && self.current_write_offset > 0 {
-            if let Some(front) = self.pending_writes.front_mut() {
-                let offset = self.current_write_offset.min(front.bytes.len());
-                front.bytes = front.bytes.slice(offset..);
-                self.pending_write_bytes = self.pending_write_bytes.saturating_sub(offset);
+            if let Some(aborted) = self.pending_writes.pop_front() {
+                let written_offset = self.current_write_offset;
                 self.current_write_offset = 0;
+                self.pending_write_bytes =
+                    self.pending_write_bytes.saturating_sub(aborted.bytes.len());
+                let needs_paste_close =
+                    prefix_has_unclosed_bracketed_paste(&aborted.bytes, written_offset);
+                if aborted.boundary.is_some() {
+                    self.drop_active_submission_writes();
+                    self.fail_active_submission(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "input submission preempted by control key",
+                    ));
+                }
+                if needs_paste_close {
+                    self.pending_write_bytes = self
+                        .pending_write_bytes
+                        .saturating_add(BRACKETED_PASTE_END_BYTES.len());
+                    self.pending_writes.insert(
+                        0,
+                        PendingWrite {
+                            bytes: Bytes::from_static(BRACKETED_PASTE_END_BYTES),
+                            boundary: None,
+                            priority: true,
+                        },
+                    );
+                    insert_at = 1;
+                }
             }
         }
         self.pending_write_bytes = self.pending_write_bytes.saturating_add(bytes.len());
         self.pending_writes.insert(
-            queued_priority,
+            insert_at,
             PendingWrite {
                 bytes,
                 boundary: None,
@@ -802,12 +829,17 @@ impl PtyIoActorRunner {
     }
 
     fn drop_active_submission_writes(&mut self) {
-        if self
-            .pending_writes
-            .front()
-            .is_some_and(|write| write.boundary.is_some())
-        {
-            self.current_write_offset = 0;
+        let mut needs_paste_close = false;
+        if let Some(front) = self.pending_writes.front() {
+            if front.boundary.is_some() {
+                if self.current_write_offset > 0 {
+                    needs_paste_close = prefix_has_unclosed_bracketed_paste(
+                        &front.bytes,
+                        self.current_write_offset,
+                    );
+                }
+                self.current_write_offset = 0;
+            }
         }
         self.pending_writes.retain(|write| {
             if write.boundary.is_some() {
@@ -818,6 +850,16 @@ impl PtyIoActorRunner {
                 true
             }
         });
+        if needs_paste_close {
+            self.pending_write_bytes = self
+                .pending_write_bytes
+                .saturating_add(BRACKETED_PASTE_END_BYTES.len());
+            self.pending_writes.push_front(PendingWrite {
+                bytes: Bytes::from_static(BRACKETED_PASTE_END_BYTES),
+                boundary: None,
+                priority: true,
+            });
+        }
     }
 
     fn schedule_submission_enter(&mut self) {
@@ -1551,10 +1593,12 @@ mod tests {
                 PendingWrite {
                     bytes: Bytes::from_static(b"live-light"),
                     boundary: None,
+                    priority: false,
                 },
                 PendingWrite {
                     bytes: Bytes::from_static(b"query-light"),
                     boundary: None,
+                    priority: false,
                 },
             ])
         );

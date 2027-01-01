@@ -314,25 +314,14 @@ async def send_terminal_agent_keys(
     keys: Sequence[str],
     key_delay_ms: int | None = None,
 ) -> None:
-    """Send key sequence `keys` to interactive terminal agent `target` via RPC or CLI fallback."""
+    """Send key sequence `keys` to interactive terminal agent `target` via RPC or stdin fallback."""
     key_list = [str(key) for key in keys]
     if not key_list:
         return
     rpc_params: dict[str, object] = {"target": target, "keys": key_list}
     if key_delay_ms is not None and key_delay_ms >= 0:
         rpc_params["key_delay_ms"] = int(key_delay_ms)
-    rpc_result = await call_terminal_rpc(
-        session,
-        "agent.send_keys",
-        rpc_params,
-    )
-    if rpc_result is not None:
-        return
-    await run_terminal(
-        ["agent", "send-keys", target, *key_list],
-        session,
-        capture_output=True,
-    )
+    await call_terminal_rpc_or_stdin(session, "agent.send_keys", rpc_params)
 
 
 async def read_terminal_agent(

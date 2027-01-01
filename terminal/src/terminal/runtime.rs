@@ -453,9 +453,16 @@ impl TerminalRuntime {
     pub fn queue_key_sequence(
         &self,
         steps: Vec<(Bytes, std::time::Duration)>,
-        on_complete: Option<Box<dyn FnOnce(std::io::Result<()>) + Send + 'static>>,
-    ) -> std::io::Result<Option<std::sync::mpsc::Receiver<std::io::Result<()>>>> {
-        self.0.queue_key_sequence(steps, on_complete)
+        on_complete: Box<dyn FnOnce(std::io::Result<()>) + Send + 'static>,
+    ) {
+        self.0.queue_key_sequence(steps, on_complete);
+    }
+
+    pub fn send_key_sequence_sync(
+        &self,
+        steps: Vec<(Bytes, std::time::Duration)>,
+    ) -> std::io::Result<()> {
+        self.0.send_key_sequence_sync(steps)
     }
 
     pub(crate) fn validate_input_submission(&self, bytes: &[u8]) -> std::io::Result<()> {

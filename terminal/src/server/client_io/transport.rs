@@ -5,7 +5,9 @@
 //! `HeadlessServer`.
 
 use std::collections::VecDeque;
-use std::io::{self, Write};
+use std::io;
+#[cfg(any(unix, test))]
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SendError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1049,6 +1051,9 @@ fn write_framed_bytes(stream: &mut LocalStream, data: &[u8]) -> bool {
         debug!(err = %err, "client write failed, closing writer");
         return false;
     }
+    // On Windows, `NamedPipe::flush()` calls `FlushFileBuffers()`, which ignores
+    // `PIPE_NOWAIT` and blocks indefinitely if the client stops reading.
+    #[cfg(unix)]
     if let Err(err) = stream.flush() {
         debug!(err = %err, "client flush failed, closing writer");
         return false;

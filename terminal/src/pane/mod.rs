@@ -11,9 +11,7 @@ use portable_pty::CommandBuilder;
 #[cfg(all(test, unix))]
 use portable_pty::{native_pty_system, PtySize};
 use ratatui::{layout::Rect, Frame};
-#[cfg(test)]
-use tokio::sync::watch;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use tracing::{error, info, warn};
 
 use crate::detect::{Agent, AgentState};
@@ -1563,6 +1561,56 @@ pub struct PaneRuntime {
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
     detect_handle: Option<tokio::task::AbortHandle>,
+    key_sequences: KeySequenceQueue,
+}
+
+struct KeySequenceQueue {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    closed_tx: watch::Sender<bool>,
+}
+
+impl Default for KeySequenceQueue {
+    fn default() -> Self {
+        let (closed_tx, _closed_rx) = watch::channel(false);
+        Self {
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+            closed_tx,
+        }
+    }
+}
+
+impl KeySequenceQueue {
+    fn is_closed(&self) -> bool {
+        *self.closed_tx.borrow()
+    }
+
+    fn shutdown(&self) {
+        let _ = self.closed_tx.send(true);
+    }
+}
+
+#[derive(Clone)]
+enum KeySequenceSink {
+    Actor(PtyIoActorHandle),
+    #[cfg(test)]
+    TestChannel(mpsc::Sender<Bytes>),
+}
+
+impl KeySequenceSink {
+    fn send_step(&self, bytes: Bytes) -> std::io::Result<()> {
+        match self {
+            KeySequenceSink::Actor(actor) => {
+                if crate::pty::actor::is_preempt_control_bytes(&bytes) {
+                    actor.try_write_priority_user_input(bytes)
+                } else {
+                    actor.try_write_user_input(bytes)
+                }
+            }
+            #[cfg(test)]
+            KeySequenceSink::TestChannel(sender) => sender.try_send(bytes),
+        }
+        .map_err(|err| std::io::Error::other(err.to_string()))
+    }
 }
 
 enum PaneRuntimeIo {
@@ -1636,114 +1684,14 @@ impl PaneRuntimeIo {
         }
     }
 
-    fn queue_key_sequence(
-        &self,
-        steps: Vec<(Bytes, std::time::Duration)>,
-        on_complete: Option<Box<dyn FnOnce(std::io::Result<()>) + Send + 'static>>,
-    ) -> std::io::Result<Option<std::sync::mpsc::Receiver<std::io::Result<()>>>> {
-        let mut iter = steps.into_iter().filter(|(bytes, _)| !bytes.is_empty());
-        let Some((first_bytes, first_delay)) = iter.next() else {
-            if let Some(callback) = on_complete {
-                callback(Ok(()));
-                return Ok(None);
-            }
-            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-            let _ = reply_tx.send(Ok(()));
-            return Ok(Some(reply_rx));
-        };
-        let remaining: Vec<(Bytes, std::time::Duration)> = iter.collect();
-        if remaining.is_empty() {
-            let result = if crate::pty::actor::is_preempt_control_bytes(&first_bytes) {
-                self.try_send_priority_bytes(first_bytes)
-            } else {
-                self.try_send_bytes(first_bytes)
-            }
-            .map_err(|err| std::io::Error::other(err.to_string()));
-            if let Some(callback) = on_complete {
-                callback(result);
-                return Ok(None);
-            }
-            result?;
-            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-            let _ = reply_tx.send(Ok(()));
-            return Ok(Some(reply_rx));
-        }
-
-        let (reply_tx, reply_rx) = if on_complete.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-        let (handoff_tx, handoff_rx) =
-            std::sync::mpsc::channel::<(std::time::Duration, Vec<(Bytes, std::time::Duration)>)>();
+    fn key_sequence_sink(&self) -> KeySequenceSink {
         match self {
-            PaneRuntimeIo::Actor(actor) => {
-                let actor = actor.clone();
-                crate::thread_spawn::spawn_named("herdr-agent-keys", move || {
-                    let Ok((mut delay, rest)) = handoff_rx.recv() else {
-                        return;
-                    };
-                    let mut final_result = Ok(());
-                    for (bytes, next_delay) in rest {
-                        if !delay.is_zero() {
-                            std::thread::sleep(delay);
-                        }
-                        let send_res = if crate::pty::actor::is_preempt_control_bytes(&bytes) {
-                            actor.try_write_priority_user_input(bytes)
-                        } else {
-                            actor.try_write_user_input(bytes)
-                        };
-                        if let Err(err) = send_res {
-                            final_result = Err(std::io::Error::other(err.to_string()));
-                            break;
-                        }
-                        delay = next_delay;
-                    }
-                    if let Some(callback) = on_complete {
-                        callback(final_result);
-                    } else if let Some(reply_tx) = reply_tx {
-                        let _ = reply_tx.send(final_result);
-                    }
-                })?;
-            }
+            PaneRuntimeIo::Actor(actor) => KeySequenceSink::Actor(actor.clone()),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { sender, .. } => {
-                let sender = sender.clone();
-                crate::thread_spawn::spawn_named("herdr-agent-keys", move || {
-                    let Ok((mut delay, rest)) = handoff_rx.recv() else {
-                        return;
-                    };
-                    let mut final_result = Ok(());
-                    for (bytes, next_delay) in rest {
-                        if !delay.is_zero() {
-                            std::thread::sleep(delay);
-                        }
-                        if let Err(err) = sender.try_send(bytes) {
-                            final_result = Err(std::io::Error::other(err.to_string()));
-                            break;
-                        }
-                        delay = next_delay;
-                    }
-                    if let Some(callback) = on_complete {
-                        callback(final_result);
-                    } else if let Some(reply_tx) = reply_tx {
-                        let _ = reply_tx.send(final_result);
-                    }
-                })?;
+                KeySequenceSink::TestChannel(sender.clone())
             }
         }
-        let first_res = if crate::pty::actor::is_preempt_control_bytes(&first_bytes) {
-            self.try_send_priority_bytes(first_bytes)
-        } else {
-            self.try_send_bytes(first_bytes)
-        };
-        if let Err(err) = first_res {
-            drop(handoff_tx);
-            return Err(std::io::Error::other(err.to_string()));
-        }
-        let _ = handoff_tx.send((first_delay, remaining));
-        Ok(reply_rx)
     }
 
     fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
@@ -2436,6 +2384,7 @@ impl PaneRuntime {
     }
 
     fn teardown_runtime(&mut self, background_reap: bool) {
+        self.key_sequences.shutdown();
         if let Some(handle) = self.detect_handle.take() {
             handle.abort();
         }
@@ -3307,6 +3256,7 @@ impl PaneRuntime {
             _job_guard: job_guard,
             compression,
             detect_handle,
+            key_sequences: KeySequenceQueue::default(),
         })
     }
 
@@ -3690,9 +3640,105 @@ impl PaneRuntime {
     pub fn queue_key_sequence(
         &self,
         steps: Vec<(Bytes, std::time::Duration)>,
-        on_complete: Option<Box<dyn FnOnce(std::io::Result<()>) + Send + 'static>>,
-    ) -> std::io::Result<Option<std::sync::mpsc::Receiver<std::io::Result<()>>>> {
-        self.io.queue_key_sequence(steps, on_complete)
+        on_complete: Box<dyn FnOnce(std::io::Result<()>) + Send + 'static>,
+    ) {
+        let steps: Vec<(Bytes, std::time::Duration)> = steps
+            .into_iter()
+            .filter(|(bytes, _)| !bytes.is_empty())
+            .collect();
+        if steps.is_empty() {
+            on_complete(Ok(()));
+            return;
+        }
+        if self.key_sequences.is_closed() {
+            on_complete(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "pane closed",
+            )));
+            return;
+        }
+        if steps.len() == 1 && crate::pty::actor::is_preempt_control_bytes(&steps[0].0) {
+            let bytes = steps.into_iter().next().expect("checked non-empty").0;
+            let result = self
+                .try_send_priority_bytes(bytes)
+                .map_err(|err| std::io::Error::other(err.to_string()));
+            on_complete(result);
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            on_complete(self.send_key_sequence_sync(steps));
+            return;
+        };
+        let sink = self.io.key_sequence_sink();
+        let lock = Arc::clone(&self.key_sequences.lock);
+        let mut closed_rx = self.key_sequences.closed_tx.subscribe();
+        handle.spawn(async move {
+            let _guard = tokio::select! {
+                biased;
+                _ = closed_rx.wait_for(|&closed| closed) => {
+                    on_complete(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "pane closed during key sequence",
+                    )));
+                    return;
+                }
+                guard = lock.lock() => guard,
+            };
+            if *closed_rx.borrow() {
+                on_complete(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "pane closed during key sequence",
+                )));
+                return;
+            }
+            for (bytes, delay_after) in steps {
+                if *closed_rx.borrow() {
+                    on_complete(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "pane closed during key sequence",
+                    )));
+                    return;
+                }
+                if let Err(err) = sink.send_step(bytes) {
+                    on_complete(Err(err));
+                    return;
+                }
+                if !delay_after.is_zero() {
+                    tokio::select! {
+                        biased;
+                        _ = closed_rx.wait_for(|&closed| closed) => {
+                            on_complete(Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "pane closed during key sequence",
+                            )));
+                            return;
+                        }
+                        () = tokio::time::sleep(delay_after) => {}
+                    }
+                }
+            }
+            on_complete(Ok(()));
+        });
+    }
+
+    pub fn send_key_sequence_sync(
+        &self,
+        steps: Vec<(Bytes, std::time::Duration)>,
+    ) -> std::io::Result<()> {
+        let sink = self.io.key_sequence_sink();
+        for (bytes, delay_after) in steps.into_iter().filter(|(bytes, _)| !bytes.is_empty()) {
+            if self.key_sequences.is_closed() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "pane closed during key sequence",
+                ));
+            }
+            sink.send_step(bytes)?;
+            if !delay_after.is_zero() {
+                std::thread::sleep(delay_after);
+            }
+        }
+        Ok(())
     }
 
     /// Preflight a complete API command without changing input queue semantics.
@@ -4106,6 +4152,7 @@ impl PaneRuntime {
                 _job_guard: None,
                 compression,
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
+                key_sequences: KeySequenceQueue::default(),
             },
             rx,
         )
@@ -5400,6 +5447,7 @@ mod tests {
             _job_guard: None,
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
+            key_sequences: KeySequenceQueue::default(),
         };
 
         assert!(runtime.try_send_focus_event(crate::ghostty::FocusEvent::Gained));
@@ -5442,6 +5490,7 @@ mod tests {
             _job_guard: None,
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
+            key_sequences: KeySequenceQueue::default(),
         };
 
         assert!(!runtime.try_send_focus_event(crate::ghostty::FocusEvent::Gained));

@@ -15,6 +15,7 @@ const AGENT_PROMPT_COMPLETION_TIMEOUT: Duration = Duration::from_secs(35);
 const AGENT_SEND_KEYS_ESC_DELAY: Duration = Duration::from_millis(60);
 const AGENT_SEND_KEYS_SIGNAL_DELAY: Duration = Duration::from_millis(80);
 const MAX_AGENT_SEND_KEYS_DELAY: Duration = Duration::from_secs(5);
+const MAX_AGENT_SEND_KEYS_TOTAL_DURATION: Duration = Duration::from_secs(30);
 
 fn is_bare_escape_key(bytes: &[u8]) -> bool {
     matches!(bytes, b"\x1b" | b"\x1b[27u")
@@ -243,23 +244,16 @@ impl App {
             let _ = respond_to.send(agent_not_found(id, &params.target));
             return;
         };
-        let response_id = id.clone();
-        let cb_respond_to = respond_to.clone();
-        let queued = runtime.queue_key_sequence(
+        runtime.queue_key_sequence(
             steps,
-            Some(Box::new(move |result| {
+            Box::new(move |result| {
                 let response = match result {
-                    Ok(()) => encode_success(response_id, ResponseResult::Ok {}),
-                    Err(err) => {
-                        encode_error(response_id, "agent_send_keys_failed", err.to_string())
-                    }
+                    Ok(()) => encode_success(id, ResponseResult::Ok {}),
+                    Err(err) => encode_error(id, "agent_send_keys_failed", err.to_string()),
                 };
-                let _ = cb_respond_to.send(response);
-            })),
+                let _ = respond_to.send(response);
+            }),
         );
-        if let Err(err) = queued {
-            let _ = respond_to.send(encode_error(id, "agent_send_keys_failed", err.to_string()));
-        }
     }
 
     /// Runs every check that can reject a prompt without touching the pane.
@@ -565,6 +559,21 @@ impl App {
         };
         let explicit_delay = params.key_delay_ms.map(Duration::from_millis);
         let steps = plan_agent_key_steps(encoded, explicit_delay);
+        let total_delay = steps
+            .iter()
+            .map(|(_, delay)| *delay)
+            .fold(Duration::ZERO, Duration::saturating_add);
+        if total_delay > MAX_AGENT_SEND_KEYS_TOTAL_DURATION {
+            return Err(encode_error(
+                id.to_owned(),
+                "invalid_request",
+                format!(
+                    "agent.send_keys total inter-key delay ({}ms) exceeds {}-ms limit",
+                    total_delay.as_millis(),
+                    MAX_AGENT_SEND_KEYS_TOTAL_DURATION.as_millis()
+                ),
+            ));
+        }
         Ok((resolved.ws_idx, resolved.pane_id, steps))
     }
 
@@ -580,20 +589,8 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return agent_not_found(id, &params.target);
         };
-        match runtime.queue_key_sequence(steps, None) {
-            Ok(Some(completion)) => {
-                match completion.recv_timeout(AGENT_PROMPT_COMPLETION_TIMEOUT) {
-                    Ok(Ok(())) => encode_success(id, ResponseResult::Ok {}),
-                    Ok(Err(err)) => encode_error(id, "agent_send_keys_failed", err.to_string()),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        encode_error(id, "timeout", "agent send_keys timed out")
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        encode_error(id, "agent_send_keys_failed", "pty actor closed")
-                    }
-                }
-            }
-            Ok(None) => encode_success(id, ResponseResult::Ok {}),
+        match runtime.send_key_sequence_sync(steps) {
+            Ok(()) => encode_success(id, ResponseResult::Ok {}),
             Err(err) => encode_error(id, "agent_send_keys_failed", err.to_string()),
         }
     }
