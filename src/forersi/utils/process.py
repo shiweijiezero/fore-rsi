@@ -153,15 +153,21 @@ def _is_same_live_process(pid: int, expected_create_time: float | None) -> bool:
 
 def _snapshot_descendants_sync(
     root_pid: int,
+    root_create_time: float | None,
     host_pid: int,
-    existing_children: Sequence[psutil.Process],
+    existing_children: Sequence[tuple[psutil.Process, float | None]],
+    *,
+    include_root: bool = True,
 ) -> dict[int, tuple[psutil.Process, float | None]]:
-    """Collect recursive descendants and their creation times off the event loop."""
+    """Collect recursive descendants and their creation times off the event loop, skipping reused PIDs."""
     discovered: dict[int, tuple[psutil.Process, float | None]] = {}
     roots: list[psutil.Process] = []
-    with suppress(psutil.Error, OSError):
-        roots.append(psutil.Process(root_pid))
-    roots.extend(existing_children)
+    if include_root and root_pid > 0 and not _pid_reused_by_other(root_pid, root_create_time):
+        with suppress(psutil.Error, OSError):
+            roots.append(psutil.Process(root_pid))
+    for child, child_create_time in existing_children:
+        if not _pid_reused_by_other(child.pid, child_create_time):
+            roots.append(child)
     for parent in roots:
         with suppress(psutil.Error, OSError):
             for child in parent.children(recursive=True):
@@ -431,8 +437,20 @@ async def terminate_process_tree(
             --> `finally`: close Win32 `job` / `taskkill /T /F` on Windows or `SIGKILL` pgrps on POSIX
             --> kill all captured & newly spawned descendants --> shielded bounded `process.wait()`
     """
+    if process.returncode is not None:
+        if job is not None:
+            with suppress(OSError):
+                job.close()
+        return
+
     pid = process.pid
     host_pid = os.getpid()
+    if pid <= 0 or pid == host_pid:
+        if job is not None:
+            with suppress(OSError):
+                job.close()
+        return
+
     host_pgid: int | None = None
     if sys.platform != "win32":
         with suppress(ProcessLookupError, PermissionError, OSError):
@@ -443,18 +461,20 @@ async def terminate_process_tree(
     with suppress(psutil.Error, OSError):
         root_create_time = _capture_create_time(psutil.Process(pid))
 
-    async def snapshot_descendants() -> None:
+    async def snapshot_descendants(*, include_root: bool) -> None:
         discovered = await asyncio.to_thread(
             _snapshot_descendants_sync,
             pid,
+            root_create_time,
             host_pid,
-            tuple(child for child, _ in seen_children.values()),
+            tuple(seen_children.values()),
+            include_root=include_root,
         )
         for cid, entry in discovered.items():
             seen_children.setdefault(cid, entry)
 
     is_pgrp_leader = False
-    if sys.platform != "win32" and pid > 0 and pid != host_pgid:
+    if sys.platform != "win32" and pid != host_pgid:
         try:
             leader_pgid = os.getpgid(pid)
             is_pgrp_leader = leader_pgid == pid
@@ -466,10 +486,10 @@ async def terminate_process_tree(
             is_pgrp_leader = False
 
     try:
-        await snapshot_descendants()
+        await snapshot_descendants(include_root=True)
         if process.returncode is None and timeout > 0:
             if sys.platform != "win32":
-                if is_pgrp_leader:
+                if is_pgrp_leader and not _pid_reused_by_other(pid, root_create_time):
                     with suppress(ProcessLookupError, PermissionError, OSError):
                         os.killpg(pid, signal.SIGTERM)
                 _signal_posix_groups(
@@ -483,21 +503,32 @@ async def terminate_process_tree(
                 async with asyncio.timeout(timeout):
                     await process.wait()
     finally:
+
         async def _finish_kill_and_reap() -> None:
-            await snapshot_descendants()
+            await snapshot_descendants(include_root=process.returncode is None)
             if job is not None:
                 with suppress(OSError):
                     job.close()
+            root_reused = _pid_reused_by_other(pid, root_create_time)
             if sys.platform == "win32":
-                if process.returncode is None or seen_children:
+                if process.returncode is None and not root_reused:
                     with suppress(OSError, TimeoutError):
                         await _run_windows_taskkill_tree(pid, timeout=2.0)
             else:
-                if is_pgrp_leader:
+                if (
+                    is_pgrp_leader
+                    and not root_reused
+                    and (process.returncode is None or root_create_time is not None)
+                ):
                     with suppress(ProcessLookupError, PermissionError, OSError):
                         os.killpg(pid, signal.SIGKILL)
+                posix_targets: list[tuple[int, float | None]] = [
+                    (cid, ct) for cid, (_, ct) in seen_children.items()
+                ]
+                if process.returncode is None or root_create_time is not None:
+                    posix_targets.insert(0, (pid, root_create_time))
                 _signal_posix_groups(
-                    [(pid, root_create_time), *((cid, ct) for cid, (_, ct) in seen_children.items())],
+                    posix_targets,
                     signal.SIGKILL,
                     host_pgid=host_pgid,
                 )
@@ -512,14 +543,21 @@ async def terminate_process_tree(
             with suppress(OSError, TimeoutError):
                 await _reap_process_shielded(process, timeout=5.0)
             if seen_children:
-                with suppress(psutil.Error, OSError):
-                    await asyncio.to_thread(
-                        psutil.wait_procs,
-                        [child for child, _ in seen_children.values()],
-                        timeout=1.0,
-                    )
-                for cid, (child_proc, _) in seen_children.items():
-                    _reap_direct_posix_child(cid, proc=child_proc)
+                live_children = [
+                    child
+                    for cid, (child, ct) in seen_children.items()
+                    if not _pid_reused_by_other(cid, ct)
+                ]
+                if live_children:
+                    with suppress(psutil.Error, OSError):
+                        await asyncio.to_thread(
+                            psutil.wait_procs,
+                            live_children,
+                            timeout=1.0,
+                        )
+                for cid, (child_proc, ct) in seen_children.items():
+                    if not _pid_reused_by_other(cid, ct):
+                        _reap_direct_posix_child(cid, proc=child_proc)
 
         await shield_async_cleanup(_finish_kill_and_reap())
 
