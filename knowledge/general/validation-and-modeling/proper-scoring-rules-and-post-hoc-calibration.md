@@ -3,157 +3,77 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Strictly Proper Scoring Rules and Temperature Scaling Align Predicted Probabilities With Realized Frequencies
+# Strictly Proper Scoring Rules and Temperature Scaling Align Predicted Probabilities With Reality
 
-Thresholded accuracy and ROC-AUC ignore probability magnitude distortions, allowing overconfident neural networks or boosted trees to score high on ranking while bankrupting downstream expected-value routing, abstention, and speculative acceptance thresholds. Optimizing strictly proper scoring rules (Negative Log-Likelihood and Brier Score) and fitting post-hoc single-parameter Temperature Scaling on a held-out calibration split restores probability fidelity without altering argmax accuracy or overfitting small calibration sets.
+TL;DR: Evaluating probabilistic models with strictly proper scoring rules (log-loss and Brier score) instead of accuracy or ROC-AUC alone catches severe overconfidence, and fitting a single convex Temperature Scaling parameter $T > 0$ on held-out logits calibrates neural probabilities without altering argmax accuracy.
 
 ## Background and Motivation
 
-Whenever a model's output probability $\hat{p}(y = 1 \mid x)$ feeds a downstream decision rule (such as rejecting speculative draft tokens via $u < p_{\text{target}}(x) / p_{\text{draft}}(x)$, routing uncertain queries to a larger verifier when $\max_c \hat{p}_c < \tau$, or pricing expected risk $c_{\text{loss}} \cdot \hat{p}$), ranking order alone is insufficient. If a classifier predicts $\hat{p} = 0.98$ on events that actually occur $72\%$ of the time, thresholded accuracy and AUROC remain unchanged under any strictly monotone distortion of $\hat{p}$, yet downstream expected utility degrades sharply [1].
+Thresholded accuracy and ROC-AUC measure only ranking or hard decisions, so a modern deep network or boosted tree can post high AUC while outputting 0.99 confidence on events that occur 70% of the time [2]. Whenever downstream systems use predicted probabilities for expected-value betting, risk budgeting, selective abstention, or ensemble weighting, miscalibrated probabilities cause severe decision losses.
 
-Guo et al. [2] demonstrated that modern deep networks trained with weight decay, batch normalization, and prolonged cross-entropy minimization systematically push pre-softmax logits $z$ to large magnitudes while training accuracy already sits near $100\%$, inflating test Negative Log-Likelihood (NLL) and Expected Calibration Error (ECE) even as top-1 classification accuracy continues to inch upward.
-
-## Applicability
-
-Use strictly proper scoring decomposition and post-hoc Temperature Scaling whenever model scores drive probabilistic thresholds, risk-weighted routing, token sampling/rejection, or human-facing confidence intervals:
-
-```text
-Frozen validation logits Z [N, C] + labels y --> fit scalar T > 0 minimizing NLL(softmax(Z / T), y)
-                                             --> audit Brier = Reliability - Resolution + Uncertainty & ECE
-```
-
-Prefer single-parameter Temperature Scaling (one scalar parameter $T > 0$) whenever the held-out calibration split contains $N_{\text{cal}} \in [200, 10\,000]$ examples or $C > 2$ classes. Switch to non-parametric Isotonic Regression only on binary ($C = 2$) problems with large calibration sets ($N_{\text{cal}} \ge 10\,000$) and non-sigmoidal reliability curves where rank monotonicity holds cleanly.
+Gneiting and Raftery [1] proved that strictly proper scoring rules uniquely reward truthful probability forecasts, while Guo et al. [2] showed that one-parameter Temperature Scaling corrects neural network overconfidence reliably on held-out validation logits.
 
 ## Principles and Analysis
 
-### Strictly Proper Scoring Rules and Murphy's Brier Decomposition
+### Strictly Proper Scoring Rules and Brier Decomposition
 
-Let $Y \in \{0, 1\}^C$ denote the one-hot true outcome vector with true conditional distribution $q = \mathbb{P}(Y \mid X)$, and let $p \in \Delta^{C-1}$ denote the model's predicted probability vector. A scoring loss $S(p, y)$ is strictly proper [1] if and only if predicting the true probability $p = q$ uniquely minimizes expected loss:
+A scoring rule $S(p, y)$ is strictly proper if its expected loss $\mathbb{E}_{Y \sim q}[S(p, Y)]$ is uniquely minimized when the predicted distribution equals the true outcome distribution $p = q$ [1]. Two canonical strictly proper rules are negative log-likelihood (log-loss, sensitive to extreme confident errors) and the Brier score $\frac{1}{N}\sum_{i=1}^N (p_i - y_i)^2$.
 
-$$
-\mathbb{E}_{Y \sim q}[S(q, Y)] < \mathbb{E}_{Y \sim q}[S(p, Y)] \qquad \forall p \ne q
-$$
-
-Both multiclass Negative Log-Likelihood $\mathrm{NLL}(p, y) = -\sum_{c=1}^C y_c \ln p_c$ and multiclass Brier Score $\mathrm{BS}(p, y) = \sum_{c=1}^C (p_c - y_c)^2$ are strictly proper, whereas hard accuracy $\mathbb{I}[\arg\max p \ne \arg\max y]$, F1 score, and ECE alone are improper (a trivial constant predictor predicting the marginal base rate $\bar{y}$ achieves $\mathrm{ECE} = 0$ with zero discriminative power).
-
-Partitioning binary predictions into $M$ probability bins $B_1, \dots, B_M$ with bin count $n_m$, mean predicted probability $\bar{p}_m$, mean realized frequency $\bar{y}_m$, and global base rate $\bar{y}$ yields Murphy's [3] exact three-term Brier decomposition:
+Murphy [3] decomposed the Brier score across probability bins into three interpretable terms:
 
 $$
-\mathrm{BS}_{\text{binned}} = \underbrace{\frac{1}{N}\sum_{m=1}^M n_m (\bar{p}_m - \bar{y}_m)^2}_{\text{Reliability (lower is better)}} - \underbrace{\frac{1}{N}\sum_{m=1}^M n_m (\bar{y}_m - \bar{y})^2}_{\text{Resolution (higher is better)}} + \underbrace{\bar{y}(1 - \bar{y})}_{\text{Uncertainty (data intrinsic)}}
+\text{Brier} = \underbrace{\text{Reliability}}_{\text{calibration error }(\ge 0)} - \underbrace{\text{Resolution}}_{\text{class separation }(\ge 0)} + \underbrace{\text{Uncertainty}}_{\text{irreducible base rate } \bar{y}(1 - \bar{y})}
 $$
 
-Separating Reliability (calibration misfit) from Resolution (sharpness away from base rate $\bar{y}$) prevents mistaking an uninformative constant base-rate predictor ($\mathrm{Reliability} = 0$, $\mathrm{Resolution} = 0$) for a useful calibrated model.
+Lowering calibration error (Reliability) directly improves expected-value decisions even when ranking accuracy stays fixed.
 
-### Temperature Scaling: Maximum-Entropy Calibration With Zero Top-1 Rank Change
+### Convex One-Parameter Temperature Scaling
 
-Given frozen pre-softmax logit vector $z_i \in \mathbb{R}^C$, Temperature Scaling [2] rescales logits uniformly by one positive scalar $T > 0$ (inverse temperature $\beta = 1 / T > 0$):
-
-$$
-\hat{p}_c(z_i; T) = \frac{\exp(z_{i, c} / T)}{\sum_{j=1}^C \exp(z_{i, j} / T)}
-$$
-
-Minimize calibration-split NLL with respect to inverse temperature $\beta = 1 / T > 0$:
+Given unnormalized validation logits $z_i \in \mathbb{R}^K$, Temperature Scaling divides logits by a single scalar $T > 0$ before softmax [2]:
 
 $$
-\mathcal{L}(\beta) = \frac{1}{N_{\text{cal}}} \sum_{i=1}^{N_{\text{cal}}} \left( \ln \sum_{j=1}^C \exp(\beta z_{i, j}) - \beta z_{i, y_i} \right)
+\hat{q}_i = \mathrm{softmax}\!\left(\frac{z_i}{T}\right)
 $$
 
-Observe three mathematical guarantees of $\mathcal{L}(\beta)$:
-
-1. Exact convexity: $\frac{\partial^2 \mathcal{L}}{\partial \beta^2} = \frac{1}{N_{\text{cal}}} \sum_{i=1}^{N_{\text{cal}}} \mathrm{Var}_{c \sim \hat{p}(z_i; \beta)}[z_{i, c}] \ge 0$ (strictly positive whenever logits are non-constant), guaranteeing a unique global optimum found in under 15 Newton-Raphson iterations with zero local minima.
-2. Top-1 invariance: because $z_c \mapsto \beta z_c$ is strictly order-preserving for every $\beta > 0$, $\arg\max_c \hat{p}_c(z_i; T) = \arg\max_c z_{i, c}$, guaranteeing 0.00% degradation in top-1 classification accuracy or AUROC.
-3. Sample-efficiency immunity: fitting 1 scalar parameter across $C$ classes avoids the $C^2 + C$ parameter variance of full matrix Platt scaling, which severely overfits small $N_{\text{cal}} < 1,000$ calibration sets.
+Minimizing validation negative log-likelihood with respect to $\beta = 1 / T > 0$ is strictly convex in $\beta$ (with non-degenerate logits), guaranteeing a unique global optimum found in a few Newton or L-BFGS steps. Because dividing by $T > 0$ is strictly monotonic, Temperature Scaling preserves top-1 accuracy and class ranking identically while eliminating logit overconfidence [2].
 
 ## Method and Implementation
 
-The companion directory packages the convex Newton-Raphson Temperature Scaling solver, multiclass NLL/ECE evaluators, and Murphy's Brier decomposition in [temperature_calibration.py](./proper-scoring-rules-and-post-hoc-calibration/temperature_calibration.py) alongside its sub-second falsification probe in [verify_probe.py](./proper-scoring-rules-and-post-hoc-calibration/verify_probe.py). The core optimizer below minimizes convex inverse-temperature NLL $\mathcal{L}(\beta)$ in under 15 Newton steps while guaranteeing bit-exact top-1 argmax invariance [2]:
-
-```python
-from __future__ import annotations
-
-import numpy as np
-
-
-def _stable_softmax(logits: np.ndarray) -> np.ndarray:
-    shifted = logits - np.max(logits, axis=1, keepdims=True)
-    exps = np.exp(shifted)
-    return exps / np.sum(exps, axis=1, keepdims=True)
-
-
-def fit_temperature_scaling(
-    logits: np.ndarray,
-    labels: np.ndarray,
-    *,
-    max_newton_steps: int = 25,
-    tol: float = 1e-9,
-) -> float:
-    """Fit scalar temperature `T > 0` minimizing held-out NLL via 1-D convex Newton-Raphson."""
-    target_z = logits[np.arange(logits.shape[0]), labels]
-    beta = 1.0
-    for _ in range(max_newton_steps):
-        probs = _stable_softmax(beta * logits)
-        expected_z = np.sum(probs * logits, axis=1)
-        grad = float(np.mean(expected_z - target_z))
-        if abs(grad) <= tol:
-            break
-        var_z = np.sum(probs * (logits - expected_z[:, None]) ** 2, axis=1)
-        hess = max(1e-12, float(np.mean(var_z)))
-        beta = max(1e-4, min(100.0, beta - grad / hess))
-    return 1.0 / beta
-```
-
-Run the standalone falsification probe to verify NLL and ECE reduction with zero top-1 accuracy change, small-sample 10-class Matrix Platt overfitting, and Murphy's Brier Resolution check against a zero-ECE constant predictor:
-
-```bash
-python3 knowledge/general/validation-and-modeling/proper-scoring-rules-and-post-hoc-calibration/verify_probe.py
-```
+1. Always fit post-hoc calibrators (Temperature Scaling for multiclass neural logits [2], or Beta calibration [5] / isotonic regression for non-logistic tabular models) strictly on held-out out-of-fold validation predictions, never on training logits.
+2. Track log-loss, Brier score, and Expected Calibration Error (ECE) alongside ROC-AUC or accuracy, and plot a reliability diagram to inspect whether miscalibration is uniform temperature drift or asymmetric skew.
+3. Re-evaluate calibration under distribution shift rather than assuming in-distribution Temperature Scaling remains calibrated out-of-domain [4].
 
 ## Experimental Setup
 
-Gneiting and Raftery [1] established the characterization of strictly proper scoring rules, Murphy [3] derived the three-term Brier score decomposition, and Guo, Pleiss, Sun, and Weinberger [2] benchmarked Temperature Scaling against Vector/Matrix Platt Scaling, Histogram Binning, Isotonic Regression, and Bayesian Binning into Quantiles across ResNet, DenseNet, WideResNet, and NLP architectures on CIFAR-100, ImageNet, and text classification benchmarks.
+Guo et al. [2] benchmarked Temperature Scaling, vector/matrix scaling, Platt scaling, and isotonic regression across ResNet, DenseNet, and NLP classifiers on CIFAR-100, ImageNet, and 20 Newsgroups. Ovadia et al. [4] evaluated calibration durability under dataset shift across image, text, and tabular benchmarks.
 
-### Baseline Credibility and Conditional Premises
+## Results
 
-Temperature Scaling rests on two explicit distributional premises. First, `cal_logits` must be drawn from an unseen calibration fold (`N_cal >= 200`), never from the training set: on memorized training examples where training accuracy is 99.9%, fitting $T$ on training logits drives $T \to 0$ ($1 / T \to \infty$), making test overconfidence worse rather than better. Second, Temperature Scaling corrects uniform logit-scale inflation under in-distribution traffic; under severe covariate shift [4], calibration degrades across all post-hoc methods unless temperature adapts to input-density or ensemble disagreement.
+Across deep vision and text architectures, single-parameter Temperature Scaling reduced Expected Calibration Error by 50% to 85% (for example, dropping ResNet-110 CIFAR-100 ECE from 16.5% to 1.3%) with zero accuracy loss and far lower overfitting risk than multi-parameter matrix scaling [2]. Under covariate shift, however, post-hoc temperature scaling alone degrades alongside uncalibrated models, requiring ensemble diversity or shift-aware recalibration [4].
 
-## Results and Boundaries
+## Applicability and Boundaries
 
-Optimizing proper scoring rules paired with held-out Temperature Scaling fixes confidence distortion at negligible computational cost:
+Use strictly proper scoring rules whenever decisions depend on probability magnitudes (pricing, triage, routing, abstention, ensembling), and apply Temperature Scaling as the default first-line calibrator for neural classifiers.
 
-| Post-Hoc Calibration Method | Free Parameters ($C$ classes) | Preserves Exact Top-1 Accuracy? | Small-$N_{\text{cal}}$ ($<500$) Behavior | Typical In-Distribution ECE |
-| --- | --- | --- | --- | --- |
-| Uncalibrated logits ($T = 1$) | 0 | Baseline | Overconfident ($\mathrm{ECE} \approx 0.10\text{ to }0.25$) | Poor |
-| Temperature Scaling ($z / T$) | 1 | Yes (100% invariant) | Converges globally in under 2 ms | 0.01 to 0.04 (best on multiclass) |
-| Vector / Matrix Platt ($W z + b$) | $2C$ or $C^2 + C$ | No (alters decision boundaries) | Overfits NLL and drops top-1 accuracy | Degrades as $C$ grows |
-| Isotonic Regression (1-vs-rest) | $O(N_{\text{cal}})$ monotonic steps | Approximate | Overfits stairs below $N_{\text{cal}} = 2\,000$ | Strong only on $C = 2$, $N_{\text{cal}} \ge 10^4$ |
+Keep two limits in mind:
 
-### Crossover Where Non-Parametric Isotonic Calibration Beats Scalar Temperature
-
-Scalar Temperature Scaling can adjust only global entropy sharpness via $z / T$ and cannot bend an asymmetric S-shaped reliability curve caused by boosted decision trees (`XGBoost` / `LightGBM` margin saturation near 0 and 1) or positive-negative class subsampling. On binary tabular tasks ($C = 2$) with $N_{\text{cal}} \ge 10,000$ held-out rows where empirical reliability plots show non-sigmoidal kinks, cross-validated Isotonic Regression or Beta Calibration [5] achieves lower Brier Reliability than a single scalar $T$.
+- Non-monotonic or skewed score distributions: Boosted trees or SVM margins can exhibit asymmetric S-shaped miscalibration that a single scalar $T$ cannot fix; compare Beta calibration [5] or out-of-fold isotonic regression (when validation $N \ge 1000$).
+- Distribution shift: Calibration fit on stationary validation data does not transfer automatically across domain or temporal shift [4]; monitor live realized frequencies and recalibrate on recent labeled windows.
 
 ## Pitfalls and Troubleshooting
 
-### Optimizing or Reporting ECE Without a Proper Scoring Rule
+### Fitting Temperature Scaling on Training Logits
 
-Minimizing ECE directly allows trivial collapse toward the marginal class prior ($\hat{p}_i \equiv \bar{y}$), driving $\mathrm{ECE} \to 0$ while destroying discriminative Resolution. Always pair ECE with NLL or Murphy's Brier decomposition (`Reliability` and `Resolution` reported side by side).
+Training logits are far sharper than unseen test logits; fitting $T$ on training data underestimates overconfidence and leaves test probabilities miscalibrated. Always fit $T$ on clean out-of-fold or held-out validation logits.
 
-### Fitting Temperature on the Training Split Instead of Held-Out Validation
+### Treating ECE Alone as a Training Objective
 
-On overparameterized models with near-zero training error, minimizing training NLL pushes $T < 1$ (sharpening probabilities toward 0 and 1), which compounds test-set log-loss explosion. Fit $T$ strictly on an out-of-fold validation split ([leakage-free-split-first-validation-pipelines](../validation-and-modeling/leakage-free-split-first-validation-pipelines.md)).
-
-### Applying Temperature After Log-Softmax Truncation or Top-$k$ Masking
-
-Dividing truncated top-$k$ log-probabilities by $T$ and renormalizing differs mathematically from dividing full-vocabulary pre-softmax logits by $T$ whenever tail mass outside top-$k$ varies across tokens (critical in speculative decoding rejection sampling $p_{\text{target}}(x) / p_{\text{draft}}(x)$). Apply temperature scaling before vocabulary truncation whenever exact distribution ratios are required.
-
-### Reopening Input-Dependent Temperature (`PTS`) on Heterogeneous Domains
-
-When one router or verifier serves a mixture of domains with sharply different intrinsic noise floors (for example deterministic math proofs mixed with open-ended creative prompts), a single global scalar $T$ under-confidences math while over-confidencing open chat. Re-open domain-conditioned or 2-parameter feature-norm temperature scaling once $N_{\text{cal}} \ge 5,000$ stratified samples span all active domains.
+Expected Calibration Error can be driven to zero trivially by predicting the constant base rate $\bar{y}$ on every example (zero Resolution). Always evaluate ECE jointly with strictly proper log-loss or Brier score [1, 3].
 
 ## Related Work
 
-Gneiting and Raftery [1] unified proper scoring theory, Murphy [3] decomposed quadratic probability error into Reliability and Resolution, Kull, Silva Filho, and Flach [5] introduced two-shape Beta Calibration for bounded binary scores, Guo et al. [2] established Temperature Scaling for modern neural networks, and Ovadia et al. [4] quantified calibration decay under dataset shift.
-
-Within the general knowledge package, isolate the held-out calibration split using [leakage-free-split-first-validation-pipelines](../validation-and-modeling/leakage-free-split-first-validation-pipelines.md), evaluate paired Brier and NLL deltas across model candidates with [paired-variance-reduction-and-tail-sensitive-metrics](../validation-and-modeling/paired-variance-reduction-and-tail-sensitive-metrics.md), and monitor sequential calibration drift via [anytime-valid-sequential-screening-and-proxy-calibration](../research-and-learning/anytime-valid-sequential-screening-and-proxy-calibration.md).
+- Guarantee clean out-of-fold calibration splits with [leakage-free-split-first-validation-pipelines](leakage-free-split-first-validation-pipelines.md).
+- Compare log-loss and Brier improvements with paired variance reduction in [paired-variance-reduction-and-tail-sensitive-metrics](paired-variance-reduction-and-tail-sensitive-metrics/paired-variance-reduction-and-tail-sensitive-metrics.md).
 
 ## References
 

@@ -3,6 +3,5 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Kernel design
-
-- [Single-Pass Epilogue Fusion, Dual-Constraint Occupancy Staggering, and Persistent Stream-K Scheduling Eliminate HBM and Wave Cliffs](layout-aware-operator-fusion-and-persistent-tile-scheduling.md): Unfused normalization, multi-stream hyper-connection, and quantization chains bounce identical activation tensors back and forth across HBM, while exceeding half-CU shared-memory or register budgets and assigning output tiles statically across compute units trigger 2x wave serialization cliffs. Fusing memory-bound producer-consumer chains in registers…
+# Kernel Design
+- [Single-Pass Epilogue Fusion, Occupancy Bounds, and Stream-K Scheduling Eliminate HBM and Wave Cliffs](layout-aware-operator-fusion-and-persistent-tile-scheduling.md): Fusing memory-bound elementwise chains (residual-add, RMSNorm, RoPE, and dynamic quantization) into single HBM passes, respecting per-SM register and shared-memory occupancy cliffs, and using persistent Stream-K work decomposition eliminate wasted memory round-trips and tail-wave GPU idle time.

@@ -3,6 +3,5 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Moe execution
-
-- [Tile-Aligned Grouped GEMMs, Roofline-Gated Expert Load Balancing, and BF16-Parity Fused Quantization Optimize MoE Serving](fused-grouped-gemm-and-online-expert-load-balancing.md): Routing sparse Mixture-of-Experts (MoE) tokens onto static placements suffers from Tensor-Core tile-padding waste at low token density and hot-expert straggler stalls at high concurrency, while replicating experts indiscriminately in the weight-bandwidth-bound regime or skipping intermediate BF16 rounding in fused dynamic quantization degrades decode…
+# Moe Execution
+- [Tile-Aligned Grouped GEMMs and Redundant Expert Load Balancing Optimize Sparse MoE Serving](fused-grouped-gemm-and-online-expert-load-balancing.md): Pairing contiguous or masked tile-aligned Grouped GEMMs (`DeepGEMM` / `MegaBlocks`) with periodic redundant-expert replication and LPT bin packing (`EPLB`) eliminates both launch-fragmentation overhead and hot-expert straggler stalls across Expert-Parallel GPUs.

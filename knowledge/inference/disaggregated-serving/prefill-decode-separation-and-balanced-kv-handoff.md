@@ -3,159 +3,77 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Prefill-Decode Disaggregation and Layer-Streamed RDMA KV Handoffs Eliminate Cross-Phase Interference
+# Prefill-Decode Disaggregation and Layer-Streamed RDMA KV Handoffs Eliminate Phase Interference
 
-Colocating compute-bound long-prompt prefills and bandwidth-bound autoregressive decodes on the same GPU replica forces a single parallelism layout to compromise both phases while coupling tail decode jitter to prompt bursts. Separating prefill and decode onto phase-specialized GPU pools sized by fluid capacity balance, coalescing contiguous page transfers over PCIe-affine striped RDMA, and gating decode admission on full-shard completion maximize cluster goodput under simultaneous TTFT and TPOT SLOs.
+TL;DR: Separating compute-bound prefill and bandwidth-bound decode onto independently parallelized GPU pools connected via layer-pipelined RDMA KV transfers decouples TTFT from TPOT jitter and lets each phase choose its optimal parallelism and hardware sizing.
 
 ## Background and Motivation
 
-Even with dynamic chunked prefill ([chunked-prefill-budgets-and-kv-watermark-admission](../engine-scheduling/chunked-prefill-budgets-and-kv-watermark-admission.md)), colocated serving hits three structural walls on frontier models (60B to 671B dense, hybrid, and MoE) once prompt lengths reach 3K to 64K tokens [1, 2]:
+Colocating prefill and decode on the same GPU replica creates two structural compromises [1, 3]. First, a long prompt prefill saturates compute cores and injects tens to hundreds of milliseconds of latency jitter into every co-scheduled decode request. Second, prefill benefits from lower tensor parallelism (minimizing AllReduce communication on compute-heavy GEMMs), whereas high-concurrency decode benefits from larger memory-bandwidth pools and data-parallel attention or expert parallelism.
 
-- Incompatible optimal parallelism topologies: prefill is compute-bound (TTFT scales best with intra-node TP8 or interleaved CP8 at small batch sizes), whereas MoE decode is memory-bandwidth and expert-capacity bound (TPOT and throughput peak at wide DP16/EP16 or EP32 across 64 to 256 concurrent sequences) [1, 3].
-- Piggyback interference and quadratic chunk rereads: holding TPOT under 25 ms forces colocated chunked prefill to slice a 24K prompt into dozens of small chunks that reread prior KV blocks, inflating TTFT by 1.8x to 3x while consuming 25% to 35% of every decode step's latency budget [1].
-- Asymmetric memory footprints and incomplete-handoff hazards: prefill requires large transient workspaces and releases KV immediately after transfer, whereas decode holds long-lived KV and recurrent state pools [2], and admitting a request on decode before every striped KV and recurrent state shard returns `ret == 0` silently reads uninitialized HBM.
-
-## Applicability
-
-Transition from colocated continuous batching to Prefill-Decode (PD) disaggregation [1, 2, 3] whenever serving 16 or more GPUs under simultaneous TTFT and TPOT SLOs on hardware equipped with high-bandwidth RDMA (100 to 400 Gbps RoCEv2 or InfiniBand rails) or intra-rack NVLink:
-
-```text
-Incoming prompt (L_in tokens)
-  --> Prefill Pool (N_P instances, TP8 / CP8 compute-tuned):
-        Reserve target decode KV/state slots; coalesce adjacent pages & stripe layer-wise RDMA
-  --> Layer-streamed multi-NIC RDMA (overlaps layers 0..L-2 behind prefill compute)
-  --> Decode Pool (N_D instances, DP/EP bandwidth-tuned, graphed at s_q=1 or MTP s_q=6):
-        Gate KVPoll.Success strictly on all required_dst_info_num shards == 0 -> jitter-free decode
-```
-
-### Three-Tier Cross-Platform Applicability Scope
-
-- Tier 1 universal core: three-pipe fluid capacity balance $\Lambda_{\max} = \min(N_P \mu_P, N_D \mu_D, \mu_{\text{RDMA}})$ [1, 3], layer-wise pipelined RDMA hiding behind compute [2], closed-loop token-flow conservation ceiling $\Theta_{\max}^{\text{PD}}$, pre-launch decode slot reservation preventing prefill HBM deadlocks, and full-shard zero-error completion barriers before decode admission hold across all GPU vendors, RDMA fabrics, and serving frameworks.
-- Tier 2 recalibrated parameters: size $N_P : N_D$ from workload $\bar{L}_{\text{in}} / \bar{L}_{\text{out}}$ and prefix hit rate $h_{\text{cache}}$ (1P2D on reasoning/speculative decode versus 2P1D on prompt-heavy RAG), calibrate per-token transfer bytes $b_{\text{KV,model}}$ (raw MHA/GQA versus 7x..14x smaller MLA plus BF16 recurrent state), and stripe across PCIe-root-affine NIC rails $\text{BW}_{\text{striped}}$.
-- Tier 3 fabric and framework specifics: coalesce only page runs that are physically contiguous on both source and destination pools in Mooncake `batch_transfer_sync` [4], stripe layer slices across CP-TP ranks sharing identical KV replicas, and stay on colocated chunked prefill over narrow 10..25 Gbps TCP Ethernet with uncompressed MHA KV caches.
+Disaggregated serving architectures (DistServe [1], Splitwise [3], Mooncake [2], and TetriInfer [5]) split prefill and decode into specialized pools and stream KV caches directly across high-speed RDMA fabrics.
 
 ## Principles and Analysis
 
-### Three-Stage Fluid Capacity Balance and Closed-Loop Throughput Ceiling
+### Phase Specialization and Handoff Overlap
 
-Partition $G_{\text{total}}$ GPUs into $N_P$ prefill instances ($g_P$ GPUs each) and $N_D$ decode instances ($g_D$ GPUs each) with $N_P g_P + N_D g_D \le G_{\text{total}}$ [1, 3]. With prefix hit rate $h_{\text{cache}} \in [0, 1)$, uncached prompt length $\bar{L}_{\text{in}} = (1 - h_{\text{cache}}) L_{\text{prompt}}$, transferred tokens $L_{\text{xfer}}$, generated length $\bar{L}_{\text{out}}$, total model KV-plus-state bytes per token $b_{\text{KV,model}}$, instance rates $\mu_P = \text{TokRate}_P(\bar{L}_{\text{in}}) / \bar{L}_{\text{in}}$ and $\mu_D = (B_D^\star / \mathrm{TPOT}(B_D^\star)) / \bar{L}_{\text{out}}$, and per-rail NIC bandwidth $\text{BW}_{\text{NIC}}$ across $m_P, m_D$ rails [2]:
+Let one request of prompt length $L_p$ generate $M_{\text{KV}}(L_p)$ bytes of KV cache across $N_L$ transformer layers, while the cluster interconnect delivers effective RDMA bandwidth $B_{\text{net}}$ per prefill-decode link:
 
-$$
-\mu_{\text{RDMA}}(N_P, N_D) = \frac{\min(N_P m_P, N_D m_D) \, \text{BW}_{\text{NIC}}}{L_{\text{xfer}} \, b_{\text{KV,model}}}, \qquad \Lambda_{\max}(N_P, N_D) = \min\!\big(N_P \mu_P,\; N_D \mu_D,\; \mu_{\text{RDMA}}(N_P, N_D)\big)
-$$
+- Monolithic post-prefill transfer adds $T_{\text{xfer}} = M_{\text{KV}}(L_p) / B_{\text{net}}$ directly onto Time-to-First-Token (TTFT).
+- Layer-streamed (pipelined) transfer dispatches layer $\ell$'s KV pages asynchronously on a dedicated RDMA engine the instant layer $\ell$'s attention completes, hiding transfer time behind layers $\ell + 1 \dots N_L$. Total added handoff latency drops to $\max(0,\; T_{\text{xfer}} - T_{\text{prefill}}) + T_{\text{layer\_tail}}$ [2, 3].
 
-In a closed-loop benchmark of $N_{\text{req}}$ requests each of input $L_{\text{in}}$ and output $L_{\text{out}}$ where prefill processes $k_{\text{bucket}}$ requests per full bucket in median time $T_{\text{prefill}}$ with startup/drain tail $T_{\text{tail}}$, total cluster output token throughput cannot exceed the prefill-fed conservation ceiling:
+### Pool Sizing Ratio
 
-$$
-\Theta_{\max}^{\text{PD}} = \frac{N_{\text{req}} \cdot L_{\text{out}}}{\frac{N_{\text{req}}}{k_{\text{bucket}}} T_{\text{prefill}} + T_{\text{tail}}}
-$$
-
-Once decode optimizations push decode capacity above $N_P \mu_P$, further end-to-end throughput gains at high concurrency require shrinking $T_{\text{prefill}}$ directly ([sync-free-cp-prefill-overlap-and-pci-affine-late-binding](../disaggregated-serving/sync-free-cp-prefill-overlap-and-pci-affine-late-binding.md)).
-
-### Layer-Wise Pipelined KV Transfer Hiding and All-Shard Completion Barrier
-
-Posting asynchronous zero-copy RDMA transfers at each layer $l \in \{0, \dots, L_{\text{layers}} - 1\}$ [2, 4] overlaps layer $l$'s transfer $t_{\text{xfer,layer}} = S_{\text{layer}} / \text{BW}_{\text{striped}}$ behind layer $(l + 1)$'s compute $t_{\text{comp}} = T_{\text{prefill}} / L_{\text{layers}}$:
+To balance prefill and decode without starving either pool under arrival rate $\lambda$, average prompt length $\bar{L}_p$, and average output length $\bar{L}_o$, allocate $N_P$ prefill replicas and $N_D$ decode replicas so their sustainable request rates match:
 
 $$
-\Delta \mathrm{TTFT}_{\text{pipelined}} = \tau_{\text{ctrl}} + t_{\text{xfer,layer}} + (L_{\text{layers}} - 1) \max\!\big(0,\; t_{\text{xfer,layer}} - t_{\text{comp}}\big)
+N_P \cdot R_P(\bar{L}_p) \approx N_D \cdot R_D(\bar{L}_p, \bar{L}_o)
 $$
 
-When CP-TP source ranks stripe layer ranges (plus any hybrid recurrent state slabs) in parallel across multiple NICs, decode-side admission polling must track per-request shard arrival counts and transition to `KVPoll.Success` strictly when all required destination shards arrive with zero transport errors (`ret == 0`). Releasing a request into decode when $k < \text{required\_dst\_info\_num}$ shards have landed silently feeds stale KV or recurrent state rows into attention.
+Misbalancing the $N_P : N_D$ ratio leaves one pool idling while the other forms unbounded queues [1].
 
 ## Method and Implementation
 
-Upstream module coordinates are recorded in [code_refs.md](./prefill-decode-separation-and-balanced-kv-handoff/code_refs.md). The companion directory packages the integer $N_P : N_D$ capacity planner, layer-pipelined RDMA timeline model, closed-loop conservation ceiling, and all-shard completion barrier verifier in [pd_disaggregation.py](./prefill-decode-separation-and-balanced-kv-handoff/pd_disaggregation.py) alongside its sub-second falsification probe in [verify_probe.py](./prefill-decode-separation-and-balanced-kv-handoff/verify_probe.py):
-
-```python
-from __future__ import annotations
-
-import numpy as np
-
-
-def compute_pipelined_handoff_ms(
-    *,
-    num_layers: int,
-    prefill_total_ms: float,
-    kv_bytes_per_req: float,
-    striped_bw_bytes_per_s: float,
-    doorbell_ctrl_ms: float = 0.45,
-) -> tuple[float, float]:
-    """Return `(serial_handoff_ms, pipelined_exposed_handoff_ms)` across `num_layers`."""
-    layer_comp_ms = prefill_total_ms / float(num_layers)
-    layer_xfer_ms = (kv_bytes_per_req / float(num_layers)) / (striped_bw_bytes_per_s / 1000.0)
-    comp_done = np.arange(1, num_layers + 1, dtype=np.float64) * layer_comp_ms
-    rdma_finish = 0.0
-    for l_idx in range(num_layers):
-        rdma_finish = max(float(comp_done[l_idx]), rdma_finish) + layer_xfer_ms
-    serial_ms = doorbell_ctrl_ms + num_layers * layer_xfer_ms
-    exposed_ms = doorbell_ctrl_ms + max(0.0, rdma_finish - float(comp_done[-1]))
-    return serial_ms, exposed_ms
-
-
-def verify_all_shards_kv_handoff_barrier(
-    shard_return_codes: list[int],
-    *,
-    required_dst_shards: int,
-) -> str:
-    """Return `'Success'`, `'Failed'`, or `'Waiting'` enforcing full-shard RDMA completion."""
-    if any(code != 0 for code in shard_return_codes):
-        return "Failed"
-    if len(shard_return_codes) < required_dst_shards:
-        return "Waiting"
-    return "Success"
-```
-
-Run the standalone falsification probe to verify 2P1D-to-1P2D split shifts, $>95\%$ hiding of 24 ms KV transfers, slow-TCP uncompressed-MHA falsification, closed-loop conservation bounds, and incomplete-shard premature-decode blocking:
-
-```bash
-python3 -B knowledge/inference/disaggregated-serving/prefill-decode-separation-and-balanced-kv-handoff/verify_probe.py
-```
+1. Pre-allocate destination KV pages on the target decode worker before prefill begins (bootstrap handshake in SGLang's `MooncakeKVManager` [4]) so RDMA writes land directly into final paged memory without an intermediate host bounce buffer.
+2. Bind each GPU rank strictly to its PCIe-local RDMA NICs so KV transfers never cross host QPI/UPI inter-socket bridges.
+3. Transfer KV pages asynchronously layer by layer via a zero-copy RDMA engine (`TransferEngine` in Mooncake [4]) and poll completion non-blockingly (`KVPoll`) on the decode scheduler before admitting the request into active decode batches.
 
 ## Experimental Setup
 
-DistServe [1] evaluated PD disaggregation across 13B to 175B models on 32 NVIDIA A100 GPUs (2.0x to 4.48x dual-SLO goodput over colocated vLLM), Splitwise [3] demonstrated phase-specialized pools, and Mooncake [2, 4] deployed multi-NIC RDMA KV pools boosting long-context throughput up to 525%. Controlled single-NIC versus dual-root 4-NIC RoCEv2 striping (four 200 Gbps NICs per 8-GPU node) and closed-loop 1P2D conservation bounds were further verified on a 24-GPU $3 \times 8$ 1P2D cluster (one 8-GPU CP8 prefill node feeding two 8-GPU DP16/EP16 decode nodes of 64 GiB 104-CU GPUs) running 1,792 single-turn 3,072-input / 1,024-output requests on a W8A8 hybrid MLA+recurrent MoE model under `cold_start` and `--disable-radix-cache`.
+DistServe [1] evaluated prefill-decode disaggregation across 13B to 175B models on 32 NVIDIA A100 GPUs against colocated vLLM under joint TTFT and TPOT SLO constraints. Splitwise [3] analyzed phase-specialized GPU pools on H100/A100 clusters, and Mooncake [2] evaluated KV-centric disaggregated serving in production Kimi workloads over multi-NIC RDMA.
 
-## Results and Boundaries
+## Results
 
-Specializing phase parallelism, striping across PCIe-affine RDMA rails, and pipelining layer transfers decouple TTFT from TPOT while transparently separating network gains from kernel/schedule gains:
+DistServe achieved 2.0x to 4.48x higher dual-SLO goodput than colocated serving at equal GPU count by matching each phase's parallelism and removing prefill-induced decode stalls [1]. Mooncake demonstrated that KV-centric disaggregated scheduling with RDMA pooling sustains substantially higher long-context throughput under tight TTFT/TPOT budgets [2].
 
-| Serving Architecture & Ablation | Decode TPOT Jitter | KV Handoff / Network Effect | Verified Throughput / Goodput |
-| --- | --- | --- | --- |
-| Colocated continuous batching [1] | Coupled to prefill chunks | 0 ms (in-place HBM) | $1.0\times$ baseline |
-| Disaggregated PD + layer-streamed 4-NIC RDMA [2, 4] | 0.0 ms prefill interference | $<1.5$ ms exposed (1 layer) | $1.9\times\text{ to }2.8\times$ dual-SLO goodput |
-| Disaggregated identical kernel trunk: 1-NIC vs 4-NIC RDMA | 0.0 ms interference | 1x 200Gb vs 4x 200Gb dual-root | c=128: `1.51×` (1-NIC) -> `1.59×` vs `#0` (+5.10% NICs; +51.1% kernels vs `#0` base) |
-| Disaggregated PD over 10 Gbps TCP + raw MHA KV | 0.0 ms interference | $>12\,000$ ms stall | $<0.1\times$ (falsified; stay colocated) |
+## Applicability and Boundaries
 
-### Three-Tier Boundary Summary
+Use prefill-decode disaggregation on multi-node or multi-GPU deployments equipped with high-bandwidth RDMA (InfiniBand or RoCE) or NVLink fabrics serving mixed long-prompt and strict-TPOT workloads.
 
-- Tier 1 universal crossovers: stay colocated on short prompts ($\bar{L}_{\text{in}} \le 512$) with $>90\%$ local `RadixCache` hit rates or small $\le 4$-GPU footprints; disaggregate once uncached prompts exceed 1K tokens or wide-EP MoE decode diverges from TP/CP prefill topologies.
-- Tier 2 hardware recalibration: bind each GPU rank strictly to RDMA NICs on its local PCIe root complex (preventing 50% cross-root host-bridge contention), and recompute $\Theta_{\max}^{\text{PD}}$ whenever $T_{\text{prefill}}$ drops so decode per-rank request caps (`per_ep_rank_max_reqs`) absorb higher active concurrency safely.
-- Tier 3 transport safety: merge only source-and-destination physically contiguous page runs in `batch_transfer_sync`. Fail requests immediately on any non-zero RDMA return code, and hold `KVPoll.Waiting` until every required KV and recurrent-state shard arrives.
+Keep two crossover boundaries in mind:
+
+- Slow interconnect penalty: When $B_{\text{net}}$ is limited to 10–25 GbE TCP without RDMA, KV transfer latency for long prompts with large MHA/GQA caches can exceed chunked-prefill savings; stay colocated with chunked prefill until fabric bandwidth clears $T_{\text{xfer}} < T_{\text{prefill}}$ (or use compressed MLA caches that shrink $M_{\text{KV}}$ by >50x).
+- Single-node small scale: On 1 to 2 GPUs where splitting pools leaves too little memory for model weights on either side, colocated chunked prefill is strictly better.
 
 ## Pitfalls and Troubleshooting
 
-### Admitting Decode Before All Striped KV and State Shards Complete
+### Cross-Socket PCIe/NIC Misalignment
 
-When CP-TP prefill ranks stripe layer blocks and hybrid recurrent states across multiple RDMA calls, marking a request ready on the first arriving completion callback starts decode with zeroed or stale upper-layer KV pages. Enforce an exact shard barrier `completed_shards == required_dst_info_num` with `ret == 0` on every shard.
+Routing GPU 0's KV transfers through a NIC attached to CPU socket 1 forces every byte across the inter-socket link, halving effective RDMA throughput and adding tail latency. Pin GPU-to-NIC affinity from `nvidia-smi topo -m` (or equivalent PCIe topology map) at startup.
 
-### Pre-Allocating Decode KV Pages Too Late and Deadlocking Prefill HBM
+### Blocking the Prefill Pool While Waiting for Decode KV Capacity
 
-Computing a 16K prompt before confirming target decode page reservation exhausts the prefill node's transient KV pool when decode is full [2]. Reserve decode slot tickets prior to prefill launch (or stage via host DRAM [2, 4]) and bound pure-prefill radix-disabled KV pools to active in-flight capacity (`max(4 * M_prefill, 262144)` tokens) to free HBM for graph workspaces.
-
-### Sawtooth Prefill Bursts and Cross-Root Single-NIC Bottlenecks
-
-Binding all 8 GPUs on a dual-root server onto one RDMA NIC caps bandwidth at one quarter of four-NIC line rate, while dumping simultaneous full-bucket completions onto one decode rank spikes decode graph buckets. Pair dual-root NIC affinity with island-interleaved late-bound dispatch in [sync-free-cp-prefill-overlap-and-pci-affine-late-binding](../disaggregated-serving/sync-free-cp-prefill-overlap-and-pci-affine-late-binding.md).
+If prefill completes a long prompt before checking decode memory availability, completed KV pages sit pinned on prefill GPUs and cause head-of-line deadlock. Reserve decode KV pages during admission bootstrap before executing prefill, or offload overflow KV pages to a shared DRAM/SSD tier [2].
 
 ## Related Work
 
-Zhong et al. [1] and Patel et al. [3] established compute-versus-memory phase disaggregation; Hu et al. [5] combined chunking with disaggregated decode in TetriInfer; and Qin et al. [2, 4] built KV-centric multi-NIC RDMA pools in Mooncake.
-
-Within `knowledge/inference/`, optimize intra-prefill CP row-permutation equivariance and PCIe-affine late binding in [sync-free-cp-prefill-overlap-and-pci-affine-late-binding](../disaggregated-serving/sync-free-cp-prefill-overlap-and-pci-affine-late-binding.md), guard cross-island mailboxes and decode symmetric EP buffers in [lockfree-island-mailboxes-symmetric-ep-guards-and-recurrent-state-bounds](../parallelism-communication/lockfree-island-mailboxes-symmetric-ep-guards-and-recurrent-state-bounds.md), compress KV handoff bytes via [absorbed-mla-and-quantized-kv-layout-matching](../attention-state/absorbed-mla-and-quantized-kv-layout-matching.md), and compare single-pool chunking in [chunked-prefill-budgets-and-kv-watermark-admission](../engine-scheduling/chunked-prefill-budgets-and-kv-watermark-admission.md).
+- Compare disaggregation against colocated chunked prefill in [chunked-prefill-budgets-and-kv-watermark-admission](../engine-scheduling/chunked-prefill-budgets-and-kv-watermark-admission.md).
+- Pair disaggregated pools with cache- and queue-aware gateway routing in [cache-queue-aware-routing-and-deadline-admission](../routing-admission/cache-queue-aware-routing-and-deadline-admission.md).
 
 ## References
 
-- [1] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xuanzhe Liu, Xin Jin, and Hao Zhang, "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving," Proceedings of USENIX OSDI, pp. 193-210 (2024), Sections 3-5. [arXiv:2401.09670](https://arxiv.org/abs/2401.09670)
+- [1] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xuanzhe Liu, Xin Jin, and Hao Zhang, "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving," Proceedings of USENIX OSDI, pp. 193-210 (2024). [arXiv:2401.09670](https://arxiv.org/abs/2401.09670)
 - [2] Ruoyu Qin, Zheming Li, Weiran He, Mingxing Zhang, Yongwei Wu, Weimin Zheng, and Xinran Xu, "Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving," Proceedings of USENIX FAST (2025), Sections 3-4. [arXiv:2407.00079](https://arxiv.org/abs/2407.00079)
 - [3] Pratyush Patel, Esha Choukse, Chaojie Zhang, Aashaka Shah, Íñigo Goiri, Saeed Maleki, and Ricardo Bianchini, "Splitwise: Efficient Generative LLM Inference Using Phase Splitting," Proceedings of ACM/IEEE ISCA (2024). [arXiv:2311.18677](https://arxiv.org/abs/2311.18677)
-- [4] Mooncake Multi-NIC RDMA Transfer Engine and SGLang Mooncake Connector (`TransferEngine` and `MooncakeKVManager`). [kvcache-ai/Mooncake@c5e6d02e (transfer_engine.h)](https://github.com/kvcache-ai/Mooncake/blob/c5e6d02e/mooncake-transfer-engine/include/transfer_engine.h); [sgl-project/sglang@75fada63 (mooncake/conn.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/srt/disaggregation/mooncake/conn.py)
+- [4] Mooncake Multi-NIC RDMA Transfer Engine and SGLang Mooncake Connector (`TransferEngine` and `MooncakeKVManager`). [kvcache-ai/Mooncake@c5e6d02e (transfer_engine.h)](https://github.com/kvcache-ai/Mooncake/blob/c5e6d02e/mooncake-transfer-engine/include/transfer_engine.h); [sgl-project/sglang@75fada63 (mooncake/conn.py)](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/srt/disaggregation/mooncake/conn.py); [prefill.py](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/srt/disaggregation/prefill.py); [decode.py](https://github.com/sgl-project/sglang/blob/75fada63/python/sglang/srt/disaggregation/decode.py)
 - [5] Cunchen Hu et al., "Inference without Interference: Disaggregate LLM Inference for Mixed Downstream Workloads" (2024). [arXiv:2401.11181](https://arxiv.org/abs/2401.11181)

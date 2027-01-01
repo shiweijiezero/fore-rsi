@@ -3,7 +3,6 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Qubit routing
-
-- [Pauli-Axis Commutation DAGs Cancel Non-Adjacent CNOTs and Expose Maximal Two-Qubit KAK Superblocks](commutation-dag-cnot-cancellation-and-two-qubit-resynthesis.md): Adjacent peephole rules miss inverse gate pairs and mergeable rotations whenever commuting operations sit in between on shared wires. Tracking each wire's active Pauli commutation axis ($Z$-diagonal on CNOT controls and $R_z$, $X$-diagonal on CNOT targets and $R_x$) builds a true commutation quotient DAG that cancels non-adjacent `CNOT` pairs, folds…
-- [SABRE Bidirectional Layout and Decay-Weighted Routing Minimize Topology SWAP Overhead Without Exponential Search](sabre-bidirectional-swap-routing.md): Mapping an arbitrary quantum circuit onto a restricted physical coupling graph is NP-complete, and exact $A^*$ layer search [4] blows up in memory and runtime past 10 to 15 qubits. SABRE (SWAP-based Bidirectional heuristic search) [1] pairs a decay-weighted two-tier lookahead heuristic with forward-reverse circuit traversal to jointly optimize initial…
+# Qubit Routing
+- [Pauli-Axis Commutation DAGs Cancel Non-Adjacent CNOTs and Expose Two-Qubit KAK Superblocks](commutation-dag-cnot-cancellation-and-two-qubit-resynthesis.md): Tagging each gate-wire incidence by its local Pauli diagonalization axis ($Z$, $X$, or barrier $\perp$) lets linear-time sweeps cancel non-adjacent inverse gates across commuting intermediates and collect maximal two-qubit superblocks for optimal 0-to-3-CNOT Cartan KAK resynthesis.
+- [SABRE Bidirectional Layout and Decay-Weighted Routing Minimize Topology SWAP Overhead](sabre-bidirectional-swap-routing.md): Running forward-reverse SABRE layout discovery over a hardware coupling graph's shortest-path matrix, scoring candidate SWAPs by front-layer plus lookahead distance multiplied by a qubit-decay penalty, and fusing adjacent `CNOT + SWAP` pairs into 2 CNOTs scales smoothly to hundreds of qubits without exponential $A^*$ search blowup.

@@ -3,6 +3,5 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Measurement simulation
-
-- [Teacher-Forced Forward KL Divergence, Tail-Spike Gating, and Workload-Conservation Checks Certify Lossless Serving Optimizations](critical-path-roofline-and-teacher-forced-kl-verification.md): Comparing free-running greedy token strings overreacts to benign floating-point tie flips at a single bifurcating token while missing probability-mass corruption on non-argmax logits, and gating solely on average `mean_kl` lets single-token `max_kl` spikes or unaccepted speculative draft tokens slip past benchmarks. Evaluating both cold-flushed and…
+# Measurement Simulation
+- [Teacher-Forced Forward KL Divergence and Tail-Spike Gating Certify Lossless Serving Optimizations](teacher-forced-kl-parity-verification.md): Auditing optimized inference kernels with teacher-forced full-vocabulary forward KL divergence (or Schulman's unbiased non-negative `k3` estimator when only sampled log-probabilities are available) and gating on both `mean_kl` and `max_kl` catches localized silent corruption while ignoring benign greedy tie-flips.

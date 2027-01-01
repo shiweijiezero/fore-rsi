@@ -3,175 +3,78 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Phase-Polynomial Parity Factorization and Third-Order Reed-Muller Destruction Reduce T-Count Beyond Binary ZX Fusion
+# Phase-Polynomial Parity Factorization and Third-Order Reed-Muller Destruction Reduce T-Count
 
-Every Hadamard-free `{CNOT, CZ, S, T}` subcircuit acts diagonally up to an invertible $\mathbb{F}_2$ linear basis permutation, mapping $|x\rangle \mapsto e^{i \frac{\pi}{4} f(x)} |A x\rangle$ for a $\mathbb{Z}_8$-weighted parity polynomial $f(x)$ [1, 2]. Because binary ZX gadget fusion merges only identical parity sets, applying weight-4 punctured Reed-Muller 15-term parity flips [1, 2] collapses up to 14 distinct $T$-parities down to 1 $T$-gate while re-synthesizing the residual parity map $A$ via Patel-Markov-Hayes block-LU elimination.
+TL;DR: Representing Hadamard-free `{CNOT, CZ, S, T}` subcircuits as $\mathbb{Z}_8$ phase polynomials and applying Third-Order Duplicate and Destroy (`TODD`) reduces non-Clifford $T$-count beyond pairwise ZX fusion by exploiting 15-term punctured Reed-Muller Clifford identities.
 
 ## Background and Motivation
 
-In fault-tolerant surface-code compilation, magic-state distillation makes non-Clifford $T$ gates 50x to 100x costlier in spacetime volume than Clifford operations ($\mathrm{CNOT}$, $H$, and $S$). While ZX phase teleportation ([zx-phase-teleportation-t-reduction](../zx-calculus/zx-phase-teleportation-t-reduction.md)) excels at fusing conjugate $T / T^\dagger$ gates across Hadamard barriers without altering CNOTs, its `merge_phase_gadgets` rule merges two gadgets only when their parity target sets match identically ($y_1(x) = y_2(x)$).
+In fault-tolerant surface-code execution, magic-state distillation makes non-Clifford $T$ gates orders of magnitude more expensive in spacetime volume than Clifford gates (`CNOT`, `H`, `S`). Pairwise phase cancellation and ZX phase teleportation [5] merge matching single-parity rotations, yet miss multi-term cubic identities where 7 or 15 distinct odd-weight parities sum to a pure Clifford operation modulo 8.
 
-On Galois-field arithmetic (`gf(2^m)-mult`) and wide Hadamard-free oracle partitions, trivial gate commutations cancel interior Hadamards upfront and leave dozens of $T$ gates acting on pairwise distinct linear parities $y_1(x), \dots, y_m(x) \in \mathbb{F}_2^n$. Binary fusion stalls completely on distinct parities, yet over $\mathbb{Z}_8$ the 15 non-empty linear combinations of any four independent parities satisfy an exact cubic Clifford congruence that turns 14 $T$-gates into a single $T$-gate plus free Clifford $S$, $Z$, and $\mathrm{CZ}$ corrections.
-
-## Applicability
-
-Use $\mathbb{Z}_8$ phase-polynomial reduction whenever compiling Hadamard-free $\{\mathrm{CNOT}, \mathrm{CZ}, R_z(k\pi/4)\}$ partitions (or post-processing the Hadamard-free slices left behind after `teleport_reduce`) on tracks where $T$-count dominates total score and CNOT re-synthesis is permitted:
-
-```text
-{CNOT, CZ, S, T} block --> (Z_8 phase polynomial f(x), F_2 output matrix A)
-                       --> 15-term RM(1,4)* / TODD parity destruction + Clifford diff
-                       --> GraySynth parity-network T emission + PMH/SLP residual CNOT synthesis
-```
-
-### Three-Tier Cross-Platform Applicability Scope
-
-- Tier 1 universal core: $\mathbb{Z}_8$ cubic multilinear expansion of binary XOR parities, punctured Reed-Muller $\mathcal{RM}(n - 4, n)^*$ 15-term Clifford congruences [1, 2], and symmetric 3-tensor Waring-rank reduction [1, 7] hold across all fault-tolerant Clifford+$T$ representations (PyZX, TKET `PhasePolyBox` [8], and Feynman).
-- Tier 2 recalibrated parameters: cap per-slice active parity count at $m \le 350$ (after upstream `teleport_reduce` deduplication [5]) so TODD's $O(m^3 + n^3 m^2)$ kernel search finishes in seconds, and gate slice replacement on composite cost $w_T \Delta N_T > w_{\text{2q}} \Delta N_{\text{2q}}$ so zero-$T$-gain slices never suffer 20% to 150% CNOT inflation.
-- Tier 3 gate-set specifics: disable phase-polynomial $T$-destruction completely on continuous-angle NISQ hardware tracks where virtual-$Z$ frame updates execute $R_z(\theta)$ at zero physical error, and emit input-basis Clifford `CZ / S / Z` residuals strictly before wire parities scramble into $A x$.
+Amy and Mosca [2] proved that optimal $T$-count minimization on Hadamard-free `{CNOT, T}` circuits is equivalent to minimum-distance decoding of the punctured Reed-Muller code $\mathcal{RM}(n - 4, n)^*$, and Heyfron and Campbell (`TODD` [1]) provided a practical polynomial-time symmetric 3-tensor destructor that reaches near-optimal $T$-counts on reversible arithmetic blocks.
 
 ## Principles and Analysis
 
-### Exact Phase-Polynomial Representation of `{CNOT, CZ, S, T}` Blocks
+### Phase-Polynomial Representation Over $\mathbb{Z}_8$
 
-Track an $n$-bit symbolic parity vector $p_q \in \mathbb{F}_2^n$ on each wire $q \in \{0, \dots, n-1\}$, initialized to unit basis vectors $p_q = e_q$. Scanning the Hadamard-free block left-to-right updates parities and accumulates a $\mathbb{Z}_8$ parity table $w: \mathbb{F}_2^n \setminus \{0\} \to \{0, 1, \dots, 7\}$ [1, 4]:
-
-1. $\mathrm{CNOT}(c, t)$: updates wire $t$'s parity via $p_t \leftarrow p_t \oplus p_c \pmod 2$.
-2. $R_z(k \frac{\pi}{4})$ on wire $q$ (up to global phase $e^{-i k\pi/8}$, $|y\rangle \mapsto e^{i \frac{\pi}{4} k \cdot (p_q^\top x \bmod 2)} |y\rangle$): adds $w[p_q] \leftarrow (w[p_q] + k) \bmod 8$.
-3. $\mathrm{CZ}(a, b)$: because $2(u \cdot v) = u + v - (u \oplus v)$ for bits $u, v \in \{0, 1\}$, $e^{i \pi u v} = e^{i \frac{\pi}{4}(2 u + 2 v + 6(u \oplus v))}$, adding $+2$ to $p_a$, $+2$ to $p_b$, and $+6$ to $p_a \oplus p_b \pmod 8$.
-
-At the end of the block, the rows of $A = [p_0, \dots, p_{n-1}]^\top \in GL(n, \mathbb{F}_2)$ capture the exact output wire parities, every even weight $2 s$ ($s \in \{1, 2, 3\}$) is pure Clifford ($S$, $Z$, $S^\dagger$, and $\mathrm{CZ}$), and only parities $y$ with odd weight $w[y] \equiv 1 \pmod 2$ require one $T$ gate ($w \in \{1, 3, 5, 7\}$ splits into $1 \times T$ plus an even Clifford part $(w - 1) \bmod 8$).
-
-### Cubic Multilinear Equivalence and the 15-Term Weight-4 Identity
-
-Convert any binary parity $y \in \mathbb{F}_2^n$ with support $S = \{i : y_i = 1\}$ from $\oplus$ modulo 2 to ordinary integer arithmetic over $\mathbb{Z}_8$ using recursive identity $a \oplus b = a + b - 2 a b$. Because $2^3 = 8 \equiv 0 \pmod 8$, all degree-4 and higher monomials vanish identically modulo 8 (`MultiLinearPoly.add_parity` in PyZX [4]). Specifically, for binary variables $x_i \in \{0, 1\}$:
+Any Hadamard-free `{CNOT, S, T}` circuit on $n$ qubits implements a unitary action on computational basis states $|x\rangle$ ($x \in \mathbb{F}_2^n$):
 
 $$
-\bigoplus_{i \in S} x_i \equiv \sum_{i \in S} x_i - 2 \sum_{\substack{i < j \\ i, j \in S}} x_i x_j + 4 \sum_{\substack{i < j < k \\ i, j, k \in S}} x_i x_j x_k \pmod 8
+|x\rangle \mapsto e^{i \frac{\pi}{4} f(x)} |A x\rangle, \qquad f(x) = \sum_{p \in \mathbb{F}_2^n \setminus \{0\}} w_p \,(p^\top x \bmod 2) \pmod 8
 $$
 
-Observe the coefficients: linear terms $x_i$ correspond to single-qubit $T/S/Z$ gates, quadratic terms $2 x_i x_j$ carry even coefficient 2 (where $\mathrm{CZ}$ contributes $4 x_i x_j$ and paired even shifts synthesize cleanly), and cubic terms $4 x_i x_j x_k$ depend only on coefficients modulo 2 (values 0 or 4, representing $\mathrm{CCZ}$ signs). Consequently, two parity sums $\sum_m c_m (y_m^\top x \bmod 2)$ and $\sum_m c'_m ({y'_m}^\top x \bmod 2)$ differ purely by synthesizable Clifford gates ($S$, $Z$, and $\mathrm{CZ}$) if and only if their multilinear expansions match identically on:
-
-- Linear coefficients modulo 2 ($l_i \bmod 2$),
-- Quadratic coefficients modulo 2 after pairing ($q_{i, j} \bmod 2$ in units of 2, meaning modulo 4), and
-- Cubic coefficients modulo 2 ($c_{i, j, k} \bmod 2$, forming symmetric 3-tensors over $\mathbb{F}_2$).
-
-Consider four linearly independent parities $v_1, v_2, v_3, v_4 \in \mathbb{F}_2^n$ and the 15 non-empty subset XORs $u_\alpha = \bigoplus_{r=1}^4 \alpha_r v_r$ ($\alpha \in \mathbb{F}_2^4 \setminus \{0\}$). By inclusion-exclusion over $\mathbb{F}_2^4$, summing $(-1)^{|\alpha|-1} (u_\alpha^\top x \bmod 2)$ cancels every linear, quadratic, and cubic multilinear term identically modulo 8 [1, 2]:
+where $A \in GL(n, \mathbb{F}_2)$ is the invertible output parity matrix and $w_p \in \mathbb{Z}_8$ counts odd/even multiples of $\pi / 4$ on linear parity $p$. Expanding binary XOR into integer arithmetic yields a degree-3 multilinear polynomial modulo 8:
 
 $$
-\sum_{\emptyset \ne \alpha \in \mathbb{F}_2^4} (-1)^{|\alpha|-1} \left( \bigoplus_{r=1}^4 \alpha_r (v_r^\top x) \right) \equiv 0 \pmod 8
+(a \oplus b) = a + b - 2 a b, \qquad (a \oplus b \oplus c) = a + b + c - 2(a b + a c + b c) + 4 a b c
 $$
 
-Whenever a circuit currently has odd ($T$-gate) weights on $k > 7$ of those 15 parities $u_\alpha$ inside a 4-dimensional subspace $\mathrm{span}(v_1, v_2, v_3, v_4)$, subtracting the 15-term zero congruence flips all 15 odd/even parities, destroying $k$ $T$-gates and replacing them with $15 - k$ $T$-gates (for instance $14 \to 1$, $13 \to 2$, or $8 \to 7$) while recording the exact residual even linear and quadratic Clifford corrections ($S$, $Z$, and $\mathrm{CZ}$) from `MultiLinearPoly` [1, 4].
+Because degree-1 and degree-2 terms modulo 8 correspond solely to Clifford gates ($S$, $Z$, `CZ`), two phase polynomials differ by a pure Clifford circuit if and only if their degree-3 symmetric signature tensors $S_{i, j, k} = \sum_{p \mid w_p \text{ odd}} p_i p_j p_k \pmod 2$ are identical [1, 2].
+
+### TODD Third-Order Destruction and GraySynth Re-Synthesis
+
+Every nonzero vector in the nullspace of the odd-parity signature tensor corresponds to a 15-term $\mathcal{RM}(n - 4, n)^*$ Clifford congruence (for example, the 4-qubit identity collapsing 8 $T$-gates into 7 $T$-gates plus Cliffords, or 15 $T$-gates into pure Cliffords). `TODD` [1, 4] iteratively searches for pairs of odd-weight parities and nullspace shift vectors $z$ that collapse two or more odd weights into even (Clifford) weights, strictly decreasing $T$-count per step at $O(m^3 + n^3 m^2)$ time per removed $T$ gate.
+
+After `TODD` simplifies the parity multiset, `GraySynth` [3, 4] synthesizes the reduced phase polynomial back into a low-CNOT circuit using recursive co-factoring, followed by linear reversible synthesis of the final basis map $A$.
 
 ## Method and Implementation
 
-Upstream implementations in PyZX and Quantinuum TKET (`PhaseOptimisation.cpp` [8]) are indexed in [code_refs.md](./phase-polynomial-todd-third-order-t-reduction/code_refs.md). The companion directory packages the complete $\mathbb{Z}_8$ phase-polynomial extractor, 4D punctured Reed-Muller parity destructor, and PMH residual $\mathbb{F}_2$ CNOT synthesizer in [phase_poly_todd.py](./phase-polynomial-todd-third-order-t-reduction/phase_poly_todd.py) alongside its $2^n \times 2^n$ unitary equivalence and irreducibility probe in [verify_probe.py](./phase-polynomial-todd-third-order-t-reduction/verify_probe.py). The `MultiLinearZ8` accumulator below tracks linear, quadratic, and cubic $\mathbb{Z}_8$ coefficients and emits the exact Clifford $S$, $Z$, and $\mathrm{CZ}$ residual gates once third-order parity flips cancel all cubic differences [1, 4]:
-
-```python
-from __future__ import annotations
-
-PhaseGate = tuple[str, tuple[int, ...], int]
-
-
-class MultiLinearZ8:
-    """Exact Z_8 multilinear form l_i x_i + 2 q_{ij} x_i x_j + 4 c_{ijk} x_i x_j x_k."""
-
-    __slots__ = ("cubic", "linear", "quad")
-
-    def __init__(self) -> None:
-        self.linear: dict[int, int] = {}
-        self.quad: dict[tuple[int, int], int] = {}
-        self.cubic: set[tuple[int, int, int]] = set()
-
-    def add_parity(self, mask: int, weight_mod8: int) -> None:
-        """Add `weight_mod8 * (bigoplus_{i in mask} x_i)` into the multilinear Z_8 spectrum."""
-        w = weight_mod8 % 8
-        if w == 0 or mask == 0:
-            return
-        bits = [idx for idx in range(mask.bit_length()) if (mask >> idx) & 1]
-        for a_pos, i_q in enumerate(bits):
-            self.linear[i_q] = (self.linear.get(i_q, 0) + w) % 8
-            for b_pos in range(a_pos + 1, len(bits)):
-                j_q = bits[b_pos]
-                pair = (i_q, j_q)
-                self.quad[pair] = (self.quad.get(pair, 0) - w) % 4
-                if w & 1:
-                    for c_pos in range(b_pos + 1, len(bits)):
-                        triple = (i_q, j_q, bits[c_pos])
-                        if triple in self.cubic:
-                            self.cubic.remove(triple)
-                        else:
-                            self.cubic.add(triple)
-
-    def to_clifford_gates(self) -> list[PhaseGate]:
-        """Emit pure Clifford {ZPHASE(2/4/6), CZ} gates once all odd/cubic terms vanish."""
-        if (
-            self.cubic
-            or any(v & 1 for v in self.linear.values())
-            or any(v & 1 for v in self.quad.values())
-        ):
-            raise ValueError("Residual multilinear polynomial is non-Clifford.")
-        gates: list[PhaseGate] = [
-            ("ZPHASE", (q,), val) for q, val in sorted(self.linear.items()) if val in (2, 4, 6)
-        ]
-        gates.extend(("CZ", pair, 0) for pair, q_val in sorted(self.quad.items()) if q_val == 2)
-        return gates
-```
-
-Run the standalone falsification probe to confirm exact unitary equivalence on the 14-distinct-parity punctured Reed-Muller codeword ($14 \to 1$ $T$-gate), a 5-qubit embedded 11-parity subspace ($11 \to 4$ $T$-gates), and the $\le 7$-parity irreducibility floor:
-
-```bash
-python3 knowledge/quantum/exact-and-equality-saturation/phase-polynomial-todd-third-order-t-reduction/verify_probe.py
-```
+1. Run ZX phase teleportation (`teleport_reduce` [5]) across the whole circuit first to eliminate easy cross-Hadamard cancellations at zero CNOT inflation.
+2. Partition the circuit into maximal Hadamard-free `{CNOT, CZ, S, T}` phase-polynomial boxes (`PhaseOptimisation` in TKET [8] or PyZX `todd.py` [4]).
+3. Apply `TODD` to each box's odd-parity matrix, synthesize back via `GraySynth` plus block-LU parity fixup, and accept the replacement whenever the weighted cost $J = w_T N_T + w_{\text{2q}} N_{\text{CNOT}}$ strictly improves.
 
 ## Experimental Setup
 
-Heyfron and Campbell [1, 4] and Amy, Maslov, and Mosca [2, 6] evaluated phase-polynomial cubic factorization on standard ancilla-free reversible arithmetic benchmarks. Our probe verifies exact $2^n \times 2^n$ unitary equivalence on the 14-distinct-parity punctured Reed-Muller codeword ($14 \to 1$ $T$-gate, where standalone ZX phase teleportation remains stuck at 14 $T$-gates), a 5-qubit embedded 11-parity subspace ($11 \to 4$ $T$-gates), and the $\le 7$-parity irreducibility floor.
+Heyfron and Campbell [1] and Kissinger and van de Wetering [5] benchmarked `TODD` (standalone and combined with ZX phase teleportation) across standard ancilla-free reversible arithmetic and Clifford+$T$ benchmarks (`tof_n`, `mod5_4`, `gf2^m_mult`, `csla_mux_3`, `qcla_adder`).
 
-### Baseline Credibility and Conditional Premises
+## Results
 
-Two physical costs accompany TODD and Reed-Muller phase-polynomial optimization. First, unlike `teleport_reduce`, phase-polynomial compilers discard the input CNOT sequence inside each Hadamard-free slice and resynthesize parities from scratch using parity networks [3, 4] plus PMH Gaussian elimination, which frequently increases total CNOT count by 20% to 150% [5]. Second, TODD's cubic $\chi$-matrix kernel search scales as $O(m^3 + n^3 m^2)$ per removed $T$-gate on $m$ active parities across $n$ qubits (`pyzx/todd.py` [4]); it becomes slow when $m > 350$ unless `teleport_reduce` [5] first shrinks $m$ down to the irredundant core.
+Combined ZX phase teleportation plus `TODD` reduced ancilla-free $T$-counts by 35% to 75% across standard arithmetic benchmarks (for example, collapsing `mod5_4` from 28 $T$ down to 8 $T$ and improving multiple `gf2^m_mult` and adder circuits over `Tpar` [6] alone) [1, 5].
 
-## Results and Boundaries
+## Applicability and Boundaries
 
-Combining ZX phase teleportation upstream with phase-polynomial cubic factorization downstream (`PyZX + TODD` [5]) strictly dominates either pass alone on fault-tolerant T-count tracks:
+Use phase-polynomial `TODD` optimization on fault-tolerant Clifford+$T$ circuits containing dense Hadamard-free arithmetic or oracle blocks where $T$-count dominates cost.
 
-| Circuit Regime | Binary ZX Phase Teleportation [5] | Standalone Phase-Polynomial [1, 2] | Combined (`Teleport -> TODD`) [5] | CNOT Impact |
-| --- | --- | --- | --- | --- |
-| 14 distinct parities in 4D subspace (probe) | 14 $T$ (0% reduction) | 1 $T$ (-92.9%) | 1 $T$ (-92.9%) | Adds Clifford `CZ` + parity ladders |
-| `gf(2^4)-mult` (Table 1 [5]) | 68 $T$ (from 112 $T$) | 56 $T$ | 52 $T$ (-53.6%) | Re-synthesizes CNOT block |
-| `mod5_4` (Hadamard-interleaved [5]) | 8 $T$ (from 28 $T$) | 16 $T$ (`Tpar` [6]) | 7 $T$ (-75.0%) | Moderate CNOT increase on final step |
-| $\le 7$ parities per 4D subspace | Same as input | 0 cubic reduction | Keep teleported circuit | Zero CNOT inflation when gated |
+Watch two practical boundaries:
 
-### Three-Tier Boundary Summary
-
-- Tier 1 universal crossovers: let a track minimize $J = w_T N_T + w_{\text{2q}} (N_{\text{CNOT}} + N_{\text{CZ}})$; accept a phase-polynomial slice replacement only when $w_T \Delta N_T > w_{\text{2q}} \Delta N_{\text{2q}}$, and disable third-order $T$-destruction whenever $w_T = 0$ (continuous NISQ virtual-$Z$ rotations) or when every 4D parity subspace holds $\le 7$ odd parities.
-- Tier 2 scaling and algebraic-oracle boundary: TODD optimizes a fixed unitary $\{ \mathrm{CNOT}, T \}$ block without ancillae ($O(m^3 + n^3 m^2)$ per removed $T$-gate); on classical reversible arithmetic or finite-field multiplication where clean ancillae and mid-circuit measurements are permitted, out-of-place temporary logical-AND gates (`4 T` forward, `0 T` measurement uncompute) beat ancilla-free 7-$T$ Toffoli + TODD reductions structurally.
-- Tier 3 ladder resynthesis guard: order surviving odd parities through recursive `GraySynth` [3, 4] or `PhasePolyBox` [8] rather than independent uncomputing CNOT fans so overlapping parities share intermediate XOR ladders.
+- CNOT count trade-off: Re-synthesizing a phase polynomial via `GraySynth` can occasionally increase CNOT count relative to the input skeleton; on NISQ or CNOT-weighted targets, gate acceptance strictly on your combined objective $J = w_T N_T + w_{\text{2q}} N_{\text{CNOT}}$.
+- Large blocks ($m > 500$ odd parities): Because `TODD` solves linear systems over $\mathbb{F}_2$ per reduction step ($O(m^3)$), slice massive Hadamard-free blocks into bounded windows or use faster matroid partitioning (`Tpar` [6]) when compile time is tight.
 
 ## Pitfalls and Troubleshooting
 
-### Dropping Even Quadratic Terms (`CZ` Corrections) After Parity Flips
+### Forgetting Final Basis Matrix Fixup $A$
 
-In $\mathbb{Z}_8$ multilinear arithmetic, $\sum_{\emptyset \ne \alpha \in \mathbb{F}_2^4} (u_\alpha^\top x \bmod 2)$ with all $+1$ signs (instead of alternating signs $(-1)^{|\alpha|-1}$, or flipping $T \leftrightarrow T^\dagger$) vanishes only on its cubic $4 x_i x_j x_k$ terms while leaving non-zero even linear ($2, 4, 6$ mapping to $S, Z, S^\dagger$) and quadratic ($4 x_i x_j$ mapping to $\mathrm{CZ}$) residues. Omitting `MultiLinearZ8.to_clifford_gates()` leaves $U_{\text{orig}}^\dagger U_{\text{opt}}$ corrupted by missing $\mathrm{CZ}$ signs even though the T-count matches published tables.
+`GraySynth` computes all required phase parities but generally leaves qubits in a permuted linear basis $B x$ rather than the original block's output basis $A x$. Always append a linear reversible CNOT network synthesizing $A B^{-1}$ at the end of the block, and verify $2^n \times 2^n$ (or stabilizer/phase-polynomial) equivalence.
 
-### Applying Input-Basis Clifford Corrections After Wire Parities Have Moved
+### Applying `TODD` Across Mid-Circuit Measurements or Hadamard Gates
 
-`MultiLinearZ8` expresses $f(x)$ in terms of the slice's initial input wire variables $x_0, \dots, x_{n-1}$. Emitting `diff_poly.to_clifford_gates()` at the end of the circuit after `wire_masks` have scrambled the wires into $A x$ applies $\mathrm{CZ}$ and $S$ to the wrong parities. Either emit `to_clifford_gates()` at the very start of the slice while wire $q$ still carries $x_q$, or conjugate through $A^{-1}$.
-
-### Feeding Unpartitioned Circuits Across Hadamard Barriers
-
-Passing a `H` gate into a phase-polynomial accumulator invalidates $|x\rangle \mapsto e^{i\frac{\pi}{4}f(x)}|Ax\rangle$ because Hadamard creates superpositions across computational basis states. Partition circuits into maximal Hadamard-free DAG slices (`Tpar` matroid partitioning or linear barrier slicing) before invoking phase-polynomial synthesis.
-
-### Reopening GraySynth Parity-Network Ordering to Cut Ladder CNOTs
-
-Synthesizing each odd parity $y \in \mathbb{F}_2^n$ independently with an uncomputing CNOT fan (`2 * (popcount(y) - 1)` CNOTs per $T$-gate) wastes CNOTs across overlapping parities. When CNOT overhead matters alongside T-count, replace independent ladders with Amy, Azimzadeh, and Mosca's recursive Gray-code parity network (`GraySynth` [3, 4]), which visits overlapping parities incrementally without full uncomputation between consecutive $T$ gates.
+Phase polynomials are strictly valid only inside Hadamard-free unitary subcircuits. Mid-circuit measurements, resets, and internal Hadamards break diagonalization in the computational basis and must partition the circuit into separate phase-polynomial boxes.
 
 ## Related Work
 
-Amy, Maslov, and Mosca [6] introduced `Tpar` matroid partitioning across Hadamard layers, Amy and Mosca [2] linked $T$-count minimization on Hadamard-free blocks to minimum-distance decoding of punctured Reed-Muller codes $\mathcal{RM}(n - 4, n)^*$, and Heyfron and Campbell [1] developed `TODD` symmetric 3-tensor rank reduction to scale third-order destruction to 100+ qubit circuits. Ruiz et al. [7] extended symmetric 3-tensor Waring-rank factorization via deep reinforcement learning in AlphaTensor-Quantum.
-
-Within `knowledge/quantum/`, always run [zx-phase-teleportation-t-reduction](../zx-calculus/zx-phase-teleportation-t-reduction.md) first to eliminate cross-Hadamard $T$-pairs at zero CNOT cost, invoke [clifford-graph-state-extraction-and-cnot-parity-synthesis](../zx-calculus/clifford-graph-state-extraction-and-cnot-parity-synthesis.md) to compress the residual linear parity matrix $A$, and finish with [commutation-dag-cnot-cancellation-and-two-qubit-resynthesis](../qubit-routing/commutation-dag-cnot-cancellation-and-two-qubit-resynthesis.md) to cancel boundary CNOTs and `CZ` expansions.
+- Reinforcement-learning symmetric tensor decomposition (`AlphaTensor-Quantum` [7]) complements algebraic `TODD` search on small-to-medium signature tensors where deeper low-rank decompositions exist.
+- Run zero-CNOT-inflation global reduction ahead of `TODD` with [zx-phase-teleportation-t-reduction](../zx-calculus/zx-phase-teleportation-t-reduction.md).
+- Synthesize the final linear parity matrix $A B^{-1}$ efficiently with [clifford-graph-state-extraction-and-cnot-parity-synthesis](../zx-calculus/clifford-graph-state-extraction-and-cnot-parity-synthesis.md).
 
 ## References
 
