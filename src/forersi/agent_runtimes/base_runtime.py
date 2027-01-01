@@ -267,6 +267,7 @@ class BudgetCapableEphemeralRuntime(Protocol):
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
+        session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute a headless ephemeral subagent enforcing `max_cost_usd` mid-run."""
         ...
@@ -2636,6 +2637,7 @@ class AgentRuntime(ABC):
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
+        session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions.
 
@@ -2657,6 +2659,7 @@ class AgentRuntime(ABC):
             auto_compact_tokens,
             context_scope_root,
             profile_id,
+            session_dir,
         )
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
@@ -2678,6 +2681,7 @@ class AgentRuntime(ABC):
         max_cost_usd: float | None = None,
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
+        session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `run_ephemeral_subagent`, preserving remaining time and USD budget across profile failover.
 
@@ -2699,8 +2703,10 @@ class AgentRuntime(ABC):
         harness_name = cls.harness_name
         harness_key = normalize_budget_harness_key(harness_name)
         supports_profiles = harness_key in ISOLATED_PROFILE_HARNESSES
-        inferred_session = infer_enclosing_session_dir(
-            (context_scope_root, cwd, *extra_directories)
+        inferred_session = (
+            session_dir.expanduser().resolve()
+            if session_dir is not None
+            else infer_enclosing_session_dir((context_scope_root, cwd, *extra_directories))
         )
         shard_seed = f"{cwd}:{prompt[:256]}"
         prior_usage: EphemeralSubagentResult | None = None
@@ -2758,6 +2764,7 @@ class AgentRuntime(ABC):
                             shard_seed=shard_seed,
                             default_model=model,
                             exclude_profile_ids=tried_profiles,
+                            session_dir=inferred_session,
                         )
                     )[0]
                 pending_next_profile = None
@@ -2864,6 +2871,7 @@ class AgentRuntime(ABC):
                         auto_compact_tokens=auto_compact_tokens,
                         context_scope_root=context_scope_root,
                         profile_id=current_profile if supports_profiles else None,
+                        session_dir=inferred_session,
                     )
                 else:
                     attempt_result = await cls.run_ephemeral_subagent(
@@ -2879,6 +2887,7 @@ class AgentRuntime(ABC):
                         auto_compact_tokens=auto_compact_tokens,
                         context_scope_root=context_scope_root,
                         profile_id=current_profile if supports_profiles else None,
+                        session_dir=inferred_session,
                     )
                 if current_profile in burst_cooled_profiles:
                     await asyncio.to_thread(
@@ -2942,6 +2951,7 @@ class AgentRuntime(ABC):
                                 exclude_profile_ids=tried_profiles,
                                 allow_unassessed_fallback=False,
                                 now=burst_now,
+                                session_dir=inferred_session,
                             )
                         )[0]
                         if (
@@ -3057,6 +3067,7 @@ class AgentRuntime(ABC):
                                 exclude_profile_ids=tried_profiles,
                                 allow_unassessed_fallback=False,
                                 now=now,
+                                session_dir=inferred_session,
                             )
                         )[0]
                         if (
@@ -3124,15 +3135,17 @@ def resolve_ephemeral_subagent_auth(
     prompt: str,
     model: str | None,
     profile_id: str | None,
+    session_dir: Path | None = None,
 ) -> tuple[SessionApiKeyEntry | None, Path | None, str | None, dict[str, str | None]]:
     """Resolve `(key_entry, session_dir, effective_profile_id, key_overrides)` for ephemeral turns."""
     shard_seed = f"{cwd}:{prompt[:256]}"
     scope_paths = (context_scope_root, cwd, *extra_directories)
-    auth_mode, key_entry, session_dir = select_ephemeral_session_api_key(
+    auth_mode, key_entry, resolved_session = select_ephemeral_session_api_key(
         harness_key,
         scope_paths,
         shard_seed=shard_seed,
         default_model=model,
+        session_dir=session_dir,
     )
     if auth_mode == "api_key" and key_entry is None:
         raise ToolError(
@@ -3153,14 +3166,64 @@ def resolve_ephemeral_subagent_auth(
                     scope_paths,
                     shard_seed=shard_seed,
                     default_model=model,
+                    session_dir=resolved_session,
                 )[0]
             )
         )
     )
     key_overrides = session_key_launch_overrides(
         harness_key,
-        session_dir,
+        resolved_session,
         entry=key_entry,
         auth_mode=auth_mode,
     )
+<<<<<<< HEAD
     return key_entry, session_dir, effective_profile, key_overrides
+=======
+    return key_entry, resolved_session, effective_profile, key_overrides
+
+
+def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> bool:
+    """Return True when the latest message in JSONL transcript `path` is a tool-free assistant reply."""
+    with path.open("rb") as handle:
+        size = handle.seek(0, 2)
+        offset = max(0, size - max_bytes)
+        handle.seek(offset)
+        chunk = handle.read().decode("utf-8", errors="ignore")
+    lines = chunk.splitlines()
+    if offset > 0 and lines:
+        lines = lines[1:]
+    for raw in reversed(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
+        role = msg.get("role") or entry.get("type")
+        if role in ("user", "toolResult"):
+            return False
+        if role not in ("assistant", "agent"):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            return bool(content.strip())
+        if isinstance(content, list):
+            if any(
+                isinstance(block, dict)
+                and block.get("type") in ("tool_use", "toolCall", "server_tool_use")
+                for block in content
+            ):
+                return False
+            return any(
+                (isinstance(block, str) and block.strip())
+                or (isinstance(block, dict) and str(block.get("text") or "").strip())
+                for block in content
+            )
+        return False
+    return False
+>>>>>>> 9b0034dfc ([Fix] [Workflows] Harden RSI operator intent, sidecar budgets, subagent session binding, and wake filters)

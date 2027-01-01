@@ -1668,13 +1668,18 @@ def select_ephemeral_session_oauth_profile(
     allow_unassessed_fallback: bool = True,
     home: Path | None = None,
     now: float | None = None,
+    session_dir: Path | None = None,
 ) -> tuple[str, Path | None]:
     normalized = normalize_budget_harness_key(harness_key)
     base_now = time.time() if now is None else now
-    session_dir = infer_enclosing_session_dir(candidate_paths)
+    resolved_session = (
+        session_dir.expanduser().resolve()
+        if session_dir is not None
+        else infer_enclosing_session_dir(candidate_paths)
+    )
     if normalized not in ISOLATED_PROFILE_HARNESSES:
-        return ("default", session_dir)
-    pool = describe_session_oauth_pool(normalized, session_dir, home=home, now=base_now)
+        return ("default", resolved_session)
+    pool = describe_session_oauth_pool(normalized, resolved_session, home=home, now=base_now)
     excluded = set(exclude_profile_ids)
     candidates = [
         profile for profile in pool.enabled_profiles if profile.profile_id not in excluded
@@ -1685,7 +1690,7 @@ def select_ephemeral_session_oauth_profile(
             if pool.restrict_profiles
             else active_account_profile_id(normalized, home=home)
         )
-        return (fallback, session_dir)
+        return (fallback, resolved_session)
     ranked = _rank_candidates(
         normalized,
         candidates,
@@ -1693,18 +1698,18 @@ def select_ephemeral_session_oauth_profile(
         loads=_weighted_profile_loads(normalized, pool, home=home, now=base_now),
         pool_ranks=pool.profile_pool_ranks or {},
         seat_weight=1.0,
-        concurrency_cap=float(effective_account_concurrency_cap(session_dir)),
+        concurrency_cap=float(effective_account_concurrency_cap(resolved_session)),
         home=home,
         now=base_now,
     )
     if ranked:
-        return (ranked[0].profile.profile_id, session_dir)
+        return (ranked[0].profile.profile_id, resolved_session)
     if allow_unassessed_fallback:
         return (
             candidates[zlib.crc32(shard_seed.encode()) % len(candidates)].profile_id,
-            session_dir,
+            resolved_session,
         )
-    return ("", session_dir)
+    return ("", resolved_session)
 
 
 # -------------------------------------------------------------------------

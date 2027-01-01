@@ -1999,6 +1999,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
+        session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `claude -p --output-format json --no-session-persistence`."""
         resolved_cwd = cwd.resolve()
@@ -2011,6 +2012,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             prompt=prompt,
             model=model,
             profile_id=profile_id,
+            session_dir=session_dir,
         )
         profile = resolve_profile_config_dir("claude", effective_profile).resolve()
         selected_model, auto_compact_window, context_env = resolve_claude_launch_context(

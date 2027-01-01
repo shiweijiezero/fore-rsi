@@ -1483,6 +1483,7 @@ class PiAgentRuntime(AgentRuntime):
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
+        session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
         excluded = [
@@ -1542,6 +1543,7 @@ class PiAgentRuntime(AgentRuntime):
             prompt=prompt,
             model=model,
             profile_id=profile_id,
+            session_dir=session_dir,
         )
         environment = build_isolated_harness_env(
             "pi",

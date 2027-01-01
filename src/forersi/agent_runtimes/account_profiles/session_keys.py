@@ -848,13 +848,18 @@ def select_ephemeral_session_api_key(
     *,
     shard_seed: str,
     default_model: str | None = None,
+    session_dir: Path | None = None,
 ) -> tuple[CredentialMode, SessionApiKeyEntry | None, Path | None]:
-    session_dir = infer_enclosing_session_dir(candidate_paths)
-    snap = describe_session_auth(harness_key, session_dir, default_model=default_model)
+    resolved_session = (
+        session_dir.expanduser().resolve()
+        if session_dir is not None
+        else infer_enclosing_session_dir(candidate_paths)
+    )
+    snap = describe_session_auth(harness_key, resolved_session, default_model=default_model)
     if snap.mode != CredentialMode.API_KEY or not snap.healthy_keys:
-        return snap.mode, None, session_dir
+        return snap.mode, None, resolved_session
     chosen = snap.healthy_keys[zlib.crc32(shard_seed.encode()) % len(snap.healthy_keys)]
-    return (CredentialMode.API_KEY, chosen, session_dir)
+    return (CredentialMode.API_KEY, chosen, resolved_session)
 
 
 def session_member_credential_tag(

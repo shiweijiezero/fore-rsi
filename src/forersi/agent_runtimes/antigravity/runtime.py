@@ -1628,6 +1628,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
+        session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `agy --print --output-format json` and clean up transient host conversations."""
         model_args = resolve_agy_model_args(model, effort)
@@ -1648,6 +1649,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 prompt=prompt,
                 model=resolved_model,
                 profile_id=profile_id,
+                session_dir=session_dir,
             )
             environment = apply_harness_profile_environment(
                 "antigravity",

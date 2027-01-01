@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+    from forersi.workflow_runtimes.exploration_pool.task import TaskConstraints
 
 __all__ = [
     "EphemeralSubagentResult",
@@ -59,6 +60,7 @@ __all__ = [
     "SubworkflowResult",
     "await_attached_subworkflow_startup",
     "build_subworkflow_result",
+    "clear_local_budget_constraints",
     "delegate_subagent",
     "discover_session_subworkflows",
     "is_attached_parent_stopping",
@@ -1045,6 +1047,18 @@ def read_persisted_session_references(session_directory: Path) -> tuple[str, ...
     return tuple(persisted)
 
 
+def clear_local_budget_constraints(constraints: TaskConstraints) -> TaskConstraints:
+    """Return a budget-neutral copy of `constraints` so attached sidecars defer caps to their parent."""
+    return constraints.model_copy(
+        update={
+            "time_budget": None,
+            "token_budget": None,
+            "cost_budget": None,
+            "harness_budgets": {},
+        }
+    )
+
+
 async def publish_attached_sidecar_submission(
     parent: Any,
     sub_wf: Any,
@@ -1368,6 +1382,7 @@ async def delegate_subagent(
                 auto_compact_tokens=caller.agent_runtime.agent_config.auto_compact_tokens,
                 context_scope_root=scope_root,
                 read_only=not caller.writable,
+                session_dir=session_root,
             )
     except ToolError as error:
         if isinstance(error, EphemeralSubagentError) and error.partial_result is not None:
@@ -1407,7 +1422,6 @@ async def delegate_subagent(
         "model": result.model,
         "output": folded_output,
         "total_tokens": call_usage.total_tokens,
-        "cost_usd": round(call_usage.cost_usd, 6),
         "transcript_path": str(transcript_path),
     }
     if spill_path is not None:

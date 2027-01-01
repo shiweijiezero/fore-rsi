@@ -30,6 +30,7 @@ from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.coordinator_agent import (
     bump_operator_intent_revision,
+    is_task_charter_intent_source,
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
@@ -38,6 +39,7 @@ from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     UPSTREAM_ISSUES_FILENAME,
     resolve_session_brief_path,
+    split_operator_intent_document,
 )
 from forersi.workflow_runtimes.lead_checker_workflow import (
     LeadCheckerPoolWorkflow,
@@ -631,6 +633,14 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         with suppress(OSError):
             if not (outer_text := outer_intent.read_text(encoding="utf-8").strip()):
                 return
+            _, outer_blocks = split_operator_intent_document(outer_text)
+            outer_directives = [
+                (full_block, " ".join(body.split()))
+                for full_block, source_title, body in outer_blocks
+                if not is_task_charter_intent_source(source_title)
+                and source_title != "Coordinator closeout follow-up"
+                and " ".join(body.split())
+            ]
             for target in (
                 (inner_dir.resolve(),)
                 if inner_dir
@@ -643,12 +653,34 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 if inner_intent.is_file():
                     with suppress(OSError):
                         existing_text = inner_intent.read_text(encoding="utf-8").strip()
-                if existing_text == outer_text:
-                    continue
+                if not existing_text:
+                    updated_text = outer_text + "\n"
+                else:
+                    if not outer_directives:
+                        continue
+                    _, inner_blocks = split_operator_intent_document(existing_text)
+                    seen_bodies = {
+                        " ".join(body.split())
+                        for _, _, body in inner_blocks
+                        if " ".join(body.split())
+                    }
+                    if not seen_bodies:
+                        seen_bodies.add(" ".join(existing_text.split()))
+                    appended_blocks: list[str] = []
+                    for full_block, norm_body in outer_directives:
+                        if norm_body in seen_bodies:
+                            continue
+                        seen_bodies.add(norm_body)
+                        appended_blocks.append(full_block)
+                    if not appended_blocks:
+                        continue
+                    updated_text = (
+                        existing_text.rstrip() + "\n\n" + "\n\n".join(appended_blocks) + "\n"
+                    )
                 inner_intent.parent.mkdir(
                     mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True
                 )
-                write_private_text(inner_intent, outer_text + "\n")
+                write_private_text(inner_intent, updated_text)
                 bump_operator_intent_revision(target)
                 if (
                     WorkflowRunner.runtime_directory(target) / WorkflowConfig.SESSION_RECORD_NAME

@@ -30,7 +30,6 @@ from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig, WorkflowConfig, user_pricing_path
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.host import HOST_STARTUP_TIMEOUT_SECONDS, detached_session_process_env
-from forersi.sessions.manager import find_terminal_session, stop_workflow_and_terminal
 from forersi.sessions.snapshots import snapshot_active_workflow_overlay
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
@@ -1418,17 +1417,9 @@ async def validate_non_recursive_inner_session(
             "attach a Task-layer session instead."
         )
     if inferred == workflow.workflow_name or raw_spec == workflow.workflow_name:
-        if rec_file.is_file():
-            with suppress(Exception):
-                await stop_workflow_and_terminal(
-                    resolved.name,
-                    resolved.parent,
-                    await find_terminal_session(resolved.name),
-                    best_effort=True,
-                    allow_relocated_record=True,
-                )
         raise ToolError(
-            f"Inner session `{resolved.name}` is recursive `rsi-default` and was stopped."
+            f"Inner session `{resolved.name}` uses recursive `{workflow.workflow_name}`; "
+            "attach a Task-layer session instead."
         )
     if raw_rec is not None:
         saved_cls: type[object] | None = None

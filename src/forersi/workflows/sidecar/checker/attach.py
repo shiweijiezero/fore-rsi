@@ -35,6 +35,7 @@ from forersi.workflow_runtimes.handoffs.turn_errors import (
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.subworkflows import (
     await_attached_subworkflow_startup,
+    clear_local_budget_constraints,
     is_attached_parent_stopping,
     publish_attached_sidecar_submission,
     stop_and_reclaim_attached_sidecar,
@@ -1117,9 +1118,7 @@ def build_checker_sidecar_submission(
     sidecar_team = parent_sub.agent_team.model_copy(
         update={"roles": {CheckerAgent.role_name: checker_allocs}}
     )
-    sidecar_constraints = parent_sub.constraints.model_copy(
-        update={"time_budget": None, "token_budget": None, "cost_budget": None}
-    )
+    sidecar_constraints = clear_local_budget_constraints(parent_sub.constraints)
     return parent_sub.model_copy(
         update={"agent_team": sidecar_team, "constraints": sidecar_constraints}
     )

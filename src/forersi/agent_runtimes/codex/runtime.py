@@ -1211,6 +1211,7 @@ class CodexAgentRuntime(AgentRuntime):
         auto_compact_tokens: int = AgentConfig.AUTO_COMPACT_TOKENS,
         context_scope_root: Path | None = None,
         profile_id: str | None = None,
+        session_dir: Path | None = None,
     ) -> EphemeralSubagentResult:
         """Execute `codex exec --ephemeral --json` without persisting host threads."""
         resolved_cwd = cwd.resolve()
@@ -1232,17 +1233,20 @@ class CodexAgentRuntime(AgentRuntime):
             if item != resolved_cwd:
                 add_dir_args.extend(["--add-dir", str(item)])
         sandbox_mode = "read-only" if read_only else "workspace-write"
-        key_entry, session_dir, effective_profile, key_overrides = resolve_ephemeral_subagent_auth(
-            "codex",
-            cwd=cwd,
-            context_scope_root=context_scope_root,
-            extra_directories=extra_directories,
-            prompt=prompt,
-            model=model,
-            profile_id=profile_id,
+        key_entry, resolved_session_dir, effective_profile, key_overrides = (
+            resolve_ephemeral_subagent_auth(
+                "codex",
+                cwd=cwd,
+                context_scope_root=context_scope_root,
+                extra_directories=extra_directories,
+                prompt=prompt,
+                model=model,
+                profile_id=profile_id,
+                session_dir=session_dir,
+            )
         )
         codex_home = (
-            materialize_session_key_home("codex", session_dir, key_entry)
+            materialize_session_key_home("codex", resolved_session_dir, key_entry)
             if key_entry is not None
             else resolve_profile_config_dir("codex", effective_profile)
         )
