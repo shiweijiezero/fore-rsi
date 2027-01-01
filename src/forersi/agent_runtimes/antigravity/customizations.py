@@ -607,7 +607,7 @@ def materialize_agy_member_workspace(
 
     Returns `(user_statusline_command, has_mounted_skills)`.
     """
-    agents_root = _ensure_agy_workspace_git_and_agents_dir(member_workspace)
+    agents_root = _ensure_agy_workspace_agents_dir(member_workspace)
 
     mcp_path = agents_root / "mcp_config.json"
     if has_tools:
@@ -709,7 +709,7 @@ def materialize_agy_ephemeral_workspace(
     use_gemini_api_key: bool,
 ) -> tuple[bool, list[Path]]:
     """Stage transient `.agents/` hooks/skills and `settings.json` for `run_agy_ephemeral_subagent`."""
-    agents_dir = _ensure_agy_workspace_git_and_agents_dir(ephemeral_workspace)
+    agents_dir = _ensure_agy_workspace_agents_dir(ephemeral_workspace)
     has_mounted_skills = False
     skill_parent_dirs: list[Path] = []
     if skill_directories:
@@ -765,15 +765,10 @@ def write_agy_skills_manifest(
     return False
 
 
-def _ensure_agy_workspace_git_and_agents_dir(workspace_dir: Path) -> Path:
-    """Ensure `workspace_dir/.agents` and a minimal `.git/HEAD` root marker exist (`0o700`)."""
+def _ensure_agy_workspace_agents_dir(workspace_dir: Path) -> Path:
+    """Ensure `workspace_dir/.agents` exists (`0o700`) without forging a fake `.git/HEAD` stub."""
     agents_root = workspace_dir / ".agents"
     agents_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    git_dir = workspace_dir / ".git"
-    if not git_dir.exists():
-        (git_dir / "objects").mkdir(mode=0o700, parents=True, exist_ok=True)
-        (git_dir / "refs").mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(git_dir / "HEAD", "ref: refs/heads/main\n")
     return agents_root
 
 

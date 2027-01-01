@@ -222,6 +222,7 @@ class BaseAgent:
     operator_chat_owned: ClassVar[bool] = False
     mounts_session_skills: ClassVar[bool] = True
     mounts_session_knowledge: ClassVar[bool] = True
+    mounts_playwright_mcp: ClassVar[bool] = False
     enables_knowledge_search: ClassVar[bool] = False
     allows_team_messaging: ClassVar[bool] = True
     turn_timeout_seconds: ClassVar[float | None] = DEFAULT_TURN_SAFETY_TIMEOUT_SECONDS
@@ -355,11 +356,13 @@ class BaseAgent:
             context_scope_root=workflow.context_scope_root,
         )
         self.agent_runtime.operator_chat_owned = self.operator_chat_owned
+        self.agent_runtime.allow_playwright_mcp = self.mounts_playwright_mcp
         self.agent_runtime.desired_pane_tool_calls = max(
             0,
             workflow.member_tool_call_counts.get(self.get_full_name(), 0),
         )
         self.agent_runtime.skill_directories = self.mounted_skill_directories()
+        self.agent_runtime.warm_playwright_mcp_if_allowed()
         self.agent_runtime.bind_terminal_scope(
             terminal_session_name=workflow.terminal_session_name,
             inner_session_name=workflow.subworkflow_pane_prefix,

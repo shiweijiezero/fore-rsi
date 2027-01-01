@@ -168,6 +168,7 @@ class SharedPlaywrightMcpServer:
         self._process: asyncio.subprocess.Process | None = None
         self._job: WindowsProcessJob | None = None
         self._stderr_drain_task: asyncio.Task[None] | None = None
+        self._bg_start_task: asyncio.Task[str | None] | None = None
         self._url: str | None = None
         self._unavailable = False
         self._closed = False
@@ -183,6 +184,33 @@ class SharedPlaywrightMcpServer:
     def is_running(self) -> bool:
         """Return whether the shared `@playwright/mcp` subprocess is currently live."""
         return self.url is not None
+
+    def start_background(self) -> None:
+        """Schedule lazy background bootstrap/startup without blocking the caller's critical path."""
+        if (
+            self._closed
+            or self._unavailable
+            or is_offline_verification_sandbox()
+            or self.url is not None
+        ):
+            return
+        if self._bg_start_task is not None and not self._bg_start_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _run_bg_start() -> str | None:
+            try:
+                return await self.start()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.debug("Background Playwright MCP startup failed cleanly: {}", error)
+                return None
+
+        self._bg_start_task = loop.create_task(_run_bg_start())
 
     async def start(self) -> str | None:
         """Start the shared server lazily under a single-flight lock, degrading cleanly to `None`.
@@ -366,6 +394,12 @@ class SharedPlaywrightMcpServer:
         """Deterministically reap any in-flight bootstrap subprocess, Node MCP server, and Chromium descendants."""
         self._closed = True
         self._closed_event.set()
+        bg_task, self._bg_start_task = self._bg_start_task, None
+        if bg_task is not None:
+            if not bg_task.done():
+                bg_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await bg_task
         async with self._lock:
             await self._terminate_locked()
 

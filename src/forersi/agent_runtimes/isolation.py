@@ -54,7 +54,6 @@ __all__ = [
     "assign_unique_skill_slugs",
     "build_isolated_harness_env",
     "collect_leaf_skill_dirs",
-    "cwd_has_repo_local_skills",
     "isolated_harness_cli_flags",
     "isolated_harness_env_unsets",
     "remove_isolated_agy_home",
@@ -196,7 +195,6 @@ _DEFAULT_BASE_URL_ENV_BY_HARNESS: dict[str, str] = {
 _HARNESS_CLI_ISOLATION_FLAGS: dict[str, tuple[str, ...]] = {
     "claude": ("--strict-mcp-config", "--setting-sources", ""),
     "pi": (
-        "--no-context-files",
         "--no-mcp",
         "--no-skills",
         "--no-prompt-templates",
@@ -311,20 +309,6 @@ _CODEX_ISOLATED_CONFIG_STRIP_KEYS: tuple[str, ...] = (
     "model_instructions_file",
     "project_doc_fallback_filenames",
 )
-
-
-def cwd_has_repo_local_skills(cwd: Path) -> bool:
-    """Return whether `cwd` (or any ancestor up to its enclosing Git root) has repo-local skills."""
-    resolved_cwd = cwd.expanduser().resolve()
-    git_root = resolve_enclosing_git_root(resolved_cwd)
-    for directory in (resolved_cwd, *resolved_cwd.parents):
-        if (directory / ".agents" / "skills").is_dir() or (
-            directory / ".gemini" / "skills"
-        ).is_dir():
-            return True
-        if directory == git_root or not directory.is_relative_to(git_root):
-            break
-    return False
 
 
 def _normalize_harness(harness: str) -> str:

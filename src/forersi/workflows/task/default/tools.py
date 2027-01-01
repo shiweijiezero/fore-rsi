@@ -257,6 +257,7 @@ class ExplorerAgent(BaseAgent):
     """Stateful research and engineering worker driven by the 5-step `EXPLORER_STATE_GRAPH`."""
 
     role_name = "Explorer"
+    mounts_playwright_mcp = True
     enables_knowledge_search = True
 
     def __init__(

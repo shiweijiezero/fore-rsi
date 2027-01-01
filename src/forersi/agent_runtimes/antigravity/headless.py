@@ -24,10 +24,8 @@ from forersi.agent_runtimes.ephemeral import (
 from forersi.utils.paths import write_private_text
 
 from .auth_gate import (
-    ensure_agy_headless_auth,
     invalidate_agy_headless_auth,
     is_agy_session_auth_error,
-    write_agy_auth_stamp,
 )
 from .customizations import resolve_agy_model_args, sanitize_composer_prompt
 from .ephemeral import format_agy_stream_user_input
@@ -104,9 +102,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 runtime.workflow_turn_active = True
                 runtime.awaiting_turn_start = True
                 runtime.awaiting_start_deadline = (
-                    time.monotonic()
-                    + HEADLESS_AUTH_TIMEOUT_SECONDS
-                    + runtime.START_ACK_TIMEOUT_SECONDS
+                    time.monotonic() + runtime.START_ACK_TIMEOUT_SECONDS
                 )
                 runtime.completed_step_cancelled = False
                 runtime.headless_steer_preempted = False
@@ -122,21 +118,6 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 executable,
                 prompt,
             )
-            await asyncio.wait_for(
-                ensure_agy_headless_auth(
-                    executable,
-                    env,
-                    cancel_check=lambda: runtime.closed or runtime.completed_step_cancelled,
-                    on_auth_state_change=lambda ok: runtime.notify_auth_required(not ok),
-                ),
-                timeout=HEADLESS_AUTH_TIMEOUT_SECONDS,
-            )
-            async with runtime.changed:
-                runtime.awaiting_turn_start = True
-                runtime.awaiting_start_deadline = (
-                    time.monotonic() + runtime.START_ACK_TIMEOUT_SECONDS
-                )
-                runtime.changed.notify_all()
             runtime.active_process_started_wall = time.time()
             process, job = await spawn_headless_tree(
                 command,
@@ -257,7 +238,6 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
 
             rc = process.returncode if process.returncode is not None else -1
             invalidate_auth = False
-            stamp_auth_ok = False
             async with runtime.changed:
                 runtime.active_turn = False
                 was_cancelled = runtime.completed_step_cancelled or runtime.headless_steer_preempted
@@ -299,8 +279,6 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                         runtime.failure = "Antigravity exited before starting the turn."
                     if is_agy_session_auth_error(runtime.failure):
                         invalidate_auth = True
-                    elif runtime.failure is None and rc == 0:
-                        stamp_auth_ok = True
                 if runtime.failure is not None or (
                     not runtime.has_ready_steers and not runtime.queue
                 ):
@@ -313,13 +291,6 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     environment=env,
                 )
                 runtime.notify_auth_required(True)
-            elif stamp_auth_ok:
-                await asyncio.to_thread(
-                    write_agy_auth_stamp,
-                    executable,
-                    status="ok",
-                    environment=env,
-                )
             if runtime.on_model_selection_changed is not None:
                 runtime.on_model_selection_changed()
     except Exception as error:
@@ -575,7 +546,6 @@ async def _handle_headless_turn_result_stdin(
             )
         except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
             await asyncio.to_thread(runtime.sync_owned_conversations)
-            await asyncio.to_thread(write_agy_auth_stamp, executable, status="ok", environment=env)
             async with runtime.changed:
                 runtime.pending_delivery = None
                 runtime.awaiting_turn_start = False
@@ -587,7 +557,6 @@ async def _handle_headless_turn_result_stdin(
 
     # 2. Current turn settled cleanly: release `wait_for_settle()` and park the warm daemon at 0 CPU.
     await asyncio.to_thread(runtime.sync_owned_conversations)
-    await asyncio.to_thread(write_agy_auth_stamp, executable, status="ok", environment=env)
     async with runtime.changed:
         runtime.active_turn = False
         runtime.pending_delivery = None

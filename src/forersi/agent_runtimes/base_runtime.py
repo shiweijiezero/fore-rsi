@@ -334,6 +334,7 @@ class AgentRuntime(ABC):
         self.extra_directories: tuple[Path, ...] = tuple(
             dict.fromkeys(Path(directory).expanduser().resolve() for directory in extra_directories)
         )
+        self._frozen_accessible_directories: tuple[Path, ...] | None = None
         self.skill_directories: tuple[Path, ...] = ()
         self.extra_env_overrides: dict[str, str | None] = {}
         self.terminal_id: str | None = None
@@ -347,6 +348,7 @@ class AgentRuntime(ABC):
         self.on_seal_discarded_usage: Callable[[MemberUsage | None], None] | None = None
         self.ephemeral_subagent_count: Callable[[], int] | None = None
         self.tool_mcp_host = tool_mcp_host
+        self.allow_playwright_mcp: bool = False
         self.playwright_mcp_url: str | None = None
         self.tools = tuple(tools)
         self.tool_mcp = create_tool_mcp(self.tools)
@@ -1051,13 +1053,24 @@ class AgentRuntime(ABC):
                 await self.rebind_live_entry_pane(focus=False)
             return purged
 
+    async def try_reset_conversation_in_place(self) -> bool | None:
+        """Reset to a zero-history native thread on an already-warm headless daemon without restart.
+
+        Returns `True`/`False` (whether a prior conversation was archived) when the warm process
+        was kept alive on a fresh thread/session, or `None` to fall back to stop + archive + suspend.
+        """
+        return None
+
     async def reset_conversation(self) -> bool:
         """Archive the active native conversation so the next turn starts from clean zero context.
 
         Rotation flow:
             hold `self.lifecycle` --> check `was_live_entry` --> hold `self.preempt_lock`, `self.message_lock`
-                --> `prepare_for_conversation_reset()` --> `archive_active_conversation()`
-                --> suspend non-dormant pane --> rebind live entry pane without stealing focus
+                +-- warm headless daemon supports in-place fresh thread (`Codex` / `Pi`)
+                |     --> `try_reset_conversation_in_place()` (zero process restart)
+                +-- otherwise
+                      --> `prepare_for_conversation_reset()` --> `archive_active_conversation()`
+                      --> suspend non-dormant pane --> rebind live entry pane without stealing focus
         """
         async with self.lifecycle:
             was_live_entry = (
@@ -1068,6 +1081,19 @@ class AgentRuntime(ABC):
                 and self.current_pane_state not in STANDBY_ENTRY_PANE_STATES
             )
             async with self.preempt_lock, self.message_lock:
+                if (
+                    self.headless_active
+                    and self.has_live_headless_process()
+                    and not self.is_entry_pane
+                    and not self.closed
+                    and not self.config_restart_pending
+                    and not self.profile_reload_pending
+                ):
+                    in_place = await self.try_reset_conversation_in_place()
+                    if in_place is not None:
+                        self.pending_delivery = None
+                        self._pushed_dormant_signature = None
+                        return in_place
                 await self.prepare_for_conversation_reset()
                 archived = await self.archive_active_conversation()
                 if self.workspace_id is not None and (archived or not self.dormant):
@@ -2059,7 +2085,13 @@ class AgentRuntime(ABC):
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 
     def accessible_directories(self) -> tuple[Path, ...]:
-        """Return minimal deduplicated resolved directories exposed to the CLI runtime via `--add-dir`."""
+        """Return the session-immutable deduplicated directory tuple exposed via `--add-dir`.
+
+        Freezes on first resolution so newly created mid-session subdirectories never alter
+        `--add-dir`, never trigger `config_restart_pending`, and never invalidate warm KV caches.
+        """
+        if self._frozen_accessible_directories is not None:
+            return self._frozen_accessible_directories
         resolved_workflow = self.workflow_directory.resolve()
         # `extra_directories` supplied by `workflow_accessible_directories()` already owns session
         # root exposure (including `exclude_private_eval=True` splitting). Fall back to
@@ -2072,16 +2104,14 @@ class AgentRuntime(ABC):
             for directory in (*base_roots, *self.skill_directories)
             if directory == resolved_workflow or directory.exists()
         ]
-        return prune_covered_directories(candidates)
+        self._frozen_accessible_directories = prune_covered_directories(candidates)
+        return self._frozen_accessible_directories
 
     def set_extra_directories(self, directories: Sequence[Path]) -> None:
-        """Update `extra_directories` and notify `refresh_agent_config()` when effective coverage changes."""
-        normalized = prune_covered_directories(directories)
-        previous_accessible = self.accessible_directories()
-        if normalized != self.extra_directories:
-            self.extra_directories = normalized
-            if self.accessible_directories() != previous_accessible:
-                self.refresh_agent_config()
+        """Record `extra_directories` before freeze; no-op once frozen to preserve warm KV caches."""
+        if self._frozen_accessible_directories is not None:
+            return
+        self.extra_directories = prune_covered_directories(directories)
 
     def refresh_agent_config(self) -> None:
         """Sync on-disk role/instruction files when `self.agent_config` is updated mid-session."""
@@ -2139,9 +2169,19 @@ class AgentRuntime(ABC):
     # Shared MCP stdio bridge, member file paths, pane management, and rollback
     # -------------------------------------------------------------------------
 
+    def warm_playwright_mcp_if_allowed(self) -> None:
+        """Kick off background `@playwright/mcp` warmup strictly for allowed non-native-fetch roles."""
+        if self.has_native_web_fetch or not self.allow_playwright_mcp:
+            return
+        from forersi.agent_runtimes.tools.playwright_mcp import resolve_playwright_mcp_server
+
+        server = resolve_playwright_mcp_server(self.tool_mcp_host)
+        if server is not None:
+            server.start_background()
+
     async def ensure_playwright_mcp_url(self) -> str | None:
-        """Lazily attach the session's shared Playwright MCP endpoint for non-native harnesses."""
-        if self.has_native_web_fetch:
+        """Attach an already-ready Playwright MCP endpoint for allowed roles without blocking startup."""
+        if self.has_native_web_fetch or not self.allow_playwright_mcp:
             self.playwright_mcp_url = None
             return None
         from forersi.agent_runtimes.tools.playwright_mcp import resolve_playwright_mcp_server
@@ -2149,7 +2189,10 @@ class AgentRuntime(ABC):
         server = resolve_playwright_mcp_server(self.tool_mcp_host)
         if server is None:
             return self.playwright_mcp_url
-        self.playwright_mcp_url = await server.start()
+        if server.url is not None:
+            self.playwright_mcp_url = server.url
+            return self.playwright_mcp_url
+        server.start_background()
         return self.playwright_mcp_url
 
     def tool_stdio_server(self) -> dict[str, object]:

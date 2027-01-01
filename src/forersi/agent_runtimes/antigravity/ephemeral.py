@@ -5,20 +5,19 @@
 
 import json
 import os
-import sqlite3
+import subprocess
 import sys
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import closing, suppress
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID
 
 from loguru import logger
-from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes.account_profiles import (
-    AccountLockTimeoutError,
+    default_agy_installed_path,
     resolve_host_home,
 )
 from forersi.agent_runtimes.antigravity.telemetry.usage import (
@@ -34,10 +33,10 @@ from forersi.agent_runtimes.ephemeral import (
     iter_jsonl_dicts,
     run_headless_cli,
 )
+from forersi.agent_runtimes.installation import find_installed_cli
 from forersi.agent_runtimes.isolation import (
     agy_isolated_homes_root,
     build_isolated_harness_env,
-    cwd_has_repo_local_skills,
     remove_isolated_agy_home,
     stage_isolated_agy_home,
 )
@@ -48,12 +47,10 @@ from forersi.agent_runtimes.usage.pricing import (
 )
 from forersi.agent_runtimes.usage.store import IncrementalFileLedger, TokenUsage
 from forersi.agent_runtimes.usage.transcript_heritage import is_synthetic_api_error_record
-from forersi.sessions.location import is_isolated_session_cwd
-from forersi.sessions.manager import immediate_sqlite_transaction
+from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV, is_isolated_session_cwd
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 
 from .auth_gate import (
-    AGY_AUTH_WAIT_TIMEOUT_SECONDS,
-    ensure_agy_headless_auth,
     invalidate_agy_headless_auth,
     is_agy_session_auth_error,
 )
@@ -108,6 +105,7 @@ async def run_agy_ephemeral_subagent(
     extra_directories: Sequence[Path] = (),
     skill_directories: Sequence[Path] = (),
     read_only: bool = False,
+    context_scope_root: Path | None = None,
 ) -> EphemeralSubagentResult:
     """Execute `agy --print --output-format json` and remove transient host conversation files.
 
@@ -207,7 +205,9 @@ async def run_agy_ephemeral_subagent(
         source_home = resolve_env_home(env) or host_home
         try:
             isolated_home = stage_isolated_agy_home(source_home, home_tmp_dir)
+            scope_root = (context_scope_root or cwd).expanduser().resolve()
             env["FORERSI_HOST_HOME"] = str(host_home)
+            env[CONTEXT_SCOPE_ROOT_ENV] = str(scope_root)
             env["HOME"] = str(isolated_home)
             if os.name == "nt":
                 env["USERPROFILE"] = str(isolated_home)
@@ -230,9 +230,7 @@ async def run_agy_ephemeral_subagent(
                     f"{runner_dir}{os.pathsep}{current_path}" if current_path else runner_dir
                 )
 
-            use_ephemeral_ws_cwd = (
-                read_only or is_isolated_session_cwd(cwd) or cwd_has_repo_local_skills(cwd)
-            )
+            use_ephemeral_ws_cwd = read_only or is_isolated_session_cwd(cwd)
             add_dir_candidates = (
                 (ephemeral_ws.resolve(), cwd.resolve(), *resolved_extra_dirs)
                 if (use_ephemeral_ws_cwd and not read_only and cwd.exists())
@@ -257,20 +255,6 @@ async def run_agy_ephemeral_subagent(
                 *model_args,
             ]
             effective_cwd = ephemeral_ws.resolve() if use_ephemeral_ws_cwd else cwd
-
-            effective_auth_wait = (
-                min(AGY_AUTH_WAIT_TIMEOUT_SECONDS, max(5.0, float(timeout_seconds)))
-                if timeout_seconds is not None
-                else AGY_AUTH_WAIT_TIMEOUT_SECONDS
-            )
-            try:
-                await ensure_agy_headless_auth(
-                    executable,
-                    env,
-                    wait_timeout_seconds=effective_auth_wait,
-                )
-            except (RuntimeError, AccountLockTimeoutError) as error:
-                raise ToolError(f"Ephemeral `agy -p` failed: {error}") from error
 
             stdout, stderr, code, timed_out = await run_headless_cli(
                 cmd,
@@ -316,12 +300,38 @@ async def run_agy_ephemeral_subagent(
     return parsed
 
 
+def _run_native_agy_conversations_clean(
+    executable: Path,
+    session_ids: Sequence[str],
+    *,
+    home_dir: Path,
+) -> None:
+    """Invoke native `agy conversations clean --yes <ids...>` scoped to `home_dir`."""
+    if not session_ids:
+        return
+    clean_env = dict(os.environ)
+    clean_env["HOME"] = str(home_dir)
+    if os.name == "nt":
+        clean_env["USERPROFILE"] = str(home_dir)
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            [str(executable), "conversations", "clean", "--yes", *session_ids],
+            env=clean_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15.0,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+
+
 def delete_agy_conversations(
     raw_session_ids: Iterable[str],
     *,
     agy_dir: Path | None = None,
 ) -> None:
-    """Delete Antigravity `.db`/`.pb` files, `brain/<uuid>` links/trees, and SQLite summary rows."""
+    """Delete Antigravity conversations via native `agy conversations clean`, with file fallback for skipped/killed stubs."""
     # Break import cycle with `.record_file` -> `.usage`.
     from forersi.agent_runtimes.antigravity.telemetry.record_file import (
         iter_agy_profile_store_roots,
@@ -336,11 +346,31 @@ def delete_agy_conversations(
         return
     session_ids.update(discover_agy_descendant_ids(tuple(session_ids), agy_dir=agy_dir))
 
-    native_root = resolve_host_home() / ".gemini"
+    host_home = resolve_host_home()
+    native_root = host_home / ".gemini"
     store_roots: list[Path] = [
         *(native_root / store for store in ("antigravity-cli", "antigravity")),
         *iter_agy_profile_store_roots(),
     ]
+    agy_exe = find_installed_cli("agy", default_agy_installed_path())
+    if agy_exe is not None:
+        # Delegate normal conversation deletion (including `conversation_summaries.db` rows)
+        # to native `agy conversations clean --yes` for each home owning matching files.
+        native_cli_store = native_root / "antigravity-cli"
+        matching_default = [
+            sid
+            for sid in sorted(session_ids)
+            if (native_cli_store / "brain" / sid).exists()
+            or any(
+                (native_cli_store / "conversations" / f"{sid}{sfx}").is_file()
+                for sfx in (".pb", ".db")
+            )
+        ]
+        if matching_default:
+            _run_native_agy_conversations_clean(agy_exe, matching_default, home_dir=host_home)
+
+    # Fallback file cleanup for conversations skipped by `agy conversations clean` (e.g. SIGKILLed
+    # mid-turn with `CASCADE_RUN_STATUS_RUNNING`), isolated profile stores, or absent `agy` CLI.
     for store_root in store_roots:
         conv_root = store_root / "conversations"
         for session_id in session_ids:
@@ -351,37 +381,6 @@ def delete_agy_conversations(
                 except OSError as error:
                     logger.debug("Failed to unlink agy conversation file {}: {}", conv_file, error)
             remove_agy_brain_entry(store_root / "brain" / session_id)
-        summaries_db = store_root / "conversation_summaries.db"
-        if summaries_db.is_file():
-            with (
-                suppress(sqlite3.Error, OSError),
-                closing(sqlite3.connect(summaries_db, timeout=2.0, isolation_level=None)) as conn,
-                immediate_sqlite_transaction(conn),
-            ):
-                placeholders = ",".join("?" for _ in session_ids)
-                params = tuple(session_ids)
-                for table in ("conversation_summaries", "conversations_fts"):
-                    with (
-                        suppress(sqlite3.Error),
-                        closing(
-                            conn.execute(
-                                f"DELETE FROM {table} WHERE conversation_id IN ({placeholders})",
-                                params,
-                            )
-                        ),
-                    ):
-                        pass
-                with (
-                    suppress(sqlite3.Error),
-                    closing(
-                        conn.execute(
-                            f"DELETE FROM conversation_parents WHERE conversation_id IN ({placeholders}) "
-                            f"OR parent_id IN ({placeholders})",
-                            params + params,
-                        )
-                    ),
-                ):
-                    pass
 
 
 def parse_agy_ephemeral_output(

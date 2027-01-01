@@ -7,6 +7,8 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   DEFAULT_COMPACTION_SETTINGS,
   getAgentDir,
+  ProjectTrustStore,
+  SettingsManager,
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -38,7 +40,7 @@ function isDirectoryWithin(candidateDir: string, rootDir: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
-/** Filter out ancestor `AGENTS.md` / `CLAUDE.md` files located outside `FORERSI_CONTEXT_SCOPE_ROOT`. */
+/** Filter out host global and ancestor `AGENTS.md` / `CLAUDE.md` files outside `FORERSI_CONTEXT_SCOPE_ROOT`. */
 function filterScopedContextFiles(
   contextFiles: Array<{ path: string; content: string }> | undefined,
 ): void {
@@ -46,22 +48,32 @@ function filterScopedContextFiles(
   const rawScopeRoot = process.env[contextScopeRootEnv]?.trim();
   if (!rawScopeRoot) return;
   const scopeRoot = canonicalizeDirectory(rawScopeRoot);
-  const globalAgentDir = canonicalizeDirectory(getAgentDir());
   const filtered = contextFiles.filter(entry => {
     if (!entry || typeof entry.path !== "string" || !entry.path) return false;
     const entryDir = canonicalizeDirectory(dirname(entry.path));
-    return isDirectoryWithin(entryDir, scopeRoot) || isDirectoryWithin(entryDir, globalAgentDir);
+    return isDirectoryWithin(entryDir, scopeRoot);
   });
   if (filtered.length !== contextFiles.length) {
     contextFiles.splice(0, contextFiles.length, ...filtered);
   }
 }
 
-/** Register ForeRSI's compaction-threshold flag, ancestor context filter, and model-window hooks on `pi`. */
+/** Register ForeRSI's compaction-threshold flag, ancestor context filter, project-trust guard, and model-window hooks on `pi`. */
 export default function configureContextWindow(pi: ExtensionAPI): void {
   pi.registerFlag(compactTokensFlag, {
     type: "string",
     description: "Workflow auto-compaction trigger threshold in tokens",
+  });
+  // Interactive entry panes keep Pi's own prompt; background members skip undecided project
+  // resources without recording a decision in the user's profile.
+  pi.on("project_trust", ({ cwd }) => {
+    if (process.env.FORERSI_PI_INTERACTIVE_ENTRY === "1") return { trusted: "undecided" };
+    const agentDir = getAgentDir();
+    if (new ProjectTrustStore(agentDir).get(cwd) !== null ||
+        SettingsManager.create(cwd, agentDir, { projectTrusted: false }).getDefaultProjectTrust() !== "ask") {
+      return { trusted: "undecided" };
+    }
+    return { trusted: "no" };
   });
   const selectWindow = (_event: unknown, context: ExtensionContext) =>
     applyContextWindow(pi, context, pi.getFlag(compactTokensFlag));

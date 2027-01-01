@@ -20,6 +20,7 @@ mirrors, and managed `rsi-default` inner sessions stay self-contained.
 
 from __future__ import annotations
 
+import atexit
 import functools
 import hashlib
 import json
@@ -34,6 +35,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
+from tempfile import mkdtemp
 
 from forersi.agent_runtimes.isolation import (
     SKIPPED_SKILL_WALK_DIRS as _SKIPPED_SKILL_WALK_DIRS,
@@ -80,6 +82,18 @@ CLAUDE_PLUGIN_JSON_FILENAME = "plugin.json"
 
 _SOURCE_REPO_ROOT = Path(__file__).resolve().parents[4]
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_PROCESS_CLAUDE_SHARDS_DIR: Path | None = None
+
+
+def _process_claude_skill_shards_root() -> Path:
+    """Return a process-scoped temp root for ad-hoc Claude skill shards, removed at process exit."""
+    global _PROCESS_CLAUDE_SHARDS_DIR
+    if _PROCESS_CLAUDE_SHARDS_DIR is not None and _PROCESS_CLAUDE_SHARDS_DIR.is_dir():
+        return _PROCESS_CLAUDE_SHARDS_DIR
+    root = Path(mkdtemp(prefix="forersi-claude-skill-shards-")).resolve()
+    _PROCESS_CLAUDE_SHARDS_DIR = root
+    atexit.register(remove_directory_tree, root, ignore_errors=True)
+    return root
 
 
 @dataclass(frozen=True, slots=True)
@@ -531,7 +545,7 @@ def ensure_claude_skill_plugin_dir(
     shard_parent = (
         inferred_root / "shards"
         if inferred_root is not None
-        else (user_config_dir() / ".runtime-skill-shards")
+        else _process_claude_skill_shards_root()
     )
     shard_root = (shard_parent / f"plugin-{digest}").resolve()
     shard_skills = shard_root / "skills"

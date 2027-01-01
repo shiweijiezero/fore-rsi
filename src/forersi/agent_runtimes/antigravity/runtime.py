@@ -71,12 +71,11 @@ from forersi.agent_runtimes.antigravity.telemetry.webhook_events import (
 )
 from forersi.agent_runtimes.isolation import (
     agy_isolated_workflow_homes_root,
-    cwd_has_repo_local_skills,
     stage_isolated_agy_home,
 )
 from forersi.agent_runtimes.tools.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
-from forersi.sessions.location import is_isolated_session_cwd
+from forersi.sessions.location import CONTEXT_SCOPE_ROOT_ENV, is_isolated_session_cwd
 from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
     append_unique_lines,
@@ -216,7 +215,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.cost_by_conversation: dict[str, float] | None = None
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
-        self.launched_directories: tuple[Path, ...] = self.accessible_directories()
+        self.launched_directories: tuple[Path, ...] = ()
         self.launched_skill_directories: tuple[Path, ...] = self.skill_directories
         self.has_mounted_skills = False
         self.headless_process: asyncio.subprocess.Process | None = None
@@ -305,10 +304,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         return super().effective_auto_compact_tokens()
 
     def effective_working_directory(self) -> Path:
-        """Use `<member>.workspace` as `cwd` under isolated `session-cwds/` or repo-local skills."""
-        if is_isolated_session_cwd(self.agent_working_directory) or cwd_has_repo_local_skills(
-            self.agent_working_directory
-        ):
+        """Keep the member's real `agent_working_directory` as `cwd`, using `.workspace` only under empty `session-cwds/`."""
+        if is_isolated_session_cwd(self.agent_working_directory):
             self.member_workspace.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
             return self.member_workspace.resolve()
         return self.agent_working_directory
@@ -434,6 +431,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             **profile_overrides,
             **isolated_home_overrides,
             **self.member_session_key_overrides(),
+            CONTEXT_SCOPE_ROOT_ENV: str(self.context_scope_root),
             "AGY_ADC_AUTH": "true" if adc_enabled else None,
             "AGY_CLI_AUTO_COMPACT_OVERRIDE": os.environ.get(
                 "AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens)
@@ -795,7 +793,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                         preempt_proc = self.headless_process
                         preempt_job = self.headless_job
                     elif self.active_turn or self.awaiting_turn_start:
-                        # Close pre-spawn race while `ensure_agy_headless_auth` or spawn is running.
+                        # Close pre-spawn race while headless command setup or spawn is running.
+                        self.headless_awaiting_background = False
                         self.headless_steer_preempted = True
                     elif self.headless_runner_task is None or self.headless_runner_task.done():
                         self.awaiting_turn_start = True
@@ -1578,11 +1577,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         write_private_text(mcp_path, rendered)
 
     def refresh_agent_config(self) -> None:
-        """Update `.agents/skills.json` and role rule (freezing resumed prefix) and schedule restart on drift."""
-        if (
-            self.launched_directories != self.accessible_directories()
-            or self.launched_skill_directories != self.skill_directories
-        ):
+        """Update `.agents/skills.json` and role rule (freezing resumed prefix) and schedule restart on skill drift."""
+        if self.launched_skill_directories != self.skill_directories:
             self.config_restart_pending = True
         self.sync_profile_reload_if_needed()
         freeze_role_rule = bool(self.native_session_id() or self.has_saved_conversation())
@@ -1668,4 +1664,5 @@ class AntigravityAgentRuntime(AgentRuntime):
             extra_directories=extra_directories,
             skill_directories=skill_directories,
             read_only=read_only,
+            context_scope_root=context_scope_root,
         )

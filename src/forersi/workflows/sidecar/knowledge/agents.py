@@ -499,6 +499,7 @@ class KnowledgeAgent(BaseAgent):
     """Sole `Knowledge` writer editing target `knowledge/` directly with atomic index rebuilds."""
 
     role_name = "Knowledge"
+    mounts_playwright_mcp = True
     enables_knowledge_search = True
     curation_tools = ExpectedToolCalls(
         step="curate_knowledge",

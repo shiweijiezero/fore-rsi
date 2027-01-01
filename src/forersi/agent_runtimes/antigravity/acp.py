@@ -10,10 +10,9 @@ from collections.abc import Mapping
 from contextlib import suppress
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import cast
 
 from forersi.agent_runtimes.ephemeral import spawn_headless_tree
-from forersi.utils.process import terminate_process_tree
+from forersi.utils.process import read_stream_line, terminate_process_tree
 
 __all__ = [
     "check_auth_method",
@@ -27,11 +26,35 @@ USER_REQUEST_CLOSE = "</USER_REQUEST>"
 MCP_TOOL_PREFIX_PATTERN = re.compile(r"^(?:mcp__.+?__|mcp_(?:frsi_[0-9a-f]+|[^_]+)_)")
 
 
-class AuthProbeClient:
-    """No-op ACP `Client` receiver used strictly during `check_auth_method` handshakes."""
+_ACP_PROTOCOL_VERSION = 1
 
-    async def session_update(self, *_args: object, **_kwargs: object) -> None:
-        """Ignore telemetry notifications during auth probes."""
+
+async def _acp_stdio_rpc(
+    process: asyncio.subprocess.Process,
+    request_id: int,
+    method: str,
+    params: Mapping[str, object],
+) -> bool:
+    """Send one newline-delimited JSON-RPC 2.0 request to `agy acp --stdio` and check for a non-error reply."""
+    assert process.stdin is not None and process.stdout is not None
+    payload = json.dumps(
+        {"jsonrpc": "2.0", "id": request_id, "method": method, "params": dict(params)},
+        separators=(",", ":"),
+    )
+    process.stdin.write((payload + "\n").encode("utf-8"))
+    await process.stdin.drain()
+    while raw := await read_stream_line(process.stdout):
+        stripped = raw.decode("utf-8", errors="replace").strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            frame = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(frame, dict) or frame.get("id") != request_id:
+            continue
+        return "error" not in frame and "result" in frame
+    return False
 
 
 async def check_auth_method(
@@ -40,28 +63,14 @@ async def check_auth_method(
     *,
     method_id: str,
 ) -> bool:
-    """Probe whether `agy acp` accepts `authenticate(method_id=...)` within 20 seconds.
+    """Probe whether `agy acp` accepts `authenticate(methodId=...)` over raw JSON-RPC stdio within 20s.
 
     Called by `AntigravityAgentRuntime.ensure_authenticated()` and `can_open_standby()` for
-    `AGY_ADC_AUTH=true` (`agent-platform`) and `GEMINI_API_KEY` (`gemini-api-key`) modes.
-
-    Auth probe flow:
-        strip `ANTIGRAVITY_*` env --> spawn windowless `agy acp --stdio --process-per-session`
-            --> `connection.initialize` --> `connection.authenticate(method_id)` --> True | False
+    `AGY_ADC_AUTH=true` (`agent-platform`) mode with zero third-party ACP SDK dependency.
     """
-    from acp import (
-        PROTOCOL_VERSION,
-        Client,
-        RequestError,
-        connect_to_agent,
-        default_environment,
-        schema,
-    )
-
-    clean_env = dict(default_environment())
-    clean_env.update(
-        {key: value for key, value in environment.items() if not key.startswith("ANTIGRAVITY_")}
-    )
+    clean_env = {
+        key: value for key, value in environment.items() if not key.startswith("ANTIGRAVITY_")
+    }
     try:
         process, job = await spawn_headless_tree(
             [str(executable), "acp", "--stdio", "--process-per-session"],
@@ -78,32 +87,30 @@ async def check_auth_method(
         await terminate_process_tree(process, timeout=0.0, job=job)
         return False
 
-    connection = connect_to_agent(
-        cast(Client, AuthProbeClient()),
-        process.stdin,
-        process.stdout,
-    )
     try:
         client_version = version("forersi")
     except PackageNotFoundError:
         client_version = "0.0.0+unknown"
     try:
         async with asyncio.timeout(20):
-            await connection.initialize(
-                protocol_version=PROTOCOL_VERSION,
-                client_info=schema.Implementation(name="forersi", version=client_version),
-            )
-            await connection.authenticate(method_id=method_id)
-            return True
-    except (OSError, EOFError, RequestError, TimeoutError, RuntimeError):
+            if not await _acp_stdio_rpc(
+                process,
+                1,
+                "initialize",
+                {
+                    "protocolVersion": _ACP_PROTOCOL_VERSION,
+                    "clientInfo": {"name": "forersi", "version": client_version},
+                },
+            ):
+                return False
+            return await _acp_stdio_rpc(process, 2, "authenticate", {"methodId": method_id})
+    except (OSError, EOFError, TimeoutError, RuntimeError):
         return False
     finally:
         from forersi.utils.process import shield_async_cleanup
 
         async def _cleanup_acp_probe() -> None:
             try:
-                with suppress(Exception):
-                    await connection.close()
                 with suppress(OSError, TimeoutError, RuntimeError):
                     if (stdin := process.stdin) is not None:
                         stdin.close()
