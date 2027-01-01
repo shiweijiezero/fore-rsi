@@ -30,11 +30,7 @@ impl SessionConfig {
     }
 
     fn session_dir(&self, name: &str) -> PathBuf {
-        let app_dir = if cfg!(debug_assertions) {
-            "herdr-dev"
-        } else {
-            "herdr"
-        };
+        let app_dir = "forersi";
         self.root.join(app_dir).join("sessions").join(name)
     }
 

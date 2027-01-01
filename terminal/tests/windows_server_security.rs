@@ -100,11 +100,7 @@ fn server_integrity_requires_startup_consent_on_both_endpoints() {
         child: None,
         directory,
     };
-    let app_dir = if cfg!(debug_assertions) {
-        "herdr-dev"
-    } else {
-        "herdr"
-    };
+    let app_dir = "forersi";
     let session_dir = server
         .directory
         .join(app_dir)
