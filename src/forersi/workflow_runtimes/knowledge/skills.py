@@ -21,16 +21,13 @@ mirrors, and managed `rsi-default` inner sessions stay self-contained.
 from __future__ import annotations
 
 import atexit
-import functools
 import hashlib
 import json
 import os
 import re
 import secrets
 import shutil
-import sys
-import sysconfig
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path

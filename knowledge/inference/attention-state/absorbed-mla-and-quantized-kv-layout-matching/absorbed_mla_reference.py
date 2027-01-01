@@ -113,7 +113,10 @@ def absorbed_mla_attention(
     return np.einsum("qhc,hvc->qhv", latent_out, w_uv, optimize=True)
 
 
-def kv_cache_bytes_per_token(config: MlaConfig = MlaConfig()) -> KvFootprintSummary:
+_DEFAULT_MLA_CONFIG = MlaConfig()
+
+
+def kv_cache_bytes_per_token(config: MlaConfig = _DEFAULT_MLA_CONFIG) -> KvFootprintSummary:
     """Compute exact per-token KV cache bytes for standard MHA, BF16 MLA, and tile-FP8 MLA."""
     # Standard H-head BF16 MHA stores K (d_nope) + V (d_v) per head (2 bytes/element).
     mha_bf16 = 2 * config.num_heads * (config.qk_nope_head_dim + config.v_head_dim)
@@ -132,7 +135,7 @@ def kv_cache_bytes_per_token(config: MlaConfig = MlaConfig()) -> KvFootprintSumm
 
 
 def absorbed_vs_unabsorbed_crossover(
-    config: MlaConfig = MlaConfig(),
+    config: MlaConfig = _DEFAULT_MLA_CONFIG,
     ctx_len: int | None = None,
 ) -> float:
     """Compute exact query-token crossover s_q* where absorbed and unabsorbed MLA FLOPs match."""

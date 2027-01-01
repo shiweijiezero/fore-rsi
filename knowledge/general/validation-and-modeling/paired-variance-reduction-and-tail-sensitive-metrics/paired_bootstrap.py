@@ -50,7 +50,7 @@ def _percentile_sorted(sorted_values: Sequence[float], quantile: float) -> float
     if n == 1:
         return float(sorted_values[0])
     pos = quantile * (n - 1)
-    lo = int(math.floor(pos))
+    lo = math.floor(pos)
     hi = min(n - 1, lo + 1)
     frac = pos - lo
     return float(sorted_values[lo] * (1.0 - frac) + sorted_values[hi] * frac)
@@ -132,7 +132,9 @@ def cuped_adjust(
         return [float(y) for y in metric], 0.0
     cov_yz = sum((y - mean_y) * (z - mean_z) for y, z in zip(metric, covariate, strict=True))
     theta = cov_yz / var_z
-    adjusted = [float(y) - theta * (float(z) - mean_z) for y, z in zip(metric, covariate, strict=True)]
+    adjusted = [
+        float(y) - theta * (float(z) - mean_z) for y, z in zip(metric, covariate, strict=True)
+    ]
     return adjusted, theta
 
 
