@@ -57,8 +57,7 @@ class SidecarKnowledgeDistillWorkflow(
 
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
         """Validate bound `--reference` sessions after `bind_reference_sessions` before running."""
-        if not self.standby:
-            self._validate_reference_sessions()
+        self._validate_reference_sessions()
         return await super().run_workflow(workspace_id)
 
     async def run_lead_subflow(self, workspace_id: str) -> None:

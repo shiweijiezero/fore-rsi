@@ -52,7 +52,11 @@ from forersi.ui.tui.work_progress.session.pause_recovery import (
     build_pause_bar_spec,
     format_global_alert_bilingual,
 )
-from forersi.ui.tui.work_progress.session.read_model import load_off_view_budget_context
+from forersi.ui.tui.work_progress.session.read_model import (
+    ClientSignalsSnapshot,
+    client_signals_from_capabilities,
+    load_off_view_budget_context,
+)
 from forersi.ui.tui.work_progress.session.subworkflows import (
     InnerSessionSummary,
     NodeInnerSession,
@@ -90,12 +94,13 @@ __all__ = [
     "available_masthead_cost_columns",
     "build_budget_settings_modal",
     "build_coordinator_refresh_modal",
-    "consume_sidebar_request_file",
     "find_rotatable_coordinator_member",
     "focus_exploration_item_pane",
     "focus_team_member_pane",
     "format_sidebar_workflow_status",
+    "progress_pane_id",
     "query_terminal_client_presence",
+    "query_terminal_client_state",
     "query_terminal_viewer_active",
     "render_masthead_cost_badge",
     "render_masthead_session_status",
@@ -197,7 +202,7 @@ def find_rotatable_coordinator_member(
     return None
 
 
-async def _progress_pane_id(herdr_session: str) -> str:
+async def progress_pane_id(herdr_session: str) -> str:
     if env_pane := (os.environ.get("HERDR_PANE_ID") or "").strip():
         return env_pane
     for pane in await list_terminal_panes(herdr_session) or ():
@@ -343,18 +348,18 @@ async def focus_exploration_item_pane(
     )
 
 
-async def query_terminal_client_presence(
+async def query_terminal_client_state(
     root_session_directory: Path,
-) -> tuple[bool, bool] | None:
-    """Return `(viewer_pane_active, any_attached_client)` from `session.snapshot`, or `None`."""
+) -> tuple[bool | None, bool, ClientSignalsSnapshot | None]:
+    """Return `(viewer_active, has_attached_clients, client_signals)` from one `session.snapshot` RPC."""
     if not inside_forersi_pane():
-        return None
+        return None, False, None
     hs = active_terminal_session_name(root_session_directory.name)
-    if not (hp := await _progress_pane_id(hs)):
-        return None
+    if not (hp := await progress_pane_id(hs)):
+        return None, False, None
     with suppress(OSError, subprocess.SubprocessError, ValueError):
         snap = await terminal_session_snapshot(hs)
-        if isinstance(snap, dict):
+        if isinstance(snap, Mapping):
             clients = snap.get("attached_clients")
             has_attached = (
                 int(clients) > 0
@@ -367,25 +372,29 @@ async def query_terminal_client_presence(
                 attached = attached and focused > 0
             viewed = snap.get("viewed_pane_ids")
             viewer_active = attached and (not isinstance(viewed, list) or hp in viewed)
-            return (viewer_active, has_attached)
-    return None
+            raw_caps = snap.get("client_capabilities")
+            signals = (
+                client_signals_from_capabilities(raw_caps)
+                if isinstance(raw_caps, Mapping)
+                else None
+            )
+            return viewer_active, has_attached, signals
+    return None, False, None
+
+
+async def query_terminal_client_presence(
+    root_session_directory: Path,
+) -> tuple[bool, bool] | None:
+    """Return `(viewer_pane_active, any_attached_client)` from `session.snapshot`, or `None`."""
+    viewer_active, has_attached, _ = await query_terminal_client_state(root_session_directory)
+    if viewer_active is None:
+        return None
+    return (viewer_active, has_attached)
 
 
 async def query_terminal_viewer_active(root_session_directory: Path) -> bool | None:
-    presence = await query_terminal_client_presence(root_session_directory)
-    return presence[0] if presence is not None else None
-
-
-def consume_sidebar_request_file(request_path: Path) -> str:
-    """Atomically read and unlink a one-shot sidebar request file (run via `asyncio.to_thread`)."""
-    if not request_path.is_file():
-        return ""
-    try:
-        return request_path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return ""
-    finally:
-        request_path.unlink(missing_ok=True)
+    viewer_active, _, _ = await query_terminal_client_state(root_session_directory)
+    return viewer_active
 
 
 async def sync_terminal_sidebar_model(
@@ -406,7 +415,7 @@ async def sync_terminal_sidebar_model(
     if not inside_forersi_pane():
         return prior_digest
     hs = active_terminal_session_name(root_session_directory.name)
-    if not (hp := await _progress_pane_id(hs)):
+    if not (hp := await progress_pane_id(hs)):
         return prior_digest
     snap = await terminal_session_snapshot(hs)
     raw_panes = snap.get("panes") if isinstance(snap, Mapping) else None

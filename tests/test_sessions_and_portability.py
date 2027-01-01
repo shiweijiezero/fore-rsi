@@ -14,7 +14,7 @@ import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 
@@ -30,7 +30,6 @@ from forersi.sessions.location import (
 from forersi.sessions.manager import (
     bind_session_storage,
     read_session_bindings,
-    stop_inactive_session,
 )
 from forersi.sessions.portability import rebase_relocated_session_directory
 from forersi.sessions.remote_mirror import (
@@ -174,7 +173,7 @@ async def test_orphaned_workflow_runner_exits_without_resurrecting_storage(
     await asyncio.wait_for(run_task, timeout=5.0)
     assert not session_dir.exists()
     assert runner.workflow.storage_abandoned is True
-    assert await stop_inactive_session(session_name, output_dir) is True
+    assert WorkflowRunner.read_workflow_session(session_dir) is None
     assert not session_dir.exists()
 
 
@@ -249,7 +248,6 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                 "workflow_name": "rsi-default",
                 "state": "running",
                 "pid": os.getpid(),
-                "standby_pid": os.getpid(),
             }
         )
         + "\n",
@@ -287,7 +285,6 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                 "workflow_name": "task-default",
                 "state": "running",
                 "pid": os.getpid(),
-                "standby_pid": os.getpid(),
             }
         )
         + "\n",
@@ -324,20 +321,58 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
         remote_output_dir=str(remote_outputs),
     )
     mirror.mirror_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(mirror.mirror_directory / "runtime" / ".client-light", "1\n")
+    write_private_text(mirror.mirror_directory / "runtime" / ".viewer.lock", "lock\n")
     write_private_text(mirror.mirror_directory / "stale.txt", "remove-on-initial\n")
     inner_local_pre, inner_output_pre = local_mirror_identity("gpu-host", "remote-exp-inner-r1")
     inner_pre_dir = inner_output_pre / inner_local_pre
     inner_pre_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(inner_pre_dir / "runtime" / ".client-light", "0\n")
+    write_private_text(inner_pre_dir / "runtime" / ".viewer.lock", "lock\n")
     write_private_text(inner_pre_dir / "stale_inner.txt", "remove-inner-on-initial\n")
+
+    recorded_root_commands: list[dict[str, Any]] = []
+    recorded_inner_commands: list[dict[str, Any]] = []
+    mock_servers: list[tuple[asyncio.AbstractServer, Path]] = []
+    if os.name != "nt":
+        for target_sess, bucket in (
+            ("remote-exp", recorded_root_commands),
+            ("remote-exp-inner-r1", recorded_inner_commands),
+        ):
+            sock_path = terminal_socket_path(target_sess)
+            sock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            sock_path.unlink(missing_ok=True)
+
+            async def _handle_rpc(
+                reader: asyncio.StreamReader,
+                writer: asyncio.StreamWriter,
+                out_bucket: list[dict[str, Any]] = bucket,
+            ) -> None:
+                try:
+                    raw_line = await reader.readline()
+                    if raw_line:
+                        parsed = json.loads(raw_line.decode("utf-8", errors="replace"))
+                        out_bucket.append(parsed)
+                        reply = (
+                            json.dumps(
+                                {"id": parsed.get("id"), "result": {"type": "ok"}},
+                                separators=(",", ":"),
+                            )
+                            + "\n"
+                        )
+                        writer.write(reply.encode("utf-8"))
+                        await writer.drain()
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            server = await asyncio.start_unix_server(_handle_rpc, path=str(sock_path))
+            mock_servers.append((server, sock_path))
 
     with scoped_ssh_transport(ssh_shim):
         is_live = await asyncio.wait_for(mirror.start(resume_remote=False), timeout=15.0)
         try:
             assert is_live is True
             assert not (mirror.mirror_directory / "stale.txt").exists()
-            assert (mirror.mirror_directory / "runtime" / ".client-light").is_file()
+            assert (mirror.mirror_directory / "runtime" / ".viewer.lock").is_file()
             assert (mirror.mirror_directory / "report.md").read_text(
                 encoding="utf-8"
             ) == "# Mirrored Report\n"
@@ -364,15 +399,17 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
 
             # Verify control forwarding pauses while an incremental multi-chunk batch is open.
             mirror.batch_in_progress = True
-            write_private_text(
-                WorkflowRunner.stop_request_path(mirror.mirror_directory), "finish\n"
-            )
+            if os.name != "nt":
+                mirror._enqueue_herdr_command(
+                    {"command": "finish", "session_dir": str(mirror.mirror_directory)}
+                )
             await mirror.forward_local_controls()
-            assert WorkflowRunner.stop_request_path(mirror.mirror_directory).is_file()
-            assert not (remote_runtime / ".stop-request").exists()
+            if os.name != "nt":
+                assert len(mirror._pending_herdr_commands) == 1
+                assert not recorded_root_commands
 
-            # Unlocking the batch forwards `push_task_revision`, `clear_task_stop`, `stop_request`,
-            # and `resume_request` over live stdio to `_remote_bridge.py`, which applies them in order.
+            # Unlocking the batch forwards queued `herdr.sock` commands plus `push_task_revision`
+            # and `clear_task_stop` over live stdio to `_remote_bridge.py` with zero hidden dotfiles.
             mirror.batch_in_progress = False
             mirrored_root_stop = mirror.mirror_directory / "runtime" / "task" / "stop.json"
             assert mirrored_root_stop.is_file()
@@ -381,16 +418,18 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                 mirror.mirror_directory / "runtime" / "task" / "revision_1.json",
                 '{"revision_number": 1}\n',
             )
-            write_private_text(WorkflowRunner.resume_request_path(mirror.mirror_directory), "1\n")
+            if os.name != "nt":
+                mirror._enqueue_herdr_command(
+                    {"command": "resume", "session_dir": str(mirror.mirror_directory)}
+                )
             await mirror.forward_local_controls()
 
             assert mirror.process is not None
-            expected_root_acks = [
-                "push_task_revision",
-                "clear_task_stop",
-                "stop_request",
-                "resume_request",
-            ]
+            expected_root_acks = (
+                ["stop_request", "resume_request", "push_task_revision", "clear_task_stop"]
+                if os.name != "nt"
+                else ["push_task_revision", "clear_task_stop"]
+            )
             acked_cmds: list[str] = []
             try:
                 async with asyncio.timeout(10.0):
@@ -413,13 +452,16 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
 
             assert acked_cmds == expected_root_acks
             assert not (remote_runtime / "task" / "stop.json").exists()
-            assert not WorkflowRunner.stop_request_path(mirror.mirror_directory).exists()
-            assert not WorkflowRunner.resume_request_path(mirror.mirror_directory).exists()
             assert (remote_runtime / "task" / "revision_1.json").read_text(
                 encoding="utf-8"
             ) == '{"revision_number": 1}\n'
-            assert (remote_runtime / ".stop-request").read_text(encoding="utf-8") == "finish\n"
-            assert (remote_runtime / ".resume-request").read_text(encoding="utf-8") == "resume\n"
+            assert not (remote_runtime / ".stop-request").exists()
+            assert not (remote_runtime / ".resume-request").exists()
+            if os.name != "nt":
+                assert [
+                    (cmd.get("method"), (cmd.get("params") or {}).get("command"))
+                    for cmd in recorded_root_commands
+                ] == [("forersi.command", "finish"), ("forersi.command", "resume")]
 
             # Verify live incremental delta streaming from `_remote_bridge.py` to `mirror_directory`.
             write_private_text(remote_session / "exploration_map.md", "# Live Exploration Map\n")
@@ -445,7 +487,7 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             inner_local, inner_output_dir = local_mirror_identity("gpu-host", "remote-exp-inner-r1")
             inner_mirror_dir = inner_output_dir / inner_local
             assert not (inner_mirror_dir / "stale_inner.txt").exists()
-            assert (inner_mirror_dir / "runtime" / ".client-light").is_file()
+            assert (inner_mirror_dir / "runtime" / ".viewer.lock").is_file()
             inner_remote_host_file = inner_mirror_dir / REMOTE_HOST_RESOURCES_RELATIVE_PATH
             assert inner_remote_host_file.is_file()
             inner_telemetry = read_resource_telemetry(inner_mirror_dir)
@@ -532,12 +574,20 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                 inner_mirror_dir / "runtime" / "task" / "revision_2.json",
                 '{"revision_number": 2}\n',
             )
-            write_private_text(WorkflowRunner.stop_request_path(inner_mirror_dir), "pause\n")
+            if os.name != "nt":
+                mirror._enqueue_herdr_command(
+                    {"command": "pause", "session_dir": str(inner_mirror_dir)}
+                )
             await mirror.forward_local_controls()
+            expected_inner_acks = (
+                ["stop_request", "push_task_revision"]
+                if os.name != "nt"
+                else ["push_task_revision"]
+            )
             inner_acks: list[str] = []
             try:
                 async with asyncio.timeout(10.0):
-                    while len(inner_acks) < 2:
+                    while len(inner_acks) < len(expected_inner_acks):
                         frame = await read_next_protocol_frame(
                             mirror.process,
                             ssh_target="gpu-host",
@@ -551,13 +601,18 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
                             mirror.apply_delta_frame(frame, initial=False)
             except TimeoutError as error:
                 raise AssertionError(
-                    f"Timed out waiting for inner control acks ['push_task_revision', 'stop_request']; got {inner_acks!r}"
+                    f"Timed out waiting for inner control acks {expected_inner_acks!r}; got {inner_acks!r}"
                 ) from error
-            assert inner_acks == ["push_task_revision", "stop_request"]
+            assert inner_acks == expected_inner_acks
             assert (inner_runtime / "task" / "revision_2.json").read_text(
                 encoding="utf-8"
             ) == '{"revision_number": 2}\n'
-            assert (inner_runtime / ".stop-request").read_text(encoding="utf-8") == "pause\n"
+            assert not (inner_runtime / ".stop-request").exists()
+            if os.name != "nt":
+                assert [
+                    (cmd.get("method"), (cmd.get("params") or {}).get("command"))
+                    for cmd in recorded_inner_commands
+                ] == [("forersi.command", "pause")]
             tail_record = (
                 '{"workgroup":"checker","agent":"checker","role":"Checker","kind":"reviewing",'
                 '"step":"verify","node_ids":["1"],"start_seconds":260.0,"end_seconds":280.0}\n'
@@ -586,6 +641,10 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
             assert {ln.kind for ln in mirrored_tl.lanes} >= {"supervising", "working", "reviewing"}
         finally:
             await mirror.close()
+            for server, sock_path in mock_servers:
+                server.close()
+                await server.wait_closed()
+                sock_path.unlink(missing_ok=True)
 
 
 @pytest.mark.e2e

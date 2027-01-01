@@ -115,13 +115,11 @@ impl ClientShellState {
             ));
         }
         if self.config.fore_rsi {
-            chrome.extend(render::sidebar_fore_rsi::sync_and_collect_chart_placements(
+            chrome.extend(render::sidebar_fore_rsi::collect_chart_placements(
                 &mut self.fore_rsi_sidebar,
                 self.snapshot.as_deref(),
                 layout.pane_surface,
                 kitty_active,
-                sidebar_light,
-                self.graphics_cell_size,
             ));
         }
         self.graphics.encode_output_with_chrome(

@@ -129,23 +129,14 @@ _REMOTE_PYTHON_MISSING_MARKERS: tuple[str, ...] = (
     ": not found",
     "syntaxerror",
 )
-# Preserve local viewer markers, live flock locks, AND pending user controls across reconnects (#64).
+# Preserve local viewer markers and live flock locks across reconnects (#64).
 LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
     {
         REMOTE_ACCOUNT_CONTROL_FILENAME,
         f".{REMOTE_ACCOUNT_CONTROL_FILENAME}.lock",
-        ".client-cell-size",
-        ".client-kitty",
-        ".client-light",
-        ".client-ssh",
         ".client-ssh-error",
-        ".charts-overlay.json",
         ".host-location.json",
-        ".resume-request",
-        ".stop-request",
         ".viewer.lock",
-        ".view-request",
-        f"{WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME}/{BaseWorkflow.COORDINATOR_ROTATE_REQUEST_NAME}",
     }
 )
 
@@ -220,8 +211,8 @@ class RemoteSessionMirror:
             --> await initial `delta` batch (`batch_complete=True`) --> materialize mirror & SQLite
         run_sync_loop()
             +-- read incoming `delta` / `keepalive` with 45s timeout (#64)
-            +-- forward local task revisions, `stop.json` clears, preferences, and stop/resume requests
-            +-- on drop: surface `.client-ssh-error`, reconnect preserving `.resume-request` (#64)
+            +-- forward local task revisions, `stop.json` clears, preferences, and `herdr.sock` commands
+            +-- on drop: surface `.client-ssh-error` and preserve queued commands across reconnect (#64)
         synchronize_member_panes()
             +-- 100% lazy retired panes: hydrate strictly on focus with bounded LRU eviction (#109)
     """
@@ -264,6 +255,9 @@ class RemoteSessionMirror:
         self._pending_cmd_ids: dict[tuple[tuple[str, object], ...], str] = {}
         self._rejected_command_fingerprints: set[tuple[tuple[str, object], ...]] = set()
         self._pending_reconnect_commands: list[tuple[dict[str, object], Callable[[], None]]] = []
+        self._pending_herdr_commands: list[dict[str, object]] = []
+        self._resume_wake_event = asyncio.Event()
+        self._local_command_task: asyncio.Task[None] | None = None
         self.pane_sync_task: asyncio.Task[None] | None = None
         self._pane_focus_subscription: TerminalFocusSubscription | None = None
         self.pane_sync_pending = False
@@ -853,6 +847,67 @@ class RemoteSessionMirror:
                 self._pending_reconnect_commands.append((command, commit))
                 existing_fps.add(fp)
 
+    def _scope_for_session_dir(self, raw_session_dir: object) -> str:
+        if not isinstance(raw_session_dir, str) or not raw_session_dir.strip():
+            return ""
+        try:
+            target = Path(raw_session_dir.strip()).expanduser().resolve()
+        except OSError:
+            return ""
+        for scope, root_dir in _iter_mirror_workflow_roots(self.mirror_directory):
+            if root_dir.resolve() == target:
+                return scope
+        return ""
+
+    def _enqueue_herdr_command(self, data: Mapping[str, object]) -> None:
+        command = str(data.get("command") or "").strip()
+        if command not in ("pause", "finish", "resume", "rotate_coordinator"):
+            return
+        scope = self._scope_for_session_dir(data.get("session_dir"))
+        payload: dict[str, object]
+        if command in ("pause", "finish"):
+            payload = {
+                "cmd": "stop_request",
+                "subworkflow": scope,
+                "mode": command,
+            }
+        elif command == "resume":
+            payload = {"cmd": "resume_request", "subworkflow": scope}
+            self._resume_wake_event.set()
+        else:
+            target = str(data.get("target") or "").strip() or "coordinator"
+            payload = {
+                "cmd": "rotate_coordinator",
+                "subworkflow": scope,
+                "agent": target,
+            }
+        self._pending_herdr_commands.append(payload)
+
+    async def _listen_local_herdr_commands(self) -> None:
+        """Subscribe to local `herdr.sock` `forersi.command` events across SSH reconnects."""
+        backoff = 0.25
+        while not self._closing:
+            if not can_subscribe_terminal_events(self.local_session_name):
+                await asyncio.sleep(backoff)
+                backoff = min(1.5, backoff * 1.5)
+                continue
+            try:
+                backoff = 0.25
+                async for env in subscribe_terminal_events(
+                    self.local_session_name, ({"type": "forersi.command"},)
+                ):
+                    if self._closing:
+                        return
+                    if env.get("event") == "forersi_command" and isinstance(
+                        data := env.get("data"), Mapping
+                    ):
+                        self._enqueue_herdr_command(data)
+            except asyncio.CancelledError:
+                raise
+            except (OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
+                await asyncio.sleep(backoff)
+                backoff = min(1.5, backoff * 1.5)
+
     def _collect_local_control_commands(
         self,
     ) -> list[tuple[dict[str, object], Callable[[], None]]]:
@@ -860,63 +915,6 @@ class RemoteSessionMirror:
         commands = self._collect_state_diff_control_commands(workflow_roots)
 
         for scope, target_root in workflow_roots:
-            stop_file = WorkflowRunner.stop_request_path(target_root)
-            if stop_file.is_file():
-                try:
-                    raw_stop = stop_file.read_bytes()
-                except OSError:
-                    raw_stop = None
-                if raw_stop is not None:
-                    mode = raw_stop.decode("utf-8", errors="replace").strip().lower()
-                    commands.append(
-                        (
-                            {
-                                "cmd": "stop_request",
-                                "subworkflow": scope,
-                                "mode": "finish" if mode == "finish" else "pause",
-                            },
-                            lambda sf=stop_file, expected=raw_stop: _unlink_if_unchanged(
-                                sf, expected
-                            ),
-                        )
-                    )
-            resume_file = WorkflowRunner.resume_request_path(target_root)
-            if resume_file.is_file():
-                try:
-                    raw_resume = resume_file.read_bytes()
-                except OSError:
-                    raw_resume = None
-                if raw_resume is not None:
-                    commands.append(
-                        (
-                            {"cmd": "resume_request", "subworkflow": scope},
-                            lambda rf=resume_file, expected=raw_resume: _unlink_if_unchanged(
-                                rf, expected
-                            ),
-                        )
-                    )
-            rotate_file = BaseWorkflow.coordinator_rotate_request_path(target_root)
-            if rotate_file.is_file():
-                try:
-                    raw_rotate = rotate_file.read_bytes()
-                except OSError:
-                    raw_rotate = None
-                if raw_rotate is not None:
-                    agent_name = (
-                        raw_rotate.decode("utf-8", errors="replace").strip() or "coordinator"
-                    )
-                    commands.append(
-                        (
-                            {
-                                "cmd": "rotate_coordinator",
-                                "subworkflow": scope,
-                                "agent": agent_name,
-                            },
-                            lambda rot=rotate_file, expected=raw_rotate: _unlink_if_unchanged(
-                                rot, expected
-                            ),
-                        )
-                    )
             acct_outbox = (
                 target_root / WorkflowConfig.RUNTIME_DIR_NAME / REMOTE_ACCOUNT_CONTROL_FILENAME
             )
@@ -978,6 +976,17 @@ class RemoteSessionMirror:
             self._inflight_commands[cmd_id] = (wire_cmd, queued_commit)
             inflight_fingerprints.add(fp)
             self._pending_reconnect_commands.pop(0)
+        while self._pending_herdr_commands:
+            herdr_cmd = self._pending_herdr_commands.pop(0)
+            fp = self._command_fingerprint(herdr_cmd)
+            if fp in inflight_fingerprints:
+                continue
+            cmd_id = f"c{self._next_cmd_seq}"
+            self._next_cmd_seq += 1
+            wire_cmd = {**herdr_cmd, "cmd_id": cmd_id}
+            await self.send_command(wire_cmd)
+            self._inflight_commands[cmd_id] = (wire_cmd, lambda: None)
+            inflight_fingerprints.add(fp)
         pending = await asyncio.to_thread(self._collect_local_control_commands)
         for command, commit in pending:
             fp = self._command_fingerprint(command)
@@ -1220,9 +1229,11 @@ class RemoteSessionMirror:
                 )
 
     async def run_sync_loop(self) -> None:
-        """Pump incoming SSH delta frames with keepalive timeout and preserve `.resume-request` on reconnect (#64)."""
+        """Pump incoming SSH delta frames with keepalive timeout and native `herdr.sock` controls."""
         if self.process is None:
             return
+        if self._local_command_task is None or self._local_command_task.done():
+            self._local_command_task = asyncio.create_task(self._listen_local_herdr_commands())
         self.schedule_member_pane_sync()
         backoff_seconds = 1.5
         while not self._closing:
@@ -1301,15 +1312,14 @@ class RemoteSessionMirror:
                 await self.cancel_member_pane_sync()
 
             await self._reset_failed_handshake()
-            resume_marker = WorkflowRunner.resume_request_path(self.mirror_directory)
             wait_budget = 0.0 if resync_requested else backoff_seconds
-            waited = 0.0
-            while not self._closing and waited < wait_budget:
-                # Break backoff immediately when user clicks Resume, WITHOUT swallowing `.resume-request` (#64).
-                if resume_marker.is_file():
-                    break
-                await asyncio.sleep(0.25)
-                waited += 0.25
+            if not self._closing and wait_budget > 0.0:
+                if self._resume_wake_event.is_set():
+                    self._resume_wake_event.clear()
+                else:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._resume_wake_event.wait(), timeout=wait_budget)
+                    self._resume_wake_event.clear()
             if self._closing:
                 break
             try:
@@ -1456,6 +1466,14 @@ class RemoteSessionMirror:
     async def close(self) -> None:
         """Close the persistent SSH stdio connection without stopping the remote workflow."""
         self._closing = True
+        self._resume_wake_event.set()
+        cmd_task, self._local_command_task = self._local_command_task, None
+        if cmd_task is not None:
+            if not cmd_task.done():
+                cmd_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await cmd_task
+        self._pending_herdr_commands.clear()
         self._pending_reconnect_commands.clear()
         self._pending_cmd_ids.clear()
         self._rejected_command_fingerprints.clear()
@@ -1774,12 +1792,6 @@ def _handshake_timeout_for_mode(mode: object) -> float:
     if mode in ("stop", "resume_detach", "resume_and_stream"):
         return REMOTE_CONTROL_HANDSHAKE_TIMEOUT_SECONDS
     return REMOTE_HANDSHAKE_TIMEOUT_SECONDS
-
-
-def _unlink_if_unchanged(path: Path, expected_bytes: bytes) -> None:
-    with suppress(OSError):
-        if path.is_file() and path.read_bytes() == expected_bytes:
-            path.unlink(missing_ok=True)
 
 
 def _consume_account_control_line(outbox: Path, lock_file: Path, expected_line: str) -> None:
@@ -2212,8 +2224,6 @@ def _rewrite_mirrored_workflow_record(
     for key in (
         "pid",
         "process_created_at",
-        "standby_pid",
-        "standby_created_at",
         "python_executable",
     ):
         payload.pop(key, None)
@@ -2223,11 +2233,4 @@ def _rewrite_mirrored_workflow_record(
         payload["remote_session_name"] = remote_session_name
     elif isinstance(payload.get("session_name"), str) and payload["session_name"]:
         payload.setdefault("remote_session_name", payload["session_name"])
-    remote_standby = bool(payload.pop("remote_standby_live", False))
-    payload["standby_live"] = remote_standby or str(payload.get("state") or "") in (
-        "stopped",
-        "completed",
-        "failed",
-        "interrupted",
-    )
     return (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")

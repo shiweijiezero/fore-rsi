@@ -152,8 +152,8 @@ class LeadCheckerPoolWorkflow[
     Execution lifecycle:
         `run` --> `run_workflow`:
             restore `checkpoint.json` (recovering interrupted `pending_confirmation` items)
-                --> `start_coordinator_or_standby` + spawn stop/resume/report watchers
-                --> `wait_until_active` & `TaskRevision` intake
+                --> `start_coordinator` + spawn maintenance/report watchers
+                --> `TaskRevision` intake
                 --> race `run_lead_subflow(workspace_id)` against `wait_for_terminal_stop()`
                 --> `after_lead_subflow()` cleanup hook
                 --> settle `STOPPED` (budget/operator pause) or `COMPLETED` (`retire_active_candidates`)
@@ -657,10 +657,10 @@ class LeadCheckerPoolWorkflow[
         return meta
 
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
-        """Coordinate startup intake, standby/resume recovery, and `run_lead_subflow`."""
+        """Coordinate startup intake, resume recovery, and `run_lead_subflow`."""
         if not self.has_owned_exploration_pool():
             self.release_unowned_empty_exploration_pool()
-        if self.resume or self.standby:
+        if self.resume:
             if self.task.current_task is not None and not self.subworkflow_reparse_task:
                 await self.apply_saved_task_quotas(self.task.current_task)
             self.restore_saved_checkpoint()
@@ -669,7 +669,6 @@ class LeadCheckerPoolWorkflow[
             bool(workspace_id)
             and self.subworkflow_pane_prefix is None
             and self.resume
-            and not self.standby
             and (
                 self.task.recorded_stop is not None
                 or self.prior_state == WorkflowState.COMPLETED
@@ -677,7 +676,7 @@ class LeadCheckerPoolWorkflow[
             )
         )
         self.awaiting_operator_update = needs_operator_update
-        self.can_clear_task_stop = bool(self.resume or self.standby)
+        self.can_clear_task_stop = bool(self.resume)
 
         has_interactive_subworkflow_coordinator = bool(
             workspace_id and self.checkpoint.coordinator_name
@@ -686,7 +685,6 @@ class LeadCheckerPoolWorkflow[
             not self.is_resident_coordinator_enabled()
             and (not workspace_id or self.subworkflow_pane_prefix is not None)
             and not has_interactive_subworkflow_coordinator
-            and not self.standby
             and not needs_operator_update
             and self.task.current_task is not None
             and not self.subworkflow_reparse_task
@@ -694,14 +692,14 @@ class LeadCheckerPoolWorkflow[
         coordinator = (
             None
             if skip_subworkflow_coordinator
-            else await self.start_coordinator_or_standby(
+            else await self.start_coordinator(
                 self.coordinator_role_cls,
                 workspace_id,
                 saved_coordinator_name=self.checkpoint.coordinator_name,
             )
         )
 
-        if not self.standby and not needs_operator_update:
+        if not needs_operator_update:
             if self.task.current_task is not None and not self.subworkflow_reparse_task:
                 await self.apply_saved_task_quotas(self.task.current_task)
                 clear_triggered_operator_pause_state(self.session_directory)
@@ -714,8 +712,7 @@ class LeadCheckerPoolWorkflow[
                 self.active_event.set()
                 self.request_workspace_reclamation()
 
-        self.subflow_tasks.create_task(self.watch_stop_requests())
-        self.subflow_tasks.create_task(self.watch_resume_requests())
+        self.subflow_tasks.create_task(self.watch_session_maintenance())
         if self.has_owned_exploration_pool():
             self.subflow_tasks.create_task(self.publish_task_reports())
         needs_reparse = bool(self.subworkflow_reparse_task)
@@ -733,7 +730,7 @@ class LeadCheckerPoolWorkflow[
                 if coordinator is not None
                 else None
             )
-        if not self.standby and needs_operator_update:
+        if needs_operator_update:
             self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
 
         self.mark_startup_ready()
@@ -741,7 +738,6 @@ class LeadCheckerPoolWorkflow[
         if self.shutting_down or self.stop_requested.is_set():
             if (
                 self.was_activated
-                and not self.standby
                 and self.task.recorded_stop is not None
                 and not self.task.recorded_stop.is_budget_limit
             ):
@@ -774,7 +770,6 @@ class LeadCheckerPoolWorkflow[
         if self.subworkflow_reparse_task:
             if (
                 self.was_activated
-                and not self.standby
                 and self.task.recorded_stop is not None
                 and not self.task.recorded_stop.is_budget_limit
             ):
@@ -787,7 +782,6 @@ class LeadCheckerPoolWorkflow[
         if revision is None or self.shutting_down or self.stop_requested.is_set():
             if (
                 self.was_activated
-                and not self.standby
                 and self.task.recorded_stop is not None
                 and not self.task.recorded_stop.is_budget_limit
             ):
@@ -880,7 +874,6 @@ class LeadCheckerPoolWorkflow[
                     self.save_checkpoint()
                 elif (
                     isinstance(primary_exc, asyncio.CancelledError)
-                    and not self.standby
                     and not self._run_settlement.is_latched
                 ):
                     self.report_outcome = (
@@ -932,7 +925,7 @@ class LeadCheckerPoolWorkflow[
 
     async def close_workflow(self) -> None:
         """Persist checkpoint, freeze the active task clock, and wake waiting monitors on shutdown."""
-        if self.was_activated and not self.standby and not self.storage_abandoned:
+        if self.was_activated and not self.storage_abandoned:
             self.save_checkpoint()
         await super().close_workflow()
         self.closeout_verdict_event.set()
@@ -1812,10 +1805,7 @@ class LeadCheckerPoolWorkflow[
             return saved[:cap] if (cap is not None and cap >= 0) else saved
         if (
             allow_attached_default
-            and (
-                self.enclosing_parent_workflow is not None
-                or (self.task.current_task is not None and not self.standby)
-            )
+            and (self.enclosing_parent_workflow is not None or self.task.current_task is not None)
             and (default_lead := self._default_unspawned_lead_name())
         ):
             return (default_lead,)
@@ -2524,8 +2514,8 @@ class LeadCheckerPoolWorkflow[
         self.save_checkpoint()
         self.notify_operator_interrupt()
 
-    async def on_standby_external_task_revision(self, revision: TaskRevision) -> None:
-        """Apply externally persisted `TaskRevision` quota changes and trim unspawned seats in `standby`."""
+    async def on_paused_external_task_revision(self, revision: TaskRevision) -> None:
+        """Apply externally persisted `TaskRevision` quota changes while awaiting operator update."""
         prior_revision = self._prior_applied_task_revision(revision)
         self.sync_knowledge_policy_on_revision(prior_revision, revision)
         await self.apply_saved_task_quotas(revision)
@@ -2538,9 +2528,9 @@ class LeadCheckerPoolWorkflow[
             await self.retire_over_quota_workgroup_seats(
                 wg_name,
                 role_cls,
-                persist_checkpoint=not self.standby,
+                persist_checkpoint=True,
             )
-        self.publish_agent_states(paused_all=self.standby)
+        self.publish_agent_states()
         await sync_workflow_sidebar_panes(self)
 
     async def on_external_task_revision(self, revision: TaskRevision) -> None:
@@ -2711,7 +2701,7 @@ class LeadCheckerPoolWorkflow[
 
     def snapshot_checkpoint_for_save(self) -> CheckpointT | None:
         """Refresh `self.checkpoint` in memory from live workgroup and coordinator state on the event loop."""
-        if self.standby or self.storage_abandoned:
+        if self.storage_abandoned:
             return None
         retired_records = self._collect_checkpoint_retired_records(self.checkpoint.retired_records)
         self._calibrate_scheduler_seat_counters()
@@ -2776,7 +2766,7 @@ class LeadCheckerPoolWorkflow[
 
     def flush_checkpoint_snapshot(self, snapshot: CheckpointT) -> None:
         """Write an immutable `snapshot` of `self.checkpoint` and active elapsed time atomically to disk."""
-        if self.standby or self.storage_abandoned:
+        if self.storage_abandoned:
             return
         self.task.flush_elapsed()
         save_pool_checkpoint(self.session_directory, snapshot)

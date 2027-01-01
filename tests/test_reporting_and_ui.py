@@ -61,10 +61,9 @@ def test_reporting_markdown_exploration_map_and_progress_charts(
 async def test_headless_work_progress_app_graphs_and_live_light_theme(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Mount `WorkProgressApp` headlessly, render DAG and team canvases, and switch `.client-light`."""
+    """Mount `WorkProgressApp` headlessly, render DAG and team canvases, and switch `client.changed` theme."""
     pool = seed_measured_pool(isolated_forersi_sandbox, "tui-headless-sess")
     session_dir = pool.workspace
-    runtime_dir = session_dir / "runtime"
 
     app = WorkProgressApp(session_dir)
     async with app.run_test(size=(120, 36)) as pilot:
@@ -78,8 +77,19 @@ async def test_headless_work_progress_app_graphs_and_live_light_theme(
         assert "#1" in rendered_dag
         assert team_graph.canvas_height >= 0
 
-        write_private_text(runtime_dir / ".client-light", "1\n")
-        await app.poll_ui_controls()
+        await app._handle_terminal_event(
+            {
+                "event": "client_changed",
+                "data": {
+                    "capabilities": {
+                        "light_theme": True,
+                        "kitty_active": False,
+                        "ssh_session": False,
+                        "cell_size_px": None,
+                    }
+                },
+            }
+        )
         await pilot.pause()
         assert app.theme == "forersi-ansi-light"
         assert app.current_theme.dark is False

@@ -874,6 +874,7 @@ impl HeadlessServer {
             self.effective_size = self.headless_size;
             self.app.state.outer_terminal_focus = None;
             self.app.state.host_cell_size = crate::kitty_graphics::HostCellSize::default();
+            self.app.set_client_capabilities(None);
             self.sync_runtime_view_geometry();
             let server_keybindings = self.server_keybindings.clone();
             apply_keybindings(&mut self.app, &server_keybindings);
@@ -885,6 +886,7 @@ impl HeadlessServer {
             self.effective_size = self.headless_size;
             self.app.state.outer_terminal_focus = None;
             self.app.state.host_cell_size = crate::kitty_graphics::HostCellSize::default();
+            self.app.set_client_capabilities(None);
             self.sync_runtime_view_geometry();
             let server_keybindings = self.server_keybindings.clone();
             apply_keybindings(&mut self.app, &server_keybindings);
@@ -903,6 +905,18 @@ impl HeadlessServer {
         let host_terminal_appearance = client.host_terminal_appearance;
         let host_terminal_appearance_explicit = client.host_terminal_appearance_explicit;
         let outer_terminal_focus = client.outer_terminal_focus;
+        let client_capabilities = client.client_capabilities.clone().unwrap_or_else(|| {
+            crate::api::types::ClientCapabilities {
+                kitty_active: false,
+                ssh_session: false,
+                light_theme: host_terminal_appearance
+                    .map(|appearance| appearance == crate::host_term::theme::HostAppearance::Light),
+                cell_size_px: client
+                    .cell_size
+                    .is_known()
+                    .then_some([client.cell_size.width_px, client.cell_size.height_px]),
+            }
+        });
 
         self.effective_size = terminal_size;
         self.sync_runtime_view_geometry();
@@ -914,6 +928,7 @@ impl HeadlessServer {
         if outer_terminal_focus == Some(true) {
             self.app.state.mark_active_tab_seen();
         }
+        self.app.set_client_capabilities(Some(client_capabilities));
         self.app.set_host_terminal_state(
             host_terminal_theme,
             host_terminal_appearance,
@@ -2644,6 +2659,28 @@ impl HeadlessServer {
                 self.resize_shell_tab_if_controller(client_id, true);
                 true
             }
+            ServerEvent::ClientShellCapabilities {
+                client_id,
+                capabilities,
+            } => {
+                let Some(client) = self.clients.get_mut(&client_id) else {
+                    return false;
+                };
+                if !matches!(client.mode, ClientConnectionMode::ClientShell) {
+                    return false;
+                }
+                if client.client_capabilities.as_ref() == Some(&capabilities) {
+                    return false;
+                }
+                client.client_capabilities = Some(capabilities);
+                if client.shell_surface_active
+                    && (self.foreground_client_id == Some(client_id)
+                        || self.foreground_client_id.is_none())
+                {
+                    self.sync_foreground_client_state();
+                }
+                false
+            }
             ServerEvent::ClientShellHostTheme { client_id, update } => {
                 let Some(client) = self.clients.get_mut(&client_id) else {
                     return false;
@@ -2665,6 +2702,7 @@ impl HeadlessServer {
                 if changed {
                     self.resize_shared_runtime_to_effective_size_before_input();
                 }
+                self.sync_foreground_client_state();
                 changed
             }
             ServerEvent::ClientShellFocus { client_id, focused } => {

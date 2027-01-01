@@ -62,6 +62,7 @@ from forersi.reporting.progress_charts import (
     render_progress_charts,
 )
 from forersi.reporting.task_report import REPORT_ASSETS_DIRECTORY, comparison_asset_stems
+from forersi.ui.tui.tui_runner import active_terminal_session_name, inside_forersi_pane
 from forersi.ui.tui.work_progress.graphs.canvas_view import wrap_framed_box
 from forersi.ui.tui.work_progress.graphs.dag_layout import (
     abbreviate_metric_name,
@@ -77,7 +78,8 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     format_action_button,
     format_overview_number,
 )
-from forersi.utils.paths import write_private_text
+from forersi.ui.tui.work_progress.panels.sidebar_controls import progress_pane_id
+from forersi.utils.terminal import set_pane_graphics_overlay
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     REFERENCE_LANDMARKS_FILENAME,
@@ -101,14 +103,12 @@ type _RenderJob = tuple[
 ]
 type _PairKey = tuple[Path, ComparisonKey, ResolvedXAxis, ChartYMode, bool, float | None]
 
-CHARTS_OVERLAY_FILENAME = ".charts-overlay.json"
 CHART_CACHE_DIRNAME = ".chart_cache"
 LOCAL_INLINE_CHART_DPI, SSH_INLINE_CHART_DPI, PUBLICATION_EXPORT_DPI = 200, 144, 240
 MAX_CACHED_CHART_FILES = 72
 _MAX_PNG_CACHE = 64
 _MAX_CTX_CACHE = 8
 _DEFAULT_CELL_ASPECT = 0.48
-_HIDE_JSON = '{"visible": false, "charts": []}'
 
 CHART_KIND_OPTIONS: tuple[tuple[ChartKind, str], ...] = (
     ("milestones", "Milestones"),
@@ -383,6 +383,7 @@ class ProgressChartsView(Static):
         self._png_cache: OrderedDict[_PairKey, tuple[int, Path | None, Path | None]] = OrderedDict()
         self._overlay_lock = asyncio.Lock()
         self._overlay_seq = 0
+        self._pane_id = ""
         self.last_overlay_payload = ""
 
     def watch_chart_kind(self, _value: ChartKind) -> None:
@@ -688,27 +689,50 @@ class ProgressChartsView(Static):
         self._tasks.add(t)
         t.add_done_callback(self._tasks.discard)
 
-    def _write_overlay(self, payload: str, *, force: bool = False) -> None:
+    def _publish_overlay_rpc(
+        self,
+        *,
+        visible: bool,
+        charts: list[dict[str, object]],
+        force: bool = False,
+    ) -> None:
+        if not inside_forersi_pane():
+            return
         rdir = getattr(self.app, "root_session_directory", None)
-        if not isinstance(rdir, Path) or (not force and payload == self.last_overlay_payload):
+        if not isinstance(rdir, Path):
+            return
+        payload = json.dumps({"visible": visible, "charts": charts}, ensure_ascii=False)
+        if not force and payload == self.last_overlay_payload:
             return
         self.last_overlay_payload = payload
         self._overlay_seq += 1
         seq = self._overlay_seq
-        path = rdir / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
+        term_session = active_terminal_session_name(rdir.name)
 
-        async def _serialized_write() -> None:
+        async def _serialized_send() -> None:
             async with self._overlay_lock:
                 if seq != self._overlay_seq:
                     return
-                await asyncio.to_thread(_write_overlay_sync, path, payload)
+                pane_id = self._pane_id or await progress_pane_id(term_session)
+                if not pane_id:
+                    return
+                self._pane_id = pane_id
+                await set_pane_graphics_overlay(
+                    term_session,
+                    pane_id=pane_id,
+                    visible=visible,
+                    charts=charts,
+                )
 
         with suppress(RuntimeError):
-            self.app.call_later(lambda: self._spawn(_serialized_write()))
+            self.app.call_later(lambda: self._spawn(_serialized_send()))
 
     def hide_overlay(self, *, force: bool = False) -> None:
-        if force or (self.last_overlay_payload and self.last_overlay_payload != _HIDE_JSON):
-            self._write_overlay(_HIDE_JSON, force=force)
+        if force or (
+            self.last_overlay_payload
+            and self.last_overlay_payload != '{"visible": false, "charts": []}'
+        ):
+            self._publish_overlay_rpc(visible=False, charts=[], force=force)
 
     async def open_chart_png(self, kind: str, key: ComparisonKey | None = None) -> None:
         app = self.progress_app
@@ -907,15 +931,13 @@ class ProgressChartsView(Static):
         with suppress(NoMatches, WrongType):
             if (gr := app.query_one("#graphs").region).width > 0 and gr.height > 0:
                 cl, ct, cr, cb = max(cl, gr.x), max(ct, gr.y), min(cr, gr.right), min(cb, gr.bottom)
-        charts = [
+        charts: list[dict[str, object]] = [
             {"path": str(png), "x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0}
             for png, rx, ry, rw, rh in placements
             if (x1 := min(cr, clip.x + rx + max(1, rw))) - (x0 := max(0, cl, clip.x + rx)) >= 8
             and (y1 := min(cb, clip.y + ry + max(1, rh))) - (y0 := max(0, ct, clip.y + ry)) >= 4
         ]
-        self._write_overlay(
-            json.dumps({"visible": True, "charts": charts}, ensure_ascii=False)
-        ) if charts else self.hide_overlay()
+        self._publish_overlay_rpc(visible=True, charts=charts) if charts else self.hide_overlay()
 
     def _kind_and_y(
         self, dlg: str | None, act_y: ChartYMode, sup_y: Sequence[ChartYMode], max_w: int
@@ -1324,26 +1346,14 @@ class ProgressChartsView(Static):
         return line
 
 
-def _write_overlay_sync(path: Path, payload: str) -> None:
-    with suppress(OSError):
-        write_private_text(path, payload + "\n")
-
-
-def hide_charts_overlay(
-    root_session_directory: Path, *, previous: str = "", force: bool = False
-) -> str:
-    path = root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
-    has_disk = False
-    if path.is_file():
-        with suppress(OSError):
-            if (raw := path.read_text(encoding="utf-8").strip()) == _HIDE_JSON:
-                return _HIDE_JSON
-            has_disk = bool(raw)
-    if has_disk or previous or (force and path.is_file()):
-        with suppress(OSError):
-            write_private_text(path, _HIDE_JSON + "\n")
-            return _HIDE_JSON
-    return ""
+async def hide_charts_overlay(root_session_directory: Path) -> None:
+    """Clear the Kitty graphics overlay on the enclosing `Work progress` pane via `herdr.sock`."""
+    if not inside_forersi_pane():
+        return
+    term_session = active_terminal_session_name(root_session_directory.name)
+    pane_id = await progress_pane_id(term_session)
+    if pane_id:
+        await set_pane_graphics_overlay(term_session, pane_id=pane_id, visible=False, charts=())
 
 
 def prune_chart_cache_directory(

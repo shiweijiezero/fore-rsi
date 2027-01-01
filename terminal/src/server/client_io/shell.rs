@@ -116,7 +116,7 @@ pub(in crate::server) fn snapshot_with_completions(
         .map(|pane| {
             let pane_id = pane.pane_id;
             let focused = focused_pane_id.as_deref() == Some(pane_id.as_str());
-            let right_click_passthrough = app
+            let (right_click_passthrough, graphics_overlay) = app
                 .parse_pane_id(&pane_id)
                 .and_then(|(workspace_index, pane_id)| {
                     app.state
@@ -124,13 +124,22 @@ pub(in crate::server) fn snapshot_with_completions(
                         .get(workspace_index)?
                         .pane_state(pane_id)
                 })
-                .is_some_and(|pane| pane.right_click_passthrough);
+                .map(|pane| {
+                    let overlay = app
+                        .state
+                        .terminals
+                        .get(&pane.attached_terminal_id)
+                        .and_then(|terminal| terminal.graphics_overlay.clone());
+                    (pane.right_click_passthrough, overlay)
+                })
+                .unwrap_or((false, None));
             let mut tokens = pane.tokens.into_iter().collect::<Vec<_>>();
             tokens.sort_unstable_by(|left, right| left.0.cmp(&right.0));
             protocol::ClientShellPane {
                 pane_id,
                 terminal_id: pane.terminal_id,
                 tokens,
+                graphics_overlay,
                 workspace_id: pane.workspace_id,
                 tab_id: pane.tab_id,
                 label: pane.label,

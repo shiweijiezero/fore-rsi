@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 import re
-from contextlib import suppress
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, cast
 
@@ -36,7 +35,6 @@ from textual.selection import Selection
 from textual.theme import Theme
 from textual.widgets import Static
 
-from forersi.config import WorkflowConfig
 from forersi.ui.tui.work_progress.i18n import COLOR_BLUE
 from forersi.utils.math_text import (
     CODE_SPAN_OR_FENCE_RE,
@@ -65,7 +63,6 @@ __all__ = [
     "format_overview_number",
     "install_forersi_ansi_themes",
     "normalize_prose_markdown",
-    "read_client_light_signal",
     "read_companion_preview",
     "read_document",
     "render_latex_math",
@@ -83,7 +80,6 @@ __all__ = [
 
 PROSE_MAX_WIDTH = 108
 TABLE_MAX_WIDTH = 116
-CLIENT_LIGHT_FILENAME = ".client-light"
 FORERSI_ANSI_DARK_THEME = "forersi-ansi-dark"
 FORERSI_ANSI_LIGHT_THEME = "forersi-ansi-light"
 ANSI_THEME_ALIASES: dict[str, str] = {
@@ -479,41 +475,19 @@ def install_forersi_ansi_themes(app: App[Any]) -> None:
     )
 
 
-def resolve_tui_theme_config(
-    session_directory: Path | None = None, *, client_light_override: bool | None = None
-) -> tuple[bool, str]:
-    """Resolve `(ansi_color, theme_name)` from `TEXTUAL_THEME`, `.client-light`, or `COLORFGBG`."""
+def resolve_tui_theme_config(*, client_light_override: bool | None = None) -> tuple[bool, str]:
+    """Resolve `(ansi_color, theme_name)` from `TEXTUAL_THEME`, client capabilities, or `COLORFGBG`."""
     if env := (os.environ.get("TEXTUAL_THEME") or "").strip():
         mapped = ANSI_THEME_ALIASES.get(env, env)
         return mapped in (FORERSI_ANSI_DARK_THEME, FORERSI_ANSI_LIGHT_THEME), mapped
-    light = (
-        read_client_light_signal(session_directory)
-        if client_light_override is None
-        else client_light_override
-    )
-    if light is not None:
-        return True, (FORERSI_ANSI_LIGHT_THEME if light else FORERSI_ANSI_DARK_THEME)
+    if client_light_override is not None:
+        return True, (
+            FORERSI_ANSI_LIGHT_THEME if client_light_override else FORERSI_ANSI_DARK_THEME
+        )
     fgbg = (os.environ.get("COLORFGBG") or "").strip()
     if ";" in fgbg and fgbg.rsplit(";", 1)[-1].strip() in ("7", "15"):
         return True, FORERSI_ANSI_LIGHT_THEME
     return True, FORERSI_ANSI_DARK_THEME
-
-
-def read_client_light_signal(session_directory: Path | None) -> bool | None:
-    """Read `<root_session>/runtime/.client-light` synced by `forersi-terminal`."""
-    if session_directory is None:
-        return None
-    cur = session_directory.resolve()
-    while True:
-        marker = cur / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_LIGHT_FILENAME
-        with suppress(OSError, UnicodeError):
-            if marker.is_file():
-                raw = marker.read_text(encoding="utf-8", errors="ignore").strip()
-                if raw in ("0", "1"):
-                    return raw == "1"
-        if cur.parent.name != WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
-            return None
-        cur = cur.parent.parent
 
 
 def set_active_syntax_light_theme(light_theme: bool) -> None:

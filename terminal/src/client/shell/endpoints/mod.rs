@@ -151,6 +151,7 @@ impl ClientShellState {
             }
             self.pane_scroll_in_flight.clear();
             self.pane_scroll_queued.clear();
+            self.last_sent_client_capabilities = None;
         }
     }
 
@@ -224,6 +225,7 @@ impl ClientShellState {
             self.active_endpoint_id = endpoint_id.clone();
             self.pane_surface = None;
             self.pending_pane_surface = None;
+            self.last_sent_client_capabilities = None;
         }
         self.apply_active_snapshot(snapshot, generation);
         if switching_endpoint {
@@ -519,6 +521,9 @@ impl ClientShellState {
             .is_some_and(|previous| previous.boot_id != snapshot.boot_id);
         if boot_changed {
             self.retire_endpoint_notifications(endpoint_id);
+            if endpoint_id == &self.active_endpoint_id {
+                self.last_sent_client_capabilities = None;
+            }
         }
         self.endpoints[index]
             .agent_presentation

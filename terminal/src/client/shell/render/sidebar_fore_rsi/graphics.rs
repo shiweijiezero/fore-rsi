@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the Herdr and ForeRSI projects
 
-//! ForeRSI brand header graphics, subpixel fallback, and Kitty chart PNG overlay placements.
+//! ForeRSI brand header graphics, subpixel fallback, and RPC-backed Kitty chart PNG overlays.
 
 use super::super::*;
-use super::controls::{progress_pane, root_session_dir, write_runtime_request};
+use super::controls::progress_pane;
 
 pub(super) const BRAND_HEADER_ROWS: u16 = 3;
-const FORERSI_LOGO_DARK_PNG: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/assets/forersi-dark.png"
-));
-const FORERSI_LOGO_LIGHT_PNG: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/assets/forersi-light.png"
-));
+const FORERSI_LOGO_DARK_PNG: &[u8] =
+    include_bytes!("../../../../../../docs/assets/forersi-dark.png");
+const FORERSI_LOGO_LIGHT_PNG: &[u8] =
+    include_bytes!("../../../../../../docs/assets/forersi-light.png");
 static FORERSI_LOGO_DARK_ARC: std::sync::OnceLock<std::sync::Arc<[u8]>> =
     std::sync::OnceLock::new();
 static FORERSI_LOGO_LIGHT_ARC: std::sync::OnceLock<std::sync::Arc<[u8]>> =
@@ -74,231 +70,69 @@ struct CachedChartPng {
     fingerprint: u64,
 }
 
-#[derive(serde::Deserialize)]
-struct ChartsOverlaySpec {
-    visible: bool,
-    #[serde(default)]
-    charts: Vec<ChartRectSpec>,
-}
-
-#[derive(serde::Deserialize)]
-struct ChartRectSpec {
-    path: String,
-    x: u16,
-    y: u16,
-    width: u16,
-    height: u16,
-}
-
-struct CachedOverlaySpec {
-    path: std::path::PathBuf,
-    exists: bool,
-    mtime: Option<std::time::SystemTime>,
-    len: u64,
-    spec: Option<ChartsOverlaySpec>,
-}
-
-/// Per-client-shell ForeRSI Kitty/chart signal and PNG overlay cache.
+/// Per-client-shell ForeRSI chart PNG byte cache.
 #[derive(Default)]
 pub(super) struct ForeRsiGraphicsState {
-    last_kitty_signal: Option<(String, bool)>,
-    last_ssh_signal: Option<(String, bool)>,
-    last_light_signal: Option<(String, bool)>,
-    last_cell_size_signal: Option<(String, u32, u32)>,
-    cached_overlay_json: Option<CachedOverlaySpec>,
     cached_chart_pngs: std::collections::HashMap<String, CachedChartPng>,
-}
-
-fn charts_overlay_path(root_dir: &str) -> std::path::PathBuf {
-    std::path::Path::new(root_dir)
-        .join("runtime")
-        .join(".charts-overlay.json")
-}
-
-/// Return `true` when `.charts-overlay.json` changed on disk while `Work progress` is focused.
-pub(in crate::client::shell) fn charts_overlay_changed_on_disk(
-    state: &super::ForeRsiSidebarState,
-    snapshot: Option<&ClientShellSnapshot>,
-    kitty_active: bool,
-) -> bool {
-    if !kitty_active {
-        return false;
-    }
-    let Some(snap) = snapshot else {
-        return false;
-    };
-    if !progress_pane(snap).is_some_and(|pane| pane.focused) {
-        return false;
-    }
-    let Some(root_dir) = root_session_dir(snap) else {
-        return false;
-    };
-    let overlay_path = charts_overlay_path(root_dir);
-    let (exists, mtime, len) = match std::fs::metadata(&overlay_path) {
-        Ok(meta) => (true, meta.modified().ok(), meta.len()),
-        Err(_) => (false, None, 0),
-    };
-    let Some(ref cached) = state.graphics.cached_overlay_json else {
-        return exists;
-    };
-    if cached.path != overlay_path {
-        return exists
-            || cached
-                .spec
-                .as_ref()
-                .is_some_and(|s| s.visible && !s.charts.is_empty());
-    }
-    cached.exists != exists || cached.mtime != mtime || cached.len != len
 }
 
 /// Return `true` when `PaneSurfacePatch` fast-path updates must fall back to full graphics composition.
 pub(in crate::client::shell) fn charts_overlay_blocks_surface_patch(
-    state: &super::ForeRsiSidebarState,
     snapshot: Option<&ClientShellSnapshot>,
     kitty_active: bool,
 ) -> bool {
     if !kitty_active {
         return false;
     }
-    let Some(snap) = snapshot else {
-        return false;
-    };
-    if !progress_pane(snap).is_some_and(|pane| pane.focused) {
-        return false;
-    }
-    let currently_visible = state
-        .graphics
-        .cached_overlay_json
-        .as_ref()
-        .and_then(|cached| cached.spec.as_ref())
-        .is_some_and(|spec| spec.visible && !spec.charts.is_empty());
-    currently_visible || charts_overlay_changed_on_disk(state, snapshot, kitty_active)
+    snapshot
+        .and_then(progress_pane)
+        .filter(|pane| pane.focused)
+        .and_then(|pane| pane.graphics_overlay.as_ref())
+        .is_some_and(|overlay| overlay.visible && !overlay.charts.is_empty())
 }
 
-/// Sync `.client-kitty` / `.client-ssh` / `.client-light` / `.client-cell-size` markers and return active `Work progress` chart PNG placements.
-pub(in crate::client::shell) fn sync_and_collect_chart_placements(
+/// Collect active `Work progress` chart PNG placements pushed via `pane.set_graphics_overlay`.
+pub(in crate::client::shell) fn collect_chart_placements(
     state: &mut super::ForeRsiSidebarState,
     snapshot: Option<&ClientShellSnapshot>,
     pane_surface: Rect,
     kitty_active: bool,
-    light_theme: bool,
-    cell_size: crate::kitty_graphics::HostCellSize,
 ) -> Vec<crate::kitty_graphics::surface::ChromeGraphicPlacement> {
-    let Some(snap) = snapshot else {
-        return Vec::new();
-    };
-    let Some(root_dir) = root_session_dir(snap).map(str::to_owned) else {
-        return Vec::new();
-    };
-    let ssh_active = crate::client::host::terminal_setup::is_ssh_session();
-    let desired_ssh = (root_dir.clone(), ssh_active);
-    if state.graphics.last_ssh_signal.as_ref() != Some(&desired_ssh) {
-        let payload = if ssh_active { b"1\n" } else { b"0\n" };
-        if write_runtime_request(&root_dir, ".client-ssh", payload).is_ok() {
-            state.graphics.last_ssh_signal = Some(desired_ssh);
-        }
-    }
-    let desired_kitty = (root_dir.clone(), kitty_active);
-    if state.graphics.last_kitty_signal.as_ref() != Some(&desired_kitty) {
-        let payload = if kitty_active { b"1\n" } else { b"0\n" };
-        if write_runtime_request(&root_dir, ".client-kitty", payload).is_ok() {
-            state.graphics.last_kitty_signal = Some(desired_kitty);
-        }
-    }
-    let desired_light = (root_dir.clone(), light_theme);
-    if state.graphics.last_light_signal.as_ref() != Some(&desired_light) {
-        let payload = if light_theme { b"1\n" } else { b"0\n" };
-        if write_runtime_request(&root_dir, ".client-light", payload).is_ok() {
-            state.graphics.last_light_signal = Some(desired_light);
-        }
-    }
-    if kitty_active && cell_size.width_px > 0 && cell_size.height_px > 0 {
-        let desired_cell = (root_dir.clone(), cell_size.width_px, cell_size.height_px);
-        if state.graphics.last_cell_size_signal.as_ref() != Some(&desired_cell) {
-            let payload = format!("{}x{}\n", cell_size.width_px, cell_size.height_px);
-            if write_runtime_request(&root_dir, ".client-cell-size", payload.as_bytes()).is_ok() {
-                state.graphics.last_cell_size_signal = Some(desired_cell);
-            }
-        }
-    }
     if !kitty_active || pane_surface.is_empty() {
         return Vec::new();
     }
-    let Some(progress) = progress_pane(snap) else {
+    let Some(progress) = snapshot.and_then(progress_pane) else {
         return Vec::new();
     };
     if !progress.focused {
         return Vec::new();
     }
-    let overlay_path = charts_overlay_path(&root_dir);
-    let Ok(meta) = std::fs::metadata(&overlay_path) else {
-        state.graphics.cached_overlay_json = Some(CachedOverlaySpec {
-            path: overlay_path,
-            exists: false,
-            mtime: None,
-            len: 0,
-            spec: None,
-        });
+    let Some(overlay) = progress.graphics_overlay.as_ref() else {
         return Vec::new();
     };
-    let mtime = meta.modified().ok();
-    let len = meta.len();
-    let cache_hit = state
-        .graphics
-        .cached_overlay_json
-        .as_ref()
-        .is_some_and(|cached| {
-            cached.path == overlay_path
-                && cached.exists
-                && cached.mtime == mtime
-                && cached.len == len
-        });
-    if !cache_hit {
-        let spec: Option<ChartsOverlaySpec> = std::fs::read_to_string(&overlay_path)
-            .ok()
-            .and_then(|txt| serde_json::from_str(&txt).ok());
-        state.graphics.cached_overlay_json = Some(CachedOverlaySpec {
-            path: overlay_path,
-            exists: true,
-            mtime,
-            len,
-            spec,
-        });
+    if !overlay.visible || overlay.charts.is_empty() {
+        return Vec::new();
     }
-    let parsed = state
-        .graphics
-        .cached_overlay_json
-        .as_ref()
-        .and_then(|cached| cached.spec.as_ref())
-        .map(|s| {
-            (
-                s.visible,
-                s.charts
-                    .iter()
-                    .map(|c| (c.path.clone(), c.x, c.y, c.width, c.height))
-                    .collect::<Vec<_>>(),
-            )
-        });
-    let Some((true, charts)) = parsed else {
-        return Vec::new();
-    };
     const IDS: [&str; 2] = ["forersi_chart_left", "forersi_chart_right"];
     let mut out = Vec::new();
-    for (idx, (path, rx, ry, rw, rh)) in charts.into_iter().take(2).enumerate() {
-        if rw == 0 || rh == 0 {
+    for (idx, chart) in overlay.charts.iter().take(2).enumerate() {
+        if chart.width == 0 || chart.height == 0 {
             continue;
         }
-        let abs_x = pane_surface.x.saturating_add(rx);
-        let abs_y = pane_surface.y.saturating_add(ry);
+        let abs_x = pane_surface.x.saturating_add(chart.x);
+        let abs_y = pane_surface.y.saturating_add(chart.y);
         if abs_x >= pane_surface.right() || abs_y >= pane_surface.bottom() {
             continue;
         }
-        let clipped_w = rw.min(pane_surface.right().saturating_sub(abs_x));
-        let clipped_h = rh.min(pane_surface.bottom().saturating_sub(abs_y));
+        let clipped_w = chart.width.min(pane_surface.right().saturating_sub(abs_x));
+        let clipped_h = chart
+            .height
+            .min(pane_surface.bottom().saturating_sub(abs_y));
         if clipped_w < 4 || clipped_h < 3 {
             continue;
         }
-        let Some(png) = load_cached_chart_png(&mut state.graphics.cached_chart_pngs, &path) else {
+        let Some(png) = load_cached_chart_png(&mut state.graphics.cached_chart_pngs, &chart.path)
+        else {
             continue;
         };
         out.push(crate::kitty_graphics::surface::ChromeGraphicPlacement {

@@ -14,10 +14,10 @@ pub(crate) use content::strip_ansi_codes;
 
 use super::responses::{encode_error, encode_success};
 use crate::api::types::{
-    EventData, EventEnvelope, EventKind, PaneCurrentParams, PaneEnsureParams, PaneInfo,
-    PaneInputSetParams, PaneListParams, PaneProcessInfo, PaneProcessInfoParams,
-    PaneProcessInfoProcess, PaneRemoveParams, PaneRenameParams, PaneSplitParams, PaneTarget,
-    ResponseResult,
+    EventData, EventEnvelope, EventKind, PaneCurrentParams, PaneEnsureParams, PaneGraphicsOverlay,
+    PaneInfo, PaneInputSetParams, PaneListParams, PaneProcessInfo, PaneProcessInfoParams,
+    PaneProcessInfoProcess, PaneRemoveParams, PaneRenameParams, PaneSetGraphicsOverlayParams,
+    PaneSplitParams, PaneTarget, ResponseResult,
 };
 use crate::app::App;
 use crate::layout::PaneId;
@@ -47,6 +47,36 @@ impl App {
         };
 
         encode_success(id, ResponseResult::PaneCurrent { pane })
+    }
+
+    pub(super) fn handle_pane_set_graphics_overlay(
+        &mut self,
+        id: String,
+        params: PaneSetGraphicsOverlayParams,
+    ) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let Some(terminal_id) = self.state.terminal_id_for_pane(ws_idx, pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let Some(terminal) = self.state.terminals.get_mut(&terminal_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let next = if params.visible && !params.charts.is_empty() {
+            Some(PaneGraphicsOverlay {
+                visible: true,
+                charts: params.charts,
+            })
+        } else {
+            None
+        };
+        if terminal.graphics_overlay != next {
+            terminal.graphics_overlay = next;
+            self.render_dirty.request_generic();
+            self.render_notify.notify_one();
+        }
+        encode_success(id, ResponseResult::Ok {})
     }
 
     pub(super) fn handle_pane_get(&mut self, id: String, target: PaneTarget) -> String {

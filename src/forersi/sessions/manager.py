@@ -14,7 +14,6 @@ import threading
 from collections.abc import Generator
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
-from time import monotonic
 
 from loguru import logger
 
@@ -31,7 +30,7 @@ from forersi.utils.paths import (
     try_lock_file_nonblocking,
     unlock_file,
 )
-from forersi.utils.terminal import run_terminal, terminal_attached_clients
+from forersi.utils.terminal import run_terminal
 from forersi.workflow_runtimes.types import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -47,7 +46,6 @@ __all__ = [
     "read_session_bindings",
     "resolve_session_storage",
     "session_startup",
-    "stop_inactive_session",
     "stop_session",
     "stop_workflow_and_terminal",
     "unbind_session_storage",
@@ -146,28 +144,6 @@ async def stop_session(name: str, output_dir: Path, *, honor_binding: bool = Tru
         raise ValueError(f"Session {name!r} was not found.")
     print(f"stopped session {name}")
 
-
-async def stop_inactive_session(name: str, output_dir: Path) -> bool:
-    """Stop `name`'s standby host and terminal server when unattached and not actively `RUNNING`."""
-    output_dir = await asyncio.to_thread(resolve_session_storage, name, output_dir)
-    session_dir = WorkflowRunner.session_directory(output_dir, name)
-    if await asyncio.to_thread(_read_workflow_state, session_dir) == WorkflowState.RUNNING.value:
-        return False
-
-    deadline = monotonic() + 0.3
-    attached = await terminal_attached_clients(name)
-    while attached is not None and attached > 0 and monotonic() < deadline:
-        await asyncio.sleep(0.02)
-        attached = await terminal_attached_clients(name)
-    if attached is not None and attached > 0:
-        return False
-
-    if await asyncio.to_thread(_read_workflow_state, session_dir) == WorkflowState.RUNNING.value:
-        return False
-
-    terminal_session = await find_terminal_session(name)
-    await stop_workflow_and_terminal(name, output_dir, terminal_session, best_effort=True)
-    return True
 
 
 def _resolve_delete_target(
@@ -444,12 +420,3 @@ async def stop_workflow_and_terminal(
             ):
                 raise
     return workflow_state
-
-
-def _read_workflow_state(session_dir: Path) -> str | None:
-    """Read `state` from `<session_dir>/runtime/workflow.json`, returning `None` on errors."""
-    try:
-        wf = WorkflowRunner.read_workflow_session(session_dir)
-        return str(wf.get("state")) if wf is not None else None
-    except (OSError, ValueError, TypeError, KeyError):
-        return None

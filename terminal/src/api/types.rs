@@ -122,6 +122,8 @@ operations::define_operations! {
     PaneRemove(PaneRemoveParams) => "pane.remove", true, false;
     SidebarModelSet(SidebarModelSetParams) => "sidebar.model.set", true, false;
     SidebarModelClear(EmptyParams) => "sidebar.model.clear", true, false;
+    PaneSetGraphicsOverlay(PaneSetGraphicsOverlayParams) => "pane.set_graphics_overlay", true, false;
+    ForersiCommand(ForersiCommandParams) => "forersi.command", true, true;
 }
 
 #[cfg(test)]

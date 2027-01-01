@@ -490,7 +490,7 @@ class Workgroup:
                     and not await workflow.agent_scheduler.reactivate_agent(agent)
                 ):
                     await self._discard_member_unlocked(agent)
-                elif agent.state.is_paused_like and not workflow.standby:
+                elif agent.state.is_paused_like:
                     cfg = agent.agent_runtime.agent_config
                     if not workflow.agent_scheduler.is_pair_exhausted(
                         canonical_harness_name(cfg.harness),

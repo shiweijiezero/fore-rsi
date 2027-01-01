@@ -78,30 +78,16 @@ async def sync_workflow_sidebar_panes(
 
     if not workflow.active_workspace_id or workflow.shutting_down:
         return
-    workers_paused = workflow.standby or workflow.workers_paused_awaiting_resume
+    workers_paused = workflow.workers_paused_awaiting_resume
     if workers_paused:
-        if (
-            workflow.standby
-            and workflow.prior_state is not None
-            and workflow.prior_state.value == "completed"
-        ):
-            saved_standby_pairs = await asyncio.to_thread(
-                discover_saved_members,
-                workflow.session_directory,
+        active_paused = workflow.paused_checkpoint_members()
+        raw_states = {pair: "paused" for pair in active_paused}
+        raw_states.update(
+            read_preserved_pause_member_states(
+                workflow.runtime_directory,
+                active_paused_members=active_paused,
             )
-            raw_states = {pair: "retired" for pair in saved_standby_pairs}
-            for pair, st in read_preserved_pause_member_states(workflow.runtime_directory).items():
-                if st == "failed":
-                    raw_states[pair] = "failed"
-        else:
-            active_paused = workflow.paused_checkpoint_members()
-            raw_states = {pair: "paused" for pair in active_paused}
-            raw_states.update(
-                read_preserved_pause_member_states(
-                    workflow.runtime_directory,
-                    active_paused_members=active_paused,
-                )
-            )
+        )
     else:
         raw_states = dict(workflow.saved_live_member_states())
 

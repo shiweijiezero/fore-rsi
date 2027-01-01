@@ -21,9 +21,8 @@ from forersi.agent_runtimes.usage.summary import (
     SessionUsageSummary,
     normalize_harness_usage_map,
 )
-from forersi.sessions.host import spawn_detached_session_resume
-from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+from forersi.ui.tui.tui_runner import active_terminal_session_name
+from forersi.utils.terminal import send_forersi_command
 from forersi.workflow_runtimes.coordinator_agent import record_operator_intent
 from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
 from forersi.workflow_runtimes.exploration_pool.task import (
@@ -42,11 +41,11 @@ __all__ = [
     "apply_session_budget_and_pause_overrides",
     "extend_paused_session_budget",
     "persist_session_budget_revision",
+    "request_coordinator_rotation",
     "resume_child_session",
     "resume_root_session",
     "sync_task_store_usage",
     "terminate_root_session",
-    "write_coordinator_rotate_request",
     "write_operator_pause_state",
 ]
 
@@ -100,45 +99,37 @@ async def resume_child_session(
     *,
     wake_running_host: bool = False,
 ) -> bool:
-    """Resume an independently actionable inner session via `.resume-request` or detached spawn."""
+    """Resume an independently actionable inner session via `herdr.sock` or detached spawn."""
     resolved_target = target_directory.resolve()
     if resolve_enclosing_parent_session_dir(resolved_target) is not None:
         return False
     rec = await asyncio.to_thread(WorkflowRunner.read_workflow_session, resolved_target)
+    if rec is not None and rec.get("remote_ssh_target"):
+        term_session = active_terminal_session_name(resolved_target.name)
+        await send_forersi_command(term_session, "resume", session_dir=resolved_target)
+        return True
     if rec is not None and rec.get("state") == WorkflowState.RUNNING.value:
         stop = (
             None if wake_running_host else await asyncio.to_thread(read_task_stop, resolved_target)
         )
         if wake_running_host or (stop is not None and stop.is_budget_limit):
-            await asyncio.to_thread(
-                write_private_text,
-                WorkflowRunner.resume_request_path(resolved_target),
-                "resume\n",
-            )
+            await send_forersi_command(resolved_target.name, "resume", session_dir=resolved_target)
             return True
         return False
-    if rec is not None and (rec.get("remote_ssh_target") or rec.get("standby_live")):
-        await asyncio.to_thread(
-            write_private_text,
-            WorkflowRunner.resume_request_path(resolved_target),
-            "resume\n",
-        )
-    else:
-        await asyncio.to_thread(
-            spawn_detached_session_resume,
-            resolved_target.name,
-            resolved_target.parent,
-        )
+    await asyncio.to_thread(
+        spawn_detached_session_resume,
+        resolved_target.name,
+        resolved_target.parent,
+    )
     return True
 
 
 async def resume_root_session(
     root_session_directory: Path,
     *,
-    root_standby_live: bool,
     wake_running_host: bool = False,
 ) -> float:
-    """Resume a paused or standby root workflow session and return the UI refresh delay in seconds."""
+    """Resume a paused root workflow session under `session_startup` lock and return UI delay."""
     existing = await asyncio.to_thread(WorkflowRunner.read_workflow_session, root_session_directory)
     existing_running = existing is not None and existing.get("state") == WorkflowState.RUNNING.value
     existing_task_stop = (
@@ -146,27 +137,20 @@ async def resume_root_session(
         if existing_running and not wake_running_host
         else None
     )
-    if (
-        root_standby_live
-        or (existing is not None and bool(existing.get("remote_ssh_target")))
-        or (
-            existing_running
-            and (
-                wake_running_host
-                or (existing_task_stop is not None and existing_task_stop.is_budget_limit)
-            )
+    term_session = active_terminal_session_name(root_session_directory.name)
+    if (existing is not None and bool(existing.get("remote_ssh_target"))) or (
+        existing_running
+        and (
+            wake_running_host
+            or (existing_task_stop is not None and existing_task_stop.is_budget_limit)
         )
     ):
-        await asyncio.to_thread(
-            write_private_text,
-            WorkflowRunner.resume_request_path(root_session_directory),
-            "resume\n",
-        )
+        await send_forersi_command(term_session, "resume", session_dir=root_session_directory)
         return 0.3
 
     from forersi.config import Config
     from forersi.sessions.host import start_interactive_host
-    from forersi.sessions.manager import session_startup
+    from forersi.sessions.manager import SessionLockedError, session_startup
     from forersi.sessions.portability import rebase_relocated_session_directory
 
     session_name = root_session_directory.name
@@ -180,7 +164,7 @@ async def resume_root_session(
         output_dir=output_dir,
     )
 
-    def _prepare_resume_io() -> tuple[str, Config]:
+    def _prepare_resume() -> tuple[str, Config]:
         rebase_relocated_session_directory(
             root_session_directory,
             output_dir=output_dir,
@@ -188,14 +172,8 @@ async def resume_root_session(
         current = WorkflowRunner.read_workflow_session(root_session_directory)
         if current is not None and current.get("state") == WorkflowState.RUNNING.value:
             return ("already_running", cfg)
-        if current is not None and (
-            current.get("standby_live") or current.get("remote_ssh_target")
-        ):
-            write_private_text(
-                WorkflowRunner.resume_request_path(root_session_directory),
-                "resume\n",
-            )
-            return ("signaled", cfg)
+        if current is not None and current.get("remote_ssh_target"):
+            return ("remote_signal", cfg)
         _, _, merged_workflow, resolved_cache = WorkflowRunner.resolve_saved_config(
             record_path,
             cfg.workflow,
@@ -205,15 +183,23 @@ async def resume_root_session(
         cfg.cache_dir = resolved_cache
         return ("spawn", cfg)
 
-    with session_startup(session_name):
-        outcome, resolved_cfg = await asyncio.to_thread(_prepare_resume_io)
-        if outcome == "already_running":
-            return 0.1
-        if outcome == "signaled":
-            return 0.3
-        await start_interactive_host(
-            resolved_cfg, record_path, workspace_id, host_args, mode="resume"
-        )
+    # Hold `session_startup(session_name)` across the entire check + `start_interactive_host` so
+    # concurrent resume requests can never race-spawn two hosts.
+    try:
+        with session_startup(session_name):
+            outcome, resolved_cfg = await asyncio.to_thread(_prepare_resume)
+            if outcome == "already_running":
+                return 0.1
+            if outcome == "remote_signal":
+                await send_forersi_command(
+                    term_session, "resume", session_dir=root_session_directory
+                )
+                return 0.3
+            await start_interactive_host(
+                resolved_cfg, record_path, workspace_id, host_args, mode="resume"
+            )
+    except SessionLockedError:
+        return 0.1
     return 0.3
 
 
@@ -221,28 +207,19 @@ async def terminate_root_session(
     root_session_directory: Path,
     *,
     root_workflow_state: WorkflowState | None,
-    root_standby_live: bool,
 ) -> None:
     """Request terminal completion on a live root session or finalize a paused root session offline."""
     existing = await asyncio.to_thread(WorkflowRunner.read_workflow_session, root_session_directory)
-    is_live = (
-        root_workflow_state == WorkflowState.RUNNING
-        or root_standby_live
-        or (
-            existing is not None
-            and (
-                existing.get("state") == WorkflowState.RUNNING.value
-                or bool(existing.get("standby_live"))
-                or bool(existing.get("remote_ssh_target"))
-            )
+    is_live = root_workflow_state == WorkflowState.RUNNING or (
+        existing is not None
+        and (
+            existing.get("state") == WorkflowState.RUNNING.value
+            or bool(existing.get("remote_ssh_target"))
         )
     )
     if is_live:
-        await asyncio.to_thread(
-            write_private_text,
-            WorkflowRunner.stop_request_path(root_session_directory),
-            "finish\n",
-        )
+        term_session = active_terminal_session_name(root_session_directory.name)
+        await send_forersi_command(term_session, "finish", session_dir=root_session_directory)
         return
     workflow_cls = await asyncio.to_thread(
         WorkflowRunner.resolve_saved_workflow_class, root_session_directory
@@ -250,12 +227,15 @@ async def terminate_root_session(
     await workflow_cls.finalize_paused_session_stop(root_session_directory, "Stopped from UI")
 
 
-def write_coordinator_rotate_request(session_directory: Path, agent_name: str) -> None:
-    """Write a one-shot Coordinator conversation refresh request file privately (`0o600`)."""
-    request_file = BaseWorkflow.coordinator_rotate_request_path(session_directory)
-    with suppress(OSError):
-        request_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(request_file, f"{agent_name}\n")
+async def request_coordinator_rotation(session_directory: Path, agent_name: str) -> bool:
+    """Request an in-place Coordinator conversation refresh over `herdr.sock`."""
+    term_session = active_terminal_session_name(session_directory.name)
+    return await send_forersi_command(
+        term_session,
+        "rotate_coordinator",
+        target=agent_name,
+        session_dir=session_directory,
+    )
 
 
 def sync_task_store_usage(task_store: Task, usage: SessionUsageSummary) -> None:

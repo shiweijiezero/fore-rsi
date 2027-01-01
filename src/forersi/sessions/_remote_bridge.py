@@ -139,25 +139,16 @@ _EXCLUDED_WORKFLOW_SUBDIRS = frozenset({"heritage", "briefings"})
 _EXCLUDED_FILES = frozenset(
     {
         ".account-control.jsonl",
-        ".client-cell-size",
-        ".client-kitty",
-        ".client-light",
-        ".client-ssh",
         ".client-ssh-error",
-        ".charts-overlay.json",
         ".host-location.json",
         ".operator-pause.json",
-        ".resume-request",
         ".ssh-acked-cmd-ids.json",
-        ".stop-request",
         ".viewer.lock",
-        ".view-request",
         ".workflow-switch",
         "account_profiles.json",
         "api_key",
         "api_keys.json",
         "auth.json",
-        "coordinator_rotate.request",
         "remote_host_resources.json",
         "transcript_full.jsonl",
     }
@@ -292,7 +283,7 @@ def run_remote_bridge(encoded_argument: str | None = None) -> None:
         return
 
     if mode == "resume_and_stream":
-        _, eff_state, _ = _reconcile_record(
+        _, eff_state = _reconcile_record(
             read_json_object(record_file) or {}, session_directory=session_dir
         )
         if eff_state != "running":
@@ -598,6 +589,62 @@ def _refresh_account_pools_snapshot(session_directory: Path, *, background: bool
             _run_once()
 
 
+def _send_remote_forersi_command(
+    session_name: str,
+    command: str,
+    *,
+    target: str | None = None,
+    session_dir: Path | None = None,
+) -> bool:
+    """Emit a typed `forersi.command` RPC onto remote `session_name`'s `herdr.sock`."""
+    params: dict[str, object] = {"command": command}
+    if target:
+        params["target"] = target
+    if session_dir is not None:
+        params["session_dir"] = str(session_dir)
+    payload = (
+        json.dumps(
+            {"id": f"bridge-{uuid.uuid4().hex[:8]}", "method": "forersi.command", "params": params},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    if os.name != "nt":
+        import socket
+
+        from forersi.utils.terminal import terminal_socket_path
+
+        sock_path = terminal_socket_path(session_name)
+        if sock_path.exists():
+            with suppress(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(5.0)
+                sock.connect(str(sock_path))
+                sock.sendall(payload)
+                reply = sock.recv(65536)
+                if reply:
+                    parsed = json.loads(reply.split(b"\n", 1)[0].decode("utf-8", errors="replace"))
+                    return isinstance(parsed, dict) and "error" not in parsed
+    with suppress(OSError, subprocess.SubprocessError, FileNotFoundError):
+        from forersi.utils.terminal import terminal_command
+
+        proc = subprocess.run(
+            terminal_command(["api", "call"], session_name),
+            input=payload.decode("utf-8"),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+            check=False,
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            parsed = json.loads(proc.stdout.splitlines()[0])
+            return isinstance(parsed, dict) and "error" not in parsed
+    return False
+
+
 def _handle_control_command(
     msg: Mapping[str, object], session_dir: Path, session_name: str
 ) -> None:
@@ -611,8 +658,8 @@ def _handle_control_command(
     if kind == "stop_request":
         stop_mode = "finish" if msg.get("mode") == "finish" else "pause"
         raw_rec = read_json_object(rec_file) or {}
-        _, eff_state, standby_live = _reconcile_record(raw_rec, session_directory=target_dir)
-        if stop_mode == "finish" and eff_state != "running" and not standby_live:
+        _, eff_state = _reconcile_record(raw_rec, session_directory=target_dir)
+        if stop_mode == "finish" and eff_state != "running":
             py = resolve_workflow_record_python(raw_rec, session_directory=target_dir)
             finalized = False
             with suppress(OSError, subprocess.SubprocessError):
@@ -630,9 +677,6 @@ def _handle_control_command(
                     == 0
                 )
             if not finalized:
-                write_private_bytes(
-                    target_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".stop-request", b"finish\n"
-                )
                 _spawn_checked_background(
                     _build_cli_cmd(
                         "stop",
@@ -644,17 +688,22 @@ def _handle_control_command(
                     start_new_session=True,
                 )
         else:
-            write_private_bytes(
-                target_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".stop-request",
-                f"{stop_mode}\n".encode(),
-            )
+            if not _send_remote_forersi_command(target_name, stop_mode, session_dir=target_dir):
+                _spawn_checked_background(
+                    _build_cli_cmd(
+                        "stop",
+                        session_name=target_name,
+                        session_directory=target_dir,
+                        record=raw_rec,
+                    ),
+                    cmd_name="stop_request",
+                    start_new_session=True,
+                )
     elif kind == "resume_request":
         raw_rec = read_json_object(rec_file) or {}
-        _, eff_state, standby_live = _reconcile_record(raw_rec, session_directory=target_dir)
-        if standby_live or eff_state == "running":
-            write_private_bytes(
-                target_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".resume-request", b"resume\n"
-            )
+        _, eff_state = _reconcile_record(raw_rec, session_directory=target_dir)
+        if eff_state == "running":
+            _send_remote_forersi_command(target_name, "resume", session_dir=target_dir)
         else:
             _spawn_checked_background(
                 _build_cli_cmd(
@@ -672,12 +721,8 @@ def _handle_control_command(
         agent = (
             raw_agent.strip() if isinstance(raw_agent, str) and raw_agent.strip() else "coordinator"
         )
-        write_private_bytes(
-            target_dir
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / "workflow"
-            / "coordinator_rotate.request",
-            f"{agent}\n".encode(),
+        _send_remote_forersi_command(
+            target_name, "rotate_coordinator", target=agent, session_dir=target_dir
         )
     elif kind == "push_task_revision":
         fname = str(msg.get("filename") or "")
@@ -789,11 +834,8 @@ def _apply_workflow_preferences(
         msg.get("entry_model"),
     )
     with exclusive_file_lock(rec_file.with_name(".workflow.json.lock")):
-        prior_stat = None
-        with suppress(OSError):
-            prior_stat = rec_file.stat()
         parsed = read_json_object(rec_file) or {}
-        _, eff_state, _ = _reconcile_record(parsed, session_directory=session_dir)
+        _, eff_state = _reconcile_record(parsed, session_directory=session_dir)
         changed = False
         if parsed:
             if (
@@ -815,9 +857,6 @@ def _apply_workflow_preferences(
                     rec_file,
                     (json.dumps(parsed, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
                 )
-                if prior_stat is not None and eff_state != "running":
-                    with suppress(OSError):
-                        os.utime(rec_file, ns=(prior_stat.st_atime_ns, prior_stat.st_mtime_ns))
 
 _MAX_ACKED_CMD_IDS = 512
 
@@ -901,7 +940,7 @@ def _collect_session_delta(
             target_root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
         )
         if rec_path.is_file():
-            _, eff_state, _ = _reconcile_record(
+            _, eff_state = _reconcile_record(
                 read_json_object(rec_path) or {}, session_directory=target_root
             )
             if (prev := last_workflow_states.get(prefix)) is not None and prev != eff_state:
@@ -1613,14 +1652,13 @@ def _sqlite_change_sig(
 
 def _file_signature(full: Path, parts: Sequence[str], st: os.stat_result) -> tuple[int, ...]:
     if _is_workflow_record_parts(parts):
-        _, eff_state, standby_live = _reconcile_record(
+        _, eff_state = _reconcile_record(
             read_json_object(full) or {}, session_directory=full.parent.parent
         )
         return (
             int(st.st_mtime_ns),
             int(st.st_size),
             _STATE_CODES.get(eff_state, 0),
-            1 if standby_live else 0,
         )
     return (int(st.st_mtime_ns), int(st.st_size))
 
@@ -1630,7 +1668,7 @@ def _read_syncable_bytes(full: Path, parts: Sequence[str], size: int) -> bytes |
         if (raw_rec := read_json_object(full)) is None:
             return None
         session_dir = full.parent.parent
-        reconciled, _, _ = _reconcile_record(raw_rec, session_directory=session_dir)
+        reconciled, _ = _reconcile_record(raw_rec, session_directory=session_dir)
         reconciled["remote_session_directory"] = str(session_dir)
         reconciled["remote_python_executable"] = resolve_workflow_record_python(
             reconciled, session_directory=session_dir
@@ -1720,7 +1758,7 @@ def _locate_codex_rollout(thread_id: str, homes: Sequence[Path]) -> Path | None:
 
 def _reconcile_record(
     raw_record: Mapping[str, object], *, session_directory: Path
-) -> tuple[dict[str, object], str, bool]:
+) -> tuple[dict[str, object], str]:
     reconciled = dict(raw_record)
     state = str(reconciled.get("state") or "unknown").lower()
     if state == "running":
@@ -1735,11 +1773,7 @@ def _reconcile_record(
     else:
         eff_state = state
     reconciled["state"] = eff_state
-    standby_live = _is_process_alive(
-        reconciled.get("standby_pid"), reconciled.get("standby_created_at")
-    )
-    reconciled["remote_standby_live"] = standby_live
-    return reconciled, eff_state, standby_live
+    return reconciled, eff_state
 
 
 def _is_process_alive(pid: object, created_at: object = None) -> bool:
@@ -1842,11 +1876,11 @@ def _list_remote_sessions_table(explicit_out: str | None) -> list[list[str]]:
             or (rec := read_json_object(sdir / "runtime" / "workflow.json")) is None
         ):
             return
-        _, state, standby = _reconcile_record(rec, session_directory=sdir)
+        _, state = _reconcile_record(rec, session_directory=sdir)
         sessions[name] = (
             str(rec.get("workflow_name") or "task-default"),
             state,
-            "live" if state == "running" else ("standby" if standby else "idle"),
+            "live" if state == "running" else "idle",
         )
 
     if out_dir.is_dir():

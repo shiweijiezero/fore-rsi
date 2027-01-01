@@ -1712,33 +1712,6 @@ def _item_visual(
         spot_checking=bool(spot_checker),
         spot_checker=spot_checker,
     )
-<<<<<<< HEAD
-=======
-    return NodeVisualState(st, sp, gl, col, lbl, ph_lbl, inact, blocker, wrk, is_spot_checking)
-
-
-def _selecting_live_step(item: ExplorationItem, team: AgentTeamSnapshot) -> str | None:
-    """Return the bound Explorer's live cognitive step (`study`, `reflect`, `select_direction`) for a `selecting` node."""
-    eid = item.exploration_id
-    if not eid:
-        return None
-    for m in team.members:
-        if m.workgroup in ("experimenters", "checkers") or m.role in ("Experimenter", "Checker"):
-            continue
-        if eid in m.item_ids:
-            step = (m.step or m.slot_stage or "").strip().lower()
-            if step in ("study", "reflect", "select_direction"):
-                return step
-    if item.explorer_name:
-        wh, bare = split_member_reference(item.explorer_name)
-        ewg = item.workgroup_name or wh or ""
-        for m in team.members:
-            if (m.agent == bare or bare in m.prior_agents) and (not ewg or m.workgroup == ewg):
-                step = (m.step or m.slot_stage or "").strip().lower()
-                if step in ("study", "reflect", "select_direction"):
-                    return step
-    return None
->>>>>>> 76a4a09e0 ([Refactor] [Terminal] Single-writer view_state, Python sidebar model, and thin Rust renderer)
 
 
 def _alert_sp(ms: Sequence[AgentMemberSnapshot]) -> _i18n.LiveItemSubphase | None:

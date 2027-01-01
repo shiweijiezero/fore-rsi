@@ -9,12 +9,12 @@ Owns the boundary between primary workflow execution and multi-second resource t
     primary execution exits (before first teardown await)
         +-- host/run-task not stopping --> latch immutable `_PrimarySettlement` once
         |     ("completed" | "paused" + stop_reason/report_outcome | "failed" + exception)
-        |     & set `shutting_down = True` (closing late `.stop-request` mutation channels)
+        |     & set `shutting_down = True` (closing late `forersi.command` stop mutation channels)
         +-- active mid-run host stop   --> leave settlement unlatched & mark `host_cancelled`
         v
     `run_teardown_sequence` / `drain_tasks_uncancelled`
         --> drain all companion sidecars, leases, hooks, checkpoints, members, and `report.md`
-            even when secondary cancellations (`SIGTERM`, `.stop-<pid>`, `herdr.sock` unlink) land
+            even when secondary cancellations (`SIGTERM`, `host_stop`, `herdr.sock` unlink) land
         --> align Python 3.13 `cancelling()` / `uncancel()` and enforce latched outcome on disk
 """
 
@@ -118,7 +118,7 @@ class _RunSettlement:
         workflow.shutting_down = True
         if self.settlement is not None:
             return self.settlement
-        if workflow.standby or workflow.storage_abandoned:
+        if workflow.storage_abandoned:
             return None
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             return None
@@ -171,7 +171,7 @@ class _RunSettlement:
         workflow.shutting_down = True
         if self.settlement is not None:
             return self.settlement
-        if workflow.standby or workflow.storage_abandoned:
+        if workflow.storage_abandoned:
             return None
         if workflow.is_operator_host_stopping():
             if not workflow.host_cancelled:
@@ -214,8 +214,6 @@ class _RunSettlement:
             workflow.is_operator_host_stopping() or stop_marker_exists
         ) and not workflow.host_cancelled:
             workflow.mark_host_cancelled()
-        if workflow.standby and workflow.prior_state is not None:
-            return workflow.prior_state
         if self.settlement is not None:
             workflow.stop_reason = self.settlement.stop_reason
             workflow.stop_error_category = self.settlement.stop_error_category
@@ -249,14 +247,6 @@ class _RunSettlement:
             and not workflow.host_cancelled
         ):
             workflow.mark_host_cancelled()
-
-        if workflow.standby and workflow.prior_state is not None:
-            swallow = (
-                host_stopping
-                and not isinstance(error, asyncio.CancelledError)
-                and not caller_cancelling
-            )
-            return workflow.prior_state, swallow
 
         if self.settlement is not None:
             workflow.stop_reason = self.settlement.stop_reason
@@ -360,18 +350,16 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
     raw_outcome: WorkflowState | None = None
     caught_unlatched_cancel = False
     workflow.active_workspace_id = workspace_id
-    if not workflow.standby:
-        try:
-            workflow.cache_directory.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            logger.warning(
-                "Could not prepare shared cache directory {}: {}",
-                workflow.cache_directory,
-                exc,
-            )
+    try:
+        workflow.cache_directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        logger.warning(
+            "Could not prepare shared cache directory {}: {}",
+            workflow.cache_directory,
+            exc,
+        )
     if workflow.resume:
         workflow.ensure_node_usage_loaded()
-    if workflow.resume or workflow.standby:
         try:
             await workflow.refresh_member_tool_calls(include_saved=True, force_recount_saved=True)
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
@@ -390,10 +378,10 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
                 if not settlement_ctl.is_latched:
                     if isinstance(exc, asyncio.CancelledError):
                         caught_unlatched_cancel = True
-                        if raw_outcome is None and not workflow.standby:
+                        if raw_outcome is None:
                             raw_outcome = WorkflowState.STOPPED
                     elif isinstance(exc, (KeyboardInterrupt, SystemExit)) or (
-                        workflow.standby or workflow.storage_abandoned
+                        workflow.storage_abandoned
                     ):
                         unlatched_error = exc
                 if (
@@ -435,11 +423,11 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
         elif not settlement_ctl.is_latched:
             if isinstance(exc, asyncio.CancelledError):
                 caught_unlatched_cancel = True
-                if raw_outcome is None and not workflow.standby:
+                if raw_outcome is None:
                     raw_outcome = WorkflowState.STOPPED
-            elif workflow.standby or workflow.storage_abandoned:
+            elif workflow.storage_abandoned:
                 logger.opt(exception=exc).error(
-                    "Unhandled error during standby/abandoned workflow run for {!r}: {}",
+                    "Unhandled error during abandoned workflow run for {!r}: {}",
                     workflow.terminal_session_name,
                     exc,
                 )
@@ -479,9 +467,9 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
             )
             final_paused = settlement_ctl.is_pausing(workflow, raw_outcome=settled_state)
             workflow.pausing_on_shutdown = final_paused
-            if not final_paused and not workflow.standby and not workflow.storage_abandoned:
+            if not final_paused and not workflow.storage_abandoned:
                 workflow.publish_agent_states(completed_all=True)
-            if not workflow.standby and not workflow.storage_abandoned:
+            if not workflow.storage_abandoned:
                 if (
                     workflow.portable_snapshot_task is not None
                     and not workflow.portable_snapshot_task.done()
@@ -551,8 +539,6 @@ async def execute_workflow_run(workflow: BaseWorkflow, workspace_id: str) -> Wor
 
     if current_task is not None and current_task.cancelling() > entry_cancelling:
         raise asyncio.CancelledError()
-    if workflow.standby and workflow.prior_state is not None:
-        return workflow.prior_state
     fallback_outcome = (
         WorkflowState.STOPPED if caught_unlatched_cancel and raw_outcome is None else raw_outcome
     )
@@ -611,7 +597,7 @@ def format_unhandled_workflow_failure(workflow: BaseWorkflow, error: BaseExcepti
 
 def _clear_collateral_host_stop_state(workflow: BaseWorkflow) -> None:
     """Scrub non-operator collateral teardown errors from `stop_reason` and `report_outcome`."""
-    if workflow.standby or workflow._run_settlement.is_latched:
+    if workflow._run_settlement.is_latched:
         return
     task_store = getattr(workflow, "task", None)
     if task_store is not None and getattr(task_store, "recorded_stop", None) is not None:

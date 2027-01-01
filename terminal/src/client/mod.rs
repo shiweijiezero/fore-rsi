@@ -696,6 +696,25 @@ async fn run_client_loop(
     #[cfg(windows)]
     let mut stdin_open = true;
     while !should_quit.load(Ordering::Acquire) {
+        if let Some(data) = (pending_activation.is_none()
+            && write_stream.active_surface_available())
+        .then(|| {
+            state
+                .shell
+                .as_mut()
+                .and_then(shell::ClientShellState::take_pending_client_capabilities)
+                .and_then(|capabilities| serde_json::to_string(&capabilities).ok())
+        })
+        .flatten()
+        {
+            let message = ClientMessage::EndpointControl {
+                kind: crate::protocol::endpoint::CLIENT_CAPABILITIES_KIND.into(),
+                data,
+            };
+            if let Err(err) = write_to_server(&mut write_stream, &message) {
+                return Err(ClientError::ConnectionLost(err));
+            }
+        }
         if pending_activation.is_none() {
             if let Some(reload) = pending_catalog.take() {
                 match reload {

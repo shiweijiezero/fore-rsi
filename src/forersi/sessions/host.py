@@ -10,9 +10,7 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
-from collections.abc import Callable, Mapping, Sequence
-from collections.abc import Set as AbstractSet
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -27,8 +25,8 @@ from forersi.agent_runtimes.usage.saved_transcript import (
     MAX_HYDRATED_MEMBER_PANES,
     cancel_lazy_pane_hydration,
 )
-from forersi.cli.validation import RESUME_OVERRIDE_OPTIONS, CliUsageError
-from forersi.config import CanonicalHarness, Config, LoggingConfig, WorkflowConfig
+from forersi.cli.validation import CliUsageError
+from forersi.config import Config, LoggingConfig, WorkflowConfig
 from forersi.logging import setup_logging
 from forersi.sessions.location import (
     cleanup_session_agent_working_directories,
@@ -42,21 +40,11 @@ from forersi.sessions.manager import (
     find_terminal_session,
     resolve_session_storage,
     session_startup,
-    stop_workflow_and_terminal,
     unbind_session_storage,
 )
 from forersi.sessions.portability import rebase_relocated_session_directory
-from forersi.utils.paths import (
-    remove_directory_tree,
-    resolve_project_path,
-    safe_expanduser,
-    write_private_text,
-)
-from forersi.utils.process import (
-    BACKGROUND_PROCESS_FLAGS,
-    process_create_time,
-    terminate_local_pid_tree_sync,
-)
+from forersi.utils.paths import remove_directory_tree, resolve_project_path, safe_expanduser
+from forersi.utils.process import process_create_time, terminate_local_pid_tree_sync
 from forersi.utils.terminal import (
     run_terminal,
     terminal_attached_clients,
@@ -84,7 +72,6 @@ __all__ = [
 
 HOST_CONFIG_ENV_VAR = "FORERSI_HOST_CONFIG"
 HOST_STARTUP_TIMEOUT_SECONDS = 60.0
-STANDBY_RESUME_TIMEOUT_SECONDS = 10.0
 
 
 async def run_new_workflow(
@@ -250,19 +237,18 @@ async def resume_existing_workflow(
     terminal: TuiRunner,
     arguments: Sequence[str],
     *,
-    standby: bool = False,
+    activate: bool = True,
     lock_held: bool = False,
 ) -> bool:
-    """Attach to, open in standby, or actively resume an existing workflow session.
+    """Attach to a running session, open a stopped session offline, or spawn a resumed host.
 
-    Returns `True` when a live or standby workflow host is attached, or `False` when falling back
-    to the offline read-only `Work progress` viewer with 100% lazy retired-member stubs (#109).
+    Pure binary lifecycle: either 1 live host owns the session (`RUNNING`), or 0 hosts are alive.
+    Opening a non-running session with `activate=False` starts only offline `Work progress` plus
+    lazy dormant member panes (`return False`) with zero host process or `ToolMcpHost`.
     """
-    from forersi.agent_runtimes import get_agent_runtime_class
     from forersi.workflow_runtimes.loader import (
         validate_saved_workflow_session,
         validate_workflow_spec,
-        workflow_supports_standby,
     )
 
     name = cast(str, config.session)
@@ -294,7 +280,7 @@ async def resume_existing_workflow(
         if observed_state == WorkflowState.UNKNOWN:
             raise CliUsageError(f"Session {name!r} has no known workflow state.")
 
-        if not standby and "--account-pool" in supplied_options and config.workflow.account_pools:
+        if activate and "--account-pool" in supplied_options and config.workflow.account_pools:
             from forersi.agent_runtimes.account_profiles import apply_cli_session_account_pools
 
             apply_cli_session_account_pools(
@@ -302,19 +288,7 @@ async def resume_existing_workflow(
                 config.workflow.account_pools,
                 default_harness=str(session.get("harness") or config.workflow.harness_or_default),
             )
-        if (
-            not standby
-            and "--account-profile" in supplied_options
-            and config.workflow.account_profiles
-        ):
-            from forersi.agent_runtimes.account_profiles import apply_cli_session_account_profiles
-
-            apply_cli_session_account_profiles(
-                session_dir,
-                config.workflow.account_profiles,
-                default_harness=str(session.get("harness") or config.workflow.harness_or_default),
-            )
-        if not standby and "--account-concurrency-cap" in supplied_options:
+        if activate and "--account-concurrency-cap" in supplied_options:
             from forersi.agent_runtimes.account_profiles import (
                 set_session_account_concurrency_cap,
             )
@@ -325,20 +299,24 @@ async def resume_existing_workflow(
                 sync_coupled_sessions=True,
             )
 
-        if not standby:
-            _apply_saved_session_budget_and_pause_state(config, session_dir)
-
         # Already running: attach directly without restarting the host or terminal panes.
         if observed_state == WorkflowState.RUNNING:
+            if activate:
+                _apply_saved_session_budget_and_pause_state(config, session_dir)
+                if "--account-profile" in supplied_options and config.workflow.account_profiles:
+                    from forersi.agent_runtimes.account_profiles import (
+                        apply_cli_session_account_profiles,
+                    )
+
+                    apply_cli_session_account_profiles(
+                        session_dir,
+                        config.workflow.account_profiles,
+                        default_harness=str(
+                            session.get("harness") or config.workflow.harness_or_default
+                        ),
+                    )
             setup_logging(config.logging)
             await terminal.start_server(saved=True)
-            bind_session_storage(name, config.output_dir)
-            await terminal.prepare()
-            return True
-
-        if session.get("standby_live") and standby:
-            setup_logging(config.logging)
-            await terminal.start_server()
             bind_session_storage(name, config.output_dir)
             await terminal.prepare()
             return True
@@ -365,74 +343,48 @@ async def resume_existing_workflow(
         ):
             os.chdir(saved_wd)
         ensure_saved_session_agent_working_directory(session_dir)
-        runtime_class = get_agent_runtime_class(merged_workflow.harness_or_default)
 
         setup_logging(replace(config.logging, file=None))
-        server_ready = False
-        if standby:
-            if not workflow_supports_standby(workflow_spec):
-                can_standby = False
-            else:
-                await reset_stopped_terminal_session(name)
-                can_standby, _ = await asyncio.gather(
-                    runtime_class.can_open_standby(
-                        model=merged_workflow.entry_model,
-                        session_dir=session_dir,
-                    ),
-                    _start_terminal_server_shielded(terminal),
-                )
-                server_ready = True
-            if not can_standby:
-                if not server_ready:
-                    await reset_stopped_terminal_session(name)
-                    await terminal.start_server(saved=True)
-                bind_session_storage(name, config.output_dir)
-                workspace_id = await terminal.prepare()
-                await mount_saved_member_panes(
-                    name,
-                    session_dir,
-                    workspace_id,
-                    workflow_state=observed_state.value,
-                )
-                return False
-        else:
-            # Validate budget/timeout limits before mutating disk or waking standby, and apply
-            # account-profile + budget/pause mutations only after workflow/session checks pass.
-            validate_saved_session_budget_limits(config, session_dir)
-            if "--account-profile" in supplied_options and config.workflow.account_profiles:
-                from forersi.agent_runtimes.account_profiles import (
-                    apply_cli_session_account_profiles,
-                )
-
-                apply_cli_session_account_profiles(
-                    session_dir,
-                    config.workflow.account_profiles,
-                    default_harness=str(
-                        session.get("harness") or config.workflow.harness_or_default
-                    ),
-                )
-            server_ready = await _prepare_resume_runtimes_and_standby(
-                name,
-                config,
-                terminal,
-                session_dir,
-                session,
-                workflow_spec=workflow_spec,
-                merged_workflow=merged_workflow,
-                supplied_options=supplied_options,
-                post_auth_commit=lambda: _apply_saved_session_budget_and_pause_state(
-                    config, session_dir
-                ),
-            )
-            if server_ready is None:
-                return True
-
-        if not server_ready:
+        if not activate:
             await reset_stopped_terminal_session(name)
+            await terminal.start_server(saved=True)
+            bind_session_storage(name, config.output_dir)
+            workspace_id = await terminal.prepare()
+            await mount_saved_member_panes(
+                name,
+                session_dir,
+                workspace_id,
+                workflow_state=observed_state.value,
+            )
+            return False
+
+        # Validate budget/timeout limits before mutating disk, and apply account-profile +
+        # budget/pause mutations only after workflow/session checks pass.
+        validate_saved_session_budget_limits(config, session_dir)
+        if "--account-profile" in supplied_options and config.workflow.account_profiles:
+            from forersi.agent_runtimes.account_profiles import (
+                apply_cli_session_account_profiles,
+            )
+
+            apply_cli_session_account_profiles(
+                session_dir,
+                config.workflow.account_profiles,
+                default_harness=str(session.get("harness") or config.workflow.harness_or_default),
+            )
+        await _prepare_resume_runtimes(
+            name,
+            config,
+            terminal,
+            session_dir,
+            workflow_spec=workflow_spec,
+            merged_workflow=merged_workflow,
+            post_auth_commit=lambda: _apply_saved_session_budget_and_pause_state(
+                config, session_dir
+            ),
+        )
+
         started = False
         try:
-            if not server_ready:
-                await _start_terminal_server_shielded(terminal)
             bind_session_storage(name, config.output_dir)
             workspace_id = await terminal.prepare()
             await start_interactive_host(
@@ -440,7 +392,7 @@ async def resume_existing_workflow(
                 record,
                 workspace_id,
                 arguments,
-                mode="standby" if standby else "resume",
+                mode="resume",
             )
             started = True
         finally:
@@ -547,9 +499,6 @@ async def start_interactive_host(
     except psutil.Error:
         expected_created_at = None
 
-    pid_key = "standby_pid" if mode == "standby" else "pid"
-    created_at_key = "standby_created_at" if mode == "standby" else "process_created_at"
-
     def record_published() -> bool:
         if not record.is_file():
             return False
@@ -557,14 +506,17 @@ async def start_interactive_host(
             data = json.loads(record.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return False
-        published_pid = data.get(pid_key)
+        published_pid = data.get("pid")
         if published_pid == host.pid:
-            if expected_created_at is not None and data.get(created_at_key) != expected_created_at:
+            if (
+                expected_created_at is not None
+                and data.get("process_created_at") != expected_created_at
+            ):
                 return False
         elif os.name == "nt" and isinstance(published_pid, int) and published_pid > 0:
             try:
                 published = psutil.Process(published_pid)
-                if process_create_time(published) != data.get(created_at_key) or not any(
+                if process_create_time(published) != data.get("process_created_at") or not any(
                     parent.pid == host.pid
                     and (
                         expected_created_at is None
@@ -577,7 +529,7 @@ async def start_interactive_host(
                 return False
         else:
             return False
-        return mode == "standby" or data.get("state") in (
+        return data.get("state") in (
             WorkflowState.RUNNING.value,
             WorkflowState.COMPLETED.value,
             WorkflowState.STOPPED.value,
@@ -670,14 +622,13 @@ async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequenc
     supplied = config.explicit_fields
     explicit_elastic_slots = bool({"--elastic-slots", "--no-elastic-slots"} & supplied)
     explicit_drain_on_budget = bool({"--drain-on-budget", "--no-drain-on-budget"} & supplied)
-    resume = mode in ("resume", "standby")
-    if mode == "resume":
+    resume = mode == "resume"
+    if resume:
         from forersi.workflow_runtimes.monitoring.budget_pacing import (
             clear_triggered_operator_pause_state,
         )
 
         clear_triggered_operator_pause_state(session_dir)
-    if resume:
         if (saved := WorkflowRunner.read_workflow_session(session_dir)) is not None:
             saved_wd = saved.get("working_directory")
             if isinstance(saved_wd, str) and Path(saved_wd).is_dir():
@@ -701,37 +652,14 @@ async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequenc
             config.workflow.workflow_name = _resolve_local_workflow_spec_for_host(
                 config.workflow.workflow_name
             )
-    current_resume = resume
-    current_standby = mode == "standby"
     try:
-        while True:
-            runner = create_workflow_runner(
-                config,
-                resume=current_resume,
-                standby=current_standby,
-                elastic_slots_configured=explicit_elastic_slots,
-                drain_on_budget_configured=explicit_drain_on_budget,
-            )
-            outcome = await runner.run(workspace_id)
-            if (
-                runner.workflow.host_cancelled
-                or runner.workflow.standby
-                or runner.workflow.storage_abandoned
-                or outcome not in (WorkflowState.STOPPED, WorkflowState.COMPLETED)
-                or (await terminal_attached_clients(config.session) or 0) <= 0
-            ):
-                break
-            _, workflow_spec, config.workflow, config.cache_dir = (
-                WorkflowRunner.resolve_saved_config(
-                    record, config.workflow, set(), default_cache_dir=config.cache_dir
-                )
-            )
-            if not await _can_enter_standby_after_stop(
-                workflow_spec, config.workflow, session_dir=session_dir
-            ):
-                break
-            current_resume = current_standby = True
-            explicit_elastic_slots = explicit_drain_on_budget = False
+        runner = create_workflow_runner(
+            config,
+            resume=resume,
+            elastic_slots_configured=explicit_elastic_slots,
+            drain_on_budget_configured=explicit_drain_on_budget,
+        )
+        await runner.run(workspace_id)
     except asyncio.CancelledError:
         raise
     except BaseException:
@@ -742,21 +670,18 @@ async def _run_interactive_host(mode: str, workspace_id: str, arguments: Sequenc
         await _stop_unattached_terminal_on_host_exit(config.session, session_dir)
 
 
-async def _prepare_resume_runtimes_and_standby(
+async def _prepare_resume_runtimes(
     name: str,
     config: Config,
     terminal: TuiRunner,
     session_dir: Path,
-    session: Mapping[str, object],
     *,
     workflow_spec: str,
     merged_workflow: WorkflowConfig,
-    supplied_options: AbstractSet[str],
     post_auth_commit: Callable[[], None] | None = None,
-) -> bool | None:
-    """Validate CLI runtimes/auth for resume; return `None` if already woke live standby host."""
+) -> None:
+    """Validate CLI runtimes/auth and start a fresh terminal server before spawning resumed host."""
     from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
-    from forersi.agent_runtimes.account_profiles import has_explicit_env_credentials
     from forersi.workflow_runtimes.exploration_pool.task import Task
     from forersi.workflow_runtimes.loader import workflow_requires_agent_runtime
 
@@ -783,31 +708,14 @@ async def _prepare_resume_runtimes_and_standby(
                     if pair not in targets:
                         targets.append(pair)
 
-    env_before = dict(os.environ)
     resolved_targets = [
         (rt := get_agent_runtime_class(h), await rt.ensure_installed(), tm) for h, tm in targets
     ]
-    standby_live = bool(session.get("standby_live"))
-    server_ready = False
-    if not standby_live:
-        await reset_stopped_terminal_session(name)
-        *auth_ok, _ = await asyncio.gather(
-            *(
-                rt.can_open_standby(model=tm, session_dir=session_dir)
-                for rt, _, tm in resolved_targets
-            ),
-            _start_terminal_server_shielded(terminal),
-        )
-        server_ready = True
-    else:
-        auth_ok = list(
-            await asyncio.gather(
-                *(
-                    rt.can_open_standby(model=tm, session_dir=session_dir)
-                    for rt, _, tm in resolved_targets
-                )
-            )
-        )
+    await reset_stopped_terminal_session(name)
+    *auth_ok, _ = await asyncio.gather(
+        *(rt.can_open_standby(model=tm, session_dir=session_dir) for rt, _, tm in resolved_targets),
+        _start_terminal_server_shielded(terminal),
+    )
     for (rt, executable, tm), ok in zip(resolved_targets, auth_ok, strict=True):
         if not ok:
             if config.detach:
@@ -819,107 +727,6 @@ async def _prepare_resume_runtimes_and_standby(
 
     if post_auth_commit is not None:
         post_auth_commit()
-
-    env_changed = dict(os.environ) != env_before
-    explicit_env = any(
-        has_explicit_env_credentials(rt.harness_name) for rt, _, _ in resolved_targets
-    )
-    if standby_live:
-        disk_applied_options = (
-            frozenset(
-                {
-                    "--pause-after-cost",
-                    "--budget",
-                    "--timeout",
-                    "--account-concurrency-cap",
-                    "--account-pool",
-                    "--account-profile",
-                }
-            )
-            if saved_rev is not None
-            else frozenset(
-                {
-                    "--pause-after-cost",
-                    "--account-concurrency-cap",
-                    "--account-pool",
-                    "--account-profile",
-                }
-            )
-        )
-        requires_host_restart = bool(
-            supplied_options & (RESUME_OVERRIDE_OPTIONS - disk_applied_options)
-        )
-        if not requires_host_restart and not env_changed and not explicit_env:
-            setup_logging(config.logging)
-            if await _request_standby_resume(session_dir):
-                await terminal.start_server()
-                bind_session_storage(name, config.output_dir)
-                await terminal.prepare()
-                return None
-        else:
-            existing_terminal = await find_terminal_session(name)
-            if (
-                not requires_host_restart
-                and existing_terminal is not None
-                and bool(existing_terminal.get("running"))
-                and existing_terminal.get("connection_error") is None
-            ):
-                await WorkflowRunner.stop_workflow_session(
-                    name, config.output_dir, teardown_leases=False
-                )
-                server_ready = True
-            else:
-                await stop_workflow_and_terminal(
-                    name, config.output_dir, existing_terminal, teardown_leases=False
-                )
-    return server_ready
-
-
-async def _can_enter_standby_after_stop(
-    workflow_spec: str,
-    workflow_config: WorkflowConfig,
-    *,
-    session_dir: Path | None = None,
-) -> bool:
-    from forersi.agent_runtimes import get_agent_runtime_class
-    from forersi.workflow_runtimes.loader import (
-        workflow_requires_agent_runtime,
-        workflow_supports_standby,
-    )
-
-    if not workflow_supports_standby(workflow_spec):
-        return False
-    if not workflow_requires_agent_runtime(workflow_spec):
-        return True
-    rt = get_agent_runtime_class(workflow_config.harness_or_default)
-    return await rt.can_open_standby(model=workflow_config.entry_model, session_dir=session_dir)
-
-
-async def _request_standby_resume(session_dir: Path) -> bool:
-    request = WorkflowRunner.resume_request_path(session_dir)
-    write_private_text(request, "resume\n")
-    deadline = monotonic() + STANDBY_RESUME_TIMEOUT_SECONDS
-    interval = 0.015
-    while (
-        request.is_file()
-        and (session := WorkflowRunner.read_workflow_session(session_dir)) is not None
-        and session.get("standby_live")
-    ):
-        if monotonic() >= deadline:
-            request.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"The standby workflow host did not resume within {STANDBY_RESUME_TIMEOUT_SECONDS:.0f}s; "
-                f"see {WorkflowRunner.host_log_path(session_dir)}."
-            )
-        await asyncio.sleep(interval)
-        interval = min(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, interval * 1.8)
-    session = WorkflowRunner.read_workflow_session(session_dir)
-    if session is not None and (
-        session.get("state") == WorkflowState.RUNNING.value or session.get("standby_live")
-    ):
-        return True
-    request.unlink(missing_ok=True)
-    return False
 
 
 async def _ensure_unused_terminal_session(name: str) -> Path:
@@ -1217,10 +1024,7 @@ async def _stop_unattached_terminal_on_host_exit(session_name: str, session_dir:
         with session_startup(session_name):
             with suppress(OSError, ValueError, TypeError, KeyError):
                 current = WorkflowRunner.read_workflow_session(session_dir)
-                if current is not None and (
-                    current.get("state") == WorkflowState.RUNNING.value
-                    or current.get("standby_live")
-                ):
+                if current is not None and current.get("state") == WorkflowState.RUNNING.value:
                     return
             if await terminal_attached_clients(session_name) == 0:
                 with suppress(OSError, subprocess.CalledProcessError):

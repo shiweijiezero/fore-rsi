@@ -1682,36 +1682,58 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             );
 
             let budget_hit = state.hits.sidebar_budget;
-            let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            let budget_out = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: budget_hit.x + 1,
                 row: budget_hit.y,
                 modifiers: KeyModifiers::empty(),
             })]);
-            assert_eq!(
-                std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
-                    .expect("open_budget"),
-                "open_budget\n"
+            assert!(
+                matches!(
+                    budget_out.actions.as_slice(),
+                    [ClientShellAction::Endpoint { request, .. }]
+                        if matches!(
+                            &request.method,
+                            crate::api::types::Method::ForersiCommand(params)
+                                if params.command == "open_budget"
+                                    && params.focus_pane_id.as_deref() == Some("pane_1")
+                        )
+                ),
+                "expected open_budget ForersiCommand: {:?}",
+                budget_out.actions
             );
+            assert!(!resume_session_dir
+                .join("runtime")
+                .join(".view-request")
+                .exists());
 
             let resume_hit = state.hits.sidebar_resume;
-            let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            let resume_out = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: resume_hit.x + 1,
                 row: resume_hit.y,
                 modifiers: KeyModifiers::empty(),
             })]);
-            assert_eq!(
-                std::fs::read_to_string(resume_session_dir.join("runtime").join(".resume-request"))
-                    .expect("resume"),
-                "resume\n"
+            assert!(
+                matches!(
+                    resume_out.actions.as_slice(),
+                    [ClientShellAction::Endpoint { request, .. }]
+                        if matches!(
+                            &request.method,
+                            crate::api::types::Method::ForersiCommand(params)
+                                if params.command == "resume"
+                        )
+                ),
+                "expected resume ForersiCommand: {:?}",
+                resume_out.actions
             );
-            let resuming_text =
-                rendered_lines(&state.compose(106, 24).expect("resuming").frame).join("\n");
-            assert!(resuming_text.contains("↻ 恢复中…"), "{resuming_text}");
+            assert!(!resume_session_dir
+                .join("runtime")
+                .join(".resume-request")
+                .exists());
 
-            // Running controls (`‖ 暂停` + 2-click `■ 终止` -> `■ 确认终止`), light/dark theme, and inner sessions.
-            let mut running_snap = state.snapshot.as_deref().expect("snap").clone();
+            // Advertising a running session pins `• 当前状态  运行中` + `‖ 暂停` + `■ 终止`.
+            let mut running_snap = state.snapshot.as_deref().expect("snapshot").clone();
             running_snap.revision = 4;
             if let Some(m) = running_snap.fore_rsi_sidebar.as_mut() {
                 m.has_active_agents = true;
@@ -1795,45 +1817,79 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             let prev_palette = state.config.palette.clone();
             state.config.palette = Palette::catppuccin_latte();
             state.host_appearance = Some(crate::host_term::theme::HostAppearance::Light);
-            let light_buf = state
+            let light_running_frame = state
                 .compose(106, 24)
-                .expect("light controls")
-                .frame
-                .to_ratatui_buffer()
-                .expect("light buf");
+                .expect("compose light running controls")
+                .frame;
+            assert_eq!(state.current_client_capabilities().light_theme, Some(true));
+            assert!(!resume_session_dir
+                .join("runtime")
+                .join(".client-light")
+                .exists());
+            let light_buf = light_running_frame.to_ratatui_buffer().expect("light buf");
             assert_eq!(
                 light_buf[(state.hits.sidebar_pause.x + 2, state.hits.sidebar_pause.y)].bg,
                 ratatui::style::Color::Rgb(230, 235, 242)
             );
             state.config.palette = prev_palette;
             state.host_appearance = None;
-            let _ = state.compose(106, 40).expect("restore dark");
-
-            // Two-click finish confirmation writes `finish\n`.
+            let _ = state
+                .compose(106, 40)
+                .expect("restore dark running controls");
+            assert_eq!(state.current_client_capabilities().light_theme, Some(false));
+            assert!(!resume_session_dir
+                .join("runtime")
+                .join(".client-light")
+                .exists());
+            // Across narrow sidebar widths (`18..=25`), both left and right control pills remain
+            // crisp without ASCII brackets and `sidebar_finish` stays reachable.
+            let prev_sidebar_w = state.config.sidebar_width;
+            for narrow_w in [18_u16, 20, 22, 25] {
+                state.config.sidebar_width = narrow_w;
+                let narrow_frame = state
+                    .compose(106, 24)
+                    .expect("compose narrow running controls")
+                    .frame;
+                assert!(
+                    !state.hits.sidebar_finish.is_empty(),
+                    "missing finish hit at sidebar_width={narrow_w}"
+                );
+                let narrow_text = rendered_lines(&narrow_frame).join("\n");
+                assert!(
+                    narrow_text.contains("■ 终止") && !narrow_text.contains("[■ 终止]"),
+                    "expected soft-pill terminate without brackets at width={narrow_w}:\n{narrow_text}"
+                );
+            }
+            state.config.sidebar_width = prev_sidebar_w;
+            let _ = state
+                .compose(106, 40)
+                .expect("restore standard width running controls");
             let finish_hit = state.hits.sidebar_finish;
-            let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            let finish_out = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: finish_hit.x + 1,
                 row: finish_hit.y,
                 modifiers: KeyModifiers::empty(),
             })]);
-            let confirm_text =
-                rendered_lines(&state.compose(106, 40).expect("confirm finish").frame).join("\n");
-            assert!(confirm_text.contains("■ 确认终止"), "{confirm_text}");
-            let confirm_hit = state.hits.sidebar_finish;
-            let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: confirm_hit.x + 1,
-                row: confirm_hit.y,
-                modifiers: KeyModifiers::empty(),
-            })]);
-            assert_eq!(
-                std::fs::read_to_string(resume_session_dir.join("runtime").join(".stop-request"))
-                    .expect("stop finish"),
-                "finish\n"
+            assert!(
+                matches!(
+                    finish_out.actions.as_slice(),
+                    [ClientShellAction::Endpoint { request, .. }]
+                        if matches!(
+                            &request.method,
+                            crate::api::types::Method::ForersiCommand(params)
+                                if params.command == "finish"
+                        )
+                ),
+                "expected finish ForersiCommand: {:?}",
+                finish_out.actions
             );
+            assert!(!resume_session_dir
+                .join("runtime")
+                .join(".stop-request")
+                .exists());
 
-            // Clicking `inner-live` writes `inner:inner-live\n`; clicking `▸` expands `inner-old`.
+            // Clicking `inner-live` emits `view_switch` (`inner:inner-live`) over `herdr.sock`.
             let inner_switch = state
                 .hits
                 .fore_rsi_view_switches
@@ -1841,17 +1897,52 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 .find(|h| h.inner_session.as_deref() == Some("inner-live"))
                 .expect("inner-live switch")
                 .rect;
-            let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: inner_switch.x + 1,
-                row: inner_switch.y,
-                modifiers: KeyModifiers::empty(),
-            })]);
-            assert_eq!(
-                std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
-                    .expect("inner view"),
-                "inner:inner-live\n"
+            let inner_switch_out =
+                state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: inner_switch.x + 1,
+                    row: inner_switch.y,
+                    modifiers: KeyModifiers::empty(),
+                })]);
+            assert!(
+                matches!(
+                    inner_switch_out.actions.as_slice(),
+                    [ClientShellAction::Endpoint { request, .. }]
+                        if matches!(
+                            &request.method,
+                            crate::api::types::Method::ForersiCommand(params)
+                                if params.command == "view_switch"
+                                    && params.target.as_deref() == Some("inner:inner-live")
+                        )
+                ),
+                "expected inner:inner-live view_switch ForersiCommand: {:?}",
+                inner_switch_out.actions
             );
+            assert!(!resume_session_dir
+                .join("runtime")
+                .join(".view-request")
+                .exists());
+            let mut inner_active_snap = state.snapshot.as_deref().expect("snapshot").clone();
+            inner_active_snap.revision = 5;
+            if let Some(m) = inner_active_snap.fore_rsi_sidebar.as_mut() {
+                m.viewed_inner_session = "inner-live".into();
+            }
+            let mut inner_active_surface = surface();
+            inner_active_surface.projection_revision = 5;
+            state.set_snapshot(Box::new(inner_active_snap));
+            state.set_pane_surface(inner_active_surface);
+            let inner_active_frame = state.compose(106, 40).expect("compose inner active").frame;
+            let inner_active_text = rendered_lines(&inner_active_frame).join("\n");
+            assert!(
+                inner_active_text.contains(" ◈ 工作进展"),
+                "{inner_active_text}"
+            );
+            assert!(
+                inner_active_text.contains(" │ ◉ 工作进展"),
+                "{inner_active_text}"
+            );
+
+            // Clicking `▸` on `inner-old` expands its dormant members (`explorer-7`).
             let old_toggle = state
                 .hits
                 .fore_rsi_inner_toggles
@@ -1912,18 +2003,89 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 "{alert_text}"
             );
             assert!(alert_text.contains("▶ 恢复运行"), "{alert_text}");
-            let alert_hit = state.hits.fore_rsi_alert_resume;
-            let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: alert_hit.x + 1,
-                row: alert_hit.y,
-                modifiers: KeyModifiers::empty(),
-            })]);
-            assert_eq!(
-                std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
-                    .expect("resume_alert"),
-                "resume_alert\n"
+            assert!(
+                !state.hits.fore_rsi_alert_resume.is_empty()
+                    && !state.hits.fore_rsi_alert_budget.is_empty(),
+                "Expected clickable alert pill buttons on focused agent pane"
             );
+            let alert_hit = state.hits.fore_rsi_alert_resume;
+            let alert_resume_out =
+                state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: alert_hit.x + 1,
+                    row: alert_hit.y,
+                    modifiers: KeyModifiers::empty(),
+                })]);
+            assert!(
+                matches!(
+                    alert_resume_out.actions.as_slice(),
+                    [ClientShellAction::Endpoint { request, .. }]
+                        if matches!(
+                            &request.method,
+                            crate::api::types::Method::ForersiCommand(params)
+                                if params.command == "resume_alert"
+                        )
+                ),
+                "expected resume_alert ForersiCommand: {:?}",
+                alert_resume_out.actions
+            );
+
+            // Incremental row-0 `PaneSurfacePatch` updates from an underlying PTY console must fall
+            // back to full shell composition (`Applied(None)`) while the top-right global alert pill
+            // is active, rather than blitting raw pane cells directly through the alert banner.
+            let base_surface = state
+                .pane_surface
+                .as_ref()
+                .expect("active alert surface")
+                .clone();
+            let mut overwritten_cell = base_surface.frame.cells[0].clone();
+            overwritten_cell.symbol = "X".into();
+            let row0_patch = crate::protocol::PaneSurfacePatch {
+                boot_id: base_surface.boot_id.clone(),
+                projection_revision: base_surface.projection_revision,
+                base_surface_revision: base_surface.surface_revision,
+                surface_revision: base_surface.surface_revision + 1,
+                panes: base_surface.panes.clone(),
+                rows: vec![crate::protocol::PaneSurfacePatchRow {
+                    x: 0,
+                    y: 0,
+                    cells: vec![overwritten_cell; usize::from(base_surface.frame.width)],
+                }],
+                cursor: base_surface.frame.cursor.clone(),
+            };
+            assert!(
+                matches!(
+                    state.apply_pane_surface_patch(row0_patch),
+                    crate::client::shell::surface_patch::ClientPaneSurfacePatchOutcome::Applied(
+                        None
+                    )
+                ),
+                "Active global alert pill must block direct row-0 surface patch blitting"
+            );
+            let recomposed_alert_frame = state
+                .compose(116, 30)
+                .expect("recompose alert after row-0 patch")
+                .frame;
+            let recomposed_alert_text = rendered_lines(&recomposed_alert_frame).join("\n");
+            assert!(
+                recomposed_alert_text.contains("● gemini-4-neon 额度预计已重置")
+                    && recomposed_alert_text.contains("▶ 恢复运行")
+                    && recomposed_alert_text.contains("账号与预算"),
+                "{recomposed_alert_text}"
+            );
+
+            // Clearing `global_alert` hides the floating alert pill cleanly.
+            let mut cleared_alert = state.snapshot.as_deref().expect("alert snapshot").clone();
+            cleared_alert.revision = 8;
+            if let Some(m) = cleared_alert.fore_rsi_sidebar.as_mut() {
+                m.global_alert = None;
+            }
+            let mut cleared_surface = surface();
+            cleared_surface.projection_revision = 8;
+            state.set_snapshot(Box::new(cleared_alert));
+            state.set_pane_surface(cleared_surface);
+            let _ = state.compose(116, 30).expect("compose cleared alert");
+            assert!(state.hits.fore_rsi_alert_resume.is_empty());
 
             // Context menu, detach, prefix bar, and switching back to EN.
             let pane_rect = state.hits.panes[0].rect;

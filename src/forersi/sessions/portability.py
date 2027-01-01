@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from collections.abc import Mapping, Sequence
 from contextlib import closing, suppress
@@ -54,8 +53,7 @@ __all__ = [
 
 _TRANSIENT_RELOCATED_RUNTIME_NAMES = frozenset(
     {
-        ".resume-request",
-        ".stop-request",
+        ".workflow-switch",
         ".workflow-boot.log",
     }
 )
@@ -283,12 +281,8 @@ def _rebase_relocated_session_directory_status(
         copied_from_existing=copied_from_existing,
         prior_session_name=prior_name,
     )
-    if rec_changed:
-        if _write_json_checked(record_file, record):
-            with suppress(OSError):
-                os.utime(record_file, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
-        else:
-            all_ok = False
+    if rec_changed and not _write_json_checked(record_file, record):
+        all_ok = False
 
     if relocated and not is_ssh:
         _clean_relocated_transient_markers(runtime_dir)
@@ -573,8 +567,6 @@ def _rebase_workflow_record_fields(
     proc_keys = (
         "pid",
         "process_created_at",
-        "standby_pid",
-        "standby_created_at",
         "python_executable",
     )
     if is_ssh or relocated_copy:
@@ -585,23 +577,16 @@ def _rebase_workflow_record_fields(
         ):
             record["state"] = WorkflowState.STOPPED.value
             record.setdefault("paused_at", original_mtime_ns / 1_000_000_000.0)
+            raw_seq = record.get("pause_seq")
+            prior_seq = (
+                int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else 0
+            )
+            record["pause_seq"] = max(0, prior_seq) + 1
             changed = True
         for k in proc_keys:
             if k in record:
                 record.pop(k, None)
                 changed = True
-    elif "standby_pid" in record or "standby_created_at" in record:
-        spid, screated = record.get("standby_pid"), record.get("standby_created_at")
-        live = (
-            WorkflowRunner.has_valid_process_identity(spid, screated)
-            and isinstance(spid, int)
-            and isinstance(screated, (int, float))
-            and WorkflowRunner.matching_workflow_process(spid, float(screated)) is not None
-        )
-        if not live:
-            record.pop("standby_pid", None)
-            record.pop("standby_created_at", None)
-            changed = True
 
     if isinstance(wd := record.get("working_directory"), str) and wd.strip():
         resolved_wd = resolve_session_path(session_root, wd)
@@ -755,9 +740,7 @@ def _clean_relocated_transient_markers(runtime_dir: Path) -> None:
     with suppress(OSError):
         for entry in runtime_dir.iterdir():
             if not entry.is_dir() and (
-                entry.name in _TRANSIENT_RELOCATED_RUNTIME_NAMES
-                or entry.name.startswith(".stop-")
-                or entry.name.endswith(".lock")
+                entry.name in _TRANSIENT_RELOCATED_RUNTIME_NAMES or entry.name.endswith(".lock")
             ):
                 with suppress(OSError):
                     entry.unlink(missing_ok=True)

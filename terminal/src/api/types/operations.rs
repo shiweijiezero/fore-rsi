@@ -113,6 +113,8 @@ mod tests {
             "pane.split",
             "pane.ensure",
             "pane.remove",
+            "pane.set_graphics_overlay",
+            "forersi.command",
             "pane.swap",
             "pane.move",
             "pane.zoom",

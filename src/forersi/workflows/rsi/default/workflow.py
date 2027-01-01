@@ -152,10 +152,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Drive `RSI_STATE_GRAPH` concurrently with unified attached `Watchdog` oversight."""
         self.lead_subflow_concluded = False
         if self.resume and not (
-            self.standby
-            or self.shutting_down
-            or self.stop_requested.is_set()
-            or self.task.should_stop
+            self.shutting_down or self.stop_requested.is_set() or self.task.should_stop
         ):
             self._pause_cost_triggered = False
             self.save_checkpoint()
@@ -182,10 +179,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Cooperatively pause (preserving background experiments) or stop managed inner sessions."""
         settled, stop_rec = self._run_settlement.kind, self.task.recorded_stop
         hard_cancel = (
-            (self.host_cancelled or self.is_operator_host_stopping())
-            and not self.standby
-            and settled != "paused"
-        )
+            self.host_cancelled or self.is_operator_host_stopping()
+        ) and settled != "paused"
         is_pause = (
             not self.lead_subflow_concluded
             and settled != "completed"
@@ -276,7 +271,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             state = str(rec.get("state") or "").strip().lower() if rec else ""
             if not rec or state == WorkflowState.COMPLETED.value:
                 continue
-            if state == WorkflowState.RUNNING.value or bool(rec.get("standby_live")):
+            if state == WorkflowState.RUNNING.value:
                 with suppress(OSError, ValueError, RuntimeError):
                     await stop_session(inner_dir.name, inner_dir.parent, honor_binding=False)
             await cls._cleanup_cls(inner_dir, rec).cleanup_stopped_session_resources(
@@ -286,6 +281,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
     @classmethod
     async def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
         """Finalize paused `rsi-default` offline and cascade terminal stop to managed inner sessions."""
+        from forersi.utils.terminal import send_forersi_command
+
         await super().finalize_paused_session_stop(session_directory, reason)
         for inner_dir in cls._managed_inner_dirs(session_directory):
             with suppress(OSError, ValueError, RuntimeError):
@@ -293,15 +290,14 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 state = str(rec.get("state") or "").strip().lower() if rec else ""
                 if not rec or state == WorkflowState.COMPLETED.value:
                     continue
-                if state == WorkflowState.RUNNING.value or bool(rec.get("standby_live")):
-                    write_private_text(WorkflowRunner.stop_request_path(inner_dir), "finish\n")
+                if state == WorkflowState.RUNNING.value:
+                    await send_forersi_command(inner_dir.name, "finish", session_dir=inner_dir)
                     continue
                 existing_stop = read_task_stop(inner_dir)
                 if existing_stop is None or existing_stop.is_budget_limit:
                     await cls._cleanup_cls(inner_dir, rec).finalize_paused_session_stop(
                         inner_dir, reason
                     )
-                WorkflowRunner.stop_request_path(inner_dir).unlink(missing_ok=True)
 
     @classmethod
     def resolve_coupled_inner_workflow_spec(
@@ -743,8 +739,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                     self.clear_coupled_inner_local_budgets(inner_dir)
                 if stop_rec is not None and stop_rec.is_budget_limit:
                     Task(inner_dir, auto_start_clock=False).clear_stop()
-                if bool(rec.get("standby_live")) or bool(rec.get("remote_ssh_target")):
-                    write_private_text(WorkflowRunner.resume_request_path(inner_dir), "resume\n")
+                if bool(rec.get("remote_ssh_target")):
+                    from forersi.utils.terminal import send_forersi_command
+
+                    await send_forersi_command(inner_dir.name, "resume", session_dir=inner_dir)
                     resumed.append(inner_dir.name)
                 elif await asyncio.to_thread(
                     spawn_detached_session_resume, inner_dir.name, inner_dir.parent
@@ -773,7 +771,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         clear_request_on_timeout=False,
                     )
                 else:
-                    if state == WorkflowState.RUNNING.value or bool(rec.get("standby_live")):
+                    if state == WorkflowState.RUNNING.value:
                         await stop_session(inner_dir.name, inner_dir.parent, honor_binding=False)
                     if state not in (WorkflowState.RUNNING.value, WorkflowState.COMPLETED.value):
                         await self._cleanup_cls(inner_dir, rec).cleanup_stopped_session_resources(

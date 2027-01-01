@@ -267,9 +267,6 @@ class BaseWorkflow(ABC):
     knowledge: ClassVar[tuple[str | Path, ...]] = ()
     knowledge_dirs: ClassVar[tuple[Path, ...]] = ()
     skills: ClassVar[tuple[str | Path, ...]] = ()
-    # Opening a saved session runs `run_workflow` in standby only when the workflow keeps its
-    # team idle until `self.standby` clears; other workflows open the read-only viewer instead.
-    supports_standby: ClassVar[bool] = False
     supports_progress_charts: ClassVar[bool] = False
     uses_resident_coordinator: ClassVar[bool] = False
     owns_exploration_pool: ClassVar[bool] = True
@@ -282,7 +279,6 @@ class BaseWorkflow(ABC):
     # under `<user_state_dir>/session-cwds/<session_uuid>/`.
     binds_launch_repository_cwd: ClassVar[bool] = False
     PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS: ClassVar[float] = 180.0
-    COORDINATOR_ROTATE_REQUEST_NAME: ClassVar[str] = "coordinator_rotate.request"
 
     def __init__(
         self,
@@ -388,9 +384,7 @@ class BaseWorkflow(ABC):
         self.active_workspace_id: str = ""
         self.resume = False
         self.subworkflow_reparse_task = False
-        self.standby = False
         self.prior_state: WorkflowState | None = None
-        self.on_resumed: Callable[[], None] | None = None
         self.operator_transcript_sigs: dict[str, tuple[tuple[str, int, int], ...]] = {}
         self.member_tool_call_counts: dict[str, int] = self._load_persisted_member_tool_calls()
         self._saved_tool_calls_warmed = False
@@ -423,12 +417,7 @@ class BaseWorkflow(ABC):
         self._last_oauth_state_sig: tuple[object, ...] | None = None
         self.last_published_states_entry: tuple[tuple[int, int] | None, str] | None = None
         self.last_published_view_state_payload: str | None = None
-        self.standby_started_at: float = time.monotonic()
-        self.workflow_started_monotonic: float = self.standby_started_at
-        self.standby_last_client_check: float = 0.0
-        self.standby_saw_terminal_server: bool = False
-        self.standby_saw_attached_client: bool = False
-        self.standby_unattached_since: float | None = None
+        self.workflow_started_monotonic: float = time.monotonic()
         self.parent_usage_listener: Callable[[], None] | None = None
         self.parent_auth_listener: Callable[[str, bool], None] | None = None
         self.enclosing_parent_workflow: BaseWorkflow | None = None
@@ -962,21 +951,25 @@ class BaseWorkflow(ABC):
             and not self._expected_terminal_socket.exists()
         ):
             return True
-        if (
+        return (
             self.enclosing_parent_workflow is not None
             and self.enclosing_parent_workflow.is_operator_host_stopping()
-        ):
-            return True
-        stop_name = f".stop-{os.getpid()}"
-        if (self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / stop_name).is_file():
-            return True
-        from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
-
-        root_dir = resolve_root_owning_session_dir(self.session_directory)
-        return (
-            root_dir != self.session_directory
-            and (root_dir / WorkflowConfig.RUNTIME_DIR_NAME / stop_name).is_file()
         )
+
+    async def handle_forersi_command(self, command: str, target: str = "") -> None:
+        """Handle a typed `forersi.command` event delivered over `herdr.sock`."""
+        if command != "rotate_coordinator":
+            return
+        for group in tuple(self.workgroups.values()):
+            for agent in tuple(group.agents.values()):
+                if agent.agent_runtime.closed:
+                    continue
+                if target and agent.agent_name != target:
+                    continue
+                request_fn = getattr(agent, "request_operator_confirmed_rotation", None)
+                if callable(request_fn):
+                    request_fn(from_ui=True)
+                    return
 
     def on_turn_fault_pause(self, stop_reason: str) -> None:
         """Persist resumable checkpoint state before closing members when a turn fault pauses execution."""
@@ -1505,36 +1498,6 @@ class BaseWorkflow(ABC):
             skills=chosen.skills,
             knowledge=chosen.knowledge,
         )
-
-    async def should_exit_unattached_standby(self, *, is_active: bool) -> bool:
-        """Return `True` when an unactivated standby host loses all attached terminal clients."""
-        if not self.standby or is_active:
-            return False
-        now = time.monotonic()
-        check_interval = (
-            2.0
-            if (self.standby_saw_attached_client and self.standby_unattached_since is None)
-            else 0.5
-        )
-        if now - self.standby_last_client_check < check_interval:
-            return False
-        self.standby_last_client_check = now
-        from forersi.utils.terminal import terminal_attached_clients
-
-        attached = await terminal_attached_clients(self.terminal_session_name)
-        if attached is None:
-            return self.standby_saw_terminal_server
-        self.standby_saw_terminal_server = True
-        if attached > 0:
-            self.standby_saw_attached_client = True
-            self.standby_unattached_since = None
-            return False
-        if self.standby_saw_attached_client:
-            if self.standby_unattached_since is None:
-                self.standby_unattached_since = now
-                return False
-            return now - self.standby_unattached_since >= 1.5
-        return now - self.standby_started_at >= 15.0
 
     @classmethod
     def render_session_report(
@@ -2468,7 +2431,7 @@ class BaseWorkflow(ABC):
         state: str | None = None,
     ) -> str:
         """Return a compact language-neutral wait target code (`eval:#12`, `review`, `inner`, etc.)."""
-        if self.shutting_down or self.standby:
+        if self.shutting_down:
             return ""
         eff_state = state if state is not None else self.effective_sidebar_state(agent)
         if eff_state not in ("waiting", "queued", "sleeping"):
@@ -2547,7 +2510,7 @@ class BaseWorkflow(ABC):
         `WorkflowRunner.write_session_record(WorkflowState.STOPPED)` so UI sidebars show
         `Pausing…` / `Stopping…` instead of reverting to `Status: Running` + `[|| Pause]`.
         """
-        if self.standby or self.storage_abandoned:
+        if self.storage_abandoned:
             return
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -2654,7 +2617,7 @@ class BaseWorkflow(ABC):
 
     async def reconcile_live_quota_recovery(self) -> bool:
         """Restore recovered primary model quotas, reload switched entry credentials, and clear `QUOTA_EXHAUSTED` badges."""
-        if self.standby or self.shutting_down:
+        if self.shutting_down:
             return False
         workgroups_snapshot = tuple(self.workgroups.values())
         live_agents = tuple(
@@ -2853,7 +2816,7 @@ class BaseWorkflow(ABC):
         self, *, force: bool = False
     ) -> asyncio.Task[None] | None:
         """Offload throttled portable harness transcript mirroring to a background worker thread."""
-        if self.storage_abandoned or self.standby or self.shutting_down:
+        if self.storage_abandoned or self.shutting_down:
             return None
         existing = self.portable_snapshot_task
         if existing is not None and not existing.done():
@@ -3081,16 +3044,6 @@ class BaseWorkflow(ABC):
         self._cancel_pending_subworkflow_usage_refresh()
         self._start_subworkflow_usage_refresh_task(loop)
 
-    @staticmethod
-    def coordinator_rotate_request_path(session_directory: Path) -> Path:
-        """Return `<session>/runtime/workflow/coordinator_rotate.request` written by TUI refresh."""
-        return (
-            session_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-            / BaseWorkflow.COORDINATOR_ROTATE_REQUEST_NAME
-        )
-
     def _load_persisted_member_tool_calls(self) -> dict[str, int]:
         """Seed in-memory `member_tool_call_counts` from existing `<session>/runtime/agent_states.json`."""
         states_file = self.runtime_directory / "agent_states.json"
@@ -3128,8 +3081,6 @@ class BaseWorkflow(ABC):
             for agent in tuple(group.agents.values()):
                 runtime = agent.agent_runtime
                 if runtime.closed:
-                    continue
-                if self.standby and not include_saved and runtime.dormant:
                     continue
                 live_targets.append(
                     (
@@ -3237,7 +3188,6 @@ class BaseWorkflow(ABC):
         runtime = agent.agent_runtime
         if (
             runtime.closed
-            or (self.standby and runtime.dormant)
             or agent.foreground_turn_lock.locked()
             or runtime.turn_active
             or runtime.is_operator_turn_busy()
@@ -3280,19 +3230,10 @@ class BaseWorkflow(ABC):
         """Sync operator chat watermarks, live member tool-call step badges, and confirmed rotations."""
         if self.storage_abandoned or self.shutting_down:
             return
-        has_woken_standby_agent = any(
-            not agent.agent_runtime.closed and not agent.agent_runtime.dormant
-            for group in tuple(self.workgroups.values())
-            for agent in tuple(group.agents.values())
-        )
-        if self.standby and not has_woken_standby_agent and self._saved_tool_calls_warmed:
-            return
-        rotate_req = self.coordinator_rotate_request_path(self.session_directory)
-        ui_requested = rotate_req.is_file()
         states_dirty = False
         for group in tuple(self.workgroups.values()):
             for agent in tuple(group.agents.values()):
-                if agent.agent_runtime.closed or (self.standby and agent.agent_runtime.dormant):
+                if agent.agent_runtime.closed:
                     continue
                 if agent.agent_runtime.operator_chat_owned or agent.role_name == "Coordinator":
                     with suppress(OSError, ValueError, RuntimeError):
@@ -3322,20 +3263,11 @@ class BaseWorkflow(ABC):
                         states_dirty = True
                 execute_rot = getattr(agent, "poll_operator_confirmed_rotation", None)
                 if callable(execute_rot):
-                    if ui_requested:
-                        request_fn = getattr(agent, "request_operator_confirmed_rotation", None)
-                        if callable(request_fn):
-                            request_fn(from_ui=True)
-                        with suppress(OSError):
-                            rotate_req.unlink(missing_ok=True)
-                        ui_requested = False
                     await execute_rot()
         need_saved_backfill = not self._saved_tool_calls_warmed
         steps_dirty = await self.refresh_member_tool_calls(include_saved=need_saved_backfill)
         if states_dirty or steps_dirty:
             self.publish_agent_states()
-        if need_saved_backfill and steps_dirty and self.standby:
-            await sync_workflow_sidebar_panes(self, include_live_panes=True)
 
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
         """Optional event-loop hook invoked when turn or report usage snapshots are refreshed."""
@@ -3536,9 +3468,8 @@ class BaseWorkflow(ABC):
                 sub_dir,
                 fallback_reason=runner.workflow.stop_reason or "",
             )
-
             async def _flush_subworkflow_usage() -> None:
-                if not runner.workflow.standby and not runner.workflow.storage_abandoned:
+                if not runner.workflow.storage_abandoned:
                     with suppress(OSError, ValueError):
                         await asyncio.to_thread(runner.workflow.flush_usage, force=True)
 

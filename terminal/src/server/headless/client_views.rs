@@ -280,6 +280,7 @@ impl HeadlessServer {
             method,
             Method::AgentFocus(_)
                 | Method::CommandInvoke(_)
+                | Method::ForersiCommand(_)
                 | Method::LayoutSetSplitRatio(_)
                 | Method::PaneClose(_)
                 | Method::PaneRemove(_)
@@ -331,6 +332,7 @@ impl HeadlessServer {
             method,
             Method::AgentFocus(_)
                 | Method::CommandInvoke(_)
+                | Method::ForersiCommand(_)
                 | Method::LayoutSetSplitRatio(_)
                 | Method::PaneClose(_)
                 | Method::PaneRemove(_)
@@ -377,6 +379,16 @@ impl HeadlessServer {
             api::types::Method::PaneFocus(target) => self
                 .app
                 .parse_pane_id(&target.pane_id)
+                .and_then(|(workspace_index, pane_id)| {
+                    let tab_index = self.app.state.workspaces[workspace_index]
+                        .find_tab_index_for_pane(pane_id)?;
+                    self.app.public_tab_id(workspace_index, tab_index)
+                })
+                .is_some_and(|tab_id| self.focus_shell_client_on_tab(client_id, &tab_id)),
+            api::types::Method::ForersiCommand(params) => params
+                .focus_pane_id
+                .as_deref()
+                .and_then(|pane_id| self.app.parse_pane_id(pane_id))
                 .and_then(|(workspace_index, pane_id)| {
                     let tab_index = self.app.state.workspaces[workspace_index]
                         .find_tab_index_for_pane(pane_id)?;

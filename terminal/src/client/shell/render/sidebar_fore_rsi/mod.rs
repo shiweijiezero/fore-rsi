@@ -10,27 +10,22 @@ mod graphics;
 use std::collections::{HashMap, HashSet};
 
 pub(in crate::client::shell) use chrome::{
-    global_alert_uses_view_request, has_non_progress_global_alert,
-    render_fore_rsi_global_alert_bar, sync_global_alert_state,
+    global_alert_uses_view_request, has_non_progress_global_alert, render_fore_rsi_global_alert_bar,
 };
 use chrome::{prepare_sidebar_bottom_chrome, render_sidebar_bottom_chrome};
 #[cfg(test)]
 pub(in crate::client::shell) use controls::with_test_ui_language_path;
 pub(in crate::client::shell) use controls::{
-    active_alert_kind_token, arm_or_confirm_workflow_finish, budget_button_target,
-    expand_inner_session, expire_optimistic_deadlines, has_active_workflow_agents,
-    has_workflow_agent_panes, is_inner_session_expanded, next_optimistic_deadline, progress_pane,
-    request_fore_rsi_open_alert_detail, request_fore_rsi_open_budget,
-    request_fore_rsi_resume_alert, request_fore_rsi_view_switch, request_workflow_resume,
-    request_workflow_stop, resumable_session_dir, session_controls, toggle_inner_session_expanded,
-    toggle_ui_language, ui_language_is_chinese, workflow_workspace_id,
+    budget_button_target, expand_inner_session, has_active_workflow_agents,
+    has_workflow_agent_panes, is_inner_session_expanded, progress_pane, resumable_session_dir,
+    session_controls, toggle_inner_session_expanded, toggle_ui_language, ui_language_is_chinese,
+    workflow_workspace_id,
 };
 use controls::{
     effective_viewed_inner_session, root_session_dir, sidebar_model, token, VIEW_TOKEN,
 };
 pub(in crate::client::shell) use graphics::{
-    brand_logo_placement, charts_overlay_blocks_surface_patch, charts_overlay_changed_on_disk,
-    sync_and_collect_chart_placements,
+    brand_logo_placement, charts_overlay_blocks_surface_patch, collect_chart_placements,
 };
 use graphics::{render_brand_header_cells, BRAND_HEADER_ROWS};
 
@@ -51,7 +46,6 @@ const MEMBER_STATE_GAP: u16 = 1;
 /// Single-owner ForeRSI sidebar state owned by `ClientShellState`.
 #[derive(Default)]
 pub(in crate::client::shell) struct ForeRsiSidebarState {
-    controls: controls::ForeRsiControlsState,
     graphics: graphics::ForeRsiGraphicsState,
 }
 
@@ -316,14 +310,12 @@ pub(crate) fn render_sidebar(
     }
     let palette = &config.palette;
     let is_zh = config.fore_rsi && ui_language_is_chinese();
-    let bottom_chrome =
-        prepare_sidebar_bottom_chrome(area, Some(snapshot), config, state.fore_rsi_sidebar);
+    let bottom_chrome = prepare_sidebar_bottom_chrome(area, Some(snapshot), config);
     let body = reset_sidebar_hits(hits, area, bottom_chrome.rows);
     let rows = navigation_rows(
         snapshot,
         config,
         state.collapsed_groups,
-        state.fore_rsi_sidebar,
         workflow_sidebar,
         is_zh,
     );
@@ -409,7 +401,6 @@ pub(crate) fn render_sidebar(
             snapshot,
             config,
             collapsed_groups: state.collapsed_groups,
-            fore_rsi_sidebar: state.fore_rsi_sidebar,
             navigating: state.selected_workspace_id.is_some(),
             selected_workspace,
             dragged_workspace,
@@ -451,7 +442,6 @@ pub(crate) fn render_sidebar(
         bottom_chrome,
         state.sidebar_is_light,
         config,
-        state.fore_rsi_sidebar,
         hits,
     );
 }
@@ -477,7 +467,6 @@ pub(crate) fn render_endpoint_sidebar(
         state.collapsed_groups,
         state.remote_collapsed_groups,
         config,
-        state.fore_rsi_sidebar,
         is_zh,
     );
     let active_snapshot = state
@@ -485,8 +474,7 @@ pub(crate) fn render_endpoint_sidebar(
         .iter()
         .find(|e| &e.endpoint_id == state.active_endpoint_id)
         .and_then(|e| e.snapshot.as_deref());
-    let bottom_chrome =
-        prepare_sidebar_bottom_chrome(area, active_snapshot, config, state.fore_rsi_sidebar);
+    let bottom_chrome = prepare_sidebar_bottom_chrome(area, active_snapshot, config);
     let body = reset_sidebar_hits(hits, area, bottom_chrome.rows);
     let heights: Vec<u16> = rows
         .iter()
@@ -609,7 +597,6 @@ pub(crate) fn render_endpoint_sidebar(
                     snapshot,
                     config,
                     collapsed_groups: collapsed,
-                    fore_rsi_sidebar: state.fore_rsi_sidebar,
                     navigating: state.selected_workspace_id.is_some(),
                     selected_workspace: selected,
                     dragged_workspace: false,
@@ -648,7 +635,6 @@ pub(crate) fn render_endpoint_sidebar(
         bottom_chrome,
         state.sidebar_is_light,
         config,
-        state.fore_rsi_sidebar,
         hits,
     );
 }
@@ -660,7 +646,6 @@ pub(crate) fn reveal_endpoint_pane(
     collapsed_groups: &mut HashSet<String>,
     remote_collapsed_groups: &mut HashMap<ClientEndpointId, HashSet<String>>,
     config: &ClientShellConfig,
-    fore_rsi_sidebar: &mut ForeRsiSidebarState,
     endpoint_id: &ClientEndpointId,
     pane_id: &str,
 ) -> Option<usize> {
@@ -696,7 +681,6 @@ pub(crate) fn reveal_endpoint_pane(
         collapsed_groups,
         remote_collapsed_groups,
         config,
-        fore_rsi_sidebar,
         is_zh,
     )
     .iter()
@@ -725,7 +709,7 @@ pub(super) fn render_progress_shortcuts(
     workflow_sidebar: bool,
 ) -> Rect {
     let pane = progress_pane(snapshot);
-    let viewed_inner = effective_viewed_inner_session(state.fore_rsi_sidebar, snapshot);
+    let viewed_inner = effective_viewed_inner_session(snapshot);
     let root_dir = root_session_dir(snapshot);
     if config.fore_rsi && !state.sidebar_collapsed && area.width >= 16 && area.height >= 10 {
         render_sidebar_background(
@@ -865,19 +849,11 @@ fn navigation_rows<'a>(
     snapshot: &'a ClientShellSnapshot,
     config: &ClientShellConfig,
     collapsed_groups: &HashSet<String>,
-    fore_rsi_sidebar: &mut ForeRsiSidebarState,
     workflow_sidebar: bool,
     is_zh: bool,
 ) -> Vec<NavigationRow<'a>> {
     if let Some(model) = sidebar_model(snapshot) {
-        return model_navigation_rows(
-            snapshot,
-            model,
-            collapsed_groups,
-            fore_rsi_sidebar,
-            workflow_sidebar,
-            is_zh,
-        );
+        return model_navigation_rows(snapshot, model, collapsed_groups, workflow_sidebar, is_zh);
     }
     plain_workspace_navigation_rows(snapshot, config, collapsed_groups, workflow_sidebar)
 }
@@ -886,7 +862,6 @@ fn model_navigation_rows<'a>(
     snapshot: &'a ClientShellSnapshot,
     model: &'a crate::protocol::ForeRsiSidebarModel,
     collapsed_groups: &HashSet<String>,
-    fore_rsi_sidebar: &mut ForeRsiSidebarState,
     workflow_sidebar: bool,
     is_zh: bool,
 ) -> Vec<NavigationRow<'a>> {
@@ -919,7 +894,7 @@ fn model_navigation_rows<'a>(
     }
 
     if workflow_sidebar && !model.inner_sessions.is_empty() {
-        let viewed_inner = effective_viewed_inner_session(fore_rsi_sidebar, snapshot);
+        let viewed_inner = effective_viewed_inner_session(snapshot);
         let progress_focused = progress_pane(snapshot).is_some_and(|p| p.focused);
         let inner_heading = model.inner_sessions_label.pick(is_zh);
         let progress_label = {
@@ -940,12 +915,10 @@ fn model_navigation_rows<'a>(
             });
         }
         for entry in &model.inner_sessions {
-            let default_open = entry.default_open
-                || entry.live
-                || viewed_inner.as_deref() == Some(entry.name.as_str());
+            let default_open =
+                entry.default_open || entry.live || viewed_inner == Some(entry.name.as_str());
             let expanded = is_inner_session_expanded(collapsed_groups, &entry.name, default_open);
-            let progress_on_this =
-                progress_focused && viewed_inner.as_deref() == Some(entry.name.as_str());
+            let progress_on_this = progress_focused && viewed_inner == Some(entry.name.as_str());
             let member_focused = entry
                 .groups
                 .iter()
@@ -1072,7 +1045,6 @@ fn endpoint_navigation_rows<'a>(
     collapsed_groups: &HashSet<String>,
     remote_collapsed_groups: &HashMap<ClientEndpointId, HashSet<String>>,
     config: &ClientShellConfig,
-    fore_rsi_sidebar: &mut ForeRsiSidebarState,
     is_zh: bool,
 ) -> Vec<EndpointNavigationRow<'a>> {
     let empty = HashSet::new();
@@ -1093,7 +1065,7 @@ fn endpoint_navigation_rows<'a>(
                 .unwrap_or(&empty)
         };
         rows.extend(
-            navigation_rows(snapshot, config, groups, fore_rsi_sidebar, false, is_zh)
+            navigation_rows(snapshot, config, groups, false, is_zh)
                 .into_iter()
                 .map(|row| EndpointNavigationRow::Content { endpoint, row }),
         );
@@ -1108,7 +1080,6 @@ struct RowRenderContext<'a> {
     snapshot: &'a ClientShellSnapshot,
     config: &'a ClientShellConfig,
     collapsed_groups: &'a HashSet<String>,
-    fore_rsi_sidebar: &'a ForeRsiSidebarState,
     navigating: bool,
     selected_workspace: bool,
     dragged_workspace: bool,

@@ -1043,6 +1043,9 @@ pub struct ClientShellPane {
     /// Display metadata is also available for panes without a detected agent.
     #[serde(default)]
     pub tokens: Vec<(String, String)>,
+    /// Optional Kitty chart overlay pushed via `pane.set_graphics_overlay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphics_overlay: Option<crate::api::types::PaneGraphicsOverlay>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2821,6 +2824,7 @@ mod tests {
                 foreground_cwd: Some("/repo".into()),
                 focused: true,
                 right_click_passthrough: false,
+                graphics_overlay: None,
             }],
             agents: Vec::new(),
             commands: vec![ClientShellCommand {

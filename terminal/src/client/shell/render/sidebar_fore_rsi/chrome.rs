@@ -7,9 +7,7 @@ use std::borrow::Cow;
 
 use super::super::*;
 use super::controls::{
-    active_alert_kind_token, budget_button_target, clear_resuming_alert, is_alert_resuming,
-    is_confirming_finish, is_session_resuming, progress_pane, resumable_session_dir,
-    root_session_dir, session_controls, session_stopping_mode, sidebar_model,
+    budget_button_target, progress_pane, resumable_session_dir, session_controls, sidebar_model,
     ui_language_is_chinese, ForeRsiControlBar,
 };
 use crate::protocol::{
@@ -30,10 +28,9 @@ pub(super) fn prepare_sidebar_bottom_chrome<'a>(
     area: Rect,
     active_snapshot: Option<&'a ClientShellSnapshot>,
     config: &ClientShellConfig,
-    fore_rsi_sidebar: &mut super::ForeRsiSidebarState,
 ) -> SidebarBottomChrome<'a> {
     let controls = if config.fore_rsi && config.mouse_capture && area.height >= 3 {
-        active_snapshot.and_then(|s| session_controls(fore_rsi_sidebar, s))
+        active_snapshot.and_then(session_controls)
     } else {
         None
     };
@@ -41,9 +38,7 @@ pub(super) fn prepare_sidebar_bottom_chrome<'a>(
     let has_budget_target = config.fore_rsi
         && config.mouse_capture
         && area.height >= 5
-        && active_snapshot
-            .and_then(|s| budget_button_target(fore_rsi_sidebar, s))
-            .is_some();
+        && active_snapshot.and_then(budget_button_target).is_some();
     let budget = has_budget_target
         .then(|| model.and_then(|m| m.budget.as_ref()))
         .flatten();
@@ -84,7 +79,6 @@ pub(super) fn render_sidebar_bottom_chrome(
     chrome: SidebarBottomChrome<'_>,
     sidebar_is_light: bool,
     config: &ClientShellConfig,
-    fore_rsi_sidebar: &mut super::ForeRsiSidebarState,
     hits: &mut ShellHitMap,
 ) {
     let footer_y = area.bottom() - 1;
@@ -105,7 +99,6 @@ pub(super) fn render_sidebar_bottom_chrome(
             Rect::new(area.x, y, body_width, 1),
             ctrl,
             sidebar_is_light,
-            fore_rsi_sidebar,
             hits,
         );
     }
@@ -179,15 +172,6 @@ pub(super) fn render_sidebar_bottom_chrome(
     );
 }
 
-pub(in crate::client::shell) fn sync_global_alert_state(
-    fore_rsi_sidebar: &mut super::ForeRsiSidebarState,
-    snapshot: &ClientShellSnapshot,
-) {
-    if progress_pane(snapshot).is_none() || active_alert_kind_token(snapshot).is_none() {
-        clear_resuming_alert(fore_rsi_sidebar);
-    }
-}
-
 pub(in crate::client::shell) fn has_non_progress_global_alert(
     snapshot: &ClientShellSnapshot,
 ) -> bool {
@@ -215,7 +199,6 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
     light_theme: bool,
     config: &ClientShellConfig,
     top_offset: u16,
-    fore_rsi_sidebar: &mut super::ForeRsiSidebarState,
     hits: &mut ShellHitMap,
 ) -> Rect {
     use ratatui::style::Color;
@@ -224,8 +207,6 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
     hits.fore_rsi_alert_detail = Rect::default();
     hits.fore_rsi_alert_resume = Rect::default();
     hits.fore_rsi_alert_budget = Rect::default();
-    let explicit_kind = active_alert_kind_token(snapshot);
-    sync_global_alert_state(fore_rsi_sidebar, snapshot);
     if pane_surface.width < 22
         || pane_surface.height == 0
         || !has_non_progress_global_alert(snapshot)
@@ -236,25 +217,14 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
         return Rect::default();
     };
     let is_zh = ui_language_is_chinese();
-    let root_dir = root_session_dir(snapshot).unwrap_or("");
-    let resuming = !root_dir.is_empty()
-        && (is_alert_resuming(fore_rsi_sidebar, root_dir, explicit_kind)
-            || is_session_resuming(fore_rsi_sidebar, root_dir));
 
     let (pill_bg, pill_fg, primary_bg) = alert_pill_colors(alert.tone, light_theme);
     let compact = pane_surface.width < 64;
     let can_primary = config.mouse_capture
         && alert.can_resume
-        && (alert.uses_view_request || resumable_session_dir(fore_rsi_sidebar, snapshot).is_some());
+        && (alert.uses_view_request || resumable_session_dir(snapshot).is_some());
     let primary_label: Option<&str> = if !can_primary {
         None
-    } else if resuming {
-        Some(match (compact, is_zh) {
-            (true, true) => "[↻ 恢复…]",
-            (true, false) => "[↻ Run…]",
-            (false, true) => "[↻ 恢复中…]",
-            (false, false) => "[↻ Resuming…]",
-        })
     } else {
         let picked = if compact {
             alert.primary_compact.pick(is_zh)
@@ -263,7 +233,7 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
         };
         (!picked.is_empty()).then_some(picked)
     };
-    let has_budget_target = budget_button_target(fore_rsi_sidebar, snapshot).is_some();
+    let has_budget_target = budget_button_target(snapshot).is_some();
     let mut secondary_label: Option<&str> = if config.mouse_capture && has_budget_target {
         let picked = if compact {
             alert.secondary_compact.pick(is_zh)
@@ -362,9 +332,7 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
             let r = Rect::new(cx, rect.y, w, 1);
             buffer.set_style(r, accent_btn_style);
             put_text(buffer, r.x, r.y, r.width, lbl, accent_btn_style);
-            if !resuming {
-                hits.fore_rsi_alert_resume = r;
-            }
+            hits.fore_rsi_alert_resume = r;
             cx = r.right();
         }
     }
@@ -495,8 +463,6 @@ struct SidebarDockPalette {
     resume_bg: ratatui::style::Color,
     resume_icon_fg: ratatui::style::Color,
     resume_fg: ratatui::style::Color,
-    confirm_bg: ratatui::style::Color,
-    confirm_fg: ratatui::style::Color,
     alert_bg: ratatui::style::Color,
     alert_fg: ratatui::style::Color,
     ready_bg: ratatui::style::Color,
@@ -519,8 +485,6 @@ impl SidebarDockPalette {
                 resume_bg: Rgb(224, 244, 233),
                 resume_icon_fg: Rgb(16, 138, 86),
                 resume_fg: Rgb(15, 92, 62),
-                confirm_bg: Rgb(252, 230, 234),
-                confirm_fg: Rgb(176, 26, 52),
                 alert_bg: Rgb(254, 243, 214),
                 alert_fg: Rgb(146, 64, 14),
                 ready_bg: Rgb(223, 243, 234),
@@ -539,8 +503,6 @@ impl SidebarDockPalette {
                 resume_bg: Rgb(24, 48, 38),
                 resume_icon_fg: Rgb(74, 222, 128),
                 resume_fg: Rgb(209, 247, 226),
-                confirm_bg: Rgb(58, 26, 36),
-                confirm_fg: Rgb(255, 192, 202),
                 alert_bg: Rgb(58, 42, 18),
                 alert_fg: Rgb(252, 211, 77),
                 ready_bg: Rgb(26, 53, 43),
@@ -972,7 +934,6 @@ fn render_fore_rsi_control_bar(
     area: Rect,
     ctrl: ForeRsiControlBar<'_>,
     light: bool,
-    fore_rsi_sidebar: &mut super::ForeRsiSidebarState,
     hits: &mut ShellHitMap,
 ) {
     if area.width == 0 || area.height == 0 {
@@ -984,26 +945,7 @@ fn render_fore_rsi_control_bar(
     let full_rect = Rect::new(inner_x, area.y, inner_w, 1);
     let busy_style = Style::default().fg(dock.muted_fg).bg(dock.pill_bg);
 
-    if is_session_resuming(fore_rsi_sidebar, ctrl.session_dir.as_ref()) {
-        hits.sidebar_resume = area;
-        render_dock_pill(
-            buffer,
-            full_rect,
-            if is_zh {
-                "↻ 恢复中…"
-            } else {
-                "↻ Resuming…"
-            },
-            busy_style,
-            None,
-            true,
-        );
-        return;
-    }
-    if let Some(finishing) = ctrl
-        .stopping_status
-        .or_else(|| session_stopping_mode(fore_rsi_sidebar, ctrl.session_dir.as_ref()))
-    {
+    if let Some(finishing) = ctrl.stopping_status {
         let label = match (finishing, is_zh) {
             (true, true) => "↻ 终止中…",
             (true, false) => "↻ Terminating…",
@@ -1051,39 +993,23 @@ fn render_fore_rsi_control_bar(
         None
     };
 
-    let confirming =
-        ctrl.can_finish && is_confirming_finish(fore_rsi_sidebar, ctrl.session_dir.as_ref());
     let right_btn = ctrl.can_finish.then(|| {
         let (r_full, r_short) = if is_zh {
             ("■ 终止", "■ 终止")
         } else {
             ("■ Terminate", "■ Stop")
         };
-        let (c_full, c_short) = if is_zh {
-            ("■ 确认终止", "■ 确认")
-        } else {
-            ("■ Confirm", "■ Sure?")
-        };
-        let (text_style, icon_style) = if confirming {
-            (
+        (
+            r_full,
+            r_short,
+            Style::default().fg(dock.pill_fg).bg(dock.pill_bg),
+            Some(
                 Style::default()
-                    .fg(dock.confirm_fg)
-                    .bg(dock.confirm_bg)
+                    .fg(dock.finish_icon_fg)
+                    .bg(dock.pill_bg)
                     .add_modifier(Modifier::BOLD),
-                None,
-            )
-        } else {
-            (
-                Style::default().fg(dock.pill_fg).bg(dock.pill_bg),
-                Some(
-                    Style::default()
-                        .fg(dock.finish_icon_fg)
-                        .bg(dock.pill_bg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            )
-        };
-        (r_full, r_short, c_full, c_short, text_style, icon_style)
+            ),
+        )
     });
 
     match (left_btn, right_btn) {
@@ -1095,38 +1021,22 @@ fn render_fore_rsi_control_bar(
             }
             render_dock_pill(buffer, full_rect, l_full, st, ic, true);
         }
-        (None, Some((r_full, _, c_full, _, st, ic))) => {
+        (None, Some((r_full, _, st, ic))) => {
             hits.sidebar_finish = area;
-            render_dock_pill(
-                buffer,
-                full_rect,
-                if confirming { c_full } else { r_full },
-                st,
-                ic,
-                true,
-            );
+            render_dock_pill(buffer, full_rect, r_full, st, ic, true);
         }
-        (
-            Some((l_full, l_short, l_st, l_ic, is_resume)),
-            Some((r_full, r_short, c_full, c_short, r_st, r_ic)),
-        ) => {
-            let candidates = [
-                (l_full, r_full, c_full),
-                (l_full, r_short, c_full),
-                (l_full, r_short, c_short),
-                (l_short, r_short, c_short),
-            ];
-            let (l_raw, r_norm, r_conf) = candidates
+        (Some((l_full, l_short, l_st, l_ic, is_resume)), Some((r_full, r_short, r_st, r_ic))) => {
+            let candidates = [(l_full, r_full), (l_full, r_short), (l_short, r_short)];
+            let (l_raw, r_raw) = candidates
                 .iter()
                 .copied()
-                .find(|&(cl, crn, crc)| {
+                .find(|&(cl, cr)| {
                     inner_w
                         >= display_width(cl)
-                            .saturating_add(display_width(crn).max(display_width(crc)))
+                            .saturating_add(display_width(cr))
                             .saturating_add(5)
                 })
-                .unwrap_or(candidates[3]);
-            let r_raw = if confirming { r_conf } else { r_norm };
+                .unwrap_or(candidates[2]);
             let (ltw, rtw) = (display_width(l_raw), display_width(r_raw));
             let (lmin, rmin) = (ltw.saturating_add(2), rtw.saturating_add(2));
             let gap = if inner_w >= 30 && lmin.saturating_add(rmin).saturating_add(2) <= inner_w {

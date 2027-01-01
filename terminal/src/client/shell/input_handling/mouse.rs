@@ -18,29 +18,20 @@ impl ClientShellState {
             if let Some(session_dir) = self
                 .snapshot
                 .as_deref()
-                .and_then(|snapshot| {
-                    crate::client::shell::render::sidebar_fore_rsi::resumable_session_dir(
-                        &mut self.fore_rsi_sidebar,
-                        snapshot,
-                    )
-                })
-                .map(std::borrow::Cow::into_owned)
+                .and_then(crate::client::shell::render::sidebar_fore_rsi::resumable_session_dir)
+                .map(str::to_owned)
             {
-                if crate::client::shell::render::sidebar_fore_rsi::request_workflow_resume(
-                    &mut self.fore_rsi_sidebar,
-                    &session_dir,
-                )
-                .is_err()
-                {
-                    self.set_endpoint_error(
-                        if crate::client::shell::render::sidebar_fore_rsi::ui_language_is_chinese()
-                        {
-                            "无法触发工作流恢复运行"
-                        } else {
-                            "Cannot trigger workflow resume"
+                self.push_endpoint_method(
+                    crate::api::types::Method::ForersiCommand(
+                        crate::api::types::ForersiCommandParams {
+                            command: "resume".into(),
+                            target: None,
+                            session_dir: Some(session_dir),
+                            focus_pane_id: None,
                         },
-                    );
-                }
+                    ),
+                    outcome,
+                );
             }
             outcome.repaint = true;
             return true;
@@ -49,34 +40,24 @@ impl ClientShellState {
             if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
                 self.overlay = None;
             }
-            if let Some(ctrl) = self
+            if let Some(session_dir) = self
                 .snapshot
                 .as_deref()
-                .and_then(|snapshot| {
-                    crate::client::shell::render::sidebar_fore_rsi::session_controls(
-                        &mut self.fore_rsi_sidebar,
-                        snapshot,
-                    )
-                })
+                .and_then(crate::client::shell::render::sidebar_fore_rsi::session_controls)
                 .filter(|ctrl| ctrl.can_pause)
+                .map(|ctrl| ctrl.session_dir.to_owned())
             {
-                let session_dir = ctrl.session_dir.into_owned();
-                if crate::client::shell::render::sidebar_fore_rsi::request_workflow_stop(
-                    &mut self.fore_rsi_sidebar,
-                    &session_dir,
-                    false,
-                )
-                .is_err()
-                {
-                    self.set_endpoint_error(
-                        if crate::client::shell::render::sidebar_fore_rsi::ui_language_is_chinese()
-                        {
-                            "无法触发工作流暂停"
-                        } else {
-                            "Cannot trigger workflow pause"
+                self.push_endpoint_method(
+                    crate::api::types::Method::ForersiCommand(
+                        crate::api::types::ForersiCommandParams {
+                            command: "pause".into(),
+                            target: None,
+                            session_dir: Some(session_dir),
+                            focus_pane_id: None,
                         },
-                    );
-                }
+                    ),
+                    outcome,
+                );
             }
             outcome.repaint = true;
             return true;
@@ -85,37 +66,24 @@ impl ClientShellState {
             if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
                 self.overlay = None;
             }
-            if let Some(ctrl) = self
+            if let Some(session_dir) = self
                 .snapshot
                 .as_deref()
-                .and_then(|snapshot| {
-                    crate::client::shell::render::sidebar_fore_rsi::session_controls(
-                        &mut self.fore_rsi_sidebar,
-                        snapshot,
-                    )
-                })
+                .and_then(crate::client::shell::render::sidebar_fore_rsi::session_controls)
                 .filter(|ctrl| ctrl.can_finish)
+                .map(|ctrl| ctrl.session_dir.to_owned())
             {
-                let session_dir = ctrl.session_dir.into_owned();
-                if crate::client::shell::render::sidebar_fore_rsi::arm_or_confirm_workflow_finish(
-                    &mut self.fore_rsi_sidebar,
-                    &session_dir,
-                ) && crate::client::shell::render::sidebar_fore_rsi::request_workflow_stop(
-                    &mut self.fore_rsi_sidebar,
-                    &session_dir,
-                    true,
-                )
-                .is_err()
-                {
-                    self.set_endpoint_error(
-                        if crate::client::shell::render::sidebar_fore_rsi::ui_language_is_chinese()
-                        {
-                            "无法触发任务终止"
-                        } else {
-                            "Cannot trigger task termination"
+                self.push_endpoint_method(
+                    crate::api::types::Method::ForersiCommand(
+                        crate::api::types::ForersiCommandParams {
+                            command: "finish".into(),
+                            target: None,
+                            session_dir: Some(session_dir),
+                            focus_pane_id: None,
                         },
-                    );
-                }
+                    ),
+                    outcome,
+                );
             }
             outcome.repaint = true;
             return true;
@@ -128,67 +96,41 @@ impl ClientShellState {
                 crate::client::shell::render::sidebar_fore_rsi::global_alert_uses_view_request,
             );
             if uses_view_req {
-                let alert_kind = self
-                    .snapshot
-                    .as_deref()
-                    .and_then(
-                        crate::client::shell::render::sidebar_fore_rsi::active_alert_kind_token,
-                    )
-                    .unwrap_or("")
-                    .to_owned();
                 if let Some((_, root_dir)) = self
                     .snapshot
                     .as_deref()
-                    .and_then(|snapshot| {
-                        crate::client::shell::render::sidebar_fore_rsi::budget_button_target(
-                            &mut self.fore_rsi_sidebar,
-                            snapshot,
-                        )
-                    })
-                    .map(|(pid, rdir)| (pid.to_owned(), rdir.into_owned()))
+                    .and_then(crate::client::shell::render::sidebar_fore_rsi::budget_button_target)
+                    .map(|(pid, rdir)| (pid.to_owned(), rdir.to_owned()))
                 {
-                    if crate::client::shell::render::sidebar_fore_rsi::request_fore_rsi_resume_alert(
-                        &mut self.fore_rsi_sidebar,
-                        &root_dir,
-                        &alert_kind,
-                    )
-                    .is_err()
-                    {
-                        self.set_endpoint_error(
-                            if crate::client::shell::render::sidebar_fore_rsi::ui_language_is_chinese() {
-                                "无法触发工作流恢复运行"
-                            } else {
-                                "Cannot trigger workflow resume"
+                    self.push_endpoint_method(
+                        crate::api::types::Method::ForersiCommand(
+                            crate::api::types::ForersiCommandParams {
+                                command: "resume_alert".into(),
+                                target: None,
+                                session_dir: Some(root_dir),
+                                focus_pane_id: None,
                             },
-                        );
-                    }
+                        ),
+                        outcome,
+                    );
                 }
             } else if let Some(session_dir) = self
                 .snapshot
                 .as_deref()
-                .and_then(|snapshot| {
-                    crate::client::shell::render::sidebar_fore_rsi::resumable_session_dir(
-                        &mut self.fore_rsi_sidebar,
-                        snapshot,
-                    )
-                })
-                .map(std::borrow::Cow::into_owned)
+                .and_then(crate::client::shell::render::sidebar_fore_rsi::resumable_session_dir)
+                .map(str::to_owned)
             {
-                if crate::client::shell::render::sidebar_fore_rsi::request_workflow_resume(
-                    &mut self.fore_rsi_sidebar,
-                    &session_dir,
-                )
-                .is_err()
-                {
-                    self.set_endpoint_error(
-                        if crate::client::shell::render::sidebar_fore_rsi::ui_language_is_chinese()
-                        {
-                            "无法触发工作流恢复运行"
-                        } else {
-                            "Cannot trigger workflow resume"
+                self.push_endpoint_method(
+                    crate::api::types::Method::ForersiCommand(
+                        crate::api::types::ForersiCommandParams {
+                            command: "resume".into(),
+                            target: None,
+                            session_dir: Some(session_dir),
+                            focus_pane_id: None,
                         },
-                    );
-                }
+                    ),
+                    outcome,
+                );
             }
             outcome.repaint = true;
             return true;
@@ -200,32 +142,20 @@ impl ClientShellState {
             if let Some((pane_id, root_dir)) = self
                 .snapshot
                 .as_deref()
-                .and_then(|snapshot| {
-                    crate::client::shell::render::sidebar_fore_rsi::budget_button_target(
-                        &mut self.fore_rsi_sidebar,
-                        snapshot,
-                    )
-                })
-                .map(|(pid, rdir)| (pid.to_owned(), rdir.into_owned()))
+                .and_then(crate::client::shell::render::sidebar_fore_rsi::budget_button_target)
+                .map(|(pid, rdir)| (pid.to_owned(), rdir.to_owned()))
             {
-                if crate::client::shell::render::sidebar_fore_rsi::request_fore_rsi_open_alert_detail(&root_dir)
-                    .is_err()
-                {
-                    self.set_endpoint_error(
-                        if crate::client::shell::render::sidebar_fore_rsi::ui_language_is_chinese() {
-                            "无法打开异常与暂停详情"
-                        } else {
-                            "Cannot open pause & fault details"
+                self.push_endpoint_method(
+                    crate::api::types::Method::ForersiCommand(
+                        crate::api::types::ForersiCommandParams {
+                            command: "open_alert_detail".into(),
+                            target: None,
+                            session_dir: Some(root_dir),
+                            focus_pane_id: Some(pane_id),
                         },
-                    );
-                } else {
-                    self.push_endpoint_method(
-                        crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget {
-                            pane_id,
-                        }),
-                        outcome,
-                    );
-                }
+                    ),
+                    outcome,
+                );
             }
             outcome.repaint = true;
             return true;
@@ -239,35 +169,20 @@ impl ClientShellState {
             if let Some((pane_id, root_dir)) = self
                 .snapshot
                 .as_deref()
-                .and_then(|snapshot| {
-                    crate::client::shell::render::sidebar_fore_rsi::budget_button_target(
-                        &mut self.fore_rsi_sidebar,
-                        snapshot,
-                    )
-                })
-                .map(|(pid, rdir)| (pid.to_owned(), rdir.into_owned()))
+                .and_then(crate::client::shell::render::sidebar_fore_rsi::budget_button_target)
+                .map(|(pid, rdir)| (pid.to_owned(), rdir.to_owned()))
             {
-                if crate::client::shell::render::sidebar_fore_rsi::request_fore_rsi_open_budget(
-                    &root_dir,
-                )
-                .is_err()
-                {
-                    self.set_endpoint_error(
-                        if crate::client::shell::render::sidebar_fore_rsi::ui_language_is_chinese()
-                        {
-                            "无法打开账号与预算设置"
-                        } else {
-                            "Cannot open accounts & budgets dialog"
+                self.push_endpoint_method(
+                    crate::api::types::Method::ForersiCommand(
+                        crate::api::types::ForersiCommandParams {
+                            command: "open_budget".into(),
+                            target: None,
+                            session_dir: Some(root_dir),
+                            focus_pane_id: Some(pane_id),
                         },
-                    );
-                } else {
-                    self.push_endpoint_method(
-                        crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget {
-                            pane_id,
-                        }),
-                        outcome,
-                    );
-                }
+                    ),
+                    outcome,
+                );
             }
             outcome.repaint = true;
             return true;
@@ -2307,15 +2222,19 @@ impl ClientShellState {
                             sw.default_open,
                         );
                     }
-                    let _ = crate::client::shell::render::sidebar_fore_rsi::request_fore_rsi_view_switch(
-                        &mut self.fore_rsi_sidebar,
-                        &sw.root_session_dir,
-                        sw.inner_session.as_deref(),
-                    );
+                    let target = match sw.inner_session.as_deref() {
+                        Some(name) if !name.is_empty() => format!("inner:{name}"),
+                        _ => "root".to_owned(),
+                    };
                     self.push_endpoint_method(
-                        crate::api::types::Method::PaneFocus(crate::api::types::PaneTarget {
-                            pane_id: sw.progress_pane_id,
-                        }),
+                        crate::api::types::Method::ForersiCommand(
+                            crate::api::types::ForersiCommandParams {
+                                command: "view_switch".into(),
+                                target: Some(target),
+                                session_dir: Some(sw.root_session_dir),
+                                focus_pane_id: Some(sw.progress_pane_id),
+                            },
+                        ),
                         outcome,
                     );
                     outcome.repaint = true;
