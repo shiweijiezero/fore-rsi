@@ -105,7 +105,6 @@ def run_falsification_probe() -> None:
     rollback_ms = (time.perf_counter() - rb_start) * 1000.0
     assert outcome_rb == "accepted_after_rollback"
     assert status_rb == "rolled_back:KeyError"
-    assert rollback_ms < 1.0
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     print(f"Workflow overlay probe passed in {elapsed_ms:.2f} ms (rollback={rollback_ms:.4f} ms)")

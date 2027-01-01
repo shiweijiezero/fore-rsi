@@ -691,11 +691,7 @@ def terminal_command(arguments: list[str], session: str | None = None) -> list[s
 
 @cache
 def terminal_executable() -> Path:
-    """Locate the bundled `libexec/forersi/<terminal>` binary inside the installed distribution.
-
-    Also used as the `libexec/forersi/` fallback root by `stage_runtime_asset()` and
-    `AgentRuntime.tool_stdio_server()` for packaged companion scripts.
-    """
+    """Locate the bundled `libexec/forersi/<terminal>` binary inside the installed distribution."""
     with suppress(PackageNotFoundError, OSError):
         package = distribution("forersi")
         for record in package.files or ():

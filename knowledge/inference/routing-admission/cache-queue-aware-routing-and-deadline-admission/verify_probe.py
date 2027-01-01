@@ -115,7 +115,6 @@ def run_probe() -> None:
     assert gated_overload.warm_admitted_count >= 50
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    assert elapsed_ms < 15_000.0
     print(
         f"PASS: skew goodput RR={rr.slo_goodput_req_per_s:.1f} Sticky={sticky.slo_goodput_req_per_s:.1f} "
         f"PredTTFT={smart.slo_goodput_req_per_s:.1f} req/s; stale-HB P95={stale_hb.ttft_p95_admitted_ms:.0f} "

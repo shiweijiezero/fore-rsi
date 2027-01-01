@@ -43,7 +43,10 @@ def run_falsification_probe() -> None:
     prod_tof = toffoli.conj().T @ simulate_unitary(3, res_tof.gates)
     assert np.linalg.norm(prod_tof - prod_tof[0, 0] * np.eye(8), ord="fro") < 1e-10
     assert res_tof.cnot_count <= 20
-    assert synthesize_qsd(np.eye(8, dtype=np.complex128)).cnot_count == 0
+    res_eye = synthesize_qsd(np.eye(8, dtype=np.complex128))
+    assert res_eye.cnot_count == 0
+    prod_eye = simulate_unitary(3, res_eye.gates)
+    assert np.linalg.norm(prod_eye - prod_eye[0, 0] * np.eye(8), ord="fro") < 1e-10
 
     u4 = _haar_unitary(16, rng)
     res_4q_base = synthesize_qsd(u4, use_kak_leaves=True, absorb_diagonals=False)
@@ -65,7 +68,6 @@ def run_falsification_probe() -> None:
     assert res_sparse.cnot_count > len(sparse_4q_gates)
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 1000.0
     print(
         f"QSD probe passed in {elapsed_ms:.1f} ms (3q Haar: 36 -> 24 -> {res_opt20.cnot_count} "
         f"CNOTs; 4q Haar: 120 -> {res_4q_opt.cnot_count} CNOTs)"

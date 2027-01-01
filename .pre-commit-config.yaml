@@ -88,5 +88,5 @@ repos:
           missing and subprocess.check_call(["rustup", "target", "add", *missing], cwd="terminal");
           [(_ for _ in ()).throw(SystemExit(code)) for t in cross if (code := subprocess.call(["cargo", "clippy", "--bin", "forersi-terminal", "--tests", "--locked", "--config", ".cargo/config.toml", "--target", t, "--", "-D", "warnings"], cwd="terminal"))]'
         language: system
-        files: ^(terminal/|docs/assets/|setup\.py$|pyproject\.toml$|MANIFEST\.in$|uv\.lock$|\.pre-commit-config\.yaml$|\.github/workflows/(ci|release)\.yaml$)
+        files: ^(terminal/|setup\.py$|pyproject\.toml$|MANIFEST\.in$|uv\.lock$|\.pre-commit-config\.yaml$|\.github/workflows/(ci|release)\.yaml$)
         pass_filenames: false
