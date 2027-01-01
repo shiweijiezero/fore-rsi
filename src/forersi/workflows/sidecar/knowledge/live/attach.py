@@ -427,6 +427,7 @@ class AttachedKnowledgeLiveSidecar:
                 and not sub_wf.checkpoint.opening_pioneer_done
                 and baseline_settled
             )
+            effective_disproof_due = periodic_enabled and wake_eval.disproof_due
             periodic_due = wake_eval.periodic_due
             resumed_draft_due = sub_wf.has_unfinished_draft()
             closeout_due = not allow_proactive_scouting and explicit_flush and has_new_settled
@@ -435,7 +436,7 @@ class AttachedKnowledgeLiveSidecar:
                 has_message
                 or explicit_flush
                 or resumed_draft_due
-                or wake_eval.disproof_due
+                or effective_disproof_due
                 or opening_due
                 or periodic_due
                 or closeout_due
@@ -451,7 +452,7 @@ class AttachedKnowledgeLiveSidecar:
                 and not closeout_due
                 and not has_message
                 and not resumed_draft_due
-                and not wake_eval.disproof_due
+                and not effective_disproof_due
             ):
                 self._periodic_wait_interval_seconds = None
                 return False
@@ -460,7 +461,7 @@ class AttachedKnowledgeLiveSidecar:
             wake_reason = resolve_live_wake_reason(
                 has_message=has_message,
                 resumed_draft_due=resumed_draft_due,
-                disproof_due=wake_eval.disproof_due,
+                disproof_due=effective_disproof_due,
                 opening_due=opening_due,
                 closeout_due=closeout_due,
                 explicit_flush=explicit_flush,

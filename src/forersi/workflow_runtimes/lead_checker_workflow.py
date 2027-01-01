@@ -2113,12 +2113,6 @@ class LeadCheckerPoolWorkflow[
         self.publish_agent_states()
         return True
 
-    async def activate_from_coordinator(self) -> None:
-        """Transition out of `standby` (when needed), restore quotas, and wake `wait_until_active`."""
-        if self.task.current_task is not None:
-            await self.apply_saved_task_quotas(self.task.current_task)
-        await super().activate_from_coordinator()
-
     async def wait_for_terminal_stop(self) -> None:
         """Block until either `Task.wait_for_stop()` latches or an operator stop is requested."""
         await self.wait_for_first_signal(
@@ -2517,7 +2511,7 @@ class LeadCheckerPoolWorkflow[
             required_role_names=(self.lead_role_cls.role_name, self.checker_role_cls.role_name),
         )
         if invalidated or demoted or updated_quotas:
-            await asyncio.to_thread(self.save_checkpoint)
+            await self.save_checkpoint_async()
             if demoted and on_demoted is not None:
                 await on_demoted()
             if demoted or updated_quotas:
@@ -2829,6 +2823,12 @@ class LeadCheckerPoolWorkflow[
         snapshot = self.snapshot_checkpoint_for_save()
         if snapshot is not None:
             self.flush_checkpoint_snapshot(snapshot)
+
+    async def save_checkpoint_async(self) -> None:
+        """Capture `self.checkpoint` on the event loop and flush to disk off-loop."""
+        snapshot = self.snapshot_checkpoint_for_save()
+        if snapshot is not None:
+            await asyncio.to_thread(self.flush_checkpoint_snapshot, snapshot)
 
 
 def pool_checkpoint_path(session_directory: Path) -> Path:

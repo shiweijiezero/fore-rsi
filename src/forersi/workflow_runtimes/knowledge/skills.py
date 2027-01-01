@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import sys
 import sysconfig
@@ -47,7 +48,9 @@ from forersi.config import WorkflowConfig, user_config_dir
 from forersi.sessions.location import resolve_enclosing_git_root
 from forersi.utils.paths import (
     AGENT_ACCESSIBLE_DIR_MODE,
+    exclusive_file_lock,
     remove_directory_tree,
+    replace_path,
     write_private_text,
 )
 
@@ -533,20 +536,36 @@ def ensure_claude_skill_plugin_dir(
     shard_root = (shard_parent / f"plugin-{digest}").resolve()
     shard_skills = shard_root / "skills"
     used_slugs = _assign_unique_skill_slugs(resolved_dirs)
-    if (shard_root / CLAUDE_PLUGIN_DIR_NAME / CLAUDE_PLUGIN_JSON_FILENAME).is_file() and all(
-        (shard_skills / slug / SKILL_FILENAME).is_file() for slug in used_slugs
-    ):
+
+    def _is_shard_ready() -> bool:
+        return (
+            shard_root / CLAUDE_PLUGIN_DIR_NAME / CLAUDE_PLUGIN_JSON_FILENAME
+        ).is_file() and all((shard_skills / slug / SKILL_FILENAME).is_file() for slug in used_slugs)
+
+    if _is_shard_ready():
         return shard_root
 
-    if shard_root.exists():
-        remove_directory_tree(shard_root, ignore_errors=True)
-    shard_skills.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
-    for source_dir, slug in zip(resolved_dirs, used_slugs, strict=True):
-        _link_or_copy_skill_directory(source_dir, shard_skills / slug)
-    _write_claude_plugin_manifest(
-        shard_root,
-        plugin_name=f"forersi-skills-{digest}",
-    )
+    shard_parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+    lock_path = shard_parent / f".plugin-{digest}.lock"
+    with exclusive_file_lock(lock_path, timeout_seconds=30.0):
+        if _is_shard_ready():
+            return shard_root
+        staging_root = shard_parent / f".plugin-{digest}-{os.getpid()}-{secrets.token_hex(4)}"
+        staging_skills = staging_root / "skills"
+        try:
+            staging_skills.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
+            for source_dir, slug in zip(resolved_dirs, used_slugs, strict=True):
+                _link_or_copy_skill_directory(source_dir, staging_skills / slug)
+            _write_claude_plugin_manifest(
+                staging_root,
+                plugin_name=f"forersi-skills-{digest}",
+            )
+            if shard_root.exists():
+                remove_directory_tree(shard_root, ignore_errors=True)
+            replace_path(staging_root, shard_root)
+        finally:
+            if staging_root.exists():
+                remove_directory_tree(staging_root, ignore_errors=True)
     return shard_root
 
 

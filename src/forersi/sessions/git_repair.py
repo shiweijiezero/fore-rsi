@@ -190,12 +190,18 @@ def repair_relocated_git_workspaces(
 
     primary_common = _select_primary_standalone_common_dir(session_root, workspaces_root)
     if primary_common is not None:
-        hydrate_relocated_git_lineage_refs(session_root, (primary_common,))
+        try:
+            hydrate_relocated_git_lineage_refs(session_root, (primary_common,))
+        except OSError:
+            repair_ok = False
     if isolate_external_worktrees:
-        rotate_isolated_session_lineage_namespace(
-            session_root,
-            local_common_dirs=((primary_common,) if primary_common is not None else ()),
-        )
+        try:
+            rotate_isolated_session_lineage_namespace(
+                session_root,
+                local_common_dirs=((primary_common,) if primary_common is not None else ()),
+            )
+        except OSError:
+            repair_ok = False
 
     if materialized_dirs:
         if not _remap_relocated_workspace_patch_heads(
@@ -548,6 +554,15 @@ def _patch_applies_on_git_ancestor(
         return True
     if not diff_body:
         return False
-    from forersi.workflow_runtimes.workspaces.patches import run_archived_patch
+    from forersi.workflow_runtimes.workspaces.provisioning import run_git
 
-    return run_archived_patch(ancestor_checkout, diff_body, check_only=True).returncode == 0
+    return (
+        run_git(
+            ancestor_checkout,
+            ["apply", "--check", "--whitespace=nowarn"],
+            input_bytes=diff_body,
+            timeout=15.0,
+            binary=True,
+        ).returncode
+        == 0
+    )

@@ -187,18 +187,18 @@ class NodeInvalidation(BaseModel):
 
 
 class WatchdogRoleQuota(BaseModel):
-    """Halt a low-ROI sidecar (`quota=0`) or repair broken capacity without micromanaging formations."""
+    """Adjust seat concurrency (scale up or down, or `quota=0` to halt a sidecar) across any role."""
 
     model_config = ConfigDict(extra="forbid")
 
     role: SingleLineText = Field(
         description=(
-            "Target role name (typically `Knowledge` or `Checker` to halt a low-ROI sidecar or "
-            "repair broken capacity; never shrink `Explorer` concurrency to micromanage frontline formations)."
+            "Target role name (`Explorer`, `Experimenter`, `Checker`, `Knowledge`, etc.). "
+            "Watchdog has full authority to scale any role up or down based on firsthand evidence."
         )
     )
     quota: NonNegativeInt | Literal["unlimited"] = Field(
-        description="Non-negative integer seat count (`0` stops a low-ROI sidecar) or `'unlimited'`."
+        description="Non-negative integer seat count (`0` stops a role/sidecar) or `'unlimited'`."
     )
     layer: _WatchdogTargetLayer | None = Field(
         default=None,
@@ -242,17 +242,18 @@ class WatchdogDecision(BaseModel):
     role_quotas: list[WatchdogRoleQuota] = Field(
         default_factory=list,
         description=(
-            "Set `quota=0` to halt a low-ROI sidecar or repair broken capacity; never shrink "
-            "Explorer concurrency to micromanage frontline formations."
+            "Adjust seat quotas up or down for any role (`Explorer`, `Experimenter`, `Checker`, "
+            "`Knowledge`, etc.), including `quota=0` to halt a low-ROI sidecar."
         ),
     )
     max_concurrent_direction_selections: int | None = Field(
         default=None,
-        ge=1,
+        ge=0,
         description=(
             "Optional dynamic concurrency cap for Explorer `SELECT_DIRECTION` turns (defaults to "
-            "`2`; lower to `1` if simultaneous direction claims collide on a tight bottleneck, or "
-            "raise to `3`-`6` when domains/sub-problems are cleanly orthogonal)."
+            "`2`; lower to `1` if simultaneous direction claims collide on a tight bottleneck, "
+            "raise to `3`-`6` when domains/sub-problems are cleanly orthogonal, or pass `0` to "
+            "reset a temporary Watchdog override back to the task default)."
         ),
     )
     upstream_graduation_note: str | None = Field(
@@ -746,10 +747,23 @@ def _resolve_steerable_target_members(
                                 saved_name,
                                 role=default_sub_role,
                             )
-            elif sub_attr == "checker_sidecar" and sidecar is not None:
-                register("outer", "checkers/checker-1", "checker-1", role="Checker")
-            elif sub_attr == "knowledge_live_sidecar" and sidecar is not None:
-                register("outer", "knowledge/knowledge-1", "knowledge-1", role="Knowledge")
+            elif sidecar is not None:
+                # Only advertise an unstarted sidecar seat when that role actually has non-zero
+                # quota on the parent revision (avoiding phantom delivery to disabled sidecars).
+                parent_rev = parent.task.current_task
+                role_allocs = (
+                    parent_rev.task_submission.agent_team.roles.get(default_sub_role, ())
+                    if parent_rev is not None
+                    else ()
+                )
+                role_enabled = bool(role_allocs) and any(
+                    getattr(alloc, "quota", None) != 0 for alloc in role_allocs
+                )
+                if role_enabled:
+                    if sub_attr == "checker_sidecar":
+                        register("outer", "checkers/checker-1", "checker-1", role="Checker")
+                    elif sub_attr == "knowledge_live_sidecar":
+                        register("outer", "knowledge/knowledge-1", "knowledge-1", role="Knowledge")
         for driver_attr, wg_name, role_label in (
             ("explorers", "explorers", "Explorer"),
             ("experiments", "experimenters", "Experimenter"),

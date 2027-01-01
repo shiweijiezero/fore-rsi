@@ -33,7 +33,6 @@ from forersi.workflow_runtimes.workspaces.change_ledger import (
     compute_workspace_change_ledger,
     run_git_query,
 )
-from forersi.workflow_runtimes.workspaces.patches import archive_retired_workspace
 from forersi.workflow_runtimes.workspaces.provisioning import (
     acquire_git_worktree_lock,
     compute_workspace_fingerprint,
@@ -42,6 +41,7 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
     remove_provisioned_workspace,
     resolve_git_common_dir,
 )
+from forersi.workflow_runtimes.workspaces.reclamation import archive_pool_item_workspace
 
 if TYPE_CHECKING:
     from .tools import MaintainerAgent
@@ -340,7 +340,7 @@ async def archive_and_retire_candidate(
     experiment_summary: str | None = None,
     maintainer: MaintainerAgent | None = None,
 ) -> None:
-    """Archive `workspace.patch`, remove worktree checkout, and mark candidate `retired`."""
+    """Archive native Git ref, remove worktree checkout, and mark candidate `retired`."""
     cid = candidate_id.strip()
     if cid and (
         workflow.checkpoint.blind_check_candidate_id == cid
@@ -371,12 +371,7 @@ async def archive_and_retire_candidate(
         if cand.code_workspace_path and Path(cand.code_workspace_path).is_dir():
             wt = Path(cand.code_workspace_path)
             retired_fp = await asyncio.to_thread(compute_workspace_fingerprint, wt)
-            patch = workflow.exploration_pool.item_directory(cid) / "workspace.patch"
-            parent = (
-                await asyncio.to_thread(resolve_parent_worktree_path, workflow, wt, cand)
-                or base_repo
-            )
-            await asyncio.to_thread(archive_retired_workspace, wt, patch, base_checkout=parent)
+            await asyncio.to_thread(archive_pool_item_workspace, workflow.exploration_pool, cand)
             await asyncio.to_thread(remove_provisioned_workspace, wt, base_repo)
         workflow.exploration_pool.update(
             cid,

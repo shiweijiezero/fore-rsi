@@ -70,6 +70,7 @@ class Workgroup:
         self.retired_records: dict[str, tuple[Path, ...]] = {}
         self.saved_inboxes: dict[str, list[InboxMessage]] = {}
         self._lifecycle_lock = asyncio.Lock()
+        self._closing_agents: set[int] = set()
 
     def member[AgentT: BaseAgent](self, role: type[AgentT]) -> AgentT:
         """Return the active member of `role` in a workgroup with one instance per role."""
@@ -340,7 +341,7 @@ class Workgroup:
         )
         if direct:
             kept = [m for m in direct if self._should_keep_saved_notice(agent_name, m)]
-            if kept or consume:
+            if kept:
                 return kept
         if not role_prefix or not self.saved_inboxes:
             return []
@@ -446,6 +447,8 @@ class Workgroup:
             raw_recipient = entry.get("recipient")
             if isinstance(raw_recipient, str) and raw_recipient.strip():
                 item["recipient"] = raw_recipient.strip()
+            if entry.get("urgent"):
+                item["urgent"] = True
             cleaned.append(item)
         if not cleaned:
             return
@@ -544,8 +547,10 @@ class Workgroup:
         record_retired: bool = True,
     ) -> None:
         """Internal unlocked member teardown guarded by identity checks on `self.agents`."""
-        if self.agents.get(agent.agent_name) is not agent:
+        agent_id = id(agent)
+        if self.agents.get(agent.agent_name) is not agent or agent_id in self._closing_agents:
             return
+        self._closing_agents.add(agent_id)
         if forget_saved_name:
             if self.saved_agent_names.get(agent.role_name) == agent.agent_name:
                 self.saved_agent_names.pop(agent.role_name, None)
@@ -555,25 +560,28 @@ class Workgroup:
         try:
             await agent.close(retire=record_retired)
         finally:
-            still_owner = self.agents.get(agent.agent_name) is agent
-            if unread := agent.take_inbox():
-                self.stash_saved_inbox(agent.agent_name, unread, prepend=True)
-            if record_retired:
-                key = agent.get_full_name()
-                current_files = agent.agent_runtime.conversation_files() or prior_files
-                self.retired_records[key] = tuple(
-                    dict.fromkeys((*self.retired_records.get(key, ()), *current_files))
-                )
-                if still_owner:
-                    await asyncio.to_thread(
-                        release_member_session_oauth_lease,
-                        agent.agent_runtime.harness_name,
-                        agent.base_workflow.session_directory,
-                        self.workgroup_name,
-                        agent.agent_name,
+            try:
+                still_owner = self.agents.get(agent.agent_name) is agent
+                if unread := agent.take_inbox():
+                    self.stash_saved_inbox(agent.agent_name, unread, prepend=True)
+                if record_retired:
+                    key = agent.get_full_name()
+                    current_files = agent.agent_runtime.conversation_files() or prior_files
+                    self.retired_records[key] = tuple(
+                        dict.fromkeys((*self.retired_records.get(key, ()), *current_files))
                     )
-            if self.agents.get(agent.agent_name) is agent:
-                self.agents.pop(agent.agent_name, None)
+                    if still_owner:
+                        await asyncio.to_thread(
+                            release_member_session_oauth_lease,
+                            agent.agent_runtime.harness_name,
+                            agent.base_workflow.session_directory,
+                            self.workgroup_name,
+                            agent.agent_name,
+                        )
+                if self.agents.get(agent.agent_name) is agent:
+                    self.agents.pop(agent.agent_name, None)
+            finally:
+                self._closing_agents.discard(agent_id)
 
     async def discard_failed_members(
         self,

@@ -14,7 +14,6 @@ import hashlib
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 from collections import Counter
 from collections.abc import Collection, Generator, Mapping, Sequence
@@ -43,6 +42,7 @@ __all__ = [
     "clean_git_subprocess_env",
     "commit_dirty_git_checkout",
     "compute_workspace_fingerprint",
+    "ensure_git_repo_initialized",
     "ensure_workspace_git_metadata",
     "frontier_leader_exploration_ids",
     "has_nested_git_marker",
@@ -56,6 +56,7 @@ __all__ = [
     "is_screen_verified_lookahead",
     "list_non_ignored_workspace_files",
     "move_git_worktree",
+    "preserve_gitignored_symlinks",
     "provision_workspace_checkout",
     "provision_workspace_checkout_readonly",
     "prune_git_common_dir",
@@ -731,13 +732,152 @@ def frontier_leader_exploration_ids(
     return leaders
 
 
+def ensure_git_repo_initialized(
+    workspace: Path,
+    *,
+    commit_message: str = "Initial ForeRSI #0 baseline",
+) -> bool:
+    """Initialize a non-Git or empty `#0` workspace into a clean Git repo while preserving external symlinks.
+
+    External symlinks (e.g., large `.gitignore`d datasets or read-only shared dirs) are recorded in
+    `.git/info/exclude` so Git never dereferences or commits host-specific symlink paths while child
+    worktrees recreate them as lightweight symlinks via `preserve_gitignored_symlinks`.
+    """
+    if workspace.is_symlink():
+        return False
+    workspace.mkdir(mode=0o755, parents=True, exist_ok=True)
+    resolved = workspace.resolve()
+    if (resolved / ".git").exists() and resolve_git_head(resolved) is not None:
+        return True
+
+    try:
+        if not (resolved / ".git").exists():
+            run_git(resolved, ["init", "--quiet"], timeout=30, check=True)
+        run_git(resolved, ["config", "core.autocrlf", "false"], timeout=15, check=True)
+
+        external_symlinks = _collect_external_symlink_relpaths(resolved)
+        if external_symlinks:
+            exclude_file = resolved / ".git" / "info" / "exclude"
+            exclude_file.parent.mkdir(parents=True, exist_ok=True)
+            existing_lines = (
+                exclude_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                if exclude_file.is_file()
+                else []
+            )
+            existing_set = set(existing_lines)
+            additions = [f"/{rel}" for rel in external_symlinks if f"/{rel}" not in existing_set]
+            if additions:
+                merged = "\n".join([*existing_lines, *additions]).rstrip() + "\n"
+                write_private_text(exclude_file, merged, newline="\n")
+
+        run_git(resolved, ["add", "-A"], timeout=30, check=True)
+        run_git(
+            resolved,
+            [
+                "commit",
+                "--allow-empty",
+                "-q",
+                "--no-gpg-sign",
+                "--no-verify",
+                "-m",
+                commit_message,
+            ],
+            git_flags=("-c", "user.name=ForeRSI", "-c", "user.email=forersi@local"),
+            timeout=30,
+            check=True,
+        )
+        return resolve_git_head(resolved) is not None
+    except (OSError, subprocess.SubprocessError) as error:
+        logger.warning("Could not initialize Git repo at {}: {}", resolved, error)
+        return False
+
+
+def _collect_external_symlink_relpaths(root: Path) -> list[str]:
+    """Return sorted relative POSIX paths of symlinks under `root` pointing outside `root`."""
+    external: list[str] = []
+    skip_dirs = IGNORED_OVERLAY_PARTS | FINGERPRINT_SKIPPED_DIRS
+    with suppress(OSError):
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            current = Path(dirpath)
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                if dname in skip_dirs:
+                    continue
+                dpath = current / dname
+                if dpath.is_symlink():
+                    with suppress(OSError, ValueError):
+                        target = (dpath.parent / os.readlink(dpath)).resolve(strict=False)
+                        if not target.is_relative_to(root):
+                            external.append(dpath.relative_to(root).as_posix())
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+            for fname in sorted(filenames):
+                fpath = current / fname
+                if fpath.is_symlink():
+                    with suppress(OSError, ValueError):
+                        target = (fpath.parent / os.readlink(fpath)).resolve(strict=False)
+                        if not target.is_relative_to(root):
+                            external.append(fpath.relative_to(root).as_posix())
+    return sorted(dict.fromkeys(external))
+
+
+def preserve_gitignored_symlinks(src: Path, dest: Path) -> None:
+    """Recreate `.gitignore`d / external read-only dataset symlinks from `src` into `dest`."""
+    if not src.is_dir() or not dest.is_dir():
+        return
+    resolved_src = src.resolve()
+    resolved_dest = dest.resolve()
+    skip_dirs = IGNORED_OVERLAY_PARTS | FINGERPRINT_SKIPPED_DIRS
+    with suppress(OSError):
+        for dirpath, dirnames, filenames in os.walk(resolved_src, followlinks=False):
+            current = Path(dirpath)
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                if dname in skip_dirs:
+                    continue
+                dpath = current / dname
+                if dpath.is_symlink():
+                    _recreate_ignored_symlink(resolved_src, resolved_dest, dpath)
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+            for fname in sorted(filenames):
+                fpath = current / fname
+                if fpath.is_symlink():
+                    _recreate_ignored_symlink(resolved_src, resolved_dest, fpath)
+
+
+def _recreate_ignored_symlink(src: Path, dest: Path, link_path: Path) -> None:
+    """Mirror a single symlink from `src` into `dest` when absent, preserving external targets."""
+    with suppress(OSError, ValueError):
+        rel = link_path.relative_to(src)
+        dest_entry = safe_checkout_entry(dest, rel.as_posix())
+        if dest_entry is None or dest_entry.exists() or dest_entry.is_symlink():
+            return
+        raw_target = os.readlink(link_path)
+        resolved_target = (link_path.parent / raw_target).resolve(strict=False)
+        dest_entry.parent.mkdir(parents=True, exist_ok=True)
+        if resolved_target.is_relative_to(src):
+            link_target = (
+                str(dest / resolved_target.relative_to(src))
+                if Path(raw_target).is_absolute()
+                else raw_target
+            )
+            os.symlink(link_target, dest_entry)
+        else:
+            os.symlink(str(resolved_target), dest_entry)
+
+
 def is_imported_code_snapshot(pool: ExplorationPool, item: ExplorationItem) -> bool:
     """Return True when `item` is an imported `--reference` code snapshot rather than a code-free audit row."""
     if item.reused_from is None or item.exploration_id is None:
         return False
     if item.code_workspace_path:
         return True
-    return (pool.item_directory(item.exploration_id) / "workspace.patch").is_file()
+    from forersi.workflow_runtimes.exploration_pool.git_lineage import resolve_node_snapshot_ref
+
+    return resolve_node_snapshot_ref(pool, item.exploration_id) is not None
 
 
 def settled_trunk_exploration_ids(
@@ -1025,7 +1165,12 @@ def materialize_workspace_checkout(
     overwrite_non_empty: bool,
     standalone_git: bool,
 ) -> bool:
-    """Shared Git/CoW/copytree provisioning implementation for linked and standalone checkouts."""
+    """Provision a native Git worktree or standalone Git checkout at `dest_workspace`.
+
+    When `source_workspace` is a plain non-Git directory, copies its tree (preserving lightweight
+    symlinks for external datasets/read-only directories) into `dest_workspace` and initializes a
+    clean native Git repository at `dest_workspace` without mutating `source_workspace`.
+    """
     if (
         not source_workspace.is_dir()
         or source_workspace.is_symlink()
@@ -1052,17 +1197,14 @@ def materialize_workspace_checkout(
     if dest.exists():
         remove_directory_tree(dest, ignore_errors=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if not (src / ".git").exists() and clone_cow_directory(src, dest):
-        return True
-    if dest.exists():
-        remove_directory_tree(dest, ignore_errors=True)
     shutil.copytree(
         src,
         dest,
-        symlinks=False,
+        symlinks=True,
         ignore_dangling_symlinks=True,
         ignore=shutil.ignore_patterns(*IGNORED_OVERLAY_PARTS),
     )
+    ensure_git_repo_initialized(dest)
     return True
 
 
@@ -1086,7 +1228,7 @@ def read_git_worktree_admin_dir(checkout: Path, common_dir: Path) -> Path | None
 
 
 def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
-    """Create a locked detached `git worktree` at `dest` and replay dirty/untracked files from `src`."""
+    """Create a locked detached `git worktree` at `dest`, replay dirty files, and preserve ignored symlinks."""
     try:
         rev_proc = run_git(
             src,
@@ -1103,8 +1245,6 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
         return False
 
     try:
-        if clone_cow_git_worktree(src, dest, common_dir, head_rev):
-            return True
         with acquire_git_worktree_lock(common_dir):
             if dest.exists():
                 remove_directory_tree(dest, ignore_errors=True)
@@ -1117,6 +1257,7 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
                 check=True,
             )
         copy_git_dirty_overlay(src, dest)
+        preserve_gitignored_symlinks(src, dest)
         return True
     except (OSError, subprocess.SubprocessError):
         remove_provisioned_workspace(dest, src)
@@ -1131,6 +1272,7 @@ def clone_standalone_git_with_overlay(src: Path, dest: Path) -> bool:
         return False
     try:
         copy_git_dirty_overlay(src, dest)
+        preserve_gitignored_symlinks(src, dest)
         return True
     except (OSError, subprocess.SubprocessError):
         remove_directory_tree(dest, ignore_errors=True)
@@ -1174,14 +1316,16 @@ def copy_git_dirty_overlay(src: Path, dest: Path) -> None:
             with suppress(OSError, ValueError):
                 raw_target = os.readlink(src_entry)
                 resolved_src = (src_entry.parent / raw_target).resolve(strict=False)
+                dest_entry.parent.mkdir(parents=True, exist_ok=True)
                 if resolved_src.is_relative_to(src):
                     link_target = (
                         str(dest / resolved_src.relative_to(src))
                         if Path(raw_target).is_absolute()
                         else raw_target
                     )
-                    dest_entry.parent.mkdir(parents=True, exist_ok=True)
                     os.symlink(link_target, dest_entry)
+                else:
+                    os.symlink(str(resolved_src), dest_entry)
         elif src_entry.is_file():
             if dest_entry.is_symlink():
                 dest_entry.unlink(missing_ok=True)
@@ -1189,142 +1333,6 @@ def copy_git_dirty_overlay(src: Path, dest: Path) -> None:
             shutil.copy2(src_entry, dest_entry)
         elif not src_entry.exists() and (dest_entry.is_symlink() or dest_entry.is_file()):
             dest_entry.unlink(missing_ok=True)
-
-
-_COW_UNSUPPORTED_DEV_PAIRS: set[tuple[int, int]] = set()
-
-
-def _cow_dev_pair(src: Path, dest_parent: Path) -> tuple[int, int] | None:
-    try:
-        probe = dest_parent
-        while not probe.exists() and probe != probe.parent:
-            probe = probe.parent
-        return (src.stat().st_dev, probe.stat().st_dev)
-    except OSError:
-        return None
-
-
-def _is_cow_unsupported_cp_error(error: subprocess.CalledProcessError) -> bool:
-    """Return True when `cp -cR` / `cp --reflink=always` failed due to unsupported CoW semantics."""
-    raw_stderr = error.stderr
-    stderr_text = (
-        raw_stderr.decode("utf-8", errors="replace")
-        if isinstance(raw_stderr, bytes)
-        else str(raw_stderr or "")
-    ).lower()
-    return any(
-        needle in stderr_text
-        for needle in (
-            "operation not supported",
-            "not supported",
-            "cross-device link",
-            "function not implemented",
-            "failed to clone",
-            "illegal option",
-            "unrecognized option",
-            "invalid option",
-        )
-    )
-
-
-def clone_cow_git_worktree(
-    src: Path,
-    dest: Path,
-    common_dir: Path,
-    head_rev: str,
-) -> bool:
-    """Provision a detached `git worktree` at `dest` via APFS `clonefile` / Linux `reflink` CoW."""
-    if not (sys.platform == "darwin" or sys.platform.startswith("linux")):
-        return False
-    dev_pair = _cow_dev_pair(src, dest.parent)
-    if dev_pair is not None and dev_pair in _COW_UNSUPPORTED_DEV_PAIRS:
-        return False
-    if has_nested_git_marker(src):
-        return False
-    entries = [str(entry) for entry in src.iterdir() if entry.name not in IGNORED_OVERLAY_PARTS]
-    try:
-        with acquire_git_worktree_lock(common_dir):
-            if dest.exists():
-                remove_directory_tree(dest, ignore_errors=True)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dev_pair = _cow_dev_pair(src, dest.parent) or dev_pair
-            if dev_pair is not None and dev_pair in _COW_UNSUPPORTED_DEV_PAIRS:
-                return False
-            run_git(common_dir, ["worktree", "prune"], timeout=15)
-            run_git(
-                common_dir,
-                ["worktree", "add", "--no-checkout", "--detach", str(dest), head_rev],
-                timeout=30,
-                check=True,
-            )
-        if entries:
-            cp_cmd = (
-                ["cp", "-cR", *entries, f"{dest}/"]
-                if sys.platform == "darwin"
-                else ["cp", "--reflink=always", "-R", "-p", *entries, f"{dest}/"]
-            )
-            try:
-                subprocess.run(
-                    cp_cmd,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    env={**os.environ, "LC_ALL": "C"},
-                    timeout=60,
-                    check=True,
-                    creationflags=BACKGROUND_PROCESS_FLAGS,
-                )
-            except subprocess.CalledProcessError as cp_error:
-                if dev_pair is not None and _is_cow_unsupported_cp_error(cp_error):
-                    _COW_UNSUPPORTED_DEV_PAIRS.add(dev_pair)
-                raise
-        sanitize_cow_worktree_tree(src, dest)
-        run_git(
-            dest,
-            ["reset", "--mixed", "-q", "HEAD"],
-            env={**clean_git_subprocess_env(), "GIT_CEILING_DIRECTORIES": str(dest.parent)},
-            timeout=30,
-            check=True,
-        )
-        return True
-    except (OSError, subprocess.SubprocessError):
-        remove_provisioned_workspace(dest, src)
-        return False
-
-
-def clone_cow_directory(src: Path, dest: Path) -> bool:
-    """Clone `src` to `dest` via APFS `cp -cR` or Linux `cp --reflink=always` when supported."""
-    if dest.exists() or (src / ".git").exists() or has_nested_git_marker(src):
-        return False
-    dev_pair = _cow_dev_pair(src, dest.parent)
-    if dev_pair is not None and dev_pair in _COW_UNSUPPORTED_DEV_PAIRS:
-        return False
-    cmd: list[str] | None = None
-    if sys.platform == "darwin":
-        cmd = ["cp", "-cR", str(src), str(dest)]
-    elif sys.platform.startswith("linux"):
-        cmd = ["cp", "--reflink=always", "-R", "-p", str(src), str(dest)]
-    if cmd is None:
-        return False
-    try:
-        subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            env={**os.environ, "LC_ALL": "C"},
-            timeout=60,
-            check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-    except subprocess.CalledProcessError as cp_error:
-        if dev_pair is not None and _is_cow_unsupported_cp_error(cp_error):
-            _COW_UNSUPPORTED_DEV_PAIRS.add(dev_pair)
-        remove_directory_tree(dest, ignore_errors=True)
-        return False
-    except (OSError, subprocess.SubprocessError):
-        remove_directory_tree(dest, ignore_errors=True)
-        return False
-    sanitize_cow_worktree_tree(src, dest)
-    return dest.is_dir()
 
 
 def has_nested_git_marker(root: Path) -> bool:
@@ -1336,45 +1344,6 @@ def has_nested_git_marker(root: Path) -> bool:
                 return True
             dirnames[:] = [d for d in dirnames if d not in skip_dirs]
     return False
-
-
-def sanitize_cow_worktree_tree(src: Path, dest: Path) -> None:
-    """Prune ignored cache dirs and drop or rewrite symlinks escaping `src` after a CoW clone."""
-    for dirpath, dirnames, filenames in os.walk(dest, followlinks=False):
-        parent = Path(dirpath)
-        kept_dirs: list[str] = []
-        for dname in dirnames:
-            dpath = parent / dname
-            if dname == ".git" and parent == dest:
-                continue
-            if dname in IGNORED_OVERLAY_PARTS and not dpath.is_symlink():
-                shutil.rmtree(dpath, ignore_errors=True)
-                continue
-            if dpath.is_symlink():
-                sanitize_cloned_symlink(src, dest, dpath)
-                continue
-            kept_dirs.append(dname)
-        dirnames[:] = kept_dirs
-        for fname in filenames:
-            if fname == ".git" and parent == dest:
-                continue
-            fpath = parent / fname
-            if fpath.is_symlink():
-                sanitize_cloned_symlink(src, dest, fpath)
-
-
-def sanitize_cloned_symlink(src: Path, dest: Path, link_path: Path) -> None:
-    """Keep intra-tree symlinks (rewriting absolute `src` targets to `dest`) and drop external links."""
-    with suppress(OSError, ValueError):
-        rel_parent = link_path.parent.relative_to(dest)
-        raw_target = os.readlink(link_path)
-        resolved_src = ((src / rel_parent) / raw_target).resolve(strict=False)
-        if resolved_src.is_relative_to(src):
-            if Path(raw_target).is_absolute():
-                link_path.unlink(missing_ok=True)
-                os.symlink(str(dest / resolved_src.relative_to(src)), link_path)
-            return
-    link_path.unlink(missing_ok=True)
 
 
 def compute_git_workspace_fingerprint(resolved: Path, head_rev: str) -> str | None:

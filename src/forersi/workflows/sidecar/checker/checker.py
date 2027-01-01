@@ -15,7 +15,6 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from statistics import median
 from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
@@ -24,11 +23,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage.saved_transcript import (
-    count_member_tool_breakdown,
+    collect_seat_lineage_transcripts,
     iter_transcript_tool_calls,
-    list_saved_member_transcript_files,
 )
-from forersi.config import AgentConfig
+from forersi.agent_runtimes.usage.transcript_heritage import materialize_transcript_text_view
+from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
@@ -40,33 +39,28 @@ from forersi.workflow_runtimes.coordinator_agent import (
     TaskSubmissionInput,
     operator_intent_file_path,
 )
+from forersi.workflow_runtimes.evaluation.report import resolve_existing_private_eval_directory
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
-    collect_workspace_code_footprint,
 )
+from forersi.workflow_runtimes.exploration_pool.git_lineage import resolve_node_snapshot_ref
+from forersi.workflow_runtimes.handoffs.history import session_transcript_text_views_directory
 from forersi.workflow_runtimes.handoffs.turn_errors import AgentStepSubmissionError
+from forersi.workflow_runtimes.knowledge.shared_docs import REFERENCE_LANDMARKS_FILENAME
 from forersi.workflow_runtimes.lead_checker_workflow import (
     steer_lead_member_tool,
     submit_lead_checker_task,
 )
-from forersi.workflow_runtimes.monitoring.session_snapshot import (
-    READ_TOOL_TOKENS,
-    capture_session_snapshot,
-    format_session_snapshot,
-)
+from forersi.workflow_runtimes.monitoring.session_snapshot import READ_TOOL_TOKENS
 from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.change_summary import (
-    WORKSPACE_PATCH_FILENAME,
-    collect_candidate_diff_coordinates,
-    collect_git_ref_file_deltas,
-    collect_workspace_tree_file_deltas,
+    is_git_workspace_zero_diff,
     resolve_clean_parent_git_commit,
     summarize_artifacts_inventory,
 )
-from forersi.workflow_runtimes.workspaces.patches import read_archived_patch_metadata
 from forersi.workflow_runtimes.workspaces.provisioning import (
     FINGERPRINT_IGNORED_SUFFIXES,
     FINGERPRINT_SKIPPED_DIRS,
@@ -75,19 +69,22 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
     list_non_ignored_workspace_files,
     provision_workspace_checkout_readonly,
     remove_provisioned_workspace,
-    same_directory,
 )
+from forersi.workflow_runtimes.workspaces.reclamation import acquire_live_clone_source
 
 if TYPE_CHECKING:
     from .workflow import SidecarCheckerWorkflow
 
 type CheckerNextStep = Literal["select_direction", "work", "study", "reflect"]
 type CheckerOutcome = Literal["mature", "reference", "retire", "revise"]
+type SpotCheckAction = Literal["continue", "message", "retire_node"]
 type ConclusionValidator = Callable[[ExplorationItem, CheckerOutcome, str], None]
 
 __all__ = [
     "CHECKER_SOFT_WRAPUP_RATIO",
     "REVIEW_HISTORY_DIR_NAME",
+    "SPOT_CHECKS_DIR_NAME",
+    "SPOT_CHECK_TURN_TIMEOUT_SECONDS",
     "TIMEOUT_DIAGNOSTICS_DIR_NAME",
     "UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS",
     "CheckerAgent",
@@ -98,21 +95,28 @@ __all__ = [
     "PublicationCandidateSpec",
     "PublicationCheck",
     "PublicationVerdict",
+    "SpotCheckAction",
+    "SpotCheckVerdict",
     "TaskStopConfirmation",
     "extract_inspected_file_clues",
     "find_persisted_checker_verdict",
     "is_verified_zero_code_diff_candidate",
     "load_prior_checker_verdicts",
+    "load_prior_spot_checks",
     "persist_checker_verdict",
+    "persist_spot_check_verdict",
     "provision_verification_workspace",
 ]
 
 UNATTENDED_CHECKER_TURN_TIMEOUT_SECONDS = 1800.0
+SPOT_CHECK_TURN_TIMEOUT_SECONDS = 600.0
 CHECKER_SOFT_WRAPUP_RATIO = 0.75
 TIMEOUT_DIAGNOSTICS_DIR_NAME = "timeout_diagnostics"
 REVIEW_HISTORY_DIR_NAME = "review_history"
+SPOT_CHECKS_DIR_NAME = "spot_checks"
 _MAX_TIMEOUT_FILE_CLUES = 64
 _VERDICT_APPEND_LOCK = threading.Lock()
+_SPOT_CHECK_APPEND_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +221,36 @@ class PublicationCheck(BaseModel):
     stop_confirmation: TaskStopConfirmation | None = None
 
 
+class SpotCheckVerdict(BaseModel):
+    """Clean 3-choice verdict for non-blocking per-node mid-flight spot-checks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: SpotCheckAction = Field(
+        description=(
+            "One of 3 actions: `'continue'` (work is healthy, do not interrupt), "
+            "`'message'` (deliver direct guidance to the node's Explorer; set `urgent=false` "
+            "for non-preemptive inbox delivery or `urgent=true` for immediate mid-turn steer), "
+            "or `'retire_node'` (retire a fatally broken, invalid, or unrecoverable branch)."
+        ),
+    )
+    urgent: bool = Field(
+        default=False,
+        description="When `action='message'`, `true` sends an urgent mid-turn steer; `false` queues non-preemptively.",
+    )
+    inspected_paths: list[RequiredText] = Field(
+        default_factory=list,
+        description="Firsthand workspace, artifact, or transcript paths inspected before deciding.",
+    )
+    message: str = Field(
+        default="",
+        description="Direct plain-language note to the Explorer when `action='message'` (zero `.private_eval` leaks).",
+    )
+    reason: RequiredText = Field(
+        description="Concise factual observation persisted to `spot_checks/node-<id>.jsonl` (zero `.private_eval` leaks).",
+    )
+
+
 @dataclass(slots=True)
 class _PublicationReviewRequest:
     """Request-scoped immutable candidate specs and verdict sink for one `verify_publication_batch` call."""
@@ -224,6 +258,14 @@ class _PublicationReviewRequest:
     specs: dict[str, PublicationCandidateSpec]
     conclusion_validator: ConclusionValidator | None
     verdict: PublicationCheck | None = None
+
+
+@dataclass(slots=True)
+class _SpotCheckRequest:
+    """Request-scoped target node ID and verdict sink for one `spot_check_node` call."""
+
+    exploration_id: str
+    verdict: SpotCheckVerdict | None = None
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
@@ -306,6 +348,10 @@ class CheckerAgent(BaseAgent):
         step="check_publication",
         tools=frozenset({"submit_publication_check"}),
     )
+    spot_check_tools = ExpectedToolCalls(
+        step="spot_check_node",
+        tools=frozenset({"submit_spot_check"}),
+    )
 
     def __init__(
         self,
@@ -318,12 +364,18 @@ class CheckerAgent(BaseAgent):
         self.workflow = workflow
         self._review_lock = asyncio.Lock()
         self._active_publication_request: _PublicationReviewRequest | None = None
-        tools = [register_agent_tool(self.submit_publication_check)]
+        self._active_spot_check_request: _SpotCheckRequest | None = None
+        tools = [
+            register_agent_tool(self.submit_publication_check),
+            register_agent_tool(self.submit_spot_check),
+        ]
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=tools)
         self.refresh_system_prompt()
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Expose candidate exploration ID(s) under blind review in the active turn."""
+        """Expose candidate exploration ID(s) under blind review or spot-check in the active turn."""
+        if self._active_spot_check_request is not None:
+            return (self._active_spot_check_request.exploration_id,)
         active_req = self._active_publication_request
         return tuple(active_req.specs) if active_req is not None else ()
 
@@ -367,33 +419,15 @@ class CheckerAgent(BaseAgent):
         submitted_tools = sorted(calls.successful_tools) if calls is not None else []
         transcript_paths: list[Path] = []
         seen_paths: set[Path] = set()
-        for raw_path in (
-            *self.agent_runtime.conversation_files(),
-            *list_saved_member_transcript_files(
-                self.workflow.session_directory,
-                self.workgroup.workgroup_name,
-                self.agent_name,
-            ),
-        ):
+        for raw_path in self.agent_runtime.conversation_files():
             resolved = raw_path.expanduser().resolve()
             if resolved not in seen_paths and resolved.is_file():
                 seen_paths.add(resolved)
                 transcript_paths.append(resolved)
 
-        tool_calls_total = self.base_workflow.member_tool_call_counts.get(self.get_full_name(), 0)
-        non_mcp_tool_calls = tool_calls_total
-        try:
-            disk_total, disk_non_mcp = count_member_tool_breakdown(
-                self.workflow.session_directory,
-                self.workgroup.workgroup_name,
-                self.agent_name,
-                active_files=transcript_paths,
-            )
-            if disk_total > 0:
-                tool_calls_total = max(tool_calls_total, disk_total)
-                non_mcp_tool_calls = disk_non_mcp
-        except (OSError, ValueError) as error:
-            logger.warning("Could not count tool breakdown for {}: {}", self.get_full_name(), error)
+        tool_calls_total, non_mcp_tool_calls = _count_active_conversation_tool_calls(
+            transcript_paths
+        )
 
         inspected_clues = extract_inspected_file_clues(transcript_paths)
         target_summary: dict[str, object] = {
@@ -481,7 +515,7 @@ class CheckerAgent(BaseAgent):
         local_operator_intent_path: Path | None = None,
         steering_feedback: str | None = None,
     ) -> str:
-        """Assemble Screen-1 inverted blind-check prompt: primary files first, claims and prior rounds last."""
+        """Assemble Screen-1 inverted blind-check prompt with clean firsthand paths only."""
         target_dir = self.workflow.resolve_target_session_dir()
         pool = self.workflow.effective_target_pool() or ExplorationPool(target_dir, read_only=True)
         rev = (
@@ -503,18 +537,11 @@ class CheckerAgent(BaseAgent):
         )
         stops_txt = format_human_list(stop_conditions, empty="none declared", code=True)
 
-        verification_ws_map = {
-            s.exploration_id: s.verification_workspace
-            for s in specs
-            if s.verification_workspace is not None
-        }
-        snapshot = capture_session_snapshot(target_dir)
-        snapshot_brief = format_session_snapshot(
-            snapshot,
-            include_spend=False,
-            focus_node_ids=[s.exploration_id for s in specs],
-            verification_workspaces=verification_ws_map,
-        )
+        eval_workers_cand = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "eval" / "workers"
+        eval_workers_dir = eval_workers_cand.resolve() if eval_workers_cand.is_dir() else None
+        private_eval_dir = resolve_existing_private_eval_directory(target_dir)
+        landmarks_cand = target_dir / REFERENCE_LANDMARKS_FILENAME
+        reference_landmarks_path = landmarks_cand.resolve() if landmarks_cand.is_file() else None
 
         claims_dir = self.workflow.workflow_runtime_directory / "author_claims"
         claims_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -548,62 +575,43 @@ class CheckerAgent(BaseAgent):
                 exploration_id=spec.exploration_id,
                 extra_feedback=spec.previous_checker_feedback,
             )
-            diff_coords = collect_candidate_diff_coordinates(pool, item, checkout)
-            structural_ledger = _build_candidate_structural_ledger(
+            parent_coordinates = _collect_parent_and_baseline_coordinates(
                 pool,
                 item,
-                item_dir,
-                checkout,
-                diff_coords=diff_coords,
                 is_baseline=spec.is_baseline,
             )
             artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
-            checker_results = item.results_for_viewer("checker")
-            experiment_result_lines: list[str] = []
-            for rec in checker_results:
-                label_tag = f"{rec.label} | early_stopped" if rec.early_stopped else rec.label
-                parts: list[str] = [f"`[{label_tag}]`"]
-                if rec.metrics:
-                    parts.append(
-                        "metrics: " + ", ".join(f"{k}={v:g}" for k, v in rec.metrics.items())
-                    )
-                if rec.checks:
-                    parts.append(
-                        "checks: "
-                        + ", ".join(
-                            f"{k}={'pass' if ok else 'fail'}" for k, ok in rec.checks.items()
-                        )
-                    )
-                if rec.elapsed_seconds is not None:
-                    parts.append(f"elapsed: {rec.elapsed_seconds:.1f}s")
-                if rec.summary:
-                    parts.append(rec.summary)
-                if rec.artifacts:
-                    parts.append("artifacts: " + ", ".join(f"`{p}`" for p in rec.artifacts))
-                if rec.hidden_detail_paths:
-                    parts.append(
-                        "private holdout details (Checker/Watchdog ONLY, never disclose items or "
-                        "answers in `feedback`): "
-                        + ", ".join(f"`{p}`" for p in rec.hidden_detail_paths)
-                    )
-                experiment_result_lines.append("; ".join(parts))
+            experiment_result_paths: list[str] = []
+            for pattern in ("experiment_results.json", "experiment_results.attempt-*.json"):
+                for match_p in sorted(item_dir.glob(pattern)):
+                    if match_p.is_file():
+                        experiment_result_paths.append(f"`{match_p.resolve()}`")
+            hidden_detail_paths: list[str] = []
+            for rec in item.results_for_viewer("checker"):
+                for hp in rec.hidden_detail_paths:
+                    formatted_hp = f"`{hp}`"
+                    if formatted_hp not in hidden_detail_paths:
+                        hidden_detail_paths.append(formatted_hp)
+            if private_eval_dir is not None:
+                priv_results = private_eval_dir / "results.jsonl"
+                if priv_results.is_file():
+                    formatted_pr = f"`{priv_results.resolve()}`"
+                    if formatted_pr not in hidden_detail_paths:
+                        hidden_detail_paths.append(formatted_pr)
+
             candidate_entries.append(
                 {
                     "exploration_id": spec.exploration_id,
                     "name": item.name,
                     "review_kind_label": review_kind_label,
+                    "direction_stage": "committed" if item.direction_committed else "pre-commit",
+                    "is_baseline": bool(spec.is_baseline),
                     "checkout_path": checkout,
                     "is_isolated_checkout": spec.verification_workspace is not None,
                     "is_zero_code_diff": bool(spec.is_zero_code_diff and not spec.is_baseline),
-                    "parent_coordinates": diff_coords["parent_coordinates"],
-                    "changed_files_summary": diff_coords["changed_files_summary"],
-                    "changed_file_coordinates": diff_coords["changed_file_coordinates"],
-                    "baseline_changed_files_summary": diff_coords["baseline_changed_files_summary"],
-                    "baseline_changed_file_coordinates": diff_coords[
-                        "baseline_changed_file_coordinates"
-                    ],
-                    "structural_ledger": structural_ledger,
-                    "experiment_result_lines": experiment_result_lines,
+                    "parent_coordinates": parent_coordinates,
+                    "experiment_result_paths": experiment_result_paths,
+                    "hidden_detail_paths": hidden_detail_paths,
                     "artifacts_dir": artifacts_dir,
                     "artifacts_inventory_text": (
                         ", ".join(artifacts_inventory) if artifacts_inventory else "empty"
@@ -631,19 +639,197 @@ class CheckerAgent(BaseAgent):
                 "steering_feedback": steering_feedback,
                 "stop_conditions_text": stops_txt,
                 "standards_text": standards,
-                "snapshot_brief": snapshot_brief,
                 "exploration_map_path": (
                     target_dir / "explorations" / "exploration_map.md"
                 ).resolve(),
+                "reference_landmarks_path": reference_landmarks_path,
                 "concurrent_reviews": concurrent_reviews,
-                "eval_workers_dir": snapshot.eval_workers_dir,
-                "private_eval_dir": snapshot.private_eval_dir,
+                "eval_workers_dir": eval_workers_dir,
+                "private_eval_dir": private_eval_dir,
                 "candidate_entries": candidate_entries,
                 "all_zero_code_diff": all_zero_code_diff,
                 "tool": "submit_publication_check",
             },
             exploration_id=primary_eid,
         )
+
+    def build_spot_check_prompt(
+        self,
+        exploration_id: str,
+        *,
+        checkout_path: Path,
+        active_work_seconds: float,
+    ) -> str:
+        """Assemble clean firsthand paths + `text=`/`full=` transcript views for a 30m spot-check."""
+        target_dir = self.workflow.resolve_target_session_dir()
+        pool = self.workflow.effective_target_pool() or ExplorationPool(target_dir, read_only=True)
+        item = pool.get(exploration_id, viewer="checker")
+        item_dir = pool.item_directory(exploration_id)
+        artifacts_dir = item_dir / "artifacts"
+        artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
+        text_views_dir = session_transcript_text_views_directory(self.workflow.session_directory)
+
+        transcript_views: list[dict[str, str]] = []
+        seat_pairs: list[tuple[str, str]] = []
+        if item.workgroup_name and item.explorer_name:
+            seat_pairs.append((item.workgroup_name, item.explorer_name))
+        if item.experimenter_name:
+            seat_pairs.append(("experimenters", item.experimenter_name))
+        seen_full: set[Path] = set()
+        for wg_name, ag_name in dict.fromkeys(seat_pairs):
+            lineage = collect_seat_lineage_transcripts(target_dir, wg_name, ag_name)
+            for gen_label, files in lineage[-3:]:
+                for raw_file in files:
+                    resolved_raw = raw_file.expanduser().resolve()
+                    if resolved_raw in seen_full or not resolved_raw.is_file():
+                        continue
+                    seen_full.add(resolved_raw)
+                    text_path, full_path = materialize_transcript_text_view(
+                        resolved_raw,
+                        output_dir=text_views_dir,
+                        stem_hint=f"{wg_name}-{gen_label}-{resolved_raw.stem}",
+                    )
+                    transcript_views.append(
+                        {
+                            "seat": f"{wg_name}/{gen_label}",
+                            "text_path": str(text_path) if text_path is not None else "",
+                            "full_path": str(full_path),
+                        }
+                    )
+
+        spot_dir = self.workflow.workflow_runtime_directory / SPOT_CHECKS_DIR_NAME
+        prior_spot_file = spot_dir / f"node-{_safe_node_token(exploration_id)}.jsonl"
+        return self.workflow.render_role_prompt(
+            "checker/spot_check_node.j2",
+            {
+                "target_session_directory": target_dir,
+                "exploration_id": exploration_id,
+                "node_name": item.name,
+                "node_status": item.status,
+                "active_work_minutes": max(1, round(active_work_seconds / 60.0)),
+                "checkout_path": checkout_path,
+                "artifacts_dir": artifacts_dir,
+                "artifacts_inventory_text": (
+                    ", ".join(artifacts_inventory) if artifacts_inventory else "empty"
+                ),
+                "exploration_map_path": (
+                    target_dir / "explorations" / "exploration_map.md"
+                ).resolve(),
+                "transcript_views": transcript_views,
+                "prior_spot_checks_path": (
+                    str(prior_spot_file.resolve()) if prior_spot_file.is_file() else ""
+                ),
+                "tool": "submit_spot_check",
+            },
+            exploration_id=exploration_id,
+        )
+
+    async def spot_check_node(
+        self,
+        exploration_id: str,
+        *,
+        checkout_path: Path,
+        active_work_seconds: float,
+    ) -> SpotCheckVerdict:
+        """Run a fresh zero-context non-blocking mid-flight spot-check on one active node."""
+        async with self._review_lock:
+            await self._prepare_fresh_blind_conversation()
+            self.refresh_system_prompt(exploration_id=exploration_id)
+            self.sync_accessible_directories()
+            request = _SpotCheckRequest(exploration_id=exploration_id)
+            self._active_spot_check_request = request
+            prior_bound = self.temporary_bound_node_ids
+            self.temporary_bound_node_ids = (exploration_id,)
+            try:
+                prompt = await asyncio.to_thread(
+                    self.build_spot_check_prompt,
+                    exploration_id,
+                    checkout_path=checkout_path,
+                    active_work_seconds=active_work_seconds,
+                )
+
+                def _spot_retry_prompt() -> str:
+                    _, non_mcp_reads = _count_active_conversation_tool_calls(
+                        self.agent_runtime.conversation_files()
+                    )
+                    if non_mcp_reads <= 0:
+                        return (
+                            "Inspect the node's workspace, artifacts, or transcript timeline "
+                            "firsthand before calling `submit_spot_check`."
+                        )
+                    return "Call `submit_spot_check` now with your verified findings."
+
+                ok = await self.request_submission(
+                    prompt,
+                    self.spot_check_tools,
+                    retry_prompt=_spot_retry_prompt,
+                    turn_timeout_seconds=SPOT_CHECK_TURN_TIMEOUT_SECONDS,
+                )
+                if not ok or request.verdict is None:
+                    raise AgentStepSubmissionError(
+                        f"{self.get_full_name()} did not call `submit_spot_check`.",
+                        agent=self,
+                        step=self.spot_check_tools.step,
+                    )
+                return request.verdict
+            finally:
+                self.temporary_bound_node_ids = prior_bound
+                if self._active_spot_check_request is request:
+                    self._active_spot_check_request = None
+
+    async def submit_spot_check(
+        self,
+        action: SpotCheckAction,
+        reason: RequiredText,
+        *,
+        urgent: bool = False,
+        message: str = "",
+        inspected_paths: list[RequiredText] | None = None,
+    ) -> dict[str, object]:
+        """Validate and persist a 3-choice mid-flight spot-check verdict into `spot_checks/`."""
+        self.require_tool_submission("submit_spot_check")
+        active_req = self._active_spot_check_request
+        if active_req is None:
+            raise ToolError("No active spot-check is bound on this Checker.")
+        try:
+            verdict = SpotCheckVerdict(
+                action=action,
+                urgent=bool(urgent),
+                inspected_paths=list(inspected_paths or ()),
+                message=message.strip(),
+                reason=reason.strip(),
+            )
+        except ValidationError as error:
+            raise ToolError(str(error)) from error
+
+        for field_name, text_val in (("message", verdict.message), ("reason", verdict.reason)):
+            lowered_text = text_val.lower()
+            if ".private_eval" in lowered_text or "runtime/private_eval" in lowered_text:
+                raise ToolError(
+                    f"Spot-check `{field_name}` must not reference `.private_eval` or private holdout paths."
+                )
+        if verdict.action == "message" and not verdict.message:
+            raise ToolError("`action='message'` requires a non-empty plain-language `message`.")
+
+        spot_dir = self.workflow.workflow_runtime_directory / SPOT_CHECKS_DIR_NAME
+        resolved_model = (
+            self.agent_runtime.model_selection()[0] or self.agent_runtime.agent_config.model or ""
+        )
+        path = await asyncio.to_thread(
+            persist_spot_check_verdict,
+            spot_dir,
+            active_req.exploration_id,
+            verdict,
+            checker_name=self.get_full_name(),
+            checker_model=resolved_model,
+        )
+        active_req.verdict = verdict
+        return {
+            "accepted": True,
+            "exploration_id": active_req.exploration_id,
+            "action": verdict.action,
+            "persisted_to": str(path),
+        }
 
     async def verify_publication_batch(
         self,
@@ -697,11 +883,8 @@ class CheckerAgent(BaseAgent):
                 )
 
                 def _checker_retry_prompt() -> str:
-                    _, non_mcp_reads = count_member_tool_breakdown(
-                        self.base_workflow.session_directory,
-                        self.workgroup.workgroup_name,
-                        self.agent_name,
-                        active_files=self.agent_runtime.conversation_files(),
+                    _, non_mcp_reads = _count_active_conversation_tool_calls(
+                        self.agent_runtime.conversation_files()
                     )
                     if non_mcp_reads <= 0:
                         return (
@@ -901,17 +1084,6 @@ def is_verified_zero_code_diff_candidate(
     ws_path = Path(raw_ws)
 
     if not ws_path.is_dir():
-        if eid:
-            patch_path = pool.item_directory(eid) / WORKSPACE_PATCH_FILENAME
-            if patch_path.is_file():
-                meta = read_archived_patch_metadata(patch_path)
-                if meta.is_unpopulated_workspace:
-                    return True
-                if meta.is_clean_checkout and anchor_ids:
-                    for aid in anchor_ids:
-                        with suppress(FileNotFoundError, KeyError):
-                            if pool.get(aid).status in ("mature", "reference"):
-                                return True
         return False
 
     if not is_populated_checkout_directory(ws_path):
@@ -927,8 +1099,6 @@ def is_verified_zero_code_diff_candidate(
 
     cand_fp = compute_workspace_fingerprint(ws_path)
     if not anchor_ids:
-        # Independent root: detect clean untouched import commit (0 tracked/untracked deltas)
-        # or exact fingerprint parity with `#0`.
         if (ws_path / ".git").exists():
             try:
                 rev_cnt = subprocess.run(
@@ -941,14 +1111,12 @@ def is_verified_zero_code_diff_candidate(
                     check=False,
                     creationflags=BACKGROUND_PROCESS_FLAGS,
                 )
-                if rev_cnt.returncode == 0 and rev_cnt.stdout.strip() == "1":
-                    git_deltas = collect_git_ref_file_deltas(ws_path, diff_ref="HEAD")
-                    if (
-                        git_deltas is not None
-                        and len(git_deltas[0]) == 0
-                        and len(git_deltas[1]) == 0
-                    ):
-                        return True
+                if (
+                    rev_cnt.returncode == 0
+                    and rev_cnt.stdout.strip() == "1"
+                    and is_git_workspace_zero_diff(ws_path, diff_ref="HEAD") is True
+                ):
+                    return True
             except (OSError, subprocess.SubprocessError):
                 pass
         with suppress(FileNotFoundError, KeyError):
@@ -992,193 +1160,116 @@ def is_verified_zero_code_diff_candidate(
             baseline_fingerprint=parent_fp,
         )
         if clean_parent_commit is not None:
-            git_deltas = collect_git_ref_file_deltas(ws_path, diff_ref=clean_parent_commit)
-            if git_deltas is not None and len(git_deltas[0]) == 0 and len(git_deltas[1]) == 0:
+            if is_git_workspace_zero_diff(ws_path, diff_ref=clean_parent_commit) is True:
                 return True
-        elif parent_ws is not None and not same_directory(parent_ws, ws_path):
-            modified, deleted_files, created = collect_workspace_tree_file_deltas(
-                parent_ws, ws_path
-            )
-            if len(modified) == 0 and len(deleted_files) == 0 and len(created) == 0:
-                return True
+        elif (
+            (snap := resolve_node_snapshot_ref(pool, anchor_id)) is not None
+            and snap.commit_sha
+            and is_git_workspace_zero_diff(ws_path, diff_ref=snap.commit_sha) is True
+        ):
+            return True
 
     return False
 
 
-def _attempt_sort_key(path: Path) -> tuple[int, str]:
-    stem = path.stem
-    tail = stem.rsplit("attempt-", 1)[-1]
-    return (int(tail) if tail.isdigit() else 10**9, path.name)
+def _count_active_conversation_tool_calls(
+    transcript_paths: Sequence[Path],
+) -> tuple[int, int]:
+    """Count `(total_tool_calls, non_mcp_tool_calls)` strictly within the active review's transcript files."""
+    total = 0
+    non_mcp = 0
+    for name, _ in iter_transcript_tool_calls(transcript_paths):
+        total += 1
+        low = name.strip().lower()
+        if not low.startswith("mcp__") and "submit_publication_check" not in low and "submit_spot_check" not in low:
+            non_mcp += 1
+    return total, non_mcp
 
 
-def _build_candidate_structural_ledger(
+def _collect_parent_and_baseline_coordinates(
     pool: ExplorationPool,
     item: ExplorationItem,
-    item_dir: Path,
-    checkout: Path,
     *,
-    diff_coords: dict[str, object],
     is_baseline: bool,
 ) -> list[str]:
-    """Assemble compact factual LOC, baseline-anchor, and retry-variance lines for Step 1."""
-    ledger: list[str] = []
-    base_item: ExplorationItem | None = None
-    if not is_baseline:
-        with suppress(FileNotFoundError, KeyError):
-            base_item = pool.get(BASELINE_ID, viewer="checker")
-
-    # 1. Cumulative #0 -> #N net LOC and largest modified file LOC
-    if checkout.is_dir() and is_populated_checkout_directory(checkout):
-        base_lines: int | None = None
-        if base_item is not None and base_item.code_workspace_path:
-            base_ws = Path(base_item.code_workspace_path)
-            if base_ws.is_dir() and is_populated_checkout_directory(base_ws):
-                base_fp = collect_workspace_code_footprint(
-                    base_ws,
-                    workspace_fingerprint=(
-                        base_item.verified_workspace_fingerprint
-                        or base_item.submitted_workspace_fingerprint
-                    ),
-                )
-                raw_bt = base_fp.get("total_lines")
-                if isinstance(raw_bt, int):
-                    base_lines = raw_bt
-        fp = collect_workspace_code_footprint(checkout, baseline_total_lines=base_lines)
-        tot_l = fp.get("total_lines")
-        delta_l = fp.get("delta_vs_baseline_lines")
-        largest_mod: tuple[int, str] | None = None
-        raw_changed = diff_coords.get("changed_file_coordinates")
-        if isinstance(raw_changed, Sequence):
-            for row in raw_changed:
-                if not isinstance(row, str) or "`" not in row:
-                    continue
-                parts = row.split("`")
-                if len(parts) < 2 or not (rel := parts[1].strip()):
-                    continue
-                target_f = checkout / rel
-                if target_f.is_file():
-                    with suppress(OSError, UnicodeError):
-                        ln_cnt = sum(1 for _ in target_f.open("rb"))
-                        if largest_mod is None or ln_cnt > largest_mod[0]:
-                            largest_mod = (ln_cnt, rel)
-        if largest_mod is None:
-            raw_top = fp.get("top_largest_files")
-            if isinstance(raw_top, list) and raw_top and isinstance(raw_top[0], tuple):
-                largest_mod = (int(raw_top[0][1]), str(raw_top[0][0]))
-        if isinstance(tot_l, int) and tot_l > 0:
-            delta_s = (
-                f" ({'+' if delta_l >= 0 else ''}{delta_l}L vs `#0`)"
-                if isinstance(delta_l, int)
-                else ""
-            )
-            mod_s = (
-                f"; largest modified file: `{largest_mod[1]}` ({largest_mod[0]}L)"
-                if largest_mod is not None
-                else ""
-            )
-            ledger.append(f"Code footprint: {tot_l}L total{delta_s}{mod_s}")
-
-    # 2. Missing #0 baseline anchor note (strictly objective; author expectations live in Step 2)
-    checker_results = item.results_for_viewer("checker")
-    if not is_baseline and base_item is not None:
-        base_labels = {
-            r.label.strip().lower() for r in base_item.results_for_viewer("checker") if r.label
-        } | {m.condition.strip().lower() for m in base_item.measurements if m.condition}
-        cand_labels = list(
-            dict.fromkeys(
-                [r.label.strip() for r in checker_results if r.label and r.label.strip()]
-                + [
-                    m.condition.strip()
-                    for m in item.measurements
-                    if m.condition and m.condition.strip()
-                ]
-            )
-        )
-        missing_base = [lbl for lbl in cand_labels if lbl.lower() not in base_labels]
-        if missing_base:
-            ledger.append(
-                "Missing `#0` anchor: eval label(s) "
-                + ", ".join(f"`{lbl}`" for lbl in missing_base[:6])
-                + " have no `#0` baseline run on disk"
-            )
-
-    # 3. Same-label retry variance stats (archived attempt-*.json + current results)
-    series_vals: dict[tuple[str, str], list[float]] = {}
-    if item_dir.is_dir():
-        for arch in sorted(
-            item_dir.glob("experiment_results.attempt-*.json"), key=_attempt_sort_key
-        ):
-            with suppress(OSError, ValueError):
-                raw_rows = json.loads(arch.read_text(encoding="utf-8", errors="replace"))
-                if not isinstance(raw_rows, list):
-                    continue
-                for raw_rec in raw_rows:
-                    if not isinstance(raw_rec, dict):
-                        continue
-                    lbl = str(raw_rec.get("label") or "").strip()
-                    raw_m = raw_rec.get("metrics")
-                    if not lbl or not isinstance(raw_m, dict):
-                        continue
-                    for mk, mv in raw_m.items():
-                        if isinstance(mv, int | float) and not isinstance(mv, bool):
-                            series_vals.setdefault((lbl, str(mk)), []).append(float(mv))
-    for rec in checker_results:
-        lbl = rec.label.strip()
-        if not lbl:
-            continue
-        for mk, mv in rec.metrics.items():
-            series_vals.setdefault((lbl, mk), []).append(float(mv))
-    retry_parts = [
-        f"`[{lbl}]` {mk} (runs={len(vals)}, {min(vals):g}..{max(vals):g}, latest={vals[-1]:g})"
-        for (lbl, mk), vals in series_vals.items()
-        if len(vals) >= 2
-    ]
-    if retry_parts:
-        ledger.append("Same-label retry stats: " + "; ".join(retry_parts[:6]))
-
-    # 4. Settled sibling distribution under the candidate's evaluated label(s)
-    cand_label_metrics: list[tuple[str, str]] = list(
+    """Return clean read-only workspace paths / native Git snapshot refs for parent(s) and `#0`."""
+    if is_baseline:
+        return []
+    coords: list[str] = []
+    ordered_ids = list(
         dict.fromkeys(
-            (rec.label.strip(), mk)
-            for rec in checker_results
-            if rec.label.strip()
-            for mk in rec.metrics
+            [
+                *([item.provisioned_from_parent_id] if item.provisioned_from_parent_id else []),
+                *item.parent_exploration_ids,
+                BASELINE_ID,
+            ]
         )
     )
-    if cand_label_metrics:
-        sibling_vals: dict[tuple[str, str], list[float]] = {}
-        wanted_lower = {(lbl.lower(), mk): (lbl, mk) for lbl, mk in cand_label_metrics}
-        for other in pool.list(viewer="checker"):
-            if other.exploration_id == item.exploration_id or other.status not in (
-                "mature",
-                "reference",
-                "retired",
-            ):
-                continue
-            latest_by_label: dict[str, dict[str, float]] = {}
-            for orec in other.results_for_viewer("checker"):
-                olbl = orec.label.strip().lower()
-                if (
-                    not olbl
-                    or orec.early_stopped
-                    or (orec.checks and not all(orec.checks.values()))
-                ):
-                    continue
-                latest_by_label[olbl] = {mk: float(mv) for mk, mv in orec.metrics.items()}
-            for olbl, metrics_map in latest_by_label.items():
-                for mk, mv in metrics_map.items():
-                    if (canon := wanted_lower.get((olbl, mk))) is not None:
-                        sibling_vals.setdefault(canon, []).append(mv)
-        sib_parts = [
-            f"`[{lbl}]` {mk} (n={len(vals)}, min={min(vals):g}, "
-            f"median={median(vals):g}, max={max(vals):g})"
-            for (lbl, mk) in cand_label_metrics
-            if len(vals := sibling_vals.get((lbl, mk), [])) >= 2
-        ]
-        if sib_parts:
-            ledger.append("Settled sibling distribution: " + "; ".join(sib_parts[:6]))
+    for aid in ordered_ids:
+        if not aid or aid == item.exploration_id:
+            continue
+        with suppress(FileNotFoundError, KeyError):
+            anc = pool.get(aid)
+            role_tag = "baseline #0" if aid == BASELINE_ID else f"parent #{aid}"
+            if anc.code_workspace_path and Path(anc.code_workspace_path).is_dir():
+                coords.append(f"{role_tag}: `{Path(anc.code_workspace_path).resolve()}`")
+            elif (snap := resolve_node_snapshot_ref(pool, aid)) is not None:
+                coords.append(f"{role_tag}: git ref `{snap.ref_name}` ({snap.commit_sha[:12]})")
+    return coords
 
-    return ledger
+
+def persist_spot_check_verdict(
+    spot_checks_dir: Path,
+    exploration_id: str,
+    verdict: SpotCheckVerdict,
+    *,
+    checker_name: str,
+    checker_model: str = "",
+) -> Path:
+    """Atomically append one spot-check verdict to `<spot_checks_dir>/node-<id>.jsonl`."""
+    spot_checks_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = (spot_checks_dir / f"node-{_safe_node_token(exploration_id)}.jsonl").resolve()
+    with _SPOT_CHECK_APPEND_LOCK:
+        prior = load_prior_spot_checks(spot_checks_dir, exploration_id)
+        row: dict[str, object] = {
+            "round": len(prior) + 1,
+            "timestamp_utc": datetime.now(UTC).isoformat(),
+            "checker": checker_name,
+            "model": checker_model,
+            "action": verdict.action,
+            "urgent": verdict.urgent,
+            "inspected_paths": list(verdict.inspected_paths),
+            "message": verdict.message,
+            "reason": verdict.reason,
+        }
+        encoded = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, encoded)
+        finally:
+            os.close(fd)
+    return path
+
+
+def load_prior_spot_checks(
+    spot_checks_dir: Path,
+    exploration_id: str,
+) -> list[dict[str, object]]:
+    """Load persisted mid-flight spot-check records for `exploration_id` in chronological order."""
+    path = spot_checks_dir / f"node-{_safe_node_token(exploration_id)}.jsonl"
+    if not path.is_file():
+        return []
+    rows: list[dict[str, object]] = []
+    with suppress(OSError, UnicodeError):
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            with suppress(ValueError):
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    rows.append(parsed)
+    return rows
 
 
 def _safe_node_token(exploration_id: str) -> str:
@@ -1395,7 +1486,10 @@ def provision_verification_workspace(
     target = (sidecar_workspaces_dir / f"{sequence_number}-verify-node-{exploration_id}").resolve()
     remove_provisioned_workspace(target)
     target.parent.mkdir(mode=AGENT_ACCESSIBLE_DIR_MODE, parents=True, exist_ok=True)
-    provision_workspace_checkout_readonly(source_workspace, target)
+    with acquire_live_clone_source(source_workspace) as pinned:
+        if not pinned:
+            return None
+        provision_workspace_checkout_readonly(source_workspace, target)
     return target
 
 

@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
 DEFAULT_WATCHDOG_INTERVAL_SECONDS = 1800
+DEFAULT_CHECKER_SPOT_CHECK_INTERVAL_SECONDS = 1800
 MAX_ACTIVE_CLOCK_WINDOWS = 512
 _ACTIVE_CLOCK_COALESCE_TOLERANCE_SECONDS = 1.0
 
@@ -251,6 +252,20 @@ class TaskConstraints(BaseModel):
             "reflections (`review_number % watchdog_reflection_interval == 0`; defaults to `5`; "
             "set to `0` on short fast-iteration sprints to keep lean incremental circuit-breaker "
             "check-ins active without extra strategic reflection overhead)."
+        ),
+    )
+    checker_spot_check_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
+        default=DEFAULT_CHECKER_SPOT_CHECK_INTERVAL_SECONDS,
+        description=(
+            "Active node work seconds between independent cross-family `Checker` mid-flight "
+            "spot-checks (defaults to `1800` = 30m; set to `0` to disable)."
+        ),
+    )
+    work_checkin_interval_seconds: Annotated[int, Field(strict=True, ge=0)] = Field(
+        default=DEFAULT_CHECKER_SPOT_CHECK_INTERVAL_SECONDS,
+        description=(
+            "Legacy alias for `checker_spot_check_interval_seconds` retained for saved revisions "
+            "(defaults to `1800` = 30m; set to `0` to disable)."
         ),
     )
 

@@ -521,16 +521,20 @@ def load_workflow_class_from_file(
             pkg_module.__spec__ = pkg_spec
             sys.modules[pkg_name] = pkg_module
 
-        file_spec = importlib.util.spec_from_file_location(mod_name, resolved_file)
-        if file_spec is None or file_spec.loader is None:
-            raise ValueError(f"Cannot load Python module from {resolved_file}.")
-        module = importlib.util.module_from_spec(file_spec)
-        module.__package__ = pkg_name
-        sys.modules[mod_name] = module
-        try:
-            file_spec.loader.exec_module(module)
-        except Exception as error:
-            raise ValueError(f"Cannot import workflow file {resolved_file}: {error}") from error
+        existing_mod = sys.modules.get(mod_name)
+        if existing_mod is not None:
+            module = existing_mod
+        else:
+            file_spec = importlib.util.spec_from_file_location(mod_name, resolved_file)
+            if file_spec is None or file_spec.loader is None:
+                raise ValueError(f"Cannot load Python module from {resolved_file}.")
+            module = importlib.util.module_from_spec(file_spec)
+            module.__package__ = pkg_name
+            sys.modules[mod_name] = module
+            try:
+                file_spec.loader.exec_module(module)
+            except Exception as error:
+                raise ValueError(f"Cannot import workflow file {resolved_file}: {error}") from error
 
         if class_name:
             target = getattr(module, class_name, None)

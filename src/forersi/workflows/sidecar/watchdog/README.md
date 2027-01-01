@@ -31,7 +31,7 @@ forersi --session watchdog-forensics \
 | --- | --- |
 | `messages` | Sends direct notes to any seat (`urgent=false` queues at the next step boundary; `urgent=true` interrupts mid-turn for emergencies only) |
 | `invalidate_nodes` / `restore_node_ids` | Invalidates cheating, fake-artifact, or bug-inflated nodes reversibly with firsthand evidence, or restores proven false positives |
-| `role_quotas` | Sets `quota=0` to halt low-ROI sidecars or repair broken capacity without shrinking `Explorer` concurrency to micromanage frontline seats |
-| `max_concurrent_direction_selections` | Adjusts concurrent `SELECT_DIRECTION` claims dynamically (default `2`) when branches collide or run cleanly in parallel |
+| `role_quotas` | Scales any role's seat concurrency up or down (including `quota=0` to halt low-ROI sidecars) based on firsthand evidence |
+| `max_concurrent_direction_selections` | Adjusts concurrent `SELECT_DIRECTION` claims dynamically (default `2`, or `0` to reset a temporary override) when branches collide or run cleanly in parallel |
 | `upstream_graduation_note` | Logs verified ForeRSI platform bugs or gaps to `upstream_issues.md` |
 | `pause_session_reason` | Pauses the session cleanly without killing running background experiments and alerts the human operator on severe anomalies |

@@ -14,7 +14,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
 
@@ -22,7 +22,7 @@ from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation, infer_model_family
-from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.handoffs.roster import (
     KERNEL_INFERENCE_OR_RSI_KEYWORDS,
@@ -51,6 +51,7 @@ from .checker import (
     PublicationCandidateSpec,
     PublicationCheck,
     PublicationVerdict,
+    SpotCheckVerdict,
     TaskStopConfirmation,
     find_persisted_checker_verdict,
     is_verified_zero_code_diff_candidate,
@@ -104,9 +105,29 @@ class AttachedCheckerSidecar:
         self.verification_seq = 0
         self.fast_decision_streak = 0
         self._active_reviews = 0
+        self._active_review_ids: set[str] = set()
+        self._inflight_spot_checks: dict[str, asyncio.Task[None]] = {}
+        self._spot_check_retry_after: dict[str, float] = {}
+        self._spot_check_fault_streaks: dict[str, int] = {}
+        self._spot_check_wake = asyncio.Event()
         self._pending_watchdog_notes: list[tuple[str, bool, str]] = []
         self.closing = False
         self._closing_event = asyncio.Event()
+
+    def active_review_node_ids(self) -> set[str]:
+        """Return all exploration IDs currently under final blind review or mid-flight spot-check."""
+        return set(self._active_review_ids) | set(self._inflight_spot_checks)
+
+    async def cancel_spot_check_for_nodes(self, exploration_ids: Sequence[str]) -> None:
+        """Cancel and await any in-flight spot-check(s) immediately when nodes enter `BLIND_CHECK`."""
+        to_cancel: list[asyncio.Task[None]] = []
+        for eid in exploration_ids:
+            task = self._inflight_spot_checks.pop(eid, None)
+            if task is not None and not task.done():
+                task.cancel()
+                to_cancel.append(task)
+        if to_cancel:
+            await asyncio.gather(*to_cancel, return_exceptions=True)
 
     async def enqueue_watchdog_note(
         self,
@@ -178,19 +199,27 @@ class AttachedCheckerSidecar:
                 |   (else retire only the faulted seat) and retry once
                 +-> record_review_duration() --> remove temporary checkout(s) in finally
         """
+        # Cancel any in-flight spot-check on these nodes immediately before acquiring a final seat.
+        spec_ids = [s.exploration_id for s in specs]
+        await self.cancel_spot_check_for_nodes(spec_ids)
         last_error: Exception | None = None
         for attempt in range(2):
             acquired_checkers: list[CheckerAgent] = []
             try:
                 self._active_reviews += 1
+                self._active_review_ids.update(spec_ids)
                 try:
-                    return await self._review_publication_once(
+                    check, checker_name, resolved_model = await self._review_publication_once(
                         specs,
                         author=author,
                         acquired_sink=acquired_checkers,
                     )
+                    self._advance_spot_check_watermarks_after_review(check)
+                    return check, checker_name, resolved_model
                 finally:
                     self._active_reviews = max(0, self._active_reviews - 1)
+                    for sid in spec_ids:
+                        self._active_review_ids.discard(sid)
             except (asyncio.CancelledError, AgentQuotaExhaustedError, AgentTurnError):
                 raise
             except Exception as exc:
@@ -400,10 +429,351 @@ class AttachedCheckerSidecar:
             self._initial_sync_done = False
             return True
 
+    def _advance_spot_check_watermarks_after_review(self, check: PublicationCheck) -> None:
+        """Reset 30m spot-check watermarks on nodes just returned for `revise` (fresh window)."""
+        sub_wf = self.subworkflow
+        if sub_wf is None:
+            return
+        pool = self.parent.exploration_pool
+        elapsed = self.parent.task.elapsed_seconds
+        dirty = False
+        for verdict in check.verdicts:
+            eid = verdict.exploration_item_id.strip().lstrip("#")
+            if not eid:
+                continue
+            if verdict.outcome == "revise":
+                with suppress(FileNotFoundError):
+                    item = pool.get(eid)
+                    sub_wf.checkpoint.spot_check_watermarks[eid] = float(
+                        item.node_duration_seconds(elapsed) or 0
+                    )
+                    dirty = True
+            else:
+                if sub_wf.checkpoint.spot_check_watermarks.pop(eid, None) is not None:
+                    dirty = True
+        if dirty:
+            sub_wf.save_checkpoint()
+
+    def _effective_spot_check_interval_seconds(self) -> int:
+        """Return configured active-work seconds between per-node spot-checks (`0` disables)."""
+        rev = self.parent.task.current_task
+        if rev is None:
+            return 1800
+        constraints = rev.task_submission.constraints
+        fields_set = getattr(constraints, "model_fields_set", set())
+        if "checker_spot_check_interval_seconds" in fields_set:
+            return max(0, int(constraints.checker_spot_check_interval_seconds))
+        if "work_checkin_interval_seconds" in fields_set:
+            return max(0, int(constraints.work_checkin_interval_seconds))
+        return max(0, int(constraints.checker_spot_check_interval_seconds))
+
+    async def run_spot_check_scheduler(self) -> None:
+        """Event-driven background loop triggering non-blocking per-node 30m Checker spot-checks."""
+        while not self._is_stopping():
+            interval_s = self._effective_spot_check_interval_seconds()
+            if interval_s <= 0:
+                await self._sleep_spot_check(30.0)
+                continue
+            rev = self.parent.task.current_task
+            if rev is None:
+                await self._sleep_spot_check(10.0)
+                continue
+            submission = build_checker_sidecar_submission(self.parent, rev)
+            checker_enabled = any(
+                alloc.quota != 0
+                for alloc in submission.agent_team.roles.get(CheckerAgent.role_name, ())
+            )
+            if not checker_enabled:
+                await self._sleep_spot_check(30.0)
+                continue
+
+            sub_wf = self.subworkflow
+            watermarks = sub_wf.checkpoint.spot_check_watermarks if sub_wf is not None else {}
+            now_elapsed = self.parent.task.elapsed_seconds
+            now_mono = monotonic()
+            items = await asyncio.to_thread(self.parent.exploration_pool.list)
+            next_due_delta = float(interval_s)
+            active_eids: set[str] = set()
+            for item in items:
+                eid = (item.exploration_id or "").strip()
+                if not eid:
+                    continue
+                if item.status not in ("exploring", "queued_for_experiment", "experimenting"):
+                    continue
+                active_eids.add(eid)
+                if eid != BASELINE_ID and not item.direction_committed:
+                    continue
+                if eid in self._active_review_ids or eid in self._inflight_spot_checks:
+                    continue
+                retry_at = self._spot_check_retry_after.get(eid)
+                if retry_at is not None and now_mono < retry_at:
+                    next_due_delta = min(next_due_delta, retry_at - now_mono)
+                    continue
+                active_s = float(item.node_duration_seconds(now_elapsed) or 0)
+                last_wm = float(watermarks.get(eid, 0.0))
+                due_in = (last_wm + float(interval_s)) - active_s
+                if due_in <= 0.0:
+                    task = asyncio.create_task(
+                        self._execute_node_spot_check(eid, active_work_seconds=active_s),
+                        name=f"spot-check-node-{eid}",
+                    )
+                    self._inflight_spot_checks[eid] = task
+                else:
+                    next_due_delta = min(next_due_delta, due_in)
+            for stale_eid in tuple(self._spot_check_retry_after):
+                if stale_eid not in active_eids:
+                    self._spot_check_retry_after.pop(stale_eid, None)
+                    self._spot_check_fault_streaks.pop(stale_eid, None)
+
+            sleep_for = max(5.0, min(60.0, next_due_delta))
+            await self._sleep_spot_check(sleep_for)
+
+    async def _sleep_spot_check(self, timeout: float) -> None:
+        self._spot_check_wake.clear()
+        with suppress(TimeoutError):
+            await asyncio.wait_for(
+                self.parent.wait_for_first_signal(
+                    self._spot_check_wake.wait(),
+                    self._closing_event.wait(),
+                    self.parent.stop_requested.wait(),
+                ),
+                timeout=timeout,
+            )
+
+    async def _execute_node_spot_check(
+        self,
+        exploration_id: str,
+        *,
+        active_work_seconds: float,
+    ) -> None:
+        """Run one isolated read-only spot-check on `exploration_id` and apply its 3-choice verdict."""
+        verify_ws: Path | None = None
+        try:
+            if self._is_stopping() or exploration_id in self._active_review_ids:
+                return
+            pool = self.parent.exploration_pool
+            try:
+                item = pool.get(exploration_id)
+            except FileNotFoundError:
+                return
+            if item.status not in ("exploring", "queued_for_experiment", "experimenting"):
+                return
+            sub_wf = await self.ensure_started()
+            author_agent = self._resolve_active_explorer_for_node(exploration_id)
+            author_family = (
+                infer_model_family(
+                    canonical_harness_name(author_agent.agent_runtime.agent_config.harness),
+                    author_agent.agent_runtime.agent_config.model,
+                )
+                if author_agent is not None
+                else None
+            )
+            checker = await sub_wf.acquire_checker_seat(
+                workspace_id=sub_wf.active_workspace_id or "",
+                author_family=author_family,
+                priority="spot_check",
+                is_stopping=lambda: self._is_stopping() or exploration_id in self._active_review_ids,
+            )
+            try:
+                live_item = pool.get(exploration_id)
+                if (
+                    live_item.status not in ("exploring", "queued_for_experiment", "experimenting")
+                    or exploration_id in self._active_review_ids
+                ):
+                    return
+                source_ws = (
+                    Path(live_item.code_workspace_path)
+                    if live_item.code_workspace_path
+                    and Path(live_item.code_workspace_path).is_dir()
+                    else pool.item_directory(exploration_id)
+                )
+                if live_item.code_workspace_path and Path(live_item.code_workspace_path).is_dir():
+                    self.verification_seq += 1
+                    verify_ws = await asyncio.to_thread(
+                        provision_verification_workspace,
+                        sub_wf.workspaces_directory,
+                        Path(live_item.code_workspace_path),
+                        sequence_number=self.verification_seq,
+                        exploration_id=f"spot-{exploration_id}",
+                    )
+                checkout = verify_ws if verify_ws is not None else source_ws
+                verdict = await checker.spot_check_node(
+                    exploration_id,
+                    checkout_path=checkout,
+                    active_work_seconds=active_work_seconds,
+                )
+                await self._apply_spot_check_verdict(
+                    exploration_id,
+                    verdict,
+                    checker_name=checker.get_full_name(),
+                )
+                sub_wf.checkpoint.spot_check_watermarks[exploration_id] = float(
+                    live_item.node_duration_seconds(self.parent.task.elapsed_seconds) or 0
+                )
+                self._spot_check_retry_after.pop(exploration_id, None)
+                self._spot_check_fault_streaks.pop(exploration_id, None)
+                sub_wf.save_checkpoint()
+            finally:
+                await self.release_checker(checker)
+        except asyncio.CancelledError:
+            raise
+        except AgentQuotaExhaustedError as error:
+            streak = self._spot_check_fault_streaks.get(exploration_id, 0) + 1
+            self._spot_check_fault_streaks[exploration_id] = streak
+            backoff_s = min(900.0, 60.0 * (2 ** min(streak - 1, 4)))
+            self._spot_check_retry_after[exploration_id] = monotonic() + backoff_s
+            logger.info(
+                "Skipping spot-check on #{} (backing off {:.0f}s): {}",
+                exploration_id,
+                backoff_s,
+                error,
+            )
+        except Exception as error:
+            streak = self._spot_check_fault_streaks.get(exploration_id, 0) + 1
+            self._spot_check_fault_streaks[exploration_id] = streak
+            backoff_s = min(900.0, 60.0 * (2 ** min(streak - 1, 4)))
+            self._spot_check_retry_after[exploration_id] = monotonic() + backoff_s
+            logger.warning(
+                "Spot-check on #{} skipped after fault (backing off {:.0f}s): {}",
+                exploration_id,
+                backoff_s,
+                error,
+            )
+        finally:
+            if verify_ws is not None:
+                with suppress(OSError, subprocess.SubprocessError):
+                    await asyncio.to_thread(remove_provisioned_workspace, verify_ws)
+            cur_task = asyncio.current_task()
+            if self._inflight_spot_checks.get(exploration_id) is cur_task:
+                self._inflight_spot_checks.pop(exploration_id, None)
+
+    def _resolve_active_explorer_for_node(self, exploration_id: str) -> BaseAgent | None:
+        explorers = getattr(self.parent, "explorers", None)
+        slots = getattr(explorers, "slots", ()) if explorers is not None else ()
+        for slot in tuple(slots):
+            if slot.active_item_id == exploration_id and slot.agent is not None:
+                return slot.agent
+        return None
+
+    async def _apply_spot_check_verdict(
+        self,
+        exploration_id: str,
+        verdict: SpotCheckVerdict,
+        *,
+        checker_name: str,
+    ) -> None:
+        """Apply the 3-choice spot-check verdict (`continue` | `message` | `retire_node`) with ZERO kick_and_respawn."""
+        if verdict.action == "continue":
+            return
+        if verdict.action == "message":
+            target_agent = self._resolve_active_explorer_for_node(exploration_id)
+            if target_agent is not None and not target_agent.agent_runtime.closed:
+                await self.parent.deliver_agent_notice(
+                    target_agent,
+                    verdict.message,
+                    sender=checker_name,
+                    steer=verdict.urgent,
+                )
+            return
+        if verdict.action == "retire_node":
+            if exploration_id == BASELINE_ID:
+                target_agent = self._resolve_active_explorer_for_node(exploration_id)
+                if target_agent is not None and not target_agent.agent_runtime.closed:
+                    await self.parent.deliver_agent_notice(
+                        target_agent,
+                        f"Spot-check flagged critical defect on #0: {verdict.reason}",
+                        sender=checker_name,
+                        steer=True,
+                    )
+                return
+            pool = self.parent.exploration_pool
+            with suppress(FileNotFoundError):
+                live_item = pool.get(exploration_id)
+                if live_item.status in ("exploring", "queued_for_experiment", "experimenting"):
+                    stop_reason = f"Spot-check retirement ({checker_name}): {verdict.reason}"
+                    pool.update(
+                        exploration_id,
+                        status="retired",
+                        branch_stop_reason=stop_reason,
+                        checker_conclusion=f"Spot-check retired: {verdict.reason}",
+                        checker_name=checker_name,
+                    )
+                    experiments = getattr(self.parent, "experiments", None)
+                    if experiments is not None:
+                        experiments.remove_from_queue(exploration_id)
+                    notice = (
+                        f"Node #{exploration_id} was retired by independent Checker spot-check: "
+                        f"{verdict.reason}. Move on to a fresh direction."
+                    )
+                    explorers = getattr(self.parent, "explorers", None)
+                    matched_slots = [
+                        slot
+                        for slot in tuple(getattr(explorers, "slots", ()) or ())
+                        if getattr(slot, "active_item_id", None) == exploration_id
+                    ]
+                    if matched_slots and explorers is not None:
+                        for slot in matched_slots:
+                            slot_agent = getattr(slot, "agent", None)
+                            mid_turn = (
+                                slot_agent is not None
+                                and not slot_agent.agent_runtime.closed
+                                and (
+                                    slot_agent.state == AgentState.RUNNING
+                                    or slot_agent.foreground_turn_lock.locked()
+                                    or bool(getattr(slot_agent.agent_runtime, "turn_active", False))
+                                )
+                            )
+                            if mid_turn:
+                                await self.parent.deliver_agent_notice(
+                                    slot_agent,
+                                    notice,
+                                    sender=checker_name,
+                                    steer=True,
+                                )
+                            else:
+                                lock_fn = getattr(explorers, "_slot_lock", None)
+                                release_fn = getattr(
+                                    explorers, "_release_slot_if_active_item_settled", None
+                                )
+                                if callable(lock_fn) and callable(release_fn):
+                                    async with lock_fn(slot.slot_index):
+                                        release_fn(slot, default_feedback=notice)
+                                elif callable(release_fn):
+                                    release_fn(slot, default_feedback=notice)
+                                if slot_agent is not None and not slot_agent.agent_runtime.closed:
+                                    await self.parent.deliver_agent_notice(
+                                        slot_agent,
+                                        notice,
+                                        sender=checker_name,
+                                        steer=False,
+                                    )
+                        if callable(wake_fn := getattr(explorers, "wake_all", None)):
+                            wake_fn()
+                    else:
+                        target_agent = self._resolve_active_explorer_for_node(exploration_id)
+                        if target_agent is not None and not target_agent.agent_runtime.closed:
+                            await self.parent.deliver_agent_notice(
+                                target_agent,
+                                notice,
+                                sender=checker_name,
+                                steer=True,
+                            )
+                    self.parent.notify_knowledge_curation_progress()
+                    self.parent.request_workspace_reclamation()
+                    self.parent.request_report_refresh()
+
     async def close(self, *, completed: bool = False) -> None:
-        """Shut down the resident `SidecarCheckerWorkflow` cleanly when parent exits."""
+        """Shut down the resident `SidecarCheckerWorkflow` and any in-flight spot-checks cleanly."""
         self.closing = True
         self._closing_event.set()
+        self._spot_check_wake.set()
+        pending_spots = list(self._inflight_spot_checks.values())
+        self._inflight_spot_checks.clear()
+        for task in pending_spots:
+            if not task.done():
+                task.cancel()
+        if pending_spots:
+            await asyncio.gather(*pending_spots, return_exceptions=True)
         sub_wf = self.subworkflow
         if sub_wf is not None:
             await sub_wf.notify_checker_pool_waiters()
@@ -619,6 +989,7 @@ class AttachedCheckerSidecar:
         author: BaseAgent | None = None,
         allow_natural_completion: bool = False,
         is_baseline: bool = False,
+        priority: Literal["baseline", "final", "spot_check"] | None = None,
         sync_parent: bool = True,
     ) -> CheckerAgent:
         """Lease a cross-family `CheckerAgent` from `SidecarCheckerWorkflow`'s single-owner pool."""
@@ -638,6 +1009,7 @@ class AttachedCheckerSidecar:
             workspace_id=sub_wf.active_workspace_id or "",
             author_family=author_family,
             is_baseline=is_baseline,
+            priority=priority,
             is_stopping=lambda: self._is_stopping(
                 allow_natural_completion=allow_natural_completion
             ),

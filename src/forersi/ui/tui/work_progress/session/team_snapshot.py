@@ -237,6 +237,7 @@ class AgentTeamSnapshot:
     authored_workgroups: tuple[str, ...] = ()
     observing_candidate_id: str | None = None
     pending_closeout_candidate_id: str | None = None
+    spot_checking_by_node: tuple[tuple[str, str], ...] = ()
 
 
 def _record_lease(
@@ -480,12 +481,6 @@ def build_agent_team_snapshot(
             and not has_current_round_evaluation(it)
         ):
             exp_no_ev.add(eid)
-        if (
-            bck
-            and it.status in ("exploring", "mature")
-            and (cand := (int(eid) if eid.isdecimal() else -1, eid)) > chk_active.get(bck, (-2, ""))
-        ):
-            chk_active[bck] = cand
     for q in raw_qids:
         if q not in act_exp:
             _append_uniq(q_ids, q)
@@ -493,11 +488,15 @@ def build_agent_team_snapshot(
     comp_notes = dict(companion_bundle.workgroup_notes) if companion_bundle else {}
     comp_deliv = dict(companion_bundle.workgroup_deliveries) if companion_bundle else {}
     live_chk_ids: set[str] = set()
+    spot_checking_nodes: dict[str, str] = {}
     if companion_bundle:
         for cag, cnt in companion_bundle.checker_reviews_by_agent:
             deliv_ck[cag] = max(deliv_ck[cag], cnt)
         for _, cids in companion_bundle.active_checker_items_by_agent:
             live_chk_ids.update(cids)
+        for cag, sids in companion_bundle.active_spot_check_items_by_agent:
+            for sid in sids:
+                spot_checking_nodes.setdefault(sid, cag)
 
     rep_by_ag: dict[str, int] = defaultdict(int)
     for fn in report_names:
@@ -577,11 +576,20 @@ def build_agent_team_snapshot(
         if wg == "experimenters" or units:
             mids = eids or lids
         elif wg == "checkers":
-            if state not in ("running", "queued") or step in (
+            step_low = (step or "").strip().lower()
+            if state not in ("running", "queued") or step_low in (
                 "check_reference_adoption",
                 "check_knowledge",
             ):
                 mids = ()
+            elif step_low in ("spot_check_node", "spot_check"):
+                mids = tuple(
+                    n
+                    for n in lids
+                    if (it := by_id.get(n)) is None or it.status not in ("retired", "rejected")
+                )
+                for sid in mids:
+                    spot_checking_nodes.setdefault(sid, ag)
             elif lids:
                 mids = tuple(
                     n
@@ -809,6 +817,7 @@ def build_agent_team_snapshot(
         tuple(auth_wgs),
         obs_cid,
         close_cid,
+        tuple(sorted(spot_checking_nodes.items())),
     )
 
 
@@ -1472,6 +1481,8 @@ class NodeVisualState:
     inactive_label: str | None
     blocker: str | None
     working: bool
+    spot_checking: bool = False
+    spot_checker: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1663,7 +1674,32 @@ def _item_visual(
             or (st in ("selecting", "exploring", "approved", "experimenting") and sp is None)
         )
     )
-    return NodeVisualState(st, sp, gl, col, lbl, ph_lbl, inact, blocker, wrk)
+    spot_checker = ""
+    if (
+        live
+        and not done
+        and not term_stop
+        and sp != "reviewing"
+        and item.exploration_id is not None
+        and team.spot_checking_by_node
+    ):
+        for sid, checker_name in team.spot_checking_by_node:
+            if sid == item.exploration_id:
+                spot_checker = checker_name
+                break
+    return NodeVisualState(
+        st,
+        sp,
+        gl,
+        col,
+        lbl,
+        ph_lbl,
+        inact,
+        blocker,
+        wrk,
+        spot_checking=bool(spot_checker),
+        spot_checker=spot_checker,
+    )
 
 
 def _selecting_live_step(item: ExplorationItem, team: AgentTeamSnapshot) -> str | None:
@@ -1711,7 +1747,12 @@ def _subphase(
     if st == "pending_confirmation":
         if live and (
             any(p == "reviewing" for p, _ in tctx.live_turn_starts_by_node.get(eid, ()))
-            or any(m.state == "running" and eid in m.item_ids for m in chks)
+            or any(
+                m.state == "running"
+                and eid in m.item_ids
+                and (m.step or "").strip().lower() not in ("spot_check_node", "spot_check")
+                for m in chks
+            )
         ):
             return "reviewing"
         if chks and not any(m.state == "running" for m in chks):
@@ -1741,9 +1782,11 @@ def _subphase(
     if st == "experimenting" and not unleased_obs:
         exps = [m for m in bound if m.workgroup == "experimenters" or m.role == "Experimenter"]
         return _alert_sp(exps) if (exps and not any(m.state == "running" for m in exps)) else None
-    if live and st in ("selecting", "exploring", "approved", "mature"):
+    if live and st in ("selecting", "exploring", "approved"):
         if any(p == "reviewing" for p, _ in tctx.live_turn_starts_by_node.get(eid, ())) or any(
-            (m.workgroup == "checkers" or m.role == "Checker") and m.state == "running"
+            (m.workgroup == "checkers" or m.role == "Checker")
+            and m.state == "running"
+            and (m.step or "").strip().lower() not in ("spot_check_node", "spot_check")
             for m in bound
         ):
             return "reviewing"
@@ -2023,7 +2066,7 @@ def build_active_nodes_timing_signature(
         v = vmap.get(eid) or node_projection.visual_for(
             it, phase_timing_context=phase_timing_context
         )
-        if it.status in _SETTLED and v.subphase is None:
+        if it.status in _SETTLED and v.subphase is None and not v.spot_checking:
             continue
         t = _nt.resolve_node_phase_timings(
             it,
@@ -2037,12 +2080,14 @@ def build_active_nodes_timing_signature(
         )
         est = t.estimated_experiment_seconds
         out.append(
-            (eid, v.status, v.subphase, t.display_signature())
+            (eid, v.status, v.subphase, v.label, v.spot_checking, t.display_signature())
             if include_minutes
             else (
                 eid,
                 v.status,
                 v.subphase,
+                v.label,
+                v.spot_checking,
                 t.active_phase,
                 t.co_lease_standby,
                 _nt.minute_display_bucket(est) if est is not None else None,

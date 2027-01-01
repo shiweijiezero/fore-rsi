@@ -772,6 +772,17 @@ def format_human_catalog_summary(value: object) -> str:
         else:
             base_clause = "pending #0"
         best_clause = f"current best {best_v}{unit_s} on {best_source_label}"
+        ref_v = entry.get("best_reference_value")
+        ref_src = entry.get("best_reference_source")
+        if (
+            ref_v is not None
+            and not entry.get("best_is_reference")
+            and ref_src is not None
+            and str(ref_src).strip().lstrip("#") != best_source_label.lstrip("#").split()[0]
+        ):
+            ref_s = str(ref_src).strip()
+            ref_lbl = ref_s if ref_s.startswith("#") else f"#{ref_s}"
+            best_clause = f"{best_clause} (best reference {ref_v}{unit_s} on {ref_lbl})"
         extras: list[str] = []
         floor = entry.get("strongest_floor")
         if isinstance(floor, Mapping):
