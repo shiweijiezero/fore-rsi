@@ -289,8 +289,7 @@ class _HarnessAccountPoolView(BaseModel):
             raw_enabled := data.get("enabled_profile_ids"), Sequence | set | frozenset
         ) and not isinstance(raw_enabled, str | bytes):
             known_set = set(known_profile_ids)
-            if known_set:
-                data["enabled_profile_ids"] = [pid for pid in raw_enabled if str(pid) in known_set]
+            data["enabled_profile_ids"] = [pid for pid in raw_enabled if str(pid) in known_set]
         if data.get("auth_mode") not in ("default", "oauth", "api_key"):
             data["auth_mode"] = "default"
         if not data.get("node_labels"):

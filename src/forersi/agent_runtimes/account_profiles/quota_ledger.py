@@ -1566,6 +1566,8 @@ def earliest_profile_quota_reset(
     for prof in profiles:
         profile_id = prof.profile_id
         ledger_bucket = raw_ledger.get(profile_id, {})
+        if any(bool(row.get("auth_expired")) for row in ledger_bucket.values()):
+            continue
         ledger_entries: list[tuple[str, float | None]] = []
         for recorded_key, row in ledger_bucket.items():
             exhausted_at = _valid_epoch(row.get("exhausted_at"))

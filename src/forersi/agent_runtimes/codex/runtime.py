@@ -1309,16 +1309,20 @@ class CodexAgentRuntime(AgentRuntime):
                     slot_root=tmp_path,
                 )
             )
-            codex_home = (
-                materialize_session_key_home(
-                    "codex",
-                    resolved_session_dir,
-                    key_entry,
-                    slot_root=tmp_path if resolved_session_dir is None else None,
+            if key_entry is not None:
+                raw_key_home = key_overrides.get("CODEX_HOME")
+                codex_home = (
+                    Path(raw_key_home)
+                    if raw_key_home
+                    else materialize_session_key_home(
+                        "codex",
+                        resolved_session_dir,
+                        key_entry,
+                        slot_root=tmp_path if resolved_session_dir is None else None,
+                    )
                 )
-                if key_entry is not None
-                else resolve_profile_config_dir("codex", effective_profile)
-            )
+            else:
+                codex_home = resolve_profile_config_dir("codex", effective_profile)
             resolved_codex_home = codex_home.resolve()
             last_msg_file = tmp_path / "last_message.txt"
             env_overrides: dict[str, str | None] = dict(key_overrides)

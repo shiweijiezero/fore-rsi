@@ -140,6 +140,11 @@ _PROBE_TIMEOUT_SECONDS = 10.0
 _QUOTA_DISABLED_KEY_TTL_SECONDS = 3600.0
 _AUTH_DISABLED_KEY_TTL_SECONDS = 6 * 3600.0
 _EPHEMERAL_KEY_SLOT_MAX_AGE_SECONDS = 3600.0
+_HARNESS_BASE_URL_VARS: dict[str, tuple[str, ...]] = {
+    "antigravity": ("GEMINI_API_BASE_URL", "GOOGLE_GEMINI_BASE_URL"),
+    "codex": ("OPENAI_BASE_URL", "OPENAI_API_BASE"),
+    "claude": ("ANTHROPIC_BASE_URL",),
+}
 _PI_PROVIDER_BASE_URL_VARS: dict[str, frozenset[str]] = {
     "google": frozenset({"GEMINI_API_BASE_URL", "GOOGLE_GEMINI_BASE_URL"}),
     "openai": frozenset({"OPENAI_BASE_URL", "OPENAI_API_BASE"}),
@@ -980,23 +985,38 @@ def session_key_launch_overrides(
     )
     if entry is None:
         return overrides
+    keep_urls: Iterable[str] = (
+        _PI_PROVIDER_BASE_URL_VARS.get(entry.provider.lower(), frozenset())
+        if normalized == "pi"
+        else _HARNESS_BASE_URL_VARS.get(normalized, ())
+    )
+    # Explicitly re-assert the active harness/provider's non-empty `*_BASE_URL` so
+    # `apply_harness_profile_environment`'s `profile_id="none"` unsets cannot wipe user gateways.
+    preserved_urls: dict[str, str | None] = {
+        var: val for var in keep_urls if (val := os.environ.get(var, "").strip())
+    }
     if normalized == "antigravity":
-        return {**overrides, "GEMINI_API_KEY": entry.secret}
+        return {**overrides, **preserved_urls, "GEMINI_API_KEY": entry.secret}
     if normalized == "claude":
-        return {**overrides, "ANTHROPIC_API_KEY": entry.secret}
+        return {**overrides, **preserved_urls, "ANTHROPIC_API_KEY": entry.secret}
     if normalized == "codex":
         slot_home = materialize_session_key_home(
             "codex", session_directory, entry, slot_root=slot_root
         )
-        return {**overrides, "CODEX_HOME": str(slot_home), "OPENAI_API_KEY": entry.secret}
+        return {
+            **overrides,
+            **preserved_urls,
+            "CODEX_HOME": str(slot_home),
+            "OPENAI_API_KEY": entry.secret,
+        }
     # Pi `api_key` mode: preserve `entry.provider`'s own `*_BASE_URL` (matching the 1-token probe)
     # while unsetting foreign providers' `*_BASE_URL` overrides.
-    keep_urls = _PI_PROVIDER_BASE_URL_VARS.get(entry.provider.lower(), frozenset())
+    keep_url_set = frozenset(keep_urls)
     pi_url_unsets: dict[str, str | None] = {
-        var: None for var in BASE_URL_OVERRIDE_ENV_VARS if var not in keep_urls
+        var: None for var in BASE_URL_OVERRIDE_ENV_VARS if var not in keep_url_set
     }
     slot_home = materialize_session_key_home("pi", session_directory, entry, slot_root=slot_root)
-    return {**overrides, **pi_url_unsets, "PI_CODING_AGENT_DIR": str(slot_home)}
+    return {**overrides, **pi_url_unsets, **preserved_urls, "PI_CODING_AGENT_DIR": str(slot_home)}
 
 
 # -------------------------------------------------------------------------

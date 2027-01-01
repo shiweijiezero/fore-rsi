@@ -1071,6 +1071,7 @@ def resolve_member_session_oauth_profile_id(
     agent_name: str,
     *,
     default_model: str | None = None,
+    sync_occupancy: bool = True,
     home: Path | None = None,
     now: float | None = None,
 ) -> str:
@@ -1115,6 +1116,7 @@ def has_pending_seat_assignment_switch(
     agent_name: str,
     *,
     default_model: str | None = None,
+    sync_occupancy: bool = True,
     home: Path | None = None,
     now: float | None = None,
 ) -> bool:
@@ -1250,8 +1252,9 @@ def _finish_lease_side_effects(
     old_profile: SavedAccountProfile | None,
     home: Path | None,
     now: float,
+    sync_occupancy: bool = True,
 ) -> None:
-    """Run JSONL thinking scrubbing and `active_occupancy.json` sync strictly OUTSIDE `pool_file` lock."""
+    """Run JSONL thinking scrubbing and per-process lease file sync strictly OUTSIDE `pool_file` lock."""
     if (
         chosen is not None
         and old_profile is not None
@@ -1265,17 +1268,18 @@ def _finish_lease_side_effects(
             old_profile=old_profile,
             new_profile=chosen,
         )
-    _sync_seat_occupancy(
-        normalized,
-        session_dir=workflow_directory,
-        base_full_seat=base_full_seat,
-        workgroup_name=workgroup_name,
-        agent_name=agent_name,
-        profile=chosen,
-        model_key=model_key,
-        home=home,
-        now=now,
-    )
+    if sync_occupancy:
+        _sync_seat_occupancy(
+            normalized,
+            session_dir=workflow_directory,
+            base_full_seat=base_full_seat,
+            workgroup_name=workgroup_name,
+            agent_name=agent_name,
+            profile=chosen,
+            model_key=model_key,
+            home=home,
+            now=now,
+        )
 
 
 def _overlay_session_leases_on_occupancy(
@@ -1320,6 +1324,7 @@ def bind_member_session_oauth_lease(
     agent_name: str,
     *,
     default_model: str | None = None,
+    sync_occupancy: bool = True,
     home: Path | None = None,
     now: float | None = None,
 ) -> str:
@@ -1448,7 +1453,7 @@ def bind_member_session_oauth_lease(
             now=base_now,
         )
 
-    # Phase 3 & 4 (unlocked): scrub cross-org thinking JSONL and sync `active_occupancy.json`.
+    # Phase 3 & 4 (unlocked): scrub cross-org thinking JSONL and sync per-process lease file.
     if should_sync_occupancy:
         _finish_lease_side_effects(
             normalized,
@@ -1461,6 +1466,7 @@ def bind_member_session_oauth_lease(
             old_profile=old_profile,
             home=home,
             now=base_now,
+            sync_occupancy=sync_occupancy,
         )
     return result_profile_id or SIGNED_OUT_PROFILE_ID
 
@@ -2092,6 +2098,7 @@ def set_session_seat_assignment(
             workgroup_name,
             agent_name,
             default_model=default_model,
+            sync_occupancy=False,
             home=home,
         )
         snapshot = describe_session_oauth_pool(normalized, session_directory, home=home)

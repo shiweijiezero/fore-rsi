@@ -24,6 +24,7 @@ from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes.account_profiles import (
+    API_KEY_FORBIDDEN_RE,
     SIGNED_OUT_PROFILE_ID,
     CredentialMode,
     SessionApiKeyEntry,
@@ -3316,12 +3317,16 @@ class AgentRuntime(ABC):
                             pending_next_profile = current_profile
                             continue
                     is_quota_fault, is_auth_fault = classify_profile_quota_or_auth_fault(detail)
-                    if is_quota_fault or is_auth_fault:
-                        session_snap = describe_session_auth(
-                            harness_key, inferred_session, default_model=model
-                        )
+                    session_snap = describe_session_auth(
+                        harness_key, inferred_session, default_model=model
+                    )
+                    is_api_key_forbidden = bool(
+                        session_snap.mode == CredentialMode.API_KEY
+                        and API_KEY_FORBIDDEN_RE.search(detail)
+                    )
+                    if is_quota_fault or is_auth_fault or is_api_key_forbidden:
                         if (
-                            session_snap.mode == "api_key"
+                            session_snap.mode == CredentialMode.API_KEY
                             and (
                                 (session_snap.source == "file" and inferred_session is not None)
                                 or session_snap.source == "env"
