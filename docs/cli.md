@@ -109,7 +109,9 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--attach-inner SESSION` | None | Run (`rsi-default`) | Adopt an existing mid-run Task-layer session (name or directory) under a fresh outer `rsi-default` session without restarting it from scratch; re-parents cleanly when any prior outer session is stopped |
 | `--skill TARGET [...]` | None | Run / Resume / Check | Mount one or more optional Agent Skills by bare name, category subpath, or local directory path (`local/skills/`, `<user_config_dir>/skills/`, or `skills/`; mentioning a skill in `--task` alone does not load it); expands parent category folders, snapshots into `<session>/runtime/skills/` (additive on `resume`), isolates seats from unrelated host personal skills across all four CLI backends, and excludes blind `Checker` reviews and read-only `check` walkthroughs |
 | `--knowledge TARGET [...]` | None | Run / Resume / Check | Mount read-only knowledge packages or `<pkg>/<category>` slices by name or directory path across `local/knowledge/`, `knowledge/`, and `<user_config_dir>/knowledge/`. Validates nine-section `index.md` trees, merges matching `local/knowledge/` private companion overlays into `<session>/runtime/knowledge/` (additive on `resume`), and excludes blind `Checker` reviews and `check` walkthroughs (see [Knowledge Guide](../knowledge/README.md)) |
-| `--account-profile SPEC [...]` | All saved profiles | Run / Resume | Select this session's enabled OAuth profile subset or pin `<seat>=<profile>` (`<seat>=all` to unpin) by email label or profile ID (`default`, `acct-*`), with optional `agy:`, `codex:`, `claude:`, or `pi:` prefixes |
+| `--account-profile SPEC [...]` | All saved profiles | Run / Resume | Select this session's enabled OAuth profile subset in explicit priority order or pin `<seat>=<profile>` (`<seat>=all` to unpin, `<harness>:all` to enable all saved accounts) by email label or profile ID (`default`, `acct-*`), with optional `agy:`, `codex:`, `claude:`, or `pi:` prefixes |
+| `--account-pool SPEC [...]` | Saved default pool or all profiles | Run / Resume | Select one or more user-defined named ordered account pools (`[<harness>:]<pool_name>[,...]` or `<harness>:all`) from `<user_state_dir>/account_profiles/<harness>/pools.json`; repeated flags coalesce preserving drain order |
+| `--account-concurrency-cap INT` | `25` | Run / Resume | Soft weighted concurrency cap per account before spilling incoming seats to the next healthy account in pool order (at least `1`) |
 | `--harness {pi,codex,claude,agy}` | Auto-detected | Run / Check | Default CLI backend for roles without a per-role assignment (`antigravity` accepted as alias; omits to pick the first installed and signed-in local CLI) |
 | `--model STR` | Backend default | Run / Resume / Check | Model identifier for the entry role (or read-only walkthrough reviewer on `check`; omits to use the selected CLI's own native default model) |
 | `--effort LEVEL` | Backend default | Run / Resume / Check | Reasoning effort level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) for the entry role or read-only walkthrough reviewer (`agy` defaults to `high`, others to `medium`) |
@@ -117,10 +119,12 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--elastic-slots` | `False` | Run / Resume | Allow roles to open up to 2x concurrent slots while earlier members await downstream evaluations |
 | `--auto-resume-on-quota-reset` | `False` | Run / Resume | Resume automatically from checkpoint after rolling quota resets and unexpected host process kills |
 
-Each `--account-profile` entry writes `<session>/runtime/harnesses/<harness>/account_profiles.json` (`0600`) without modifying global `active.json`. Pass a profile list (`codex:default,acct-99a1b2c3`), `<seat>=<profile>` to pin a seat across `-2` and `-3` rotations while leaving remaining profiles enabled for other seats, `<seat>=all` to clear a seat pin, or `agy:all` on `resume` to re-enable all saved accounts and clear prior pins:
+Each `--account-profile` or `--account-pool` entry writes `<session>/runtime/harnesses/<harness>/account_profiles.json` (`0600`) without modifying global `active.json`. Named pools (`--account-pool agy:primary --account-pool agy:backup`), explicit profile lists (`codex:default,acct-99a1b2c3`), per-seat pins (`<seat>=<profile>`, which stay orthogonal to pool order and leave remaining profiles enabled for other seats), `<seat>=all` to clear a seat pin, and `agy:all` to opt into all saved accounts without falling back to `default_pool` compose cleanly:
 
 ```bash
 forersi --session multi-acct --harness agy \
+  --account-pool agy:primary \
+  --account-concurrency-cap 25 \
   --account-profile agy:explorers/explorer-1=alice@example.com \
   --account-profile codex:default,acct-99a1b2c3
 ```
@@ -160,7 +164,7 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 | --- | --- |
 | `0` | Clean command completion, `--help`, `--version`, or `forersi check` with zero Layer 1 violations and all three pillars `READY` (or `RISK` acknowledged with `--allow-risk`) |
 | `1` | Cancelled login, failed `forersi check` verification (a Layer 1 contract violation, any `BLOCKED` pillar, an incomplete three-pillar verdict table, a check timeout, a reached `--budget` cap, or a backend/model that cannot enforce `--budget`), or runtime workflow error |
-| `2` | Invalid CLI syntax, rejected flag combination, missing, invalid, or ambiguous `--skill`, `--knowledge`, or `--account-profile` target, or invalid session target |
+| `2` | Invalid CLI syntax, rejected flag combination, missing, invalid, or ambiguous `--skill`, `--knowledge`, `--account-profile`, `--account-pool`, or `--account-concurrency-cap` target, or invalid session target |
 | `3` | `forersi check` completed with zero `BLOCKED` pillars while one or more pillars reported `RISK` without `--allow-risk` |
 | `128 + signal` | Process terminated by OS signal: `129` (`SIGHUP`), `130` (`SIGINT` / `Ctrl+C`), or `143` (`SIGTERM`) |
 

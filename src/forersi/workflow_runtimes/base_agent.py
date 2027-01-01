@@ -35,9 +35,14 @@ from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
     bind_member_session_oauth_lease,
+    classify_profile_quota_or_auth_fault,
     clear_profile_quota_exhaustion,
     failover_member_oauth_profile,
     has_pending_seat_assignment_switch,
+    is_burst_rate_limit_fault,
+    is_non_oauth_auth_mode,
+    parse_burst_retry_delay_seconds,
+    record_profile_burst_cooldown,
     record_profile_quota_exhausted,
     release_member_session_oauth_lease,
 )
@@ -2483,7 +2488,7 @@ class BaseAgent:
             ):
                 raise error
             detail = str(error).strip() or type(error).__name__
-            if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
+            if classify_profile_quota_or_auth_fault(detail)[1]:
                 if (
                     credential_failovers < self.MAX_CREDENTIAL_FAILOVER_RETRIES
                     and await self.try_rotate_expired_auth_profile(detail)
@@ -2550,6 +2555,84 @@ class BaseAgent:
                     await self.set_state(self.idle_state)
                 self._release_aborted_turn_permit()
                 raise typed_error from error
+
+            # Main turn loop burst-429 handling: cool the rate-limited OAuth profile and fail over
+            # immediately onto a healthy sibling account (strictly guarding `api_key` & ambient env keys).
+            if is_burst_rate_limit_fault(detail):
+                burst_harness = normalize_budget_harness_key(self.agent_runtime.harness_name)
+                auth_mode = self.agent_runtime.session_auth_mode()
+                if burst_harness in ISOLATED_PROFILE_HARNESSES and not is_non_oauth_auth_mode(
+                    auth_mode, burst_harness
+                ):
+                    launched = self.agent_runtime.launched_profile_stamp
+                    burst_profile = (
+                        launched[0]
+                        if (
+                            launched is not None
+                            and launched[0]
+                            and launched[0] != SIGNED_OUT_PROFILE_ID
+                        )
+                        else self.agent_runtime.resolve_member_oauth_profile_id()
+                    )
+                    if burst_profile != SIGNED_OUT_PROFILE_ID:
+                        burst_model = (
+                            self.agent_runtime.model_selection()[0]
+                            or self.agent_runtime.agent_config.model
+                        )
+                        await asyncio.to_thread(
+                            record_profile_burst_cooldown,
+                            burst_harness,
+                            burst_profile,
+                            model=burst_model,
+                            reason=detail,
+                            retry_after_seconds=parse_burst_retry_delay_seconds(detail),
+                        )
+                        if credential_failovers < self.MAX_CREDENTIAL_FAILOVER_RETRIES:
+                            session_dir = (
+                                self.agent_scheduler.session_directory
+                                or self.agent_runtime.workflow_directory
+                            )
+                            backup = await asyncio.to_thread(
+                                failover_member_oauth_profile,
+                                burst_harness,
+                                session_dir,
+                                self.workgroup.workgroup_name,
+                                self.agent_name,
+                                exhausted_profile_id=burst_profile,
+                                model=burst_model,
+                            )
+                            if backup is not None:
+                                had_work = await asyncio.to_thread(
+                                    self.has_substantive_work_history
+                                )
+                                rt = self.agent_runtime
+                                reloaded_burst = False
+                                if not had_work:
+                                    with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                                        await rt.discard_unsettled_conversation(
+                                            rebind_entry_pane=True
+                                        )
+                                        rt.profile_reload_pending = True
+                                        reloaded_burst = await rt.try_reload_mid_turn_credentials()
+                                    if reloaded_burst:
+                                        self.clear_prompt_observation_state()
+                                else:
+                                    rt.profile_reload_pending = True
+                                    with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                                        reloaded_burst = await rt.try_reload_mid_turn_credentials()
+                                if reloaded_burst:
+                                    credential_failovers += 1
+                                    if self.state != AgentState.RUNNING:
+                                        self.state = self.idle_state
+                                    self.base_workflow.publish_agent_states()
+                                    logger.info(
+                                        "Burst 429 on {} profile {}; switched {} in place to {}.",
+                                        burst_harness,
+                                        burst_profile,
+                                        self.get_full_name(),
+                                        backup.profile_id,
+                                    )
+                                    return max(0, attempt - 1), False, credential_failovers
 
             effective_base = max(self.MIN_TRANSIENT_BACKOFF_SECONDS, base_delay)
             raw_delay = max(
@@ -2773,9 +2856,8 @@ class BaseAgent:
         ):
             return False
         normalized = normalize_budget_harness_key(self.agent_runtime.harness_name)
-        if (
-            normalized not in ISOLATED_PROFILE_HARNESSES
-            or self.agent_runtime.session_auth_mode() == "api_key"
+        if normalized not in ISOLATED_PROFILE_HARNESSES or is_non_oauth_auth_mode(
+            self.agent_runtime.session_auth_mode(), normalized
         ):
             return False
         launched = self.agent_runtime.launched_profile_stamp
@@ -3787,7 +3869,9 @@ class BaseAgent:
         ):
             return False
         normalized = normalize_budget_harness_key(runtime.harness_name)
-        if normalized not in ISOLATED_PROFILE_HARNESSES or runtime.session_auth_mode() == "api_key":
+        if normalized not in ISOLATED_PROFILE_HARNESSES or is_non_oauth_auth_mode(
+            runtime.session_auth_mode(), normalized
+        ):
             return False
         model = runtime.model_selection()[0] or runtime.agent_config.model
         return has_pending_seat_assignment_switch(
@@ -3808,23 +3892,29 @@ class BaseAgent:
         ):
             return False
         model = runtime.model_selection()[0] or runtime.agent_config.model
-        pending_pin = has_pending_seat_assignment_switch(
-            runtime.harness_name,
-            runtime.workflow_directory,
-            self.workgroup.workgroup_name,
-            self.agent_name,
-            default_model=model,
+        non_oauth = is_non_oauth_auth_mode(runtime.session_auth_mode(), runtime.harness_name)
+        pending_pin = (
+            False
+            if non_oauth
+            else has_pending_seat_assignment_switch(
+                runtime.harness_name,
+                runtime.workflow_directory,
+                self.workgroup.workgroup_name,
+                self.agent_name,
+                default_model=model,
+            )
         )
         if not pending_pin and not runtime.has_pending_credential_reload():
             return False
-        await asyncio.to_thread(
-            bind_member_session_oauth_lease,
-            runtime.harness_name,
-            runtime.workflow_directory,
-            self.workgroup.workgroup_name,
-            self.agent_name,
-            default_model=model,
-        )
+        if not non_oauth:
+            await asyncio.to_thread(
+                bind_member_session_oauth_lease,
+                runtime.harness_name,
+                runtime.workflow_directory,
+                self.workgroup.workgroup_name,
+                self.agent_name,
+                default_model=model,
+            )
         had_substantive_work = await asyncio.to_thread(self.has_substantive_work_history)
         purged_stub = False
         if not had_substantive_work:

@@ -27,6 +27,8 @@ RESUME_OVERRIDE_OPTIONS = frozenset(
         "--skill",
         "--knowledge",
         "--account-profile",
+        "--account-pool",
+        "--account-concurrency-cap",
         "--cache-dir",
         "--model",
         "--effort",
@@ -47,6 +49,8 @@ CHECK_REJECTED_OPTIONS = frozenset(
         "--ssh",
         "--attach-inner",
         "--account-profile",
+        "--account-pool",
+        "--account-concurrency-cap",
         "--max-attempts",
         "--elastic-slots",
         "--no-elastic-slots",
@@ -410,6 +414,38 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                 f"{config.workflow.entry_effort!r} (supported: {supported_list})."
             )
 
+    if (
+        type(config.workflow.account_concurrency_cap) is not int
+        or config.workflow.account_concurrency_cap < 1
+    ):
+        _usage_error("--account-concurrency-cap must be at least 1.")
+
+    if config.workflow.account_pools:
+        from forersi.agent_runtimes.account_profiles import (
+            parse_cli_account_pool_specs,
+            validate_cli_account_pool_specs,
+        )
+
+        try:
+            parse_cli_account_pool_specs(
+                config.workflow.account_pools,
+                default_harness=config.workflow.harness_or_default,
+            )
+            if config.workflow.harness is not None:
+                validate_cli_account_pool_specs(
+                    config.workflow.account_pools,
+                    default_harness=config.workflow.harness_or_default,
+                )
+            else:
+                prefixed_pool_specs = _extract_prefixed_spec_groups(config.workflow.account_pools)
+                if prefixed_pool_specs:
+                    validate_cli_account_pool_specs(
+                        prefixed_pool_specs,
+                        default_harness=config.workflow.harness_or_default,
+                    )
+        except ValueError as error:
+            _usage_error(str(error))
+
     if config.workflow.account_profiles:
         from forersi.agent_runtimes.account_profiles import (
             parse_cli_account_profile_specs,
@@ -427,9 +463,7 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                     default_harness=config.workflow.harness_or_default,
                 )
             else:
-                prefixed_specs = tuple(
-                    spec for spec in config.workflow.account_profiles if ":" in spec
-                )
+                prefixed_specs = _extract_prefixed_spec_groups(config.workflow.account_profiles)
                 if prefixed_specs:
                     validate_cli_account_profile_specs(
                         prefixed_specs,
@@ -437,6 +471,25 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
                     )
         except ValueError as error:
             _usage_error(str(error))
+
+
+def _extract_prefixed_spec_groups(specs: Sequence[str]) -> tuple[str, ...]:
+    """Extract only harness-prefixed spec groups (carrying harness across commas within each group)."""
+    prefixed: list[str] = []
+    for raw in specs:
+        for group in raw.split(";"):
+            cleaned = group.strip()
+            if not cleaned:
+                continue
+            first_token = cleaned.split(",", 1)[0].strip()
+            if ":" in first_token:
+                prefixed.append(cleaned)
+            else:
+                for token in cleaned.split(","):
+                    stripped = token.strip()
+                    if ":" in stripped:
+                        prefixed.append(stripped)
+    return tuple(prefixed)
 
 
 def supplied_option_names(arguments: Sequence[str]) -> set[str]:

@@ -18,9 +18,12 @@ from loguru import logger
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     SIGNED_OUT_PROFILE_ID,
+    CredentialMode,
     describe_session_auth,
     describe_session_oauth_pool,
     is_member_mid_conversation,
+    is_non_oauth_auth_mode,
+    is_non_oauth_session_auth,
     list_account_profiles,
     normalize_member_base_seat,
     resolve_member_session_oauth_profile_id,
@@ -1023,7 +1026,7 @@ def _describe_member_bound_account(
         return (None, None)
     normalized = normalize_budget_harness_key(harness_key)
     auth_snap = describe_session_auth(normalized, workflow_directory, default_model=default_model)
-    if auth_snap.mode == "api_key" and auth_snap.healthy_keys:
+    if auth_snap.mode == CredentialMode.API_KEY:
         entry = select_member_session_api_key(
             normalized,
             workflow_directory,
@@ -1034,6 +1037,8 @@ def _describe_member_bound_account(
         if entry is not None:
             return (f"api_key:{entry.fingerprint[:8]}", f"API {entry.masked_tail}")
         return ("api_key:exhausted", "API key")
+    if is_non_oauth_auth_mode(auth_snap.mode, normalized):
+        return ("default", None)
     if normalized not in ISOLATED_PROFILE_HARNESSES:
         return ("default", None)
 
@@ -1087,7 +1092,7 @@ def _collect_session_oauth_pools_summary(
     for harness in sorted(ISOLATED_PROFILE_HARNESSES):
         if harness not in active_harnesses:
             continue
-        if describe_session_auth(harness, session_directory).mode == "api_key":
+        if is_non_oauth_session_auth(harness, session_directory):
             continue
         pool = describe_session_oauth_pool(harness, session_directory)
         if not pool.enabled_profiles:

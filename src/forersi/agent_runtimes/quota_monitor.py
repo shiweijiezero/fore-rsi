@@ -47,7 +47,6 @@ from forersi.agent_runtimes.account_profiles.quota_ledger import (
     AccountQuota,
     ProfileRunwayAssessment,
     QuotaReading,
-    QuotaWindowPolicy,
     active_profile_weighted_loads,
     currency_pool_matches_model,
     depleted_quota_reset_timestamp,
@@ -58,7 +57,6 @@ from forersi.agent_runtimes.account_profiles.quota_ledger import (
     peek_cached_account_quota,
     persist_quota_snapshot,
     quota_pool_matches_model,
-    quota_window_policy_for_harness,
     read_fresh_quota_snapshot,
     should_probe_profile_quota,
 )
@@ -85,7 +83,6 @@ __all__ = [
     "AccountQuota",
     "ProfileRunwayAssessment",
     "QuotaReading",
-    "QuotaWindowPolicy",
     "currency_pool_matches_model",
     "ensure_session_pool_quotas_fresh",
     "evaluate_profile_runway_slack",
@@ -94,7 +91,6 @@ __all__ = [
     "peek_cached_account_quota",
     "query_depleted_profile_reset_at",
     "quota_pool_matches_model",
-    "quota_window_policy_for_harness",
     "refresh_account",
     "schedule_session_pool_quota_probe",
 ]

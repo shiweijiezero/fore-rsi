@@ -24,6 +24,7 @@ import zlib
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
+from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal, cast
@@ -73,6 +74,7 @@ __all__ = [
     "SESSION_OAUTH_PROFILES_FILENAME",
     "SESSION_SINGLE_API_KEY_FILENAME",
     "ApiKeyProbeError",
+    "CredentialMode",
     "SessionApiKeyEntry",
     "SessionAuthMode",
     "clear_session_auth_override",
@@ -81,6 +83,8 @@ __all__ = [
     "describe_session_auth",
     "has_explicit_env_credentials",
     "infer_enclosing_session_dir",
+    "is_non_oauth_auth_mode",
+    "is_non_oauth_session_auth",
     "is_offline_verification_sandbox",
     "match_seat_assignment",
     "materialize_session_key_home",
@@ -96,7 +100,19 @@ __all__ = [
     "split_member_reference",
 ]
 
+
+class CredentialMode(StrEnum):
+    """Explicit orthogonal credential mode separating OAuth subscriptions from pay-as-you-go API keys."""
+
+    DEFAULT = "default"
+    OAUTH_SUBSCRIPTION = "oauth"
+    API_KEY = "api_key"
+
+
 type SessionAuthMode = Literal["default", "oauth", "api_key"]
+_EXPLICIT_OAUTH_POLICY_KEYS: frozenset[str] = frozenset(
+    {"enabled_profiles", "pool_order", "pool_name", "explicit_all", "assignments"}
+)
 type _ProbeVerdictStatus = Literal[
     "ok",
     "rate_limited_burst",
@@ -447,6 +463,27 @@ def has_explicit_env_credentials(harness_key: str) -> bool:
     )
 
 
+def is_non_oauth_auth_mode(
+    mode: SessionAuthMode | CredentialMode,
+    harness_key: str,
+) -> bool:
+    """Single-owner check: `True` for explicit `API_KEY` or ambient singular env API keys (`DEFAULT` + env)."""
+    return mode == CredentialMode.API_KEY or (
+        mode == CredentialMode.DEFAULT and has_explicit_env_credentials(harness_key)
+    )
+
+
+def is_non_oauth_session_auth(
+    harness_key: str,
+    session_directory: Path | None = None,
+    *,
+    default_model: str | None = None,
+) -> bool:
+    """Single-owner check: `True` when `(harness_key, session_directory)` is non-OAuth (explicit or ambient API key)."""
+    auth = describe_session_auth(harness_key, session_directory, default_model=default_model)
+    return is_non_oauth_auth_mode(auth.mode, harness_key)
+
+
 def _parse_api_keys_input(
     harness_key: str,
     raw_text: str,
@@ -722,7 +759,14 @@ def describe_session_auth(
                                 normalized, "api_key", (entry,), (entry,), {}, {}, "file"
                             )
 
-    if any((harness_dir / SESSION_OAUTH_PROFILES_FILENAME).is_file() for harness_dir in candidates):
+    if any(
+        isinstance(
+            raw_oauth := read_stat_cached_json(harness_dir / SESSION_OAUTH_PROFILES_FILENAME),
+            Mapping,
+        )
+        and any(key in raw_oauth for key in _EXPLICIT_OAUTH_POLICY_KEYS)
+        for harness_dir in candidates
+    ):
         return _SessionAuthSnapshot(normalized, "oauth", (), (), {}, {}, "file")
 
     if env_entries := _load_env_keys(normalized, pi_provider=pi_provider):

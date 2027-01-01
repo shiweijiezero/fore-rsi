@@ -657,15 +657,25 @@ def _handle_control_command(
                 )
     elif kind == "account_control" and (payload_b64 := str(msg.get("payload_b64") or "").strip()):
         py = resolve_workflow_record_python(_read_json(rec_file), session_directory=target_dir)
+        argv = [
+            py,
+            "-m",
+            "forersi.agent_runtimes.account_profiles.pool_bridge",
+            "--apply-account-control",
+            str(target_dir),
+            payload_b64,
+        ]
+        action_name = ""
+        with suppress(ValueError, UnicodeError):
+            decoded_ctrl = json.loads(base64.b64decode(payload_b64).decode("utf-8"))
+            if isinstance(decoded_ctrl, Mapping):
+                action_name = str(decoded_ctrl.get("action") or "").strip().lower()
+        # Quota refresh probes run asynchronously off the responder main loop so delta/keepalive frames never stall.
+        if action_name == "refresh_quotas":
+            _spawn_checked_background(argv, cmd_name="account_control", timeout_seconds=90.0)
+            return
         res = subprocess.run(
-            [
-                py,
-                "-m",
-                "forersi.agent_runtimes.account_profiles.pool_bridge",
-                "--apply-account-control",
-                str(target_dir),
-                payload_b64,
-            ],
+            argv,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,

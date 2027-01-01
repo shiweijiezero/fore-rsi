@@ -1210,7 +1210,9 @@ async def stage_managed_inner_session_files(
             workflow.session_directory,
             inner_dir,
             fallback_specs=workflow.config.account_profiles,
+            fallback_pool_specs=workflow.config.account_pools,
             default_harness=workflow.config.harness_or_default,
+            account_concurrency_cap=None,
         )
 
     base_sub: TaskSubmission | None = None

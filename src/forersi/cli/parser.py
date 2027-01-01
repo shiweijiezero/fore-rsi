@@ -82,6 +82,7 @@ def parse_args(args: Sequence[str] | None = None) -> Config:
     arguments = coalesce_repeated_option(arguments, "--skill")
     arguments = coalesce_repeated_option(arguments, "--knowledge")
     arguments = coalesce_repeated_option(arguments, "--account-profile", join_separator=";")
+    arguments = coalesce_repeated_option(arguments, "--account-pool", join_separator=";")
     if arguments == ["--version"]:
         print(f"forersi {_forersi_version()}")
         raise SystemExit(0)

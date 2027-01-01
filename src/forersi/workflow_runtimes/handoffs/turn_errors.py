@@ -26,8 +26,10 @@ from forersi.agent_runtimes.account_profiles import (
     INVALID_API_KEY_RE,
     QUOTA_EXHAUSTED_RE,
     SESSION_AUTH_EXPIRED_RE,
+    AccountLockTimeoutError,
     classify_profile_quota_or_auth_fault,
     is_burst_rate_limit_fault,
+    is_lock_timeout_detail,
     parse_burst_retry_delay_seconds,
 )
 from forersi.agent_runtimes.antigravity.customizations import is_known_agy_model
@@ -310,6 +312,8 @@ def classify_turn_error(
     if isinstance(error, AgentNonRetryableTurnError):
         return error, 0.0
     detail = str(error).strip() or type(error).__name__
+    if isinstance(error, AccountLockTimeoutError) or is_lock_timeout_detail(detail):
+        return AgentTransientTurnError(f"{agent_label} lock contention: {detail}"), 2.0
     if CONTEXT_OVERFLOW_RE.search(detail):
         return AgentContextOverflowError(f"{agent_label} context window exceeded: {detail}"), 0.0
     is_quota_phrase, _ = classify_profile_quota_or_auth_fault(detail)
