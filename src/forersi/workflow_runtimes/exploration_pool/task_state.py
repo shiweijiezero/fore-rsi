@@ -31,18 +31,15 @@ TASK_ELAPSED_FILENAME = "elapsed.json"
 REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 DEFAULT_MAX_INFLIGHT_SYNTHESES = 2
 DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES = 3
-DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS = 2
 DEFAULT_KNOWLEDGE_CURATION_INTERVAL = 6
 CADENCE_CONSTRAINT_FIELDS: tuple[str, ...] = (
     "max_inflight_syntheses",
     "min_non_merge_nodes_between_syntheses",
-    "max_concurrent_direction_selections",
     "knowledge_curation_interval",
 )
 CADENCE_DEFAULT_VALUES: Mapping[str, int] = {
     "max_inflight_syntheses": DEFAULT_MAX_INFLIGHT_SYNTHESES,
     "min_non_merge_nodes_between_syntheses": DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
-    "max_concurrent_direction_selections": DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
     "knowledge_curation_interval": DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
 }
 
@@ -178,11 +175,10 @@ class TaskBudgets:
 
 @dataclass(frozen=True, slots=True)
 class ExplorationCadencePolicy:
-    """Resolved search-tree synthesis concurrency, merge spacing, direction-selection concurrency, and knowledge cadence."""
+    """Resolved search-tree synthesis concurrency, merge spacing, and knowledge cadence."""
 
     max_inflight_syntheses: int = DEFAULT_MAX_INFLIGHT_SYNTHESES
     min_non_merge_nodes_between_syntheses: int = DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES
-    max_concurrent_direction_selections: int = DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS
     knowledge_curation_interval: int = DEFAULT_KNOWLEDGE_CURATION_INTERVAL
     has_overrides: bool = False
 
@@ -849,11 +845,6 @@ def parse_task_exploration_policy(
             minimum=0,
             default=DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
         ),
-        max_concurrent_direction_selections=_coerce_non_negative_int(
-            constraints.get("max_concurrent_direction_selections"),
-            minimum=1,
-            default=DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
-        ),
         knowledge_curation_interval=resolved_kb,
     )
 
@@ -931,25 +922,21 @@ def resolve_exploration_cadence_policy(
 
     ovr_max = _opt_int("max_inflight_syntheses_override", minimum=0)
     ovr_gap = _opt_int("min_non_merge_nodes_between_syntheses_override", minimum=0)
-    ovr_dir = _opt_int("max_concurrent_direction_selections_override", minimum=1)
     ovr_kb = _opt_int("knowledge_curation_interval_override", minimum=0)
-    if ovr_max is None and ovr_gap is None and ovr_dir is None and ovr_kb is None:
+    if ovr_max is None and ovr_gap is None and ovr_kb is None:
         return declared_now
 
     eff_max = ovr_max if ovr_max is not None else declared_now.max_inflight_syntheses
     eff_gap = ovr_gap if ovr_gap is not None else declared_now.min_non_merge_nodes_between_syntheses
-    eff_dir = ovr_dir if ovr_dir is not None else declared_now.max_concurrent_direction_selections
     eff_kb = ovr_kb if ovr_kb is not None else declared_now.knowledge_curation_interval
     has_overrides = (
         (ovr_max is not None and ovr_max != declared_now.max_inflight_syntheses)
         or (ovr_gap is not None and ovr_gap != declared_now.min_non_merge_nodes_between_syntheses)
-        or (ovr_dir is not None and ovr_dir != declared_now.max_concurrent_direction_selections)
         or (ovr_kb is not None and ovr_kb != declared_now.knowledge_curation_interval)
     )
     return ExplorationCadencePolicy(
         max_inflight_syntheses=eff_max,
         min_non_merge_nodes_between_syntheses=eff_gap,
-        max_concurrent_direction_selections=eff_dir,
         knowledge_curation_interval=eff_kb,
         has_overrides=has_overrides,
     )

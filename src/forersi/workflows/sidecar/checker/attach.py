@@ -497,8 +497,6 @@ class AttachedCheckerSidecar:
                 if item.status not in ("exploring", "queued_for_experiment", "experimenting"):
                     continue
                 active_eids.add(eid)
-                if eid != BASELINE_ID and not item.direction_committed:
-                    continue
                 if eid in self._active_review_ids or eid in self._inflight_spot_checks:
                     continue
                 retry_at = self._spot_check_retry_after.get(eid)

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import builtins
 import json
-import math
 import re
 import sqlite3
 import threading
@@ -44,10 +43,7 @@ from forersi.workflow_runtimes.exploration_pool.models import (
     ExplorationItem,
     ExplorationItemStatus,
     SessionProgress,
-    claim_uncovered_active_work_window,
     exploration_item_directory,
-    latest_closed_overlap_end,
-    merge_closed_active_work_interval,
 )
 from forersi.workflow_runtimes.exploration_pool.record_markdown import (
     record_markdown,
@@ -270,8 +266,6 @@ class ExplorationPool:
         self.cached_items_by_id: dict[str, ExplorationItem] = {}
         self.cached_catalog: tuple[dict[str, object], ...] | None = None
         self.cached_catalog_landmarks: tuple[ReferenceLandmark, ...] | None = None
-        self.active_work_span_counts: dict[str, int] = {}
-        self.closed_active_work_spans: dict[str, list[tuple[float, float]]] = {}
         self.progress_field_cache: dict[str, tuple[object, DatabaseCommitToken | None]] = {}
         self._cached_progress_token: DatabaseCommitToken | None = None
         self._cached_session_progress: SessionProgress = SessionProgress()
@@ -523,7 +517,7 @@ class ExplorationPool:
     ) -> str:
         """Register a new exploration node, write its Markdown files, and return its assigned ID.
 
-        Called by `submit_exploration_item` when registering baseline `#0` or a candidate proposal.
+        Called by `open_node` when registering baseline `#0` or a candidate proposal.
         When `exploration.code_workspace_path` is `None` and `workspace_root` is supplied, allocates
         a matching `<workspace_root>/<id>/` directory atomically inside the same transaction.
 
@@ -641,7 +635,6 @@ class ExplorationPool:
         exploration.measured_at_seconds = item.measured_at_seconds
         exploration.completed_at_seconds = item.completed_at_seconds
         exploration.active_work_seconds = item.active_work_seconds
-        exploration.active_work_started_at_seconds = item.active_work_started_at_seconds
         exploration.evaluation_step = item.evaluation_step
         is_settled_insert = item.status in SETTLED_EXPLORATION_STATUSES and not item.cleanup_pending
         if is_settled_insert and self.on_settled is not None:
@@ -839,9 +832,9 @@ class ExplorationPool:
             raise ValueError(
                 "Confirm experiment resource cleanup before starting another evaluation round."
             )
-        if item.status not in ("exploring", "selecting"):
+        if item.status != "exploring":
             raise ValueError(
-                f"Can only {mode} an 'exploring' or 'selecting' node (got status={item.status!r} on #{item.exploration_id})."
+                f"Can only {mode} an 'exploring' node (got status={item.status!r} on #{item.exploration_id})."
             )
 
         assert item.exploration_id is not None
@@ -1035,7 +1028,7 @@ class ExplorationPool:
                     "queued_for_experiment",
                     "experimenting",
                 ):
-                    updates["status"] = "exploring" if item.direction_committed else "selecting"
+                    updates["status"] = "exploring"
 
                 last_summary = next(
                     (
@@ -1418,9 +1411,6 @@ class ExplorationPool:
                 (BASELINE_ID,),
             )
             removed_dir = self.item_directory(BASELINE_ID)
-        with self.cache_lock:
-            self.active_work_span_counts.pop(BASELINE_ID, None)
-            self.closed_active_work_spans.pop(BASELINE_ID, None)
         if removed_dir is not None and removed_dir.is_dir():
             remove_directory_tree(removed_dir, ignore_errors=True)
         return True
@@ -1872,7 +1862,8 @@ class ExplorationPool:
         measured_at_override: object,
         undo: ExitStack,
     ) -> dict[str, object]:
-        """Stamp `completed_at_seconds` and fold any open 1D active-work span when `candidate` settles."""
+        """Stamp `completed_at_seconds` when `candidate` transitions into a settled status."""
+        _ = exploration_id, undo
         if candidate.status not in SETTLED_EXPLORATION_STATUSES:
             return {}
         timing_patches: dict[str, object] = {}
@@ -1891,405 +1882,11 @@ class ExplorationPool:
             timing_patches["completed_at_seconds"] = round(
                 max(now, meas_ref, candidate.started_at_seconds or 0.0), 3
             )
-        with self.cache_lock:
-            previous_span_count = self.active_work_span_counts.get(exploration_id, 0)
-            previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
-            if candidate.active_work_started_at_seconds is not None:
-                span_start = float(candidate.active_work_started_at_seconds)
-                span_delta = 0.0
-                if now is not None and math.isfinite(now):
-                    end_val = round(max(span_start, now), 3)
-                    span_delta, merged_intervals = claim_uncovered_active_work_window(
-                        previous_intervals,
-                        span_start,
-                        end_val,
-                    )
-                    self.closed_active_work_spans[exploration_id] = merged_intervals
-                if (
-                    now is not None
-                    and math.isfinite(now)
-                    and "active_work_seconds" not in merged_changes
-                ):
-                    timing_patches["active_work_seconds"] = round(
-                        float(candidate.active_work_seconds or 0.0) + span_delta, 3
-                    )
-                timing_patches["active_work_started_at_seconds"] = None
-            self.active_work_span_counts.pop(exploration_id, None)
-
-        def restore_settle_spans() -> None:
-            with self.cache_lock:
-                if previous_span_count > 0:
-                    self.active_work_span_counts[exploration_id] = previous_span_count
-                self.restore_closed_active_work_spans(exploration_id, previous_intervals)
-
-        undo.callback(restore_settle_spans)
         return timing_patches
 
     # ------------------------------------------------------------------
-    # 1D active-work span tracking and session progress mutations
+    # Session progress mutations
     # ------------------------------------------------------------------
-
-    def clear_open_active_work_spans(self) -> None:
-        """Fold any open active-work spans from a prior process or pause into `active_work_seconds`."""
-        if self.read_only:
-            return
-        with self.cache_lock:
-            self.active_work_span_counts.clear()
-            self.closed_active_work_spans.clear()
-        if not any(item.active_work_started_at_seconds is not None for item in self.list()):
-            return
-        now = self.sample_elapsed_seconds()
-        with self.write_transaction(notify=False) as (database, undo):
-            open_rows = database.execute(
-                "SELECT exploration_id FROM explorations "
-                "WHERE active_work_started_at_seconds IS NOT NULL"
-            ).fetchall()
-            for row in open_rows:
-                exploration_id = str(row["exploration_id"])
-                item = self.fetch_item(database, exploration_id)
-                span_start = item.active_work_started_at_seconds
-                if span_start is None:
-                    continue
-                updates: dict[str, object] = {"active_work_started_at_seconds": None}
-                if now is not None and math.isfinite(now):
-                    end_cap = (
-                        min(now, float(item.completed_at_seconds))
-                        if exploration_id != BASELINE_ID
-                        and item.status in SETTLED_EXPLORATION_STATUSES
-                        and item.completed_at_seconds is not None
-                        else now
-                    )
-                    delta = max(0.0, end_cap - float(span_start))
-                    updates["active_work_seconds"] = round(
-                        float(item.active_work_seconds or 0.0) + delta, 3
-                    )
-                self.persist_active_work_updates(database, undo, exploration_id, item, updates)
-
-    def begin_active_work_span(
-        self,
-        exploration_id: str | None,
-        *,
-        started_at_elapsed: float | None = None,
-        allow_settled: bool = False,
-    ) -> None:
-        """Open or reference-count a 1D active-work span on `exploration_id` on the session clock."""
-        if not exploration_id or self.read_only:
-            return
-        start_ts = (
-            float(started_at_elapsed)
-            if started_at_elapsed is not None
-            else self.sample_elapsed_seconds()
-        )
-        if start_ts is None or not math.isfinite(start_ts):
-            return
-        with self.cache_lock:
-            previous_count = self.active_work_span_counts.get(exploration_id, 0)
-            if previous_count > 0:
-                self.active_work_span_counts[exploration_id] = previous_count + 1
-        if previous_count > 0:
-            if started_at_elapsed is not None and start_ts is not None and math.isfinite(start_ts):
-                self.extend_active_work_span_start(
-                    exploration_id,
-                    start_ts,
-                    allow_settled=allow_settled,
-                )
-            return
-        with suppress(FileNotFoundError), self.write_transaction(notify=False) as (database, undo):
-            item = self.fetch_item(database, exploration_id)
-            if not allow_settled and item.status in SETTLED_EXPLORATION_STATUSES:
-                return
-            with self.cache_lock:
-                live_count = self.active_work_span_counts.get(exploration_id, 0)
-                previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
-                self.active_work_span_counts[exploration_id] = live_count + 1
-
-            def restore_begin_state() -> None:
-                with self.cache_lock:
-                    if live_count > 0:
-                        self.active_work_span_counts[exploration_id] = live_count
-                    else:
-                        self.active_work_span_counts.pop(exploration_id, None)
-                    self.restore_closed_active_work_spans(exploration_id, previous_intervals)
-
-            undo.callback(restore_begin_state)
-            if start_ts is not None and math.isfinite(start_ts):
-                requested_start = round(max(0.0, start_ts), 3)
-                if item.active_work_started_at_seconds is None:
-                    overlap_end = latest_closed_overlap_end(previous_intervals, requested_start)
-                    open_start = (
-                        max(requested_start, overlap_end)
-                        if overlap_end is not None
-                        else requested_start
-                    )
-                    pre_credit = 0.0
-                    if open_start > requested_start:
-                        pre_credit, merged_intervals = claim_uncovered_active_work_window(
-                            previous_intervals,
-                            requested_start,
-                            open_start,
-                        )
-                        with self.cache_lock:
-                            self.closed_active_work_spans[exploration_id] = merged_intervals
-                    updates: dict[str, object] = {"active_work_started_at_seconds": open_start}
-                    if pre_credit > 0.0:
-                        updates["active_work_seconds"] = round(
-                            float(item.active_work_seconds or 0.0) + pre_credit, 3
-                        )
-                    if (backdated := self.backdated_started_at(item, requested_start)) is not None:
-                        updates["started_at_seconds"] = backdated
-                    self.persist_active_work_updates(
-                        database,
-                        undo,
-                        exploration_id,
-                        item,
-                        updates,
-                        sync_progress=pre_credit > 0.0,
-                    )
-                elif started_at_elapsed is not None and requested_start < float(
-                    item.active_work_started_at_seconds
-                ):
-                    current_open = float(item.active_work_started_at_seconds)
-                    overlap_end = latest_closed_overlap_end(
-                        previous_intervals,
-                        requested_start,
-                        upper_bound=current_open,
-                    )
-                    new_open = min(
-                        current_open,
-                        max(requested_start, overlap_end)
-                        if overlap_end is not None
-                        else requested_start,
-                    )
-                    pre_credit = 0.0
-                    if new_open > requested_start:
-                        pre_credit, merged_intervals = claim_uncovered_active_work_window(
-                            previous_intervals,
-                            requested_start,
-                            new_open,
-                        )
-                        with self.cache_lock:
-                            self.closed_active_work_spans[exploration_id] = merged_intervals
-                    updates = {"active_work_started_at_seconds": new_open}
-                    if pre_credit > 0.0:
-                        updates["active_work_seconds"] = round(
-                            float(item.active_work_seconds or 0.0) + pre_credit, 3
-                        )
-                    if (backdated := self.backdated_started_at(item, requested_start)) is not None:
-                        updates["started_at_seconds"] = backdated
-                    self.persist_active_work_updates(
-                        database,
-                        undo,
-                        exploration_id,
-                        item,
-                        updates,
-                        sync_progress=pre_credit > 0.0,
-                        require_open_span=True,
-                    )
-
-    def extend_active_work_span_start(
-        self,
-        exploration_id: str | None,
-        started_at_elapsed: float,
-        *,
-        allow_settled: bool = False,
-    ) -> None:
-        """Widen an already-open 1D active-work span start backward to `started_at_elapsed`."""
-        if not exploration_id or self.read_only or not math.isfinite(started_at_elapsed):
-            return
-        requested_start = round(max(0.0, float(started_at_elapsed)), 3)
-        with suppress(FileNotFoundError), self.write_transaction(notify=False) as (database, undo):
-            item = self.fetch_item(database, exploration_id)
-            if not allow_settled and item.status in SETTLED_EXPLORATION_STATUSES:
-                return
-            if item.active_work_started_at_seconds is None:
-                updates_init: dict[str, object] = {
-                    "active_work_started_at_seconds": requested_start,
-                }
-                if (backdated := self.backdated_started_at(item, requested_start)) is not None:
-                    updates_init["started_at_seconds"] = backdated
-                self.persist_active_work_updates(
-                    database,
-                    undo,
-                    exploration_id,
-                    item,
-                    updates_init,
-                    sync_progress=False,
-                )
-                return
-            current_open = float(item.active_work_started_at_seconds)
-            if requested_start >= current_open:
-                return
-            with self.cache_lock:
-                previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
-            undo.callback(self.restore_closed_active_work_spans, exploration_id, previous_intervals)
-            overlap_end = latest_closed_overlap_end(
-                previous_intervals,
-                requested_start,
-                upper_bound=current_open,
-            )
-            new_open = min(
-                current_open,
-                max(requested_start, overlap_end) if overlap_end is not None else requested_start,
-            )
-            pre_credit = 0.0
-            if new_open > requested_start:
-                pre_credit, merged_intervals = claim_uncovered_active_work_window(
-                    previous_intervals,
-                    requested_start,
-                    new_open,
-                )
-                with self.cache_lock:
-                    self.closed_active_work_spans[exploration_id] = merged_intervals
-            updates: dict[str, object] = {"active_work_started_at_seconds": new_open}
-            if pre_credit > 0.0:
-                updates["active_work_seconds"] = round(
-                    float(item.active_work_seconds or 0.0) + pre_credit, 3
-                )
-            if (backdated := self.backdated_started_at(item, requested_start)) is not None:
-                updates["started_at_seconds"] = backdated
-            self.persist_active_work_updates(
-                database,
-                undo,
-                exploration_id,
-                item,
-                updates,
-                sync_progress=pre_credit > 0.0,
-                require_open_span=True,
-            )
-
-    def end_active_work_span(
-        self,
-        exploration_id: str | None,
-        *,
-        ended_at_elapsed: float | None = None,
-    ) -> None:
-        """Close one reference on `exploration_id`'s 1D active-work span; credit only on `1 -> 0`."""
-        if not exploration_id or self.read_only:
-            return
-        with self.cache_lock:
-            current_count = self.active_work_span_counts.get(exploration_id, 0)
-            if current_count > 1:
-                self.active_work_span_counts[exploration_id] = current_count - 1
-                return
-        end_ts = (
-            float(ended_at_elapsed)
-            if ended_at_elapsed is not None
-            else self.sample_elapsed_seconds()
-        )
-        with suppress(FileNotFoundError), self.write_transaction(notify=False) as (database, undo):
-            with self.cache_lock:
-                live_count = self.active_work_span_counts.get(exploration_id, 0)
-                if live_count > 1:
-                    self.active_work_span_counts[exploration_id] = live_count - 1
-                    return
-                previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
-                self.active_work_span_counts.pop(exploration_id, None)
-
-            def restore_span_state() -> None:
-                with self.cache_lock:
-                    if live_count > 0:
-                        self.active_work_span_counts[exploration_id] = live_count
-                    self.restore_closed_active_work_spans(exploration_id, previous_intervals)
-
-            undo.callback(restore_span_state)
-            item = self.fetch_item(database, exploration_id)
-            span_start = item.active_work_started_at_seconds
-            if span_start is None:
-                return
-            updates: dict[str, object] = {"active_work_started_at_seconds": None}
-            if end_ts is not None and math.isfinite(end_ts):
-                end_val = round(max(float(span_start), end_ts), 3)
-                claimed, merged_intervals = claim_uncovered_active_work_window(
-                    previous_intervals,
-                    float(span_start),
-                    end_val,
-                )
-                with self.cache_lock:
-                    self.closed_active_work_spans[exploration_id] = merged_intervals
-                updates["active_work_seconds"] = round(
-                    float(item.active_work_seconds or 0.0) + claimed, 3
-                )
-            self.persist_active_work_updates(database, undo, exploration_id, item, updates)
-
-    def claim_active_work_segment(
-        self,
-        exploration_id: str,
-        started_clock: float,
-        ended_clock: float,
-        *,
-        max_seconds: float | None = None,
-        earliest_started_at: float | None = None,
-        notify: bool = False,
-    ) -> float:
-        """Claim uncovered 1D active-work seconds on `exploration_id` within `[started_clock, ended_clock]`."""
-        if (
-            not exploration_id
-            or self.read_only
-            or not math.isfinite(started_clock)
-            or not math.isfinite(ended_clock)
-        ):
-            return 0.0
-        segment_start = max(0.0, float(started_clock))
-        segment_end = float(ended_clock)
-        if segment_end <= segment_start:
-            return 0.0
-        with suppress(FileNotFoundError), self.write_transaction(notify=notify) as (database, undo):
-            item = self.fetch_item(database, exploration_id)
-            if exploration_id != BASELINE_ID and item.status in SETTLED_EXPLORATION_STATUSES:
-                if (
-                    item.completed_at_seconds is None
-                    or float(item.completed_at_seconds) <= segment_start
-                ):
-                    return 0.0
-                segment_end = min(segment_end, float(item.completed_at_seconds))
-                if segment_end <= segment_start:
-                    return 0.0
-            with self.cache_lock:
-                previous_intervals = list(self.closed_active_work_spans.get(exploration_id, ()))
-            effective_intervals = previous_intervals
-            if item.active_work_started_at_seconds is not None:
-                open_start = float(item.active_work_started_at_seconds)
-                if open_start < segment_end:
-                    effective_intervals = merge_closed_active_work_interval(
-                        previous_intervals,
-                        open_start,
-                        segment_end,
-                    )
-            claimed, _ = claim_uncovered_active_work_window(
-                effective_intervals,
-                segment_start,
-                segment_end,
-                max_seconds=max_seconds,
-            )
-            if claimed <= 0.0:
-                return 0.0
-            closed_cap = (
-                min(segment_end, float(item.active_work_started_at_seconds))
-                if item.active_work_started_at_seconds is not None
-                else segment_end
-            )
-            _, new_closed = claim_uncovered_active_work_window(
-                previous_intervals,
-                segment_start,
-                closed_cap,
-                max_seconds=claimed,
-            )
-            with self.cache_lock:
-                self.closed_active_work_spans[exploration_id] = new_closed
-            undo.callback(self.restore_closed_active_work_spans, exploration_id, previous_intervals)
-            updates: dict[str, object] = {
-                "active_work_seconds": round(float(item.active_work_seconds or 0.0) + claimed, 3)
-            }
-            backdate_ref = (
-                float(earliest_started_at)
-                if earliest_started_at is not None and math.isfinite(earliest_started_at)
-                else segment_start
-            )
-            if (backdated := self.backdated_started_at(item, backdate_ref)) is not None:
-                updates["started_at_seconds"] = backdated
-            self.persist_active_work_updates(database, undo, exploration_id, item, updates)
-            return claimed
-        return 0.0
 
     def set_experiment_blocker(
         self,
@@ -2322,65 +1919,6 @@ class ExplorationPool:
                 "UPDATE session_progress SET experiment_blocker = ?, blocked_experiments = ? WHERE id = 1",
                 (normalized_reason, json.dumps(list(normalized_blocked))),
             )
-
-    @staticmethod
-    def backdated_started_at(
-        item: ExplorationItem,
-        candidate_start: float | None,
-    ) -> float | None:
-        """Return a clamped earlier `started_at_seconds` when `item` is eligible for backdating."""
-        if (
-            candidate_start is None
-            or not math.isfinite(candidate_start)
-            or (item.reused_from is not None and item.status in SETTLED_EXPLORATION_STATUSES)
-            or item.started_at_seconds is None
-        ):
-            return None
-        clamped = round(max(0.0, float(candidate_start)), 3)
-        return clamped if clamped < float(item.started_at_seconds) else None
-
-    def persist_active_work_updates(
-        self,
-        database: sqlite3.Connection,
-        undo: ExitStack,
-        exploration_id: str,
-        item: ExplorationItem,
-        updates: Mapping[str, object],
-        *,
-        sync_progress: bool = True,
-        require_open_span: bool = False,
-    ) -> None:
-        """Write active-work timing fields onto `explorations`."""
-        _ = undo, sync_progress
-        updated = item.model_copy(update=dict(updates))
-        where_clause = (
-            "WHERE exploration_id = ? AND active_work_started_at_seconds IS NOT NULL"
-            if require_open_span
-            else "WHERE exploration_id = ?"
-        )
-        database.execute(
-            f"UPDATE explorations SET "
-            f"active_work_seconds = ?, active_work_started_at_seconds = ?, started_at_seconds = ? "
-            f"{where_clause}",
-            (
-                updated.active_work_seconds,
-                updated.active_work_started_at_seconds,
-                updated.started_at_seconds,
-                exploration_id,
-            ),
-        )
-
-    def restore_closed_active_work_spans(
-        self,
-        exploration_id: str,
-        previous_intervals: builtins.list[tuple[float, float]],
-    ) -> None:
-        """Restore `closed_active_work_spans[exploration_id]` when a SQLite transaction rolls back."""
-        with self.cache_lock:
-            if previous_intervals:
-                self.closed_active_work_spans[exploration_id] = previous_intervals
-            else:
-                self.closed_active_work_spans.pop(exploration_id, None)
 
     def progress_field_unchanged(self, field_name: str, expected_value: object) -> bool:
         """Return True when `session_progress` already holds `expected_value` at the current commit token."""
@@ -2678,23 +2216,10 @@ class ExplorationPool:
                     row["name"]
                     for row in database.execute("PRAGMA table_info(explorations)").fetchall()
                 }
-                added_active_work_col = "active_work_seconds" not in existing_cols
                 for col_name, col_def in ADDITIVE_EXPLORATION_COLUMNS.items():
                     if col_name not in existing_cols:
                         database.execute(
                             f"ALTER TABLE explorations ADD COLUMN {col_name} {col_def}"
-                        )
-                if added_active_work_col:
-                    now = self.sample_elapsed_seconds()
-                    if now is not None:
-                        database.execute(
-                            "UPDATE explorations "
-                            "SET active_work_seconds = ROUND(MAX(0.0, ? - started_at_seconds), 3) "
-                            "WHERE active_work_seconds IS NULL "
-                            "AND reused_from IS NULL "
-                            "AND started_at_seconds IS NOT NULL "
-                            "AND status NOT IN ('mature', 'reference', 'retired', 'rejected')",
-                            (now,),
                         )
                 validate_exploration_schema(database)
                 database.execute(

@@ -906,27 +906,6 @@ async def _apply_watchdog_decision(
             )
             report_lines.append(f"- Adjusted inner role quotas: {inner_quotas}")
 
-    # 5b. Dynamically tune Explorer SELECT_DIRECTION concurrency (default 2; 0 resets override) when requested.
-    if decision.max_concurrent_direction_selections is not None and parent is not None:
-        new_dir_cap = int(decision.max_concurrent_direction_selections)
-        cap_desc = "default (reset)" if new_dir_cap == 0 else str(new_dir_cap)
-        if resolved_inner_dir is not None:
-            await asyncio.to_thread(
-                _enqueue_cross_process_watchdog_action,
-                resolved_inner_dir,
-                {
-                    "action": "direction_concurrency",
-                    "sender": watchdog.get_full_name(),
-                    "max_concurrent_direction_selections": new_dir_cap,
-                },
-            )
-            report_lines.append(f"- Queued inner `max_concurrent_direction_selections={cap_desc}`.")
-        else:
-            cadence_hook = getattr(parent, "apply_watchdog_exploration_policy", None)
-            if callable(cadence_hook):
-                cadence_hook(max_concurrent_direction_selections=new_dir_cap)
-                report_lines.append(f"- Updated `max_concurrent_direction_selections={cap_desc}`.")
-
     # 6. Record verified platform issues into `<session>/upstream_issues.md`.
     cleaned_grad = (decision.upstream_graduation_note or "").strip()
     if cleaned_grad and parent is not None:
@@ -1345,26 +1324,6 @@ async def _execute_cross_process_watchdog_action(
                 return True
         except (ValidationError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
             logger.opt(exception=True).warning("Cross-process Watchdog restore failed: {}", exc)
-        return False
-
-    if action == "direction_concurrency":
-        raw_cap = payload.get("max_concurrent_direction_selections")
-        cadence_hook = getattr(parent, "apply_watchdog_exploration_policy", None)
-        if (
-            isinstance(raw_cap, int)
-            and not isinstance(raw_cap, bool)
-            and raw_cap >= 0
-            and callable(cadence_hook)
-        ):
-            try:
-                cadence_hook(max_concurrent_direction_selections=raw_cap)
-                return True
-            except (ValidationError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
-                logger.opt(exception=True).warning(
-                    "Cross-process Watchdog direction_concurrency={} failed: {}",
-                    raw_cap,
-                    exc,
-                )
         return False
 
     if action == "role_quotas":

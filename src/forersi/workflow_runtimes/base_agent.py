@@ -639,10 +639,6 @@ class BaseAgent:
         limit = self.agent_runtime.agent_config.max_subagents
         return limit if limit is not None else AgentConfig.DEFAULT_MAX_SUBAGENTS
 
-    def participates_in_node_active_work(self) -> bool:
-        """Return whether turns on this role may bind or block exploration-node active work."""
-        return True
-
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Return exploration ID(s) owning tokens consumed in the current turn, or `()` for session overhead."""
         return ()
@@ -3057,32 +3053,22 @@ class BaseAgent:
 
     @contextmanager
     def track_step_active_work(self) -> Generator[None]:
-        """Open or reuse the active-work scope across validation retries or an enclosing cycle."""
+        """Open or reuse the in-memory activity-slice tracker across validation retries."""
         owns_scope = self.active_turn_work is None
         if owns_scope:
             self.active_turn_work = TurnActiveWorkTracker()
-        tracker = self.active_turn_work
-        assert tracker is not None
         try:
             yield
         finally:
             if owns_scope:
-                unsynced = tracker.drain_unsynced_credits()
                 self.active_turn_work = None
-                if self.participates_in_node_active_work():
-                    self.base_workflow.on_member_step_active_work_finished(
-                        self,
-                        unsynced_credited_by_node=unsynced,
-                    )
 
     @contextmanager
     def track_turn_active_work(self) -> Generator[None]:
-        """Bracket one active native turn attempt (excluding transient backoff sleeps)."""
+        """Bracket one active native turn attempt for live status and `activity.jsonl`."""
         created_local = self.active_turn_work is None
         if created_local:
             self.active_turn_work = TurnActiveWorkTracker()
-        local_tracker = self.active_turn_work
-        assert local_tracker is not None
         self.begin_turn_active_work_attempt()
         try:
             yield
@@ -3091,51 +3077,37 @@ class BaseAgent:
                 self.end_turn_active_work_attempt()
             finally:
                 if created_local:
-                    unsynced = local_tracker.drain_unsynced_credits()
                     self.active_turn_work = None
-                    if self.participates_in_node_active_work():
-                        self.base_workflow.on_member_step_active_work_finished(
-                            self,
-                            unsynced_credited_by_node=unsynced,
-                        )
 
     def begin_turn_active_work_attempt(self) -> None:
-        """Open live active-work tracking for the start of an active LLM turn attempt."""
+        """Open lightweight in-memory activity tracking at the start of an LLM turn attempt."""
         tracker = self.active_turn_work
         if tracker is None:
             return
         self.turn_recorded_intervention = False
-        track_nodes = self.participates_in_node_active_work()
-        if track_nodes:
-            self.base_workflow.on_member_turn_attempt_started(self)
         tracker.begin_attempt(
             self.base_workflow,
             self.resolved_active_work_node_ids(),
-            track_node_work=track_nodes,
         )
         self.base_workflow.publish_agent_states()
 
     def sync_turn_active_work_bindings(self) -> None:
-        """Transition 1D pool active-work spans immediately when a tool changes node bindings mid-turn."""
+        """Update in-memory activity slices whenever a tool changes node bindings mid-turn."""
         if self.active_turn_work is not None:
-            track_nodes = self.participates_in_node_active_work()
             self.active_turn_work.sync_bindings(
                 self.base_workflow,
                 self.resolved_active_work_node_ids(),
-                track_node_work=track_nodes,
             )
             self.base_workflow.publish_agent_states()
 
     def end_turn_active_work_attempt(self) -> None:
-        """Close the active turn segment at attempt exit and notify workflow accounting hooks."""
+        """Close the active turn attempt and append slices to `runtime/activity.jsonl`."""
         tracker = self.active_turn_work
         if tracker is None or not tracker.attempt_active:
             return
-        track_nodes = self.participates_in_node_active_work()
-        reported, started_clock, ended_clock = tracker.end_attempt(
+        started_clock, ended_clock = tracker.end_attempt(
             self.base_workflow,
             self.resolved_active_work_node_ids(),
-            track_node_work=track_nodes,
         )
         slices = tracker.drain_activity_slices()
         pre_clock_total = sum(slice_pre_clock for _, _, _, slice_pre_clock in slices)
@@ -3153,13 +3125,6 @@ class BaseAgent:
                 ended_clock=slice_end,
                 pre_clock_seconds=slice_pre_clock,
                 is_intervention=was_intervention,
-            )
-        if track_nodes:
-            self.base_workflow.on_member_turn_attempt_finished(
-                self,
-                credited_by_node=reported,
-                started_clock=started_clock,
-                ended_clock=ended_clock,
             )
 
     def observe_turn_prompt_tokens(

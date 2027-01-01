@@ -31,7 +31,7 @@ Every candidate receives a structured `PublicationVerdict`:
 
 | Field | Values and role |
 | --- | --- |
-| `next_step` | Routes the explorer to `select_direction`, `reflect`, `work`, or `study` |
+| `next_step` | Routes the explorer to `study`, `reflect`, or `work` |
 | `outcome` | Settles the node as `mature`, `reference`, `retire`, or returns `revise` |
 | `feedback` | Persists actionable review notes to disk without leaking hidden holdout items or per-item failure logs |
 | `reason` | Records the node's official objective conclusion and expectation check in `record.md` and `exploration_map.md` |

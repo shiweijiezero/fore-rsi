@@ -1063,7 +1063,7 @@ def _render_active_lines(
         return []
     lines = ["## 在途活跃分支" if is_zh else "## Live In-Flight Branches", ""]
     if len(active) > MAX_MAP_ACTIVE_ITEMS:
-        # Prioritize oldest in-flight experimenting/pending_confirmation/exploring branches over fresh selecting seats.
+        # Prioritize oldest in-flight pending_confirmation/experimenting/queued/exploring branches.
         prioritized = sorted(
             enumerate(active),
             key=lambda pair: (_ACTIVE_STATUS_PRIORITY.get(pair[1].status, 6), pair[0]),

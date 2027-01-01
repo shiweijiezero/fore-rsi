@@ -147,10 +147,6 @@ class BaseCoordinatorAgent(BaseAgent):
     parse_task_tools = ExpectedToolCalls(step="parse_task", tools=frozenset({"submit_task"}))
     ROTATION_QUIET_SETTLE_SECONDS: ClassVar[float] = 1.2
 
-    def participates_in_node_active_work(self) -> bool:
-        """Operator intake and chat turns on `Coordinator` never bind or block exploration nodes."""
-        return False
-
     def __init__(
         self,
         agent_name: str,

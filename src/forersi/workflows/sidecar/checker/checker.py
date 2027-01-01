@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from forersi.agent_runtimes.tools.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage.saved_transcript import (
@@ -75,7 +75,7 @@ from forersi.workflow_runtimes.workspaces.reclamation import acquire_live_clone_
 if TYPE_CHECKING:
     from .workflow import SidecarCheckerWorkflow
 
-type CheckerNextStep = Literal["select_direction", "work", "study", "reflect"]
+type CheckerNextStep = Literal["study", "work", "reflect"]
 type CheckerOutcome = Literal["mature", "reference", "retire", "revise"]
 type SpotCheckAction = Literal["continue", "message", "retire_node"]
 type ConclusionValidator = Callable[[ExplorationItem, CheckerOutcome, str], None]
@@ -140,13 +140,21 @@ class PublicationVerdict(BaseModel):
     exploration_item_id: RequiredText
     next_step: CheckerNextStep = Field(
         description=(
-            "Where the Explorer routes next: `'select_direction'` (settled cleanly -> pick a new "
-            "branch), `'reflect'` (pause 1 lock-free turn to digest expectation misses, disproved "
-            "assumptions, or repeated pitfalls before acting next), `'work'` (revise code/fix bug, "
-            "strip failed code to salvage a verified asset, or push this branch instead of giving "
-            "up), or `'study'` (deepen primary study first)."
+            "Where the Explorer routes next: `'study'` (settled cleanly -> study primary sources "
+            "and open the next branch, or deepen study before revising), `'reflect'` (pause 1 "
+            "lock-free turn to digest expectation misses, disproved assumptions, or repeated "
+            "pitfalls before acting next), or `'work'` (revise code/fix bug, strip failed code "
+            "to salvage a verified asset, or push this branch instead of giving up)."
         ),
     )
+
+    @field_validator("next_step", mode="before")
+    @classmethod
+    def _normalize_legacy_next_step(cls, value: object) -> object:
+        if value == "select_direction":
+            return "study"
+        return value
+
     outcome: CheckerOutcome = Field(
         description=(
             "4-tier settlement or revision outcome: `'mature'` (verified trunk win, #0 baseline, "
@@ -604,9 +612,7 @@ class CheckerAgent(BaseAgent):
                     "exploration_id": spec.exploration_id,
                     "name": item.name,
                     "is_baseline": bool(spec.is_baseline),
-                    "direction_committed": bool(item.direction_committed),
                     "review_kind_label": review_kind_label,
-                    "direction_stage": "committed" if item.direction_committed else "pre-commit",
                     "checkout_path": checkout,
                     "is_isolated_checkout": spec.verification_workspace is not None,
                     "is_zero_code_diff": bool(spec.is_zero_code_diff and not spec.is_baseline),
@@ -971,25 +977,22 @@ class CheckerAgent(BaseAgent):
                     "once verified or outcome='revise' to send it back."
                 )
             if verdict.outcome in ("mature", "reference", "retire") and verdict.next_step not in (
-                "select_direction",
+                "study",
+                "reflect",
+            ):
+                raise ToolError(
+                    f"Candidate #{cid} has outcome={verdict.outcome!r}; route next_step to "
+                    "'study' or 'reflect' (use outcome='revise' to keep working on it)."
+                )
+            item = pool.get(cid, viewer="checker")
+            if verdict.outcome == "revise" and verdict.next_step not in (
+                "work",
                 "reflect",
                 "study",
             ):
                 raise ToolError(
-                    f"Candidate #{cid} has outcome={verdict.outcome!r}; route next_step to "
-                    "'select_direction', 'reflect', or 'study' (use outcome='revise' to keep working on it)."
+                    f"Candidate #{cid} has outcome='revise'; route next_step to one of ('work', 'reflect', 'study')."
                 )
-            item = pool.get(cid, viewer="checker")
-            if verdict.outcome == "revise":
-                allowed_revise_next = (
-                    ("work", "reflect", "study")
-                    if item.direction_committed
-                    else ("select_direction", "work", "reflect", "study")
-                )
-                if verdict.next_step not in allowed_revise_next:
-                    raise ToolError(
-                        f"Candidate #{cid} has outcome='revise'; route next_step to one of {allowed_revise_next!r}."
-                    )
             if (
                 verdict.outcome in ("mature", "reference")
                 and active_req.conclusion_validator is not None

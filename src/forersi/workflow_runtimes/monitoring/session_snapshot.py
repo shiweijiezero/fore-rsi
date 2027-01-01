@@ -619,13 +619,7 @@ def _top_level_root_id(
 
 def _format_lineage_summary(nodes: Sequence[NodeSnapshot]) -> str:
     """Render a compact single-line root-lineage concentration summary for non-baseline nodes."""
-    non_baseline = [
-        n
-        for n in nodes
-        if n.exploration_id != BASELINE_ID
-        and n.status != "rejected"
-        and not (n.status == "selecting" and not n.parent_ids)
-    ]
+    non_baseline = [n for n in nodes if n.exploration_id != BASELINE_ID and n.status != "rejected"]
     if not non_baseline:
         return ""
     parent_map = {n.exploration_id: n.parent_ids for n in nodes if n.status != "rejected"}

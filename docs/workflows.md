@@ -226,7 +226,7 @@ Anchor turns (Turn 1, 55% boundary rotation, model-quota failover, and task upda
 
 If your domain fits parallel exploration, benchmark evaluation, and blind promotion, subclass `TaskDefaultWorkflow` instead of building worker pools from scratch. Subclasses inherit the full exploration and evaluation runtime while letting you layer domain prompts, knowledge packages, and validation hooks:
 
-- Nonlinear 6-step `Explorer` StateGraph: Connects `STUDY`, `REFLECT`, `SELECT_DIRECTION`, `WORK`, `AWAIT_EXPERIMENT`, and `BLIND_CHECK`, allowing entry to `BLIND_CHECK` from `STUDY`, `SELECT_DIRECTION`, or `WORK`. Branches open isolated checkouts from any settled parent (`#0`, a frontier mature node, a historical node, a multi-parent merge, or a greenfield root) and reclaim checkouts after exporting `workspace.patch`.
+- Nonlinear 5-step `Explorer` StateGraph: Connects `STUDY`, `REFLECT`, `WORK`, `AWAIT_EXPERIMENT`, and `BLIND_CHECK`, allowing entry to `BLIND_CHECK` from `WORK`, `STUDY`, or `REFLECT` once a node is open. Branches open isolated checkouts directly from `STUDY`/`REFLECT` via `open_node` from any settled parent (`#0`, a frontier mature node, a historical node, a multi-parent merge, or a greenfield root) and reclaim checkouts after exporting `workspace.patch`.
 - Dual-engine primary research: Combines mounted nine-section `knowledge/` articles (plus `<category>/<slug>/` probes) with newly fetched external repos and papers in session-scoped `runtime/research/{repos,literature}` (falling back to `SharedCache` when offline pre-staged copies exist). Every role treats cards, skills, papers, vendor libraries, and prior records as falsifiable hypotheses; whenever a settled node disproves a cited card, `sidecar-knowledge-live` wakes immediately to revise or delete it in place.
 - First-principles modeling and clean rebuilds: Combines problem-structure modeling, architectural simplification from a clean parent or `#0`, cross-branch synthesis, and lock-free `STUDY` research. Inside `WORK`, explorers probe risky assumptions cheaply, queue experiments via `submit_experiment`, read raw logs and `artifacts/`, and route all acceptances or retirements through independent `Checker`.
 - Single-source SQLite lineage: `ExplorationPool` renders a structured `record.md` under 8 KB directly from `lineage.sqlite3` and projects the whole-tree overview into `explorations/exploration_map.md`.
@@ -281,13 +281,13 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             )
 ```
 
-Templates in `PACKAGE_DIR / "prompts"` override named blocks from `task-default` via `{% extends "task-default/explorer/work.j2" %}` (or `study.j2` / `select_direction.j2`).
+Templates in `PACKAGE_DIR / "prompts"` override named blocks from `task-default` via `{% extends "task-default/explorer/work.j2" %}` (or `study.j2` / `reflect.j2`).
 
 Built-in Turn-1 briefings and hot indexes summarize frontier line-count deltas against `#0`, largest modified modules, evaluation turnaround ratios, and `TaskConstraints` cadence settings. They also surface expected gains over strongest parents, unabsorbed stepping stones, top unclosed bottlenecks, and verified dead-end triples.
 
 ### Evaluation orchestration and stepping stones
 
-Each eligible `Explorer` slot receives its real `#N` (`status="selecting"`) and empty numeric workspace `workspaces/<N>/` at cycle start (legacy `<N>-<slug>/` checkouts remain compatible). Explorers copy or merge files directly from any settled parent directory under `workspaces/`, optionally record or update parent metadata anytime before settlement via `set_parents(parent_exploration_ids=[...])` (metadata-only, no auto-cloning), run optional pre-commit profiling via `submit_experiment` (returning to `SELECT_DIRECTION` or `STUDY` in `selecting`), or hand profiling/disproof work directly to `submit_for_check` for blind `Checker` settlement as `reference` or `retire`.
+Each `Explorer` slot researches read-only in `STUDY` (or `REFLECT`) and opens its real `#N` (`status="exploring"`) and numeric workspace `workspaces/<N>/` directly into `WORK` via `open_node` (legacy `<N>-<slug>/` checkouts remain compatible). Explorers copy or merge files directly from any settled parent directory under `workspaces/`, optionally update parent metadata anytime before settlement via `set_parents(parent_exploration_ids=[...])` (metadata-only, no auto-cloning), queue runs via `submit_experiment`, and settle via `submit_for_check` for blind `Checker` verification.
 
 `Experimenter` seats own benchmark orchestration inside per-seat `runtime/eval/workers/<seat>/` workspaces (isolated writes, peer-readable, with direct peer messaging). Each seat reads the full queue with `list_experiment_queue()`, runs single jobs, concurrent batches, or tiered fast-then-full checks, schedules `schedule_checkin` self-checks during background runs, and sleeps at zero tokens when idle.
 

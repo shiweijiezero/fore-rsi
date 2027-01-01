@@ -46,7 +46,6 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool.task_state import (
     CADENCE_CONSTRAINT_FIELDS,
     DEFAULT_KNOWLEDGE_CURATION_INTERVAL,
-    DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
     DEFAULT_MAX_INFLIGHT_SYNTHESES,
     DEFAULT_MIN_NON_MERGE_NODES_BETWEEN_SYNTHESES,
     REFERENCE_LANDMARKS_FILENAME,
@@ -224,14 +223,6 @@ class TaskConstraints(BaseModel):
             "nodes (defaults to `3`, i.e., `> 2` non-merge nodes; lower to `0` or `1` when banking "
             "orthogonal breakthroughs rapidly, or raise after a trunk merge to keep fresh mechanism "
             "injection ahead of patchwork re-merging)."
-        ),
-    )
-    max_concurrent_direction_selections: Annotated[int, Field(strict=True, ge=1)] = Field(
-        default=DEFAULT_MAX_CONCURRENT_DIRECTION_SELECTIONS,
-        description=(
-            "Maximum Explorer seats allowed in `SELECT_DIRECTION` concurrently (defaults to `2`; "
-            "lower to `1` on tightly coupled single-bottleneck sprints to eliminate overlap, or "
-            "raise to `3`-`6` when domains/sub-problems are cleanly orthogonal and fast fan-out helps)."
         ),
     )
     knowledge_curation_interval: Annotated[int, Field(strict=True, ge=0)] | None = Field(
@@ -504,7 +495,6 @@ class Task:
         *,
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
-        max_concurrent_direction_selections: int | None = None,
         knowledge_curation_interval: int | None = None,
         clear_knowledge_curation_interval: bool = False,
         team_roles: Mapping[str, Sequence[AgentAllocation]] | None = None,
@@ -579,15 +569,6 @@ class Task:
                     or active_policy.min_non_merge_nodes_between_syntheses != clean_gap
                 ):
                     constraint_updates["min_non_merge_nodes_between_syntheses"] = clean_gap
-            if max_concurrent_direction_selections is not None:
-                clean_dir = int(max_concurrent_direction_selections)
-                if clean_dir < 1:
-                    raise ValueError("`max_concurrent_direction_selections` must be >= 1.")
-                if (
-                    current_constraints.max_concurrent_direction_selections != clean_dir
-                    or active_policy.max_concurrent_direction_selections != clean_dir
-                ):
-                    constraint_updates["max_concurrent_direction_selections"] = clean_dir
             if clear_knowledge_curation_interval and knowledge_curation_interval is not None:
                 raise ValueError(
                     "Cannot pass both `knowledge_curation_interval` and `clear_knowledge_curation_interval=True`."

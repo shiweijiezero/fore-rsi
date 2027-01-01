@@ -103,6 +103,7 @@ STRUCTURED_SUBMISSION_TOOLS = frozenset(
         "submit_reference_adoption",
         "adopt_reference_explorations",
         "set_parents",
+        "open_node",
         "submit_exploration_item",
         "submit_experiment",
         "submit_for_check",

@@ -5,7 +5,7 @@
 
 Single repository-wide owner for conversation window rotation:
 - `Explorer` (which owns an explicit `REFLECT` step):
-  - Never mechanically rotated on winning streaks or mid-`STUDY`/`SELECT_DIRECTION`/`WORK`.
+  - Never mechanically rotated on winning streaks or mid-`STUDY`/`WORK`.
   - Proactively opens a fresh seat ONLY when entering `ExplorerStep.REFLECT` AND
     `compaction_events >= 3` (`evaluate_explorer_reflect_lifecycle`).
 - All other stateful roles without `REFLECT` (`Coordinator`, `Experimenter`, `Supervisor`,
@@ -49,7 +49,7 @@ def evaluate_explorer_reflect_lifecycle(
     """Decide fresh-brain seat opening for `Explorer` strictly when entering `REFLECT`.
 
     Called by `ExplorerPoolDriver` right before running `ExplorerStep.REFLECT`. Never rotates on
-    winning streaks or mid-`STUDY`/`SELECT_DIRECTION`/`WORK`; opens a fresh Explorer seat only once
+    winning streaks or mid-`STUDY`/`WORK`; opens a fresh Explorer seat only once
     `compaction_events >= 3`.
     """
     compactions = max(0, int(compaction_events))

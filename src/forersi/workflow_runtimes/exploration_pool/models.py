@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Typed exploration lineage models, execution-efficiency telemetry, and 1D active-work spans.
+"""Typed exploration lineage models and execution-efficiency telemetry.
 
 Owns the `ExplorationSubmission`, `ExplorationItem`, and `SessionProgress` domain contracts,
-execution-efficiency and evaluation-turnaround aggregators, and non-overlapping 1D active-work
-span interval algebra shared across `ExplorationPool` and runtime telemetry readers.
+execution-efficiency and evaluation-turnaround aggregators shared across `ExplorationPool` and
+runtime telemetry readers.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ from forersi.workflow_runtimes.evaluation.report import (
     RetryEvaluationRecord,
     StageEvaluationRecord,
 )
-from forersi.workflow_runtimes.types import BASELINE_ID, RequiredText, SingleLineText
+from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 
 __all__ = [
     "ACTIVE_EXPLORATION_STATUSES",
@@ -51,13 +51,10 @@ __all__ = [
     "ExplorationNameInput",
     "ExplorationSubmission",
     "SessionProgress",
-    "claim_uncovered_active_work_window",
     "exploration_item_directory",
     "format_item_execution_efficiency",
     "format_minute_duration",
     "format_seconds",
-    "latest_closed_overlap_end",
-    "merge_closed_active_work_interval",
     "normalize_external_ref_entry",
     "normalize_knowledge_ref_entry",
     "summarize_evaluation_turnaround_telemetry",
@@ -129,7 +126,6 @@ def normalize_external_ref_entry(raw_entry: str) -> str:
 
 
 type ExplorationItemStatus = Literal[
-    "selecting",
     "pending_confirmation",
     "approved",
     "rejected",
@@ -143,7 +139,6 @@ type ExplorationItemStatus = Literal[
 
 ACTIVE_EXPLORATION_STATUSES: frozenset[ExplorationItemStatus] = frozenset(
     {
-        "selecting",
         "pending_confirmation",
         "approved",
         "exploring",
@@ -316,13 +311,6 @@ class ExplorationItem(ExplorationSubmission):
         description="Path within the item's directory to its Markdown plan, design notes, experiments and conclusions.",
     )
     status: ExplorationItemStatus = "pending_confirmation"
-    direction_committed: bool = Field(
-        default=True,
-        description=(
-            "True once `submit_exploration_item` commits the direction into `WORK`; "
-            "False while auto-allocated in `selecting`."
-        ),
-    )
     branch_stop_reason: RequiredText | None = Field(
         default=None,
         description="Why the workflow stopped this branch early, independent of the item's status.",
@@ -358,12 +346,7 @@ class ExplorationItem(ExplorationSubmission):
     active_work_seconds: FiniteFloat | None = Field(
         default=None,
         ge=0,
-        description="Cumulative active work seconds spent executing turns, experiments, and reviews on this node (excluding parked/suspended idle spans).",
-    )
-    active_work_started_at_seconds: FiniteFloat | None = Field(
-        default=None,
-        ge=0,
-        description="Active session runtime in seconds when an in-flight turn or experiment span began on this node, or None when idle/settled.",
+        description="Optional legacy or externally recorded active work seconds for read-only compatibility.",
     )
     evaluation_step: PositiveInt | None = Field(
         default=None,
@@ -484,6 +467,14 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Deterministic content fingerprint captured when the latest measurement settled.",
     )
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_legacy_status(cls, value: object) -> object:
+        """Map retired `'selecting'` rows from legacy sessions transparently onto `'exploring'`."""
+        if value == "selecting":
+            return "exploring"
+        return value
 
     @field_validator("causal_notes")
     @classmethod
@@ -616,37 +607,17 @@ class ExplorationItem(ExplorationSubmission):
         return max(1, round(raw_span)) if raw_span > 0.0 else 0
 
     def node_duration_seconds(self, current_elapsed_seconds: float | None = None) -> int | None:
-        """Return active work seconds spent on this node, falling back to session lifespan for legacy rows.
+        """Return node lifespan seconds (or legacy `active_work_seconds`), floored by experiment time.
 
-        Always respects `total_experiment_seconds()` as the physical lower bound so externally
-        relayed or fast-harness runs with explicit benchmark durations never under-report, while
-        excluding idle/parked spans when `active_work_seconds` is tracked.
+        Uses creation/evaluation/settlement timestamps (`started_at_seconds`, `measured_at_seconds`,
+        `completed_at_seconds`) with zero per-turn SQLite span writes, while preserving legacy
+        `active_work_seconds` values on historical rows and keeping `total_experiment_seconds()`
+        as the physical lower bound.
         """
         experiment_seconds = self.total_experiment_seconds()
-        allows_live_open_span = (
-            self.exploration_id == BASELINE_ID or self.status not in SETTLED_EXPLORATION_STATUSES
-        )
         if self.active_work_seconds is not None:
             total_work = float(self.active_work_seconds)
-            if (
-                allows_live_open_span
-                and self.active_work_started_at_seconds is not None
-                and current_elapsed_seconds is not None
-            ):
-                total_work += max(
-                    0.0, float(current_elapsed_seconds) - float(self.active_work_started_at_seconds)
-                )
             work_secs = max(1, round(total_work)) if total_work > 0.0 else 0
-            return max(experiment_seconds, work_secs)
-        if (
-            allows_live_open_span
-            and self.active_work_started_at_seconds is not None
-            and current_elapsed_seconds is not None
-        ):
-            live_delta = max(
-                0.0, float(current_elapsed_seconds) - float(self.active_work_started_at_seconds)
-            )
-            work_secs = max(1, round(live_delta)) if live_delta > 0.0 else 0
             return max(experiment_seconds, work_secs)
         if (
             self.status in SETTLED_EXPLORATION_STATUSES
@@ -1015,91 +986,3 @@ def normalize_knowledge_ref_entry(
     if not rel_knowledge or rel_knowledge.lower().endswith("/index.md"):
         return "", False
     return rel_knowledge, explicit_disproved
-
-
-def merge_closed_active_work_interval(
-    intervals: Sequence[tuple[float, float]],
-    start: float,
-    end: float,
-) -> list[tuple[float, float]]:
-    """Merge `[start, end]` into sorted non-overlapping 1D closed intervals."""
-    lower_bound = round(max(0.0, min(float(start), float(end))), 3)
-    upper_bound = round(max(lower_bound, max(float(start), float(end))), 3)
-    if upper_bound <= lower_bound:
-        return list(intervals)
-    merged: list[tuple[float, float]] = []
-    inserted = False
-    for interval_start, interval_end in intervals:
-        if interval_end < lower_bound:
-            merged.append((interval_start, interval_end))
-        elif interval_start > upper_bound:
-            if not inserted:
-                merged.append((lower_bound, upper_bound))
-                inserted = True
-            merged.append((interval_start, interval_end))
-        else:
-            lower_bound = min(lower_bound, interval_start)
-            upper_bound = max(upper_bound, interval_end)
-    if not inserted:
-        merged.append((lower_bound, upper_bound))
-    return merged
-
-
-def claim_uncovered_active_work_window(
-    intervals: Sequence[tuple[float, float]],
-    start: float,
-    end: float,
-    *,
-    max_seconds: float | None = None,
-) -> tuple[float, list[tuple[float, float]]]:
-    """Claim up to `max_seconds` of uncovered 1D time inside `[start, end]` and merge claimed slices."""
-    lower_bound = round(max(0.0, float(start)), 3)
-    upper_bound = round(max(lower_bound, float(end)), 3)
-    budget = (
-        upper_bound - lower_bound
-        if max_seconds is None
-        else max(0.0, min(upper_bound - lower_bound, float(max_seconds)))
-    )
-    if upper_bound <= lower_bound or budget <= 0.0:
-        return 0.0, list(intervals)
-    remaining = budget
-    claimed = 0.0
-    cursor = lower_bound
-    claimed_slices: list[tuple[float, float]] = []
-    for interval_start, interval_end in intervals:
-        if interval_end <= cursor:
-            continue
-        if interval_start >= upper_bound:
-            break
-        if interval_start > cursor and remaining > 0.0:
-            gap_end = min(upper_bound, interval_start)
-            take = min(remaining, gap_end - cursor)
-            if take > 0.0:
-                claimed_slices.append((cursor, round(cursor + take, 3)))
-                claimed += take
-                remaining -= take
-        cursor = max(cursor, interval_end)
-    if cursor < upper_bound and remaining > 0.0:
-        take = min(remaining, upper_bound - cursor)
-        if take > 0.0:
-            claimed_slices.append((cursor, round(cursor + take, 3)))
-            claimed += take
-    updated = list(intervals)
-    for slice_start, slice_end in claimed_slices:
-        updated = merge_closed_active_work_interval(updated, slice_start, slice_end)
-    return round(claimed, 3), updated
-
-
-def latest_closed_overlap_end(
-    intervals: Sequence[tuple[float, float]],
-    start: float,
-    *,
-    upper_bound: float | None = None,
-) -> float | None:
-    """Return the latest closed-interval end strictly after `start` (optionally starting `< upper_bound`)."""
-    matched = [
-        interval_end
-        for interval_start, interval_end in intervals
-        if interval_end > start and (upper_bound is None or interval_start < upper_bound)
-    ]
-    return max(matched) if matched else None

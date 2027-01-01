@@ -417,23 +417,17 @@ def render_provisional_proposal_view(
 
 def _provisional_stage_desc(step: str, is_zh: bool) -> str:
     c = step.strip().lower()
-    if c == "select_direction":
-        return (
-            "该席位正在对比当前成熟前沿分支与主瓶颈，确定下一轮探索假设、父节点起点与预期目标。"
-            if is_zh
-            else "Comparing mature frontier branches and open bottlenecks to choose the next hypothesis, parent anchor, and target metrics."
-        )
     if c == "reflect":
         return (
-            "该席位正在对照上一轮真实结果与审查结论做反思复盘，梳理预期偏离原因并更新后续判断；完成后将转入调研学习或选方向。"
+            "该席位正在对照上一轮真实结果与审查结论做反思复盘，梳理预期偏离原因并更新后续判断；完成后将转入调研学习或开新节点。"
             if is_zh
-            else "Reflecting on recent outcomes and Checker conclusions to reconcile missed expectations and update assumptions before moving to study or direction selection."
+            else "Reflecting on recent outcomes and Checker conclusions to reconcile missed expectations and update assumptions before moving to study or opening the next node."
         )
     if c in STUDY_STEPS:
         return (
-            "该席位正在通读目标代码库、剖析产物与外部一手文献源码，梳理关键瓶颈与验证边界；完成后将立项并登记正式 #ID 节点。"
+            "该席位正在通读目标代码库、剖析产物与外部一手文献源码，对比前沿分支与主瓶颈；完成后将直接调用 open_node 登记 #ID 并进入编码。"
             if is_zh
-            else "Studying the target codebase, profiles, and primary external sources to map bottlenecks before registering a formal #ID node."
+            else "Studying the target codebase, profiles, frontier branches, and primary external sources to map bottlenecks before opening a formal #ID node."
         )
     if c in BASELINE_STEPS:
         return (

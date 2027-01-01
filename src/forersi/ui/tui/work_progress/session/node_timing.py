@@ -24,7 +24,6 @@ from forersi.ui.tui.work_progress.session.subworkflows import clean_node_id as _
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     format_minute_duration,
-    merge_closed_active_work_interval,
 )
 from forersi.workflow_runtimes.exploration_pool.task import (
     ActiveClockWindow,
@@ -39,7 +38,6 @@ _EXP_KINDS = frozenset({"working", "supervising", "execution"})
 _REV_KINDS = frozenset({"reviewing", "verification"})
 _ACTIVE_TIMED = frozenset(
     {
-        "selecting",
         "exploring",
         "approved",
         "queued_for_experiment",
@@ -263,9 +261,7 @@ def index_activity_records(
         sk = _seat_key(r.workgroup, r.agent)
         if not r.node_ids:
             if r.kind in _EXP_KINDS:
-                pre_iv[sk] = merge_closed_active_work_interval(
-                    pre_iv[sk], r.start_seconds, r.end_seconds
-                )
+                pre_iv[sk] = _merge_interval(pre_iv[sk], r.start_seconds, r.end_seconds)
             continue
         pre_iv.pop(sk, None)
         n, share = len(r.node_ids), (r.end_seconds - r.start_seconds) / len(r.node_ids)
@@ -275,12 +271,12 @@ def index_activity_records(
         elif kind == "measuring" or rlow == "experimenter":
             if n == 1:
                 tgt = in_iv if r.step == "inline_fast_screen" else meas_iv
-                tgt[r.node_ids[0]] = merge_closed_active_work_interval(
+                tgt[r.node_ids[0]] = _merge_interval(
                     tgt[r.node_ids[0]], r.start_seconds, r.end_seconds
                 )
             elif r.step != "inline_fast_screen":
                 for nid in r.node_ids:
-                    lead_meas_iv[nid] = merge_closed_active_work_interval(
+                    lead_meas_iv[nid] = _merge_interval(
                         lead_meas_iv[nid], r.start_seconds, r.end_seconds
                     )
             continue
@@ -289,7 +285,7 @@ def index_activity_records(
         else:
             continue
         if n == 1:
-            iv_map[r.node_ids[0]] = merge_closed_active_work_interval(
+            iv_map[r.node_ids[0]] = _merge_interval(
                 iv_map[r.node_ids[0]], r.start_seconds, r.end_seconds
             )
         else:
@@ -631,7 +627,7 @@ def format_card_phase_breakdown_row(
                 else (
                     "reviewing"
                     if status == "pending_confirmation"
-                    else ("exploring" if status in ("selecting", "exploring", "approved") else None)
+                    else ("exploring" if status in ("exploring", "approved") else None)
                 )
             )
         )
@@ -737,7 +733,7 @@ def resolve_node_phase_timings(
             active_phase = "experimenting"
         elif subphase == "reviewing" or status == "pending_confirmation":
             active_phase = "reviewing" if has_live_review else "queued"
-        elif status in ("selecting", "exploring", "approved") and subphase is None:
+        elif status in ("exploring", "approved") and subphase is None:
             active_phase = "exploring"
 
     closed_exploring = list(context.closed_exploring_by_node.get(item_id, ()))
@@ -757,22 +753,16 @@ def resolve_node_phase_timings(
         if explore_starts := [ts for phase, ts in live_turns if phase == "exploring"]:
             for start_ts in explore_starts:
                 if live_seconds > start_ts:
-                    exploring_intervals = merge_closed_active_work_interval(
+                    exploring_intervals = _merge_interval(
                         exploring_intervals, start_ts, live_seconds
                     )
-        elif item.active_work_started_at_seconds is not None and live_seconds > float(
-            item.active_work_started_at_seconds
-        ):
-            exploring_intervals = merge_closed_active_work_interval(
-                exploring_intervals, float(item.active_work_started_at_seconds), live_seconds
-            )
         elif (
             not exploring_intervals
             and item.started_at_seconds is not None
             and item.total_experiment_seconds() == 0
             and live_seconds > float(item.started_at_seconds)
         ):
-            exploring_intervals = merge_closed_active_work_interval(
+            exploring_intervals = _merge_interval(
                 exploring_intervals, float(item.started_at_seconds), live_seconds
             )
     carveouts = list(closed_inline)
@@ -781,7 +771,7 @@ def resolve_node_phase_timings(
             exp_start - 0.5 <= meas_start and meas_end <= exp_end + 0.5
             for exp_start, exp_end in exploring_intervals
         ):
-            carveouts = merge_closed_active_work_interval(carveouts, meas_start, meas_end)
+            carveouts = _merge_interval(carveouts, meas_start, meas_end)
     if (
         is_live_inline
         and active_lease
@@ -799,7 +789,7 @@ def resolve_node_phase_timings(
         is not None
         and live_seconds > inline_start
     ):
-        carveouts = merge_closed_active_work_interval(carveouts, inline_start, live_seconds)
+        carveouts = _merge_interval(carveouts, inline_start, live_seconds)
     if exploring_intervals and carveouts:
         exploring_intervals = _subtract_1d(exploring_intervals, carveouts)
     if exploring_intervals or context.multi_exploring_credit_by_node.get(item_id, 0.0) > 0.0:
@@ -822,16 +812,7 @@ def resolve_node_phase_timings(
         and not closed_review
         and item.total_experiment_seconds() == 0
     ):
-        delta = (
-            max(0.0, live_seconds - float(item.active_work_started_at_seconds))
-            if (
-                active_phase == "exploring"
-                and item.active_work_started_at_seconds is not None
-                and live_seconds is not None
-            )
-            else 0.0
-        )
-        exploring_float = float(item.active_work_seconds) + delta
+        exploring_float = float(item.active_work_seconds)
     else:
         exploring_float = 0.0
 
@@ -968,9 +949,7 @@ def resolve_node_phase_timings(
     if active_phase == "reviewing" and live_seconds is not None:
         for start_ts in (ts for phase, ts in live_turns if phase == "reviewing"):
             if live_seconds > start_ts:
-                review_intervals = merge_closed_active_work_interval(
-                    review_intervals, start_ts, live_seconds
-                )
+                review_intervals = _merge_interval(review_intervals, start_ts, live_seconds)
     review_float = _sum_ivs(review_intervals) + float(
         context.multi_review_credit_by_node.get(item_id, 0.0)
     )
@@ -992,7 +971,7 @@ def resolve_node_phase_timings(
         or exploring_secs > 0
         or (
             not item.reused_from
-            and status in ("selecting", "exploring", "approved")
+            and status in ("exploring", "approved")
             and item.started_at_seconds is not None
         ),
         active_phase == "queued" or status == "queued_for_experiment" or standby or queued_secs > 0,
@@ -1026,11 +1005,33 @@ def resolve_provisional_elapsed_seconds(
         and effective_clock is not None
         and effective_clock > max(turn_started_at_seconds, wm)
     ):
-        ivs = merge_closed_active_work_interval(
-            ivs, max(turn_started_at_seconds, wm), effective_clock
-        )
+        ivs = _merge_interval(ivs, max(turn_started_at_seconds, wm), effective_clock)
     tot = max(0, round(_sum_ivs(ivs)))
     return (tot, (show_live_progress and turn_started_at_seconds is not None) or tot > 0)
+
+
+def _merge_interval(intervals: Sequence[_Iv], start: float, end: float) -> list[_Iv]:
+    """Merge `[start, end]` into sorted non-overlapping 1D closed intervals in memory."""
+    lo = round(max(0.0, min(float(start), float(end))), 3)
+    hi = round(max(lo, max(float(start), float(end))), 3)
+    if hi <= lo:
+        return list(intervals)
+    merged: list[_Iv] = []
+    inserted = False
+    for iv_s, iv_e in intervals:
+        if iv_e < lo:
+            merged.append((iv_s, iv_e))
+        elif iv_s > hi:
+            if not inserted:
+                merged.append((lo, hi))
+                inserted = True
+            merged.append((iv_s, iv_e))
+        else:
+            lo = min(lo, iv_s)
+            hi = max(hi, iv_e)
+    if not inserted:
+        merged.append((lo, hi))
+    return merged
 
 
 def provisional_timing_signature(elapsed_seconds: int, *, has_elapsed: bool) -> tuple[bool, int]:
@@ -1111,17 +1112,9 @@ def _live_lease_elapsed(
         return max(0.0, max(e for _, e in post) - min(s for s, _ in post))
     if live_s is not None:
         fb = (
-            float(item.active_work_started_at_seconds)
-            if item.active_work_started_at_seconds is not None
-            else (
-                c_exp[-1][1]
-                if c_exp
-                else (
-                    float(item.started_at_seconds)
-                    if item.started_at_seconds is not None
-                    else live_s
-                )
-            )
+            c_exp[-1][1]
+            if c_exp
+            else (float(item.started_at_seconds) if item.started_at_seconds is not None else live_s)
         )
         return max(0.0, live_s - fb)
     return 0.0

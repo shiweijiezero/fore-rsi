@@ -637,7 +637,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return 1 if raw_cap is None else max(1, int(raw_cap))
 
     def effective_exploration_policy(self) -> ExplorationCadencePolicy:
-        """Resolve active synthesis concurrency, merge spacing, direction-selection concurrency, and knowledge thresholds."""
+        """Resolve active synthesis concurrency, merge spacing, and knowledge thresholds."""
         rev = self.task.current_task
         ckpt_data = self.checkpoint.model_dump(mode="json")
         policy = resolve_exploration_cadence_policy(
@@ -671,13 +671,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             (
                 "max_inflight_syntheses",
                 "min_non_merge_nodes_between_syntheses",
-                "max_concurrent_direction_selections",
                 "knowledge_curation_interval",
             ),
             previous=previous,
             current=current,
         )
-        self.explorers.notify_direction_selection_limit_changed()
         if self.explorers.unpark_faulted_slots():
             self.ensure_worker_pool_capacity()
 
@@ -686,19 +684,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         *,
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
-        max_concurrent_direction_selections: int | None = None,
         knowledge_curation_interval: int | None = None,
     ) -> dict[str, int]:
-        """Atomically persist Watchdog-tuned synthesis, direction concurrency, and knowledge cadence overrides."""
+        """Atomically persist Watchdog-tuned synthesis and knowledge cadence overrides."""
         applied = self._apply_watchdog_cadence_overrides(
             max_inflight_syntheses=max_inflight_syntheses,
             min_non_merge_nodes_between_syntheses=min_non_merge_nodes_between_syntheses,
-            max_concurrent_direction_selections=max_concurrent_direction_selections,
             knowledge_curation_interval=knowledge_curation_interval,
             persist_synthesis_fields=True,
         )
         if applied:
-            self.explorers.notify_direction_selection_limit_changed()
             self.explorers.wake_all()
             self.request_report_refresh()
         return applied
@@ -989,7 +984,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             it.exploration_id
             for it in items
             if it.exploration_id
-            and it.status in ("exploring", "selecting")
+            and it.status == "exploring"
             and (
                 bool(it.experiment_result)
                 or bool(it.measurements)
@@ -1263,7 +1258,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         claimed = {
             s.suggested_direction
             for s in tuple(self.explorers.slots)
-            if not self.explorers.slot_has_committed_direction(s) and s.suggested_direction
+            if s.active_item_id is None and s.suggested_direction
         }
         for direction in cleaned:
             if direction not in claimed and direction not in self.checkpoint.requested_directions:
@@ -1387,7 +1382,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         *,
         sender: str = "coordinator",
     ) -> list[str]:
-        """Wake idle `Explorer` slots so `SELECT_DIRECTION` picks up `checkpoint.requested_directions`."""
+        """Wake idle `Explorer` slots so `STUDY` picks up `checkpoint.requested_directions`."""
         _ = sender
         if not notice.strip() or self.shutting_down:
             return []
@@ -1893,12 +1888,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         evaluation_mode: EvaluationMode | None,
     ) -> None:
         """Validate physical submission contracts before queuing an experiment."""
-        if not item.direction_committed:
-            if evaluation_mode is not None and not (experiment_spec or "").strip():
-                raise WorkflowValidationError(
-                    "Pass a non-empty `experiment_spec` describing the profiling or diagnostic check to run on this pre-commit node."
-                )
-            return
         effective_record = (
             render_exploration_record_markdown(item) if record_markdown is None else record_markdown
         )
@@ -1928,11 +1917,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if outcome not in ("mature", "reference"):
             return
         if outcome == "mature":
-            if not item.direction_committed:
-                raise WorkflowValidationError(
-                    f"Cannot promote pre-commit node `#{item.exploration_id}` to `mature`; "
-                    "pre-commit nodes can only settle as `reference` or `retire`."
-                )
             if item.drifted_during_measurement() or (
                 item.verified_workspace_fingerprint
                 and item.submitted_workspace_fingerprint
@@ -2101,7 +2085,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "exploration_policy": policy,
             "max_inflight_syntheses": policy.max_inflight_syntheses,
             "min_non_merge_nodes_between_syntheses": policy.min_non_merge_nodes_between_syntheses,
-            "max_concurrent_direction_selections": policy.max_concurrent_direction_selections,
             "knowledge_curation_interval": policy.knowledge_curation_interval,
         }
 

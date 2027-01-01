@@ -79,12 +79,6 @@ def resolve_top_level_root_map(items: Sequence[ExplorationItem]) -> dict[str, st
     for eid, item in by_id.items():
         if eid == BASELINE_ID or item.status == "rejected":
             continue
-        if (
-            item.status == "selecting"
-            and not item.direction_committed
-            and not item.parent_exploration_ids
-        ):
-            continue
         cur_id = eid
         visited: set[str] = {cur_id}
         while True:
@@ -631,8 +625,6 @@ def summarize_synthesis_cadence(
     for idx, item in enumerate(items):
         eid = (item.exploration_id or "").strip()
         if not eid or eid == BASELINE_ID:
-            continue
-        if not item.direction_committed:
             continue
         parents = _unique_parent_ids(item)
         is_merge = is_multi_parent_synthesis(parents, items_by_id)

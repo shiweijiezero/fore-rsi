@@ -97,9 +97,7 @@ type NodeTabId = Literal["proposal-tab", "experiment", "watchdog-tab"]
 
 __all__ = ["SESSION_TABS", "TAB_PANES", "DetailTabId", "NodeTabId", "ProgressDetails"]
 
-_LIVE_PROGRESS_STATUSES = frozenset(
-    {"selecting", "exploring", "queued_for_experiment", "pending_confirmation"}
-)
+_LIVE_PROGRESS_STATUSES = frozenset({"exploring", "queued_for_experiment", "pending_confirmation"})
 _WORKSPACE_PROGRESS_TTL_SECONDS = 5.0
 _MAX_FILE_CACHE = 128
 _MAX_WORKSPACE_PROGRESS_CACHE = 128

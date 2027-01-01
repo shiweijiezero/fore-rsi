@@ -78,7 +78,6 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("description", "TEXT NOT NULL"),
     ("expected_outcome", "TEXT NOT NULL DEFAULT ''"),
     ("status", "TEXT NOT NULL"),
-    ("direction_committed", "INTEGER NOT NULL DEFAULT 1"),
     ("parent_exploration_ids", "TEXT NOT NULL"),
     ("required_parent_exploration_id", "TEXT"),
     ("provisioned_from_parent_id", "TEXT"),
@@ -94,7 +93,6 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("measured_at_seconds", "REAL"),
     ("completed_at_seconds", "REAL"),
     ("active_work_seconds", "REAL"),
-    ("active_work_started_at_seconds", "REAL"),
     ("evaluation_step", "INTEGER"),
     ("prior_stage_evaluations", "TEXT NOT NULL DEFAULT '[]'"),
     ("prior_retry_evaluations", "TEXT NOT NULL DEFAULT '[]'"),
@@ -151,7 +149,6 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "submitted_workspace_fingerprint": "TEXT",
     "verified_workspace_fingerprint": "TEXT",
     "active_work_seconds": "REAL",
-    "active_work_started_at_seconds": "REAL",
     "external_refs": "TEXT NOT NULL DEFAULT '[]'",
     "knowledge_refs": "TEXT NOT NULL DEFAULT '[]'",
     "probe_command": "TEXT NOT NULL DEFAULT ''",
@@ -162,7 +159,6 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "expected_duration_seconds": "INTEGER",
     "experiment_results": "TEXT NOT NULL DEFAULT '[]'",
     "expected_outcome": "TEXT NOT NULL DEFAULT ''",
-    "direction_committed": "INTEGER NOT NULL DEFAULT 1",
     "checker_conclusion": "TEXT",
     "experiment_claimed_by": "TEXT",
     "experiment_requested_label": "TEXT",
@@ -172,7 +168,10 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
 
 RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
     {
+        "active_work_spans",
+        "active_work_started_at_seconds",
         "adopted_conditions",
+        "direction_committed",
         "mechanism_family",
         "prior_stage_durations",
         "prior_stage_unit_durations",
@@ -403,7 +402,6 @@ def row_values(
         "description": item.description,
         "expected_outcome": item.expected_outcome,
         "status": item.status,
-        "direction_committed": int(bool(item.direction_committed)),
         "branch_stop_reason": item.branch_stop_reason,
         "cleanup_pending": item.cleanup_pending,
         "reused_from": item.reused_from,
@@ -411,7 +409,6 @@ def row_values(
         "measured_at_seconds": item.measured_at_seconds,
         "completed_at_seconds": item.completed_at_seconds,
         "active_work_seconds": item.active_work_seconds,
-        "active_work_started_at_seconds": item.active_work_started_at_seconds,
         "evaluation_step": item.evaluation_step,
         "prior_stage_evaluations": json.dumps(
             [stage.model_dump(mode="json") for stage in item.prior_stage_evaluations],
@@ -515,10 +512,8 @@ def item_from_row(
         fields["experiment_results"] = []
     if "cleanup_pending" in fields:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
-    if fields.get("direction_committed") is None:
-        fields["direction_committed"] = fields.get("status") != "selecting"
-    else:
-        fields["direction_committed"] = bool(fields["direction_committed"])
+    if fields.get("status") == "selecting":
+        fields["status"] = "exploring"
     if fields.get("required_units") is None:
         fields["required_units"] = 1
     if fields.get("execution_mode") not in (None, "hot_reload", "warm_reuse", "cold_start"):

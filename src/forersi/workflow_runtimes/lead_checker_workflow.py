@@ -934,7 +934,6 @@ class LeadCheckerPoolWorkflow[
     async def close_workflow(self) -> None:
         """Persist checkpoint, freeze the active task clock, and wake waiting monitors on shutdown."""
         if self.was_activated and not self.standby and not self.storage_abandoned:
-            self.exploration_pool.clear_open_active_work_spans()
             self.save_checkpoint()
         await super().close_workflow()
         self.closeout_verdict_event.set()

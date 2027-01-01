@@ -242,24 +242,12 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         statuses = {k: v.status for k, v in vis.items()}
         sel_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         live, now = self.app.show_live_progress, time.time()
-        referenced_as_parent = {pid for it in items for pid in it.parent_exploration_ids if pid}
-        floating_selecting_ids = [
-            it.exploration_id
-            for it in items
-            if it.exploration_id is not None
-            and it.exploration_id != BASELINE_ID
-            and it.status == "selecting"
-            and not it.direction_committed
-            and not it.parent_exploration_ids
-            and it.exploration_id not in referenced_as_parent
-        ]
-        floating_set = set(floating_selecting_ids)
         pgraph = {
             it.exploration_id: list(dict.fromkeys(it.parent_exploration_ids))
             for it in items
-            if it.exploration_id is not None and it.exploration_id not in floating_set
+            if it.exploration_id is not None
         }
-        all_k = set(pgraph) | {p for ps in pgraph.values() for p in ps if p} | floating_set
+        all_k = set(pgraph) | {p for ps in pgraph.values() for p in ps if p}
 
         hdrs = {}
         for k in all_k:
@@ -340,60 +328,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             body_row_counts_for_widths=_counts,
         )
         self._draw_dag_wires(pos, edges, heights, depths, col_w, gut_w, lineages)
-
-        if floating_selecting_ids:
-            pos = dict(pos)
-            heights = dict(heights)
-            depths = dict(depths)
-            col_w = dict(col_w)
-            float_depth = (max(depths.values()) + 1) if depths else 0
-            fcw = (
-                min_w
-                if mini
-                else max(min_w, min(max_w, max(_measure(k) for k in floating_selecting_ids)))
-            )
-            col_w[float_depth] = fcw
-            f_heights: dict[str, int] = {}
-            for k in floating_selecting_ids:
-                it = by_id.get(k)
-                br = self._zoom_body_rows(
-                    it, statuses.get(k), hdrs[k][9] if k in hdrs else None, fcw
-                )
-                body_map[k] = br
-                tl = (
-                    ("",)
-                    if it is None
-                    else (
-                        (it.name,)
-                        if mini
-                        else wrap_card_title(it.name, max(8, fcw - 4), max_lines=2)
-                    )
-                )
-                title_map[k] = tl
-                extra_rows = 0 if mini else (len(br) + max(0, len(tl) - 1))
-                f_heights[k] = card_h + extra_rows
-            tot_fh = (
-                sum(f_heights[k] for k in floating_selecting_ids)
-                + max(0, len(floating_selecting_ids) - 1) * row_gap
-            )
-            gap = 4 if mini else (5 if compact else max(6, round(7 * scale)))
-            fx, sy = self._place_right_of_frontier(
-                pos=pos,
-                heights=heights,
-                depths=depths,
-                col_widths=col_w,
-                statuses=statuses,
-                by_id=by_id,
-                total_height=tot_fh,
-                row_gap=row_gap,
-                gap=gap,
-            )
-            cy = sy
-            for k in floating_selecting_ids:
-                pos[k] = (fx, cy)
-                heights[k] = f_heights[k]
-                depths[k] = float_depth
-                cy += f_heights[k] + row_gap
 
         for k, (x, y) in pos.items():
             if not isinstance(k, str):
@@ -1878,7 +1812,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             return tuple(r for _, r in sorted(entries[:MAX_CARD_METRIC_ROWS], key=lambda p: p[0]))
 
         if fail_n:
-            if st in ("pending_confirmation", "approved", "exploring", "selecting"):
+            if st in ("pending_confirmation", "approved", "exploring"):
                 return (Text(self.app.tr("Revising for retry"), style=COLOR_BLUE),)
             return (
                 Text(
@@ -1939,17 +1873,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             return
         pr = (
             next(
-                (
-                    r
-                    for r, n in self.node_regions.items()
-                    if isinstance(n, ProvisionalNode)
-                    or (
-                        isinstance(n, ExplorationItem)
-                        and n.exploration_id != BASELINE_ID
-                        and n.status == "selecting"
-                        and not n.direction_committed
-                    )
-                ),
+                (r for r, n in self.node_regions.items() if isinstance(n, ProvisionalNode)),
                 None,
             )
             if self.app.show_live_progress

@@ -429,7 +429,6 @@ class BaseWorkflow(ABC):
         self.standby_unattached_since: float | None = None
         self.parent_usage_listener: Callable[[], None] | None = None
         self.parent_auth_listener: Callable[[str, bool], None] | None = None
-        self.parent_active_work_target: tuple[BaseWorkflow, str] | None = None
         self.enclosing_parent_workflow: BaseWorkflow | None = None
         self.active_subworkflows: dict[str, BaseWorkflow] = {}
         self.auth_required_harnesses: set[str] = set()
@@ -1833,88 +1832,6 @@ class BaseWorkflow(ABC):
             return task_store.active_since is not None
         return True
 
-    def begin_member_active_work(
-        self,
-        node_ids: Sequence[str],
-        *,
-        started_at_elapsed: float | None = None,
-    ) -> tuple[str, ...]:
-        """Open a live 1D active-work span when a turn segment is bound to a single node."""
-        pool = self.active_work_pool()
-        clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
-        if pool is None or self.storage_abandoned or not clean_ids:
-            return ()
-        if len(clean_ids) == 1:
-            pool.begin_active_work_span(clean_ids[0], started_at_elapsed=started_at_elapsed)
-        return clean_ids
-
-    def end_member_active_work_span(
-        self,
-        node_id: str,
-        *,
-        ended_at_elapsed: float | None = None,
-    ) -> None:
-        """Close one live 1D turn active-work span reference on `node_id`."""
-        pool = self.active_work_pool()
-        if pool is None or self.storage_abandoned or not node_id:
-            return
-        pool.end_active_work_span(node_id, ended_at_elapsed=ended_at_elapsed)
-
-    def begin_parent_subworkflow_active_work(self) -> bool:
-        """Open one 1D active-work span reference on any bound parent-workflow exploration node."""
-        target = self.parent_active_work_target
-        if target is None or self.storage_abandoned:
-            return False
-        parent_workflow, parent_node_id = target
-        if parent_workflow.storage_abandoned:
-            return False
-        parent_pool = parent_workflow.active_work_pool()
-        if parent_pool is None:
-            return False
-        parent_pool.begin_active_work_span(parent_node_id)
-        return True
-
-    def end_parent_subworkflow_active_work(self) -> None:
-        """Close one 1D active-work span reference on any bound parent-workflow exploration node."""
-        target = self.parent_active_work_target
-        if target is None or self.storage_abandoned:
-            return
-        parent_workflow, parent_node_id = target
-        if parent_workflow.storage_abandoned:
-            return
-        parent_pool = parent_workflow.active_work_pool()
-        if parent_pool is None:
-            return
-        parent_pool.end_active_work_span(parent_node_id)
-
-    def credit_multi_node_segment(
-        self,
-        node_ids: Sequence[str],
-        *,
-        started_clock: float,
-        ended_clock: float,
-        earliest_started_at: float | None = None,
-    ) -> dict[str, float]:
-        """Credit a multi-node (or one-shot) turn segment `[started_clock, ended_clock]` without 1D span overlap."""
-        pool = self.active_work_pool()
-        clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
-        elapsed = max(0.0, float(ended_clock) - float(started_clock))
-        if pool is None or self.storage_abandoned or not clean_ids or elapsed <= 0.0:
-            return {}
-        share = elapsed / len(clean_ids)
-        credited: dict[str, float] = {}
-        for node_id in clean_ids:
-            claimed = pool.claim_active_work_segment(
-                node_id,
-                float(started_clock),
-                float(ended_clock),
-                max_seconds=share,
-                earliest_started_at=earliest_started_at,
-            )
-            if claimed > 0.0:
-                credited[node_id] = claimed
-        return credited
-
     def activity_log_runtime_directory(self) -> Path | None:
         """Return the runtime directory owning `activity.jsonl` (delegating attached sidecars to parent)."""
         attached_parent = self._attached_parent()
@@ -1959,30 +1876,6 @@ class BaseWorkflow(ABC):
                 pre_clock_seconds=clean_pre_clock,
             ),
         )
-
-    def on_member_turn_attempt_started(self, agent: BaseAgent | None = None) -> None:
-        """Run workflow-level pre-attempt accounting hooks when an agent turn attempt begins."""
-        _ = agent
-
-    def on_member_step_active_work_finished(
-        self,
-        agent: BaseAgent | None = None,
-        *,
-        unsynced_credited_by_node: Mapping[str, float] | None = None,
-    ) -> None:
-        """Run workflow-level cleanup hooks when an agent step or cycle scope exits."""
-        _ = agent, unsynced_credited_by_node
-
-    def on_member_turn_attempt_finished(
-        self,
-        agent: BaseAgent | None = None,
-        *,
-        credited_by_node: Mapping[str, float],
-        started_clock: float,
-        ended_clock: float,
-    ) -> None:
-        """Run workflow-level post-attempt hooks when an agent turn attempt settles."""
-        _ = agent, credited_by_node, started_clock, ended_clock
 
     def record_member_turn_usage(
         self,
@@ -3802,13 +3695,6 @@ class BaseWorkflow(ABC):
 
         final_state = WorkflowState.FAILED
         summary = ""
-        runner.workflow.parent_active_work_target = (
-            (self, clean_node_id)
-            if clean_node_id is not None
-            and not self.storage_abandoned
-            and self.active_work_pool() is not None
-            else self.parent_active_work_target
-        )
         self.active_subworkflows[sub_name] = runner.workflow
         try:
             child_workspace_id = (
@@ -3831,7 +3717,6 @@ class BaseWorkflow(ABC):
         finally:
             self.active_subworkflows.pop(sub_name, None)
             runner.workflow.enclosing_parent_workflow = None
-            runner.workflow.parent_active_work_target = None
             if self.storage_abandoned:
                 runner.workflow.storage_abandoned = True
             if (

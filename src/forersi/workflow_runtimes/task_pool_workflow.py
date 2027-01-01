@@ -123,7 +123,6 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
         "harness_budgets": True,
         "max_inflight_syntheses": True,
         "min_non_merge_nodes_between_syntheses": True,
-        "max_concurrent_direction_selections": True,
         "knowledge_curation_interval": True,
     },
     "extra_knowledge": True,
@@ -198,7 +197,6 @@ class TaskPoolWorkflow(BaseWorkflow):
             read_only=(not self.owns_exploration_pool and not exploration_db_path.is_file()),
             elapsed_clock=lambda: self.task.elapsed_seconds,
         )
-        self.exploration_pool.clear_open_active_work_spans()
         self.exploration_map_path = (
             self.exploration_pool.directory / EXPLORATION_MAP_FILENAME
         ).resolve()
@@ -1375,7 +1373,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         *,
         max_inflight_syntheses: int | None = None,
         min_non_merge_nodes_between_syntheses: int | None = None,
-        max_concurrent_direction_selections: int | None = None,
         knowledge_curation_interval: int | None = None,
         persist_synthesis_fields: bool = False,
     ) -> dict[str, int]:
@@ -1388,13 +1385,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 0,
                 persist_synthesis_fields,
                 False,
-            ),
-            (
-                "max_concurrent_direction_selections",
-                max_concurrent_direction_selections,
-                1,
-                persist_synthesis_fields,
-                True,
             ),
             ("knowledge_curation_interval", knowledge_curation_interval, 0, True, False),
         )
@@ -2480,7 +2470,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 elapsed_clock=lambda: task.elapsed_seconds,
             )
             if has_owned_pool:
-                pool.clear_open_active_work_spans()
                 worker_stop_reason = redact_worker_budget_figures(stop.reason)
                 for item in pool.list():
                     if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:

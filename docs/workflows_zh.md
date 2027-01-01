@@ -224,7 +224,7 @@ super().__init__(
 
 如果任务符合多路并行探索、实验评测与审查晋级的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池，用少量代码叠加领域提示词、知识包与提交校验：
 
-- 6 步非线性 `Explorer` 状态图：覆盖 `STUDY`、`REFLECT`、`SELECT_DIRECTION`、`WORK`、`AWAIT_EXPERIMENT` 与 `BLIND_CHECK`，支持从 `STUDY`、`SELECT_DIRECTION` 或 `WORK` 进入 `BLIND_CHECK` 结算。各分支可从任意已结算父节点（`#0`、前沿成熟节点、历史节点、多父合流或空仓起点）准备独立工作区，退役导出 `workspace.patch` 后自动回收大体积目录。
+- 5 步非线性 `Explorer` 状态图：覆盖 `STUDY`、`REFLECT`、`WORK`、`AWAIT_EXPERIMENT` 与 `BLIND_CHECK`，支持从 `WORK`、`STUDY` 或 `REFLECT`（已开节点时）进入 `BLIND_CHECK` 结算。各分支在只读 `STUDY`/`REFLECT` 调研后直接调用 `open_node` 从任意已结算父节点（`#0`、前沿成熟节点、历史节点、多父合流或空仓起点）开出独立工作区进入 `WORK`，退役导出 `workspace.patch` 后自动回收大体积目录。
 - 双源一手调研与错卡即时修订：结合会话隔离的 `runtime/research/{repos,literature}`（以及可选离线预置的 `SharedCache`）外部源码论文与已挂载 `knowledge/` 的九小节正文卡片和 `<category>/<slug>/` 探针。全角色将卡片、技能、论文、第三方库与前序结论都视为可证伪假设；一旦结算节点证伪已引用卡片，`sidecar-knowledge-live` 立即异步唤醒原地修订或删除。
 - 第一性建模与干净重构并重：平等支持直面问题结构与错例的原创建模、从干净父节点或 `#0` 做大减法重建、跨分支合流互补收益与无锁 `STUDY` 调研。`WORK` 中低成本验证关键假设、通过 `submit_experiment` 提交待测问题、通读原始日志与 `artifacts/`，最终经独立 `Checker` 写下官方结论。
 - 单一 SQLite 谱系投影：`ExplorationPool` 基于 `lineage.sqlite3` 生成 8 KB 以内的 `record.md`，并将全树因果总览表投影到 `explorations/exploration_map.md`。
@@ -277,13 +277,13 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
             raise WorkflowValidationError("请在 `experiment_spec` 中写明具体的算子评测工况。")
 ```
 
-放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/work.j2" %}`（或 `study.j2` / `select_direction.j2`）覆盖指定模板块。
+放在 `PACKAGE_DIR / "prompts"` 下的模板可通过 `{% extends "task-default/explorer/work.j2" %}`（或 `study.j2` / `reflect.j2`）覆盖指定模板块。
 
 内置首轮简报与热索引汇总前沿节点相对 `#0` 的增删行数、最大修改模块体量、实验周转耗时比与 `TaskConstraints` 合流参数，同时列出在途候选预期净增幅、待合流垫脚石、头号未闭合瓶颈占比及已证伪死路三元组。
 
 ### 评测编排与垫脚石晋级
 
-每个有资格启动的 `Explorer` 槽位在周期伊始即自动分配真实 `#N`（`status="selecting"`）与干净的数字目录 `workspaces/<N>/`（兼容既有 `<N>-<slug>/` 工作区）。探索者可直接从 `workspaces/` 下任意已结项父节点拷贝或合并文件，在结项前随时按需调用 `set_parents(parent_exploration_ids=[...])` 更新父节点元数据（仅改元数据、不自动克隆文件），也可在 `SELECT_DIRECTION` 或 `STUDY` 直接调用 `submit_experiment` 跑剖析/边界预实验（完成后回到原步并保持 `selecting`）或通过 `submit_for_check` 交由独立 `Checker` 结算为 `reference` 或 `retire`。
+每个 `Explorer` 槽位先在只读 `STUDY`（或 `REFLECT`）调研并确定方向，再直接调用 `open_node` 创建真实 `#N`（`status="exploring"`）与干净的数字目录 `workspaces/<N>/`（兼容既有 `<N>-<slug>/` 工作区）进入 `WORK`。探索者可直接从 `workspaces/` 下任意已结项父节点拷贝或合并文件，在结项前随时按需调用 `set_parents(parent_exploration_ids=[...])` 更新父节点元数据（仅改元数据、不自动克隆文件），通过 `submit_experiment` 提交评测并通过 `submit_for_check` 交由独立 `Checker` 结算。
 
 评测编排、并发批跑与后台盯防归口给 `Experimenter`。每个席位在各自的 `runtime/eval/workers/<seat>/` 目录维护脚本与日志（写隔离、同伴可读且可直发消息），通过 `list_experiment_queue()` 查看全队列，按实况单跑、并发批跑或先快筛后全量，长跑期间用 `schedule_checkin` 定时自查，空闲时零 Token 休眠。
 

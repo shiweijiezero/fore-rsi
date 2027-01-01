@@ -147,10 +147,9 @@ COLOR_LAVENDER = "#7c3aed"
 COLOR_SLATE = "#64748b"
 
 ACTIVE_STATUSES: frozenset[DisplayStatus] = frozenset(
-    {"selecting", "pending_confirmation", "approved", "exploring", "experimenting"}
+    {"pending_confirmation", "approved", "exploring", "experimenting"}
 )
 STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
-    "selecting": ("Selecting", COLOR_BLUE),
     "pending_confirmation": ("Queued for review", COLOR_SKY),
     "approved": ("Approved", COLOR_GREEN),
     "rejected": ("Rejected", "default"),
@@ -213,7 +212,6 @@ SUPERVISE_STEPS: frozenset[str] = frozenset(
     {"supervise", "supervise_workflow", "scope_and_design", "diagnose_inner", "evolve_or_observe"}
 )
 _PROVISIONAL_STEPS: dict[str, tuple[str, str, str]] = {
-    "select_direction": ("Selecting direction", "Selecting", "选方向"),
     "reflect": ("Reflecting", "Reflecting", "反思复盘"),
     "study": ("Studying sources", "Studying", "调研学习"),
     "study_primary": ("Studying sources", "Studying", "调研学习"),

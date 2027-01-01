@@ -79,7 +79,8 @@ _RUNNING_STEPS = {
     "resume_guidance": "Confirming resume plan…",
     "prepare_baseline": "Preparing #0 baseline…",
     "bootstrap_baseline": "Preparing #0 baseline…",
-    "select_direction": "Selecting direction…",
+    "check_reference_adoption": "Reviewing reference adoption…",
+    "adopt_reference": "Reviewing reference adoption…",
     "reflect": "Reflecting…",
     "scope_and_design": "Scoping design…",
     "curate_batch": "Curating knowledge…",
@@ -1498,7 +1499,7 @@ class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
         bi = self.app.effective_items_by_id.get(item_id)
         return bool(
             bi
-            and bi.status in ("selecting", "exploring", "approved")
+            and bi.status in ("exploring", "approved")
             and not bi.branch_stop_reason
             and has_current_round_evaluation(bi)
         )

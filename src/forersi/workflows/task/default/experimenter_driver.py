@@ -408,7 +408,6 @@ class ExperimenterDriver:
         for item in queue_items:
             if not item.exploration_id:
                 continue
-            restore_status = "exploring" if item.direction_committed else "selecting"
             preserved_result = (
                 "\n\n".join(format_explorer_result_block(r) for r in item.experiment_results)
                 if item.experiment_results
@@ -416,7 +415,7 @@ class ExperimenterDriver:
             )
             self.workflow.exploration_pool.update(
                 item.exploration_id,
-                status=restore_status,
+                status="exploring",
                 experiment_result=preserved_result,
                 experiment_summary=returned_summary,
             )
@@ -660,7 +659,7 @@ class ExperimenterDriver:
                     updates["experiment_run_seq"] = next_seq
                     updates["experiment_started_at_elapsed"] = elapsed_snapshot
             elif current_item.status in _ACTIVE_EVAL_STATUSES:
-                updates["status"] = "exploring" if current_item.direction_committed else "selecting"
+                updates["status"] = "exploring"
             return updates
 
         self.workflow.exploration_pool.append_experiment_results(
@@ -717,7 +716,7 @@ class ExperimenterDriver:
                 f"Candidate `#{eid}` is currently claimed by `{item.experiment_claimed_by}`; "
                 "coordinate directly instead of returning another seat's active run."
             )
-        restore_status = "exploring" if item.direction_committed else "selecting"
+        restore_status = "exploring"
         preserved_result = (
             "\n\n".join(format_explorer_result_block(r) for r in item.experiment_results)
             if item.experiment_results
