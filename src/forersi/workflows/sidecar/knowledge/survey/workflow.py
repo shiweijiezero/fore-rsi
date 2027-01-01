@@ -71,8 +71,8 @@ SURVEY_KNOWLEDGE_GRAPH: StateGraph[SurveyStep] = StateGraph(
             SurveyStep.AUTHOR_KNOWLEDGE,
             template="knowledge/author_knowledge.j2",
             purpose=(
-                "Merge, rewrite, retire, or author 9-section Markdown cards directly in the target "
-                "knowledge directory and rebuild recursive per-directory indexes atomically."
+                "Merge, split, rewrite, retire, or author dual-form Markdown cards directly in the "
+                "target knowledge directory and rebuild recursive per-directory indexes atomically."
             ),
             exit_tools=frozenset({"submit_knowledge_turn"}),
             allowed_next=frozenset({SurveyStep.SURVEY_AND_SCREEN}),
@@ -84,7 +84,7 @@ SURVEY_KNOWLEDGE_GRAPH: StateGraph[SurveyStep] = StateGraph(
 class SidecarKnowledgeSurveyWorkflow(
     KnowledgeWorkflowBase[SidecarKnowledgeSurveyCheckpoint, SurveyKnowledgeAgent]
 ):
-    """Run one-shot multi-source literature + OSS code survey into a 9-section knowledge package."""
+    """Run one-shot multi-source literature + OSS code survey into a Markdown knowledge package."""
 
     workflow_name = "sidecar-knowledge-survey"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, COMMON_PROMPTS_DIR)
@@ -103,7 +103,7 @@ class SidecarKnowledgeSurveyWorkflow(
         target_kb_dir = self.resolve_target_knowledge_dir()
 
         if not self.checkpoint.screening_completed:
-            agent = await self._execute_screening_step(agent, target_kb_dir)
+            agent = await self._execute_screening_step(agent, target_kb_dir, workspace_id)
             if self.shutting_down or self.stop_requested.is_set() or self.task.should_stop:
                 return
         agent = await ensure_rotated_knowledge_lead(
@@ -132,6 +132,7 @@ class SidecarKnowledgeSurveyWorkflow(
         self,
         agent: SurveyKnowledgeAgent,
         target_kb_dir: Path,
+        workspace_id: str,
     ) -> SurveyKnowledgeAgent:
         """Run Phase 1 (`SURVEY_AND_SCREEN`) pulling multi-source evidence into session research."""
         paired_overlay_dir = self.resolve_paired_overlay_dir(target_kb_dir)
@@ -149,7 +150,6 @@ class SidecarKnowledgeSurveyWorkflow(
                 paired_overlay_dir=paired_overlay_dir,
                 prompt_context={"literature_cache_dir": lit_dir, "repos_cache_dir": repos_dir},
             )
-
         current_agent = agent
         outbound, feedback = await _build_prompt(current_agent)
         current_agent.pending_screening = None
@@ -175,8 +175,7 @@ class SidecarKnowledgeSurveyWorkflow(
                     )
                 if not failed_over:
                     raise
-                ws_id = getattr(self, "active_workspace_id", "")
-                current_agent = await self.ensure_lead_member(ws_id)
+                current_agent = await self.ensure_lead_member(workspace_id)
                 current_agent.pending_screening = None
                 outbound, feedback = await _build_prompt(current_agent)
         if not ok or current_agent.pending_screening is None:

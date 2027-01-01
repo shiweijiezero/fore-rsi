@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-knowledge-distill`
 
-`sidecar-knowledge-distill` runs a one-shot pass over one or more `--reference` sessions, consolidates reusable mechanisms and conditioned failure boundaries into a target knowledge package, and exits `COMPLETED`.
+`sidecar-knowledge-distill` runs a one-shot pass over one or more `--reference` sessions, refines findings into clean, self-contained cards in a target knowledge package, and exits `COMPLETED`.
 
 ## Quick start
 

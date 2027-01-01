@@ -119,10 +119,14 @@ _REL_H = frozenset({"Related Work", "相关工作与知识关联"})
 _EMP_H = frozenset(
     {
         "Experimental Setup",
+        "Results",
         "Results and Boundaries",
+        "Applicability and Boundaries",
         "Related Work",
         "实验环境与任务设定",
+        "效果",
         "效果与边界",
+        "适用场景与边界",
         "相关工作与知识关联",
     }
 )
@@ -1200,7 +1204,9 @@ class SidecarGraphPollCache:
         self, entry: KnowledgeEntry, known: set[str]
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         def _load() -> tuple[tuple[str, ...], tuple[str, ...]]:
-            depth = len(entry.category.split("/")) if entry.category else 1
+            depth = (len(entry.category.split("/")) if entry.category else 1) + (
+                1 if entry.is_bundle else 0
+            )
             rels, eids = [], []
             root = entry.path.parents[min(depth, len(entry.path.parents) - 1)].resolve()
             with suppress(OSError, UnicodeError, ValueError):

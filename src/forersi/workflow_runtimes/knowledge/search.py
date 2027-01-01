@@ -28,6 +28,8 @@ from forersi.workflow_runtimes.knowledge.store import (
     HTML_COMMENT_RE,
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     INDEX_FILENAME,
+    _bundle_card_path,
+    extract_lead_summary,
     find_enclosing_companion_card,
 )
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
@@ -73,9 +75,18 @@ _CJK_PUNCT_SPACE_RE = re.compile(
 )
 _ASCII_TO_CJK_SPACE_RE = re.compile(rf"(?<=[A-Za-z0-9])\s+(?=[{_CJK_CHAR_CLASS}])")
 
-_APPLICABILITY_HEADINGS: frozenset[str] = frozenset({"applicability", "适用场景"})
+_APPLICABILITY_HEADINGS: frozenset[str] = frozenset(
+    {"applicability", "适用场景", "applicability and boundaries", "适用场景与边界"}
+)
 _BOUNDARY_HEADINGS: frozenset[str] = frozenset(
-    {"results and boundaries", "效果与边界", "pitfalls and troubleshooting", "常见坑与排查"}
+    {
+        "results",
+        "效果",
+        "results and boundaries",
+        "效果与边界",
+        "pitfalls and troubleshooting",
+        "常见坑与排查",
+    }
 )
 
 type _SyncMode = Literal["auto", "always", "never"]
@@ -418,15 +429,16 @@ def _extract_card_search_fields(
                 current_bucket = body_lines
             continue
         if not stripped or not title:
+            if current_bucket is None and title and not stripped:
+                lead_lines.append("")
             continue
         if current_bucket is None:
-            if not stripped.startswith((">", "<!--")):
-                lead_lines.append(stripped)
+            lead_lines.append(stripped)
         else:
             current_bucket.append(stripped)
 
     clean_title = " ".join(title.split()) or fallback_stem.replace("-", " ").capitalize()
-    summary = " ".join(" ".join(lead_lines).split())[:360]
+    summary = extract_lead_summary("\n".join(lead_lines))
     applicability = " ".join(" ".join(app_lines).split())[:_MAX_APPLICABILITY_CHARS]
     boundaries = " ".join(" ".join(bound_lines).split())[:_MAX_BOUNDARIES_CHARS]
     body_excerpt = " ".join(" ".join(body_lines).split())[:_MAX_BODY_EXCERPT_CHARS]
@@ -442,11 +454,19 @@ def _extract_card_search_fields(
 def _scan_card_files(
     root: Path, *, start_dir: Path | None = None
 ) -> dict[str, tuple[int, int, str]]:
-    """Scan all non-companion `<dir/...>/<slug>.md` cards under `root` (or `start_dir`) via `os.scandir`."""
+    """Scan all single-file `<dir>/<slug>.md` and page-bundle `<dir>/<slug>/<slug>.md` cards."""
     found: dict[str, tuple[int, int, str]] = {}
     base = start_dir if start_dir is not None else root
     if not base.is_dir() or base.is_symlink():
         return found
+    if base != root and base.parent != root:
+        bundle_card = _bundle_card_path(base)
+        if bundle_card is not None:
+            with suppress(OSError):
+                st = bundle_card.stat(follow_symlinks=False)
+                rel_posix = bundle_card.relative_to(root).as_posix()
+                found[rel_posix] = (st.st_mtime_ns, st.st_size, str(bundle_card))
+            return found
     init_rel = "" if base == root else base.relative_to(root).as_posix()
     stack: list[tuple[str, str]] = [(str(base), init_rel)]
     while stack:
@@ -478,6 +498,14 @@ def _scan_card_files(
         for name, full_path in subdir_entries:
             if name in card_stems:
                 continue
+            if not is_root:
+                bundle_card = _bundle_card_path(Path(full_path))
+                if bundle_card is not None:
+                    with suppress(OSError):
+                        st = bundle_card.stat(follow_symlinks=False)
+                        rel_posix = f"{rel_dir}/{name}/{bundle_card.name}"
+                        found[rel_posix] = (st.st_mtime_ns, st.st_size, str(bundle_card))
+                    continue
             next_rel = f"{rel_dir}/{name}" if rel_dir else name
             stack.append((full_path, next_rel))
     return found
@@ -492,21 +520,18 @@ def _stat_root_index(root: Path) -> tuple[int, int]:
     return 0, 0
 
 
-def _upsert_card_row(
-    conn: sqlite3.Connection,
+def _prepare_card_record(
     *,
-    root_str: str,
-    root_tok: str,
     rel_posix: str,
     full_path: Path,
     mtime_ns: int,
     size_bytes: int,
-    existing_doc_id: int | None,
-) -> None:
+) -> tuple[str, int, int, str, str, str, str, str, str, str, str, str] | None:
+    """Read and tokenize one card off-lock before opening a SQLite write transaction."""
     try:
         raw_text = full_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return
+        return None
     title, summary, applicability, boundaries, body_excerpt, snippet = _extract_card_search_fields(
         raw_text,
         fallback_stem=full_path.stem,
@@ -533,6 +558,29 @@ def _upsert_card_row(
         )
     )
 
+
+def _write_prepared_card_row(
+    conn: sqlite3.Connection,
+    *,
+    root_str: str,
+    root_tok: str,
+    record: tuple[str, int, int, str, str, str, str, str, str, str, str, str],
+    existing_doc_id: int | None,
+) -> None:
+    (
+        rel_posix,
+        mtime_ns,
+        size_bytes,
+        title,
+        summary,
+        snippet,
+        title_tok,
+        summary_tok,
+        app_tok,
+        bound_tok,
+        body_tok,
+        rel_tok,
+    ) = record
     if existing_doc_id is not None:
         conn.execute(
             """
@@ -576,6 +624,33 @@ def _upsert_card_row(
     )
 
 
+def _upsert_card_row(
+    conn: sqlite3.Connection,
+    *,
+    root_str: str,
+    root_tok: str,
+    rel_posix: str,
+    full_path: Path,
+    mtime_ns: int,
+    size_bytes: int,
+    existing_doc_id: int | None,
+) -> None:
+    record = _prepare_card_record(
+        rel_posix=rel_posix,
+        full_path=full_path,
+        mtime_ns=mtime_ns,
+        size_bytes=size_bytes,
+    )
+    if record is not None:
+        _write_prepared_card_row(
+            conn,
+            root_str=root_str,
+            root_tok=root_tok,
+            record=record,
+            existing_doc_id=existing_doc_id,
+        )
+
+
 def _sync_single_root(
     conn: sqlite3.Connection,
     root: Path,
@@ -585,6 +660,15 @@ def _sync_single_root(
     root_str = str(root)
     root_tok = _root_key_token(root_str)
     added = updated = removed = unchanged = 0
+
+    if dirty_paths is not None:
+        root_row = conn.execute(
+            "SELECT index_mtime_ns, index_size FROM kb_roots WHERE root_path = ?",
+            (root_str,),
+        ).fetchone()
+        if root_row is None:
+            # Cold DB for this root: run a full sync once so `doc_count` never hides untouched cards.
+            dirty_paths = None
 
     if dirty_paths is not None:
         candidate_card_rels: set[str] = set()
@@ -618,11 +702,7 @@ def _sync_single_root(
         sorted_candidate_rels = sorted(candidate_card_rels)
         needs_write = False
         pre_unchanged = 0
-        root_row = conn.execute(
-            "SELECT index_mtime_ns, index_size FROM kb_roots WHERE root_path = ?",
-            (root_str,),
-        ).fetchone()
-        if root_row is None or int(root_row[0]) != idx_mtime or int(root_row[1]) != idx_size:
+        if int(root_row[0]) != idx_mtime or int(root_row[1]) != idx_size:
             needs_write = True
         if not needs_write:
             for dir_prefix in sorted_dir_prefixes:
@@ -751,6 +831,24 @@ def _sync_single_root(
     ):
         return 0, 0, 0, len(live_cards)
 
+    ro_existing_map: dict[str, tuple[int, int]] = {
+        str(rel): (int(mtime), int(size)) for rel, mtime, size in ro_existing
+    }
+    prepared_records: dict[
+        str, tuple[str, int, int, str, str, str, str, str, str, str, str, str]
+    ] = {}
+    for rel, (mtime_ns, size_bytes, full_path_str) in live_cards.items():
+        prev_stat = ro_existing_map.get(rel)
+        if prev_stat is not None and prev_stat[0] == mtime_ns and prev_stat[1] == size_bytes:
+            continue
+        if rec := _prepare_card_record(
+            rel_posix=rel,
+            full_path=Path(full_path_str),
+            mtime_ns=mtime_ns,
+            size_bytes=size_bytes,
+        ):
+            prepared_records[rel] = rec
+
     with _write_tx(conn):
         existing_rows = conn.execute(
             "SELECT doc_id, rel_path, mtime_ns, size_bytes FROM kb_docs WHERE root_path = ?",
@@ -785,16 +883,25 @@ def _sync_single_root(
             conn.execute("DELETE FROM kb_docs WHERE doc_id = ?", (doc_id,))
             removed += 1
         for rel, mtime_ns, size_bytes, full_path, prev_doc_id in to_upsert:
-            _upsert_card_row(
-                conn,
-                root_str=root_str,
-                root_tok=root_tok,
-                rel_posix=rel,
-                full_path=full_path,
-                mtime_ns=mtime_ns,
-                size_bytes=size_bytes,
-                existing_doc_id=prev_doc_id,
-            )
+            if (prepared := prepared_records.get(rel)) is not None:
+                _write_prepared_card_row(
+                    conn,
+                    root_str=root_str,
+                    root_tok=root_tok,
+                    record=prepared,
+                    existing_doc_id=prev_doc_id,
+                )
+            else:
+                _upsert_card_row(
+                    conn,
+                    root_str=root_str,
+                    root_tok=root_tok,
+                    rel_posix=rel,
+                    full_path=full_path,
+                    mtime_ns=mtime_ns,
+                    size_bytes=size_bytes,
+                    existing_doc_id=prev_doc_id,
+                )
             if prev_doc_id is None:
                 added += 1
             else:
@@ -952,17 +1059,25 @@ def search_knowledge(
         raise ValueError(f"Invalid path_prefix {path_prefix!r}: parent traversal is not allowed.")
     clean_prefix_stem = clean_prefix.removesuffix(".md") if clean_prefix else ""
 
+    active_roots = resolved_roots
+    if clean_prefix_stem:
+        first_seg, _, tail_seg = clean_prefix_stem.partition("/")
+        matched_roots = tuple(r for r in resolved_roots if r.name.lower() == first_seg.lower())
+        if matched_roots:
+            active_roots = matched_roots
+            clean_prefix_stem = tail_seg.strip("/")
+
     target_db = _ensure_db_outside_roots(
         db_path
         if db_path is not None
         else default_knowledge_search_db_path(resolved_roots, session_directory=session_directory),
         resolved_roots,
     )
-    root_strs = [str(r) for r in resolved_roots]
+    root_strs = [str(r) for r in active_roots]
     root_tokens = [_root_key_token(r) for r in root_strs]
 
     def _run_query(conn: sqlite3.Connection) -> list[KnowledgeSearchHit]:
-        for root in resolved_roots:
+        for root in active_roots:
             root_str = str(root)
             row = conn.execute(
                 "SELECT index_mtime_ns, index_size, doc_count FROM kb_roots WHERE root_path = ?",

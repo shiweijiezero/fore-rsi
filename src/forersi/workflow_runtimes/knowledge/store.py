@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Recursive arbitrary-depth 9-section Markdown knowledge store and path/link safety validator.
+"""Recursive arbitrary-depth Markdown knowledge store and dual-form layout/link safety validator.
 
 Layout for every knowledge package (`knowledge/<pkg>/`, `local/knowledge/<pkg>/`, `<session>/knowledge/`):
 
@@ -11,12 +11,15 @@ Layout for every knowledge package (`knowledge/<pkg>/`, `local/knowledge/<pkg>/`
         ├── index.md                 # Compact index for `<domain>/`
         └── <topic>/
             ├── index.md             # Compact index for `<domain>/<topic>/`
-            ├── <slug>.md            # 9-section Markdown article (frontmatter-free)
-            └── <slug>/              # Optional companion dir (sibling `<slug>.md` exists; never indexed)
+            ├── <text-slug>.md       # Text-only card (single Markdown file, frontmatter-free)
+            └── <bundle-slug>/       # Page-bundle card (contains `<bundle-slug>.md`; never gets `index.md`)
+                ├── <bundle-slug>.md # Main card article
+                └── code_refs.md     # Optional companion files (`.py`, `.cu`, `.sh`, configs, images, etc.)
 
-Reads accept arbitrary-depth recursive trees, classic two-level `<category>/<slug>.md` trees, and
-legacy flat `<root>/index.md` packages. `rebuild_knowledge_index()` writes compact per-directory
-`index.md` files atomically via `replace_path` (or a collection index for multi-package roots) and
+Reads accept single-file `<topic>/<slug>.md`, page-bundle `<topic>/<slug>/<slug>.md`, legacy
+parallel `<topic>/<slug>.md` + `<topic>/<slug>/`, arbitrary-depth recursive trees, and legacy flat
+`<root>/index.md` packages. `rebuild_knowledge_index()` writes compact per-directory `index.md`
+files atomically via `replace_path` (extracting each card's opening `TL;DR` or lead paragraph) and
 supports $O(\\text{depth})$ incremental rebuilds via `dirty_paths`. Validation guards path safety
 (no symlinks, no root escape, no public local-path leaks) and link existence across full trees or
 `dirty_paths`.
@@ -57,6 +60,7 @@ __all__ = [
     "diff_knowledge_snapshots",
     "discover_effective_session_knowledge_roots",
     "discover_persisted_session_knowledge_roots",
+    "extract_lead_summary",
     "find_enclosing_companion_card",
     "infer_knowledge_tree_visibility",
     "initialize_empty_knowledge_tree",
@@ -84,28 +88,6 @@ KNOWLEDGE_DIR_NAME = "knowledge"
 INDEX_FILENAME = "index.md"
 _TEMPLATES_DIR = (Path(__file__).resolve().parent / "templates").resolve()
 
-KNOWLEDGE_SECTIONS_EN: tuple[str, ...] = (
-    "Background and Motivation",
-    "Applicability",
-    "Principles and Analysis",
-    "Method and Implementation",
-    "Experimental Setup",
-    "Results and Boundaries",
-    "Pitfalls and Troubleshooting",
-    "Related Work",
-    "References",
-)
-KNOWLEDGE_SECTIONS_ZH: tuple[str, ...] = (
-    "背景与动机",
-    "适用场景",
-    "原理与分析",
-    "方法与实现",
-    "实验环境与任务设定",
-    "效果与边界",
-    "常见坑与排查",
-    "相关工作与知识关联",
-    "参考资料",
-)
 IGNORED_KNOWLEDGE_ASSET_NAMES: frozenset[str] = frozenset(
     {".DS_Store", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
 )
@@ -129,6 +111,10 @@ _COLLECTION_INDEX_BULLET_RE = re.compile(
 _CATEGORY_INDEX_BULLET_RE = re.compile(
     r"^[-*]\s+\[(.+?)\]\((?:\./)?([a-z0-9][a-z0-9-]*\.md)\)(?:\s*[:：]\s*(.+?))?\s*$"
 )
+_BUNDLE_INDEX_BULLET_RE = re.compile(
+    r"^[-*]\s+\[(.+?)\]\((?:\./)?([a-z0-9][a-z0-9-]*)/([a-z0-9][a-z0-9-]*\.md)\)"
+    r"(?:\s*[:：]\s*(.+?))?\s*$"
+)
 _LEGACY_FLAT_BULLET_RE = re.compile(
     r"^[-*]\s+\[(.+?)\]\((?:\./)?([a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)+\.md)\)"
     r"(?:\s*[:：]\s*(.+?))?\s*$"
@@ -141,20 +127,27 @@ _LEADING_HTML_COMMENT_RE = re.compile(
 )
 HTML_COMMENT_RE = _HTML_COMMENT_RE
 _YAML_FRONTMATTER_RE = re.compile(r"^---[ \t]*\r?\n")
+_TLDR_PREFIX_RE = re.compile(
+    r"^(?:>\s*)?(?:\*\*\s*)?tl;dr\s*(?:\*\*)?\s*[:：]?\s*(?:\*\*)?\s*",
+    re.IGNORECASE,
+)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_INLINE_MATH_RE = re.compile(r"(?<!\\)\$[^$\n]+(?<!\\)\$")
 _MARKDOWN_LINK_RE = re.compile(r"!?\[[^\[\]\n]*\]\(([^()\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
 _INLINE_REL_LINK_RE = re.compile(
-    r"`((?:\.\./[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*)"
+    r"`((?:(?:\.\./)+[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*)"
     r"|(?:\./[a-z0-9][a-z0-9-]*/[A-Za-z0-9_./-]+))`"
 )
 _PUBLIC_LOCAL_PATH_LEAK_RE = re.compile(
     r"(?:"
     r"(?<![A-Za-z0-9_])(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|/private/var/folders/|/var/folders/|/export/[A-Za-z0-9._-]+/|/mnt/[A-Za-z0-9._-]+/|/data/[A-Za-z0-9._-]+/|/scratch/[A-Za-z0-9._-]+/)"
-    r"|(?<![A-Za-z0-9_:])[A-Za-z]:(?:\\|/)(?!/)[A-Za-z0-9._-]+(?:\\|/)"
     r"|(?<![A-Za-z0-9_.-])outputs/[A-Za-z0-9._-]+/"
     r"|(?<![A-Za-z0-9_.-])local/(?:knowledge|skills)/[a-z0-9_-]+/"
     r"|(?<![A-Za-z0-9_.-])cache/(?:repos|literature)/[A-Za-z0-9._-]+"
     r")"
+)
+_PUBLIC_WINDOWS_DRIVE_LEAK_RE = re.compile(
+    r"(?<![A-Za-z0-9_:$\\])[A-Za-z]:(?:\\|/)(?!/)[A-Za-z0-9._-]+(?:\\|/)"
 )
 
 _MAX_SUMMARY_CHARS = 360
@@ -182,7 +175,7 @@ class CompanionAsset:
 
 @dataclass(frozen=True, slots=True)
 class KnowledgeEntry:
-    """Metadata, resolved path, and pre-scanned companion assets for one 9-section article."""
+    """Metadata, resolved path, and pre-scanned companion assets for one knowledge article."""
 
     category: str
     category_title: str
@@ -194,10 +187,13 @@ class KnowledgeEntry:
     package_name: str = ""
     package_origin: _KnowledgePackageOrigin = "builtin"
     companion_assets: tuple[CompanionAsset, ...] = ()
+    is_bundle: bool = False
 
     @property
     def relative_path(self) -> str:
-        """Return `<category>/<slug>.md` relative to its knowledge package root."""
+        """Return `<category>/<slug>/<slug>.md` (bundle) or `<category>/<slug>.md` (single file)."""
+        if self.is_bundle:
+            return f"{self.category}/{self.slug}/{self.slug}.md"
         return f"{self.category}/{self.slug}.md"
 
     @property
@@ -208,7 +204,9 @@ class KnowledgeEntry:
 
     @property
     def assets_directory(self) -> Path:
-        """Return the optional companion `<category>/<slug>/` directory beside `self.path`."""
+        """Return the `<category>/<slug>/` companion directory for bundle or legacy parallel cards."""
+        if self.is_bundle:
+            return self.path.parent
         return self.path.with_suffix("")
 
 
@@ -387,17 +385,56 @@ def parse_knowledge_markdown(
     )
 
 
+def _truncate_summary_text(text: str, max_chars: int) -> str:
+    """Truncate `text` to `max_chars` without collapsing mixed CJK+ASCII strings at early spaces."""
+    if len(text) <= max_chars:
+        return text
+    clipped = text[: max_chars - 1]
+    last_space = clipped.rfind(" ")
+    if last_space >= int(max_chars * 0.65):
+        clipped = clipped[:last_space]
+    return clipped.rstrip(" ,;:，；：") + "…"
+
+
 def extract_lead_summary(lead_paragraph: str) -> str:
-    """Collapse the opening lead paragraph below `# <Title>` into a single-line index summary."""
-    lines = [
-        line.strip()
-        for line in lead_paragraph.splitlines()
-        if line.strip() and not line.lstrip().startswith((">", "<!--", "```"))
-    ]
-    collapsed = " ".join(" ".join(lines).split())
-    if len(collapsed) <= _MAX_SUMMARY_CHARS:
-        return collapsed
-    return collapsed[: _MAX_SUMMARY_CHARS - 1].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+    """Extract the opening `TL;DR` or lead paragraph below `# <Title>` as a single-line summary."""
+    paragraph_lines: list[str] = []
+    in_tldr_quote = False
+    active_fence: str | None = None
+    for raw_line in lead_paragraph.splitlines():
+        stripped = raw_line.strip()
+        if m_fence := FENCE_RE.match(stripped):
+            marker = m_fence.group(1)
+            if active_fence is None:
+                active_fence = marker[0] * len(marker)
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            continue
+        if active_fence is not None:
+            continue
+        if not stripped:
+            if paragraph_lines:
+                break
+            continue
+        if stripped.startswith("<!--"):
+            continue
+        if stripped.startswith(">"):
+            if not paragraph_lines:
+                if _TLDR_PREFIX_RE.match(stripped):
+                    in_tldr_quote = True
+                    paragraph_lines.append(stripped.lstrip(">").strip())
+                continue
+            if in_tldr_quote:
+                paragraph_lines.append(stripped.lstrip(">").strip())
+                continue
+            break
+        if in_tldr_quote:
+            break
+        paragraph_lines.append(stripped)
+
+    collapsed = " ".join(" ".join(paragraph_lines).split())
+    collapsed = _TLDR_PREFIX_RE.sub("", collapsed, count=1).strip()
+    return _truncate_summary_text(collapsed, _MAX_SUMMARY_CHARS)
 
 
 def validate_knowledge_markdown(
@@ -405,8 +442,12 @@ def validate_knowledge_markdown(
     *,
     source_label: str = "<markdown>",
 ) -> tuple[str, str]:
-    """Parse `# <Title>` and opening lead summary without brittle prose-style regexes."""
+    """Parse `# <Title>` and opening `TL;DR`/lead summary without brittle prose-style regexes."""
     title, lead, sections = parse_knowledge_markdown(markdown_text, source_label=source_label)
+    if not lead and not any(body for _, body in sections):
+        raise ValueError(
+            f"{source_label}: knowledge article has no body content below `# <Title>`."
+        )
     lead_summary = extract_lead_summary(lead) or (
         extract_lead_summary(sections[0][1]) if sections else ""
     )
@@ -501,27 +542,72 @@ def is_multi_package_collection_dir(directory: Path) -> bool:
     return has_child_packages
 
 
+def _bundle_card_path(directory: Path) -> Path | None:
+    """Return `<dir>/<dir.name>.md` when `directory` is a page-bundle card folder."""
+    candidate = directory / f"{directory.name}.md"
+    if candidate.is_file() and not candidate.is_symlink():
+        return candidate
+    return None
+
+
+def _is_bundle_card_path(card_path: Path, resolved_root: Path) -> bool:
+    """Return `True` when `card_path` is a `<topic/...>/<slug>/<slug>.md` page-bundle card."""
+    parent = card_path.parent
+    return (
+        parent != resolved_root
+        and parent.parent != resolved_root
+        and card_path.suffix == ".md"
+        and card_path.stem == parent.name
+        and card_path.name != INDEX_FILENAME
+    )
+
+
+def _card_topic_dir(card_path: Path, resolved_root: Path) -> Path:
+    """Return the enclosing topic directory that owns `index.md` for `card_path`."""
+    return (
+        card_path.parent.parent
+        if _is_bundle_card_path(card_path, resolved_root)
+        else card_path.parent
+    )
+
+
 def find_enclosing_companion_card(path: Path, resolved_root: Path) -> Path | None:
-    """Return the owning `<dir>/<slug>.md` card if `path` sits inside a companion `<slug>/` subtree."""
+    """Return the owning card if `path` sits inside a legacy `<slug>/` or bundle `<slug>/` companion subtree."""
     if not path.is_relative_to(resolved_root) or path == resolved_root:
         return None
+    resolved_path = path.resolve(strict=False)
     cur = path if (path.is_dir() and not path.is_symlink()) else path.parent
     enclosing_card: Path | None = None
     while cur != resolved_root and cur.is_relative_to(resolved_root):
         sibling_card = cur.parent / f"{cur.name}.md"
         if sibling_card.is_file() and not sibling_card.is_symlink():
             enclosing_card = sibling_card.resolve(strict=False)
+        if cur.parent != resolved_root:
+            bundle_card = _bundle_card_path(cur)
+            if (
+                bundle_card is not None
+                and resolved_path != cur.resolve(strict=False)
+                and resolved_path != bundle_card.resolve(strict=False)
+            ):
+                enclosing_card = bundle_card.resolve(strict=False)
         cur = cur.parent
     return enclosing_card
 
 
-def _scan_dir_direct(directory: Path) -> tuple[list[Path], list[Path]]:
-    """Scan one directory via `os.scandir`, separating direct `<slug>.md` cards from topic subdirs.
+def _scan_dir_direct(
+    directory: Path,
+    *,
+    is_root: bool = False,
+) -> tuple[list[tuple[str, Path, bool]], list[Path]]:
+    """Scan one directory via `os.scandir`, separating direct cards (single + bundle) from topic subdirs.
 
-    Any child directory `<slug>/` with a sibling `<slug>.md` in `directory` is treated strictly as
-    a companion directory and omitted from `topic_subdirs`.
+    Inside non-root topic directories:
+    - `<slug>.md` is a single-file card (optional sibling `<slug>/` is a legacy companion dir).
+    - `<slug>/<slug>.md` is a page-bundle card (the `<slug>/` dir holds companions and never gets `index.md`).
+    - Collisions (both `<slug>.md` and `<slug>/<slug>.md`, or a companion/bundle dir containing `index.md`)
+      raise `ValueError` immediately rather than swallowing a topic subtree.
     """
-    card_files: list[Path] = []
+    single_files: list[Path] = []
     candidate_dirs: list[Path] = []
     with suppress(OSError), os.scandir(directory) as it:
         for entry in it:
@@ -532,16 +618,43 @@ def _scan_dir_direct(directory: Path) -> tuple[list[Path], list[Path]]:
                 continue
             if entry.is_file(follow_symlinks=False):
                 if name.endswith(".md") and name != INDEX_FILENAME:
-                    card_files.append(Path(entry.path))
+                    single_files.append(Path(entry.path))
             elif entry.is_dir(follow_symlinks=False):
                 candidate_dirs.append(Path(entry.path))
-    card_files.sort(key=lambda p: p.name)
-    card_stems = {p.stem for p in card_files}
-    topic_subdirs = sorted(
-        (d for d in candidate_dirs if d.name not in card_stems),
-        key=lambda p: p.name,
-    )
-    return card_files, topic_subdirs
+    single_files.sort(key=lambda p: p.name)
+    single_stems = {p.stem for p in single_files}
+
+    direct_cards: list[tuple[str, Path, bool]] = [(p.name, p, False) for p in single_files]
+    topic_subdirs: list[Path] = []
+    for cand_dir in sorted(candidate_dirs, key=lambda p: p.name):
+        bundle_card = None if is_root else _bundle_card_path(cand_dir)
+        has_dir_index = (cand_dir / INDEX_FILENAME).exists() or (
+            cand_dir / INDEX_FILENAME
+        ).is_symlink()
+        if cand_dir.name in single_stems:
+            if bundle_card is not None:
+                raise ValueError(
+                    f"Ambiguous dual card layout for `{cand_dir.name}` in {directory}: "
+                    f"both `{cand_dir.name}.md` and `{cand_dir.name}/{cand_dir.name}.md` exist; keep only one."
+                )
+            if has_dir_index:
+                raise ValueError(
+                    f"Card `{directory / (cand_dir.name + '.md')}` collides with topic directory "
+                    f"`{cand_dir}` containing `{INDEX_FILENAME}`."
+                )
+            continue
+        if bundle_card is not None:
+            if has_dir_index:
+                raise ValueError(
+                    f"Card bundle directory `{cand_dir}` contains `{bundle_card.name}` and must "
+                    f"not also contain `{INDEX_FILENAME}`."
+                )
+            direct_cards.append((f"{cand_dir.name}/{bundle_card.name}", bundle_card, True))
+            continue
+        topic_subdirs.append(cand_dir)
+
+    direct_cards.sort(key=lambda item: (item[1].stem, item[0]))
+    return direct_cards, topic_subdirs
 
 
 def _normalize_dirty_paths(
@@ -566,13 +679,16 @@ def _normalize_dirty_paths(
             continue
         owner_card = find_enclosing_companion_card(candidate, resolved_root)
         if owner_card is not None:
-            cur = owner_card.parent
+            cur = _card_topic_dir(owner_card, resolved_root)
+        elif candidate.is_dir() and not candidate.is_symlink():
+            if candidate.parent != resolved_root and _bundle_card_path(candidate) is not None:
+                cur = candidate.parent
+            else:
+                cur = candidate
+        elif _is_bundle_card_path(candidate, resolved_root):
+            cur = candidate.parent.parent
         else:
-            cur = (
-                candidate
-                if (candidate.is_dir() and not candidate.is_symlink())
-                else candidate.parent
-            )
+            cur = candidate.parent
         walk = cur
         while walk.is_relative_to(resolved_root):
             affected_dirs.add(walk)
@@ -653,13 +769,16 @@ def _rebuild_single_dir(
     merged_legacy_cats = dict(legacy_cat_titles or {})
     merged_legacy_cats.update(existing_legacy_cats)
 
-    card_files, topic_subdirs = _scan_dir_direct(directory)
+    card_items, topic_subdirs = _scan_dir_direct(directory, is_root=is_root)
     subdir_summaries: list[_DirIndexSummary] = []
+    empty_subdirs: list[Path] = []
     for sub_dir in topic_subdirs:
         if rebuilt_summaries is not None:
             if sub_dir in rebuilt_summaries:
                 if (sub_sum := rebuilt_summaries[sub_dir]) is not None:
                     subdir_summaries.append(sub_sum)
+                else:
+                    empty_subdirs.append(sub_dir)
                 continue
             cached = existing_subdirs.get(sub_dir.name)
             sub_idx = sub_dir / INDEX_FILENAME
@@ -698,12 +817,14 @@ def _rebuild_single_dir(
         )
         if sub_summary is not None:
             subdir_summaries.append(sub_summary)
+        else:
+            empty_subdirs.append(sub_dir)
 
     direct_cards: list[tuple[str, str, str]] = []
     dir_has_cjk = any(s.has_cjk for s in subdir_summaries)
-    if not is_root and card_files:
+    if not is_root and card_items:
         rel_cat = directory.relative_to(resolved_root).as_posix()
-        for md_file in card_files:
+        for rel_link, md_file, _ in card_items:
             _validate_category_and_slug(rel_cat, md_file.stem, root=resolved_root)
             art_title, art_summary = validate_knowledge_markdown(
                 md_file.read_text(encoding="utf-8"),
@@ -711,14 +832,11 @@ def _rebuild_single_dir(
             )
             if contains_cjk(art_title) or contains_cjk(art_summary):
                 dir_has_cjk = True
-            direct_cards.append((md_file.name, art_title, art_summary))
+            direct_cards.append((rel_link, art_title, art_summary))
 
     if not is_root and not subdir_summaries and not direct_cards:
-        if dir_index.is_file() and not dir_index.is_symlink():
-            dir_index.unlink(missing_ok=True)
-        with suppress(OSError):
-            if not any(directory.iterdir()):
-                directory.rmdir()
+        for empty_sub in empty_subdirs:
+            _prune_empty_index_dir(empty_sub)
         return None
 
     if is_root:
@@ -742,6 +860,9 @@ def _rebuild_single_dir(
         lead_line=existing_lead,
         has_cjk=dir_has_cjk,
     )
+    # Only prune empty child directories after parent `index.md` no longer references them.
+    for empty_sub in empty_subdirs:
+        _prune_empty_index_dir(empty_sub)
     if not is_root and not existing_lead and parent_overview_hint and not direct_cards:
         return _DirIndexSummary(
             slug=summary.slug,
@@ -751,6 +872,18 @@ def _rebuild_single_dir(
             has_cjk=summary.has_cjk,
         )
     return summary
+
+
+def _prune_empty_index_dir(directory: Path) -> None:
+    """Remove an empty topic directory's stale `index.md` and directory after parent unlinks it."""
+    if directory.is_symlink() or not directory.is_dir():
+        return
+    dir_index = directory / INDEX_FILENAME
+    if dir_index.is_file() and not dir_index.is_symlink():
+        dir_index.unlink(missing_ok=True)
+    with suppress(OSError):
+        if not any(directory.iterdir()):
+            directory.rmdir()
 
 
 def rebuild_knowledge_index(
@@ -766,7 +899,10 @@ def rebuild_knowledge_index(
     subdirectories' cached `(title, card_count, overview)` entries directly from each parent
     `index.md` in $O(1)$.
     """
-    resolved_root = root.expanduser().resolve()
+    expanded_root = root.expanduser()
+    if expanded_root.is_symlink():
+        raise ValueError(f"Knowledge root {expanded_root} must not be a symlink.")
+    resolved_root = expanded_root.resolve()
     resolved_root.mkdir(mode=0o755, parents=True, exist_ok=True)
     index_path = resolved_root / INDEX_FILENAME
     root_comment, existing_top_title, _, _, _ = _read_existing_dir_index_metadata(index_path)
@@ -849,7 +985,17 @@ def locate_public_knowledge_anchor(root: Path) -> tuple[Path, tuple[str, ...]] |
             seg in ("local", "runtime", "outputs", "templates") for seg in rel_parts
         ):
             return None
-        return ((Path(*prefix_parts) if prefix_parts else Path("/")).resolve(), tuple(rel_parts))
+        base_dir = (Path(*prefix_parts) if prefix_parts else Path("/")).resolve()
+        is_known_public_base = (
+            (base_dir / ".git").exists()
+            or (base_dir / "pyproject.toml").is_file()
+            or (base_dir / "local").is_dir()
+            or (base_dir / KNOWLEDGE_DIR_NAME / "README.md").is_file()
+            or (base_dir.name == "forersi" and base_dir.parent.name == "share")
+        )
+        if not is_known_public_base:
+            continue
+        return (base_dir, tuple(rel_parts))
     return None
 
 
@@ -1001,6 +1147,7 @@ def validate_companion_overlay_tree(
     overlay_root: Path,
     *,
     base_package_root: Path,
+    allow_orphans: bool = False,
 ) -> dict[str, tuple[Path, ...]]:
     """Validate a zero-fork `local/knowledge/<pkg>/<dir/...>/<slug>/` companion overlay against `base_package_root`."""
     candidate_overlay = Path(overlay_root)
@@ -1015,8 +1162,10 @@ def validate_companion_overlay_tree(
             f"companion-only overlay on `{base_package_root}`."
         )
 
-    valid_pairs = {
-        (e.category, e.slug) for e in validate_knowledge_tree(base_package_root, source="builtin")
+    base_entries = validate_knowledge_tree(base_package_root, source="builtin")
+    valid_pairs = {(e.category, e.slug) for e in base_entries}
+    bundle_card_filenames = {
+        f"{e.category}/{e.slug}".strip("/"): e.path.name for e in base_entries if e.is_bundle
     }
     valid_card_dirs, valid_prefixes = _build_overlay_prefix_sets(valid_pairs)
     overlay_files_by_card: dict[str, tuple[Path, ...]] = {}
@@ -1032,10 +1181,18 @@ def validate_companion_overlay_tree(
                 )
             rel = f"{rel_prefix}/{child.name}" if rel_prefix else child.name
             if rel in valid_card_dirs:
-                overlay_files_by_card[rel] = tuple(_validate_entry_assets_directory(child))
+                validated_files = _validate_entry_assets_directory(child)
+                if (bundle_fname := bundle_card_filenames.get(rel)) is not None:
+                    for asset_file in validated_files:
+                        if asset_file.parent == child.resolve() and asset_file.name == bundle_fname:
+                            raise ValueError(
+                                f"Local companion overlay file {asset_file} collides with public "
+                                f"bundle card `{bundle_fname}`; use a distinct companion filename."
+                            )
+                overlay_files_by_card[rel] = tuple(validated_files)
             elif rel in valid_prefixes:
                 _walk_overlay(child, rel)
-            else:
+            elif not allow_orphans:
                 raise ValueError(
                     f"Local overlay `{rel}/` under {resolved_overlay} "
                     f"has no matching indexed card in `{base_package_root}`."
@@ -1103,13 +1260,44 @@ def _validate_single_dir_index_strict(
                 )
             indexed_subdirs.add(sub_slug)
             continue
+        if m_bundle := _BUNDLE_INDEX_BULLET_RE.match(raw_line):
+            c_title, dir_slug, fname, c_sum = m_bundle.groups()
+            if fname != INDEX_FILENAME and dir_slug == fname.removesuffix(".md"):
+                if is_root:
+                    raise ValueError(
+                        f"{resolved_idx}:{line_no}: place articles inside a category directory, not at package root."
+                    )
+                rel_key = f"{dir_slug}/{fname}"
+                if rel_key in indexed_cards or fname in indexed_cards:
+                    raise ValueError(
+                        f"{resolved_idx}:{line_no}: duplicate index entry `{rel_key}`."
+                    )
+                bundle_dir = resolved_dir / dir_slug
+                card_path = bundle_dir / fname
+                if bundle_dir.is_symlink() or card_path.is_symlink() or not card_path.is_file():
+                    raise ValueError(
+                        f"{resolved_idx}:{line_no}: indexed bundle article `{rel_key}` does not exist as a regular file."
+                    )
+                if not card_path.resolve(strict=True).is_relative_to(resolved_root):
+                    raise ValueError(
+                        f"{resolved_idx}:{line_no}: indexed article `{rel_key}` escapes `{resolved_root}`."
+                    )
+                if (bundle_dir / INDEX_FILENAME).exists() or (
+                    bundle_dir / INDEX_FILENAME
+                ).is_symlink():
+                    raise ValueError(
+                        f"{resolved_idx}:{line_no}: card bundle directory `{bundle_dir}` must not contain `{INDEX_FILENAME}`."
+                    )
+                indexed_cards[rel_key] = (c_title.strip(), (c_sum or "").strip())
+                continue
         if m_card := _CATEGORY_INDEX_BULLET_RE.match(raw_line):
             c_title, fname, c_sum = m_card.groups()
             if is_root:
                 raise ValueError(
                     f"{resolved_idx}:{line_no}: place articles inside a category directory, not at package root."
                 )
-            if fname in indexed_cards:
+            stem = fname.removesuffix(".md")
+            if fname in indexed_cards or f"{stem}/{fname}" in indexed_cards:
                 raise ValueError(f"{resolved_idx}:{line_no}: duplicate index entry `{fname}`.")
             card_path = resolved_dir / fname
             if card_path.is_symlink() or not card_path.is_file():
@@ -1125,7 +1313,9 @@ def _validate_single_dir_index_strict(
     if top_heading is None:
         raise ValueError(f"{resolved_idx} is empty; include a top-level `# <Title>` heading.")
 
-    card_stems = {fname.removesuffix(".md") for fname in indexed_cards}
+    single_stems = {k.removesuffix(".md") for k in indexed_cards if "/" not in k}
+    bundle_stems = {k.split("/", 1)[0] for k in indexed_cards if "/" in k}
+    card_stems = single_stems | bundle_stems
     with os.scandir(resolved_dir) as it:
         for entry in it:
             name = entry.name
@@ -1138,15 +1328,20 @@ def _validate_single_dir_index_strict(
                 continue
             if entry.is_dir(follow_symlinks=False):
                 if name in indexed_subdirs or name in card_stems:
+                    if name in single_stems and _bundle_card_path(cand) is not None:
+                        raise ValueError(
+                            f"Ambiguous dual card layout for `{name}` in {resolved_dir}: "
+                            f"both `{name}.md` and `{name}/{name}.md` exist."
+                        )
                     continue
                 raise ValueError(
-                    f"Orphan directory {cand} under {resolved_root}; companion directories must "
-                    "match an indexed `<category>/<slug>.md` article."
+                    f"Orphan directory {cand} under {resolved_root}; companion or bundle directories "
+                    "must match an indexed `<category>/<slug>.md` or `<category>/<slug>/<slug>.md` article."
                 )
             if name not in indexed_cards:
                 raise ValueError(
                     f"Unindexed file {cand} under {resolved_root}; rebuild `{INDEX_FILENAME}` or place "
-                    "companion files inside `<category>/<slug>/`."
+                    "companion files inside a `<category>/<slug>/` card bundle."
                 )
     return top_heading, indexed_subdirs, indexed_cards
 
@@ -1268,7 +1463,9 @@ def validate_knowledge_tree(
             for card_path in sorted(dirty_cards):
                 if card_path.is_symlink() or not card_path.is_file():
                     continue
-                rel_dir = card_path.parent.relative_to(resolved_root).as_posix()
+                is_bundle = _is_bundle_card_path(card_path, resolved_root)
+                topic_dir = card_path.parent.parent if is_bundle else card_path.parent
+                rel_dir = topic_dir.relative_to(resolved_root).as_posix()
                 slug = card_path.stem
                 _validate_category_and_slug(rel_dir, slug, root=resolved_root)
                 raw_article = card_path.read_text(encoding="utf-8")
@@ -1281,8 +1478,11 @@ def validate_knowledge_tree(
                 )
                 if effective_visibility == "public":
                     _validate_public_no_local_path_leaks(card_path, raw_article)
-                assets_dir = card_path.with_suffix("")
-                validated_assets = _validate_entry_assets_directory(assets_dir)
+                assets_dir = card_path.parent if is_bundle else card_path.with_suffix("")
+                validated_assets = _validate_entry_assets_directory(
+                    assets_dir,
+                    main_article_path=card_path if is_bundle else None,
+                )
                 if effective_visibility == "public":
                     for asset_path in validated_assets:
                         if (
@@ -1294,11 +1494,10 @@ def validate_knowledge_tree(
                 card_overlay_rels = frozenset(
                     ov[len(card_prefix) :] for ov in manifest_overlays if ov.startswith(card_prefix)
                 )
-                indexed_meta = dir_cards.get(card_path.parent, {}).get(card_path.name)
+                card_key_in_dir = f"{slug}/{card_path.name}" if is_bundle else card_path.name
+                indexed_meta = dir_cards.get(topic_dir, {}).get(card_key_in_dir)
                 raw_summary = indexed_meta[1] if indexed_meta is not None else ""
-                cat_title = dir_headings.get(card_path.parent) or _humanize_category_slug(
-                    card_path.parent.name
-                )
+                cat_title = dir_headings.get(topic_dir) or _humanize_category_slug(topic_dir.name)
                 validated_entries.append(
                     KnowledgeEntry(
                         category=rel_dir,
@@ -1317,7 +1516,9 @@ def validate_knowledge_tree(
                             package_origin=pkg_origin,
                             overlay_assets_directory=None,
                             local_overlay_relpaths=card_overlay_rels,
+                            is_bundle=is_bundle,
                         ),
+                        is_bundle=is_bundle,
                     )
                 )
 
@@ -1332,19 +1533,23 @@ def validate_knowledge_tree(
     allowed_index_files: set[Path] = {index_path.resolve(strict=True)}
     entries: list[KnowledgeEntry] = []
     seen_relpaths: set[str] = set()
+    seen_card_keys: set[tuple[str, str]] = set()
     article_texts: list[tuple[Path, str]] = []
 
-    for cat, cat_title, filename, _, raw_summary, src_idx, line_no in _iter_index_rows(
+    for cat, cat_title, card_rel_in_dir, _, raw_summary, src_idx, line_no in _iter_index_rows(
         resolved_root,
         strict=True,
         allowed_index_files=allowed_index_files,
     ):
-        slug = filename.removesuffix(".md")
-        rel_posix = f"{cat}/{filename}"
-        if rel_posix in seen_relpaths:
+        is_bundle = "/" in card_rel_in_dir
+        slug = (
+            card_rel_in_dir.split("/", 1)[0] if is_bundle else card_rel_in_dir.removesuffix(".md")
+        )
+        rel_posix = f"{cat}/{card_rel_in_dir}"
+        if rel_posix in seen_relpaths or (cat, slug) in seen_card_keys:
             raise ValueError(f"{src_idx}:{line_no}: duplicate index entry {rel_posix!r}.")
         _validate_category_and_slug(cat, slug, root=resolved_root)
-        target_path = resolved_root / cat / filename
+        target_path = resolved_root / cat / card_rel_in_dir
         if target_path.is_symlink() or not target_path.is_file():
             raise ValueError(
                 f"{src_idx}:{line_no}: indexed article `{rel_posix}` does not exist as a regular file."
@@ -1360,6 +1565,7 @@ def validate_knowledge_tree(
             source_label=str(resolved_article),
         )
         seen_relpaths.add(rel_posix)
+        seen_card_keys.add((cat, slug))
         article_texts.append((resolved_article, raw_article))
         card_prefix = f"{cat}/{slug}/"
         card_overlay_rels = frozenset(
@@ -1383,14 +1589,19 @@ def validate_knowledge_tree(
                     package_origin=pkg_origin,
                     overlay_assets_directory=None,
                     local_overlay_relpaths=card_overlay_rels,
+                    is_bundle=is_bundle,
                 ),
+                is_bundle=is_bundle,
             )
         )
 
     valid_asset_dirs: set[Path] = set()
     public_companion_files: list[Path] = []
     for entry in entries:
-        validated_assets = _validate_entry_assets_directory(entry.assets_directory)
+        validated_assets = _validate_entry_assets_directory(
+            entry.assets_directory,
+            main_article_path=entry.path if entry.is_bundle else None,
+        )
         if entry.assets_directory.is_dir():
             valid_asset_dirs.add(entry.assets_directory.resolve(strict=True))
             if effective_visibility == "public":
@@ -1402,7 +1613,8 @@ def validate_knowledge_tree(
 
     valid_topic_dirs: set[Path] = {idx.parent for idx in allowed_index_files}
     for entry in entries:
-        cur = entry.path.parent.resolve(strict=True)
+        topic_dir = entry.path.parent.parent if entry.is_bundle else entry.path.parent
+        cur = topic_dir.resolve(strict=True)
         while cur != resolved_root and cur.is_relative_to(resolved_root):
             valid_topic_dirs.add(cur)
             cur = cur.parent
@@ -1428,15 +1640,16 @@ def validate_knowledge_tree(
                         continue
                     if resolved_candidate not in valid_topic_dirs:
                         raise ValueError(
-                            f"Orphan directory {path} under {resolved_root}; companion directories must "
-                            "match an indexed `<category>/<slug>.md` article."
+                            f"Orphan directory {path} under {resolved_root}; companion or bundle "
+                            "directories must match an indexed `<category>/<slug>.md` or "
+                            "`<category>/<slug>/<slug>.md` article."
                         )
                     stack.append(resolved_candidate)
                     continue
                 if resolved_candidate.relative_to(resolved_root).as_posix() not in seen_relpaths:
                     raise ValueError(
                         f"Unindexed file {path} under {resolved_root}; rebuild `{INDEX_FILENAME}` or place "
-                        "companion files inside `<category>/<slug>/`."
+                        "companion files inside a `<category>/<slug>/` card bundle."
                     )
 
     for article_path, raw_article in article_texts:
@@ -1459,13 +1672,22 @@ def _validate_reverse_links_for_deletions(
     """Reject any surviving card that still links to a deleted or moved relative target."""
     needles: set[bytes] = set()
     for rel in deleted_rels:
-        base_name = rel.rsplit("/", 1)[-1]
+        clean_rel = rel.strip("/")
+        if not clean_rel:
+            continue
+        parts = clean_rel.split("/")
+        base_name = parts[-1]
         if base_name:
             needles.add(base_name.encode("utf-8"))
             if base_name.endswith(".md"):
                 needles.add(f"{base_name[:-3]}/".encode())
             else:
                 needles.add(f"{base_name}/".encode())
+        # Also catch surviving references to a removed parent topic's `index.md` or `<slug>/`.
+        for segment in parts[:-1]:
+            if segment:
+                needles.add(f"{segment}/{INDEX_FILENAME}".encode())
+                needles.add(f"{segment}/".encode())
     if not needles:
         return
     needle_tuple = tuple(needles)
@@ -1492,6 +1714,16 @@ def _validate_reverse_links_for_deletions(
             continue
 
         card_stems = {os.path.basename(p)[:-3] for p in md_paths}
+        for name, sub_path in subdirs:
+            if name in card_stems:
+                continue
+            if not is_root:
+                bundle_card = _bundle_card_path(Path(sub_path))
+                if bundle_card is not None:
+                    md_paths.append(str(bundle_card))
+                    continue
+            stack.append((sub_path, False))
+
         for md_path_str in md_paths:
             card_p = Path(md_path_str)
             if card_p in already_validated:
@@ -1506,9 +1738,6 @@ def _validate_reverse_links_for_deletions(
                     raw_bytes.decode("utf-8"),
                     resolved_root=resolved_root,
                 )
-        for name, sub_path in subdirs:
-            if name not in card_stems:
-                stack.append((sub_path, False))
 
 
 def stat_knowledge_files(
@@ -1624,6 +1853,9 @@ def _is_card_rel(rel_posix: str, all_paths: Mapping[str, object] | set[str]) -> 
     for depth in range(2, len(parts)):
         ancestor_card = "/".join(parts[:depth]) + ".md"
         if ancestor_card in all_paths:
+            return False
+        bundle_card = f"{'/'.join(parts[:depth])}/{parts[depth - 1]}.md"
+        if bundle_card in all_paths and bundle_card != rel_posix:
             return False
     return True
 
@@ -1770,22 +2002,30 @@ def list_knowledge_companion_files(root: Path, *, category: str | None = None) -
 def discover_persisted_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
     """Return snapshotted `<session>/runtime/knowledge/<slug>/` package roots on disk."""
     runtime_kb_root = session_directory.expanduser().resolve() / "runtime" / KNOWLEDGE_DIR_NAME
-    if not runtime_kb_root.is_dir():
+    if not runtime_kb_root.is_dir() or runtime_kb_root.is_symlink():
         return ()
     ordered: list[Path] = []
     seen: set[Path] = set()
     manifest_file = runtime_kb_root / "manifest.json"
-    if manifest_file.is_file():
+    if manifest_file.is_file() and not manifest_file.is_symlink():
         with suppress(OSError, UnicodeError, json.JSONDecodeError):
             payload = json.loads(manifest_file.read_text(encoding="utf-8"))
             for item in payload.get("knowledge", ()) if isinstance(payload, dict) else ():
                 if not isinstance(item, dict):
                     continue
                 slug = str(item.get("slug") or "").strip()
-                if not slug or "/" in slug or "\\" in slug:
+                if not slug or slug in (".", "..") or "/" in slug or "\\" in slug:
                     continue
-                cand = (runtime_kb_root / slug).resolve()
-                if cand not in seen and (cand / INDEX_FILENAME).is_file():
+                raw_cand = runtime_kb_root / slug
+                if raw_cand.is_symlink():
+                    continue
+                cand = raw_cand.resolve()
+                if (
+                    cand != runtime_kb_root
+                    and cand.is_relative_to(runtime_kb_root)
+                    and cand not in seen
+                    and (cand / INDEX_FILENAME).is_file()
+                ):
                     seen.add(cand)
                     ordered.append(cand)
     with suppress(OSError):
@@ -1840,14 +2080,16 @@ def resolve_session_knowledge_directory(
 
 
 def discover_effective_session_knowledge_roots(session_directory: Path) -> tuple[Path, ...]:
-    """Return snapshotted `runtime/knowledge/*` package roots, inheriting parent roots on sidecars."""
+    """Return snapshotted `runtime/knowledge/*` package roots, merging parent roots on sidecars."""
     resolved = session_directory.expanduser().resolve()
-    roots = discover_persisted_session_knowledge_roots(resolved)
-    if roots:
-        return roots
+    roots = list(discover_persisted_session_knowledge_roots(resolved))
     if resolved.parent.name == "subworkflows":
-        return discover_persisted_session_knowledge_roots(resolved.parent.parent)
-    return ()
+        seen_names = {root.name.lower() for root in roots}
+        for parent_root in discover_persisted_session_knowledge_roots(resolved.parent.parent):
+            if parent_root.name.lower() not in seen_names:
+                seen_names.add(parent_root.name.lower())
+                roots.append(parent_root)
+    return tuple(roots)
 
 
 # ------------------------------------------------------------------
@@ -1930,6 +2172,26 @@ def _iter_index_rows(
                         raise
                 continue
 
+            if m_bundle := _BUNDLE_INDEX_BULLET_RE.match(raw_line):
+                c_title, dir_slug, fname, c_sum = m_bundle.groups()
+                if fname != INDEX_FILENAME and dir_slug == fname.removesuffix(".md"):
+                    if is_root:
+                        if strict:
+                            raise ValueError(
+                                f"{resolved_idx}:{line_no}: place articles inside a category directory, not at package root."
+                            )
+                        continue
+                    yield (
+                        rel_prefix,
+                        dir_title,
+                        f"{dir_slug}/{fname}",
+                        c_title,
+                        c_sum or "",
+                        resolved_idx,
+                        line_no,
+                    )
+                    continue
+
             if m_card := _CATEGORY_INDEX_BULLET_RE.match(raw_line):
                 c_title, fname, c_sum = m_card.groups()
                 if is_root:
@@ -1956,11 +2218,20 @@ def _iter_index_rows(
                     continue
                 if m_flat := _LEGACY_FLAT_BULLET_RE.match(raw_line):
                     card_title, rel_posix, raw_sum = m_flat.groups()
-                    cat_path, fname = rel_posix.rsplit("/", 1)
+                    flat_parts = rel_posix.split("/")
+                    if (
+                        len(flat_parts) >= 3
+                        and flat_parts[-1].endswith(".md")
+                        and flat_parts[-2] == flat_parts[-1].removesuffix(".md")
+                    ):
+                        cat_path = "/".join(flat_parts[:-2])
+                        card_rel = f"{flat_parts[-2]}/{flat_parts[-1]}"
+                    else:
+                        cat_path, card_rel = rel_posix.rsplit("/", 1)
                     yield (
                         cat_path,
                         current_cat_title,
-                        fname,
+                        card_rel,
                         card_title,
                         raw_sum or "",
                         resolved_idx,
@@ -2049,9 +2320,7 @@ def _synthesize_directory_overview(
     if not labels:
         return ""
     joined = "; ".join(labels[:3]) + (f" (+{len(labels) - 3} more)" if len(labels) > 3 else "")
-    if len(joined) <= _MAX_CATEGORY_OVERVIEW_CHARS:
-        return joined
-    return joined[: _MAX_CATEGORY_OVERVIEW_CHARS - 1].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+    return _truncate_summary_text(joined, _MAX_CATEGORY_OVERVIEW_CHARS)
 
 
 def _dir_contains_any_card(directory: Path) -> bool:
@@ -2200,7 +2469,11 @@ def _validate_article_relative_links(
                 )
 
 
-def _validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
+def _validate_entry_assets_directory(
+    assets_directory: Path,
+    *,
+    main_article_path: Path | None = None,
+) -> list[Path]:
     if assets_directory.is_symlink():
         raise ValueError(f"Companion asset directory {assets_directory} must not be a symlink.")
     if not assets_directory.exists():
@@ -2208,6 +2481,15 @@ def _validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
     if not assets_directory.is_dir():
         raise ValueError(f"Companion asset path {assets_directory} must be a directory.")
     resolved_assets = assets_directory.resolve(strict=True)
+    if (resolved_assets / INDEX_FILENAME).exists() or (
+        resolved_assets / INDEX_FILENAME
+    ).is_symlink():
+        raise ValueError(
+            f"Card companion/bundle directory {resolved_assets} must not contain `{INDEX_FILENAME}`."
+        )
+    resolved_main = (
+        main_article_path.resolve(strict=False) if main_article_path is not None else None
+    )
     total_bytes = 0
     files: list[Path] = []
     for candidate in _iter_tree_paths(resolved_assets):
@@ -2219,6 +2501,8 @@ def _validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
             continue
         if not candidate.is_file():
             raise ValueError(f"Companion asset {candidate} must be a regular file.")
+        if resolved_main is not None and candidate.resolve(strict=False) == resolved_main:
+            continue
         size = candidate.stat().st_size
         if size > _MAX_ASSET_FILE_BYTES:
             raise ValueError(f"Companion asset {candidate} ({size:,} bytes) exceeds 2 MiB limit.")
@@ -2228,14 +2512,28 @@ def _validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
                 f"Companion assets under {resolved_assets} ({total_bytes:,} bytes) exceed 16 MiB limit."
             )
         files.append(candidate)
-    if not files:
+    if main_article_path is None and not files:
         raise ValueError(f"Empty companion directory {resolved_assets}; remove it or add files.")
     return files
 
 
 def _validate_public_no_local_path_leaks(file_path: Path, text: str) -> None:
+    in_display_math = False
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.strip()
         if match := _PUBLIC_LOCAL_PATH_LEAK_RE.search(raw_line):
+            raise ValueError(
+                f"{file_path}:{line_no}: public knowledge package contains machine-local or private "
+                f"path `{match.group(0)}`; place local files under `local/knowledge/<pkg>/<cat>/<slug>/`."
+            )
+        if stripped.startswith("$$"):
+            if stripped == "$$" or stripped.count("$$") == 1:
+                in_display_math = not in_display_math
+            continue
+        if in_display_math:
+            continue
+        line_without_math = _INLINE_MATH_RE.sub(" ", raw_line)
+        if match := _PUBLIC_WINDOWS_DRIVE_LEAK_RE.search(line_without_math):
             raise ValueError(
                 f"{file_path}:{line_no}: public knowledge package contains machine-local or private "
                 f"path `{match.group(0)}`; place local files under `local/knowledge/<pkg>/<cat>/<slug>/`."
@@ -2346,6 +2644,7 @@ def _collect_companion_assets(
     overlay_assets_directory: Path | None,
     overlay_containment_root: Path | None = None,
     local_overlay_relpaths: frozenset[str],
+    is_bundle: bool = False,
 ) -> tuple[CompanionAsset, ...]:
     by_rel: dict[str, CompanionAsset] = {}
     default_origin: _CompanionAssetOrigin = (
@@ -2353,8 +2652,10 @@ def _collect_companion_assets(
         if (source == "session" or package_origin == "session")
         else ("local" if package_origin in ("local", "user") else "public")
     )
+    resolved_article = article_path.resolve(strict=False)
+    primary_assets_dir = article_path.parent if is_bundle else article_path.with_suffix("")
     scan_roots: list[tuple[Path, bool, Path | None]] = [
-        (article_path.with_suffix(""), False, containment_root)
+        (primary_assets_dir, False, containment_root)
     ]
     if overlay_assets_directory is not None:
         scan_roots.append((overlay_assets_directory, True, overlay_containment_root))
@@ -2373,6 +2674,12 @@ def _collect_companion_assets(
                     _is_ignored_asset_parts(candidate.relative_to(resolved_dir).parts)
                     or candidate.is_symlink()
                     or not candidate.is_file()
+                ):
+                    continue
+                if (
+                    is_bundle
+                    and not force_local
+                    and candidate.resolve(strict=False) == resolved_article
                 ):
                     continue
                 rel_posix = candidate.relative_to(resolved_dir).as_posix()
@@ -2428,18 +2735,21 @@ def _read_indexed_entries(
 
     entries: list[KnowledgeEntry] = []
     seen: set[str] = set()
-    for cat, cat_title, filename, card_title, raw_summary, _, _ in rows:
-        rel_posix = f"{cat}/{filename}"
+    for cat, cat_title, card_rel_in_dir, card_title, raw_summary, _, _ in rows:
+        rel_posix = f"{cat}/{card_rel_in_dir}"
         if rel_posix in seen:
             continue
-        target_path = resolved_root / cat / filename
+        target_path = resolved_root / cat / card_rel_in_dir
         if target_path.is_symlink() or not target_path.is_file():
             continue
         resolved_target = target_path.resolve()
         if not resolved_target.is_relative_to(resolved_root):
             continue
         seen.add(rel_posix)
-        slug = filename.removesuffix(".md")
+        is_bundle = "/" in card_rel_in_dir
+        slug = (
+            card_rel_in_dir.split("/", 1)[0] if is_bundle else card_rel_in_dir.removesuffix(".md")
+        )
         card_prefix = f"{cat}/{slug}/"
         card_overlay_rels = frozenset(
             ov[len(card_prefix) :] for ov in manifest_overlays if ov.startswith(card_prefix)
@@ -2469,7 +2779,9 @@ def _read_indexed_entries(
                     overlay_assets_directory=ov_dir,
                     overlay_containment_root=live_sibling_overlay,
                     local_overlay_relpaths=card_overlay_rels,
+                    is_bundle=is_bundle,
                 ),
+                is_bundle=is_bundle,
             )
         )
     return entries

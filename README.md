@@ -109,7 +109,7 @@ Two boundaries stay disclosed upfront. Switching the `bfloat16` KDA recurrent st
 
 </details>
 
-ForeRSI also ships 57 nine-section Markdown knowledge articles under `knowledge/{general,inference,quantum,workflows}` (`18` general, `19` inference, `14` quantum, `6` workflows), each paired with a runnable `verify_probe.py` script checked under 15 seconds (see [Knowledge Packages](knowledge/README.md)).
+ForeRSI also ships curated pure-Markdown domain knowledge packages under `knowledge/{general,inference,quantum,workflows}` using single-file `<topic>/<slug>.md` and folder-bundle `<topic>/<slug>/<slug>.md` cards (see [Knowledge Packages](knowledge/README.md)).
 
 ## Run your own tasks and control sessions
 
@@ -193,7 +193,7 @@ Six built-in roles divide that work:
 | Checker | Blind verification | Independently checks baselines, code edits, evaluation parity, and stop conditions in a fresh context |
 | Experimenter | Experiment pool | Owns evaluation infrastructure, schedules fair concurrent batches to saturate shared hardware slots, researches faster evaluation/serving practices, and confirms processes and devices are released |
 | Watchdog | Session oversight | Wakes on physical progress anomalies to check raw diffs and exit codes, steer active slots with objective facts, and repair invalid pool records |
-| Knowledge | Knowledge pool | Synthesizes empirical trajectories and primary sources into verified 9-section articles, prunes disproved claims at write time, and scouts uncovered primary bottlenecks non-blockingly |
+| Knowledge | Knowledge pool | Synthesizes empirical trajectories and primary sources into verified, self-contained Markdown cards, maintains them continuously at write time, and scouts uncovered primary bottlenecks non-blockingly |
 
 ### Built-in workflows and sidecars
 

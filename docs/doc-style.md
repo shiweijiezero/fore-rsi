@@ -144,7 +144,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 ### Knowledge card references and citations
 
-In nine-section `knowledge/` articles, format Section 9 (`## References`) as hyphenated numbered bullets `- [1] ...` and `- [2] ...`. Avoid line-start `[1]: https://...` definitions, which CommonMark hides from rendered output.
+In `knowledge/` articles, format `## References` (when included) as hyphenated numbered bullets `- [1] ...` and `- [2] ...`. Avoid line-start `[1]: https://...` definitions, which CommonMark hides from rendered output.
 
 Attach full provenance and a clickable `https://...` Markdown link to every public source:
 

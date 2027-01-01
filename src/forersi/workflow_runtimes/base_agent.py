@@ -593,7 +593,7 @@ class BaseAgent:
         slices = self.mounted_knowledge_slices()
         mounted_kbs = self.mounted_knowledge()
         scoped_store = self.seat_knowledge_store(base_store)
-        slice_entries: list[dict[str, Any]] = [
+        slice_entries = tuple(
             {
                 "slug": kb.slug,
                 "name": kb.name,
@@ -604,11 +604,11 @@ class BaseAgent:
                 "index_path": kb.index_path,
             }
             for kb, sub, focus_dir in slices
-        ]
+        )
         out: dict[str, Any] = {
             "knowledge_store": scoped_store,
             "mounted_knowledge": mounted_kbs,
-            "mounted_knowledge_slices": tuple(slice_entries),
+            "mounted_knowledge_slices": slice_entries,
         }
         requested = (
             self.agent_runtime.agent_config.knowledge

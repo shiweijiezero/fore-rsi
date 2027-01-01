@@ -8,7 +8,7 @@ Direct note:
 {{ steering_feedback }}
 
 {% endif -%}
-Distill durable 9-section knowledge from `--reference` session(s) {{ reference_session_dirs | human_list(code=true) }} directly into `{{ target_knowledge_dir }}` (task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}).
+Refine and organize knowledge from `--reference` session(s) {{ reference_session_dirs | human_list(code=true) }} into clean, self-contained cards directly in `{{ target_knowledge_dir }}` ({% if local_operator_intent_path is defined and local_operator_intent_path %}distillation charter: `{{ local_operator_intent_path }}`; reference session charter: `{{ operator_intent_path }}`{% else %}task charter: `{{ operator_intent_path }}`{% endif %}).
 
 - Target knowledge directory: `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`; validated and rebuilt atomically on `{{ tool }}`)
 {% if paired_overlay_dir %}- Paired local companion overlay: `{{ paired_overlay_dir }}` (never create `index.md` here)
@@ -17,9 +17,10 @@ Distill durable 9-section knowledge from `--reference` session(s) {{ reference_s
   - Session research & offline cache: {% for ref_dir in reference_session_dirs %}`{{ ref_dir }}/runtime/research/`{% if not loop.last %}, {% endif %}{% endfor %} (fallback cache: `{{ shared_cache.root }}`)
 {% if primary_node_lines %}{% for line in primary_node_lines %}  {{ line }}
 {% endfor %}{% endif %}
-1. Inspect primary workspace modules, patches, raw `artifacts/`, transcripts, and cached repos/papers first alongside `{{ operator_intent_path }}`, `{{ target_index_path }}`, and relevant `<category>/index.md` files in `{{ target_knowledge_dir }}/`.
-2. Apply write-time maintenance directly inside `{{ target_knowledge_dir }}/` per your system prompt.
-3. Explain what you verified from primary sources and what you merged, rewrote, added, or removed, then call `{{ tool }}` in this same turn.
+1. Inspect primary workspace modules, patches, raw `artifacts/`, transcripts, and cached repos/papers first alongside {% if local_operator_intent_path is defined and local_operator_intent_path %}`{{ local_operator_intent_path }}`, {% endif %}`{{ operator_intent_path }}`, `{{ target_index_path }}`, and relevant `<topic>/index.md` files in `{{ target_knowledge_dir }}/`.
+2. Refine and garden directly inside `{{ target_knowledge_dir }}/` per your system prompt: merge duplicate cards, split bloated multi-topic cards into focused single-topic siblings, retire invalidated or superseded cards, repair broken relative links, and keep counterexamples carefully scoped to their tested premises.
+3. Before calling `{{ tool }}`, do a quick standalone-readability pass over every touched card to confirm someone outside this session can read and understand it completely on its own, with zero undefined abbreviations, bare node IDs, or one-off session jargon.
+4. Explain what you verified from primary sources and what you merged, split, rewrote, added, or retired, then call `{{ tool }}` in this same turn.
 {% if reference_knowledge_dirs or record_claim_lines %}
 Secondary narratives & session cards (unverified claims; inspect only after primary evidence above):
 {% if reference_knowledge_dirs %}- Reference `<ref>/knowledge/` trees: {{ reference_knowledge_dirs | human_list(code=true) }}

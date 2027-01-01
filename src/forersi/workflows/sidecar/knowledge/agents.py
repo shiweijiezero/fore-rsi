@@ -157,8 +157,8 @@ class KnowledgeTurnSubmission(BaseModel):
 
     summary: RequiredText = Field(
         description=(
-            "Concise factual summary of 9-section articles merged, rewritten, added, or deleted "
-            "(or why zero durable cards warranted change), noting conditioned failure premises "
+            "Concise factual summary of articles merged, split, rewritten, added, or retired "
+            "(or why zero durable cards warranted change), noting conditioned premise boundaries "
             "and any teammates notified via direct message."
         )
     )
@@ -179,7 +179,7 @@ class SurveyScreeningSubmission(BaseModel):
 
     topics: list[RequiredText] = Field(
         min_length=1,
-        description="Concrete sub-topics selected for 9-section multi-source knowledge synthesis.",
+        description="Concrete sub-topics selected for multi-source knowledge synthesis.",
     )
     cached_repos: list[RequiredText] = Field(default_factory=list)
     cached_literature: list[RequiredText] = Field(default_factory=list)
@@ -213,21 +213,18 @@ def _find_oversized_knowledge_cards(
     *,
     max_bytes: int = MAX_KNOWLEDGE_CARD_UTF8_BYTES,
 ) -> list[tuple[str, int]]:
-    """Return `(rel_path, utf8_bytes)` for any touched non-index card `.md` exceeding `max_bytes`."""
+    """Return `(rel_path, utf8_bytes)` for any touched main card `.md` exceeding `max_bytes`."""
     resolved_root = kb_dir.expanduser().resolve()
     oversized: list[tuple[str, int]] = []
     for rel in dirty_kb_rels:
         if not rel.endswith(".md") or _is_auto_index_rel(rel):
             continue
-        candidate = resolved_root / rel
+        candidate = (resolved_root / rel).resolve(strict=False)
         if not candidate.is_file():
             continue
-        # Companion Markdown docs at any depth under `<category>/<slug>/` hold long code
-        # coordinates or reference extracts and are exempt from the 25 KiB card cap.
-        if (
-            find_enclosing_companion_card(candidate.resolve(strict=False), resolved_root)
-            is not None
-        ):
+        # Companion Markdown docs inside `<topic>/<slug>/` (both `<slug>/<slug>.md` bundles and
+        # legacy `<slug>.md` + `<slug>/` layouts, at any nesting depth) are exempt from the 25 KiB card cap.
+        if find_enclosing_companion_card(candidate, resolved_root) is not None:
             continue
         size = candidate.stat().st_size
         if size > max_bytes:
@@ -773,7 +770,9 @@ class KnowledgeAgent(BaseAgent):
         except ValueError as error:
             raise ToolError(
                 f"Knowledge path/link validation failed in `{target_dir}`: {error}. "
-                "Fix the broken relative link, symlink, or path issue and call "
+                "Fix the broken relative link (note: bundle cards `<topic>/<slug>/<slug>.md` link "
+                "same-bundle files via `./<file>` and sibling cards via `../<other>.md` or "
+                "`../../<other-topic>/<other>.md`), symlink, or path issue and call "
                 "`submit_knowledge_turn` again."
             ) from error
 

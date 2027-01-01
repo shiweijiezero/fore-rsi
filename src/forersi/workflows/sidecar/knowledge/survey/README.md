@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-knowledge-survey`
 
-`sidecar-knowledge-survey` runs a one-shot two-stage deep survey that synthesizes external specifications, repositories, and full-text papers into a nine-section knowledge package and exits `COMPLETED`.
+`sidecar-knowledge-survey` runs a one-shot two-stage deep survey that synthesizes external specifications, repositories, and full-text papers into clean, self-contained Markdown cards and exits `COMPLETED`.
 
 ## Quick start
 
@@ -23,4 +23,4 @@ Omit `--task` to give the survey scope in Coordinator chat. In structured YAML o
 `knowledge-1` mounts `general/research-and-learning` by default and rotates cleanly at the two-compaction 55% context watermark:
 
 1. `SURVEY_AND_SCREEN`: Pulls official tutorials, specifications, and full-text papers into session-scoped `runtime/research/literature/` alongside shallow-cloned repositories and failure-boundary issues in `runtime/research/repos/`. Audits weak-baseline inflation and paper-versus-code discrepancies.
-2. `AUTHOR_KNOWLEDGE`: Queries `search_knowledge` to merge, revise, retire, or author nine-section cards directly inside the target `knowledge/` directory, splitting directories past 30 to 50 cards into subtopics. Rebuilds recursive `index.md` files atomically, verifies symlink/link/25 KB bounds, and syncs FTS5 search.
+2. `AUTHOR_KNOWLEDGE`: Queries `search_knowledge` to merge, split, revise, retire, or author self-contained Markdown cards (single-file `<topic>/<slug>.md` or folder-bundle `<topic>/<slug>/<slug>.md`) directly inside the target `knowledge/` directory, splitting directories past 30 to 50 cards into subtopics. Rebuilds recursive `index.md` files atomically, verifies symlink/link/25 KB bounds, and syncs FTS5 search.

@@ -108,7 +108,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `--reference SESSION [...]` | 无 | 启动 / 预检 | 以只读方式挂载一个或多个历史会话名或目录，支持空格、逗号或重复传参（详见[用户指南](guide_zh.md#延续历史会话与跨机迁移)） |
 | `--attach-inner SESSION` | 无 | 启动（`rsi-default`） | 让新开的外层 `rsi-default` 直接接管并监督一个已跑到一半的底层任务会话（会话名或目录），无需从头重跑底层实验；若旧外层已停机则自动安全交接归属 |
 | `--skill TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、短名或分类相对路径按五级优先级挂载一个或多个可选 Agent Skill（依次检索 `local/skills/`、项目 `skills/`、`<user_config_dir>/skills/` 与随包内置 `skills/`；仅在 `--task` 任务书里提名字不会加载技能）；支持传入父级分类目录展开全部叶子技能，自动快照至 `<session>/runtime/skills/`（`resume` 时增量追加），在全部四个 CLI 后端上隔离宿主机无关个人技能，且不挂载至独立审查 `Checker` 与 `check` 只读走查 |
-| `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、包名或 `<pkg>/<category>` 子专题切片按五级优先级挂载只读知识包（依次检索 `local/knowledge/`、项目 `knowledge/`、`<user_config_dir>/knowledge/` 与随包内置 `knowledge/`）。校验九小节 `index.md` 目录树，将匹配的 `local/knowledge/` 本地私有配套叠加文件一并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立审查 `Checker` 与 `check` 只读走查（详见[知识库说明](../knowledge/README_zh.md)） |
+| `--knowledge TARGET [...]` | 无 | 启动 / 恢复 / 预检 | 按显式路径、包名或 `<pkg>/<category>` 子专题切片按五级优先级挂载只读知识包（依次检索 `local/knowledge/`、项目 `knowledge/`、`<user_config_dir>/knowledge/` 与随包内置 `knowledge/`）。校验双形态纯 Markdown 递归 `index.md` 目录树，将匹配的 `local/knowledge/` 本地私有配套叠加文件一并快照至 `<session>/runtime/knowledge/`（`resume` 时增量追加），且不挂载至独立审查 `Checker` 与 `check` 只读走查（详见[知识库说明](../knowledge/README_zh.md)） |
 | `--account-profile SPEC [...]` | 全部已保存账号 | 启动 / 恢复 | 按邮箱标签或目录 ID（`default`、`acct-*`）按显式优先顺序限定当前会话启用的 OAuth 账号子集，或独立绑定 `<seat>=<profile>`（`<seat>=all` 解除单席位绑定，`<harness>:all` 启用全部已保存账号），支持 `agy:`、`codex:`、`claude:`、`pi:` 前缀 |
 | `--account-pool SPEC [...]` | 已保存默认池或全部账号 | 启动 / 恢复 | 从 `<user_state_dir>/account_profiles/<harness>/pools.json` 选择一个或多个命名有序账号池（`[<harness>:]<pool_name>[,...]` 或 `<harness>:all`）；重复传参按顺序合并消耗 |
 | `--account-concurrency-cap INT` | `25` | 启动 / 恢复 | 单个账号的加权并发软上限（至少为 `1`），达到上限后新席位溢出到池内下一个健康账号 |
@@ -181,7 +181,7 @@ forersi --session multi-acct --harness agy \
 ├── report_assets/           # 自动生成的 SVG 与 PNG 进展图表
 ├── explorations/            # 节点记录、exploration_map.md 与 lineage.sqlite3 图谱库
 ├── workspaces/              # 按候选节点隔离的独立 Git 工作目录
-├── knowledge/               # 本场会话经核验产出的九小节领域与机制知识条目
+├── knowledge/               # 本场会话经核验产出的纯 Markdown 领域与机制知识条目
 ├── watchdog/                # 已发布的巡查报告与 published.json 索引
 ├── subworkflows/            # 内嵌 Sidecar 与子工作流（rsi-default 内层在同级目录）
 └── runtime/                 # eval/workers/<seat>/、messages/、交接档案与日志

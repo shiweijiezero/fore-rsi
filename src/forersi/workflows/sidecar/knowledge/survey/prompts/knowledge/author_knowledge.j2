@@ -8,7 +8,7 @@ Direct note:
 {{ steering_feedback }}
 
 {% endif -%}
-Phase 2 (`author_knowledge`): author, merge, rewrite, or retire 9-section cards directly inside `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`; validated and rebuilt atomically on `{{ tool }}`; task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}).
+Phase 2 (`author_knowledge`): author, merge, split, rewrite, or retire clean, self-contained cards directly inside `{{ target_knowledge_dir }}` (index: `{{ target_index_path }}`; validated and rebuilt atomically on `{{ tool }}`; task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path is defined and local_operator_intent_path %}; standalone intent: `{{ local_operator_intent_path }}`{% endif %}).
 
 - Screened topics: {{ screened_topics | human_list(code=true) }}
 - Cloned repos (`{{ repos_cache_dir }}`): {{ cached_repos | human_list(empty="none", code=true) }}
@@ -16,6 +16,6 @@ Phase 2 (`author_knowledge`): author, merge, rewrite, or retire 9-section cards 
 - Credibility plan: {{ credibility_plan }}
 {% if paired_overlay_dir %}- Paired local companion overlay: `{{ paired_overlay_dir }}` (never create `index.md` here)
 {% endif %}
-1. Inspect the cloned repos in `{{ repos_cache_dir }}` and unpacked full texts in `{{ literature_cache_dir }}` directly to verify mechanisms, parameters, and failure premises.
-2. Apply write-time maintenance directly inside `{{ target_knowledge_dir }}/` per your system prompt.
-3. Explain what primary sources confirmed or disproved and what cards you merged, rewrote, added, or removed, then call `{{ tool }}` in this same turn.
+1. Inspect the cloned repos in `{{ repos_cache_dir }}` and unpacked full texts in `{{ literature_cache_dir }}` directly to verify mechanisms, parameters, and exact premise boundaries.
+2. Apply gardener-style curation and authoring directly inside `{{ target_knowledge_dir }}/` per your system prompt (single-file `<topic>/<slug>.md` for text-only cards, `<topic>/<slug>/<slug>.md` folder cards when carrying real reusable code/configs/`code_refs.md`).
+3. Explain what primary sources confirmed or narrowed and what cards you merged, split, rewrote, added, or retired, then call `{{ tool }}` in this same turn.

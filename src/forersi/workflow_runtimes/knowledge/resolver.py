@@ -827,7 +827,11 @@ def snapshot_session_knowledge(
         existing_slug_for_src = by_source.get(src_str)
         if existing_slug_for_src and existing_slug_for_src in by_slug:
             target_slug = existing_slug_for_src
-        elif kb.name.lower() in by_name and kb.origin != "explicit":
+        elif (
+            kb.name.lower() in by_name
+            and kb.origin != "explicit"
+            and kb.slug == by_name[kb.name.lower()]
+        ):
             target_slug = by_name[kb.name.lower()]
         else:
             base_slug = kb.slug
@@ -944,9 +948,20 @@ def load_snapshotted_session_knowledge(
                 if not isinstance(entry, dict):
                     continue
                 slug = str(entry.get("slug") or "").strip()
-                if not slug or slug in seen_slugs or "/" in slug or "\\" in slug:
+                if (
+                    not slug
+                    or slug in (".", "..")
+                    or slug in seen_slugs
+                    or "/" in slug
+                    or "\\" in slug
+                ):
                     continue
-                kb_dir = (root / slug).resolve()
+                raw_kb_dir = root / slug
+                if raw_kb_dir.is_symlink():
+                    continue
+                kb_dir = raw_kb_dir.resolve()
+                if kb_dir == root.resolve() or not kb_dir.is_relative_to(root.resolve()):
+                    continue
                 if not is_knowledge_package_dir(kb_dir):
                     continue
                 raw_origin = str(entry.get("origin") or "explicit").strip()
@@ -1075,12 +1090,14 @@ def _validate_subtopic_dir(pkg_dir: Path, subtopic: str, *, raw_spec: str) -> Pa
         raise ValueError(
             f"Knowledge subtopic {subtopic!r} does not exist under package {pkg_dir.name!r} ({pkg_dir})."
         )
-    # Reject slicing directly into a card's companion `<slug>/` directory (or any folder beneath it).
+    # Reject slicing directly into a card's companion or bundle `<slug>/` directory.
     cur = sub_dir
     while cur != resolved_pkg and cur.is_relative_to(resolved_pkg):
-        if (cur.parent / f"{cur.name}.md").is_file():
+        if (cur.parent / f"{cur.name}.md").is_file() or (
+            cur.parent != resolved_pkg and (cur / f"{cur.name}.md").is_file()
+        ):
             raise ValueError(
-                f"Knowledge subtopic {subtopic!r} in {raw_spec!r} points inside companion directory "
+                f"Knowledge subtopic {subtopic!r} in {raw_spec!r} points inside card directory "
                 f"`{cur.relative_to(resolved_pkg).as_posix()}/`; slice a topic directory instead."
             )
         cur = cur.parent
@@ -1385,7 +1402,9 @@ def _discover_package_companion_overlays(
     if origin == "explicit":
         if sibling_ov is None or sibling_ov == canonical_dir:
             return ()
-        validate_companion_overlay_tree(sibling_ov, base_package_root=canonical_dir)
+        validate_companion_overlay_tree(
+            sibling_ov, base_package_root=canonical_dir, allow_orphans=True
+        )
         return (sibling_ov,)
 
     anchor = locate_public_knowledge_anchor(canonical_dir)
@@ -1428,13 +1447,15 @@ def _discover_package_companion_overlays(
     candidates.extend(tier_candidates)
 
     for ov_dir in candidates:
-        validate_companion_overlay_tree(ov_dir, base_package_root=canonical_dir)
+        validate_companion_overlay_tree(ov_dir, base_package_root=canonical_dir, allow_orphans=True)
     return tuple(candidates)
 
 
 def _copy_companion_overlay_into_snapshot(overlay_dir: Path, snapshot_pkg_dir: Path) -> set[str]:
     """Copy validated `local/knowledge/<pkg>/<cat>/<slug>/*` files into `snapshot_pkg_dir`."""
-    overlay_map = validate_companion_overlay_tree(overlay_dir, base_package_root=snapshot_pkg_dir)
+    overlay_map = validate_companion_overlay_tree(
+        overlay_dir, base_package_root=snapshot_pkg_dir, allow_orphans=True
+    )
     copied_relpaths: set[str] = set()
     for card_key, files in overlay_map.items():
         card_src_root = (overlay_dir / card_key).resolve()

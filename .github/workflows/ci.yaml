@@ -49,7 +49,6 @@ jobs:
             {
               echo "e2e=true"
               echo "terminal=true"
-              echo "knowledge=true"
               echo "site=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
@@ -64,11 +63,6 @@ jobs:
             echo "terminal=true" >> "$GITHUB_OUTPUT"
           else
             echo "terminal=false" >> "$GITHUB_OUTPUT"
-          fi
-          if echo "$CHANGED" | grep -qE '^(knowledge/|scripts/verify_local\.py$|\.github/workflows/ci\.yaml$)'; then
-            echo "knowledge=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "knowledge=false" >> "$GITHUB_OUTPUT"
           fi
           if echo "$CHANGED" | grep -qE '^(site/|scripts/build_site\.py$|docs/|tasks/|knowledge/README(_zh)?\.md$|skills/README(_zh)?\.md$|(README|CONTRIBUTING)(_zh)?\.md$|\.github/workflows/(ci|pages)\.yaml$)'; then
             echo "site=true" >> "$GITHUB_OUTPUT"
@@ -135,10 +129,6 @@ jobs:
           for required in index.html docs/index.html docs/zh/index.html docs/search-en.json docs/search-zh.json; do
             test -s "$RUNNER_TEMP/site-smoke/$required"
           done
-
-      - name: Run knowledge verification probes
-        if: steps.changes.outputs.knowledge == 'true' || steps.changes.outputs.e2e == 'true'
-        run: uv run --no-sync python scripts/verify_local.py --knowledge-probes-only
 
       - name: Run Rust terminal tests
         if: steps.changes.outputs.terminal == 'true'

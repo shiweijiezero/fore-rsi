@@ -204,11 +204,11 @@ The Coordinator also discovers unmounted packages under `local/knowledge/` and `
 
 Built-in workflows pre-mount matching packages via `BaseWorkflow.knowledge`: `task-default` mounts `general`, `task-inference` mounts `general` and `inference`, `rsi-default` mounts `workflows`, and `sidecar-knowledge-*` mounts `general/research-and-learning` plus parent snapshots.
 
-Roles read full nine-section `<category>/<slug>.md` articles and `<category>/<slug>/` companion scripts beyond `index.md`.
+Roles read full `<topic>/<slug>.md` or `<topic>/<slug>/<slug>.md` articles and companion files beyond `index.md`.
 
 Every card, probe, skill, paper, vendor library, and prior record is treated as a falsifiable hypothesis: roles verify setup premises, test ideas with a `< 15 s` local probe on current code, re-probe dead ends when preconditions shift, and cite counter-evidence so `knowledge-1` updates or deletes disproved cards in place.
 
-ForeRSI searches five locations in priority order when resolving `--knowledge` targets (see [Knowledge Packages](../knowledge/README.md) for the nine-section `index.md` layout):
+ForeRSI searches five locations in priority order when resolving `--knowledge` targets (see [Knowledge Packages](../knowledge/README.md) for the single-file and folder-bundle `index.md` layout):
 
 | Location | Git tracking | Typical use |
 | --- | --- | --- |
@@ -445,7 +445,7 @@ You do not need to wait for a round to finish before changing course. Message th
 
 ### Built-in oversight and knowledge sidecars
 
-Enabled companion sidecars (`sidecar-checker`, `sidecar-watchdog`, and `sidecar-knowledge-live`) mount under `<session>/subworkflows/<sidecar>/` at zero tokens as soon as the task is published. Each keeps its own runtime state, transcripts, and workspaces inside that folder, while `sidecar-knowledge-live` publishes curated nine-section articles to `<session>/knowledge/`:
+Enabled companion sidecars (`sidecar-checker`, `sidecar-watchdog`, and `sidecar-knowledge-live`) mount under `<session>/subworkflows/<sidecar>/` at zero tokens as soon as the task is published. Each keeps its own runtime state, transcripts, and workspaces inside that folder, while `sidecar-knowledge-live` publishes curated Markdown cards to `<session>/knowledge/`:
 
 - Watchdog circuit breaker: Sleeps at zero idle tokens during healthy runs. Routine wakeups inspect diffs, exit codes, queue backlogs, idle-hardware spinning, and expected versus measured trajectories, keeping healthy turns quiet (`normal`) while steering drifted turns with objective facts and repairing invalid pool records.
 - Watchdog periodic reflection: Runs every 5 patrol cycles to evaluate primary bottlenecks, gain magnitude, iteration speed, token/USD efficiency, tree diversity, and supervision spend share.
