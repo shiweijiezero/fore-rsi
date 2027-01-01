@@ -613,8 +613,8 @@ def stage_runtime_asset(source: Path, namespace: str) -> Path:
 
     Called by `agent_runtimes` when building pane/hook commands so detached subprocesses on macOS
     never traverse TCC-protected editable checkouts (`~/Desktop`, `~/Documents`, `~/Downloads`)
-    while still picking up live local edits automatically. Falls back to an already-staged copy or
-    `libexec/forersi/<name>` when called from an unprivileged subprocess.
+    while still picking up live local edits automatically. Falls back to an already-staged copy
+    or `source` itself when staging is unavailable.
     """
     target: Path | None = None
     try:
@@ -650,15 +650,6 @@ def stage_runtime_asset(source: Path, namespace: str) -> Path:
     except (ImportError, OSError):
         if target is not None and target.exists():
             return target.resolve()
-        try:
-            # Break import cycle with forersi.utils.terminal.
-            from forersi.utils.terminal import terminal_executable
-
-            installed = terminal_executable().with_name(source.name)
-            if installed.exists():
-                return installed.resolve()
-        except (ImportError, OSError):
-            pass
         return source
 
 

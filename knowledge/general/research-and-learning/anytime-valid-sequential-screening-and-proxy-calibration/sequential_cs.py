@@ -74,7 +74,7 @@ class EmpiricalBernsteinSequence:
 
     def update(self, paired_diff: float) -> tuple[float, float]:
         """Ingest one paired difference in [-bound, bound] and return anytime [L_t, U_t]."""
-        clipped = float(np.clip(paired_diff, -self.bound, self.bound))
+        clipped = max(-self.bound, min(self.bound, float(paired_diff)))
         x_val = (clipped + self.bound) / (2.0 * self.bound)
         t_next = self._t + 1
 

@@ -91,6 +91,9 @@ def cosine_sine_decompose(
     half = unitary.shape[0] // 2
     u00, u01 = unitary[:half, :half], unitary[:half, half:]
     u10, u11 = unitary[half:, :half], unitary[half:, half:]
+    if float(np.max(np.abs(u01))) <= 1e-12 and float(np.max(np.abs(u10))) <= 1e-12:
+        eye = np.eye(half, dtype=np.complex128)
+        return eye, eye.copy(), np.zeros(half, dtype=np.float64), u00.copy(), u11.copy()
 
     l0, c_vals, r0h = np.linalg.svd(u00)
     c_vals = np.clip(c_vals, 0.0, 1.0)
@@ -117,10 +120,15 @@ def cosine_sine_decompose(
 def demultiplex_pair(u0: np.ndarray, u1: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Factor diag(u0, u1) = (I_2 x V) @ Multiplexed_Rz(phi) @ (I_2 x W)."""
     prod = u0 @ u1.conj().T
-    herm_re = 0.5 * (prod + prod.conj().T)
-    herm_im = -0.5j * (prod - prod.conj().T)
-    _, v_mat = np.linalg.eigh(herm_re + 0.718281828 * herm_im)
-    diag_sq = np.diag(v_mat.conj().T @ prod @ v_mat)
+    diag_prod = np.diag(prod)
+    if np.allclose(prod, np.diag(diag_prod), atol=1e-12):
+        v_mat = np.eye(prod.shape[0], dtype=np.complex128)
+        diag_sq = diag_prod
+    else:
+        herm_re = 0.5 * (prod + prod.conj().T)
+        herm_im = -0.5j * (prod - prod.conj().T)
+        _, v_mat = np.linalg.eigh(herm_re + 0.718281828 * herm_im)
+        diag_sq = np.diag(v_mat.conj().T @ prod @ v_mat)
     rz_angles = -np.angle(diag_sq)
     d_mat = np.diag(np.exp(-0.5j * rz_angles))
     w_mat = d_mat @ v_mat.conj().T @ u1
@@ -133,6 +141,9 @@ def decompose_2q_up_to_diagonal(
     atol: float = 1e-9,
 ) -> tuple[np.ndarray, list[Gate]]:
     """Factor U in U(4) as `diag_carry @ V_2cx` where `V_2cx` uses at most 2 CNOTs."""
+    diag_only = np.diag(np.diag(u_4x4))
+    if np.allclose(u_4x4, diag_only, atol=atol):
+        return diag_only, []
     det_u = np.linalg.det(u_4x4)
     phase = np.exp(0.25j * np.angle(det_u))
     su4 = u_4x4 / phase
@@ -140,7 +151,13 @@ def decompose_2q_up_to_diagonal(
     row_sq = np.sum(u_m * u_m, axis=1)
     a_sum = row_sq[0] + row_sq[3]
     b_sum = row_sq[1] + row_sq[2]
-    gamma = 0.5 * float(np.arctan2(a_sum.imag + b_sum.imag, a_sum.real - b_sum.real))
+    im_term = float(a_sum.imag + b_sum.imag)
+    re_term = float(a_sum.real - b_sum.real)
+    gamma = (
+        0.0
+        if abs(im_term) <= 1e-12 and abs(re_term) <= 1e-12
+        else 0.5 * float(np.arctan2(im_term, re_term))
+    )
     delta = phase * np.diag(
         [
             np.exp(1.0j * gamma),

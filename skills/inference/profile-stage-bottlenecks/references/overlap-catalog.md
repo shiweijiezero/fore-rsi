@@ -32,7 +32,7 @@ necessarily present in the checked-out `sglang` tree, but they should still be
 treated as upstream or analogous kernel-overlap families before labeling an
 overlap opportunity as novel.
 
-Refresh note `2026-06-26`: rechecked official main heads for SGLang
+Upstream snapshot: rechecked official main heads for SGLang
 `8524678889485801e7a4a12d62015be0c68f7a90`, vLLM
 `abc71548ef029132c3316b902207f254a246d593`, TensorRT-LLM
 `0722c5f47d2cae69ac1a237da51e550dd214532c`, and TokenSpeed

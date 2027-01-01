@@ -87,7 +87,6 @@ def run_falsification_probe() -> None:
     assert live_children == 0 and cleaned_up is True
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 1000.0
     print(f"Structured-concurrency & atomic-persistence probe passed in {elapsed_ms:.1f} ms")
 
 

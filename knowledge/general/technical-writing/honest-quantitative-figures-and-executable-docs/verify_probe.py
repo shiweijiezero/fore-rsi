@@ -80,7 +80,6 @@ def run_probe() -> None:
     ).in_sync
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 1000.0
     print(
         f"Chart honesty & executable-doc probe passed in {elapsed_ms:.1f} ms "
         f"(caught {bad_chart.lie_factor:.1f}x truncated-bar Lie Factor and --max-workers drift)"

@@ -25,6 +25,7 @@ __all__ = [
     "ReplayCoalescingMetrics",
     "build_island_interleaved_rank_order",
     "discover_bmc_filtered_pcie_nic_map",
+    "estimate_cp_planar_saved_bytes",
     "evaluate_saturation_gated_war_coalescing",
     "select_war_barrier_mode",
     "simulate_double_buffered_replay_slots",
@@ -55,6 +56,26 @@ class ReplayCoalescingMetrics:
     saturated_bucket_ms: float
     medium_load_wave_ms: float
     partial_buckets_launched: int
+
+
+def estimate_cp_planar_saved_bytes(
+    num_tokens: int,
+    hidden_dim: int,
+    *,
+    cp_size: int = 8,
+    num_moe_layers: int = 42,
+    num_dense_layers: int = 3,
+    num_linear_attn_layers: int = 34,
+) -> int:
+    """Compute per-bucket HBM bytes saved by keeping FFN and linear-attention buffers planar."""
+    if num_tokens % cp_size != 0:
+        raise ValueError("num_tokens must be divisible by cp_size.")
+    m_local = num_tokens // cp_size
+    ffn_bytes = num_moe_layers * (2 * (m_local + num_tokens) * hidden_dim) + num_dense_layers * (
+        2 * (m_local + num_tokens) * (hidden_dim + 16)
+    )
+    linear_attn_bytes = num_linear_attn_layers * 2 * (num_tokens * hidden_dim * 2)
+    return ffn_bytes + linear_attn_bytes
 
 
 def verify_cp_planar_permutation_invariance(
@@ -89,11 +110,15 @@ def verify_cp_planar_permutation_invariance(
     direct_planar = _swiglu_ffn(x_planar)
     max_err = float(np.max(np.abs(direct_planar - seq_ffn_planar)))
 
-    ffn_bytes = num_moe_layers * (2 * (m_local + num_tokens) * hidden_dim) + num_dense_layers * (
-        2 * (m_local + num_tokens) * (hidden_dim + 16)
+    saved_bytes = estimate_cp_planar_saved_bytes(
+        num_tokens,
+        hidden_dim,
+        cp_size=cp_size,
+        num_moe_layers=num_moe_layers,
+        num_dense_layers=num_dense_layers,
+        num_linear_attn_layers=num_linear_attn_layers,
     )
-    linear_attn_bytes = num_linear_attn_layers * 2 * (num_tokens * hidden_dim * 2)
-    return max_err, ffn_bytes + linear_attn_bytes
+    return max_err, saved_bytes
 
 
 def select_war_barrier_mode(static_num_tokens: int, *, saturation_threshold: int = 15360) -> str:

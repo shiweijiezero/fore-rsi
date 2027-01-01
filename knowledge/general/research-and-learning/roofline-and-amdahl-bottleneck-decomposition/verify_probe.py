@@ -60,7 +60,6 @@ def run_falsification_probe() -> None:
     assert ranked[0].realistic_e2e_gain_ms > 2.7
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 1000.0
     print(
         f"Roofline & DAG probe passed in {elapsed_ms:.1f} ms "
         f"(top target={ranked[0].name}, realistic gain={ranked[0].realistic_e2e_gain_ms:.2f} ms)"

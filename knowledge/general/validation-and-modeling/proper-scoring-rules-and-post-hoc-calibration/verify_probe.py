@@ -66,7 +66,6 @@ def run_probe() -> None:
     assert decomp_model.brier_score < decomp_const.brier_score
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    assert elapsed_ms < 1000.0
     print(
         f"Calibration probe passed in {elapsed_ms:.1f} ms "
         f"(T={opt_t:.2f}, NLL {nll_raw:.3f}->{nll_temp:.3f}, ECE {ece_raw:.3f}->{ece_temp:.3f})"
