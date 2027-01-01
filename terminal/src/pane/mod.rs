@@ -273,6 +273,7 @@ struct SpawnInitialState<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AgentDetection {
     Enabled,
+    #[cfg_attr(not(test), allow(dead_code))]
     Disabled,
 }
 

@@ -5,14 +5,11 @@ use crate::protocol::ClientShellAgent;
 
 #[derive(Clone, Copy)]
 pub(in crate::client::shell) struct CachedEndpointSnapshot<'a> {
-    pub(in crate::client::shell) endpoint_index: usize,
     pub(in crate::client::shell) endpoint_id: &'a ClientEndpointId,
     pub(in crate::client::shell) label: &'a str,
     pub(in crate::client::shell) status: ClientEndpointStatus,
     pub(in crate::client::shell) snapshot: &'a ClientShellSnapshot,
     pub(in crate::client::shell) agent_recency: &'a HashMap<String, u64>,
-    pub(in crate::client::shell) agent_presentation:
-        &'a crate::client::shell::endpoints::agent_state::EndpointAgentPresentation,
 }
 
 impl CachedEndpointSnapshot<'_> {
@@ -24,23 +21,18 @@ impl CachedEndpointSnapshot<'_> {
 pub(in crate::client::shell) fn cached_endpoint_snapshots(
     endpoints: &[ClientShellEndpoint],
 ) -> impl Iterator<Item = CachedEndpointSnapshot<'_>> {
-    endpoints
-        .iter()
-        .enumerate()
-        .filter_map(|(endpoint_index, endpoint)| {
-            endpoint
-                .snapshot
-                .as_deref()
-                .map(|snapshot| CachedEndpointSnapshot {
-                    endpoint_index,
-                    endpoint_id: &endpoint.endpoint_id,
-                    label: &endpoint.label,
-                    status: endpoint.status,
-                    snapshot,
-                    agent_recency: &endpoint.agent_recency,
-                    agent_presentation: &endpoint.agent_presentation,
-                })
-        })
+    endpoints.iter().filter_map(|endpoint| {
+        endpoint
+            .snapshot
+            .as_deref()
+            .map(|snapshot| CachedEndpointSnapshot {
+                endpoint_id: &endpoint.endpoint_id,
+                label: &endpoint.label,
+                status: endpoint.status,
+                snapshot,
+                agent_recency: &endpoint.agent_recency,
+            })
+    })
 }
 
 pub(in crate::client::shell) struct AggregateAgentRow<'a> {

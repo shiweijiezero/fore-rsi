@@ -35,6 +35,7 @@ pub(super) mod windows_vti;
 /// This runs on a dedicated thread because stdin reading is blocking.
 /// The main loop receives the raw bytes and forwards them as
 /// `ClientMessage::Input` to the server.
+#[allow(clippy::too_many_arguments)]
 pub fn stdin_reader_loop(
     event_tx: mpsc::Sender<ClientLoopEvent>,
     should_quit: &Arc<AtomicBool>,
@@ -85,6 +86,7 @@ pub fn stdin_reader_loop(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn unix_stdin_reader_loop(
     event_tx: mpsc::Sender<ClientLoopEvent>,
     should_quit: &Arc<AtomicBool>,

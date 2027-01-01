@@ -1074,7 +1074,6 @@ impl HeadlessServer {
                     };
                     apply_client_pane_input_events(runtime, &[held.release])
                 }
-                ClientShellInputTarget::Popup(_) => continue,
             };
             if let Err(err) = result {
                 warn!(client_id, err = %err, "client shell teardown release failed");
@@ -2806,7 +2805,7 @@ impl HeadlessServer {
                 }
                 foreground_changed | geometry_changed || scroll_changed
             }
-            ServerEvent::ClientShellPopupInput { .. } => false,
+            ServerEvent::ClientShellPopupInput => false,
             ServerEvent::ClientShellEndpointRequestError {
                 client_id,
                 boot_id,

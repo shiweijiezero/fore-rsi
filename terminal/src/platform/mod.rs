@@ -211,11 +211,13 @@ pub(crate) fn terminal_title_for_presentation(title: &str) -> &str {
 #[cfg(not(windows))]
 fn apply_pane_runtime_marker_platform(_command: &mut portable_pty::CommandBuilder) {}
 
+#[allow(dead_code)]
 pub(crate) fn configure_background_command(command: &mut std::process::Command) {
     configure_background_command_platform(command);
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn configure_background_command_platform(_command: &mut std::process::Command) {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

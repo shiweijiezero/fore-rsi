@@ -838,11 +838,6 @@ impl Workspace {
         self.custom_name = Some(name);
     }
 
-    #[cfg(test)]
-    pub fn resolved_identity_cwd(&self) -> Option<PathBuf> {
-        Some(self.identity_cwd.clone())
-    }
-
     pub fn resolved_identity_cwd_from(
         &self,
         terminals: &HashMap<TerminalId, TerminalState>,

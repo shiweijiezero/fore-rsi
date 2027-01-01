@@ -541,11 +541,7 @@ pub(crate) enum ServerEvent {
         events: Vec<ClientPaneInputEvent>,
     },
     /// A client-owned shell delivered semantic input to its active popup terminal.
-    ClientShellPopupInput {
-        client_id: u64,
-        terminal_id: String,
-        events: Vec<ClientPaneInputEvent>,
-    },
+    ClientShellPopupInput,
     /// A direct-attach client delivered semantic pane input events for its attached terminal.
     TerminalAttachInputEvents {
         client_id: u64,
@@ -1331,14 +1327,10 @@ fn client_read_loop_with_endpoint_controls(
                 }
             }
             ClientMessage::ClientShellPopupInput {
-                terminal_id,
+                terminal_id: _,
                 events,
             } => match pane_input_event_limit(&events) {
-                InputEventLimit::WithinLimits => ServerEvent::ClientShellPopupInput {
-                    client_id,
-                    terminal_id,
-                    events,
-                },
+                InputEventLimit::WithinLimits => ServerEvent::ClientShellPopupInput,
                 InputEventLimit::TooManyEvents => {
                     warn!(
                         client_id,

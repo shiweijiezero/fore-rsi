@@ -9,6 +9,7 @@ const FORE_RSI_STOP_ARM_TIMEOUT: std::time::Duration = std::time::Duration::from
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClientShellKeybindingSource {
     Local,
+    #[cfg_attr(not(test), allow(dead_code))]
     RemoteLocal,
     Endpoint,
 }

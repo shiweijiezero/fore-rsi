@@ -73,20 +73,21 @@ impl Workspace {
     }
 
     pub fn pane_details(&self, terminals: &HashMap<TerminalId, TerminalState>) -> Vec<PaneDetail> {
-        self.tabs
-            .iter()
-            .enumerate()
-            .flat_map(|(_tab_idx, tab)| {
-                #[cfg(test)]
-                {
-                    tab.pane_details(terminals, _tab_idx)
-                }
-                #[cfg(not(test))]
-                {
-                    tab.pane_details(terminals)
-                }
-            })
-            .collect()
+        #[cfg(test)]
+        {
+            self.tabs
+                .iter()
+                .enumerate()
+                .flat_map(|(tab_idx, tab)| tab.pane_details(terminals, tab_idx))
+                .collect()
+        }
+        #[cfg(not(test))]
+        {
+            self.tabs
+                .iter()
+                .flat_map(|tab| tab.pane_details(terminals))
+                .collect()
+        }
     }
 }
 
