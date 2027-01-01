@@ -6,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::sync::Mutex;
 
 fn test_app() -> App {
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
     let mut app = App::new(
         &Config::default(),
         crate::app::AppPolicy::TEST,
@@ -353,7 +353,7 @@ fn api_request_drains_all_pending_internal_events_before_reading_state() {
 fn startup_uses_configured_agent_panel_sort() {
     let mut config = Config::default();
     config.ui.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
 
     let app = App::new(
         &config,
@@ -381,7 +381,7 @@ fn theme_auto_switch_is_opt_in_and_preserves_manual_default() {
         }),
         ..Default::default()
     });
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
 
     let app = App::new(
         &config,
@@ -401,7 +401,7 @@ fn theme_auto_switch_uses_sibling_map_and_explicit_appearance() {
     let mut config = Config::default();
     config.theme.name = Some("tokyo-night".to_string());
     config.theme.auto_switch = Some(true);
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
     let mut app = App::new(
         &config,
         crate::app::AppPolicy::TEST,
@@ -429,7 +429,7 @@ fn theme_auto_switch_applies_custom_overrides_after_active_base() {
         accent: Some("#010203".to_string()),
         ..Default::default()
     });
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
     let mut app = App::new(
         &config,
         crate::app::AppPolicy::TEST,
@@ -470,7 +470,7 @@ fn theme_auto_switch_layers_active_mode_overrides_last() {
         }),
         ..Default::default()
     });
-    let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_api_tx, api_rx) = crate::api::api_request_channel();
     let mut app = App::new(
         &config,
         crate::app::AppPolicy::TEST,

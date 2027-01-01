@@ -336,7 +336,7 @@ mod tests {
     #[test]
     fn api_tab_close_last_tab_closes_workspace_and_emits_both_events() {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn api_tab_move_reorders_tabs_in_target_workspace() {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,
@@ -439,7 +439,7 @@ mod tests {
     #[tokio::test]
     async fn tab_create_follows_cached_focused_pane_cwd_without_runtime() {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,

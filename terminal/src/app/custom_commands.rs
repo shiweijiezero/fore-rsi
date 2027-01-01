@@ -554,7 +554,7 @@ fn unique_scrollback_path(attempt: u32) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     fn test_app() -> crate::app::App {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         crate::app::App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,

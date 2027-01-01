@@ -1434,9 +1434,7 @@ mod tests {
         panes.insert(
             1,
             PaneSnapshot {
-                cwd: std::env::var("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| PathBuf::from("/tmp")),
+                cwd: crate::config::user_home_dir().unwrap_or_else(|| PathBuf::from("/tmp")),
                 label: None,
                 agent_name: None,
                 managed_agent_kind: None,

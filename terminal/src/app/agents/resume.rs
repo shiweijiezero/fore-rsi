@@ -386,7 +386,7 @@ mod tests {
 
     #[cfg(unix)]
     fn test_app() -> App {
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         App::new(
             &crate::config::Config::default(),
             crate::app::AppPolicy::TEST,
@@ -403,7 +403,7 @@ mod tests {
                 "[session]\nstartup_per_agent_delay_ms = {delay_ms}"
             ))
             .unwrap();
-            let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_api_tx, api_rx) = crate::api::api_request_channel();
             let mut app = App::new(
                 &config,
                 crate::app::AppPolicy::TEST,

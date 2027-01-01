@@ -35,7 +35,13 @@ pub(super) const ALERT_TEXT_TOKEN: &str = "forersi_alert_text";
 const UI_LANGUAGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
 const RESUME_OPTIMISTIC_TTL: std::time::Duration = std::time::Duration::from_secs(6);
 const CONFIRM_FINISH_TTL: std::time::Duration = std::time::Duration::from_secs(4);
+const SESSION_DIR_NEGATIVE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 pub(super) const LEGACY_TRUNCATED_TOKEN_VALUE_LEN: usize = 80;
+
+enum CachedSessionDir {
+    Resolved(String),
+    Unresolved(std::time::Instant),
+}
 
 static NEXT_ATOMIC_WRITE_TEMP: AtomicU64 = AtomicU64::new(1);
 
@@ -55,7 +61,7 @@ pub(super) struct ForeRsiControlsState {
     stopping_session: Option<(String, bool, std::time::Instant)>,
     confirm_finish_session: Option<(String, std::time::Instant)>,
     optimistic_viewed_inner: Option<(String, String, std::time::Instant)>,
-    resolved_session_dirs: HashMap<String, String>,
+    resolved_session_dirs: HashMap<String, CachedSessionDir>,
 }
 
 #[derive(Clone)]
@@ -738,43 +744,48 @@ fn progress_flag(pane: &ClientShellPane, key: &str) -> bool {
 
 /// Recover a full session directory path when a legacy running terminal server clamped tokens at 80 chars.
 fn resolve_session_dir_token<'a>(
-    cache: &mut HashMap<String, String>,
+    cache: &mut HashMap<String, CachedSessionDir>,
     raw: &'a str,
 ) -> Cow<'a, str> {
     if raw.chars().count() != LEGACY_TRUNCATED_TOKEN_VALUE_LEN {
         return Cow::Borrowed(raw);
     }
-    if let Some(cached) = cache.get(raw) {
-        return Cow::Owned(cached.clone());
+    if let Some(entry) = cache.get(raw) {
+        match entry {
+            CachedSessionDir::Resolved(cached) => return Cow::Owned(cached.clone()),
+            CachedSessionDir::Unresolved(checked_at)
+                if checked_at.elapsed() < SESSION_DIR_NEGATIVE_CACHE_TTL =>
+            {
+                return Cow::Borrowed(raw);
+            }
+            CachedSessionDir::Unresolved(_) => {}
+        }
     }
     let raw_path = std::path::Path::new(raw);
     if raw_path.join("runtime").join("workflow.json").is_file() {
-        cache.insert(raw.to_owned(), raw.to_owned());
+        cache.insert(raw.to_owned(), CachedSessionDir::Resolved(raw.to_owned()));
         return Cow::Borrowed(raw);
     }
     if let Some(found) = resolve_truncated_session_dir(raw_path, raw) {
-        cache.insert(raw.to_owned(), found.clone());
+        cache.insert(raw.to_owned(), CachedSessionDir::Resolved(found.clone()));
         return Cow::Owned(found);
     }
+    cache.insert(
+        raw.to_owned(),
+        CachedSessionDir::Unresolved(std::time::Instant::now()),
+    );
     Cow::Borrowed(raw)
 }
 
 fn resolve_session_dir_token_readonly<'a>(
-    cache: &HashMap<String, String>,
+    cache: &HashMap<String, CachedSessionDir>,
     raw: &'a str,
 ) -> Cow<'a, str> {
     if raw.chars().count() != LEGACY_TRUNCATED_TOKEN_VALUE_LEN {
         return Cow::Borrowed(raw);
     }
-    if let Some(cached) = cache.get(raw) {
+    if let Some(CachedSessionDir::Resolved(cached)) = cache.get(raw) {
         return Cow::Owned(cached.clone());
-    }
-    let raw_path = std::path::Path::new(raw);
-    if raw_path.join("runtime").join("workflow.json").is_file() {
-        return Cow::Borrowed(raw);
-    }
-    if let Some(found) = resolve_truncated_session_dir(raw_path, raw) {
-        return Cow::Owned(found);
     }
     Cow::Borrowed(raw)
 }

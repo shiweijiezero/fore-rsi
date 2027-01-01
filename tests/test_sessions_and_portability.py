@@ -40,7 +40,7 @@ from forersi.sessions.remote_mirror import (
 from forersi.sessions.remote_responder import REMOTE_HOST_RESOURCES_RELATIVE_PATH
 from forersi.ui.tui.work_progress.session.resource_status import read_resource_telemetry
 from forersi.utils.paths import write_private_text
-from forersi.utils.terminal import run_terminal, terminal_attached_clients
+from forersi.utils.terminal import run_terminal, terminal_attached_clients, terminal_socket_path
 from forersi.workflow_runtimes import WorkflowRunner
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.exploration_pool.task import Task
@@ -596,13 +596,14 @@ async def test_unlinked_terminal_server_socket_exits_cleanly(
     orphan_name = "orphan-sock-e2e"
     await run_terminal(["server", "start"], orphan_name, capture_output=True)
     state_dir = user_state_dir() / "sessions" / orphan_name
-    sock_path = state_dir / "herdr.sock"
+    sock_path = terminal_socket_path(orphan_name)
     assert sock_path.exists()
+    if os.name != "nt":
+        assert sock_path.parent != state_dir
 
-    if os.name == "nt":
-        sock_path.unlink()
-    else:
-        shutil.rmtree(state_dir)
+    sock_path.unlink()
+    if os.name != "nt":
+        shutil.rmtree(state_dir, ignore_errors=True)
 
     await wait_until_async(
         lambda: is_terminal_stopped(orphan_name),

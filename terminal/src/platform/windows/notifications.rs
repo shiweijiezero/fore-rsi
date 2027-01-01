@@ -188,18 +188,21 @@ fn activation_message() -> u32 {
 }
 
 unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if message == activation_message() {
-        let token = ((w as u128) << 64) | (l as u64 as u128);
-        let callback = lock(&ACTIVATIONS)
-            .values()
-            .find(|activation| activation.token == token)
-            .map(|activation| Arc::clone(&activation.callback));
-        if let Some(callback) = callback {
-            callback();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if message == activation_message() {
+            let token = ((w as u128) << 64) | (l as u64 as u128);
+            let callback = lock(&ACTIVATIONS)
+                .values()
+                .find(|activation| activation.token == token)
+                .map(|activation| Arc::clone(&activation.callback));
+            if let Some(callback) = callback {
+                callback();
+            }
+            return 0;
         }
-        return 0;
-    }
-    DefWindowProcW(window, message, w, l)
+        unsafe { DefWindowProcW(window, message, w, l) }
+    }))
+    .unwrap_or(0)
 }
 
 pub(crate) fn foreground_desktop_notification_host() {
@@ -304,6 +307,29 @@ fn show(
     Ok(true)
 }
 
+fn clear_service_if_matching(window: usize) {
+    let mut service = lock(&SERVICE);
+    if service
+        .as_ref()
+        .is_some_and(|current| current.window == window)
+    {
+        *service = None;
+    }
+}
+
+struct ServiceCleanup {
+    window: usize,
+}
+
+impl Drop for ServiceCleanup {
+    fn drop(&mut self) {
+        clear_service_if_matching(self.window);
+        unsafe {
+            DestroyWindow(self.window as HWND);
+        }
+    }
+}
+
 fn run(requests: mpsc::Receiver<Request>, ready: mpsc::SyncSender<io::Result<usize>>) {
     let _apartment = match ComApartment::new() {
         Ok(apartment) => apartment,
@@ -330,6 +356,9 @@ fn run(requests: mpsc::Receiver<Request>, ready: mpsc::SyncSender<io::Result<usi
             return;
         }
     };
+    let _cleanup = ServiceCleanup {
+        window: window as usize,
+    };
     if ready.send(Ok(window as usize)).is_ok() {
         let mut message: MSG = unsafe { std::mem::zeroed() };
         while unsafe { GetMessageW(&mut message, window, 0, 0) } > 0 {
@@ -345,9 +374,24 @@ fn run(requests: mpsc::Receiver<Request>, ready: mpsc::SyncSender<io::Result<usi
             }
         }
     }
-    unsafe {
-        DestroyWindow(window);
+}
+
+fn get_or_start_service() -> io::Result<Service> {
+    let mut service = lock(&SERVICE);
+    if let Some(existing) = service.as_ref() {
+        return Ok(existing.clone());
     }
+    let (requests, receiver) = mpsc::channel();
+    let (ready, response) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("herdr-windows-notification".into())
+        .spawn(move || run(receiver, ready))?;
+    let window = response
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(io::Error::other)??;
+    let started = Service { window, requests };
+    *service = Some(started.clone());
+    Ok(started)
 }
 
 pub(crate) fn show_actionable_desktop_notification(
@@ -356,41 +400,36 @@ pub(crate) fn show_actionable_desktop_notification(
     key: String,
     callback: Callback,
 ) -> io::Result<bool> {
-    let service = {
-        let mut service = lock(&SERVICE);
-        if service.is_none() {
-            let (requests, receiver) = mpsc::channel();
-            let (ready, response) = mpsc::sync_channel(1);
-            std::thread::Builder::new()
-                .name("herdr-windows-notification".into())
-                .spawn(move || run(receiver, ready))?;
-            let window = response
-                .recv_timeout(Duration::from_secs(2))
-                .map_err(io::Error::other)??;
-            *service = Some(Service { window, requests });
-        }
-        service
-            .as_ref()
-            .expect("initialized notification service")
-            .clone()
-    };
-    let (ready, response) = mpsc::sync_channel(1);
-    service
-        .requests
-        .send(Request {
+    for attempt in 0..2 {
+        let service = get_or_start_service()?;
+        let (ready, response) = mpsc::sync_channel(1);
+        let request = Request {
             title: title.into(),
             body: body.map(str::to_owned),
-            key,
-            callback,
+            key: key.clone(),
+            callback: Arc::clone(&callback),
             ready,
-        })
-        .map_err(io::Error::other)?;
-    if unsafe { PostMessageW(service.window as HWND, SHOW_MESSAGE, 0, 0) } == 0 {
-        return Err(io::Error::last_os_error());
+        };
+        if let Err(err) = service.requests.send(request) {
+            clear_service_if_matching(service.window);
+            if attempt == 0 {
+                continue;
+            }
+            return Err(io::Error::other(err));
+        }
+        if unsafe { PostMessageW(service.window as HWND, SHOW_MESSAGE, 0, 0) } == 0 {
+            let err = io::Error::last_os_error();
+            clear_service_if_matching(service.window);
+            if attempt == 0 {
+                continue;
+            }
+            return Err(err);
+        }
+        return response
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(io::Error::other)?;
     }
-    response
-        .recv_timeout(Duration::from_secs(2))
-        .map_err(io::Error::other)?
+    unreachable!("notification attempt loop returns within two attempts")
 }
 
 pub(crate) fn show_desktop_notification(title: &str, body: Option<&str>) -> io::Result<bool> {

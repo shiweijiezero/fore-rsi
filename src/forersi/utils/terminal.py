@@ -770,15 +770,12 @@ def terminal_socket_path(session: str) -> Path:
     """Return the local JSON control socket path (`herdr.sock`) for `session`.
 
     Matches `terminal/src/session.rs::api_socket_path_for`: keeps `<state_dir>/sessions/<session>/herdr.sock`
-    on Windows and whenever the sibling `herdr-client.sock` fits within POSIX `sun_path` (`<= 96`
-    bytes), and falls back deterministically to `<short_root>/<sha256(natural_dir)[:16]>.sock` when
-    deep `$HOME` / `$XDG_STATE_HOME` prefixes or long session names would exceed `sockaddr_un.sun_path`.
+    on Windows (named-pipe marker) and always places POSIX Unix sockets under host-local
+    `$XDG_RUNTIME_DIR/frsi` (or `/tmp/frsi-<euid>`) as `<sha256(natural_dir)[:16]>.sock` so
+    hosts sharing an NFS `$HOME` never unlink each other's live sockets.
     """
     natural_dir = user_state_dir() / "sessions" / session
     if os.name == "nt":
-        return natural_dir / "herdr.sock"
-    natural_client = natural_dir / "herdr-client.sock"
-    if len(os.fsencode(natural_client)) <= _MAX_UNIX_SOCKET_PATH_BYTES:
         return natural_dir / "herdr.sock"
     tag = _unix_socket_tag(natural_dir)
     filename = f"{tag}.sock"

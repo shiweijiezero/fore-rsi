@@ -726,7 +726,7 @@ mod tests {
         let event_start_sequence = event_hub.current_sequence();
         event_hub.push(workspace_focused_event("during_setup"));
 
-        let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (api_tx, _api_rx) = crate::api::api_request_channel();
         let mut subscription = ActiveSubscription::new(
             Subscription::WorkspaceFocused {},
             "test",
@@ -751,7 +751,7 @@ mod tests {
     #[test]
     fn workspace_metadata_subscription_uses_dedicated_event_kind() {
         let event_hub = EventHub::default();
-        let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (api_tx, _api_rx) = crate::api::api_request_channel();
         let subscription = ActiveSubscription::new(
             Subscription::WorkspaceMetadataUpdated {},
             "test",
@@ -777,7 +777,7 @@ mod tests {
         event_hub.push(workspace_focused_event("old"));
         let start = event_hub.current_sequence();
         event_hub.push(workspace_focused_event("setup"));
-        let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (api_tx, _api_rx) = crate::api::api_request_channel();
         let mut subscription = ActiveSubscription::new(
             Subscription::WorkspaceFocused {},
             "batch",
@@ -839,7 +839,7 @@ mod tests {
                 *agent_status = status;
                 event_hub.push(event);
             }
-            let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (api_tx, _api_rx) = crate::api::api_request_channel();
             let events = subscription.poll_batch(&api_tx, &event_hub).unwrap();
             let titles = events
                 .iter()
@@ -916,7 +916,7 @@ mod tests {
         event_hub.push(presentation_event(None));
 
         let set_event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::api_request_channel().0, &event_hub)
             .expect("set event");
         let SubscriptionEventData::PaneAgentStatusChanged(set_data) = set_event.data else {
             panic!("wrong event data");
@@ -924,7 +924,7 @@ mod tests {
         assert_eq!(set_data.title.as_deref(), Some("short lived"));
 
         let expiry_event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::api_request_channel().0, &event_hub)
             .expect("expiry event");
         let SubscriptionEventData::PaneAgentStatusChanged(expiry_data) = expiry_event.data else {
             panic!("wrong event data");
@@ -961,7 +961,7 @@ mod tests {
         event_hub.push(presentation_event(None));
 
         let set_event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::api_request_channel().0, &event_hub)
             .expect("set event");
         let SubscriptionEventData::PaneAgentStatusChanged(set_data) = set_event.data else {
             panic!("wrong event data");
@@ -969,7 +969,7 @@ mod tests {
         assert_eq!(set_data.title.as_deref(), Some("short lived"));
 
         let expiry_event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::api_request_channel().0, &event_hub)
             .expect("expiry event");
         let SubscriptionEventData::PaneAgentStatusChanged(expiry_data) = expiry_event.data else {
             panic!("wrong event data");
@@ -1005,7 +1005,7 @@ mod tests {
         event_hub.push(presentation_event(Some("short lived")));
 
         let event = subscription
-            .poll(&tokio::sync::mpsc::unbounded_channel().0, &event_hub)
+            .poll(&crate::api::api_request_channel().0, &event_hub)
             .expect("setup-window event");
         let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
             panic!("wrong event data");

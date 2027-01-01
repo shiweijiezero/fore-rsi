@@ -15,14 +15,14 @@ struct SocketTest {
     hub: EventHub,
     running: Arc<AtomicBool>,
     api_tx: ApiRequestSender,
-    api_rx: mpsc::UnboundedReceiver<ApiRequestMessage>,
+    api_rx: crate::api::ApiRequestReceiver,
     workers: Vec<std::thread::JoinHandle<io::Result<()>>>,
     paths: Vec<PathBuf>,
 }
 
 impl SocketTest {
     fn new() -> Self {
-        let (api_tx, api_rx) = mpsc::unbounded_channel();
+        let (api_tx, api_rx) = crate::api::api_request_channel();
         Self {
             hub: EventHub::default(),
             running: Arc::new(AtomicBool::new(true)),

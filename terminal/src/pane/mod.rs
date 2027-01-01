@@ -2545,6 +2545,8 @@ impl PaneRuntime {
             let events = events.clone();
             let reported_cwd = reported_cwd.clone();
             let compression_wake = compression.notifier();
+            let delayed_render_deadline: Arc<Mutex<Option<std::time::Instant>>> =
+                Arc::new(Mutex::new(None));
             let rt = tokio::runtime::Handle::current();
             let on_read = Box::new(move |bytes: &[u8]| {
                 let _content_write_guard = match content_write_lock.lock() {
@@ -2569,14 +2571,44 @@ impl PaneRuntime {
                     render_notify.notify_one();
                 }
                 if let Some(delay) = result.render_delay {
-                    let render_notify = render_notify.clone();
-                    let render_dirty = render_dirty.clone();
-                    rt.spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        if render_dirty.request_pty(pane_id) {
-                            render_notify.notify_one();
-                        }
-                    });
+                    let target = std::time::Instant::now() + delay;
+                    let should_spawn = {
+                        let mut slot = match delayed_render_deadline.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        let should_spawn = slot.is_none();
+                        *slot = Some(slot.map_or(target, |current| current.max(target)));
+                        should_spawn
+                    };
+                    if should_spawn {
+                        let delayed_render_deadline = delayed_render_deadline.clone();
+                        let render_notify = render_notify.clone();
+                        let render_dirty = render_dirty.clone();
+                        rt.spawn(async move {
+                            let mut target = target;
+                            loop {
+                                tokio::time::sleep_until(tokio::time::Instant::from_std(target))
+                                    .await;
+                                if render_dirty.request_pty(pane_id) {
+                                    render_notify.notify_one();
+                                }
+                                let mut slot = match delayed_render_deadline.lock() {
+                                    Ok(guard) => guard,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                                match *slot {
+                                    Some(latest) if latest > target => {
+                                        target = latest;
+                                    }
+                                    _ => {
+                                        *slot = None;
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                    }
                 }
                 if let Some(cwd) = result.reported_cwd.clone() {
                     publish_reported_cwd(pane_id, cwd, &reported_cwd, &events);

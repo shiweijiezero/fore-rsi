@@ -19,7 +19,7 @@ fn plus_commands_survive_snapshots_and_reload_for_both_keybinding_sources() {
             ))
             .unwrap();
             assert!(config.collect_diagnostics().is_empty());
-            let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_api_tx, api_rx) = crate::api::api_request_channel();
             let app = crate::app::App::new(
                 &config,
                 crate::app::AppPolicy::TEST,

@@ -129,7 +129,7 @@ mod tests {
 
     fn test_app() -> App {
         let event_hub = crate::api::EventHub::default();
-        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_api_tx, api_rx) = crate::api::api_request_channel();
         let mut app = App::new(
             &Config::default(),
             crate::app::AppPolicy::TEST,
