@@ -251,7 +251,7 @@ fn apply_scroll_window(
     reveal_target: Option<usize>,
     state: &mut ShellRenderState<'_>,
     hits: &mut ShellHitMap,
-) -> (super::scroll::ListScrollMetrics, bool, u16) {
+) -> (crate::pane::ScrollMetrics, bool, u16) {
     if let Some(target) = reveal_target {
         *state.workspace_scroll = super::scroll::list_scroll_start_to_reveal(
             heights,
