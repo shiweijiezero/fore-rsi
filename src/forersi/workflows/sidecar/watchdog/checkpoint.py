@@ -39,6 +39,16 @@ _SUBMITTED_OR_SETTLED_STATUSES = frozenset(
     }
 )
 
+type WatchdogActionKind = Literal[
+    "observe",
+    "message",
+    "urgent_message",
+    "restart_seat",
+    "repair_pool",
+    "pause_session",
+    "policy_update",
+]
+
 __all__ = [
     "CHECKPOINT_FILENAME",
     "DEFAULT_PATROL_INTERVAL_SECONDS",
@@ -49,6 +59,7 @@ __all__ = [
     "WATCHDOG_CAUSAL_RESET_FILENAME",
     "InvalidatedNodeBackup",
     "SidecarWatchdogCheckpoint",
+    "WatchdogActionKind",
     "WatchdogInterventionRecord",
     "compute_adaptive_patrol_interval_seconds",
     "format_watchdog_self_telemetry",
@@ -150,9 +161,13 @@ class WatchdogCheckinSample(BaseModel):
     wall_epoch: float
     is_reflection: bool = False
     had_intervention: bool = False
+    action_kind: WatchdogActionKind = "observe"
     report_published: bool = False
+    report_name: str = ""
     next_check_seconds: int = DEFAULT_PATROL_INTERVAL_SECONDS
     wake_reasons: list[str] = Field(default_factory=list)
+    target_nodes: list[str] = Field(default_factory=list)
+    target_seats: list[str] = Field(default_factory=list)
 
 
 class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
@@ -183,6 +198,8 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     last_inner_activity_settled_count: int | None = None
     last_inner_activity_submitted_count: int | None = None
     last_summary: str = ""
+    last_action_kind: WatchdogActionKind = "observe"
+    observed_node_ids: list[str] = Field(default_factory=list)
     pending_interventions: list[WatchdogInterventionRecord] = Field(default_factory=list)
     invalidated_nodes: dict[str, InvalidatedNodeBackup] = Field(default_factory=dict)
     reflection_count: int = 0
@@ -199,8 +216,13 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         report_published: bool,
         next_check_seconds: int,
         wake_reasons: Sequence[str],
+        action_kind: WatchdogActionKind = "observe",
+        report_name: str = "",
+        target_nodes: Sequence[str] = (),
+        target_seats: Sequence[str] = (),
     ) -> None:
-        """Append one bounded check-in sample and update reflection watermarks."""
+        """Append one bounded check-in sample and update reflection and action watermarks."""
+        self.last_action_kind = action_kind
         if is_reflection:
             self.reflection_count += 1
             self.last_reflection_review_number = max(
@@ -213,9 +235,13 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
                 wall_epoch=wall_epoch,
                 is_reflection=is_reflection,
                 had_intervention=had_intervention,
+                action_kind=action_kind,
                 report_published=report_published,
+                report_name=report_name,
                 next_check_seconds=next_check_seconds,
                 wake_reasons=list(wake_reasons)[:4],
+                target_nodes=list(target_nodes)[:3],
+                target_seats=list(target_seats)[:2],
             )
         )
         if len(self.checkin_history) > _MAX_CHECKIN_HISTORY_SAMPLES:
@@ -227,6 +253,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
         self.pending_wake_reasons.clear()
         self.fault_backoff_until_epoch = None
         self.consecutive_clean_patrols = 0
+        self.last_action_kind = "observe"
         self.last_activity_settled_count = None
         self.last_activity_submitted_count = None
         self.last_inner_activity_settled_count = None

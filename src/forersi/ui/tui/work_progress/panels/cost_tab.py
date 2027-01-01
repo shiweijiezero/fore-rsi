@@ -593,11 +593,7 @@ def _harness_status(
             f"! {tr('Quota out' if qn.whole_harness else 'Partial quota')}{es}",
             f"bold {COLOR_AMBER}",
         )
-    if (
-        diag is not None
-        and diag.kind == "quota"
-        and (len(app.task_budgets.harness_budgets) <= 1 or hk == "antigravity")
-    ):
+    if diag is not None and diag.kind == "quota" and hk in diag.exhausted_harnesses:
         return _t(
             f"! {tr('Quota out')}{f' ({diag.reset_eta})' if diag.reset_eta else ''}",
             f"bold {COLOR_AMBER}",

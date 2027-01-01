@@ -28,6 +28,8 @@ from forersi.workflow_runtimes.monitoring import budget_pacing as _bp
 
 __all__ = [
     "ACTIVE_STATUSES",
+    "BASELINE_STEPS",
+    "CHECKER_REVIEW_STEPS",
     "COLOR_AMBER",
     "COLOR_BLUE",
     "COLOR_GREEN",
@@ -36,7 +38,12 @@ __all__ = [
     "COLOR_ROSE",
     "COLOR_SKY",
     "COLOR_SLATE",
+    "EXPERIMENT_STEPS",
+    "SETTLE_STEPS",
     "STATUS_STYLES",
+    "STUDY_STEPS",
+    "SUPERVISE_STEPS",
+    "WORK_STEPS",
     "DisplayStatus",
     "LiveItemSubphase",
     "PauseDiagnostic",
@@ -109,6 +116,7 @@ class PauseDiagnostic:
     full_detail: str = ""
     actor_member: str | None = None
     has_more_detail: bool = False
+    exhausted_harnesses: tuple[str, ...] = ()
 
     @property
     def accent_color(self) -> str:
@@ -189,6 +197,21 @@ _KNOWLEDGE_CATEGORIES: dict[str, tuple[str | None, str]] = {
     "algorithms": (None, "算法与数学结构"),
     "systems": (None, "系统与运行时"),
 }
+STUDY_STEPS: frozenset[str] = frozenset(
+    {"study", "study_primary", "study_framework", "study_environment", "survey_and_screen"}
+)
+BASELINE_STEPS: frozenset[str] = frozenset({"prepare_baseline", "bootstrap_baseline"})
+WORK_STEPS: frozenset[str] = frozenset(
+    {"work", "exploration", "implement_and_probe", "implement_slice_and_verify"}
+)
+SETTLE_STEPS: frozenset[str] = frozenset({"conclude_exploration", "settle_turn"})
+EXPERIMENT_STEPS: frozenset[str] = frozenset({"run_experiment", "check_experiments"})
+CHECKER_REVIEW_STEPS: frozenset[str] = frozenset(
+    {"check_publication", "blind_check", "check_workflow"}
+)
+SUPERVISE_STEPS: frozenset[str] = frozenset(
+    {"supervise", "supervise_workflow", "scope_and_design", "diagnose_inner", "evolve_or_observe"}
+)
 _PROVISIONAL_STEPS: dict[str, tuple[str, str, str]] = {
     "select_direction": ("Selecting direction", "Selecting", "选方向"),
     "reflect": ("Reflecting", "Reflecting", "反思复盘"),
@@ -199,8 +222,6 @@ _PROVISIONAL_STEPS: dict[str, tuple[str, str, str]] = {
     "survey_and_screen": ("Studying sources", "Studying", "调研学习"),
     "prepare_baseline": ("Preparing baseline", "Baseline", "准备基线"),
     "bootstrap_baseline": ("Preparing baseline", "Baseline", "准备基线"),
-    "adopt_reference": ("Checking references", "References", "评估引用"),
-    "check_reference_adoption": ("Checking references", "References", "评估引用"),
     "scope_and_design": ("Scoping design", "Scoping", "摸底设计"),
     "work": ("Implementing", "Implementing", "代码实现"),
     "implement_slice_and_verify": ("Implementing", "Implementing", "代码实现"),
@@ -773,6 +794,7 @@ def summarize_pause_reason(
     task_stop_evidence: str | None = None,
     ssh_disconnect_error: str | None = None,
     spend_checkpoint_pause: tuple[float, float] | None = None,
+    exhausted_harnesses: Sequence[str] = (),
 ) -> PauseDiagnostic | None:
     _ = paused_at_epoch
     zh = language == "zh"
@@ -806,6 +828,7 @@ def summarize_pause_reason(
         due: bool = False,
         actor_ov: str | None = None,
         trivial: bool = False,
+        harnesses: tuple[str, ...] = (),
     ) -> PauseDiagnostic:
         if kind == "fault":
             fb = (
@@ -835,6 +858,7 @@ def summarize_pause_reason(
             fb.strip(),
             actor_ov or actor,
             more,
+            harnesses,
         )
 
     if task_stop_cause == "deadline":
@@ -907,7 +931,16 @@ def summarize_pause_reason(
         "per-harness budget reached" in b or any(k in b for k in _bp.ROLLING_QUOTA_KEYWORDS)
         for b in branches
     ):
-        return _diagnose_quota(raw, low, zh, now_epoch, quota_inspection, actor, _mk)
+        return _diagnose_quota(
+            raw,
+            low,
+            zh,
+            now_epoch,
+            quota_inspection,
+            actor,
+            exhausted_harnesses,
+            _mk,
+        )
     if branches and all(any(k in b for k in _bp.AUTH_STOP_KEYWORDS) for b in branches):
         t = "需要完成账号登录" if zh else "Sign-in required"
         return _mk(
@@ -1010,6 +1043,7 @@ def _diagnose_quota(
     now_ep: float | None,
     q_insp: tuple[float | None, bool] | None,
     actor: str | None,
+    exhausted_harnesses: Sequence[str],
     mk: Any,
 ) -> PauseDiagnostic:
     mem, mod = _bp.parse_quota_stop_actor_and_model(raw)
@@ -1071,6 +1105,14 @@ def _diagnose_quota(
             if zh
             else f"Out of quota: {mod or 'active model'}{ep}."
         )
+    resolved_harnesses = (
+        ()
+        if sw
+        else (
+            tuple(dict.fromkeys(h for h in exhausted_harnesses if h))
+            or _ap.infer_paused_session_harnesses(None, stop_reason=raw, model_hint=mod or None)
+        )
+    )
     return mk(
         "quota",
         "paused_quota_ready" if due else "paused_quota",
@@ -1082,6 +1124,7 @@ def _diagnose_quota(
         eta=None if due else eta,
         due=due,
         actor_ov=mem or actor,
+        harnesses=resolved_harnesses,
     )
 
 
@@ -1390,10 +1433,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "{count} evals": "已测 {count}",
     "{count} delivered": "已交付 {count}",
     "{count} done": "交付 {count}",
-    "Verifying knowledge cards…": "校验九小节知识卡片…",
     "Inspecting target session…": "巡检目标会话中…",
     "Upstream input": "上游输入源",
-    "Verification & cards": "审查与成卡",
     "Pending review queue": "上游待审队列",
     "Monitored target session": "被监督目标会话",
     "Parent session": "父级目标会话",
@@ -1412,16 +1453,16 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Distilled": "历史提纯",
     "Survey prior": "调研先验",
     "+{count} scripts": "+{count} 脚本",
-    "Turn {turn} verified": "已核验（第 {turn} 轮）",
-    "Verified T{turn}": "第 {turn} 轮已核验",
-    "Checker verified": "审查已核验",
+    "Turn {turn} · {origin}": "第 {turn} 轮 · {origin}",
+    "Turn {turn}": "第 {turn} 轮",
     "{count} linked": "关联 {count} 篇",
     "Not passed": "未通过",
-    "Knowledge verified": "知识已核验",
+    "Session paused": "已暂停会话",
     "Pool repair": "池校准回退",
-    "Seat respawn": "重启换班",
-    "Preempt steer": "即时纠偏",
+    "Seat restart": "重启席位",
+    "Urgent steer": "即时纠偏",
     "Step steer": "步界指引",
+    "Policy update": "调整节律",
     "Healthy pulse": "巡检正常",
     "Oversight pulse": "常规巡检",
     "Strategic reflection": "战略反思",
@@ -1483,7 +1524,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Starts once baseline #0 is registered": "基线 #0 登记通过后启动",
     "Parsing task…": "解析任务需求…",
     "Handling escalation…": "处理巡查上报…",
-    "Reviewing checkpoint…": "复核阶段状态…",
     "Verifying closeout…": "核验任务收口…",
     "Confirming resume plan…": "确认恢复方案…",
     "Preparing eval environment…": "准备评测环境…",
@@ -1603,7 +1643,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Reused {source}": "复用 {source}",
     "Resuming workflow…": "正在恢复工作流…",
     "Terminating task…": "正在终止任务…",
-    "Reviewing reference adoption…": "审核历史引用迁移…",
     "Approved": "已批准",
     "Rejected": "已拒绝",
     "Exploring": "探索中",
@@ -1686,7 +1725,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Reflecting": "反思复盘中",
     "Studying sources": "调研学习中",
     "Preparing baseline": "准备基线中",
-    "Checking references": "评估历史引用中",
     "Scoping design": "摸底设计中",
     "Implementing": "代码实现中",
     "Settling turn": "结项收口中",

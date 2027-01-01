@@ -118,11 +118,15 @@ _NARROW_W = 86
 _MAX_BAKED_CACHE = 512
 _MAX_BODY_CACHE = 1024
 _WD_ACTIONS = {
+    "pause_session": ("!", "Session paused", COLOR_ROSE),
     "repair_pool": ("!", "Pool repair", COLOR_ROSE),
     "invalidate": ("!", "Pool repair", COLOR_ROSE),
     "demote": ("!", "Pool repair", COLOR_ROSE),
     "preempt_steer": ("⚡", "Preempt steer", COLOR_BLUE),
     "queue_steer": ("▸", "Step steer", COLOR_SKY),
+    "urgent_message": ("⚡", "Urgent steer", COLOR_BLUE),
+    "message": ("▸", "Step steer", COLOR_SKY),
+    "policy_update": ("⚙", "Policy update", COLOR_SKY),
     "observe": ("✓", "Healthy pulse", COLOR_GREEN),
 }
 _COMPACT_LABELS = (
@@ -712,7 +716,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 selected=sel,
                 color=COLOR_BLUE,
                 title=n.entry.title,
-                status_glyph="✓",
+                status_glyph="◆",
                 width=w,
                 mini=True,
                 header_left=hl,
@@ -723,13 +727,11 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         tl = wrap_card_title(n.entry.title, iw, max_lines=2)
         lt = self.app.tr("{count} linked").format(count=links) if links else ""
         if n.curation_turn > 0:
-            fs, ss = (
-                self.app.tr("Turn {turn} verified").format(turn=n.curation_turn),
-                self.app.tr("Verified T{turn}").format(turn=n.curation_turn),
-            )
-            st = fs if (cell_len(f"✓ {fs}") + (cell_len(lt) + 2 if lt else 0)) <= iw else ss
+            fs = self.app.tr("Turn {turn} · {origin}").format(turn=n.curation_turn, origin=orig)
+            ss = self.app.tr("Turn {turn}").format(turn=n.curation_turn)
+            st = fs if (cell_len(f"◆ {fs}") + (cell_len(lt) + 2 if lt else 0)) <= iw else ss
         else:
-            st = self.app.tr("Checker verified")
+            st = orig
         br: list[Text] = []
         if n.script_names:
             sc = ", ".join(n.script_names[:2]) + (
@@ -755,7 +757,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             color=COLOR_BLUE,
             title=n.entry.title,
             status_label=st,
-            status_glyph="✓" if n.verified_by_checker else "◆",
+            status_glyph="◆",
             lineage_tag=lt,
             lineage_style=COLOR_SKY if links else "dim",
             body_rows=tuple(br),
@@ -882,16 +884,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
     ) -> tuple[str, str, str, str, str, str, str, bool, bool]:
         eid, fb = n.exploration_id, n.review_number if n.review_number is not None else 1
         tag = f"#{eid}" if eid else f"#{fb}"
-        if n.verdict == "knowledge_verified":
-            col, gl, sk, mut, wk, hl = (
-                COLOR_BLUE,
-                "✓",
-                "Knowledge verified",
-                False,
-                False,
-                self.app.tr("Knowledge"),
-            )
-        elif n.verdict == "reviewing":
+        if n.verdict == "reviewing":
             col, gl, sk, mut, wk, hl = (
                 COLOR_SKY,
                 "●",
@@ -949,16 +942,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
         if mini:
             return ()
         iw, zh = max(10, bw - 4), self.app.language == "zh"
-        if n.verdict == "knowledge_verified":
-            t = Text(
-                f"✓ {n.knowledge_card_count} 篇九小节卡  +{n.knowledge_script_count} 配套脚本"
-                if zh
-                else f"✓ {n.knowledge_card_count} 9-section cards  +{n.knowledge_script_count} scripts",
-                style=COLOR_SKY,
-                no_wrap=True,
-            )
-            t.truncate(iw, overflow="ellipsis")
-            return (t,)
         aa, ca = (
             compact_author_badge(n.author_agent, max_cells=7 if iw < 38 else 12),
             compact_author_badge(n.checker_agent, max_cells=7 if iw < 38 else 10),
@@ -1022,7 +1005,7 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
             br: tuple[Text, ...],
             tl: tuple[str, ...],
         ) -> RenderedCard:
-            hp = f"#{n.exploration_id}" if n.exploration_id else self.app.tr("Knowledge")
+            hp = f"#{n.exploration_id}" if n.exploration_id else f"#{n.review_number or 1}"
             col, gl, sl, dur, hl, hr, hrs, mut, wk = self._chk_spec(
                 n, live, max(6, cw - cell_len(hp) - 9)
             )

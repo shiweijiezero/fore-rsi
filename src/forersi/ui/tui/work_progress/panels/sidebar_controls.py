@@ -257,9 +257,9 @@ async def focus_team_member_pane(
         if (
             isinstance(rp, Mapping)
             and (pid := str(rp.get("pane_id") or "").strip())
-            and isinstance(rt := rp.get("tokens"), list)
+            and isinstance(rt := rp.get("tokens"), Mapping)
         ):
-            tm = {str(p[0]): str(p[1]) for p in rt if isinstance(p, (list, tuple)) and len(p) == 2}
+            tm = {str(k): str(v) for k, v in rt.items()}
             parsed.append((pid, tm))
 
     matched = next(

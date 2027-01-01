@@ -30,6 +30,7 @@ from forersi.reporting import (
 from forersi.reporting.chart_layout import localize_metric_identifier
 from forersi.ui.tui.work_progress.graphs.dag_layout import ProvisionalNode
 from forersi.ui.tui.work_progress.i18n import (
+    BASELINE_STEPS,
     COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
@@ -37,6 +38,9 @@ from forersi.ui.tui.work_progress.i18n import (
     COLOR_LIME,
     COLOR_ROSE,
     COLOR_SKY,
+    STUDY_STEPS,
+    SUPERVISE_STEPS,
+    WORK_STEPS,
     classify_measurement_gain,
     clean_model_label,
     collect_session_account_peer_labels,
@@ -271,7 +275,23 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
     if probe_md := _fast_probe_md(item):
         disclosures.append(_md_disclosure(details, tr("Fast probe (<15s)"), "node:probe", probe_md))
     rp = details.item_record_path(item)
-    if (
+    if rp is not None and (rerr := details.file_errors.get(rp)):
+        hd, exp = details.collapsible_section_heading(
+            tr("Design & iteration log"), section_key="node:record", default_expanded=False
+        )
+        disclosures.append(
+            [
+                hd,
+                MaxWidthBlock(
+                    Text(f"{tr('Cannot read file')}: {rerr}", style=COLOR_ROSE),
+                    max_width=PROSE_MAX_WIDTH,
+                    indent="  ",
+                ),
+            ]
+            if exp
+            else [hd]
+        )
+    elif (
         rp is not None
         and (cached := details.file_cache.get(rp)) is not None
         and (rec_md := clean_inline_record_markdown(cached[2], item=item))
@@ -409,36 +429,25 @@ def _provisional_stage_desc(step: str, is_zh: bool) -> str:
             if is_zh
             else "Reflecting on recent outcomes and Checker conclusions to reconcile missed expectations and update assumptions before moving to study or direction selection."
         )
-    if c in (
-        "study",
-        "study_primary",
-        "study_framework",
-        "study_environment",
-        "survey_and_screen",
-    ):
+    if c in STUDY_STEPS:
         return (
             "该席位正在通读目标代码库、剖析产物与外部一手文献源码，梳理关键瓶颈与验证边界；完成后将立项并登记正式 #ID 节点。"
             if is_zh
             else "Studying the target codebase, profiles, and primary external sources to map bottlenecks before registering a formal #ID node."
         )
-    if c in (
-        "prepare_baseline",
-        "bootstrap_baseline",
-        "adopt_reference",
-        "check_reference_adoption",
-    ):
+    if c in BASELINE_STEPS:
         return (
             "该席位正在核验初始工作区与评测命令，准备登记 #0 基线节点；提交后此卡片会自动切换为 #0。"
             if is_zh
             else "Verifying the initial workspace and evaluation commands to register baseline #0; switches automatically once submitted."
         )
-    if c in ("supervise", "scope_and_design", "diagnose_inner", "evolve_or_observe"):
+    if c in SUPERVISE_STEPS:
         return (
             "该席位正在结合运行证据与上游状态评估当前进展并规划下一轮演进动作；提交后此卡片会自动切换为对应 #ID 节点。"
             if is_zh
             else "Analyzing live run evidence and upstream state to supervise progress and scope the next candidate update."
         )
-    if c in ("work", "implement_and_probe", "implement_slice_and_verify"):
+    if c in WORK_STEPS:
         return (
             "该席位正在工作区内实现方案并做本地核验，完成后将提交评测或送交独立审查。"
             if is_zh

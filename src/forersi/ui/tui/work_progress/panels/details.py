@@ -35,6 +35,7 @@ from forersi.ui.tui.work_progress.graphs.sidecar_graphs import (
 from forersi.ui.tui.work_progress.i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
+    COLOR_ROSE,
     localize_knowledge_category,
     localize_workgroup_name,
 )
@@ -252,6 +253,7 @@ class ProgressDetails(Vertical):
         self.file_cache: OrderedDict[Path, tuple[int, int, str, RenderableType | None]] = (
             OrderedDict()
         )
+        self.file_errors: dict[Path, str] = {}
         self.workspace_progress_cache: OrderedDict[
             Path, tuple[float, LiveWorkspaceProgress | None]
         ] = OrderedDict()
@@ -347,9 +349,7 @@ class ProgressDetails(Vertical):
         is_wd, is_prov = app.selected_watchdog_report is not None, isinstance(sel, ProvisionalNode)
         has_item = app.selected_exploration_item is not None
         has_prop = has_item or is_prov
-        is_kb = isinstance(sel, KnowledgeCardNode) or (
-            isinstance(sel, CheckerVerdictNode) and sel.verdict == "knowledge_verified"
-        )
+        is_kb = isinstance(sel, KnowledgeCardNode)
         has_sh, has_kb = bool(app.shared_entries), bool(app.knowledge_entries)
         for tid, vis in (
             ("#overview-tab", True),
@@ -455,6 +455,7 @@ class ProgressDetails(Vertical):
                 app.has_task_report,
                 tuple(app.report_paths),
                 app.session_progress,
+                app.team_snapshot.explorer_slots,
                 tuple(active_prenode_activities(self)),
                 app.active_nodes_timing_signature(include_minutes=True),
                 app.pool_version,
@@ -522,7 +523,7 @@ class ProgressDetails(Vertical):
 
         if self.tab == "shared-tab":
             esigs = tuple(
-                (e.key, self.file_cache.get(e.path, (0, 0))[0])
+                (e.key, self.file_cache.get(e.path, (0, 0))[0], self.file_errors.get(e.path, ""))
                 for e in app.shared_entries
                 if self.is_shared_entry_expanded(e)
             )
@@ -543,6 +544,7 @@ class ProgressDetails(Vertical):
                 (
                     k,
                     self.file_cache.get(e.path, (0, 0))[:2],
+                    self.file_errors.get(e.path, ""),
                     tuple(
                         (
                             a.relative_path,
@@ -551,6 +553,9 @@ class ProgressDetails(Vertical):
                             self.file_cache.get(a.path, (0, 0))[:2]
                             if ak in self.expanded_knowledge_asset_keys
                             else (a.mtime_ns, a.size_bytes),
+                            self.file_errors.get(a.path, "")
+                            if ak in self.expanded_knowledge_asset_keys
+                            else "",
                         )
                         for a in e.companion_assets
                         for ak in (_asset_key(k, a.relative_path),)
@@ -698,12 +703,14 @@ class ProgressDetails(Vertical):
             return
         rp = self.item_record_path(item)
         rc = self.file_cache.get(rp) if rp is not None else None
+        rerr = self.file_errors.get(rp, "") if rp is not None else ""
         ws_prog = self.cached_workspace_progress(item)
         prop_sig = (
             base_node_sig,
             vis.blocker,
             app.team_snapshot.members,
             rc[:2] if rc else None,
+            rerr,
             ws_prog,
         )
         if self.pane_signatures.get(pane_id) != prop_sig:
@@ -831,7 +838,7 @@ class ProgressDetails(Vertical):
 
     def _kb_disclosure(self, e: KnowledgeEntry, ek: str) -> DisclosureBody:
         tr = self.app.tr
-        doc_sig = self.file_cache.get(e.path, (0, 0))[:2]
+        doc_sig = (self.file_cache.get(e.path, (0, 0))[:2], self.file_errors.get(e.path, ""))
         eb: list[RenderableType] = [
             MaxWidthBlock(
                 self.render_disclosed_document(e.path, fallback=e.summary, title=e.title),
@@ -869,19 +876,27 @@ class ProgressDetails(Vertical):
                 eb.append(hd)
                 if aexp:
                     ca = self.file_cache.get(a.path)
+                    aerr = self.file_errors.get(a.path, "")
                     asigs.append(
                         (
                             a.relative_path,
                             a.origin,
                             True,
                             *(ca[:2] if ca else (a.mtime_ns, a.size_bytes)),
+                            aerr,
                         )
                     )
                     prev: RenderableType = (
-                        Text(tr("Loading file…"), style="dim")
-                        if ca is None
+                        Text(f"{tr('Cannot read file')}: {aerr}", style=COLOR_ROSE)
+                        if aerr
                         else (
-                            Text(f"({tr('Empty file')})", style="dim") if ca[3] is None else ca[3]
+                            Text(tr("Loading file…"), style="dim")
+                            if ca is None
+                            else (
+                                Text(f"({tr('Empty file')})", style="dim")
+                                if ca[3] is None
+                                else ca[3]
+                            )
                         )
                     )
                     cbtn = format_inline_disclosure_button(
@@ -993,7 +1008,12 @@ class ProgressDetails(Vertical):
                     fb = tr("Loading file…")
                     body = self.render_disclosed_message_channel(e.path, fallback=fb)
                     fsig = self.file_cache.get(e.path, (0, 0))[:2]
-                    ckey = ("shared", e.key, fsig, self.app.language) if fsig != (0, 0) else None
+                    ferr = self.file_errors.get(e.path, "")
+                    ckey = (
+                        ("shared", e.key, fsig, ferr, self.app.language)
+                        if (fsig != (0, 0) or ferr)
+                        else None
+                    )
                     parts.append(
                         DisclosureBody(
                             body,
@@ -1014,6 +1034,8 @@ class ProgressDetails(Vertical):
         return Group(*parts)
 
     def render_disclosed_message_channel(self, path: Path, *, fallback: str) -> RenderableType:
+        if err := self.file_errors.get(path):
+            return Text(f"{self.app.tr('Cannot read file')}: {err}", style=COLOR_ROSE)
         c = self.file_cache.get(path)
         raw = c[2] if (c is not None and c[3] is not None) else ""
         if not raw.strip():
@@ -1042,6 +1064,8 @@ class ProgressDetails(Vertical):
     def render_disclosed_document(
         self, path: Path, *, fallback: str, title: str | None
     ) -> RenderableType:
+        if err := self.file_errors.get(path):
+            return Text(f"{self.app.tr('Cannot read file')}: {err}", style=COLOR_ROSE)
         c = self.file_cache.get(path)
         if c is None:
             return Text(fallback, style="dim")
@@ -1164,7 +1188,6 @@ class ProgressDetails(Vertical):
         *,
         allow_binary: bool = False,
         record_item: ExplorationItem | None = None,
-        resolve_root_parent_depth: int = 0,
     ) -> tuple[bool, str]:
         """Stat, read, and parse `path` off-thread when `(mtime_ns, size)` changes."""
         prev_sig = self.file_cache[path][:2] if path in self.file_cache else None
@@ -1184,11 +1207,8 @@ class ProgressDetails(Vertical):
                 return ("missing", None, "", None, None)
             if prev_sig is not None and sig == prev_sig:
                 return ("unchanged", sig, "", None, None)
-            eff = root
-            if eff is None and resolve_root_parent_depth > 0:
-                eff = path.parents[resolve_root_parent_depth - 1].resolve()
             if allow_binary:
-                raw, is_bin = read_companion_preview(path, eff)
+                raw, is_bin = read_companion_preview(path, root)
                 if is_bin:
                     return (
                         "loaded",
@@ -1198,7 +1218,7 @@ class ProgressDetails(Vertical):
                         None,
                     )
             else:
-                raw = read_document(path, eff)
+                raw = read_document(path, root)
             stripped = raw.strip()
             if not stripped:
                 return ("loaded", sig, raw, None, None)
@@ -1238,12 +1258,13 @@ class ProgressDetails(Vertical):
 
         try:
             outcome, sig, txt, doc, pre = await asyncio.to_thread(_work)
+            had_err = bool(self.file_errors.pop(path, ""))
             if outcome == "missing" or sig is None:
-                return (self.file_cache.pop(path, None) is not None, "")
+                return (self.file_cache.pop(path, None) is not None or had_err, "")
             if outcome == "unchanged":
                 if path in self.file_cache:
                     self.file_cache.move_to_end(path)
-                return (False, "")
+                return (had_err, "")
             if pre is not None:
                 self.markdown_cache[pre[0]] = pre[1]
                 self.markdown_cache.move_to_end(pre[0])
@@ -1255,8 +1276,11 @@ class ProgressDetails(Vertical):
                 self.file_cache.popitem(last=False)
             return (True, "")
         except (OSError, UnicodeError) as exc:
-            self.file_cache.pop(path, None)
-            return (True, str(exc))
+            err = str(exc)
+            prev_err = self.file_errors.get(path, "")
+            self.file_errors[path] = err
+            popped = self.file_cache.pop(path, None) is not None
+            return (popped or err != prev_err, err)
 
     async def refresh_file(self) -> None:
         if self.tab == "shared-tab":
@@ -1271,9 +1295,7 @@ class ProgressDetails(Vertical):
             for e in self.app.knowledge_entries:
                 if (ek := e.unique_key) not in self.expanded_knowledge_keys:
                     continue
-                updated = (
-                    await self.cache_markdown_file(e.path, None, resolve_root_parent_depth=2)
-                )[0] or updated
+                updated = (await self.cache_markdown_file(e.path, None))[0] or updated
                 for a in e.companion_assets:
                     if _asset_key(ek, a.relative_path) in self.expanded_knowledge_asset_keys:
                         updated = (

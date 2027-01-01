@@ -76,22 +76,12 @@ _PASSIVE_STEPS = frozenset(
         "await_instruction",
     }
 )
-_POST_NODE_STEPS = _PASSIVE_STEPS | frozenset(
-    {
-        "work",
-        "settle_turn",
-        "conclude_exploration",
-        "implement_and_probe",
-        "exploration",
-        "run_experiment",
-        "check_experiments",
-        "check_publication",
-        "check_workflow",
-        "rsi_checker_pass1",
-        "rsi_checker_pass2",
-        "pass1_blind_technical_review",
-        "pass2_craft_and_verdict",
-    }
+_POST_NODE_STEPS = (
+    _PASSIVE_STEPS
+    | _i18n.WORK_STEPS
+    | _i18n.SETTLE_STEPS
+    | _i18n.EXPERIMENT_STEPS
+    | _i18n.CHECKER_REVIEW_STEPS
 )
 _SUBPHASE_KEYS: dict[_i18n.LiveItemSubphase, str] = {
     "reviewing": "Reviewing",
@@ -266,7 +256,6 @@ def build_agent_team_snapshot(
     raw_checkpoint: Mapping[str, Any] | None,
     *,
     items: Sequence[ExplorationItem] = (),
-    explorer_slots: tuple[int, int | str] | None = None,
     watchdog_review_count: int = 0,
     report_names: Sequence[str] = (),
     phase_timing_context: _nt.SessionPhaseTimingContext | None = None,
@@ -305,7 +294,8 @@ def build_agent_team_snapshot(
     p_queues: dict[str, list[str]] = {}
     links: list[tuple[str, str]] = []
     ctrl_pools, auth_wgs, raw_qids = [], [], []
-    resolved_slots, select_anchors = explorer_slots, {}
+    resolved_slots: tuple[int, int | str] | None = None
+    select_anchors: dict[str, str] = {}
 
     if isinstance(raw_states, Mapping):
         if isinstance(raw_anchors := raw_states.get("select_direction_anchors"), Mapping):
@@ -314,7 +304,7 @@ def build_agent_team_snapshot(
                 for k, v in raw_anchors.items()
                 if str(k or "").strip() and (parent_id := _clean_id(v))
             }
-        if resolved_slots is None and len(raw_slots := _as_list(raw_states, "explorer_slots")) == 2:
+        if len(raw_slots := _as_list(raw_states, "explorer_slots")) == 2:
             active_slots, quota_slots = (
                 _strict_int(raw_slots[0]),
                 ("unlimited" if raw_slots[1] == "unlimited" else _strict_int(raw_slots[1])),

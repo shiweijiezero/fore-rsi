@@ -542,7 +542,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             }
             return self.tr(fam_map[self.sidecar_projection.family])
         if self.show_live_progress and not self.items:
-            if (slots := self.session_progress.explorer_slots) is not None:
+            if (slots := self.team_snapshot.explorer_slots) is not None:
                 if slots[1] == 0:
                     return self.tr(
                         "New explorations are paused." if slots[0] else "Exploration is paused."
@@ -1076,9 +1076,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                             (
                                 n
                                 for n in reversed(snodes)
-                                if isinstance(n, CheckerVerdictNode)
-                                and n.verdict != "knowledge_verified"
-                                and n.exploration_id != "0"
+                                if isinstance(n, CheckerVerdictNode) and n.exploration_id != "0"
                             ),
                             snodes[-1],
                         ),
@@ -1411,18 +1409,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.details.reset_node_state()
         self.selected = selection
         self.graph.update_selection(selection)
-        kb = (
-            selection.entry
-            if isinstance(selection, KnowledgeCardNode)
-            else (
-                selection.knowledge_entry
-                if (
-                    isinstance(selection, CheckerVerdictNode)
-                    and selection.verdict == "knowledge_verified"
-                )
-                else None
-            )
-        )
+        kb = selection.entry if isinstance(selection, KnowledgeCardNode) else None
         if kb is not None:
             self.details.expanded_knowledge_keys.add(kb.unique_key)
             cat = localize_knowledge_category(kb.category_title, self.language)

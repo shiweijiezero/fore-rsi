@@ -1164,7 +1164,6 @@ class SessionReadModel:
             rsigs,
             rnames,
             isig,
-            self.session_progress.explorer_slots,
             tuple(sorted(tctx.active_leases_by_node.items())),
             lang,
             sp.team_context_cards if sp else _sg.companion_sidecar_stat_signature(sdir),
@@ -1183,7 +1182,6 @@ class SessionReadModel:
             est,
             ckpt,
             items=self.items,
-            explorer_slots=self.session_progress.explorer_slots,
             watchdog_review_count=len(rpaths),
             report_names=rnames,
             phase_timing_context=tctx,
@@ -1338,11 +1336,7 @@ def _parse_wf(
         wf.get("supports_progress_charts"),
         str(wf.get("state", WorkflowState.UNKNOWN)),
     )
-    sup = (
-        rch
-        if isinstance(rch, bool)
-        else bool(wfn and not wfn.startswith("sidecar-") and wfn != "forersi-maintain")
-    )
+    sup = rch if isinstance(rch, bool) else bool(wfn and not wfn.startswith("sidecar-"))
     st = WorkflowState(rst) if rst in _VALID_STATES else WorkflowState.UNKNOWN
     return (
         wfn,

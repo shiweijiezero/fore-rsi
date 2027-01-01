@@ -23,7 +23,6 @@ from forersi.agent_runtimes.base_runtime import (
 from forersi.agent_runtimes.usage.saved_transcript import discover_saved_members
 from forersi.agent_runtimes.usage.store import (
     infer_role_name,
-    parse_member_seat_and_generation,
     split_member_reference,
 )
 from forersi.config import UiLanguage, WorkflowConfig
@@ -52,7 +51,11 @@ from forersi.ui.tui.work_progress.session.subworkflows import (
     resolve_session_ref_dir,
 )
 from forersi.ui.tui.work_progress.session.subworkflows import parse_strict_int as _strict_int
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+from forersi.workflow_runtimes.exploration_pool import (
+    ExplorationItem,
+    ExplorationPool,
+    format_seconds,
+)
 from forersi.workflow_runtimes.exploration_pool.task_state import TASK_DIR_NAME, read_task_stop
 from forersi.workflow_runtimes.handoffs.roster import (
     read_saved_role_quota_caps,
@@ -86,7 +89,7 @@ __all__ = [
 ]
 
 type _Fam = Literal["knowledge", "checker", "watchdog"]
-type _Verdict = Literal["mature", "reference", "rejected", "reviewing", "knowledge_verified"]
+type _Verdict = Literal["mature", "reference", "rejected", "reviewing"]
 type _Pool = tuple[
     tuple[ExplorationItem, ...],
     dict[str, ExplorationItem],
@@ -95,7 +98,6 @@ type _Pool = tuple[
 ]
 
 _REP_RE = re.compile(r"^(?:(.+)-)?review-(\d+)\.md$")
-_WD_H1 = re.compile(r"^#\s+Watchdog\s+Review\s+#(\d+)(?:\s*\(`?([A-Za-z0-9_/-]+)`?\))?", re.I)
 _WD_REFL = re.compile(
     r"strategic\s+reflection|wave-over-wave|supervision\s+spend\s+share|战略反思|全局战略反思|波次迭代|监督花费占比|单节点净突破",
     re.I,
@@ -213,7 +215,6 @@ class KnowledgeCardNode:
     empirical_node_ids: tuple[str, ...] = ()
     origin_kind: Literal["live", "distill", "survey"] = "live"
     curation_turn: int = 0
-    verified_by_checker: bool = True
 
     @property
     def node_key(self) -> str:
@@ -231,7 +232,6 @@ class CheckerVerdictNode:
     parent_keys: tuple[str, ...]
     title: str
     item: ExplorationItem | None = None
-    knowledge_entry: KnowledgeEntry | None = None
     report_path: Path | None = None
     review_number: int | None = None
     verdict_reason: str = ""
@@ -240,8 +240,6 @@ class CheckerVerdictNode:
     checker_agent: str = ""
     checker_model: str = ""
     review_seconds: float | None = None
-    knowledge_card_count: int = 0
-    knowledge_script_count: int = 0
 
     @property
     def exploration_id(self) -> str | None:
@@ -287,6 +285,15 @@ class _VerdictRow:
 
 
 @dataclass(frozen=True, slots=True)
+class _CheckinMeta:
+    is_reflection: bool
+    action_kind: str
+    had_intervention: bool
+    target_nodes: tuple[str, ...]
+    target_seats: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class SidecarViewProjection:
     family: _Fam
     mode: str
@@ -315,8 +322,6 @@ class SidecarViewProjection:
                 n.checker_agent,
                 n.checker_model,
                 None if n.review_seconds is None else round(n.review_seconds),
-                n.knowledge_card_count,
-                n.knowledge_script_count,
             )
             for n in self.checker_nodes
         )
@@ -541,7 +546,7 @@ class SidecarGraphPollCache:
     def __init__(self) -> None:
         self._kb_c: dict[Path, tuple[tuple[int, int], tuple[tuple[str, ...], tuple[str, ...]]]] = {}
         self._wd_c: dict[
-            tuple[Path, bool, bool | None, int, UiLanguage],
+            tuple[Path, bool, _CheckinMeta | None, int, UiLanguage],
             tuple[tuple[int, int], WatchdogAuditNode],
         ] = {}
         self._chk_c: dict[
@@ -579,9 +584,7 @@ class SidecarGraphPollCache:
                 mode, session_directory, tdir, pool[0], act, ckpt, knowledge_entries, language
             )
         if fam == "checker":
-            return self._chk_proj(
-                session_directory, tdir, pool, act, ckpt, knowledge_entries, report_paths, language
-            )
+            return self._chk_proj(session_directory, tdir, pool, act, ckpt, report_paths, language)
         return self._wd_proj(session_directory, tdir, pool[0], act, ckpt, report_paths, language)
 
     def _read_pool(self, tdir: Path | None) -> _Pool:
@@ -642,7 +645,6 @@ class SidecarGraphPollCache:
                 *self._kb_links(e, known),
                 orig,
                 turn,
-                True,
             )
             for e in active
         )
@@ -725,6 +727,9 @@ class SidecarGraphPollCache:
             f"{len(nodes)} 篇九小节卡  {cn} 分类  +{sn} 脚本",
             f"{len(nodes)} cards  {cn} topics  +{sn} scripts",
         )
+        orig_label = translate(
+            {"live": "Empirical", "distill": "Distilled", "survey": "Survey prior"}[orig], lang
+        )
         ctx = (
             TeamContextCard(
                 "upstream",
@@ -739,11 +744,11 @@ class SidecarGraphPollCache:
             ),
             TeamContextCard(
                 "downstream",
-                "Verification & cards",
+                "Knowledge",
                 kt,
-                "✓ Checker" if nodes else translate("Knowledge", lang),
+                orig_label if nodes else translate("Knowledge", lang),
                 k_hr,
-                "✓" if nodes else "◌",
+                "◆" if nodes else "◌",
                 k_st,
                 COLOR_GREEN if nodes else COLOR_SLATE,
                 muted=not nodes,
@@ -761,7 +766,6 @@ class SidecarGraphPollCache:
         pool: _Pool,
         act: str,
         ckpt: Mapping[str, Any],
-        entries: Sequence[KnowledgeEntry],
         rpaths: Sequence[Path],
         lang: UiLanguage,
     ) -> SidecarViewProjection:
@@ -771,24 +775,17 @@ class SidecarGraphPollCache:
             resolve_enclosing_parent_session_dir(sdir.resolve()) is not None,
             _checker_durs(sdir)[0],
         )
-        live_r, chk_m, latest_c, best_rk = {}, {}, "", (-1, -1, 0)
+        live_r, chk_m = {}, {}
         for rm in _members(sdir):
-            ag, wg, mdl = (
+            ag, mdl = (
                 str(rm.get("agent") or "").strip(),
-                str(rm.get("workgroup") or "").strip(),
                 clean_model_label(str(rm.get("model") or "")),
             )
             if ag and mdl:
                 chk_m[ag] = mdl
-            if wg == "checkers" and ag:
-                _, sn, gn = parse_member_seat_and_generation(ag)
-                if (rk := (int(rm.get("state") != "retired"), gn, -sn)) > best_rk:
-                    best_rk, latest_c = rk, ag
             if str(rm.get("state") or "") in ("running", "queued"):
                 for rid in _strs(_list(rm, "item_ids")):
                     live_r[rid] = (ag, mdl)
-        if not latest_c and (rck := str(ckpt.get("checker_name") or "").strip()):
-            latest_c = split_member_reference(rck)[1] or rck
 
         sa, unm = {}, []
         if not att:
@@ -899,28 +896,6 @@ class SidecarGraphPollCache:
                 )
             )
 
-        skb = [e for e in entries if e.source == "session"] or (
-            KnowledgeStore(tdir).list_session() if (att and tdir) else []
-        )
-        if skb and att:
-            vnodes.append(
-                CheckerVerdictNode(
-                    "chk-kb:session",
-                    "knowledge_verified",
-                    ("chk:0",) if "0" in inc else (),
-                    _bi(
-                        zh,
-                        f"九小节本场知识库审查通过（{len(skb)} 篇卡片）",
-                        f"Verified 9-section session knowledge ({len(skb)} cards)",
-                    ),
-                    knowledge_entry=skb[0],
-                    author_agent=_companion_kb_agent(tdir),
-                    checker_agent=latest_c or "checker-1",
-                    knowledge_card_count=len(skb),
-                    knowledge_script_count=sum(len(e.companion_assets) for e in skb),
-                )
-            )
-
         mat_n, ref_n, rj = cnt["mature"], cnt["reference"], cnt["rejected"]
         settled = mat_n + ref_n + rj
         if pend:
@@ -951,32 +926,13 @@ class SidecarGraphPollCache:
                 click_action=act,
             )
         ]
-        if skb and att:
-            ks = sum(len(e.companion_assets) for e in skb)
-            cards.append(
-                TeamContextCard(
-                    "upstream",
-                    "Pending review queue",
-                    _bi(zh, "本场九小节知识校验", "9-section knowledge review"),
-                    translate("Knowledge", lang),
-                    f"{len(skb)} {_bi(zh, '篇', 'cards')}",
-                    "✓",
-                    _bi(
-                        zh,
-                        f"{len(skb)} 篇结构与链接全绿  +{ks} 脚本",
-                        f"{len(skb)} verified cards  +{ks} scripts",
-                    ),
-                    COLOR_BLUE,
-                    click_action="detail_tab:knowledge-tab",
-                )
-            )
         if not att and rpaths:
             rv = _strict_int(ckpt.get("verification_number"))
             lv = rv if rv is not None else len(rpaths)
             cards.append(
                 TeamContextCard(
                     "downstream",
-                    "Verification & cards",
+                    "Review report",
                     _bi(zh, "独立审查裁决报告", "Blind verification reports"),
                     translate("Review report", lang),
                     f"#{lv}",
@@ -1026,15 +982,28 @@ class SidecarGraphPollCache:
             set(_md_list(owner / "watchdog" / "interventions.json")),
             _wd_interval(tdir or sdir, sdir, ckpt),
         )
-        hist = {
-            rn: bool(e.get("is_reflection"))
-            for e in _list(ckpt, "checkin_history")
-            if isinstance(e, Mapping) and (rn := _strict_int(e.get("review_number"))) is not None
-        }
+        by_report: dict[str, _CheckinMeta] = {}
+        by_rev: dict[int, _CheckinMeta] = {}
+        for e in _list(ckpt, "checkin_history"):
+            if not isinstance(e, Mapping):
+                continue
+            meta = _CheckinMeta(
+                is_reflection=bool(e.get("is_reflection")),
+                action_kind=str(e.get("action_kind") or "").strip(),
+                had_intervention=bool(e.get("had_intervention")),
+                target_nodes=_strs(_list(e, "target_nodes"))[:3],
+                target_seats=_strs(_list(e, "target_seats"))[:2],
+            )
+            if rname := str(e.get("report_name") or "").strip():
+                by_report[rname] = meta
+            if (rn := _strict_int(e.get("review_number"))) is not None:
+                by_rev[rn] = meta
         nodes, rc = [], 0
         for i, p in enumerate(rpaths):
             en = extract_watchdog_review_number(p, fallback=i + 1)
-            nd = self._wd_node(p, en, p.name in intervs, iv, hist.get(en), lang)
+            nd = self._wd_node(
+                p, en, p.name in intervs, iv, by_report.get(p.name) or by_rev.get(en), lang
+            )
             if nd.is_reflection:
                 rc += 1
                 if nd.reflection_cycle != rc:
@@ -1068,9 +1037,12 @@ class SidecarGraphPollCache:
         ]
 
         latest = nodes[-1].review_number if nodes else (_strict_int(ckpt.get("review_number")) or 0)
-        pos, snz = (
-            str(ckpt.get("horizon_mode") or "normal"),
-            len(_as_map(ckpt.get("snoozed_member_steps"))),
+        clean_streak = max(0, _strict_int(ckpt.get("consecutive_clean_patrols")) or 0)
+        next_check_s = _strict_int(ckpt.get("next_check_after_seconds"))
+        pending_ivs = [x for x in _list(ckpt, "pending_interventions") if isinstance(x, Mapping)]
+        last_action = (
+            str(ckpt.get("last_action_kind") or (nodes[-1].action if nodes else "observe")).strip()
+            or "observe"
         )
         iv_n, nxt_r = (
             sum(1 for n in nodes if n.is_intervention),
@@ -1098,20 +1070,46 @@ class SidecarGraphPollCache:
         else:
             q_st, q_col = _bi(zh, "评测队列空闲", "Evaluation queue idle"), COLOR_GREEN
 
-        pl = (
-            {"tight": "紧盯", "normal": "常规脉冲", "relaxed": "宽距静默"}.get(pos, pos)
-            if zh
-            else pos
+        cad_bits: list[str] = []
+        if next_check_s is not None and next_check_s > 0:
+            cad_bits.append(
+                _bi(
+                    zh,
+                    f"间隔 {format_seconds(next_check_s)}",
+                    f"every {format_seconds(next_check_s)}",
+                )
+            )
+        if iv > 0:
+            cad_bits.append(_bi(zh, f"每{iv}轮反思  下次 #{nxt_r}", f"reflect/{iv}  next #{nxt_r}"))
+        else:
+            cad_bits.append(_bi(zh, f"已干预 {iv_n} 次", f"{iv_n} interventions"))
+        cad_st = "  ".join(cad_bits)
+        if pending_ivs:
+            cad_r = _bi(zh, f"待跟进 {len(pending_ivs)} 项", f"{len(pending_ivs)} pending")
+        elif clean_streak > 0:
+            cad_r = _bi(zh, f"连续正常 {clean_streak} 轮", f"{clean_streak} clean")
+        else:
+            cad_r = _bi(zh, f"干预 {iv_n}/{len(nodes)}", f"act {iv_n}/{len(nodes)}")
+        action_label = translate(
+            {
+                "pause_session": "Session paused",
+                "repair_pool": "Pool repair",
+                "restart_seat": "Seat restart",
+                "urgent_message": "Urgent steer",
+                "message": "Step steer",
+                "policy_update": "Policy update",
+                "observe": "Healthy pulse",
+            }.get(last_action, "Oversight pulse"),
+            lang,
         )
-        cad_st = (
-            _bi(zh, f"{pl}  每{iv}轮反思  下次 #{nxt_r}", f"{pl}  reflect/{iv}  next #{nxt_r}")
-            if iv > 0
-            else _bi(zh, f"{pl}  已干预 {iv_n} 次", f"{pl}  {iv_n} interventions")
-        )
-        cad_r = (
-            _bi(zh, f"免打扰 {snz} 席", f"{snz} snoozed")
-            if snz
-            else _bi(zh, f"干预 {iv_n}/{len(nodes)}", f"act {iv_n}/{len(nodes)}")
+        cad_title = (
+            nodes[-1].headline
+            if nodes
+            else (
+                action_label
+                if latest > 0
+                else _bi(zh, "战略反思与熔断节律", "Reflection & circuit-breaker cadence")
+            )
         )
         cards = (
             TeamContextCard(
@@ -1144,9 +1142,7 @@ class SidecarGraphPollCache:
             TeamContextCard(
                 "downstream",
                 "Monitored target session",
-                nodes[-1].headline
-                if nodes
-                else _bi(zh, "战略反思与熔断节律", "Reflection & circuit-breaker cadence"),
+                cad_title,
                 translate("Reflection cadence", lang),
                 cad_r,
                 "★" if (nodes and nodes[-1].is_reflection) else "●",
@@ -1230,9 +1226,15 @@ class SidecarGraphPollCache:
         return tuple(r for r in raw_r if r in known and r != entry.relative_path), eids
 
     def _wd_node(
-        self, path: Path, fb: int, interv: bool, iv: int, hist: bool | None, lang: UiLanguage
+        self,
+        path: Path,
+        fb: int,
+        interv: bool,
+        iv: int,
+        meta: _CheckinMeta | None,
+        lang: UiLanguage,
     ) -> WatchdogAuditNode:
-        ck = (path, interv, hist, -1 if hist is not None else iv, lang)
+        ck = (path, interv, meta, -1 if meta is not None else iv, lang)
 
         def _load() -> WatchdogAuditNode:
             m = _REP_RE.match(path.name)
@@ -1240,18 +1242,13 @@ class SidecarGraphPollCache:
                 ((m.group(1) or "watchdog-1") if m else "watchdog-1"),
                 (int(m.group(2)) if m else fb),
             )
-            act, head, acts, prins, sample = (
-                ("queue_steer" if interv else "observe"),
-                "",
-                [],
-                [],
-                "",
+            act = (meta.action_kind if (meta and meta.action_kind) else "") or (
+                "message" if (interv or (meta and meta.had_intervention)) else "observe"
             )
+            head, acts, prins, sample = "", [], [], ""
             with suppress(OSError, UnicodeError):
                 full = path.read_text(encoding="utf-8", errors="replace")
                 sample, lines = full[:4096], full.splitlines()
-                if lines and (hm := _WD_H1.match(lines[0].strip())):
-                    rn, act = int(hm.group(1)), hm.group(2).strip().lower() if hm.group(2) else act
                 in_p = False
                 for raw in lines[1:36]:
                     s = raw.strip()
@@ -1267,31 +1264,46 @@ class SidecarGraphPollCache:
                             acts.append(s[2:].strip())
                     elif in_p and raw.startswith(("  -", "  *")):
                         prins.append(s.lstrip("-* ").strip())
-                    elif s and not head and not s.startswith(("#", "```", "|", "<!--")):
+                    elif (
+                        s
+                        and not head
+                        and not s.startswith(("#", "```", "|", "<!--", "Inspected primary files:"))
+                    ):
                         acts.append(s)
             head = head or next(
                 (c for x in (*acts, *prins) if (c := _clean_wd(x, lang))), f"Watchdog #{rn}"
             )
             corp = "\n".join((*acts[:4], head))
-            tn = tuple(dict.fromkeys(m.group(1) for m in _NID_RE.finditer(corp)))[:3]
-            ts = tuple(
-                dict.fromkeys(m.group(1) for m in _SEAT_RE.finditer(corp) if m.group(1) != aud)
-            )[:2]
+            tn = (
+                meta.target_nodes
+                if (meta and meta.target_nodes)
+                else tuple(dict.fromkeys(m.group(1) for m in _NID_RE.finditer(corp)))[:3]
+            )
+            ts = (
+                meta.target_seats
+                if (meta and meta.target_seats)
+                else tuple(
+                    dict.fromkeys(m.group(1) for m in _SEAT_RE.finditer(corp) if m.group(1) != aud)
+                )[:2]
+            )
             refl = (
-                hist
-                if hist is not None
+                meta.is_reflection
+                if meta is not None
                 else (
                     True
                     if _WD_REFL.search(sample)
                     else (False if _WD_ROUT.search(sample) else (iv > 0 and rn % iv == 0))
                 )
             )
+            is_interv = (
+                interv or (meta.had_intervention if meta is not None else False) or act != "observe"
+            )
             return WatchdogAuditNode(
                 path,
                 rn,
                 aud,
                 act,
-                interv or act != "observe",
+                is_interv,
                 refl,
                 max(1, rn // iv) if (refl and iv > 0) else (1 if refl else None),
                 head,
@@ -1300,21 +1312,6 @@ class SidecarGraphPollCache:
             )
 
         return _cached(self._wd_c, ck, path, _load)
-
-
-def _companion_kb_agent(tdir: Path | None) -> str:
-    if tdir is None:
-        return "knowledge-1"
-    sub = tdir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / "sidecar-knowledge-live"
-    if rkn := str(_ckpt(sub).get("knowledge_name") or "").strip():
-        return split_member_reference(rkn)[1] or rkn
-    cands = [
-        ((int(rm.get("state") != "retired"), parse_member_seat_and_generation(ag)[2]), ag)
-        for rm in _members(sub)
-        if str(rm.get("workgroup") or "") == "knowledge"
-        and (ag := str(rm.get("agent") or "").strip())
-    ]
-    return max(cands)[1] if cands else "knowledge-1"
 
 
 def _resolve_refs(sdir: Path, ckpt: Mapping[str, Any]) -> tuple[tuple[Path, ...], tuple[str, ...]]:

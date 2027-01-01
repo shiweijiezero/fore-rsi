@@ -776,10 +776,7 @@ def format_overview_number(value: float) -> str:
 
 
 def _check_contained(path: Path, root: Path | None, msg: str) -> None:
-    resolved = root.resolve() if root is not None else None
-    if resolved is not None and (
-        path.resolve(strict=True) != path or not path.is_relative_to(resolved)
-    ):
+    if root is not None and not path.resolve(strict=True).is_relative_to(root.resolve()):
         raise PermissionError(msg)
 
 
