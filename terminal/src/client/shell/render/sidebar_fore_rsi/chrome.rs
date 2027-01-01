@@ -1,68 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the Herdr and ForeRSI projects
 
-//! ForeRSI sidebar bottom chrome, status/budget/control bars, and cross-page global alert pill.
+//! Dumb renderer for ForeRSI bottom dock chrome (status, budget, controls, footer) and global alert pill.
 
 use std::borrow::Cow;
 
 use super::super::*;
 use super::controls::{
-    budget_button_target, is_confirming_finish, is_session_resuming, progress_pane,
-    resumable_session_dir, root_session_dir_for, session_controls, session_stopping_mode, token,
-    ui_language_is_chinese, workflow_status_token, ForeRsiControlBar, AGENT_STATE_METADATA_KEY,
-    ALERT_KIND_TOKEN, ALERT_TEXT_TOKEN, BUDGET_ATTENTION_TOKEN,
+    active_alert_kind_token, budget_button_target, clear_resuming_alert, is_alert_resuming,
+    is_confirming_finish, is_session_resuming, progress_pane, resumable_session_dir,
+    root_session_dir_for, session_controls, session_stopping_mode, sidebar_model,
+    ui_language_is_chinese, ForeRsiControlBar,
+};
+use crate::protocol::{
+    ForeRsiSidebarBudget, ForeRsiSidebarGlobalAlert, ForeRsiSidebarStatus, ForeRsiTone,
 };
 
-const NEW_WORKSPACE_LABEL: &str = "new";
-const RESUME_LABEL: &str = "▶ Resume";
-const RESUME_COMPACT_LABEL: &str = "▶ Run";
-const RESUME_LABEL_ZH: &str = "▶ 恢复运行";
-const RESUME_COMPACT_LABEL_ZH: &str = "▶ 恢复";
-const RESUMING_LABEL: &str = "↻ Resuming…";
-const RESUMING_LABEL_ZH: &str = "↻ 恢复中…";
-const PAUSE_LABEL: &str = "‖ Pause";
-const PAUSE_COMPACT_LABEL: &str = "‖Pause";
-const PAUSE_LABEL_ZH: &str = "‖ 暂停";
-const PAUSE_COMPACT_LABEL_ZH: &str = "‖暂停";
-const PAUSING_LABEL: &str = "↻ Pausing…";
-const PAUSING_LABEL_ZH: &str = "↻ 暂停中…";
-const FINISH_LABEL: &str = "■ Terminate";
-const FINISH_COMPACT_LABEL: &str = "■ Stop";
-const FINISH_LABEL_ZH: &str = "■ 终止";
-const CONFIRM_FINISH_LABEL: &str = "■ Confirm";
-const CONFIRM_FINISH_COMPACT_LABEL: &str = "■ Sure?";
-const CONFIRM_FINISH_LABEL_ZH: &str = "■ 确认终止";
-const CONFIRM_FINISH_COMPACT_LABEL_ZH: &str = "■ 确认";
-const FINISHING_LABEL: &str = "↻ Terminating…";
-const FINISHING_LABEL_ZH: &str = "↻ 终止中…";
-const DETACH_LABEL: &str = "detach";
-const DETACH_LABEL_ZH: &str = "后台运行";
-const DETACH_COMPACT_LABEL_ZH: &str = "后台";
-const BUDGET_LABEL: &str = "⚙ Accounts & Budgets";
-const BUDGET_COMPACT_LABEL: &str = "⚙ Quota & Auth";
-const BUDGET_AUTH_LABEL: &str = "! Accounts & Budgets (sign in)";
-const BUDGET_AUTH_COMPACT_LABEL: &str = "! Accounts (sign in)";
-const BUDGET_AUTH_MINI_LABEL: &str = "! Sign in";
-const BUDGET_ACTION_LABEL: &str = "! Accounts & Budgets (action)";
-const BUDGET_ACTION_COMPACT_LABEL: &str = "! Accounts (action)";
-const BUDGET_ACTION_MINI_LABEL: &str = "! Budgets";
-const BUDGET_READY_LABEL: &str = "! Accounts & Budgets (ready)";
-const BUDGET_READY_COMPACT_LABEL: &str = "! Accounts (ready)";
-const BUDGET_READY_MINI_LABEL: &str = "! Quota ready";
-const BUDGET_LABEL_ZH: &str = "⚙ 账号与预算";
-const BUDGET_COMPACT_LABEL_ZH: &str = "⚙ 账号与预算";
-const BUDGET_AUTH_LABEL_ZH: &str = "! 账号与预算 (需登录)";
-const BUDGET_AUTH_COMPACT_LABEL_ZH: &str = "! 账号 (需登录)";
-const BUDGET_ACTION_LABEL_ZH: &str = "! 账号与预算 (需处理)";
-const BUDGET_ACTION_COMPACT_LABEL_ZH: &str = "! 账号 (需处理)";
-const BUDGET_READY_LABEL_ZH: &str = "! 账号与预算 (可恢复)";
-const BUDGET_READY_COMPACT_LABEL_ZH: &str = "! 账号 (可恢复)";
-const MENU_LABEL: &str = "menu";
-const MENU_LABEL_ZH: &str = "菜单";
 pub(super) struct SidebarBottomChrome<'a> {
     pub(super) controls: Option<ForeRsiControlBar<'a>>,
-    pub(super) has_budget_target: bool,
-    pub(super) workflow_status: Option<&'a str>,
+    pub(super) budget: Option<&'a ForeRsiSidebarBudget>,
+    pub(super) status: Option<&'a ForeRsiSidebarStatus>,
     pub(super) has_divider: bool,
     pub(super) has_controls_gap: bool,
     pub(super) has_footer_divider: bool,
@@ -76,36 +33,32 @@ pub(super) fn prepare_sidebar_bottom_chrome<'a>(
     fore_rsi_sidebar: &mut super::ForeRsiSidebarState,
 ) -> SidebarBottomChrome<'a> {
     let controls = if config.fore_rsi && config.mouse_capture && area.height >= 3 {
-        active_snapshot.and_then(|snapshot| session_controls(fore_rsi_sidebar, snapshot))
+        active_snapshot.and_then(|s| session_controls(fore_rsi_sidebar, s))
     } else {
         None
     };
-    let has_budget_target = if config.fore_rsi && config.mouse_capture && area.height >= 5 {
-        active_snapshot
-            .and_then(|snapshot| budget_button_target(fore_rsi_sidebar, snapshot))
-            .is_some()
-    } else {
-        false
-    };
-    let workflow_status = if config.fore_rsi && area.height >= 4 {
-        active_snapshot.and_then(workflow_status_token)
-    } else {
-        None
-    };
-    let base_rows = 1 + u16::from(has_budget_target) + u16::from(workflow_status.is_some());
+    let model = active_snapshot.and_then(sidebar_model);
+    let has_budget_target = config.fore_rsi
+        && config.mouse_capture
+        && area.height >= 5
+        && active_snapshot
+            .and_then(|s| budget_button_target(fore_rsi_sidebar, s))
+            .is_some();
+    let budget = has_budget_target
+        .then(|| model.and_then(|m| m.budget.as_ref()))
+        .flatten();
+    let status = (config.fore_rsi && area.height >= 4)
+        .then(|| model.and_then(|m| m.status.as_ref()))
+        .flatten();
+    let base_rows = 1 + u16::from(budget.is_some()) + u16::from(status.is_some());
     let content_rows = base_rows.saturating_add(u16::from(controls.is_some()));
-    // Reserve a subtle 1-row hairline separator above the pinned dock whenever control/status
-    // rows are present and enough vertical room remains for the scrollable member list.
     let has_divider =
         config.fore_rsi && content_rows > 1 && area.height >= content_rows.saturating_add(4);
-    // Reserve 1 subtle hairline divider separating primary session controls from the utility footer.
     let has_footer_divider =
         config.fore_rsi && controls.is_some() && area.height >= content_rows.saturating_add(5);
-    // Reserve 1 clean breathing row between status/settings rows and the primary action pills
-    // when vertical room permits so filled pills sit comfortably separated from `⚙ 账号与预算 ›`.
     let has_controls_gap = config.fore_rsi
         && controls.is_some()
-        && (has_budget_target || workflow_status.is_some())
+        && (budget.is_some() || status.is_some())
         && area.height >= content_rows.saturating_add(7);
     let rows = content_rows
         .saturating_add(u16::from(has_divider))
@@ -113,8 +66,8 @@ pub(super) fn prepare_sidebar_bottom_chrome<'a>(
         .saturating_add(u16::from(has_footer_divider));
     SidebarBottomChrome {
         controls,
-        has_budget_target,
-        workflow_status,
+        budget,
+        status,
         has_divider,
         has_controls_gap,
         has_footer_divider,
@@ -135,89 +88,75 @@ pub(super) fn render_sidebar_bottom_chrome(
     hits: &mut ShellHitMap,
 ) {
     let footer_y = area.bottom() - 1;
-    let mut next_chrome_y = footer_y;
-    if chrome.has_footer_divider && next_chrome_y > area.y {
-        next_chrome_y = next_chrome_y.saturating_sub(1);
+    let mut y = footer_y;
+    if chrome.has_footer_divider && y > area.y {
+        y = y.saturating_sub(1);
         render_sidebar_dock_divider(
             buffer,
-            Rect::new(area.x, next_chrome_y, body_width, 1),
+            Rect::new(area.x, y, body_width, 1),
             sidebar_is_light,
             config,
         );
     }
     if let Some(ctrl) = chrome.controls {
-        next_chrome_y = next_chrome_y.saturating_sub(1);
+        y = y.saturating_sub(1);
         render_fore_rsi_control_bar(
             buffer,
-            Rect::new(area.x, next_chrome_y, body_width, 1),
+            Rect::new(area.x, y, body_width, 1),
             ctrl,
             sidebar_is_light,
-            config,
             fore_rsi_sidebar,
             hits,
         );
     }
-    if chrome.has_controls_gap && next_chrome_y > area.y {
-        next_chrome_y = next_chrome_y.saturating_sub(1);
+    if chrome.has_controls_gap && y > area.y {
+        y = y.saturating_sub(1);
     }
-    let budget_attention = active_snapshot
-        .and_then(progress_pane)
-        .and_then(|p| token(&p.tokens, BUDGET_ATTENTION_TOKEN));
-    let auth_needed = matches!(chrome.workflow_status, Some("paused_auth"))
-        || budget_attention == Some("auth")
-        || active_snapshot.is_some_and(|snap| {
-            snap.panes
-                .iter()
-                .any(|p| token(&p.tokens, AGENT_STATE_METADATA_KEY) == Some("auth_required"))
-        });
-    if chrome.has_budget_target {
-        next_chrome_y = next_chrome_y.saturating_sub(1);
+    if let Some(budget) = chrome.budget {
+        y = y.saturating_sub(1);
         render_fore_rsi_budget_bar(
             buffer,
-            Rect::new(area.x, next_chrome_y, body_width, 1),
-            chrome.workflow_status,
-            budget_attention,
-            auth_needed,
+            Rect::new(area.x, y, body_width, 1),
+            budget,
             sidebar_is_light,
             config,
             hits,
         );
     }
-    if let Some(status) = chrome.workflow_status {
-        next_chrome_y = next_chrome_y.saturating_sub(1);
+    if let Some(status) = chrome.status {
+        y = y.saturating_sub(1);
         render_fore_rsi_workflow_status(
             buffer,
-            Rect::new(area.x, next_chrome_y, body_width, 1),
+            Rect::new(area.x, y, body_width, 1),
             status,
             sidebar_is_light,
             config,
         );
     }
-    if chrome.has_divider && next_chrome_y > area.y {
-        next_chrome_y = next_chrome_y.saturating_sub(1);
+    if chrome.has_divider && y > area.y {
+        y = y.saturating_sub(1);
         render_sidebar_dock_divider(
             buffer,
-            Rect::new(area.x, next_chrome_y, body_width, 1),
+            Rect::new(area.x, y, body_width, 1),
             sidebar_is_light,
             config,
         );
     }
     let (dock_x, dock_w) = dock_inner_span(Rect::new(area.x, footer_y, body_width, 1));
-    let align_footer_to_dock = body_width >= 20 && dock_w >= 4;
-    let toggle_x = if align_footer_to_dock {
+    let aligned = body_width >= 20 && dock_w >= 4;
+    let toggle_x = if aligned {
         dock_x.saturating_add(dock_w).saturating_sub(1)
     } else {
         area.right().saturating_sub(2)
     };
-    let footer_w = if align_footer_to_dock {
-        dock_w.saturating_sub(2)
+    let footer_rect = if aligned {
+        Rect::new(dock_x, footer_y, dock_w.saturating_sub(2), 1)
     } else {
-        body_width.saturating_sub(1)
+        Rect::new(area.x, footer_y, body_width.saturating_sub(1), 1)
     };
-    let footer_x = if align_footer_to_dock { dock_x } else { area.x };
     render_footer(
         buffer,
-        Rect::new(footer_x, footer_y, footer_w, 1),
+        footer_rect,
         sidebar_is_light,
         config,
         active_snapshot
@@ -240,51 +179,34 @@ pub(super) fn render_sidebar_bottom_chrome(
     );
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GlobalAlertKind {
-    QuotaReady,
-    Quota,
-    Auth,
-    Budget,
-    Deadline,
-    Fault,
-}
-
-/// Clear optimistic alert-resume state when `Work progress` is absent or cleared its alert token.
 pub(in crate::client::shell) fn sync_global_alert_state(
     fore_rsi_sidebar: &mut super::ForeRsiSidebarState,
     snapshot: &ClientShellSnapshot,
 ) {
-    if progress_pane(snapshot).is_none()
-        || super::controls::active_alert_kind_token(snapshot).is_none()
-    {
-        super::controls::clear_resuming_alert(fore_rsi_sidebar);
+    if progress_pane(snapshot).is_none() || active_alert_kind_token(snapshot).is_none() {
+        clear_resuming_alert(fore_rsi_sidebar);
     }
 }
 
-/// Return `true` when an actionable session/child alert should float on a non-`progress` pane.
 pub(in crate::client::shell) fn has_non_progress_global_alert(
     snapshot: &ClientShellSnapshot,
 ) -> bool {
-    let Some(progress) = progress_pane(snapshot) else {
-        return false;
-    };
-    if progress.focused {
-        return false;
-    }
-    resolve_global_alert(snapshot).is_some()
+    progress_pane(snapshot).is_some_and(|p| !p.focused) && active_global_alert(snapshot).is_some()
 }
 
-/// Return `true` when the active global alert comes from `forersi_alert_kind` (`resume_alert` RPC).
 pub(in crate::client::shell) fn global_alert_uses_view_request(
     snapshot: &ClientShellSnapshot,
 ) -> bool {
-    resolve_global_alert(snapshot).is_some_and(|(_, _, from_explicit)| from_explicit)
+    active_global_alert(snapshot).is_some_and(|alert| alert.uses_view_request)
 }
 
-/// Render a 1-row clickable global alert pill at the top-right of non-`progress` terminal panes.
-///
-/// Suppressed automatically whenever `Work progress` is focused so `#pause-bar` is never duplicated.
+fn active_global_alert(snapshot: &ClientShellSnapshot) -> Option<&ForeRsiSidebarGlobalAlert> {
+    sidebar_model(snapshot)?
+        .global_alert
+        .as_ref()
+        .filter(|alert| !alert.kind.is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
     buffer: &mut Buffer,
@@ -302,7 +224,7 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
     hits.fore_rsi_alert_detail = Rect::default();
     hits.fore_rsi_alert_resume = Rect::default();
     hits.fore_rsi_alert_budget = Rect::default();
-    let explicit_kind = super::controls::active_alert_kind_token(snapshot);
+    let explicit_kind = active_alert_kind_token(snapshot);
     sync_global_alert_state(fore_rsi_sidebar, snapshot);
     if pane_surface.width < 22
         || pane_surface.height == 0
@@ -310,119 +232,65 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
     {
         return Rect::default();
     }
-    let Some((kind, headline, from_explicit)) = resolve_global_alert(snapshot) else {
+    let Some(alert) = active_global_alert(snapshot) else {
         return Rect::default();
     };
     let is_zh = ui_language_is_chinese();
     let root_dir = root_session_dir_for(fore_rsi_sidebar, snapshot).unwrap_or(Cow::Borrowed(""));
     let resuming = !root_dir.is_empty()
-        && (super::controls::is_alert_resuming(fore_rsi_sidebar, root_dir.as_ref(), explicit_kind)
+        && (is_alert_resuming(fore_rsi_sidebar, root_dir.as_ref(), explicit_kind)
             || is_session_resuming(fore_rsi_sidebar, root_dir.as_ref()));
 
-    let (glyph, pill_bg, pill_fg, primary_bg) = match (kind, light_theme) {
-        (GlobalAlertKind::QuotaReady, true) => (
-            "●",
-            Color::Rgb(236, 253, 245),
-            Color::Rgb(6, 95, 70),
-            Color::Rgb(5, 150, 105),
-        ),
-        (GlobalAlertKind::QuotaReady, false) => (
-            "●",
-            Color::Rgb(16, 48, 38),
-            Color::Rgb(110, 231, 183),
-            Color::Rgb(5, 150, 105),
-        ),
-        (GlobalAlertKind::Fault, true) => (
-            "!",
-            Color::Rgb(255, 241, 242),
-            Color::Rgb(159, 18, 57),
-            Color::Rgb(225, 29, 72),
-        ),
-        (GlobalAlertKind::Fault, false) => (
-            "!",
-            Color::Rgb(62, 20, 32),
-            Color::Rgb(253, 164, 175),
-            Color::Rgb(225, 29, 72),
-        ),
-        (_, true) => (
-            if matches!(kind, GlobalAlertKind::Budget | GlobalAlertKind::Deadline) {
-                "■"
-            } else {
-                "!"
-            },
-            Color::Rgb(255, 251, 235),
-            Color::Rgb(146, 64, 14),
-            Color::Rgb(37, 99, 235),
-        ),
-        (_, false) => (
-            if matches!(kind, GlobalAlertKind::Budget | GlobalAlertKind::Deadline) {
-                "■"
-            } else {
-                "!"
-            },
-            Color::Rgb(56, 38, 14),
-            Color::Rgb(252, 211, 77),
-            Color::Rgb(37, 99, 235),
-        ),
-    };
-
-    let compact_alert = pane_surface.width < 64;
-    let can_show_primary = config.mouse_capture
-        && kind != GlobalAlertKind::Auth
-        && (from_explicit || resumable_session_dir(fore_rsi_sidebar, snapshot).is_some());
-    let primary_label = if !can_show_primary {
+    let (pill_bg, pill_fg, primary_bg) = alert_pill_colors(alert.tone, light_theme);
+    let compact = pane_surface.width < 64;
+    let can_primary = config.mouse_capture
+        && alert.can_resume
+        && (alert.uses_view_request || resumable_session_dir(fore_rsi_sidebar, snapshot).is_some());
+    let primary_label: Option<&str> = if !can_primary {
         None
     } else if resuming {
-        Some(match (compact_alert, is_zh) {
+        Some(match (compact, is_zh) {
             (true, true) => "[↻ 恢复…]",
             (true, false) => "[↻ Run…]",
             (false, true) => "[↻ 恢复中…]",
             (false, false) => "[↻ Resuming…]",
         })
     } else {
-        Some(match (kind, compact_alert, is_zh) {
-            (GlobalAlertKind::Deadline, true, _) => "[+2h]",
-            (GlobalAlertKind::Deadline, false, true) => "[+2h 并恢复]",
-            (GlobalAlertKind::Deadline, false, false) => "[+2h & Resume]",
-            (GlobalAlertKind::Budget, true, true) => "[+预算]",
-            (GlobalAlertKind::Budget, true, false) => "[+Budget]",
-            (GlobalAlertKind::Budget, false, true) => "[+预算并恢复]",
-            (GlobalAlertKind::Budget, false, false) => "[+Budget & Resume]",
-            (_, true, true) => "[▶ 恢复]",
-            (_, true, false) => "[▶ Run]",
-            (_, false, true) => "[▶ 恢复运行]",
-            (_, false, false) => "[▶ Resume]",
-        })
+        let picked = if compact {
+            alert.primary_compact.pick(is_zh)
+        } else {
+            alert.primary_full.pick(is_zh)
+        };
+        (!picked.is_empty()).then_some(picked)
     };
     let has_budget_target = budget_button_target(fore_rsi_sidebar, snapshot).is_some();
-    let mut secondary_label = if config.mouse_capture && has_budget_target {
-        Some(match (kind, compact_alert, is_zh) {
-            (GlobalAlertKind::Auth, _, true) => "[去登录]",
-            (GlobalAlertKind::Auth, _, false) => "[Sign in]",
-            (_, true, true) => "[账号]",
-            (_, true, false) => "[Acct]",
-            (_, false, true) => "[账号与预算]",
-            (_, false, false) => "[Accounts]",
-        })
+    let mut secondary_label: Option<&str> = if config.mouse_capture && has_budget_target {
+        let picked = if compact {
+            alert.secondary_compact.pick(is_zh)
+        } else {
+            alert.secondary_full.pick(is_zh)
+        };
+        (!picked.is_empty()).then_some(picked)
     } else {
         None
     };
 
     let max_pill_w = pane_surface.width.saturating_sub(1).min(88);
-    let prefix = format!(" {glyph} ");
+    let prefix = format!(" {} ", alert.glyph);
     let prefix_w = display_width(&prefix);
     let primary_w = primary_label.map_or(0, display_width);
-    if kind != GlobalAlertKind::Auth && secondary_label.is_some() {
-        let cand_sec_w = secondary_label.map_or(0, display_width);
-        let cand_btns_w = primary_w
+    if !alert.secondary_primary_style && secondary_label.is_some() {
+        let sec_w = secondary_label.map_or(0, display_width);
+        let btns_w = primary_w
             .saturating_add(u16::from(primary_w > 0) * 2)
-            .saturating_add(cand_sec_w)
+            .saturating_add(sec_w)
             .saturating_add(1);
-        let rem = max_pill_w
+        if max_pill_w
             .saturating_sub(prefix_w)
-            .saturating_sub(cand_btns_w)
-            .saturating_sub(1);
-        if rem < 16 {
+            .saturating_sub(btns_w)
+            .saturating_sub(1)
+            < 16
+        {
             secondary_label = None;
         }
     }
@@ -431,22 +299,20 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
         .saturating_add(u16::from(primary_w > 0) * 2)
         .saturating_add(secondary_w)
         .saturating_add(u16::from(secondary_w > 0));
-    let avail_headline_w = max_pill_w
+    let avail_w = max_pill_w
         .saturating_sub(prefix_w)
         .saturating_sub(buttons_w)
         .saturating_sub(1);
-    if avail_headline_w < 6 {
+    if avail_w < 6 {
         return Rect::default();
     }
-    let truncated_headline = if display_width(headline.as_ref()) > avail_headline_w {
-        Cow::Owned(crate::ui::truncate_end(
-            headline.as_ref(),
-            usize::from(avail_headline_w),
-        ))
+    let raw_headline = alert.headline.pick(is_zh);
+    let headline = if display_width(raw_headline) > avail_w {
+        Cow::Owned(crate::ui::truncate_end(raw_headline, usize::from(avail_w)))
     } else {
-        headline
+        Cow::Borrowed(raw_headline)
     };
-    let headline_w = display_width(truncated_headline.as_ref()).min(avail_headline_w);
+    let headline_w = display_width(headline.as_ref()).min(avail_w);
     let total_w = prefix_w
         .saturating_add(headline_w)
         .saturating_add(buttons_w)
@@ -477,122 +343,90 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
         after_prefix,
         rect.y,
         headline_limit.saturating_sub(after_prefix),
-        truncated_headline.as_ref(),
+        headline.as_ref(),
         base_style,
     );
     if config.mouse_capture && headline_limit > rect.x && has_budget_target {
         hits.fore_rsi_alert_detail = Rect::new(rect.x, rect.y, headline_limit - rect.x, 1);
     }
 
-    let mut cursor_x = headline_limit;
-    if let Some(p_lbl) = primary_label {
-        cursor_x = cursor_x.saturating_add(2).min(right);
-        let btn_w = primary_w.min(right.saturating_sub(cursor_x));
-        if btn_w > 0 {
-            let btn_rect = Rect::new(cursor_x, rect.y, btn_w, 1);
-            let p_style = Style::default()
-                .fg(Color::Rgb(255, 255, 255))
-                .bg(primary_bg)
-                .add_modifier(Modifier::BOLD);
-            buffer.set_style(btn_rect, p_style);
-            put_text(
-                buffer,
-                btn_rect.x,
-                btn_rect.y,
-                btn_rect.width,
-                p_lbl,
-                p_style,
-            );
+    let mut cx = headline_limit;
+    let accent_btn_style = Style::default()
+        .fg(Color::Rgb(255, 255, 255))
+        .bg(primary_bg)
+        .add_modifier(Modifier::BOLD);
+    if let Some(lbl) = primary_label {
+        cx = cx.saturating_add(2).min(right);
+        let w = primary_w.min(right.saturating_sub(cx));
+        if w > 0 {
+            let r = Rect::new(cx, rect.y, w, 1);
+            buffer.set_style(r, accent_btn_style);
+            put_text(buffer, r.x, r.y, r.width, lbl, accent_btn_style);
             if !resuming {
-                hits.fore_rsi_alert_resume = btn_rect;
+                hits.fore_rsi_alert_resume = r;
             }
-            cursor_x = btn_rect.right();
+            cx = r.right();
         }
     }
-    if let Some(s_lbl) = secondary_label {
-        cursor_x = cursor_x.saturating_add(1).min(right);
-        let btn_w = secondary_w.min(right.saturating_sub(cursor_x));
-        if btn_w > 0 {
-            let btn_rect = Rect::new(cursor_x, rect.y, btn_w, 1);
-            let s_style = if kind == GlobalAlertKind::Auth {
-                Style::default()
-                    .fg(Color::Rgb(255, 255, 255))
-                    .bg(primary_bg)
-                    .add_modifier(Modifier::BOLD)
+    if let Some(lbl) = secondary_label {
+        cx = cx.saturating_add(1).min(right);
+        let w = secondary_w.min(right.saturating_sub(cx));
+        if w > 0 {
+            let r = Rect::new(cx, rect.y, w, 1);
+            let st = if alert.secondary_primary_style {
+                accent_btn_style
             } else {
-                Style::default()
-                    .fg(pill_fg)
-                    .bg(pill_bg)
-                    .add_modifier(Modifier::BOLD)
+                base_style
             };
-            buffer.set_style(btn_rect, s_style);
-            put_text(
-                buffer,
-                btn_rect.x,
-                btn_rect.y,
-                btn_rect.width,
-                s_lbl,
-                s_style,
-            );
-            hits.fore_rsi_alert_budget = btn_rect;
+            buffer.set_style(r, st);
+            put_text(buffer, r.x, r.y, r.width, lbl, st);
+            hits.fore_rsi_alert_budget = r;
         }
     }
     rect
 }
 
-fn resolve_global_alert(
-    snapshot: &ClientShellSnapshot,
-) -> Option<(GlobalAlertKind, Cow<'_, str>, bool)> {
-    let pane = progress_pane(snapshot)?;
-    let is_zh = ui_language_is_chinese();
-    let explicit_kind = token(&pane.tokens, ALERT_KIND_TOKEN).unwrap_or("");
-    let explicit_text = token(&pane.tokens, ALERT_TEXT_TOKEN).unwrap_or("").trim();
-    let (kind, from_explicit) = match explicit_kind {
-        "quota_ready" => (GlobalAlertKind::QuotaReady, true),
-        "quota" => (GlobalAlertKind::Quota, true),
-        "auth" => (GlobalAlertKind::Auth, true),
-        "budget" => (GlobalAlertKind::Budget, true),
-        "deadline" => (GlobalAlertKind::Deadline, true),
-        "fault" => (GlobalAlertKind::Fault, true),
-        _ => match workflow_status_token(snapshot) {
-            Some("paused_quota_ready") => (GlobalAlertKind::QuotaReady, false),
-            Some("paused_quota") => (GlobalAlertKind::Quota, false),
-            Some("paused_auth") => (GlobalAlertKind::Auth, false),
-            Some("stopped_budget") => (GlobalAlertKind::Budget, false),
-            Some("stopped_deadline") => (GlobalAlertKind::Deadline, false),
-            Some("paused_fault" | "failed" | "interrupted") => (GlobalAlertKind::Fault, false),
-            _ => return None,
-        },
-    };
-    let text = if !explicit_text.is_empty() {
-        if explicit_text.contains(['\n', '\r', '\t']) {
-            Cow::Owned(
-                explicit_text
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
-        } else {
-            Cow::Borrowed(explicit_text)
-        }
-    } else {
-        let fallback = match (kind, is_zh) {
-            (GlobalAlertKind::QuotaReady, true) => "额度预计已重置",
-            (GlobalAlertKind::QuotaReady, false) => "Quota reset ready",
-            (GlobalAlertKind::Quota, true) => "当前模型额度已用尽",
-            (GlobalAlertKind::Quota, false) => "Model quota reached",
-            (GlobalAlertKind::Auth, true) => "需要完成账号登录",
-            (GlobalAlertKind::Auth, false) => "Sign-in required",
-            (GlobalAlertKind::Budget, true) => "已达到预算上限",
-            (GlobalAlertKind::Budget, false) => "Budget limit reached",
-            (GlobalAlertKind::Deadline, true) => "已达到运行时间上限",
-            (GlobalAlertKind::Deadline, false) => "Time limit reached",
-            (GlobalAlertKind::Fault, true) => "运行异常暂停",
-            (GlobalAlertKind::Fault, false) => "Paused on runtime error",
-        };
-        Cow::Borrowed(fallback)
-    };
-    Some((kind, text, from_explicit))
+fn alert_pill_colors(
+    tone: ForeRsiTone,
+    light: bool,
+) -> (
+    ratatui::style::Color,
+    ratatui::style::Color,
+    ratatui::style::Color,
+) {
+    use ratatui::style::Color;
+    match (tone, light) {
+        (ForeRsiTone::Ready | ForeRsiTone::Green, true) => (
+            Color::Rgb(236, 253, 245),
+            Color::Rgb(6, 95, 70),
+            Color::Rgb(5, 150, 105),
+        ),
+        (ForeRsiTone::Ready | ForeRsiTone::Green, false) => (
+            Color::Rgb(16, 48, 38),
+            Color::Rgb(110, 231, 183),
+            Color::Rgb(5, 150, 105),
+        ),
+        (ForeRsiTone::Red, true) => (
+            Color::Rgb(255, 241, 242),
+            Color::Rgb(159, 18, 57),
+            Color::Rgb(225, 29, 72),
+        ),
+        (ForeRsiTone::Red, false) => (
+            Color::Rgb(62, 20, 32),
+            Color::Rgb(253, 164, 175),
+            Color::Rgb(225, 29, 72),
+        ),
+        (_, true) => (
+            Color::Rgb(255, 251, 235),
+            Color::Rgb(146, 64, 14),
+            Color::Rgb(37, 99, 235),
+        ),
+        (_, false) => (
+            Color::Rgb(56, 38, 14),
+            Color::Rgb(252, 211, 77),
+            Color::Rgb(37, 99, 235),
+        ),
+    }
 }
 
 fn render_footer(
@@ -610,56 +444,45 @@ fn render_footer(
         render_fore_rsi_footer(buffer, area, light_theme, config, attention, hits);
         return;
     }
+    let style = Style::default().fg(config.palette.overlay0);
     hits.new_workspace = Rect::new(area.x, area.y, 5.min(area.width), 1);
     put_text(
         buffer,
         area.x + 1,
         area.y,
         area.width.saturating_sub(1),
-        NEW_WORKSPACE_LABEL,
-        Style::default().fg(config.palette.overlay0),
+        "new",
+        style,
     );
-    let menu_width = display_width(MENU_LABEL)
+    let menu_w = display_width("menu")
         .saturating_add(if attention { 4 } else { 2 })
         .min(area.width);
-    hits.global_launcher = Rect::new(
-        area.right().saturating_sub(menu_width),
-        area.y,
-        menu_width,
-        1,
-    );
-    if attention {
+    hits.global_launcher = Rect::new(area.right().saturating_sub(menu_w), area.y, menu_w, 1);
+    let text_x = if attention {
         put_text(
             buffer,
             hits.global_launcher.x + 1,
             area.y,
-            2.min(menu_width.saturating_sub(1)),
+            2.min(menu_w.saturating_sub(1)),
             "● ",
             Style::default()
                 .fg(config.palette.accent)
                 .add_modifier(Modifier::BOLD),
         );
-        put_text(
-            buffer,
-            hits.global_launcher.x + 3,
-            area.y,
-            menu_width.saturating_sub(3),
-            MENU_LABEL,
-            Style::default().fg(config.palette.overlay0),
-        );
+        hits.global_launcher.x + 3
     } else {
-        put_text(
-            buffer,
-            hits.global_launcher.x + 1,
-            area.y,
-            menu_width.saturating_sub(1),
-            MENU_LABEL,
-            Style::default().fg(config.palette.overlay0),
-        );
-    }
+        hits.global_launcher.x + 1
+    };
+    put_text(
+        buffer,
+        text_x,
+        area.y,
+        hits.global_launcher.right().saturating_sub(text_x),
+        "menu",
+        style,
+    );
 }
 
-/// Semantic colors for the ForeRSI bottom sidebar dock pills, transparent action row, and hairline.
 struct SidebarDockPalette {
     divider_fg: ratatui::style::Color,
     pill_bg: ratatui::style::Color,
@@ -681,54 +504,52 @@ struct SidebarDockPalette {
 }
 
 impl SidebarDockPalette {
-    fn for_theme(light_theme: bool) -> Self {
-        use ratatui::style::Color;
-
-        if light_theme {
+    fn for_theme(light: bool) -> Self {
+        use ratatui::style::Color::Rgb;
+        if light {
             Self {
-                divider_fg: Color::Rgb(218, 223, 232),
-                pill_bg: Color::Rgb(230, 235, 242),
-                pill_fg: Color::Rgb(31, 41, 55),
-                action_fg: Color::Rgb(55, 65, 81),
-                muted_fg: Color::Rgb(115, 126, 146),
-                chevron_fg: Color::Rgb(156, 166, 184),
-                pause_icon_fg: Color::Rgb(180, 105, 14),
-                finish_icon_fg: Color::Rgb(190, 46, 74),
-                resume_bg: Color::Rgb(224, 244, 233),
-                resume_icon_fg: Color::Rgb(16, 138, 86),
-                resume_fg: Color::Rgb(15, 92, 62),
-                confirm_bg: Color::Rgb(252, 230, 234),
-                confirm_fg: Color::Rgb(176, 26, 52),
-                alert_bg: Color::Rgb(254, 243, 214),
-                alert_fg: Color::Rgb(146, 64, 14),
-                ready_bg: Color::Rgb(223, 243, 234),
-                ready_fg: Color::Rgb(15, 92, 62),
+                divider_fg: Rgb(218, 223, 232),
+                pill_bg: Rgb(230, 235, 242),
+                pill_fg: Rgb(31, 41, 55),
+                action_fg: Rgb(55, 65, 81),
+                muted_fg: Rgb(115, 126, 146),
+                chevron_fg: Rgb(156, 166, 184),
+                pause_icon_fg: Rgb(180, 105, 14),
+                finish_icon_fg: Rgb(190, 46, 74),
+                resume_bg: Rgb(224, 244, 233),
+                resume_icon_fg: Rgb(16, 138, 86),
+                resume_fg: Rgb(15, 92, 62),
+                confirm_bg: Rgb(252, 230, 234),
+                confirm_fg: Rgb(176, 26, 52),
+                alert_bg: Rgb(254, 243, 214),
+                alert_fg: Rgb(146, 64, 14),
+                ready_bg: Rgb(223, 243, 234),
+                ready_fg: Rgb(15, 92, 62),
             }
         } else {
             Self {
-                divider_fg: Color::Rgb(45, 49, 66),
-                pill_bg: Color::Rgb(36, 42, 56),
-                pill_fg: Color::Rgb(226, 232, 240),
-                action_fg: Color::Rgb(203, 213, 225),
-                muted_fg: Color::Rgb(138, 148, 168),
-                chevron_fg: Color::Rgb(98, 108, 128),
-                pause_icon_fg: Color::Rgb(245, 194, 107),
-                finish_icon_fg: Color::Rgb(240, 113, 134),
-                resume_bg: Color::Rgb(24, 48, 38),
-                resume_icon_fg: Color::Rgb(74, 222, 128),
-                resume_fg: Color::Rgb(209, 247, 226),
-                confirm_bg: Color::Rgb(58, 26, 36),
-                confirm_fg: Color::Rgb(255, 192, 202),
-                alert_bg: Color::Rgb(58, 42, 18),
-                alert_fg: Color::Rgb(252, 211, 77),
-                ready_bg: Color::Rgb(26, 53, 43),
-                ready_fg: Color::Rgb(134, 239, 172),
+                divider_fg: Rgb(45, 49, 66),
+                pill_bg: Rgb(36, 42, 56),
+                pill_fg: Rgb(226, 232, 240),
+                action_fg: Rgb(203, 213, 225),
+                muted_fg: Rgb(138, 148, 168),
+                chevron_fg: Rgb(98, 108, 128),
+                pause_icon_fg: Rgb(245, 194, 107),
+                finish_icon_fg: Rgb(240, 113, 134),
+                resume_bg: Rgb(24, 48, 38),
+                resume_icon_fg: Rgb(74, 222, 128),
+                resume_fg: Rgb(209, 247, 226),
+                confirm_bg: Rgb(58, 26, 36),
+                confirm_fg: Rgb(255, 192, 202),
+                alert_bg: Rgb(58, 42, 18),
+                alert_fg: Rgb(252, 211, 77),
+                ready_bg: Rgb(26, 53, 43),
+                ready_fg: Rgb(134, 239, 172),
             }
         }
     }
 }
 
-/// Compute the 1-cell horizontally inset dock inner span `(inner_x, inner_w)`.
 fn dock_inner_span(area: Rect) -> (u16, u16) {
     let inset = u16::from(area.width >= 18);
     (
@@ -737,7 +558,6 @@ fn dock_inner_span(area: Rect) -> (u16, u16) {
     )
 }
 
-/// Paint a clean, bracket-free capsule with an optional semantic color on its leading icon glyph.
 fn render_dock_pill(
     buffer: &mut Buffer,
     rect: Rect,
@@ -751,202 +571,179 @@ fn render_dock_pill(
     }
     buffer.set_style(rect, text_style);
     let label_w = display_width(label);
-    let inner_pad = if centered {
+    let pad = if centered {
         rect.width.saturating_sub(label_w) / 2
     } else {
         u16::from(rect.width > label_w)
     };
-    let text_x = rect.x.saturating_add(inner_pad);
-    if let Some(ic_style) = icon_style {
-        let mut chars = label.chars();
-        if let Some(first) = chars.next() {
-            let icon_len = first.len_utf8();
-            let icon = &label[..icon_len];
-            let rest = &label[icon_len..];
-            let after_icon = put_segment(buffer, text_x, rect.y, rect.right(), icon, ic_style);
-            put_text(
-                buffer,
-                after_icon,
-                rect.y,
-                rect.right().saturating_sub(after_icon),
-                rest,
-                text_style,
-            );
-            return;
-        }
+    let text_x = rect.x.saturating_add(pad);
+    if let (Some(ic_style), Some(first)) = (icon_style, label.chars().next()) {
+        let len = first.len_utf8();
+        let after = put_segment(
+            buffer,
+            text_x,
+            rect.y,
+            rect.right(),
+            &label[..len],
+            ic_style,
+        );
+        put_text(
+            buffer,
+            after,
+            rect.y,
+            rect.right().saturating_sub(after),
+            &label[len..],
+            text_style,
+        );
+    } else {
+        put_text(
+            buffer,
+            text_x,
+            rect.y,
+            rect.right().saturating_sub(text_x),
+            label,
+            text_style,
+        );
     }
-    put_text(
-        buffer,
-        text_x,
-        rect.y,
-        rect.right().saturating_sub(text_x),
-        label,
-        text_style,
-    );
 }
 
-/// Render a quiet hairline rule separating the scrollable member list from the pinned dock.
 fn render_sidebar_dock_divider(
     buffer: &mut Buffer,
     area: Rect,
-    light_theme: bool,
+    light: bool,
     config: &ClientShellConfig,
 ) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let dock = SidebarDockPalette::for_theme(light_theme);
     let (line_x, line_w) = dock_inner_span(area);
-    if line_w == 0 {
+    if area.height == 0 || line_w == 0 {
         return;
     }
-    let rule = "─".repeat(usize::from(line_w));
+    let dock = SidebarDockPalette::for_theme(light);
     put_text(
         buffer,
         line_x,
         area.y,
         line_w,
-        &rule,
+        &"─".repeat(usize::from(line_w)),
         Style::default()
             .fg(dock.divider_fg)
             .bg(config.palette.sidebar_bg),
     );
 }
 
-fn sidebar_footer_text_fg(light_theme: bool, config: &ClientShellConfig) -> ratatui::style::Color {
+fn sidebar_footer_text_fg(light: bool, config: &ClientShellConfig) -> ratatui::style::Color {
     use crate::host_term::theme::{HostAppearance, RgbColor};
     use ratatui::style::Color;
-
-    if light_theme {
-        if let Color::Rgb(r, g, b) = config.palette.subtext0 {
-            if (RgbColor { r, g, b }).inferred_appearance() == HostAppearance::Dark {
-                return Color::Rgb(r, g, b);
-            }
-        }
-        Color::Rgb(100, 116, 139)
+    let (cand, want, fallback) = if light {
+        (
+            config.palette.subtext0,
+            HostAppearance::Dark,
+            Color::Rgb(100, 116, 139),
+        )
     } else {
-        if let Color::Rgb(r, g, b) = config.palette.overlay1 {
-            if (RgbColor { r, g, b }).inferred_appearance() == HostAppearance::Light {
-                return Color::Rgb(r, g, b);
-            }
+        (
+            config.palette.overlay1,
+            HostAppearance::Light,
+            Color::Rgb(148, 163, 184),
+        )
+    };
+    if let Color::Rgb(r, g, b) = cand {
+        if (RgbColor { r, g, b }).inferred_appearance() == want {
+            return Color::Rgb(r, g, b);
         }
-        Color::Rgb(148, 163, 184)
     }
+    fallback
 }
 
-fn sidebar_footer_separator_fg(
-    light_theme: bool,
-    config: &ClientShellConfig,
-) -> ratatui::style::Color {
-    use ratatui::style::Color;
-
-    if light_theme {
-        Color::Rgb(168, 178, 194)
-    } else if let Color::Rgb(r, g, b) = config.palette.overlay0 {
-        Color::Rgb(r, g, b)
-    } else {
-        Color::Rgb(108, 112, 134)
-    }
-}
-
-/// Lay out `EN/中  后台运行  菜单` (`EN/中   detach   menu`) with airy whitespace and zero floating dots.
 fn render_fore_rsi_footer(
     buffer: &mut Buffer,
     area: Rect,
-    light_theme: bool,
+    light: bool,
     config: &ClientShellConfig,
     attention: bool,
     hits: &mut ShellHitMap,
 ) {
     use ratatui::style::Color;
-
     let is_zh = ui_language_is_chinese();
-    let raw_menu = if is_zh { MENU_LABEL_ZH } else { MENU_LABEL };
+    let raw_menu = if is_zh { "菜单" } else { "menu" };
     let menu_w = display_width(raw_menu).saturating_add(if attention { 2 } else { 0 });
-    // Keep `EN/中` crisp at standard 26-col width in both languages; widen to `EN/中文` when extra
-    // horizontal breathing room is available, and degrade cleanly on narrow sidebars.
     let candidates: &[(Option<&str>, &str, u16)] = if is_zh {
         &[
-            (Some("中文"), DETACH_LABEL_ZH, 4),
-            (Some("中"), DETACH_LABEL_ZH, 2),
-            (Some("中文"), DETACH_COMPACT_LABEL_ZH, 4),
-            (Some("中"), DETACH_COMPACT_LABEL_ZH, 2),
-            (None, DETACH_COMPACT_LABEL_ZH, 2),
+            (Some("中文"), "后台运行", 4),
+            (Some("中"), "后台运行", 2),
+            (Some("中文"), "后台", 4),
+            (Some("中"), "后台", 2),
+            (None, "后台", 2),
         ]
     } else {
         &[
-            (Some("中文"), DETACH_LABEL, 4),
-            (Some("中"), DETACH_LABEL, 2),
-            (None, DETACH_LABEL, 2),
+            (Some("中文"), "detach", 4),
+            (Some("中"), "detach", 2),
+            (None, "detach", 2),
         ]
     };
     let (zh_part, raw_detach) = candidates
         .iter()
         .copied()
-        .find_map(|(cand_zh, cand_detach, min_gap)| {
-            let cand_lang_w = match cand_zh {
-                Some(zh) => 3_u16.saturating_add(display_width(zh)),
-                None => 2,
-            };
+        .find_map(|(cz, cd, gap)| {
+            let lw = cz.map_or(2, |z| 3_u16.saturating_add(display_width(z)));
             (area.width
-                >= cand_lang_w
-                    .saturating_add(display_width(cand_detach))
+                >= lw
+                    .saturating_add(display_width(cd))
                     .saturating_add(menu_w)
-                    .saturating_add(min_gap))
-            .then_some((cand_zh, cand_detach))
+                    .saturating_add(gap))
+            .then_some((cz, cd))
         })
-        .unwrap_or((
-            None,
-            if is_zh {
-                DETACH_COMPACT_LABEL_ZH
-            } else {
-                DETACH_LABEL
-            },
-        ));
-    let lang_w = match zh_part {
-        Some(zh) => 3_u16.saturating_add(display_width(zh)),
-        None => 2,
-    };
+        .unwrap_or((None, if is_zh { "后台" } else { "detach" }));
+    let lang_w = zh_part.map_or(2, |z| 3_u16.saturating_add(display_width(z)));
     let detach_w = display_width(raw_detach);
-    // `area` is already inset to the shared dock grid (`[dock_x .. toggle_x - 1)`), so align
-    // `EN/中` flush to `area.x` and `菜单` flush to `area.right()` with zero ragged protrusion.
-    let right_pad: u16 = 0;
-    let left_pad: u16 = 0;
 
-    let footer_bg = config.palette.sidebar_bg;
-    let link_fg = sidebar_footer_text_fg(light_theme, config);
-    let active_lang_fg = if light_theme {
+    let bg = config.palette.sidebar_bg;
+    let link_style = Style::default()
+        .fg(sidebar_footer_text_fg(light, config))
+        .bg(bg);
+    let active_fg = if light {
         Color::Rgb(30, 41, 59)
     } else if let Color::Rgb(r, g, b) = config.palette.text {
         Color::Rgb(r, g, b)
     } else {
         Color::Rgb(241, 245, 249)
     };
-    let separator_fg = sidebar_footer_separator_fg(light_theme, config);
-    let link_style = Style::default().fg(link_fg).bg(footer_bg);
-    let active_lang_style = Style::default()
-        .fg(active_lang_fg)
-        .bg(footer_bg)
+    let active_style = Style::default()
+        .fg(active_fg)
+        .bg(bg)
         .add_modifier(Modifier::BOLD);
-    let separator_style = Style::default().fg(separator_fg).bg(footer_bg);
+    let sep_fg = if light {
+        Color::Rgb(168, 178, 194)
+    } else if let Color::Rgb(r, g, b) = config.palette.overlay0 {
+        Color::Rgb(r, g, b)
+    } else {
+        Color::Rgb(108, 112, 134)
+    };
+    let sep_style = Style::default().fg(sep_fg).bg(bg);
 
-    let menu_slot_w = menu_w.saturating_add(right_pad).min(area.width);
+    let menu_slot_w = menu_w.min(area.width);
     let menu_x = area.right().saturating_sub(menu_slot_w);
     hits.global_launcher = Rect::new(menu_x, area.y, menu_slot_w, 1);
     if attention {
-        let menu_right = hits.global_launcher.right();
-        let cur_x = put_segment(
+        let cur = put_segment(
             buffer,
             menu_x,
             area.y,
-            menu_right,
+            hits.global_launcher.right(),
             "● ",
             Style::default()
                 .fg(config.palette.accent)
-                .bg(footer_bg)
+                .bg(bg)
                 .add_modifier(Modifier::BOLD),
         );
-        let _ = put_segment(buffer, cur_x, area.y, menu_right, raw_menu, link_style);
+        let _ = put_segment(
+            buffer,
+            cur,
+            area.y,
+            hits.global_launcher.right(),
+            raw_menu,
+            link_style,
+        );
     } else {
         put_text(
             buffer,
@@ -958,12 +755,8 @@ fn render_fore_rsi_footer(
         );
     }
 
-    let left_span = menu_x.saturating_sub(area.x);
-    if left_span > lang_w {
-        let lang_x = area
-            .x
-            .saturating_add(left_pad)
-            .min(menu_x.saturating_sub(lang_w + 1));
+    if menu_x.saturating_sub(area.x) > lang_w {
+        let lang_x = area.x.min(menu_x.saturating_sub(lang_w + 1));
         hits.language_toggle = Rect::new(
             area.x,
             area.y,
@@ -972,205 +765,60 @@ fn render_fore_rsi_footer(
         );
         let lang_right = lang_x.saturating_add(lang_w);
         if let Some(zh) = zh_part {
-            let en_end = put_segment(
+            let e1 = put_segment(
                 buffer,
                 lang_x,
                 area.y,
                 lang_right,
                 "EN",
-                if is_zh { link_style } else { active_lang_style },
+                if is_zh { link_style } else { active_style },
             );
-            let slash_end = put_segment(buffer, en_end, area.y, lang_right, "/", separator_style);
+            let e2 = put_segment(buffer, e1, area.y, lang_right, "/", sep_style);
             let _ = put_segment(
                 buffer,
-                slash_end,
+                e2,
                 area.y,
                 lang_right,
                 zh,
-                if is_zh { active_lang_style } else { link_style },
+                if is_zh { active_style } else { link_style },
             );
         } else {
-            let compact_lang = if is_zh { "EN" } else { "中" };
             put_text(
                 buffer,
                 lang_x,
                 area.y,
                 lang_w,
-                compact_lang,
-                active_lang_style,
+                if is_zh { "EN" } else { "中" },
+                active_style,
             );
         }
-
         let lang_end = hits.language_toggle.right();
         let mid_span = menu_x.saturating_sub(lang_end);
         if mid_span >= detach_w.saturating_add(2) {
-            let detach_x = lang_end.saturating_add((mid_span - detach_w) / 2);
-            hits.sidebar_detach = Rect::new(detach_x, area.y, detach_w, 1);
-            put_text(buffer, detach_x, area.y, detach_w, raw_detach, link_style);
+            let dx = lang_end.saturating_add((mid_span - detach_w) / 2);
+            hits.sidebar_detach = Rect::new(dx, area.y, detach_w, 1);
+            put_text(buffer, dx, area.y, detach_w, raw_detach, link_style);
         }
     }
 }
 
-/// Render the pinned workflow lifecycle row (`• Status  Running` / `• 当前状态  运行中`, etc.)
-/// directly above the left-sidebar control section.
 fn render_fore_rsi_workflow_status(
     buffer: &mut Buffer,
     area: Rect,
-    status: &str,
-    light_theme: bool,
+    status: &ForeRsiSidebarStatus,
+    light: bool,
     config: &ClientShellConfig,
 ) {
-    use ratatui::style::Color;
-
     if area.width == 0 || area.height == 0 {
         return;
     }
     let is_zh = ui_language_is_chinese();
-    let dock = SidebarDockPalette::for_theme(light_theme);
-    let (glyph, label, color, row_bg) = match status {
-        "running" => (
-            "•",
-            if is_zh { "运行中" } else { "Running" },
-            config.palette.green,
-            None,
-        ),
-        "pausing" => (
-            "‖",
-            if is_zh { "暂停中…" } else { "Pausing…" },
-            config.palette.yellow,
-            None,
-        ),
-        "stopping" => (
-            "■",
-            if is_zh { "终止中…" } else { "Stopping…" },
-            config.palette.red,
-            None,
-        ),
-        "paused" => (
-            "‖",
-            if is_zh { "已暂停" } else { "Paused" },
-            config.palette.yellow,
-            None,
-        ),
-        "paused_quota" => (
-            "!",
-            if is_zh { "额度用尽" } else { "Quota out" },
-            if light_theme {
-                Color::Rgb(146, 64, 14)
-            } else {
-                Color::Rgb(252, 211, 77)
-            },
-            Some(if light_theme {
-                Color::Rgb(255, 251, 235)
-            } else {
-                Color::Rgb(56, 38, 14)
-            }),
-        ),
-        "paused_quota_ready" => (
-            "•",
-            if is_zh {
-                "额度已恢复"
-            } else {
-                "Quota ready"
-            },
-            if light_theme {
-                Color::Rgb(6, 95, 70)
-            } else {
-                Color::Rgb(110, 231, 183)
-            },
-            Some(if light_theme {
-                Color::Rgb(236, 253, 245)
-            } else {
-                Color::Rgb(16, 48, 38)
-            }),
-        ),
-        "paused_auth" => (
-            "!",
-            if is_zh { "需要登录" } else { "Sign in" },
-            if light_theme {
-                Color::Rgb(146, 64, 14)
-            } else {
-                Color::Rgb(252, 211, 77)
-            },
-            Some(if light_theme {
-                Color::Rgb(255, 251, 235)
-            } else {
-                Color::Rgb(56, 38, 14)
-            }),
-        ),
-        "paused_fault" => (
-            "!",
-            if is_zh { "异常暂停" } else { "Fault pause" },
-            if light_theme {
-                Color::Rgb(159, 18, 57)
-            } else {
-                Color::Rgb(253, 164, 175)
-            },
-            Some(if light_theme {
-                Color::Rgb(255, 241, 242)
-            } else {
-                Color::Rgb(62, 20, 32)
-            }),
-        ),
-        "stopped_deadline" => (
-            "■",
-            if is_zh { "时限已到" } else { "Time up" },
-            if light_theme {
-                Color::Rgb(146, 64, 14)
-            } else {
-                Color::Rgb(252, 211, 77)
-            },
-            Some(if light_theme {
-                Color::Rgb(255, 251, 235)
-            } else {
-                Color::Rgb(56, 38, 14)
-            }),
-        ),
-        "stopped_budget" => (
-            "■",
-            if is_zh { "预算用尽" } else { "Budget up" },
-            if light_theme {
-                Color::Rgb(146, 64, 14)
-            } else {
-                Color::Rgb(252, 211, 77)
-            },
-            Some(if light_theme {
-                Color::Rgb(255, 251, 235)
-            } else {
-                Color::Rgb(56, 38, 14)
-            }),
-        ),
-        "stopped_condition" => (
-            "■",
-            if is_zh { "达标停止" } else { "Goal met" },
-            config.palette.green,
-            None,
-        ),
-        "stopped" => (
-            "■",
-            if is_zh { "已停止" } else { "Stopped" },
-            config.palette.red,
-            None,
-        ),
-        "completed" => (
-            "✓",
-            if is_zh { "已完成" } else { "Completed" },
-            config.palette.green,
-            None,
-        ),
-        "failed" => (
-            "✕",
-            if is_zh { "运行失败" } else { "Failed" },
-            config.palette.red,
-            None,
-        ),
-        "interrupted" => (
-            "!",
-            if is_zh { "已中断" } else { "Interrupted" },
-            config.palette.yellow,
-            None,
-        ),
-        _ => ("·", status, config.palette.subtext0, None),
+    let dock = SidebarDockPalette::for_theme(light);
+    let (color, row_bg) = if status.tinted {
+        let (bg, fg, _) = alert_pill_colors(status.tone, light);
+        (fg, Some(bg))
+    } else {
+        (super::tone_fg(status.tone, &config.palette), None)
     };
     let (inner_x, inner_w) = dock_inner_span(area);
     let inner_right = inner_x.saturating_add(inner_w);
@@ -1180,12 +828,17 @@ fn render_fore_rsi_workflow_status(
             Style::default().bg(bg),
         );
     }
-    let prefix_name = if is_zh { "当前状态" } else { "Status" };
+    let (glyph, prefix_name, label) = (
+        status.glyph.as_str(),
+        status.prefix.pick(is_zh),
+        status.label.pick(is_zh),
+    );
     let label_w = display_width(label);
-    let left_w = display_width(glyph)
+    let full_w = display_width(glyph)
         .saturating_add(1)
-        .saturating_add(display_width(prefix_name));
-    let full_width = left_w.saturating_add(2).saturating_add(label_w);
+        .saturating_add(display_width(prefix_name))
+        .saturating_add(2)
+        .saturating_add(label_w);
     let mut status_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
     let mut prefix_style = Style::default().fg(if row_bg.is_some() {
         color
@@ -1196,49 +849,49 @@ fn render_fore_rsi_workflow_status(
         status_style = status_style.bg(bg);
         prefix_style = prefix_style.bg(bg);
     }
-    let start_x = if row_bg.is_some() && inner_w > full_width {
-        inner_x.saturating_add(1)
+    let start_x = inner_x.saturating_add(u16::from(row_bg.is_some() && inner_w > full_w));
+    let end_x = inner_right.saturating_sub(u16::from(
+        row_bg.is_some() && inner_w > full_w.saturating_add(1),
+    ));
+    if end_x.saturating_sub(start_x) >= full_w {
+        let px = put_segment(
+            buffer,
+            start_x,
+            area.y,
+            end_x,
+            &format!("{glyph} "),
+            status_style,
+        );
+        let _ = put_segment(buffer, px, area.y, end_x, prefix_name, prefix_style);
+        put_text(
+            buffer,
+            end_x.saturating_sub(label_w),
+            area.y,
+            label_w,
+            label,
+            status_style,
+        );
     } else {
-        inner_x
-    };
-    let end_x = if row_bg.is_some() && inner_w > full_width.saturating_add(1) {
-        inner_right.saturating_sub(1)
-    } else {
-        inner_right
-    };
-    if end_x.saturating_sub(start_x) >= full_width {
-        let glyph_prefix = format!("{glyph} ");
-        let prefix_x = put_segment(buffer, start_x, area.y, end_x, &glyph_prefix, status_style);
-        let _ = put_segment(buffer, prefix_x, area.y, end_x, prefix_name, prefix_style);
-        let label_x = end_x.saturating_sub(label_w);
-        put_text(buffer, label_x, area.y, label_w, label, status_style);
-        return;
+        let compact = format!("{glyph} {label}");
+        let cx = inner_x.saturating_add(u16::from(
+            row_bg.is_some() && inner_w > display_width(&compact),
+        ));
+        put_text(
+            buffer,
+            cx,
+            area.y,
+            inner_right.saturating_sub(cx),
+            &compact,
+            status_style,
+        );
     }
-    let compact = format!("{glyph} {label}");
-    let compact_x = if row_bg.is_some() && inner_w > display_width(&compact) {
-        inner_x.saturating_add(1)
-    } else {
-        inner_x
-    };
-    put_text(
-        buffer,
-        compact_x,
-        area.y,
-        inner_right.saturating_sub(compact_x),
-        &compact,
-        status_style,
-    );
 }
 
-/// Render the pinned `⚙ 账号与预算 ›` transparent action row (or tinted alert pill when attention is needed).
-#[allow(clippy::too_many_arguments)]
 fn render_fore_rsi_budget_bar(
     buffer: &mut Buffer,
     area: Rect,
-    workflow_status: Option<&str>,
-    budget_attention: Option<&str>,
-    auth_needed: bool,
-    light_theme: bool,
+    budget: &ForeRsiSidebarBudget,
+    light: bool,
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
 ) {
@@ -1246,134 +899,60 @@ fn render_fore_rsi_budget_bar(
         return;
     }
     let is_zh = ui_language_is_chinese();
-    let quota_ready =
-        matches!(workflow_status, Some("paused_quota_ready")) || budget_attention == Some("ready");
-    let action_needed = !auth_needed
-        && !quota_ready
-        && (budget_attention == Some("action")
-            || matches!(
-                workflow_status,
-                Some("paused_quota" | "stopped_budget" | "stopped_deadline")
-            ));
+    let tiers = budget.labels.pick(is_zh);
+    let Some(fallback) = tiers.last().map(String::as_str) else {
+        return;
+    };
     let (pill_x, pill_w) = dock_inner_span(area);
-    let dock = SidebarDockPalette::for_theme(light_theme);
+    let dock = SidebarDockPalette::for_theme(light);
     hits.sidebar_budget = area;
+    let raw_label = tiers
+        .iter()
+        .map(String::as_str)
+        .find(|cand| pill_w >= display_width(cand).saturating_add(2))
+        .unwrap_or(fallback);
 
-    if auth_needed || action_needed || quota_ready {
-        let pick_alert_label =
-            |full: &'static str, compact: &'static str, mini: &'static str| -> &'static str {
-                if pill_w >= display_width(full).saturating_add(2) {
-                    full
-                } else if pill_w >= display_width(compact).saturating_add(2) {
-                    compact
-                } else {
-                    mini
-                }
-            };
-        let raw_label = if auth_needed {
-            if is_zh {
-                pick_alert_label(
-                    BUDGET_AUTH_LABEL_ZH,
-                    BUDGET_AUTH_COMPACT_LABEL_ZH,
-                    BUDGET_AUTH_COMPACT_LABEL_ZH,
-                )
-            } else {
-                pick_alert_label(
-                    BUDGET_AUTH_LABEL,
-                    BUDGET_AUTH_COMPACT_LABEL,
-                    BUDGET_AUTH_MINI_LABEL,
-                )
-            }
-        } else if quota_ready {
-            if is_zh {
-                pick_alert_label(
-                    BUDGET_READY_LABEL_ZH,
-                    BUDGET_READY_COMPACT_LABEL_ZH,
-                    BUDGET_READY_COMPACT_LABEL_ZH,
-                )
-            } else {
-                pick_alert_label(
-                    BUDGET_READY_LABEL,
-                    BUDGET_READY_COMPACT_LABEL,
-                    BUDGET_READY_MINI_LABEL,
-                )
-            }
-        } else if is_zh {
-            pick_alert_label(
-                BUDGET_ACTION_LABEL_ZH,
-                BUDGET_ACTION_COMPACT_LABEL_ZH,
-                BUDGET_ACTION_COMPACT_LABEL_ZH,
-            )
-        } else {
-            pick_alert_label(
-                BUDGET_ACTION_LABEL,
-                BUDGET_ACTION_COMPACT_LABEL,
-                BUDGET_ACTION_MINI_LABEL,
-            )
-        };
-        let style = if auth_needed || action_needed {
-            Style::default()
-                .fg(dock.alert_fg)
-                .bg(dock.alert_bg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .fg(dock.ready_fg)
-                .bg(dock.ready_bg)
-                .add_modifier(Modifier::BOLD)
+    if budget.alert_pill {
+        let (fg, bg) = match budget.tone {
+            ForeRsiTone::Ready | ForeRsiTone::Green => (dock.ready_fg, dock.ready_bg),
+            _ => (dock.alert_fg, dock.alert_bg),
         };
         render_dock_pill(
             buffer,
             Rect::new(pill_x, area.y, pill_w, 1),
             raw_label,
-            style,
+            Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
             None,
             false,
         );
         return;
     }
 
-    // Normal calm state: transparent background action row aligned with the top `工作进展` rail,
-    // featuring a soft muted icon, crisp label, and subtle right-aligned `›` affordance.
-    let (full_lbl, compact_lbl) = if is_zh {
-        (BUDGET_LABEL_ZH, BUDGET_COMPACT_LABEL_ZH)
-    } else {
-        (BUDGET_LABEL, BUDGET_COMPACT_LABEL)
-    };
-    let raw_label = if pill_w >= display_width(full_lbl).saturating_add(2) {
-        full_lbl
-    } else {
-        compact_lbl
-    };
-    let row_bg = config.palette.sidebar_bg;
-    let icon_style = Style::default().fg(dock.muted_fg).bg(row_bg);
-    let label_style = Style::default().fg(dock.action_fg).bg(row_bg);
-    let chevron_style = Style::default().fg(dock.chevron_fg).bg(row_bg);
+    let bg = config.palette.sidebar_bg;
     let inner_right = pill_x.saturating_add(pill_w);
     let show_chevron = pill_w >= display_width(raw_label).saturating_add(2);
-    let text_limit = if show_chevron {
+    let limit = if show_chevron {
         inner_right.saturating_sub(2)
     } else {
         inner_right
     };
-    let mut chars = raw_label.chars();
-    if let Some(first) = chars.next() {
-        let icon_len = first.len_utf8();
-        let after_icon = put_segment(
+    if let Some(first) = raw_label.chars().next() {
+        let len = first.len_utf8();
+        let after = put_segment(
             buffer,
             pill_x,
             area.y,
-            text_limit,
-            &raw_label[..icon_len],
-            icon_style,
+            limit,
+            &raw_label[..len],
+            Style::default().fg(dock.muted_fg).bg(bg),
         );
         put_text(
             buffer,
-            after_icon,
+            after,
             area.y,
-            text_limit.saturating_sub(after_icon),
-            &raw_label[icon_len..],
-            label_style,
+            limit.saturating_sub(after),
+            &raw_label[len..],
+            Style::default().fg(dock.action_fg).bg(bg),
         );
     }
     if show_chevron && inner_right > pill_x {
@@ -1383,18 +962,16 @@ fn render_fore_rsi_budget_bar(
             area.y,
             1,
             "›",
-            chevron_style,
+            Style::default().fg(dock.chevron_fg).bg(bg),
         );
     }
 }
 
-/// Render the pinned `▶ Resume` / `‖ Pause` / `■ Terminate` soft-tinted capsule row above the footer.
 fn render_fore_rsi_control_bar(
     buffer: &mut Buffer,
     area: Rect,
     ctrl: ForeRsiControlBar<'_>,
-    light_theme: bool,
-    _config: &ClientShellConfig,
+    light: bool,
     fore_rsi_sidebar: &mut super::ForeRsiSidebarState,
     hits: &mut ShellHitMap,
 ) {
@@ -1402,22 +979,22 @@ fn render_fore_rsi_control_bar(
         return;
     }
     let is_zh = ui_language_is_chinese();
-    let dock = SidebarDockPalette::for_theme(light_theme);
+    let dock = SidebarDockPalette::for_theme(light);
     let (inner_x, inner_w) = dock_inner_span(area);
     let full_rect = Rect::new(inner_x, area.y, inner_w, 1);
+    let busy_style = Style::default().fg(dock.muted_fg).bg(dock.pill_bg);
 
     if is_session_resuming(fore_rsi_sidebar, ctrl.session_dir.as_ref()) {
-        let raw_label = if is_zh {
-            RESUMING_LABEL_ZH
-        } else {
-            RESUMING_LABEL
-        };
         hits.sidebar_resume = area;
         render_dock_pill(
             buffer,
             full_rect,
-            raw_label,
-            Style::default().fg(dock.muted_fg).bg(dock.pill_bg),
+            if is_zh {
+                "↻ 恢复中…"
+            } else {
+                "↻ Resuming…"
+            },
+            busy_style,
             None,
             true,
         );
@@ -1427,26 +1004,24 @@ fn render_fore_rsi_control_bar(
         .stopping_status
         .or_else(|| session_stopping_mode(fore_rsi_sidebar, ctrl.session_dir.as_ref()))
     {
-        let raw_label = match (finishing, is_zh) {
-            (true, true) => FINISHING_LABEL_ZH,
-            (true, false) => FINISHING_LABEL,
-            (false, true) => PAUSING_LABEL_ZH,
-            (false, false) => PAUSING_LABEL,
+        let label = match (finishing, is_zh) {
+            (true, true) => "↻ 终止中…",
+            (true, false) => "↻ Terminating…",
+            (false, true) => "↻ 暂停中…",
+            (false, false) => "↻ Pausing…",
         };
-        render_dock_pill(
-            buffer,
-            full_rect,
-            raw_label,
-            Style::default().fg(dock.muted_fg).bg(dock.pill_bg),
-            None,
-            true,
-        );
+        render_dock_pill(buffer, full_rect, label, busy_style, None, true);
         return;
     }
 
     let left_btn = if ctrl.can_resume {
         Some((
-            if is_zh { RESUME_LABEL_ZH } else { RESUME_LABEL },
+            if is_zh {
+                "▶ 恢复运行"
+            } else {
+                "▶ Resume"
+            },
+            if is_zh { "▶ 恢复" } else { "▶ Run" },
             Style::default()
                 .fg(dock.resume_fg)
                 .bg(dock.resume_bg)
@@ -1461,7 +1036,8 @@ fn render_fore_rsi_control_bar(
         ))
     } else if ctrl.can_pause {
         Some((
-            if is_zh { PAUSE_LABEL_ZH } else { PAUSE_LABEL },
+            if is_zh { "‖ 暂停" } else { "‖ Pause" },
+            if is_zh { "‖暂停" } else { "‖Pause" },
             Style::default().fg(dock.pill_fg).bg(dock.pill_bg),
             Some(
                 Style::default()
@@ -1477,12 +1053,16 @@ fn render_fore_rsi_control_bar(
 
     let confirming =
         ctrl.can_finish && is_confirming_finish(fore_rsi_sidebar, ctrl.session_dir.as_ref());
-    let right_btn = if ctrl.can_finish {
-        let label = match (confirming, is_zh) {
-            (true, true) => CONFIRM_FINISH_LABEL_ZH,
-            (true, false) => CONFIRM_FINISH_LABEL,
-            (false, true) => FINISH_LABEL_ZH,
-            (false, false) => FINISH_LABEL,
+    let right_btn = ctrl.can_finish.then(|| {
+        let (r_full, r_short) = if is_zh {
+            ("■ 终止", "■ 终止")
+        } else {
+            ("■ Terminate", "■ Stop")
+        };
+        let (c_full, c_short) = if is_zh {
+            ("■ 确认终止", "■ 确认")
+        } else {
+            ("■ Confirm", "■ Sure?")
         };
         let (text_style, icon_style) = if confirming {
             (
@@ -1503,139 +1083,89 @@ fn render_fore_rsi_control_bar(
                 ),
             )
         };
-        Some((label, text_style, icon_style))
-    } else {
-        None
-    };
+        (r_full, r_short, c_full, c_short, text_style, icon_style)
+    });
 
     match (left_btn, right_btn) {
-        (Some((raw_label, text_style, icon_style, is_resume)), None) => {
+        (Some((l_full, _, st, ic, is_resume)), None) => {
             if is_resume {
                 hits.sidebar_resume = area;
             } else {
                 hits.sidebar_pause = area;
             }
-            render_dock_pill(buffer, full_rect, raw_label, text_style, icon_style, true);
+            render_dock_pill(buffer, full_rect, l_full, st, ic, true);
         }
-        (None, Some((raw_label, text_style, icon_style))) => {
+        (None, Some((r_full, _, c_full, _, st, ic))) => {
             hits.sidebar_finish = area;
-            render_dock_pill(buffer, full_rect, raw_label, text_style, icon_style, true);
+            render_dock_pill(
+                buffer,
+                full_rect,
+                if confirming { c_full } else { r_full },
+                st,
+                ic,
+                true,
+            );
         }
         (
-            Some((_l_default, l_style, l_icon_style, is_resume)),
-            Some((_r_default, r_style, r_icon_style)),
+            Some((l_full, l_short, l_st, l_ic, is_resume)),
+            Some((r_full, r_short, c_full, c_short, r_st, r_ic)),
         ) => {
-            let pair_candidates: &[(&str, &str, &str)] = match (is_zh, is_resume) {
-                (true, true) => &[
-                    (RESUME_LABEL_ZH, FINISH_LABEL_ZH, CONFIRM_FINISH_LABEL_ZH),
-                    (
-                        RESUME_LABEL_ZH,
-                        FINISH_LABEL_ZH,
-                        CONFIRM_FINISH_COMPACT_LABEL_ZH,
-                    ),
-                    (
-                        RESUME_COMPACT_LABEL_ZH,
-                        FINISH_LABEL_ZH,
-                        CONFIRM_FINISH_COMPACT_LABEL_ZH,
-                    ),
-                ],
-                (true, false) => &[
-                    (PAUSE_LABEL_ZH, FINISH_LABEL_ZH, CONFIRM_FINISH_LABEL_ZH),
-                    (
-                        PAUSE_LABEL_ZH,
-                        FINISH_LABEL_ZH,
-                        CONFIRM_FINISH_COMPACT_LABEL_ZH,
-                    ),
-                    (
-                        PAUSE_COMPACT_LABEL_ZH,
-                        FINISH_LABEL_ZH,
-                        CONFIRM_FINISH_COMPACT_LABEL_ZH,
-                    ),
-                ],
-                (false, true) => &[
-                    (RESUME_LABEL, FINISH_LABEL, CONFIRM_FINISH_LABEL),
-                    (RESUME_LABEL, FINISH_COMPACT_LABEL, CONFIRM_FINISH_LABEL),
-                    (
-                        RESUME_LABEL,
-                        FINISH_COMPACT_LABEL,
-                        CONFIRM_FINISH_COMPACT_LABEL,
-                    ),
-                    (
-                        RESUME_COMPACT_LABEL,
-                        FINISH_COMPACT_LABEL,
-                        CONFIRM_FINISH_COMPACT_LABEL,
-                    ),
-                ],
-                (false, false) => &[
-                    (PAUSE_LABEL, FINISH_LABEL, CONFIRM_FINISH_LABEL),
-                    (PAUSE_LABEL, FINISH_COMPACT_LABEL, CONFIRM_FINISH_LABEL),
-                    (
-                        PAUSE_LABEL,
-                        FINISH_COMPACT_LABEL,
-                        CONFIRM_FINISH_COMPACT_LABEL,
-                    ),
-                    (
-                        PAUSE_COMPACT_LABEL,
-                        FINISH_COMPACT_LABEL,
-                        CONFIRM_FINISH_COMPACT_LABEL,
-                    ),
-                ],
-            };
-            let chrome_overhead: u16 = 2;
-            let (l_raw, r_normal, r_confirm) = pair_candidates
+            let candidates = [
+                (l_full, r_full, c_full),
+                (l_full, r_short, c_full),
+                (l_full, r_short, c_short),
+                (l_short, r_short, c_short),
+            ];
+            let (l_raw, r_norm, r_conf) = candidates
                 .iter()
                 .copied()
-                .find(|&(cand_l, cand_rn, cand_rc)| {
-                    let max_r = display_width(cand_rn).max(display_width(cand_rc));
+                .find(|&(cl, crn, crc)| {
                     inner_w
-                        >= display_width(cand_l)
-                            .saturating_add(max_r)
-                            .saturating_add(chrome_overhead.saturating_mul(2))
-                            .saturating_add(1)
+                        >= display_width(cl)
+                            .saturating_add(display_width(crn).max(display_width(crc)))
+                            .saturating_add(5)
                 })
-                .unwrap_or_else(|| pair_candidates[pair_candidates.len() - 1]);
-            let r_raw = if confirming { r_confirm } else { r_normal };
-            let l_text_w = display_width(l_raw);
-            let r_text_w = display_width(r_raw);
-            let l_min = l_text_w.saturating_add(chrome_overhead);
-            let r_min = r_text_w.saturating_add(chrome_overhead);
-            let gap: u16 =
-                if inner_w >= 30 && l_min.saturating_add(r_min).saturating_add(2) <= inner_w {
-                    2
-                } else {
-                    1
-                };
+                .unwrap_or(candidates[3]);
+            let r_raw = if confirming { r_conf } else { r_norm };
+            let (ltw, rtw) = (display_width(l_raw), display_width(r_raw));
+            let (lmin, rmin) = (ltw.saturating_add(2), rtw.saturating_add(2));
+            let gap = if inner_w >= 30 && lmin.saturating_add(rmin).saturating_add(2) <= inner_w {
+                2
+            } else {
+                1
+            };
             let avail = inner_w.saturating_sub(gap);
-            let (l_pill_w, r_pill_w) = if l_min.saturating_add(r_min) <= avail {
-                let half_l = avail / 2;
-                let half_r = avail.saturating_sub(half_l);
-                if l_min <= half_l && r_min <= half_r {
-                    (half_l, half_r)
-                } else if r_min > half_r {
-                    (avail.saturating_sub(r_min), r_min)
+            let (lw, rw) = if lmin.saturating_add(rmin) <= avail {
+                let (hl, hr) = (avail / 2, avail.saturating_sub(avail / 2));
+                if lmin <= hl && rmin <= hr {
+                    (hl, hr)
+                } else if rmin > hr {
+                    (avail.saturating_sub(rmin), rmin)
                 } else {
-                    (l_min, avail.saturating_sub(l_min))
+                    (lmin, avail.saturating_sub(lmin))
                 }
-            } else if l_text_w.saturating_add(r_text_w) <= avail {
-                let extra = avail.saturating_sub(l_text_w.saturating_add(r_text_w));
-                let l_extra = extra / 2;
+            } else if ltw.saturating_add(rtw) <= avail {
+                let extra = avail.saturating_sub(ltw.saturating_add(rtw));
                 (
-                    l_text_w.saturating_add(l_extra),
-                    r_text_w.saturating_add(extra.saturating_sub(l_extra)),
+                    ltw.saturating_add(extra / 2),
+                    rtw.saturating_add(extra - extra / 2),
                 )
             } else {
-                let half_l = avail / 2;
-                (half_l, avail.saturating_sub(half_l))
+                (avail / 2, avail.saturating_sub(avail / 2))
             };
-
-            let l_rect = Rect::new(inner_x, area.y, l_pill_w, 1);
-            render_dock_pill(buffer, l_rect, l_raw, l_style, l_icon_style, true);
-
-            let r_x = l_rect.right().saturating_add(gap);
-            if r_pill_w > 0 && r_x < area.right() {
-                let r_rect = Rect::new(r_x, area.y, r_pill_w.min(area.right() - r_x), 1);
-                render_dock_pill(buffer, r_rect, r_raw, r_style, r_icon_style, true);
-                hits.sidebar_finish = Rect::new(r_x, area.y, area.right().saturating_sub(r_x), 1);
+            let l_rect = Rect::new(inner_x, area.y, lw, 1);
+            render_dock_pill(buffer, l_rect, l_raw, l_st, l_ic, true);
+            let rx = l_rect.right().saturating_add(gap);
+            if rw > 0 && rx < area.right() {
+                render_dock_pill(
+                    buffer,
+                    Rect::new(rx, area.y, rw.min(area.right() - rx), 1),
+                    r_raw,
+                    r_st,
+                    r_ic,
+                    true,
+                );
+                hits.sidebar_finish = Rect::new(rx, area.y, area.right().saturating_sub(rx), 1);
             }
             let l_hit = Rect::new(area.x, area.y, l_rect.right().saturating_sub(area.x), 1);
             if is_resume {

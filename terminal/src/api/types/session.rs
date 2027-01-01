@@ -31,3 +31,8 @@ pub struct SessionSnapshot {
 fn is_zero(value: &usize) -> bool {
     *value == 0
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarModelSetParams {
+    pub model: crate::protocol::ForeRsiSidebarModel,
+}

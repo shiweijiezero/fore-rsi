@@ -131,6 +131,8 @@ mod tests {
             "pane.release_agent",
             "pane.close",
             "popup.close",
+            "sidebar.model.set",
+            "sidebar.model.clear",
         ]
         .into_iter()
         .collect::<BTreeSet<_>>();

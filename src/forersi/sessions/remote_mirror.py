@@ -995,6 +995,7 @@ class RemoteSessionMirror:
         if (
             "runtime/workflow.json" in changed_paths
             or "runtime/agent_states.json" in changed_paths
+            or "runtime/view_state.json" in changed_paths
             or any(
                 p.startswith(("runtime/harnesses/", "runtime/turn_senders/")) for p in changed_paths
             )

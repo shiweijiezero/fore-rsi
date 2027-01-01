@@ -21,7 +21,12 @@ from forersi.config import Config, user_state_dir
 from forersi.sessions.manager import get_workflow_session_directory
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import process_create_time
-from forersi.utils.terminal import ensure_terminal_pane, terminal_socket_path
+from forersi.utils.terminal import (
+    ensure_terminal_pane,
+    set_terminal_sidebar_model,
+    terminal_session_snapshot,
+    terminal_socket_path,
+)
 
 __all__ = [
     "enclosing_viewer_pane_alive",
@@ -38,11 +43,13 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
     """Create or reuse the session's `Work progress` pane and return its `workspace_id`."""
     from forersi.config import read_ui_language, ui_language_path
     from forersi.ui.tui.work_progress.panels.sidebar_controls import format_sidebar_workflow_status
+    from forersi.ui.tui.work_progress.panels.sidebar_model import build_sidebar_view_model
     from forersi.ui.tui.work_progress.session.pause_recovery import (
         diagnose_session_pause,
         resolve_sidebar_budget_attention,
     )
     from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
+    from forersi.workflow_runtimes.monitoring.view_state import read_view_state_snapshot
     from forersi.workflow_runtimes.types import WorkflowState
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -123,6 +130,25 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
         command=[sys.executable, "-P", *entry, session_name],
         environment=pane_env,
     )
+    with suppress(OSError, ValueError):
+        snap = await terminal_session_snapshot(session_name)
+        raw_panes = snap.get("panes") if isinstance(snap, dict) else None
+        panes_list = (
+            [p for p in raw_panes if isinstance(p, dict)] if isinstance(raw_panes, list) else []
+        )
+        root_vs = await asyncio.to_thread(read_view_state_snapshot, session_dir)
+        seed_model = build_sidebar_view_model(
+            root_session_directory=session_dir,
+            progress_pane_id=str(pane.get("pane_id") or ""),
+            raw_terminal_panes=panes_list,
+            workflow_status=workflow_status,
+            budget_attention=budget_attention,
+            can_resume=can_resume,
+            can_pause=can_pause,
+            can_finish=can_finish,
+            view_state=root_vs,
+        )
+        await set_terminal_sidebar_model(session_name, seed_model)
     return pane["workspace_id"]
 
 

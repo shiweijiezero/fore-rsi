@@ -37,7 +37,6 @@ clap_complete = "4.5"
 crossterm = "0.29"
 ctrlc = { version = "3", features = ["termination"] }
 interprocess = "2.4.2"
-jsonc-parser = { version = "0.33.1", default-features = false, features = ["cst", "serde_json"] }
 libc = "0.2"
 portable-pty = "=0.9.0"
 png = "0.17"
@@ -50,7 +49,6 @@ sha2 = "0.10"
 time = { version = "0.3.47", features = ["formatting"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "signal", "net"] }
 toml = "0.8"
-toml_edit = "0.22"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unicode-width = "0.2"
@@ -58,9 +56,6 @@ unicode-segmentation = "1.13.1"
 
 [patch.crates-io]
 portable-pty = { path = "vendor/portable-pty" }
-
-[target.'cfg(unix)'.dependencies]
-signal-hook = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 # UTF-16 SDDL input for interprocess security descriptors.

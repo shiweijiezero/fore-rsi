@@ -152,6 +152,7 @@ def _apply_agy_status_snapshot_in_memory(
             and grace_elapsed
         ):
             runtime.active_turn = False
+            runtime.last_turn_activity_unix_ms = int(time.time() * 1000)
             runtime.pre_invocation_seen = False
             if runtime.workflow_turn_active and not runtime.has_ready_steers:
                 runtime.workflow_turn_active = False
@@ -173,6 +174,7 @@ def _apply_agy_status_snapshot_in_memory(
             runtime.awaiting_start_deadline = None
             runtime.awaiting_background_tasks = False
             runtime.active_turn = False
+            runtime.last_turn_activity_unix_ms = int(time.time() * 1000)
             runtime.pre_invocation_seen = False
             runtime.error_since = None
             runtime.workflow_turn_active = False
@@ -311,6 +313,7 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                     runtime.changed.notify_all()
                 disk_plan.notify_ui = True
                 if injected:
+<<<<<<< HEAD
                     response_payload = {"injectSteps": injected}
             else:
                 runtime.active_turn = True
@@ -321,6 +324,21 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 runtime.error_since = None
                 runtime.changed.notify_all()
                 disk_plan.notify_ui = True
+=======
+                    return JSONResponse({"injectSteps": injected})
+                return JSONResponse({})
+            runtime.active_turn = True
+            runtime.last_turn_activity_unix_ms = int(time.time() * 1000)
+            runtime.pre_invocation_seen = True
+            runtime.awaiting_background_tasks = False
+            runtime.background_wait_deadline = None
+            runtime.idle_since = None
+            runtime.error_since = None
+            runtime.changed.notify_all()
+            if runtime.on_model_selection_changed is not None:
+                runtime.on_model_selection_changed()
+            return JSONResponse({})
+>>>>>>> 76a4a09e0 ([Refactor] [Terminal] Single-writer view_state, Python sidebar model, and thin Rust renderer)
 
         elif event_name == "PreToolUse":
             tool_call = payload.get("toolCall")
@@ -403,8 +421,76 @@ async def handle_agy_turn_event(runtime: AntigravityAgentRuntime, request: Reque
                 ):
                     steered_msgs = [text.strip() for text in runtime.drain_unconsumed_steers()]
                     runtime.changed.notify_all()
+<<<<<<< HEAD
                     disk_plan.notify_ui = True
                     response_payload = {"decision": "continue", "reason": "\n\n".join(steered_msgs)}
+=======
+                    if runtime.on_model_selection_changed is not None:
+                        runtime.on_model_selection_changed()
+                    return JSONResponse(
+                        {"decision": "continue", "reason": "\n\n".join(steered_msgs)}
+                    )
+                runtime.headless_awaiting_background = bool(
+                    accepted
+                    and not fully_idle
+                    and not runtime.step_completed
+                    and not runtime.completed_step_cancelled
+                    and not runtime.headless_steer_preempted
+                )
+                if (
+                    not accepted
+                    and not runtime.headless_steer_preempted
+                    and runtime.headless_process is not None
+                ):
+                    runtime.headless_stop_error = (
+                        error_detail or f"Antigravity turn ended: {reason}."
+                    )
+                if runtime.on_model_selection_changed is not None:
+                    runtime.on_model_selection_changed()
+                return JSONResponse({})
+            runtime.active_turn = False
+            runtime.last_turn_activity_unix_ms = int(time.time() * 1000)
+            runtime.pre_invocation_seen = False
+            runtime.idle_since = None
+            runtime.error_since = None
+            if accepted:
+                runtime.acknowledge_turn_start()
+            else:
+                runtime.awaiting_turn_start = False
+                runtime.awaiting_start_deadline = None
+            if fully_idle:
+                runtime.sync_owned_conversations()
+            if runtime.workflow_turn_active:
+                if not accepted:
+                    runtime.failure = error_detail or f"Antigravity turn ended: {reason}."
+                    runtime.awaiting_background_tasks = False
+                    runtime.background_wait_deadline = None
+                    runtime.workflow_turn_active = False
+                    runtime.completed_step_cancelled = False
+                elif (
+                    runtime.awaiting_turn_start
+                    or runtime.has_ready_steers
+                    or runtime.tui_preempt_cancelled
+                    or runtime.pending_delivery == "steer"
+                    or runtime.pending_input_count > 0
+                ):
+                    runtime.awaiting_background_tasks = False
+                    runtime.background_wait_deadline = None
+                elif (
+                    not fully_idle
+                    and not runtime.step_completed
+                    and not runtime.completed_step_cancelled
+                ):
+                    # Stage: `agy` backgrounds commands exceeding `WaitMsBeforeAsync` (10s) and
+                    # prompts the model to pause its invocation until reactive task wakeup.
+                    now_mono = time.monotonic()
+                    runtime.awaiting_background_tasks = True
+                    runtime.background_wait_started_wall = time.time()
+                    runtime.background_wait_started_mono = now_mono
+                    runtime.background_wait_deadline = (
+                        now_mono + runtime.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS
+                    )
+>>>>>>> 76a4a09e0 ([Refactor] [Terminal] Single-writer view_state, Python sidebar model, and thin Rust renderer)
                 else:
                     runtime.headless_awaiting_background = bool(
                         accepted

@@ -43,6 +43,10 @@ from forersi.ui.tui.work_progress.panels.detail_widgets import (
     format_action_button,
 )
 from forersi.ui.tui.work_progress.panels.modals import CoordinatorRefreshModal
+from forersi.ui.tui.work_progress.panels.sidebar_model import (
+    build_sidebar_view_model,
+    publish_sidebar_view_model,
+)
 from forersi.ui.tui.work_progress.session.pause_recovery import (
     PauseAlertTarget,
     build_pause_bar_spec,
@@ -76,6 +80,10 @@ from forersi.workflow_runtimes.exploration_pool.task_state import TaskBudgets, T
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )
+from forersi.workflow_runtimes.monitoring.view_state import (
+    ViewStateSnapshot,
+    read_view_state_snapshot,
+)
 from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
 
@@ -98,6 +106,7 @@ __all__ = [
     "resolve_inner_target_directory",
     "resolve_viewed_inner_session_name",
     "sync_masthead_tab_labels",
+    "sync_terminal_sidebar_model",
 ]
 
 type SidebarControlTuple = tuple[bool, bool, bool, str, str, str, str, str, str]
@@ -426,6 +435,55 @@ async def publish_sidebar_resume_metadata(
     except (OSError, subprocess.CalledProcessError) as exc:
         logger.debug("Skipping sidebar resume metadata sync: {}", exc)
         return prior_controls
+
+
+async def sync_terminal_sidebar_model(
+    root_session_directory: Path,
+    *,
+    can_resume: bool,
+    can_pause: bool,
+    can_finish: bool,
+    workflow_status: str,
+    budget_attention: str,
+    alert_target: PauseAlertTarget | None,
+    viewed_inner: str,
+    inner_sessions: Sequence[InnerSessionSummary],
+    view_state: ViewStateSnapshot | None = None,
+    prior_digest: str | None = None,
+) -> str | None:
+    """Build and push the Python-owned `ForeRsiSidebarModel` over `herdr.sock` when changed."""
+    if not inside_forersi_pane():
+        return prior_digest
+    hs = active_terminal_session_name(root_session_directory.name)
+    if not (hp := await _progress_pane_id(hs)):
+        return prior_digest
+    snap = await terminal_session_snapshot(hs)
+    raw_panes = snap.get("panes") if isinstance(snap, Mapping) else None
+    panes_list = (
+        [p for p in raw_panes if isinstance(p, Mapping)] if isinstance(raw_panes, list) else []
+    )
+    root_vs = view_state
+    if root_vs is None or Path(root_vs.session_dir).resolve() != root_session_directory.resolve():
+        root_vs = await asyncio.to_thread(read_view_state_snapshot, root_session_directory)
+    model = build_sidebar_view_model(
+        root_session_directory=root_session_directory,
+        progress_pane_id=hp,
+        raw_terminal_panes=panes_list,
+        workflow_status=workflow_status,
+        budget_attention=budget_attention,
+        can_resume=can_resume,
+        can_pause=can_pause,
+        can_finish=can_finish,
+        alert_target=alert_target,
+        viewed_inner=viewed_inner,
+        inner_sessions=inner_sessions,
+        view_state=root_vs,
+    )
+    try:
+        return await publish_sidebar_view_model(hs, model, prior_digest=prior_digest)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        logger.debug("Skipping sidebar.model.set sync: {}", exc)
+        return prior_digest
 
 
 async def build_budget_settings_modal(

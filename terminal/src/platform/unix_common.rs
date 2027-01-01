@@ -186,7 +186,7 @@ fn monotonic_millis() -> u64 {
         .saturating_add(1)
 }
 
-fn record_server_hangup() {
+extern "C" fn handle_server_hangup(_sig: libc::c_int) {
     LAST_SERVER_HANGUP_MS.store(monotonic_millis(), std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -210,10 +210,18 @@ pub(crate) fn server_hangup_is_recent() -> bool {
 /// child processes keep normal hangup behavior.
 pub(crate) fn ignore_server_hangup() {
     // Record before async pane-exit handling, even if Tokio has not polled SIGHUP yet.
-    if let Err(err) =
-        unsafe { signal_hook::low_level::register(libc::SIGHUP, record_server_hangup) }
-    {
-        tracing::warn!(%err, "failed to install SIGHUP handler");
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = handle_server_hangup as *const () as libc::sighandler_t;
+    action.sa_flags = libc::SA_RESTART;
+    let res = unsafe {
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut())
+    };
+    if res != 0 {
+        tracing::warn!(
+            err = %std::io::Error::last_os_error(),
+            "failed to install SIGHUP handler"
+        );
     }
 }
 

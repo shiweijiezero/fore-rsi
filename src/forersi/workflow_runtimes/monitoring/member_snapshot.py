@@ -42,6 +42,7 @@ from forersi.sessions.location import owns_native_harness_storage
 from forersi.utils.paths import read_json_object, write_private_text
 from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.handoffs.briefing import check_boundary_rotation_due
+from forersi.workflow_runtimes.monitoring.view_state import publish_workflow_view_state
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -857,6 +858,12 @@ def _publish_workflow_agent_states_locked(
                     states_file,
                     error,
                 )
+            publish_workflow_view_state(
+                workflow,
+                members=[e for e in raw_members if isinstance(e, Mapping)],
+                paused_all=effective_paused,
+                completed_all=effective_completed,
+            )
         return
 
     payload_obj: dict[str, object] = {
@@ -903,6 +910,12 @@ def _publish_workflow_agent_states_locked(
         and current_signature is not None
         and workflow.last_published_states_entry == (current_signature, payload)
     ):
+        publish_workflow_view_state(
+            workflow,
+            members=members,
+            paused_all=effective_paused,
+            completed_all=effective_completed,
+        )
         return
     try:
         write_private_text(states_file, payload)
@@ -910,6 +923,12 @@ def _publish_workflow_agent_states_locked(
         workflow.last_published_states_entry = ((new_st.st_mtime_ns, new_st.st_size), payload)
     except OSError as error:
         logger.warning("Failed to persist agent_states snapshot {}: {}", states_file, error)
+    publish_workflow_view_state(
+        workflow,
+        members=members,
+        paused_all=effective_paused,
+        completed_all=effective_completed,
+    )
 
 
 def _project_team_member_listing(

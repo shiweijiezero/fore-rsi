@@ -937,6 +937,9 @@ pub struct ClientShellSnapshot {
     /// Current pane, tab and workspace IDs whose close action would remove a workflow pane.
     #[serde(default)]
     pub protected_close_targets: std::collections::BTreeSet<String>,
+    /// Optional Python-authored ForeRSI sidebar domain view model pushed over `herdr.sock`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fore_rsi_sidebar: Option<super::ForeRsiSidebarModel>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2827,6 +2830,7 @@ mod tests {
                 action: ClientShellCommandAction::Shell,
                 description: Some("deploy".into()),
             }],
+            fore_rsi_sidebar: None,
         }));
         let encoded = bincode::serde::encode_to_vec(&msg, bincode::config::standard()).unwrap();
         let (decoded, _): (ServerMessage, _) =

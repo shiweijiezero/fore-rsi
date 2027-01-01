@@ -120,6 +120,8 @@ operations::define_operations! {
     PaneWaitForOutput(PaneWaitForOutputParams) => "pane.wait_for_output", false, false;
     PaneEnsure(PaneEnsureParams) => "pane.ensure", true, false;
     PaneRemove(PaneRemoveParams) => "pane.remove", true, false;
+    SidebarModelSet(SidebarModelSetParams) => "sidebar.model.set", true, false;
+    SidebarModelClear(EmptyParams) => "sidebar.model.clear", true, false;
 }
 
 #[cfg(test)]

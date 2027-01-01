@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -1493,6 +1493,7 @@ class NodeStatusProjection:
     completed: bool = False
     terminal_stopped: bool = False
     language: UiLanguage = "en"
+    spot_checking_node_ids: frozenset[str] = frozenset()
 
     def status_map(self) -> dict[str, NodeVisualState]:
         return dict(self.by_id)
@@ -1536,6 +1537,7 @@ class NodeStatusProjection:
             self.completed,
             self.terminal_stopped,
             self.language,
+            self.spot_checking_node_ids,
         )
 
 
@@ -1562,6 +1564,15 @@ def item_matches_provisional_seat(
     )
 
 
+def _is_spot_check_member(member: AgentMemberSnapshot) -> bool:
+    if member.workgroup != "checkers" and member.role != "Checker":
+        return False
+    if member.state != "running":
+        return False
+    step = (member.step or "").strip().lower()
+    return "spot_check" in step or "spot-check" in step
+
+
 def _item_visual(
     item: ExplorationItem,
     team: AgentTeamSnapshot,
@@ -1573,6 +1584,7 @@ def _item_visual(
     done: bool,
     term_stop: bool,
     lang: UiLanguage,
+    spot_checking_ids: Collection[str] = (),
 ) -> NodeVisualState:
     def tr(key: str) -> str:
         return _i18n.translate(key, lang)
@@ -1611,7 +1623,28 @@ def _item_visual(
     else:
         st = item.status
 
-    sp = _subphase(item, st, team, tctx, live, done, term_stop)
+    eid = item.exploration_id
+    is_spot_checking = (
+        live
+        and not done
+        and not term_stop
+        and not item.branch_stop_reason
+        and eid is not None
+        and (
+            eid in spot_checking_ids
+            or any(_is_spot_check_member(m) and eid in m.item_ids for m in team.members)
+        )
+    )
+    sp = _subphase(
+        item,
+        st,
+        team,
+        tctx,
+        live,
+        done,
+        term_stop,
+        spot_checking=is_spot_checking,
+    )
     inact = None
     if st in _i18n.ACTIVE_STATUSES or st == "queued_for_experiment" or sp is not None:
         inact = (
@@ -1646,6 +1679,8 @@ def _item_visual(
         if (inact and sp not in ("awaiting_quota", "awaiting_auth"))
         else ph_lbl
     )
+    if is_spot_checking and sp != "reviewing":
+        lbl = f"{lbl} · {'抽检中' if lang == 'zh' else 'Spot-checking'}"
     wrk = (
         live
         and not item.branch_stop_reason
@@ -1677,6 +1712,33 @@ def _item_visual(
         spot_checking=bool(spot_checker),
         spot_checker=spot_checker,
     )
+<<<<<<< HEAD
+=======
+    return NodeVisualState(st, sp, gl, col, lbl, ph_lbl, inact, blocker, wrk, is_spot_checking)
+
+
+def _selecting_live_step(item: ExplorationItem, team: AgentTeamSnapshot) -> str | None:
+    """Return the bound Explorer's live cognitive step (`study`, `reflect`, `select_direction`) for a `selecting` node."""
+    eid = item.exploration_id
+    if not eid:
+        return None
+    for m in team.members:
+        if m.workgroup in ("experimenters", "checkers") or m.role in ("Experimenter", "Checker"):
+            continue
+        if eid in m.item_ids:
+            step = (m.step or m.slot_stage or "").strip().lower()
+            if step in ("study", "reflect", "select_direction"):
+                return step
+    if item.explorer_name:
+        wh, bare = split_member_reference(item.explorer_name)
+        ewg = item.workgroup_name or wh or ""
+        for m in team.members:
+            if (m.agent == bare or bare in m.prior_agents) and (not ewg or m.workgroup == ewg):
+                step = (m.step or m.slot_stage or "").strip().lower()
+                if step in ("study", "reflect", "select_direction"):
+                    return step
+    return None
+>>>>>>> 76a4a09e0 ([Refactor] [Terminal] Single-writer view_state, Python sidebar model, and thin Rust renderer)
 
 
 def _alert_sp(ms: Sequence[AgentMemberSnapshot]) -> _i18n.LiveItemSubphase | None:
@@ -1693,6 +1755,8 @@ def _subphase(
     live: bool,
     done: bool,
     term_stop: bool,
+    *,
+    spot_checking: bool = False,
 ) -> _i18n.LiveItemSubphase | None:
     if item.exploration_id is None or item.branch_stop_reason or done or term_stop:
         return None
@@ -1737,12 +1801,16 @@ def _subphase(
         exps = [m for m in bound if m.workgroup == "experimenters" or m.role == "Experimenter"]
         return _alert_sp(exps) if (exps and not any(m.state == "running" for m in exps)) else None
     if live and st in ("exploring", "approved"):
-        if any(p == "reviewing" for p, _ in tctx.live_turn_starts_by_node.get(eid, ())) or any(
+        has_blocking_checker = any(
             (m.workgroup == "checkers" or m.role == "Checker")
             and m.state == "running"
-            and (m.step or "").strip().lower() not in ("spot_check_node", "spot_check")
+            and not _is_spot_check_member(m)
             for m in bound
-        ):
+        )
+        if (
+            not spot_checking
+            and any(p == "reviewing" for p, _ in tctx.live_turn_starts_by_node.get(eid, ()))
+        ) or has_blocking_checker:
             return "reviewing"
         if any(m.slot_stage == "blind_check" or m.step == "blind_check" for m in bound):
             if (
@@ -1971,8 +2039,10 @@ def build_node_status_projection(
     completed: bool,
     terminal_stopped: bool,
     language: UiLanguage,
+    spot_checking_node_ids: Collection[str] = (),
 ) -> NodeStatusProjection:
     by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
+    spot_set = frozenset(spot_checking_node_ids)
     prov = _provisional_nodes(team_snapshot, items, phase_timing_context, live, completed)
     vis = tuple(
         (
@@ -1988,12 +2058,13 @@ def build_node_status_projection(
                 completed,
                 terminal_stopped,
                 language,
+                spot_set,
             ),
         )
         for it in items
         if it.exploration_id is not None
     )
-    return NodeStatusProjection(prov, vis, live, completed, terminal_stopped, language)
+    return NodeStatusProjection(prov, vis, live, completed, terminal_stopped, language, spot_set)
 
 
 def build_active_nodes_timing_signature(

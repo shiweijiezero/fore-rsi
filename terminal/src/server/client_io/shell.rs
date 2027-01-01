@@ -231,6 +231,7 @@ pub(in crate::server) fn snapshot_with_completions(
         panes,
         agents,
         commands: app.client_shell_command_manifest(),
+        fore_rsi_sidebar: app.state.fore_rsi_sidebar.clone(),
     };
     (shell, completions)
 }

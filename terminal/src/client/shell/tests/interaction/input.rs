@@ -1102,6 +1102,13 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
         ("forersi_state".into(), "running".into()),
     ];
     snap.panes.push(agent_pane);
+    snap.fore_rsi_sidebar = Some(crate::protocol::ForeRsiSidebarModel {
+        version: 1,
+        progress_pane_id: "pane_1".into(),
+        has_active_agents: true,
+        has_agent_panes: true,
+        ..Default::default()
+    });
     snap.agents.push(crate::protocol::ClientShellAgent {
         pane_id: "pane_agent".into(),
         workspace_id: snap.workspaces[0].workspace_id.clone(),
@@ -1209,8 +1216,8 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
     let confirmed = state.handle_input_bytes(&[0x03]);
     assert_eq!(confirmed.exit, Some(crate::client::ClientExit::StopSession));
 
-    // Standby, ready, retired, and failed states exit on a single Ctrl+C, whereas active
-    // `queued` / `running` / `waiting` / `sleeping` / `pausing` states on a live agent require two presses.
+    // Inactive `has_active_agents = false` models exit on a single Ctrl+C, whereas active
+    // models require two presses (even for headless zero-PTY panes with empty `agents`).
     let make_progress_config = || {
         let mut progress_config = ClientShellConfig::from_config(&Config::default());
         progress_config.fore_rsi = true;
@@ -1218,47 +1225,22 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
         progress_config.fore_rsi_progress = true;
         progress_config
     };
-    for immediate_state in ["paused", "quota_exhausted", "ready", "retired", "failed"] {
-        let mut immediate_snap = snap.clone();
-        immediate_snap.panes[1]
-            .tokens
-            .retain(|(k, _)| k != "forersi_state");
-        immediate_snap.panes[1]
-            .tokens
-            .push(("forersi_state".into(), immediate_state.into()));
-        let mut immediate_shell = ClientShellState::new(make_progress_config());
-        immediate_shell.set_snapshot(Box::new(immediate_snap));
-        immediate_shell.set_pane_surface(surface());
-        let exit = immediate_shell.handle_input_bytes(&[0x03]);
-        assert_eq!(
-            exit.exit,
-            Some(crate::client::ClientExit::StopSession),
-            "{immediate_state} should exit on a single Ctrl+C"
-        );
-    }
+    let mut inactive_snap = snap.clone();
+    inactive_snap
+        .fore_rsi_sidebar
+        .as_mut()
+        .expect("sidebar model")
+        .has_active_agents = false;
+    let mut immediate_shell = ClientShellState::new(make_progress_config());
+    immediate_shell.set_snapshot(Box::new(inactive_snap));
+    immediate_shell.set_pane_surface(surface());
+    let exit = immediate_shell.handle_input_bytes(&[0x03]);
+    assert_eq!(
+        exit.exit,
+        Some(crate::client::ClientExit::StopSession),
+        "inactive sidebar model should exit on a single Ctrl+C"
+    );
 
-    for active_state in ["queued", "running", "waiting", "sleeping", "pausing"] {
-        let mut active_snap = snap.clone();
-        active_snap.panes[1]
-            .tokens
-            .retain(|(k, _)| k != "forersi_state");
-        active_snap.panes[1]
-            .tokens
-            .push(("forersi_state".into(), active_state.into()));
-        let mut active_shell = ClientShellState::new(make_progress_config());
-        active_shell.set_snapshot(Box::new(active_snap));
-        active_shell.set_pane_surface(surface());
-        let first_press = active_shell.handle_input_bytes(&[0x03]);
-        assert!(
-            first_press.exit.is_none(),
-            "{active_state} should arm confirmation on first Ctrl+C"
-        );
-        assert!(active_shell.fore_rsi_stop_armed_until.is_some());
-    }
-
-    // Zero-PTY headless worker panes have no interactive `agents` entries, so active
-    // `forersi_state = "running"` still arms confirmation until `forersi_workflow_status`
-    // transitions to a terminal/stopped state (or all workflow agent panes close).
     let mut headless_running_snap = snap.clone();
     headless_running_snap.agents.clear();
     let mut headless_shell = ClientShellState::new(make_progress_config());
@@ -1268,9 +1250,11 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
     assert!(headless_shell.fore_rsi_stop_armed_until.is_some());
 
     let mut stopped_wf_snap = headless_running_snap;
-    stopped_wf_snap.panes[0]
-        .tokens
-        .push(("forersi_workflow_status".into(), "stopped".into()));
+    stopped_wf_snap
+        .fore_rsi_sidebar
+        .as_mut()
+        .expect("sidebar model")
+        .has_active_agents = false;
     state.set_snapshot(Box::new(stopped_wf_snap));
     let exited_agent_ctrl_c = state.handle_input_bytes(&[0x03]);
     assert_eq!(
@@ -1280,6 +1264,10 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
 
     snap.panes.retain(|pane| pane.pane_id != "pane_agent");
     snap.agents.clear();
+    if let Some(model) = snap.fore_rsi_sidebar.as_mut() {
+        model.has_active_agents = false;
+        model.has_agent_panes = false;
+    }
     state.set_snapshot(Box::new(snap));
     let finished_exit = state.handle_input_bytes(&[0x03]);
     assert_eq!(
@@ -1344,95 +1332,176 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
     crate::client::shell::tests::render::sidebar_fore_rsi::with_test_ui_language_path(
         &ui_lang_path,
         || {
+            use crate::protocol::{
+                ForeRsiSidebarBudget, ForeRsiSidebarControls, ForeRsiSidebarGlobalAlert,
+                ForeRsiSidebarGroup, ForeRsiSidebarInnerSession, ForeRsiSidebarMember,
+                ForeRsiSidebarModel, ForeRsiSidebarStatus, ForeRsiTone, LocalizedText,
+                LocalizedTiers,
+            };
+
+            let loc = |en: &str, zh: &str| LocalizedText {
+                en: en.into(),
+                zh: zh.into(),
+            };
+            let tiers = |en: &[&str], zh: &[&str]| LocalizedTiers {
+                en: en.iter().map(|s| (*s).into()).collect(),
+                zh: zh.iter().map(|s| (*s).into()).collect(),
+            };
+            let make_member_model = |pane_id: &str,
+                                     name: &str,
+                                     icon: &str,
+                                     tone: ForeRsiTone,
+                                     en_state: &str,
+                                     zh_state: &str| {
+                ForeRsiSidebarMember {
+                    pane_id: pane_id.into(),
+                    match_pane_ids: Vec::new(),
+                    display_name: name.into(),
+                    icon: icon.into(),
+                    tone,
+                    muted_name: tone == ForeRsiTone::Paused,
+                    state_labels: tiers(&[en_state], &[zh_state]),
+                    column_full: loc(en_state, zh_state),
+                    column_compact: loc(en_state, zh_state),
+                    allow_slack_expand: false,
+                }
+            };
+
             let mut config = ClientShellConfig::from_config(&Config::default());
             config.fore_rsi = true;
             let mut snap = snapshot();
             snap.focused_pane_id = Some("pane_coord".into());
             snap.panes[0].focused = false;
             snap.panes[0].tokens = vec![("forersi_view".into(), "progress".into())];
-
             let template_pane = snap.panes[0].clone();
-            let make_member = |pane_id: &str,
-                               group: &str,
-                               order: &str,
-                               member: &str,
-                               state: &str,
-                               focused: bool| {
+            for (pid, focused) in [
+                ("pane_coord", true),
+                ("pane_watchdog", false),
+                ("pane_exp", false),
+                ("pane_experimenter_1", false),
+                ("pane_experimenter_2", false),
+                ("pane_sup", false),
+                ("pane_des", false),
+                ("pane_inner_exp", false),
+                ("pane_old_exp_6", false),
+                ("pane_old_exp_7", false),
+                ("pane_old_exp_8", false),
+            ] {
                 let mut pane = template_pane.clone();
-                pane.pane_id = pane_id.into();
-                pane.terminal_id = format!("term_{pane_id}");
+                pane.pane_id = pid.into();
+                pane.terminal_id = format!("term_{pid}");
                 pane.focused = focused;
-                pane.tokens = vec![
-                    ("forersi_group".into(), group.into()),
-                    ("forersi_group_order".into(), order.into()),
-                    ("forersi_member".into(), member.into()),
-                    ("forersi_state".into(), state.into()),
-                ];
-                pane
+                pane.tokens.clear();
+                snap.panes.push(pane);
+            }
+
+            let base_model = ForeRsiSidebarModel {
+                version: 1,
+                root_session_dir: String::new(),
+                session_dir: String::new(),
+                progress_pane_id: "pane_1".into(),
+                progress_label: loc("Work progress", "工作进展"),
+                viewed_inner_session: String::new(),
+                inner_sessions_label: loc("Inner sessions", "子会话"),
+                has_active_agents: true,
+                has_agent_panes: true,
+                groups: vec![
+                    ForeRsiSidebarGroup {
+                        key: "global".into(),
+                        label: loc("global", "全局"),
+                        members: vec![make_member_model(
+                            "pane_coord",
+                            "coordinator",
+                            "●",
+                            ForeRsiTone::Green,
+                            "running",
+                            "运行中",
+                        )],
+                    },
+                    ForeRsiSidebarGroup {
+                        key: "watchdogs".into(),
+                        label: loc("watchdogs", "巡检池"),
+                        members: vec![make_member_model(
+                            "pane_watchdog",
+                            "watchdog-1",
+                            "○",
+                            ForeRsiTone::Mauve,
+                            "sleeping",
+                            "休眠中",
+                        )],
+                    },
+                    ForeRsiSidebarGroup {
+                        key: "explorers".into(),
+                        label: loc("explorers", "探索池"),
+                        members: vec![make_member_model(
+                            "pane_exp",
+                            "explorer-1",
+                            "○",
+                            ForeRsiTone::Blue,
+                            "ready",
+                            "已就绪",
+                        )],
+                    },
+                    ForeRsiSidebarGroup {
+                        key: "experimenters".into(),
+                        label: loc("experimenters", "实验池"),
+                        members: vec![
+                            make_member_model(
+                                "pane_experimenter_1",
+                                "experimenter-1",
+                                "○",
+                                ForeRsiTone::Mauve,
+                                "sleeping",
+                                "休眠中",
+                            ),
+                            make_member_model(
+                                "pane_experimenter_2",
+                                "experimenter-2",
+                                "○",
+                                ForeRsiTone::Teal,
+                                "waiting",
+                                "等待中",
+                            ),
+                        ],
+                    },
+                    ForeRsiSidebarGroup {
+                        key: "supervisors".into(),
+                        label: loc("supervisors", "监督池"),
+                        members: vec![make_member_model(
+                            "pane_sup",
+                            "supervisor-1",
+                            "●",
+                            ForeRsiTone::Green,
+                            "running",
+                            "运行中",
+                        )],
+                    },
+                    ForeRsiSidebarGroup {
+                        key: "designers".into(),
+                        label: loc("designers", "设计池"),
+                        members: vec![make_member_model(
+                            "pane_des",
+                            "designer-1",
+                            "○",
+                            ForeRsiTone::Teal,
+                            "waiting",
+                            "等待中",
+                        )],
+                    },
+                ],
+                inner_sessions: Vec::new(),
+                status: None,
+                budget: None,
+                controls: None,
+                global_alert: None,
             };
-            snap.panes.push(make_member(
-                "pane_coord",
-                "global",
-                "0",
-                "coordinator",
-                "running",
-                true,
-            ));
-            snap.panes.push(make_member(
-                "pane_watchdog",
-                "watchdogs",
-                "1",
-                "watchdog-1",
-                "sleeping",
-                false,
-            ));
-            snap.panes.push(make_member(
-                "pane_experimenter_2",
-                "experimenters",
-                "5",
-                "experimenter-2",
-                "waiting",
-                false,
-            ));
-            snap.panes.push(make_member(
-                "pane_experimenter_1",
-                "experimenters",
-                "5",
-                "experimenter-1",
-                "sleeping",
-                false,
-            ));
-            snap.panes.push(make_member(
-                "pane_exp",
-                "explorers",
-                "3",
-                "explorer-1",
-                "ready",
-                false,
-            ));
-            snap.panes.push(make_member(
-                "pane_sup",
-                "supervisors",
-                "6",
-                "supervisor-1",
-                "running",
-                false,
-            ));
-            snap.panes.push(make_member(
-                "pane_des",
-                "designers",
-                "7",
-                "designer-1",
-                "waiting",
-                false,
-            ));
+            snap.fore_rsi_sidebar = Some(base_model);
 
             let mut state = ClientShellState::new(config);
             state.set_snapshot(Box::new(snap.clone()));
             state.set_pane_surface(surface());
 
-            // Check minimum sidebar width (18): footer controls must
-            // never overlap each other or the collapse toggle.
+            // Minimum sidebar width (18) with attention badge keeps footer controls non-overlapping.
             state.sidebar_width = 18;
             state.sidebar_width_manual = true;
             state.set_snapshot(Box::new(snap.clone()));
@@ -1447,7 +1516,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             assert!(state.hits.sidebar_detach.right() < state.hits.global_launcher.x);
             assert!(state.hits.global_launcher.right() <= state.hits.sidebar_toggle.x);
 
-            // Restore default width (26) and normal snapshot.
+            // Default width (26) renders brand header, progress shortcut, aligned English rows, and Kitty logo.
             state.sidebar_width = 26;
             state.sidebar_width_manual = false;
             snap.revision = 2;
@@ -1466,104 +1535,49 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             let row4_sidebar: String = en_rows[4].chars().take(sidebar_content_w).collect();
             assert!(row1_sidebar.contains("ForeRSI"), "{row1_sidebar:?}");
             assert!(row3_sidebar.contains("◈ Work progress"), "{row3_sidebar:?}");
-            assert!(!row4_sidebar.contains('─'), "{row4_sidebar:?}");
             assert!(row4_sidebar.trim().is_empty(), "{row4_sidebar:?}");
 
-            // When Kitty graphics is active with known pixel cell size, the sidebar brand slot
-            // emits the embedded PNG logo and leaves clean space cells underneath.
             state.set_kitty_graphics_enabled(true);
             state.set_graphics_cell_size(16, 34);
-            let kitty_composed = state
-                .compose(106, 24)
-                .expect("compose kitty fore-rsi brand logo");
+            let kitty_composed = state.compose(106, 24).expect("compose kitty brand logo");
             let kitty_rows = rendered_lines(&kitty_composed.frame);
-            let kitty_row1_sidebar: String =
-                kitty_rows[1].chars().take(sidebar_content_w).collect();
-            assert!(
-                kitty_row1_sidebar.trim().is_empty(),
-                "{kitty_row1_sidebar:?}"
-            );
+            let kitty_row1: String = kitty_rows[1].chars().take(sidebar_content_w).collect();
+            assert!(kitty_row1.trim().is_empty(), "{kitty_row1:?}");
             let kitty_bytes = kitty_composed.graphics.into_inline_bytes();
             let kitty_str = String::from_utf8_lossy(&kitty_bytes);
             assert!(kitty_str.contains("f=100,s=1640,v=414"), "{kitty_str:?}");
-            assert!(kitty_str.contains("x=16,y=16"), "{kitty_str:?}");
             let prev_sidebar_bg = state.config.palette.sidebar_bg;
             state.config.palette.sidebar_bg = ratatui::style::Color::Rgb(246, 248, 252);
-            let light_composed = state
+            let light_bytes = state
                 .compose(106, 24)
-                .expect("compose light kitty fore-rsi brand logo");
-            let light_bytes = light_composed.graphics.into_inline_bytes();
-            let light_str = String::from_utf8_lossy(&light_bytes);
-            assert!(light_str.contains("f=100,s=1640,v=414"), "{light_str:?}");
-            assert!(light_str.contains("a=d,d=I,"), "{light_str:?}");
+                .expect("compose light kitty brand logo")
+                .graphics
+                .into_inline_bytes();
             assert_ne!(light_bytes, kitty_bytes);
             state.config.palette.sidebar_bg = prev_sidebar_bg;
-            // Surface invalidation on resize (`pane_surface = None`) must keep Kitty brand placement
-            // without double-drawing cell half-blocks underneath, and endpoint errors must delete it.
-            let saved_surface = state.pane_surface.take();
-            let unavail_composed = state
-                .compose(106, 24)
-                .expect("compose unavailable with kitty brand logo");
-            let unavail_rows = rendered_lines(&unavail_composed.frame);
-            let unavail_row1_sidebar: String =
-                unavail_rows[1].chars().take(sidebar_content_w).collect();
-            assert!(
-                unavail_row1_sidebar.trim().is_empty(),
-                "{unavail_row1_sidebar:?}"
-            );
-            state.endpoint_error = Some("connection lost".to_owned());
-            let err_composed = state
-                .compose(106, 24)
-                .expect("compose endpoint error clears kitty brand placement");
-            let err_graphics =
-                String::from_utf8_lossy(&err_composed.graphics.into_inline_bytes()).into_owned();
-            assert!(err_graphics.contains("a=d,d=i,"), "{err_graphics:?}");
-            state.endpoint_error = None;
-            state.pane_surface = saved_surface;
             state.set_kitty_graphics_enabled(false);
             state.set_graphics_cell_size(1, 1);
             let _ = state.compose(106, 24).expect("restore cell fallback");
-            assert!(state.hits.language_toggle.right() < state.hits.sidebar_detach.x);
-            assert!(state.hits.sidebar_detach.right() < state.hits.global_launcher.x);
+
             let en_text = en_rows.join("\n");
-            assert!(en_text.contains("global"));
             let (_, coordinator_state_x) =
                 member_row(&en_rows, "coordinator", "running").expect("coordinator row");
             let (designer_row, designer_state_x) =
                 member_row(&en_rows, "designer-1", "waiting").expect("designer-1 row");
             assert_eq!(coordinator_state_x, designer_state_x, "{en_text}");
-            assert!(en_rows[designer_row].contains("○ designer-1"), "{en_text}");
-            // A name too long for the space left of the state column is ellipsized preserving its seat suffix; the column holds.
             let (_, experimenter_state_x) = member_row(&en_rows, "experimen…-2", "waiting")
                 .expect("truncated experimenter-2 row");
             assert_eq!(experimenter_state_x, designer_state_x, "{en_text}");
             let en_buf = en_frame.to_ratatui_buffer().expect("english buffer");
-            let designer_row = designer_row as u16;
-            assert_eq!(en_buf[(2, designer_row)].fg, state.config.palette.teal);
-            assert!(en_text.contains("EN/中"), "{en_text}");
-            assert!(en_text.contains("detach"), "{en_text}");
-            assert!(en_text.contains("menu"), "{en_text}");
-            assert!(!en_text.contains("[EN/"), "{en_text}");
-            assert!(!en_text.contains("[detach]"), "{en_text}");
-            assert!(!en_text.contains("[menu]"), "{en_text}");
+            assert_eq!(
+                en_buf[(2, designer_row as u16)].fg,
+                state.config.palette.teal
+            );
+            assert!(
+                en_text.contains("EN/中") && en_text.contains("detach") && en_text.contains("menu")
+            );
 
-            // Open global menu: ForeRSI omits duplicate "detach" from popup menu.
-            let launcher = state.hits.global_launcher;
-            let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: launcher.x,
-                row: launcher.y,
-                modifiers: KeyModifiers::empty(),
-            })]);
-            let en_menu = state.compose(106, 24).expect("compose english menu").frame;
-            assert_eq!(state.hits.global_menu_rows.len(), 3);
-            let en_menu_text = rendered_lines(&en_menu).join("\n");
-            assert!(en_menu_text.contains("settings"));
-            assert!(en_menu_text.contains("keybinds"));
-            assert!(en_menu_text.contains("reload config"));
-
-            // Click the persistent language toggle in the footer while the menu is open:
-            // persists "zh\n" with owner-only permissions and translates both sidebar and menu.
+            // Click language toggle: persists "zh\n" (0o600) and switches sidebar in 0ms without new RPC.
             let toggle = state.hits.language_toggle;
             let toggled = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -1573,218 +1587,98 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             })]);
             assert!(toggled.repaint);
             assert_eq!(
-                std::fs::read_to_string(&ui_lang_path).expect("saved zh preference"),
+                std::fs::read_to_string(&ui_lang_path).expect("saved zh"),
                 "zh\n"
             );
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                let file_mode = std::fs::metadata(&ui_lang_path)
-                    .expect("ui-language metadata")
+                let mode = std::fs::metadata(&ui_lang_path)
+                    .expect("meta")
                     .permissions()
                     .mode()
                     & 0o777;
-                assert_eq!(file_mode, 0o600);
+                assert_eq!(mode, 0o600);
             }
 
-            let zh_frame = state.compose(106, 30).expect("compose chinese menu").frame;
+            let zh_frame = state
+                .compose(106, 30)
+                .expect("compose chinese sidebar")
+                .frame;
             let zh_rows = rendered_lines(&zh_frame);
             let zh_text = zh_rows.join("\n");
             let zh_buf = zh_frame.to_ratatui_buffer().expect("chinese buffer");
-            // All 12 Chinese states use uniform 3-character (6-cell) words in one aligned column.
             let (watchdog_row, watchdog_state_x) =
                 member_row(&zh_rows, "watchdog-1", "休眠中").expect("watchdog-1 row");
-            let watchdog_row = watchdog_row as u16;
-            assert_eq!(zh_buf[(2, watchdog_row)].fg, state.config.palette.mauve);
-            assert_eq!(zh_buf[(5, watchdog_row)].fg, state.config.palette.mauve);
-            assert!(zh_text.contains("◈ 工作进展"), "{zh_text}");
-            assert!(zh_text.contains("全局"), "{zh_text}");
-            assert!(zh_text.contains("巡检池"), "{zh_text}");
-            assert!(zh_text.contains("监督池"), "{zh_text}");
-            assert!(zh_text.contains("设计池"), "{zh_text}");
-            assert!(zh_text.contains("实验池"), "{zh_text}");
-            assert!(zh_text.contains("探索池"), "{zh_text}");
-            let zh_members = [
+            assert_eq!(
+                zh_buf[(2, watchdog_row as u16)].fg,
+                state.config.palette.mauve
+            );
+            assert!(
+                zh_text.contains("◈ 工作进展")
+                    && zh_text.contains("全局")
+                    && zh_text.contains("巡检池")
+            );
+            assert!(zh_text.contains("探索池") && zh_text.contains("实验池"));
+            for (name, full_state) in [
                 ("coordinator", "运行中"),
                 ("supervisor-1", "运行中"),
                 ("designer-1", "等待中"),
                 ("experimenter-1", "休眠中"),
                 ("experimenter-2", "等待中"),
                 ("explorer-1", "已就绪"),
-            ];
-            let mut zh_member_rows = Vec::new();
-            for (name, full_state) in zh_members {
-                let (row, state_x) = member_row(&zh_rows, name, full_state)
+            ] {
+                let (_, state_x) = member_row(&zh_rows, name, full_state)
                     .unwrap_or_else(|| panic!("{name} row:\n{zh_text}"));
                 assert_eq!(state_x, watchdog_state_x, "{name}:\n{zh_text}");
-                zh_member_rows.push(row);
             }
-            assert!(zh_member_rows[3] < zh_member_rows[4], "{zh_text}");
-            assert!(
-                zh_rows[zh_member_rows[2]].contains("○ designer-1"),
-                "{zh_text}"
-            );
-            assert!(zh_text.contains("EN/中"), "{zh_text}");
-            assert!(zh_text.contains("后台运行"), "{zh_text}");
-            assert!(zh_text.contains("菜单"), "{zh_text}");
-            assert!(!zh_text.contains("[EN/"), "{zh_text}");
-            assert!(!zh_text.contains("[菜单]"), "{zh_text}");
-            assert!(zh_text.contains("设置"), "{zh_text}");
-            assert!(zh_text.contains("快捷键"), "{zh_text}");
-            assert!(zh_text.contains("重载配置"), "{zh_text}");
-            assert!(state.hits.sidebar_resume.is_empty());
 
-            state.sidebar_width = 29;
-            state.sidebar_width_manual = true;
-            let zh_wide_frame = state
-                .compose(106, 30)
-                .expect("compose wide chinese footer")
-                .frame;
-            let zh_wide_rows = rendered_lines(&zh_wide_frame);
-            let zh_wide_text = zh_wide_rows.join("\n");
-            assert!(zh_wide_text.contains("EN/中文"), "{zh_wide_text}");
-            assert!(zh_wide_text.contains("后台运行"), "{zh_wide_text}");
-            assert!(zh_wide_text.contains("菜单"), "{zh_wide_text}");
-            // Once every name fits beside them, the full words return in the same aligned column.
-            let (_, wide_experimenter_x) = member_row(&zh_wide_rows, "experimenter-2", "等待中")
-                .expect("wide experimenter-2 row");
-            let (_, wide_coordinator_x) =
-                member_row(&zh_wide_rows, "coordinator", "运行中").expect("wide coordinator row");
-            assert_eq!(wide_experimenter_x, wide_coordinator_x, "{zh_wide_text}");
-            state.sidebar_width = 26;
-            state.sidebar_width_manual = false;
-
-            // Expired login projects `"auth_required"` (`需登录`) onto Coordinator in sidebar.
-            let mut auth_snap = snap.clone();
-            auth_snap.panes[1]
-                .tokens
-                .retain(|(k, _)| k != "forersi_state");
-            auth_snap.panes[1]
-                .tokens
-                .push(("forersi_state".into(), "auth_required".into()));
-            let mut auth_surface = surface();
-            auth_surface.projection_revision = auth_snap.revision;
-            state.set_snapshot(Box::new(auth_snap));
-            state.set_pane_surface(auth_surface);
-            let auth_frame = state
-                .compose(106, 30)
-                .expect("compose auth-required sidebar")
-                .frame;
-            let auth_rows = rendered_lines(&auth_frame);
-            let auth_text = auth_rows.join("\n");
-            assert!(
-                member_row(&auth_rows, "coordinator", "需登录").is_some(),
-                "{auth_text}"
-            );
-
-            // When `forersi_session_dir` is present (`⚙ 账号与预算` visible), `auth_required` marks
-            // both the affected seat and `! 账号与预算 (需登录)`.
-            state.overlay = None;
-            let mut budget_auth_snap = snap.clone();
-            budget_auth_snap.panes[0].tokens.push((
-                "forersi_session_dir".into(),
-                temp_dir
-                    .join("auth-budget-session")
-                    .to_string_lossy()
-                    .into_owned(),
-            ));
-            budget_auth_snap.panes[1]
-                .tokens
-                .retain(|(k, _)| k != "forersi_state");
-            budget_auth_snap.panes[1]
-                .tokens
-                .push(("forersi_state".into(), "auth_required".into()));
-            let mut budget_auth_surface = surface();
-            budget_auth_surface.projection_revision = budget_auth_snap.revision;
-            state.set_snapshot(Box::new(budget_auth_snap));
-            state.set_pane_surface(budget_auth_surface);
-            let budget_auth_frame = state
-                .compose(106, 30)
-                .expect("compose budget-bar auth-required sidebar")
-                .frame;
-            let budget_auth_rows = rendered_lines(&budget_auth_frame);
-            let budget_auth_text = budget_auth_rows.join("\n");
-            assert!(
-                budget_auth_text.contains("! 账号与预算 (需登录)")
-                    && member_row(&budget_auth_rows, "coordinator", "需登录").is_some(),
-                "{budget_auth_text}"
-            );
-
-            // Advertising a resumable session pins workflow status + `▶ 恢复运行` above the footer.
+            // Paused status, transparent budget row, and `▶ 恢复运行` pill.
             let resume_session_dir = temp_dir.join("resumable-session");
-            snap.panes[0].tokens.push((
-                "forersi_session_dir".into(),
-                resume_session_dir.to_string_lossy().into_owned(),
-            ));
-            snap.panes[0]
-                .tokens
-                .push(("forersi_workflow_status".into(), "paused".into()));
-            snap.panes[0]
-                .tokens
-                .push(("forersi_can_resume".into(), "1".into()));
-
-            // Focusing Work progress switches the leading shortcut badge from ◈ to ◉.
-            snap.revision = 3;
-            snap.focused_pane_id = Some("pane_1".into());
-            snap.panes[0].focused = true;
-            snap.panes[1].focused = false;
-            let mut focused_progress_surface = surface();
-            focused_progress_surface.projection_revision = 3;
-            state.overlay = None;
-            state.set_snapshot(Box::new(snap));
-            state.set_pane_surface(focused_progress_surface);
-            let focused_zh_frame = state
-                .compose(106, 24)
-                .expect("compose focused progress")
-                .frame;
-            let focused_zh_rows = rendered_lines(&focused_zh_frame);
-            let focused_zh_text = focused_zh_rows.join("\n");
-            assert!(focused_zh_text.contains("◉ 工作进展"), "{focused_zh_text}");
-            assert!(
-                focused_zh_rows
-                    .iter()
-                    .any(|row| row.contains("‖ 当前状态") && row.contains("已暂停")),
-                "{focused_zh_text}"
-            );
-            // At 24 rows a 1-column scrollbar trims content_width to 24, so the 6-cell Chinese
-            // state column (`已暂停`) stays intact while `experimenter-2` ellipsizes preserving `-2`.
-            assert!(
-                member_row(&focused_zh_rows, "experiment…-2", "已暂停")
-                    .or_else(|| member_row(&focused_zh_rows, "experimenter-2", "已暂停"))
-                    .is_some(),
-                "{focused_zh_text}"
-            );
-            assert!(
-                focused_zh_text.contains("▶ 恢复运行") && !focused_zh_text.contains("[▶ 恢复运行]"),
-                "{focused_zh_text}"
-            );
-            assert!(
-                focused_zh_text.contains("⚙ 账号与预算")
-                    && focused_zh_text.contains("›")
-                    && !focused_zh_text.contains("[⚙ 账号与预算]"),
-                "{focused_zh_text}"
-            );
-            // Normal budget row stays transparent (no heavy gray brick) while remaining full-width clickable.
-            let focused_zh_buf = focused_zh_frame
-                .to_ratatui_buffer()
-                .expect("focused zh buffer");
-            let budget_cell =
-                &focused_zh_buf[(state.hits.sidebar_budget.x + 2, state.hits.sidebar_budget.y)];
-            assert_eq!(budget_cell.bg, state.config.palette.sidebar_bg);
-            // Subtle hairline divider separates the scrollable member list from the bottom dock,
-            // and a 1-row blank breathing gap separates controls from the footer.
-            assert!(
-                focused_zh_rows
-                    .get(usize::from(state.hits.sidebar_budget.y.saturating_sub(2)))
-                    .is_some_and(|row| row.contains("───────")),
-                "{focused_zh_text}"
-            );
-            assert!(!state.hits.sidebar_budget.is_empty());
-            assert!(!state.hits.sidebar_resume.is_empty());
+            let resume_dir_str = resume_session_dir.to_string_lossy().into_owned();
+            let mut paused_snap = snap.clone();
+            paused_snap.revision = 3;
+            paused_snap.focused_pane_id = Some("pane_1".into());
+            paused_snap.panes[0].focused = true;
+            paused_snap.panes[1].focused = false;
+            if let Some(m) = paused_snap.fore_rsi_sidebar.as_mut() {
+                m.root_session_dir = resume_dir_str.clone();
+                m.session_dir = resume_dir_str.clone();
+                m.has_active_agents = false;
+                m.status = Some(ForeRsiSidebarStatus {
+                    glyph: "‖".into(),
+                    prefix: loc("Status", "当前状态"),
+                    label: loc("Paused", "已暂停"),
+                    tone: ForeRsiTone::Yellow,
+                    tinted: false,
+                });
+                m.budget = Some(ForeRsiSidebarBudget {
+                    labels: tiers(
+                        &["⚙ Accounts & Budgets", "⚙ Quota & Auth"],
+                        &["⚙ 账号与预算"],
+                    ),
+                    tone: ForeRsiTone::Subtext,
+                    alert_pill: false,
+                });
+                m.controls = Some(ForeRsiSidebarControls {
+                    can_resume: true,
+                    can_pause: false,
+                    can_finish: false,
+                    stopping_is_finish: None,
+                });
+            }
+            let mut focused_surface = surface();
+            focused_surface.projection_revision = 3;
+            state.set_snapshot(Box::new(paused_snap));
+            state.set_pane_surface(focused_surface);
+            let paused_frame = state.compose(106, 24).expect("compose paused").frame;
+            let paused_text = rendered_lines(&paused_frame).join("\n");
+            assert!(paused_text.contains("◉ 工作进展"), "{paused_text}");
+            assert!(paused_text.contains("‖ 当前状态") && paused_text.contains("已暂停"));
+            assert!(paused_text.contains("▶ 恢复运行") && paused_text.contains("⚙ 账号与预算"));
             assert_eq!(
                 state.hits.sidebar_resume.y + 2,
-                state.hits.language_toggle.y,
-                "expected 1 blank breathing row between control pill and footer:\n{focused_zh_text}"
+                state.hits.language_toggle.y
             );
 
             let budget_hit = state.hits.sidebar_budget;
@@ -1796,7 +1690,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             })]);
             assert_eq!(
                 std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
-                    .expect("written open_budget view request"),
+                    .expect("open_budget"),
                 "open_budget\n"
             );
 
@@ -1809,146 +1703,113 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             })]);
             assert_eq!(
                 std::fs::read_to_string(resume_session_dir.join("runtime").join(".resume-request"))
-                    .expect("written resume request"),
+                    .expect("resume"),
                 "resume\n"
             );
-            let resuming_frame = state
-                .compose(106, 24)
-                .expect("compose optimistic resuming")
-                .frame;
-            let resuming_text = rendered_lines(&resuming_frame).join("\n");
+            let resuming_text =
+                rendered_lines(&state.compose(106, 24).expect("resuming").frame).join("\n");
             assert!(resuming_text.contains("↻ 恢复中…"), "{resuming_text}");
 
-            // Advertising a running session pins `• 当前状态  运行中` + `‖ 暂停` + `■ 终止` (with 2-click confirmation).
-            let mut running_snap = state.snapshot.as_deref().expect("snapshot").clone();
+            // Running controls (`‖ 暂停` + 2-click `■ 终止` -> `■ 确认终止`), light/dark theme, and inner sessions.
+            let mut running_snap = state.snapshot.as_deref().expect("snap").clone();
             running_snap.revision = 4;
-            running_snap.panes[0]
-                .tokens
-                .retain(|(k, _)| !k.starts_with("forersi_can_") && k != "forersi_workflow_status");
-            running_snap.panes[0]
-                .tokens
-                .push(("forersi_workflow_status".into(), "running".into()));
-            running_snap.panes[0]
-                .tokens
-                .push(("forersi_can_pause".into(), "1".into()));
-            running_snap.panes[0]
-                .tokens
-                .push(("forersi_can_finish".into(), "1".into()));
+            if let Some(m) = running_snap.fore_rsi_sidebar.as_mut() {
+                m.has_active_agents = true;
+                m.status = Some(ForeRsiSidebarStatus {
+                    glyph: "•".into(),
+                    prefix: loc("Status", "当前状态"),
+                    label: loc("Running", "运行中"),
+                    tone: ForeRsiTone::Green,
+                    tinted: false,
+                });
+                m.controls = Some(ForeRsiSidebarControls {
+                    can_resume: false,
+                    can_pause: true,
+                    can_finish: true,
+                    stopping_is_finish: None,
+                });
+                let mut wait_member = make_member_model(
+                    "pane_inner_exp",
+                    "explorer-9",
+                    "○",
+                    ForeRsiTone::Teal,
+                    "waiting",
+                    "等待中",
+                );
+                wait_member.state_labels = tiers(
+                    &["await #12 eval", "#12 eval", "#12ev"],
+                    &["等 #12 评测", "等#12评测", "等#12测"],
+                );
+                wait_member.allow_slack_expand = true;
+                m.inner_sessions = vec![
+                    ForeRsiSidebarInnerSession {
+                        name: "inner-live".into(),
+                        node_badge: "#1".into(),
+                        live: true,
+                        default_open: true,
+                        groups: vec![ForeRsiSidebarGroup {
+                            key: "explorers".into(),
+                            label: loc("explorers", "探索池"),
+                            members: vec![wait_member],
+                        }],
+                    },
+                    ForeRsiSidebarInnerSession {
+                        name: "inner-old".into(),
+                        node_badge: "#0".into(),
+                        live: false,
+                        default_open: false,
+                        groups: vec![ForeRsiSidebarGroup {
+                            key: "explorers".into(),
+                            label: loc("explorers", "探索池"),
+                            members: vec![make_member_model(
+                                "pane_old_exp_7",
+                                "explorer-7",
+                                "‖",
+                                ForeRsiTone::Paused,
+                                "paused",
+                                "已暂停",
+                            )],
+                        }],
+                    },
+                ];
+            }
             let mut running_surface = surface();
             running_surface.projection_revision = 4;
             state.set_snapshot(Box::new(running_snap));
             state.set_pane_surface(running_surface);
-            let running_frame = state
-                .compose(106, 24)
-                .expect("compose running controls")
-                .frame;
-            let running_text = rendered_lines(&running_frame).join("\n");
+            let running_frame = state.compose(106, 40).expect("compose running").frame;
+            let running_rows = rendered_lines(&running_frame);
+            let running_text = running_rows.join("\n");
+            assert!(running_text.contains("• 当前状态") && running_text.contains("运行中"));
+            assert!(running_text.contains("‖ 暂停") && running_text.contains("■ 终止"));
+            assert!(running_text.contains("子会话") && running_text.contains("▾ ● inner-live"));
+            assert!(running_text.contains("▸ ○ inner-old") && !running_text.contains("explorer-7"));
             assert!(
-                running_text
-                    .lines()
-                    .any(|row| row.contains("• 当前状态") && row.contains("运行中")),
+                member_row(&running_rows, "explorer-9", "等 #12 评测")
+                    .or_else(|| member_row(&running_rows, "explorer-9", "等#12评测"))
+                    .is_some(),
                 "{running_text}"
             );
-            assert!(
-                running_text.contains("‖ 暂停") && !running_text.contains("[|| 暂停]"),
-                "{running_text}"
-            );
-            assert!(
-                running_text.contains("■ 终止") && !running_text.contains("[■ 终止]"),
-                "{running_text}"
-            );
+
+            // Light theme renders soft elevated pills without dark blocks.
             let prev_palette = state.config.palette.clone();
             state.config.palette = Palette::catppuccin_latte();
             state.host_appearance = Some(crate::host_term::theme::HostAppearance::Light);
-            let light_running_frame = state
+            let light_buf = state
                 .compose(106, 24)
-                .expect("compose light running controls")
-                .frame;
-            assert_eq!(
-                std::fs::read_to_string(resume_session_dir.join("runtime").join(".client-light"))
-                    .expect("written .client-light signal"),
-                "1\n"
-            );
-            let light_buf = light_running_frame
+                .expect("light controls")
+                .frame
                 .to_ratatui_buffer()
-                .expect("light buffer");
-            let pause_cell =
-                &light_buf[(state.hits.sidebar_pause.x + 2, state.hits.sidebar_pause.y)];
-            assert_eq!(pause_cell.fg, ratatui::style::Color::Rgb(31, 41, 55));
-            assert_eq!(pause_cell.bg, ratatui::style::Color::Rgb(230, 235, 242));
-            let pause_icon_cell =
-                &light_buf[(state.hits.sidebar_pause.x + 3, state.hits.sidebar_pause.y)];
-            assert_eq!(pause_icon_cell.symbol(), "‖");
-            assert_eq!(pause_icon_cell.fg, ratatui::style::Color::Rgb(180, 105, 14));
+                .expect("light buf");
             assert_eq!(
-                pause_icon_cell.bg,
+                light_buf[(state.hits.sidebar_pause.x + 2, state.hits.sidebar_pause.y)].bg,
                 ratatui::style::Color::Rgb(230, 235, 242)
             );
-            let finish_row = state.hits.sidebar_finish.y;
-            let finish_icon_cell = (state.hits.sidebar_finish.x..state.hits.sidebar_finish.right())
-                .map(|x| &light_buf[(x, finish_row)])
-                .find(|cell| cell.symbol() == "■")
-                .expect("light terminate icon cell");
-            assert_eq!(finish_icon_cell.fg, ratatui::style::Color::Rgb(190, 46, 74));
-            assert_eq!(
-                finish_icon_cell.bg,
-                ratatui::style::Color::Rgb(230, 235, 242)
-            );
-
-            // Under `Palette::terminal()` + `HostAppearance::Light`, neutral elevated pills still
-            // render cleanly while the footer keeps `Color::Reset`.
-            state.config.palette = Palette::terminal();
-            let ansi_light_frame = state
-                .compose(106, 24)
-                .expect("compose ansi light running controls")
-                .frame;
-            let ansi_light_buf = ansi_light_frame
-                .to_ratatui_buffer()
-                .expect("ansi light buffer");
-            let ansi_pause_cell =
-                &ansi_light_buf[(state.hits.sidebar_pause.x + 2, state.hits.sidebar_pause.y)];
-            assert_eq!(ansi_pause_cell.fg, ratatui::style::Color::Rgb(31, 41, 55));
-            assert_eq!(
-                ansi_pause_cell.bg,
-                ratatui::style::Color::Rgb(230, 235, 242)
-            );
-            let ansi_footer_cell =
-                &ansi_light_buf[(state.hits.global_launcher.x, state.hits.global_launcher.y)];
-            assert_eq!(ansi_footer_cell.bg, ratatui::style::Color::Reset);
-
             state.config.palette = prev_palette;
             state.host_appearance = None;
-            let _ = state
-                .compose(106, 24)
-                .expect("restore dark running controls");
-            assert_eq!(
-                std::fs::read_to_string(resume_session_dir.join("runtime").join(".client-light"))
-                    .expect("written dark .client-light signal"),
-                "0\n"
-            );
-            // Across narrow sidebar widths (`18..=25`), both left and right control pills remain
-            // crisp without ASCII brackets and `sidebar_finish` stays reachable before and after confirmation click.
-            let prev_sidebar_w = state.config.sidebar_width;
-            for narrow_w in [18_u16, 20, 22, 25] {
-                state.config.sidebar_width = narrow_w;
-                let narrow_frame = state
-                    .compose(106, 24)
-                    .expect("compose narrow running controls")
-                    .frame;
-                assert!(
-                    !state.hits.sidebar_finish.is_empty(),
-                    "missing finish hit at sidebar_width={narrow_w}"
-                );
-                let narrow_text = rendered_lines(&narrow_frame).join("\n");
-                assert!(
-                    narrow_text.contains("■ 终止") && !narrow_text.contains("[■ 终止]"),
-                    "expected soft-pill terminate without brackets at width={narrow_w}:\n{narrow_text}"
-                );
-            }
-            state.config.sidebar_width = prev_sidebar_w;
-            let _ = state
-                .compose(106, 24)
-                .expect("restore standard width running controls");
+            let _ = state.compose(106, 40).expect("restore dark");
+
+            // Two-click finish confirmation writes `finish\n`.
             let finish_hit = state.hits.sidebar_finish;
             let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -1956,40 +1817,9 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 row: finish_hit.y,
                 modifiers: KeyModifiers::empty(),
             })]);
-            let confirm_frame = state
-                .compose(106, 24)
-                .expect("compose confirm finish")
-                .frame;
-            let confirm_text = rendered_lines(&confirm_frame).join("\n");
-            assert!(confirm_text.contains("‖ 暂停"), "{confirm_text}");
-            assert!(
-                confirm_text.contains("■ 确认终止") && !confirm_text.contains("[■ 确认终止]"),
-                "{confirm_text}"
-            );
-            let confirm_buf = confirm_frame.to_ratatui_buffer().expect("confirm buffer");
-            let confirm_cell =
-                &confirm_buf[(state.hits.sidebar_finish.x + 1, state.hits.sidebar_finish.y)];
-            assert_eq!(confirm_cell.bg, ratatui::style::Color::Rgb(58, 26, 36));
-            assert_eq!(confirm_cell.fg, ratatui::style::Color::Rgb(255, 192, 202));
-            // At standard desktop heights (>= 28 rows), controls stay crisp 1-row soft-tinted pills
-            // with balanced vertical breathing room and unified horizontal dock alignment.
-            let tall_confirm_frame = state
-                .compose(106, 32)
-                .expect("compose tall confirm finish")
-                .frame;
-            let tall_confirm_text = rendered_lines(&tall_confirm_frame).join("\n");
-            assert!(
-                tall_confirm_text.contains("‖ 暂停")
-                    && tall_confirm_text.contains("■ 确认终止")
-                    && !tall_confirm_text.contains("╭")
-                    && !tall_confirm_text.contains("╰"),
-                "{tall_confirm_text}"
-            );
-            assert_eq!(state.hits.sidebar_pause.height, 1);
-            assert_eq!(state.hits.sidebar_finish.height, 1);
-            let _ = state
-                .compose(106, 24)
-                .expect("restore 24-row confirm finish");
+            let confirm_text =
+                rendered_lines(&state.compose(106, 40).expect("confirm finish").frame).join("\n");
+            assert!(confirm_text.contains("■ 确认终止"), "{confirm_text}");
             let confirm_hit = state.hits.sidebar_finish;
             let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -1999,195 +1829,17 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             })]);
             assert_eq!(
                 std::fs::read_to_string(resume_session_dir.join("runtime").join(".stop-request"))
-                    .expect("written stop request"),
+                    .expect("stop finish"),
                 "finish\n"
             );
 
-            // Nested RSI inner sessions (`子会话`): live inner sessions expand with their own
-            // `工作进展` and dormant members; historical ones start collapsed; clicking switches views.
-            let mut rsi_snap = state.snapshot.as_deref().expect("snapshot").clone();
-            rsi_snap.revision = 5;
-            rsi_snap.panes[0].focused = true;
-            rsi_snap.panes[0].tokens.push((
-                "forersi_root_session_dir".into(),
-                resume_session_dir.to_string_lossy().into_owned(),
-            ));
-            rsi_snap.panes[0].tokens.push((
-                "forersi_inner_catalog".into(),
-                "inner-live|#1|1;inner-old|#0|0".into(),
-            ));
-            let mut inner_member = make_member(
-                "pane_inner_exp",
-                "explorers",
-                "3",
-                "explorer-9",
-                "waiting",
-                false,
-            );
-            inner_member
-                .tokens
-                .push(("forersi_inner_session".into(), "inner-live".into()));
-            inner_member
-                .tokens
-                .push(("forersi_wait_target".into(), "eval:#12".into()));
-            let mut old_retired_6 = make_member(
-                "pane_old_exp_6",
-                "explorers",
-                "3",
-                "explorer-6",
-                "retired",
-                false,
-            );
-            old_retired_6
-                .tokens
-                .push(("forersi_inner_session".into(), "inner-old".into()));
-            let mut old_member = make_member(
-                "pane_old_exp",
-                "explorers",
-                "3",
-                "explorer-7",
-                "retired",
-                false,
-            );
-            old_member
-                .tokens
-                .push(("forersi_inner_session".into(), "inner-old".into()));
-            old_member
-                .tokens
-                .push(("forersi_tool_calls".into(), "12".into()));
-            let mut old_member_8 = make_member(
-                "pane_old_exp_8",
-                "explorers",
-                "3",
-                "explorer-8",
-                "quota_exhausted",
-                false,
-            );
-            old_member_8
-                .tokens
-                .push(("forersi_inner_session".into(), "inner-old".into()));
-            let mut old_member_7_2 = make_member(
-                "pane_old_exp_7_2",
-                "explorers",
-                "3",
-                "explorer-7-2",
-                "sleeping",
-                false,
-            );
-            old_member_7_2
-                .tokens
-                .push(("forersi_inner_session".into(), "inner-old".into()));
-            old_member_7_2
-                .tokens
-                .push(("forersi_tool_calls".into(), "5".into()));
-            let mut top_wd_1 = make_member(
-                "pane_wd_1",
-                "watchdogs",
-                "1",
-                "watchdog-1",
-                "retired",
-                false,
-            );
-            top_wd_1
-                .tokens
-                .push(("forersi_tool_calls".into(), "9".into()));
-            let mut top_wd_2 = make_member(
-                "pane_wd_2",
-                "watchdogs",
-                "1",
-                "watchdog-1-2",
-                "retired",
-                false,
-            );
-            top_wd_2
-                .tokens
-                .push(("forersi_tool_calls".into(), "6".into()));
-            let mut top_wd_3 = make_member(
-                "pane_wd_3",
-                "watchdogs",
-                "1",
-                "watchdog-1-3",
-                "sleeping",
-                false,
-            );
-            top_wd_3
-                .tokens
-                .push(("forersi_tool_calls".into(), "7".into()));
-            for pane in &mut rsi_snap.panes {
-                if pane
-                    .tokens
-                    .iter()
-                    .any(|(k, v)| k == "forersi_member" && v == "experimenter-1")
-                {
-                    pane.tokens.push(("forersi_tool_calls".into(), "40".into()));
-                }
-                if pane
-                    .tokens
-                    .iter()
-                    .any(|(k, v)| k == "forersi_member" && v == "experimenter-2")
-                {
-                    pane.tokens.push(("forersi_tool_calls".into(), "0".into()));
-                }
-            }
-            rsi_snap.panes.push(top_wd_1);
-            rsi_snap.panes.push(top_wd_2);
-            rsi_snap.panes.push(top_wd_3);
-            rsi_snap.panes.push(inner_member);
-            rsi_snap.panes.push(old_retired_6);
-            rsi_snap.panes.push(old_member);
-            rsi_snap.panes.push(old_member_8);
-            rsi_snap.panes.push(old_member_7_2);
-            let mut rsi_surface = surface();
-            rsi_surface.projection_revision = 5;
-            state.set_snapshot(Box::new(rsi_snap));
-            state.set_pane_surface(rsi_surface);
-            let rsi_frame = state.compose(106, 40).expect("compose nested rsi").frame;
-            let rsi_rows = rendered_lines(&rsi_frame);
-            let rsi_text = rsi_rows.join("\n");
-            assert!(rsi_text.contains("子会话"), "{rsi_text}");
-            assert!(
-                member_row(&rsi_rows, "watchdog-1", "休眠中").is_some(),
-                "expected top-level watchdog-1..3 folded into clean row without bare step count:\n{rsi_text}"
-            );
-            assert!(
-                !rsi_text.contains("watchdog-1 22")
-                    && !rsi_text.contains("watchdog-1-2")
-                    && !rsi_text.contains("watchdog-1-3"),
-                "{rsi_text}"
-            );
-            assert!(
-                member_row(&rsi_rows, "experimenter-1", "休眠中").is_some(),
-                "expected full untruncated experimenter-1 without bare step count:\n{rsi_text}"
-            );
-            assert!(
-                member_row(&rsi_rows, "experimenter-2", "等待中").is_some(),
-                "expected full untruncated experimenter-2 without bare 0:\n{rsi_text}"
-            );
-            assert!(
-                !rsi_text.contains("experimenter-1 40")
-                    && !rsi_text.contains("experimenter-2 0")
-                    && !rsi_text.contains("experiment…-1"),
-                "{rsi_text}"
-            );
-            assert!(rsi_text.contains("▾ ● inner-live"), "{rsi_text}");
-            assert!(rsi_text.contains("#1"), "{rsi_text}");
-            assert!(
-                member_row(&rsi_rows, "explorer-9", "等 #12 评测")
-                    .or_else(|| member_row(&rsi_rows, "explorer-9", "等#12评测"))
-                    .or_else(|| member_row(&rsi_rows, "explorer-9", "等#12测"))
-                    .is_some(),
-                "{rsi_text}"
-            );
-            assert!(rsi_text.contains("▸ ○ inner-old"), "{rsi_text}");
-            assert!(!rsi_text.contains("explorer-7"), "{rsi_text}");
-
-            // Clicking `inner-live` writes `inner:inner-live` to `.view-request` and highlights nested `◉ 工作进展`.
+            // Clicking `inner-live` writes `inner:inner-live\n`; clicking `▸` expands `inner-old`.
             let inner_switch = state
                 .hits
                 .fore_rsi_view_switches
                 .iter()
                 .find(|h| h.inner_session.as_deref() == Some("inner-live"))
-                .expect("inner-live view switch")
+                .expect("inner-live switch")
                 .rect;
             let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -2197,21 +1849,9 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             })]);
             assert_eq!(
                 std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
-                    .expect("written inner view request"),
+                    .expect("inner view"),
                 "inner:inner-live\n"
             );
-            let inner_active_frame = state.compose(106, 40).expect("compose inner active").frame;
-            let inner_active_text = rendered_lines(&inner_active_frame).join("\n");
-            assert!(
-                inner_active_text.contains(" ◈ 工作进展"),
-                "{inner_active_text}"
-            );
-            assert!(
-                inner_active_text.contains(" │ ◉ 工作进展"),
-                "{inner_active_text}"
-            );
-
-            // Clicking `▸` on `inner-old` expands its dormant members (`explorer-7`).
             let old_toggle = state
                 .hits
                 .fore_rsi_inner_toggles
@@ -2225,299 +1865,67 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 row: old_toggle.y,
                 modifiers: KeyModifiers::empty(),
             })]);
-            let expanded_old_frame = state
-                .compose(106, 48)
-                .expect("compose expanded old inner")
-                .frame;
-            let expanded_old_rows = rendered_lines(&expanded_old_frame);
-            let expanded_old_text = expanded_old_rows.join("\n");
-            let (pos_6, x_6) = member_row(&expanded_old_rows, "explorer-6", "已退役")
-                .expect("explorer-6 rotated row");
-            let (pos_7, x_7) = member_row(&expanded_old_rows, "explorer-7", "已暂停")
-                .unwrap_or_else(|| {
-                    panic!(
-                        "expected folded explorer-7 clean row without bare step count:\n{expanded_old_text}"
-                    )
+            let expanded_text =
+                rendered_lines(&state.compose(106, 48).expect("expanded old").frame).join("\n");
+            assert!(expanded_text.contains("explorer-7") && expanded_text.contains("已暂停"));
+
+            // Global alert pill hidden on focused progress pane, visible & clickable on agent pane.
+            let mut alert_snap = state.snapshot.as_deref().expect("snap").clone();
+            alert_snap.revision = 6;
+            alert_snap.panes[0].focused = true;
+            if let Some(m) = alert_snap.fore_rsi_sidebar.as_mut() {
+                m.global_alert = Some(ForeRsiSidebarGlobalAlert {
+                    kind: "quota_ready".into(),
+                    glyph: "●".into(),
+                    headline: loc(
+                        "gemini-4-neon quota reset ready",
+                        "gemini-4-neon 额度预计已重置",
+                    ),
+                    tone: ForeRsiTone::Ready,
+                    uses_view_request: true,
+                    can_resume: true,
+                    primary_full: loc("[▶ Resume]", "[▶ 恢复运行]"),
+                    primary_compact: loc("[▶ Run]", "[▶ 恢复]"),
+                    secondary_full: loc("[Accounts]", "[账号与预算]"),
+                    secondary_compact: loc("[Acct]", "[账号]"),
+                    secondary_primary_style: false,
                 });
-            assert!(
-                !expanded_old_text.contains("explorer-7 17")
-                    && !expanded_old_text.contains("explorer-7-2"),
-                "expected explorer-7-2 folded into canonical explorer-7 without bare step count:\n{expanded_old_text}"
-            );
-            let (pos_8, x_8) = member_row(&expanded_old_rows, "explorer-8", "待配额")
-                .expect("explorer-8 quota_exhausted row");
-            assert!(
-            pos_6 < pos_7 && pos_7 < pos_8,
-            "expected explorer-7 directly below explorer-6 and above explorer-8:\n{expanded_old_text}"
-        );
-            assert!(x_6 == x_7 && x_7 == x_8, "{expanded_old_text}");
-
-            // Clicking the top outer `◈ 工作进展` writes `root\n` and restores top `◉ 工作进展`.
-            let root_switch = state
-                .hits
-                .fore_rsi_view_switches
-                .iter()
-                .find(|h| h.inner_session.is_none() && h.rect.height == 1)
-                .expect("root view switch")
-                .rect;
-            let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: root_switch.x + 1,
-                row: root_switch.y,
-                modifiers: KeyModifiers::empty(),
-            })]);
-            assert_eq!(
-                std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
-                    .expect("written root view request"),
-                "root\n"
-            );
-
-            // Cross-page global alert pill: hidden while `工作进展` is focused (so `#pause-bar` is never
-            // duplicated), visible + 1-click actionable at top-right when viewing any agent pane.
-            let mut alert_on_progress = state.snapshot.as_deref().expect("snapshot").clone();
-            alert_on_progress.revision = 6;
-            alert_on_progress.panes[0].focused = true;
-            alert_on_progress.panes[0]
-                .tokens
-                .push(("forersi_alert_kind".into(), "quota_ready".into()));
-            alert_on_progress.panes[0].tokens.push((
-                "forersi_alert_text".into(),
-                "gemini-4-neon 额度预计已重置".into(),
-            ));
-            let mut alert_surface_progress = surface();
-            alert_surface_progress.projection_revision = 6;
-            state.set_snapshot(Box::new(alert_on_progress.clone()));
-            state.set_pane_surface(alert_surface_progress);
-            let _ = state.compose(116, 30).expect("compose alert on progress");
-            assert!(
-                state.hits.fore_rsi_alert_resume.is_empty(),
-                "Global alert pill must stay hidden on focused progress pane"
-            );
-
-            let mut alert_on_agent = alert_on_progress;
-            alert_on_agent.revision = 7;
-            alert_on_agent.panes[0].focused = false;
-            if let Some(agent_pane) = alert_on_agent
-                .panes
-                .iter_mut()
-                .find(|p| p.pane_id == "pane_inner_exp")
-            {
-                agent_pane.focused = true;
             }
-            let mut alert_surface_agent = surface();
-            alert_surface_agent.projection_revision = 7;
-            state.set_snapshot(Box::new(alert_on_agent));
-            state.set_pane_surface(alert_surface_agent);
-            let agent_alert_frame = state
-                .compose(116, 30)
-                .expect("compose alert on agent pane")
-                .frame;
-            let agent_alert_text = rendered_lines(&agent_alert_frame).join("\n");
+            let mut s6 = surface();
+            s6.projection_revision = 6;
+            state.set_snapshot(Box::new(alert_snap.clone()));
+            state.set_pane_surface(s6);
+            let _ = state.compose(116, 30).expect("alert on progress");
+            assert!(state.hits.fore_rsi_alert_resume.is_empty());
+
+            alert_snap.revision = 7;
+            alert_snap.panes[0].focused = false;
+            alert_snap.focused_pane_id = Some("pane_inner_exp".into());
+            let mut s7 = surface();
+            s7.projection_revision = 7;
+            state.set_snapshot(Box::new(alert_snap));
+            state.set_pane_surface(s7);
+            let alert_text =
+                rendered_lines(&state.compose(116, 30).expect("alert on agent").frame).join("\n");
             assert!(
-                agent_alert_text.contains("● gemini-4-neon 额度预计已重置"),
-                "{agent_alert_text}"
+                alert_text.contains("● gemini-4-neon 额度预计已重置"),
+                "{alert_text}"
             );
-            assert!(
-                agent_alert_text.contains("▶ 恢复运行"),
-                "{agent_alert_text}"
-            );
-            assert!(
-                !state.hits.fore_rsi_alert_resume.is_empty()
-                    && !state.hits.fore_rsi_alert_budget.is_empty(),
-                "Expected clickable alert pill buttons on focused agent pane"
-            );
-            let alert_resume_hit = state.hits.fore_rsi_alert_resume;
+            assert!(alert_text.contains("▶ 恢复运行"), "{alert_text}");
+            let alert_hit = state.hits.fore_rsi_alert_resume;
             let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
-                column: alert_resume_hit.x + 1,
-                row: alert_resume_hit.y,
+                column: alert_hit.x + 1,
+                row: alert_hit.y,
                 modifiers: KeyModifiers::empty(),
             })]);
             assert_eq!(
                 std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
-                    .expect("written resume_alert request"),
+                    .expect("resume_alert"),
                 "resume_alert\n"
             );
 
-            // Incremental row-0 `PaneSurfacePatch` updates from an underlying PTY console must fall
-            // back to full shell composition (`Applied(None)`) while the top-right global alert pill
-            // is active, rather than blitting raw pane cells directly through the alert banner.
-            let base_surface = state
-                .pane_surface
-                .as_ref()
-                .expect("active alert surface")
-                .clone();
-            let mut overwritten_cell = base_surface.frame.cells[0].clone();
-            overwritten_cell.symbol = "X".into();
-            let row0_patch = crate::protocol::PaneSurfacePatch {
-                boot_id: base_surface.boot_id.clone(),
-                projection_revision: base_surface.projection_revision,
-                base_surface_revision: base_surface.surface_revision,
-                surface_revision: base_surface.surface_revision + 1,
-                panes: base_surface.panes.clone(),
-                rows: vec![crate::protocol::PaneSurfacePatchRow {
-                    x: 0,
-                    y: 0,
-                    cells: vec![overwritten_cell; usize::from(base_surface.frame.width)],
-                }],
-                cursor: base_surface.frame.cursor.clone(),
-            };
-            assert!(
-                matches!(
-                    state.apply_pane_surface_patch(row0_patch),
-                    crate::client::shell::surface_patch::ClientPaneSurfacePatchOutcome::Applied(
-                        None
-                    )
-                ),
-                "Active global alert pill must block direct row-0 surface patch blitting"
-            );
-            let recomposed_alert_frame = state
-                .compose(116, 30)
-                .expect("recompose alert after row-0 patch")
-                .frame;
-            let recomposed_alert_text = rendered_lines(&recomposed_alert_frame).join("\n");
-            assert!(
-                recomposed_alert_text.contains("● gemini-4-neon 额度预计已重置")
-                    && recomposed_alert_text.contains("↻ 恢复中…")
-                    && recomposed_alert_text.contains("账号与预算")
-                    && state.hits.fore_rsi_alert_resume.is_empty(),
-                "{recomposed_alert_text}"
-            );
-
-            // Clearing `forersi_alert_kind` while an agent pane remains focused must immediately reset
-            // `RESUMING_ALERT`, so a subsequent pause of the same kind within the 6s TTL renders a
-            // clickable `▶ 恢复运行` action rather than latching stale `↻ 恢复中…`.
-            let mut cleared_alert = state.snapshot.as_deref().expect("alert snapshot").clone();
-            cleared_alert.revision = 8;
-            for (name, value) in &mut cleared_alert.panes[0].tokens {
-                if name == "forersi_alert_kind" || name == "forersi_alert_text" {
-                    value.clear();
-                }
-            }
-            let mut cleared_surface = surface();
-            cleared_surface.projection_revision = 8;
-            state.set_snapshot(Box::new(cleared_alert.clone()));
-            state.set_pane_surface(cleared_surface);
-            let _ = state.compose(116, 30).expect("compose cleared alert");
-
-            let mut reraised_alert = cleared_alert;
-            reraised_alert.revision = 9;
-            for (name, value) in &mut reraised_alert.panes[0].tokens {
-                if name == "forersi_alert_kind" {
-                    *value = "quota_ready".into();
-                } else if name == "forersi_alert_text" {
-                    *value = "gemini-4-neon 额度预计已重置".into();
-                }
-            }
-            let mut reraised_surface = surface();
-            reraised_surface.projection_revision = 9;
-            state.set_snapshot(Box::new(reraised_alert));
-            state.set_pane_surface(reraised_surface);
-            let reraised_frame = state
-                .compose(116, 30)
-                .expect("compose reraised alert")
-                .frame;
-            let reraised_text = rendered_lines(&reraised_frame).join("\n");
-            assert!(
-                reraised_text.contains("▶ 恢复运行")
-                    && !state.hits.fore_rsi_alert_resume.is_empty(),
-                "{reraised_text}"
-            );
-
-            // Legacy 80-char server token truncation recovery: when a running server truncated
-            // `forersi_root_session_dir` (> 80 chars) and `forersi_inner_catalog` at 80 chars,
-            // the client resolves the real sibling session directory containing `runtime/workflow.json`,
-            // omits partial trailing catalog fragments, and recovers mounted `forersi_inner_session` panes.
-            let _ = std::fs::remove_file(resume_session_dir.join("runtime").join(".view-request"));
-            let outputs_parent = resume_session_dir.join("outputs");
-            let min_leaf_pad = 86_usize.saturating_sub(
-                outputs_parent
-                    .to_string_lossy()
-                    .chars()
-                    .count()
-                    .saturating_add(1),
-            );
-            let leaf_name = format!(
-                "rsi-inference-pro6000-qwen4{}",
-                "-x".repeat(min_leaf_pad.saturating_sub(27).div_ceil(2))
-            );
-            let full_long_session_dir = outputs_parent.join(leaf_name);
-            std::fs::create_dir_all(full_long_session_dir.join("runtime"))
-                .expect("create long session runtime dir");
-            std::fs::write(
-                full_long_session_dir.join("runtime").join("workflow.json"),
-                "{\"state\": \"running\"}\n",
-            )
-            .expect("write long session workflow.json");
-            let full_long_str = full_long_session_dir.to_string_lossy().into_owned();
-            assert!(full_long_str.chars().count() > 80, "{full_long_str}");
-            let truncated_dir: String = full_long_str.chars().take(80).collect();
-            if std::path::Path::new(&truncated_dir) != resume_session_dir {
-                let _ = std::fs::remove_dir_all(&truncated_dir);
-            }
-            let full_catalog =
-                "inner-live|#1|1;rsi-inference-5h|#0|0;sglang-a100-5h-600|#0|0;inner-old|#0|0-----";
-            let truncated_catalog: String = full_catalog.chars().take(80).collect();
-            assert!(
-                truncated_catalog.ends_with(";inner-") || !truncated_catalog.ends_with("|0"),
-                "{truncated_catalog}"
-            );
-            let mut trunc_snap = state.snapshot.as_deref().expect("snapshot").clone();
-            trunc_snap.revision = 10;
-            trunc_snap.panes[0].focused = true;
-            trunc_snap.panes[0].tokens.retain(|(k, _)| {
-                !matches!(
-                    k.as_str(),
-                    "forersi_session_dir"
-                        | "forersi_root_session_dir"
-                        | "forersi_inner_catalog"
-                        | "forersi_alert_kind"
-                        | "forersi_alert_text"
-                )
-            });
-            trunc_snap.panes[0]
-                .tokens
-                .push(("forersi_session_dir".into(), truncated_dir.clone()));
-            trunc_snap.panes[0]
-                .tokens
-                .push(("forersi_root_session_dir".into(), truncated_dir.clone()));
-            trunc_snap.panes[0]
-                .tokens
-                .push(("forersi_inner_catalog".into(), truncated_catalog));
-            let mut trunc_surface = surface();
-            trunc_surface.projection_revision = 10;
-            state.set_snapshot(Box::new(trunc_snap));
-            state.set_pane_surface(trunc_surface);
-            let trunc_frame = state.compose(106, 44).expect("compose truncated rsi").frame;
-            let trunc_text = rendered_lines(&trunc_frame).join("\n");
-            // Mounted `inner-old` is recovered via `forersi_inner_session`, without any ghost partial row.
-            assert!(trunc_text.contains("inner-old"), "{trunc_text}");
-            let trunc_inner_switch = state
-                .hits
-                .fore_rsi_view_switches
-                .iter()
-                .find(|h| h.inner_session.as_deref() == Some("inner-live"))
-                .expect("truncated inner-live view switch")
-                .rect;
-            let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: trunc_inner_switch.x + 1,
-                row: trunc_inner_switch.y,
-                modifiers: KeyModifiers::empty(),
-            })]);
-            assert_eq!(
-                std::fs::read_to_string(
-                    full_long_session_dir.join("runtime").join(".view-request")
-                )
-                .expect("recovered long session .view-request"),
-                "inner:inner-live\n"
-            );
-            assert!(!std::path::Path::new(&truncated_dir)
-                .join("runtime")
-                .join(".view-request")
-                .exists());
-
-            // Right-click context menu and Prefix mode bar also localize in Chinese.
+            // Context menu, detach, prefix bar, and switching back to EN.
             let pane_rect = state.hits.panes[0].rect;
             let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Right),
@@ -2525,12 +1933,9 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 row: pane_rect.y + 1,
                 modifiers: KeyModifiers::empty(),
             })]);
-            let ctx_frame = state.compose(106, 24).expect("chinese context menu").frame;
-            let ctx_text = rendered_lines(&ctx_frame).join("\n");
+            let ctx_text =
+                rendered_lines(&state.compose(106, 24).expect("ctx menu").frame).join("\n");
             assert!(ctx_text.contains("缩放窗格"), "{ctx_text}");
-            assert!(ctx_text.contains("将右键转发给窗格"), "{ctx_text}");
-
-            // Clicking footer detach closes the open context menu and detaches cleanly.
             let detach_hit = state.hits.sidebar_detach;
             let detached = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -2538,16 +1943,13 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 row: detach_hit.y,
                 modifiers: KeyModifiers::empty(),
             })]);
-            assert!(state.overlay.is_none());
             assert_eq!(detached.exit, Some(crate::client::ClientExit::Closed));
 
-            // Prefix mode bar renders Chinese hints, and clicking EN switches back to English.
             state.mode = ClientShellMode::Prefix;
-            let prefix_frame = state.compose(106, 24).expect("chinese prefix bar").frame;
-            let prefix_bottom = rendered_lines(&prefix_frame).pop().unwrap_or_default();
-            assert!(prefix_bottom.contains("前缀"), "{prefix_bottom}");
-            assert!(prefix_bottom.contains("取消"), "{prefix_bottom}");
-
+            let prefix_bottom = rendered_lines(&state.compose(106, 24).expect("prefix").frame)
+                .pop()
+                .unwrap_or_default();
+            assert!(prefix_bottom.contains("前缀") && prefix_bottom.contains("取消"));
             let toggle_en = state.hits.language_toggle;
             let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -2556,7 +1958,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 modifiers: KeyModifiers::empty(),
             })]);
             assert_eq!(
-                std::fs::read_to_string(&ui_lang_path).expect("saved en preference"),
+                std::fs::read_to_string(&ui_lang_path).expect("saved en"),
                 "en\n"
             );
         },

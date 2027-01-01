@@ -88,6 +88,7 @@ from forersi.ui.tui.work_progress.panels.sidebar_controls import (
     resolve_inner_target_directory,
     resolve_viewed_inner_session_name,
     sync_masthead_tab_labels,
+    sync_terminal_sidebar_model,
 )
 from forersi.ui.tui.work_progress.session.inner_panes import InnerSessionPaneRegistry
 from forersi.ui.tui.work_progress.session.node_timing import (
@@ -133,6 +134,7 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.exploration_pool.task_state import TaskBudgets, TaskStop
 from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocEntry
 from forersi.workflow_runtimes.knowledge.store import KnowledgeEntry
+from forersi.workflow_runtimes.monitoring.view_state import ViewStateSnapshot
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.types import WorkflowState
@@ -700,6 +702,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.ssh_disconnect_error = None
         self.last_workflow_sig: tuple[int, int] | None = None
         self.published_controls: SidebarControlTuple | None = None
+        self.published_sidebar_digest: str | None = None
+        self.view_state: ViewStateSnapshot | None = None
         self.usage_summary = SessionUsageSummary()
         self.report_paths: list[Path] = []
         self.report_timestamps: dict[Path, str] = {}
@@ -887,6 +891,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.pause_at_cost_usd = snap.pause_at_cost_usd
         self.pause_effective_spent_usd = snap.pause_effective_spent_usd
         self.pause_segment_usd = snap.pause_segment_usd
+        self.view_state = snap.view_state
 
     async def poll_session_state(self) -> None:
         await self._sync_language_async()
@@ -1014,7 +1019,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             ):
                 self.details.show_selection()
 
-        await self.sync_sidebar_resume_metadata()
         self.presence_poll_tick += 1
         if self.presence_poll_tick >= 3 or not self.viewer_active:
             self.presence_poll_tick = 0
@@ -1025,6 +1029,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             or not self.inner_panes.reconciled_server_panes
         ):
             await self.sync_inner_session_sidebar_panes()
+        await self.sync_sidebar_resume_metadata()
         if self.details_visible and self.viewer_active:
             await self.details.refresh_file()
 
@@ -1920,11 +1925,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             quota_notices=self.team_snapshot.quota_notices if self.show_live_progress else (),
             oauth_pools=self.team_snapshot.oauth_pools if self.show_live_progress else (),
         )
+        can_resume = self.can_resume_session and not self.resuming_session and stopping is None
+        can_pause = self.can_pause_session and stopping is None
+        can_finish = self.can_finish_session and not self.resuming_session and stopping is None
         self.published_controls = await publish_sidebar_resume_metadata(
             self.root_session_directory,
-            can_resume=(self.can_resume_session and not self.resuming_session and stopping is None),
-            can_pause=(self.can_pause_session and stopping is None),
-            can_finish=(self.can_finish_session and not self.resuming_session and stopping is None),
+            can_resume=can_resume,
+            can_pause=can_pause,
+            can_finish=can_finish,
             workflow_status=ws,
             budget_attention=attn,
             alert_target=res.global_alert_target,
@@ -1932,6 +1940,19 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             viewed_inner=viewed_inner,
             inner_sessions=self.root_inner_sessions,
             prior_controls=self.published_controls,
+        )
+        self.published_sidebar_digest = await sync_terminal_sidebar_model(
+            self.root_session_directory,
+            can_resume=can_resume,
+            can_pause=can_pause,
+            can_finish=can_finish,
+            workflow_status=ws,
+            budget_attention=attn,
+            alert_target=res.global_alert_target,
+            viewed_inner=viewed_inner,
+            inner_sessions=self.root_inner_sessions,
+            view_state=self.view_state if self.is_root_view else None,
+            prior_digest=self.published_sidebar_digest,
         )
 
     async def sync_inner_session_sidebar_panes(self) -> None:
@@ -2014,6 +2035,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         terminal_stopped = (
             self.task_stop is not None and not self.task_stop.is_budget_limit
         ) or self.effective_viewed_stopping_mode == "finish"
+        spot_ids = (
+            frozenset(self.view_state.spot_checking_nodes())
+            if self.view_state is not None
+            else frozenset()
+        )
         self.node_projection = build_node_status_projection(
             self.items,
             team_snapshot=self.team_snapshot,
@@ -2024,6 +2050,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             completed=self.is_completed_session,
             terminal_stopped=terminal_stopped,
             language=self.language,
+            spot_checking_node_ids=spot_ids,
         )
         self._node_visuals_by_id = self.node_projection.status_map()
 

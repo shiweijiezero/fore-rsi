@@ -51,6 +51,7 @@ __all__ = [
     "report_terminal_metadata",
     "run_terminal",
     "send_terminal_agent_keys",
+    "set_terminal_sidebar_model",
     "submit_terminal_agent_prompt",
     "subscribe_terminal_events",
     "terminal_attached_clients",
@@ -737,6 +738,14 @@ async def report_terminal_metadata(
             "tokens": dict(tokens),
         },
     )
+
+
+async def set_terminal_sidebar_model(
+    session: str,
+    model: Mapping[str, object],
+) -> None:
+    """Push the Python-authored ForeRSI sidebar domain view model over `herdr.sock`."""
+    await call_terminal_rpc_or_stdin(session, "sidebar.model.set", {"model": dict(model)})
 
 
 async def remove_terminal_pane(

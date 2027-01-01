@@ -1028,6 +1028,20 @@ impl App {
                 };
             }
             Method::PaneSendKeys(params) => return self.handle_pane_send_keys(request.id, params),
+            Method::SidebarModelSet(params) => {
+                self.state.fore_rsi_sidebar = Some(params.model);
+                return responses::encode_success(
+                    request.id,
+                    crate::api::types::ResponseResult::Ok {},
+                );
+            }
+            Method::SidebarModelClear(_) => {
+                self.state.fore_rsi_sidebar = None;
+                return responses::encode_success(
+                    request.id,
+                    crate::api::types::ResponseResult::Ok {},
+                );
+            }
             _ => {
                 return responses::encode_error(
                     request.id,

@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -84,7 +83,6 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.utils.terminal import (
-    read_terminal_agent,
     send_terminal_agent_keys,
     submit_terminal_agent_prompt,
 )
@@ -118,14 +116,7 @@ __all__ = [
     "sanitize_composer_prompt",
 ]
 
-PLACEHOLDER_PREFIXES = (
-    "Auto mode:",
-    "Describe your next",
-    "Ask anything",
-    "Type a message",
-)
-ANSI_DIM_COMPOSER_RE = re.compile(r">\s*(?:\x1b\[[0-9;]*[2m]|\x1b\[90m|\x1b\[38;5;24\dm)")
-ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+OPERATOR_INPUT_QUIET_MS = 25_000
 
 
 class AntigravityAgentRuntime(AgentRuntime):
@@ -208,6 +199,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.tool_confirmation_pending = False
         self.status_active_subagents: int | None = None
         self.active_turn = False
+        self.last_turn_activity_unix_ms = 0
         self.pre_invocation_seen = False
         self.idle_since: float | None = None
         self.error_since: float | None = None
@@ -1467,7 +1459,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     raw_message = claim("steer")
 
             if not steering:
-                if await self.has_operator_composer_draft(target):
+                if await self.has_recent_operator_input():
                     await asyncio.sleep(0.4)
                     continue
                 async with self.changed:
@@ -1538,31 +1530,15 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.awaiting_start_deadline = None
         self.accept_prompt()
 
-    async def has_operator_composer_draft(self, target: str) -> bool:
-        """Return `True` if a human operator has unsubmitted text in `agy`'s `>` composer."""
+    async def has_recent_operator_input(self) -> bool:
+        """Return `True` when native `forersi-terminal` reports recent human PTY input on this entry pane."""
         if not self.is_entry_pane:
             return False
-        try:
-            raw_stdout = await read_terminal_agent(
-                self.terminal_session_name,
-                target=target,
-                source="visible",
-                lines=14,
-                ansi=True,
-            )
-        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
+        last_input_ms = await self.latest_operator_input_unix_ms()
+        if last_input_ms is None or last_input_ms <= self.last_turn_activity_unix_ms:
             return False
-        raw_lines = raw_stdout.splitlines()
-        plain_lines = [ANSI_ESCAPE_RE.sub("", line).strip() for line in raw_lines]
-        for idx in range(len(plain_lines) - 1, 1, -1):
-            if plain_lines[idx] and set(plain_lines[idx]) == {"─"}:
-                if set(plain_lines[idx - 2]) != {"─"} or not plain_lines[idx - 1].startswith(">"):
-                    continue
-                draft = plain_lines[idx - 1][1:].strip()
-                if not draft or draft.startswith(PLACEHOLDER_PREFIXES):
-                    return False
-                return not bool(ANSI_DIM_COMPOSER_RE.search(raw_lines[idx - 1]))
-        return False
+        now_ms = int(time.time() * 1000)
+        return 0 <= (now_ms - last_input_ms) < OPERATOR_INPUT_QUIET_MS
 
     def read_persisted_system_prompt_prefix(self) -> str | None:
         """Return the frozen on-disk `.agents/rules/forersi-role.md` body if already materialized."""

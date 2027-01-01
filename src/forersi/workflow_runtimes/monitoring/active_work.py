@@ -20,7 +20,140 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
-__all__ = ["TurnActiveWorkTracker"]
+__all__ = [
+    "TurnActiveWorkTracker",
+    "claim_uncovered_active_work_window",
+    "interval_union_seconds",
+    "latest_closed_overlap_end",
+    "merge_closed_active_work_interval",
+    "subtract_active_work_intervals",
+]
+
+
+def merge_closed_active_work_interval(
+    intervals: Sequence[tuple[float, float]],
+    start: float,
+    end: float,
+) -> list[tuple[float, float]]:
+    """Merge `[start, end]` into sorted non-overlapping 1D closed intervals."""
+    lower_bound = round(max(0.0, min(float(start), float(end))), 3)
+    upper_bound = round(max(lower_bound, max(float(start), float(end))), 3)
+    if upper_bound <= lower_bound:
+        return list(intervals)
+    merged: list[tuple[float, float]] = []
+    inserted = False
+    for interval_start, interval_end in intervals:
+        if interval_end < lower_bound:
+            merged.append((interval_start, interval_end))
+        elif interval_start > upper_bound:
+            if not inserted:
+                merged.append((lower_bound, upper_bound))
+                inserted = True
+            merged.append((interval_start, interval_end))
+        else:
+            lower_bound = min(lower_bound, interval_start)
+            upper_bound = max(upper_bound, interval_end)
+    if not inserted:
+        merged.append((lower_bound, upper_bound))
+    return merged
+
+
+def claim_uncovered_active_work_window(
+    intervals: Sequence[tuple[float, float]],
+    start: float,
+    end: float,
+    *,
+    max_seconds: float | None = None,
+) -> tuple[float, list[tuple[float, float]]]:
+    """Claim up to `max_seconds` of uncovered 1D time inside `[start, end]` and merge claimed slices."""
+    lower_bound = round(max(0.0, float(start)), 3)
+    upper_bound = round(max(lower_bound, float(end)), 3)
+    budget = (
+        upper_bound - lower_bound
+        if max_seconds is None
+        else max(0.0, min(upper_bound - lower_bound, float(max_seconds)))
+    )
+    if upper_bound <= lower_bound or budget <= 0.0:
+        return 0.0, list(intervals)
+    remaining = budget
+    claimed = 0.0
+    cursor = lower_bound
+    claimed_slices: list[tuple[float, float]] = []
+    for interval_start, interval_end in intervals:
+        if interval_end <= cursor:
+            continue
+        if interval_start >= upper_bound:
+            break
+        if interval_start > cursor and remaining > 0.0:
+            gap_end = min(upper_bound, interval_start)
+            take = min(remaining, gap_end - cursor)
+            if take > 0.0:
+                claimed_slices.append((cursor, round(cursor + take, 3)))
+                claimed += take
+                remaining -= take
+        cursor = max(cursor, interval_end)
+    if cursor < upper_bound and remaining > 0.0:
+        take = min(remaining, upper_bound - cursor)
+        if take > 0.0:
+            claimed_slices.append((cursor, round(cursor + take, 3)))
+            claimed += take
+    updated = list(intervals)
+    for slice_start, slice_end in claimed_slices:
+        updated = merge_closed_active_work_interval(updated, slice_start, slice_end)
+    return round(claimed, 3), updated
+
+
+def latest_closed_overlap_end(
+    intervals: Sequence[tuple[float, float]],
+    start: float,
+    *,
+    upper_bound: float | None = None,
+) -> float | None:
+    """Return the latest closed-interval end strictly after `start` (optionally starting `< upper_bound`)."""
+    matched = [
+        interval_end
+        for interval_start, interval_end in intervals
+        if interval_end > start and (upper_bound is None or interval_start < upper_bound)
+    ]
+    return max(matched) if matched else None
+
+
+def interval_union_seconds(intervals: Sequence[tuple[float, float]]) -> float:
+    """Measure exact 1D union length across possibly overlapping `(start, end)` intervals."""
+    ordered = sorted((float(s), float(e)) for s, e in intervals if float(e) > float(s))
+    if not ordered:
+        return 0.0
+    total = 0.0
+    cur_start, cur_end = ordered[0]
+    for s, e in ordered[1:]:
+        if s <= cur_end:
+            cur_end = max(cur_end, e)
+        else:
+            total += cur_end - cur_start
+            cur_start, cur_end = s, e
+    return total + (cur_end - cur_start)
+
+
+def subtract_active_work_intervals(
+    base: Sequence[tuple[float, float]],
+    carveouts: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """Subtract 1D `carveouts` from `base` intervals, dropping sub-microsecond slivers."""
+    remaining = list(base)
+    for carve_start, carve_end in carveouts:
+        if carve_end <= carve_start or not remaining:
+            continue
+        next_segments: list[tuple[float, float]] = []
+        for base_start, base_end in remaining:
+            if base_end <= carve_start or base_start >= carve_end:
+                next_segments.append((base_start, base_end))
+            else:
+                if base_start < carve_start:
+                    next_segments.append((base_start, carve_start))
+                if carve_end < base_end:
+                    next_segments.append((carve_end, base_end))
+        remaining = next_segments
+    return [seg for seg in remaining if seg[1] - seg[0] > 1e-6]
 
 
 @dataclass

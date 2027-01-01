@@ -84,6 +84,11 @@ from forersi.workflow_runtimes.monitoring.budget_pacing import (
     read_operator_pause_state,
     resolve_effective_session_budget_and_usage,
 )
+from forersi.workflow_runtimes.monitoring.view_state import (
+    VIEW_STATE_FILENAME,
+    ViewStateSnapshot,
+    read_view_state_snapshot,
+)
 from forersi.workflow_runtimes.monitoring.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.subworkflows import SubworkflowBinding, discover_session_subworkflows
 from forersi.workflow_runtimes.types import WorkflowState
@@ -171,6 +176,7 @@ class SessionViewSnapshot:
     report_timestamps: Mapping[Path, str] = field(default_factory=dict)
     item_record_paths: Mapping[str, tuple[Path, Path]] = field(default_factory=dict)
     effective_budget: EffectiveSessionBudgetSnapshot | None = None
+    view_state: ViewStateSnapshot | None = None
 
     def data_signature(self) -> tuple[object, ...]:
         u, cs, sp, eb = (
@@ -219,6 +225,7 @@ class SessionViewSnapshot:
             cs.client_kitty,
             cs.client_ssh,
             sp.graph_signature() if sp is not None else None,
+            self.view_state,
         )
 
 
@@ -290,6 +297,9 @@ class SessionReadModel:
         self.task_dir = rt / _tst.TASK_DIR_NAME
         self.checkpoint_path = rt / "workflow" / "checkpoint.json"
         self.agent_states_path = rt / "agent_states.json"
+        self.view_state_path = rt / VIEW_STATE_FILENAME
+        self._view_state_sig: object = None
+        self._view_state_cache: ViewStateSnapshot | None = None
         self.activity_path = rt / ACTIVITY_LOG_FILENAME
         self.elapsed_path = self.task_dir / _tst.TASK_ELAPSED_FILENAME
         self.items: list[ExplorationItem] = []
@@ -762,6 +772,14 @@ class SessionReadModel:
         viewed_completed = workflow_state == WorkflowState.COMPLETED or bool(
             task_stop and task_stop.is_natural_completion
         )
+        view_state_sig = _sw.file_stat_signature(self.view_state_path)
+        if view_state_sig != self._view_state_sig:
+            self._view_state_cache = read_view_state_snapshot(session_dir)
+            self._view_state_sig = view_state_sig
+        view_state = self._view_state_cache
+        spot_checking_ids = (
+            frozenset(view_state.spot_checking_nodes()) if view_state is not None else frozenset()
+        )
         node_projection = _ts.build_node_status_projection(
             self.items,
             team_snapshot=team_snapshot,
@@ -774,6 +792,7 @@ class SessionReadModel:
                 (task_stop and not task_stop.is_budget_limit) or viewed_stopping_mode == "finish"
             ),
             language=language,
+            spot_checking_node_ids=spot_checking_ids,
         )
         root_live = (
             root_state in (None, WorkflowState.RUNNING)
@@ -857,6 +876,7 @@ class SessionReadModel:
             report_stamps,
             record_paths,
             eff_budget,
+            view_state,
         )
 
     def _report_ts(self, paths: Sequence[Path]) -> dict[Path, str]:
