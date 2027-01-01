@@ -36,6 +36,7 @@ class SidecarKnowledgeDistillWorkflow(
     """Distill `--reference` session primary evidence into a 5-tier knowledge package and exit."""
 
     workflow_name = "sidecar-knowledge-distill"
+    requires_reference: ClassVar[bool] = True
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR, COMMON_PROMPTS_DIR)
     checkpoint_cls = SidecarKnowledgeDistillCheckpoint
     session_concluded_reason = "Reference knowledge distillation completed."

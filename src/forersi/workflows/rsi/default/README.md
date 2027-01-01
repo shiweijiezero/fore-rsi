@@ -33,4 +33,4 @@ forersi run --workflow rsi-default \
 
 - Single-owner handoff: `<inner>/runtime/parent_outer_session.json` is the single source of truth for outer ownership. When a stopped prior outer session is replaced via `--attach-inner`, the old outer session stops claiming budget, UI ownership, or stop/delete cascades for that inner session; live outer sessions cannot be hijacked.
 - Unified budget and Watchdog: Outer and managed inner sessions share one combined budget and symmetric `--pause-after-cost` ledger (anchored above pre-existing inner spend when adopting a mid-run session), supervised by one unified `Watchdog`.
-- Three-layer boundary: Single-seat hiccups belong to `Watchdog`, recurring workflow flaws belong to `rsi-default`, and verified platform bugs go to root `upstream_issues.md` for Layer-3 `forersi-maintain`.
+- Three-layer boundary: Single-seat hiccups belong to `Watchdog`, recurring workflow flaws belong to `rsi-default`, and verified platform bugs go to root `upstream_issues.md` for Layer-3 maintenance via `.agents/skills/forersi-maintain/SKILL.md`.

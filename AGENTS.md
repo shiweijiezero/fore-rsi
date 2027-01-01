@@ -7,14 +7,14 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 `AGENTS.md` is the compact Turn-1 guide for coding agents in `fore-rsi` (`CLAUDE.md` imports it). Keep `AGENTS.md <= 12,000` bytes (hard limit `23,500` in `scripts/verify_local.py --hygiene-only`) by placing deep standards in the standalone files linked below.
 
-- Maintenance flow: follow [.agents/skills/forersi-maintain/SKILL.md](.agents/skills/forersi-maintain/SKILL.md) and `scripts/verify_local.py` (or `--workflow forersi-maintain`; skip inside `outputs/<session>` on external tasks).
+- Maintenance flow: follow [.agents/skills/forersi-maintain/SKILL.md](.agents/skills/forersi-maintain/SKILL.md) and `scripts/verify_local.py` (skip inside `outputs/<session>` on external tasks).
 - Target branch: `main`.
 
 ## Three-Layer RSI Design and Sidecars
 
 - Task layer (`workflows/task/`: `task-default`, `task-inference`, `--workflow <dir>`): solves engineering, algorithm, or research goals and delivers a verified codebase, `report.md`, and `<session>/knowledge/`.
 - Workflow layer (`workflows/rsi/`: `rsi-default`): evolves `workflow.py`, `prompts/*.j2`, and `README.md` against inner task runs via immutable workflow directories switched cleanly at step boundaries (with automatic rollback to previous/`v0`) and plain Markdown `upstream_issues.md` at the session root.
-- Infrastructure layer (`workflows/maintain/`: `forersi-maintain` / skill): evolves runtimes, CLI, TUI, Rust terminal, workflows, and docs in Git worktrees verified by `scripts/verify_local.py` and Pass-0-to-4 review.
+- Infrastructure layer (`.agents/skills/forersi-maintain/SKILL.md`): interactive Layer-3 skill for evolving runtimes, CLI, TUI, Rust terminal, workflows, and docs in Git worktrees verified by `scripts/verify_local.py` and Pass-0-to-4 review.
 - Sidecars (`workflows/sidecar/`: `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge-{live,distill,survey}`): attachable under `<session>/subworkflows/`, callable via `BaseWorkflow.run_subworkflow(...)`, or standalone (`--reference <session>`). `Watchdog` acts as a Level-0 circuit breaker without editing `.py`/`.j2` or ghostwriting `knowledge/`; `sidecar-knowledge-*` mounts `general/research-and-learning` meta-knowledge and edits 9-section Markdown trees directly with atomic `index.md` rebuilds and FTS5 sync (`<category>/<slug>/` probes, write-time revision, non-blocking scouting in `live`), spot-checked asynchronously by `Watchdog`.
 
 ## Core Principles and Conflict Priority
@@ -65,7 +65,7 @@ Keep only entry points, shared config, logging, lazy SDK exports, and PEP 561 ty
 - `src/forersi/cli/`, `main.py`: CLI parsing, validation (`cli/validation.py`, exit code `2`), and dispatch.
 - `src/forersi/sessions/`: Detached startup, resume/standby, session locks, SQLite registry, single-writer UI control mutations (`controls.py`), location/portability/snapshots/git-repair, and `--ssh` streaming.
 - `src/forersi/workflow_runtimes/`: Core entry points (`base_workflow.py`, `base_agent.py`, `task_pool_workflow.py`, `coordinator_agent.py`, `lead_checker_workflow.py`, `coordinator_loop.py`, `state_graph.py`, `workgroup.py`, `agent_scheduler.py`, `subworkflows.py`, `workflow_runner.py`, `loader.py`, `types.py`), shared `prompts/`, plus 8 subpackages: `exploration_pool/`, `workspaces/`, `knowledge/`, `handoffs/`, `evaluation/`, `monitoring/`, `standards/`, and `workflow_check/`.
-- `src/forersi/workflows/`, `knowledge/`, `skills/`: Four workflow layers (`task/`, `rsi/`, `maintain/`, `sidecar/`) paired with 9-section `(local/)knowledge/{general,inference,quantum,workflows}/` and `(local/)skills/`.
+- `src/forersi/workflows/`, `knowledge/`, `skills/`: Python workflow packages (`task/`, `rsi/`, `sidecar/`) paired with 9-section `(local/)knowledge/{general,inference,quantum,workflows}/`, `(local/)skills/`, and the Layer-3 `.agents/skills/forersi-maintain/SKILL.md` skill.
 - `src/forersi/agent_runtimes/`: Native CLI adapters (Pi, Codex, Claude Code, Antigravity + `telemetry/`), `account_profiles/`, `lifecycle/`, `usage/`, `tools/`, auth/install checks, and quota monitoring.
 - `src/forersi/reporting/`, `src/forersi/ui/`, `src/forersi/utils/`: Live `report.md`, `exploration_map.md`, PNG charts; `TuiRunner` and Textual `work_progress/{graphs,panels,budget,session}/`; Jinja2 `prompt_renderer.py`, atomic `paths.py`, cross-platform `process.py`.
 - `terminal/`: Rust terminal multiplexer and workspace server (`terminal/vendor/` holds upstream crates only).

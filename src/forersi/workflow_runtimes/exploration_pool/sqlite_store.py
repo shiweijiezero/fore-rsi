@@ -29,10 +29,7 @@ from forersi.sessions.location import (
     to_session_relative_path,
 )
 from forersi.utils.paths import AGENT_ACCESSIBLE_DIR_MODE, write_private_text
-from forersi.workflow_runtimes.evaluation.report import (
-    ExperimentMetricResult,
-    StageEvaluationRecord,
-)
+from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool.models import (
     EXPLORATION_RECORD_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -49,6 +46,7 @@ from forersi.workflow_runtimes.exploration_pool.record_markdown import (
 __all__ = [
     "ADDITIVE_EXPLORATION_COLUMNS",
     "CREATE_EXPLORATIONS_TABLE_SQL",
+    "CREATE_INVALIDATED_NODE_BACKUPS_TABLE_SQL",
     "INSERT_EXPLORATION_SQL",
     "SQLITE_BUSY_TIMEOUT_SECONDS",
     "UPDATE_EXPLORATION_SQL",
@@ -94,19 +92,15 @@ EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("completed_at_seconds", "REAL"),
     ("active_work_seconds", "REAL"),
     ("evaluation_step", "INTEGER"),
-    ("prior_stage_evaluations", "TEXT NOT NULL DEFAULT '[]'"),
-    ("prior_retry_evaluations", "TEXT NOT NULL DEFAULT '[]'"),
     ("experiment_commands", "TEXT NOT NULL DEFAULT '[]'"),
     ("expected_duration_seconds", "INTEGER"),
     ("estimated_seconds", "INTEGER"),
     ("experiment_duration_seconds", "INTEGER"),
     ("experiment_unit_seconds", "INTEGER"),
-    ("execution_mode", "TEXT"),
     ("topology_key", "TEXT NOT NULL DEFAULT 'default'"),
     ("startup_load_seconds", "REAL"),
     ("active_eval_seconds", "REAL"),
     ("profile_paths", "TEXT NOT NULL DEFAULT '[]'"),
-    ("required_units", "INTEGER NOT NULL DEFAULT 1"),
     ("target_metrics", "TEXT NOT NULL DEFAULT '[]'"),
     ("experiment_summary", "TEXT"),
     ("experiment_results", "TEXT NOT NULL DEFAULT '[]'"),
@@ -141,7 +135,6 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "experimenter_model": "TEXT",
     "workflow_source": "TEXT",
     "experiment_unit_seconds": "INTEGER",
-    "execution_mode": "TEXT",
     "topology_key": "TEXT NOT NULL DEFAULT 'default'",
     "startup_load_seconds": "REAL",
     "active_eval_seconds": "REAL",
@@ -155,7 +148,6 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "probe_summary": "TEXT NOT NULL DEFAULT ''",
     "causal_notes": "TEXT NOT NULL DEFAULT ''",
     "reusable_contributions": "TEXT NOT NULL DEFAULT '[]'",
-    "prior_retry_evaluations": "TEXT NOT NULL DEFAULT '[]'",
     "expected_duration_seconds": "INTEGER",
     "experiment_results": "TEXT NOT NULL DEFAULT '[]'",
     "expected_outcome": "TEXT NOT NULL DEFAULT ''",
@@ -172,9 +164,13 @@ RETIRED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(
         "active_work_started_at_seconds",
         "adopted_conditions",
         "direction_committed",
+        "execution_mode",
         "mechanism_family",
+        "prior_retry_evaluations",
         "prior_stage_durations",
+        "prior_stage_evaluations",
         "prior_stage_unit_durations",
+        "required_units",
     }
 )
 
@@ -186,6 +182,15 @@ CREATE_EXPLORATIONS_TABLE_SQL = (
     + ",\n    ".join(f"{name} {definition}" for name, definition in EXPLORATION_TABLE_COLUMNS)
     + "\n)"
 )
+
+CREATE_INVALIDATED_NODE_BACKUPS_TABLE_SQL = """CREATE TABLE IF NOT EXISTS invalidated_node_backups (
+    exploration_id TEXT PRIMARY KEY NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    invalidated_by TEXT NOT NULL DEFAULT '',
+    invalidated_at_utc TEXT NOT NULL DEFAULT '',
+    restored INTEGER NOT NULL DEFAULT 0
+)"""
 
 INSERT_EXPLORATION_SQL = (
     "INSERT INTO explorations ("
@@ -205,8 +210,6 @@ JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
     "parent_exploration_ids",
     "experiment_commands",
     "profile_paths",
-    "prior_stage_evaluations",
-    "prior_retry_evaluations",
     "target_metrics",
     "experiment_results",
     "measurements",
@@ -351,22 +354,11 @@ def validate_parent_links(
 
 
 def next_evaluation_step(database: sqlite3.Connection) -> int:
-    """Allocate the next 1-based monotonic evaluation step across active and archived stages."""
-    max_step = 0
-    for row in database.execute(
-        "SELECT evaluation_step, prior_stage_evaluations FROM explorations"
-    ):
-        step = row["evaluation_step"]
-        if isinstance(step, int) and step > max_step:
-            max_step = step
-        raw_prior = row["prior_stage_evaluations"]
-        if raw_prior:
-            with suppress(ValueError, TypeError):
-                for entry in json.loads(raw_prior):
-                    if isinstance(entry, dict):
-                        pstep = entry.get("evaluation_step")
-                        if isinstance(pstep, int) and pstep > max_step:
-                            max_step = pstep
+    """Allocate the next 1-based monotonic evaluation step across explorations."""
+    row = database.execute(
+        "SELECT COALESCE(MAX(evaluation_step), 0) AS max_step FROM explorations"
+    ).fetchone()
+    max_step = int(row["max_step"]) if row is not None and row["max_step"] is not None else 0
     return max_step + 1
 
 
@@ -410,14 +402,6 @@ def row_values(
         "completed_at_seconds": item.completed_at_seconds,
         "active_work_seconds": item.active_work_seconds,
         "evaluation_step": item.evaluation_step,
-        "prior_stage_evaluations": json.dumps(
-            [stage.model_dump(mode="json") for stage in item.prior_stage_evaluations],
-            ensure_ascii=False,
-        ),
-        "prior_retry_evaluations": json.dumps(
-            [retry.model_dump(mode="json") for retry in item.prior_retry_evaluations],
-            ensure_ascii=False,
-        ),
         "parent_exploration_ids": json.dumps(item.parent_exploration_ids, ensure_ascii=False),
         "required_parent_exploration_id": item.required_parent_exploration_id,
         "provisioned_from_parent_id": item.provisioned_from_parent_id,
@@ -430,12 +414,10 @@ def row_values(
         "estimated_seconds": item.estimated_seconds,
         "experiment_duration_seconds": item.experiment_duration_seconds,
         "experiment_unit_seconds": item.experiment_unit_seconds,
-        "execution_mode": item.execution_mode,
         "topology_key": item.topology_key or "default",
         "startup_load_seconds": item.startup_load_seconds,
         "active_eval_seconds": item.active_eval_seconds,
         "profile_paths": json.dumps(item.profile_paths, ensure_ascii=False),
-        "required_units": item.required_units,
         "target_metrics": json.dumps(
             [target.model_dump(mode="json") for target in item.target_metrics],
             ensure_ascii=False,
@@ -506,8 +488,6 @@ def item_from_row(
         fields["profile_paths"] = []
     if fields.get("reusable_contributions") is None:
         fields["reusable_contributions"] = []
-    if fields.get("prior_retry_evaluations") is None:
-        fields["prior_retry_evaluations"] = []
     if fields.get("experiment_results") is None:
         fields["experiment_results"] = []
     if "cleanup_pending" in fields:
@@ -762,60 +742,39 @@ def sync_rebased_exploration_files(
 
 def downgrade_measurements_to_failed(
     measurements: Sequence[ExperimentMetricResult],
-    prior_stage_evaluations: Sequence[StageEvaluationRecord],
     *,
     tag_prefix: str,
     reason: str,
     target_conditions: Collection[str] | None = None,
 ) -> tuple[
     list[ExperimentMetricResult],
-    list[StageEvaluationRecord],
     list[str],
     bool,
-    bool,
 ]:
-    """Downgrade matching `valid`/`reference` measurements to `failed` across active and prior stages."""
+    """Downgrade matching `valid`/`reference` measurements to `failed`."""
     affected_conditions: list[str] = []
-
-    def rewrite_rows(
-        rows: Sequence[ExperimentMetricResult],
-    ) -> tuple[list[ExperimentMetricResult], bool]:
-        changed = False
-        rewritten: list[ExperimentMetricResult] = []
-        for row in rows:
-            if row.status in ("valid", "reference") and (
-                target_conditions is None or row.condition in target_conditions
-            ):
-                changed = True
-                if row.condition not in affected_conditions:
-                    affected_conditions.append(row.condition)
-                prior_val = (
-                    f"{row.value} {row.unit}".strip() if row.value is not None else row.status
+    changed = False
+    rewritten: list[ExperimentMetricResult] = []
+    for row in measurements:
+        if row.status in ("valid", "reference") and (
+            target_conditions is None or row.condition in target_conditions
+        ):
+            changed = True
+            if row.condition not in affected_conditions:
+                affected_conditions.append(row.condition)
+            prior_val = f"{row.value} {row.unit}".strip() if row.value is not None else row.status
+            tag = f"[{tag_prefix} {row.status} ({prior_val}): {reason}]"
+            evidence = row.evidence or ""
+            updated_evidence = evidence if tag in evidence else f"{evidence} {tag}".strip()
+            rewritten.append(
+                row.model_copy(
+                    update={
+                        "status": "failed",
+                        "value": None,
+                        "evidence": updated_evidence,
+                    }
                 )
-                tag = f"[{tag_prefix} {row.status} ({prior_val}): {reason}]"
-                evidence = row.evidence or ""
-                updated_evidence = evidence if tag in evidence else f"{evidence} {tag}".strip()
-                rewritten.append(
-                    row.model_copy(
-                        update={
-                            "status": "failed",
-                            "value": None,
-                            "evidence": updated_evidence,
-                        }
-                    )
-                )
-            else:
-                rewritten.append(row)
-        return rewritten, changed
-
-    new_measurements, active_changed = rewrite_rows(measurements)
-    new_prior_evals: list[StageEvaluationRecord] = []
-    prior_changed = False
-    for stage_record in prior_stage_evaluations:
-        stage_rows, stage_modified = rewrite_rows(stage_record.measurements)
-        if stage_modified:
-            prior_changed = True
-            new_prior_evals.append(stage_record.model_copy(update={"measurements": stage_rows}))
+            )
         else:
-            new_prior_evals.append(stage_record)
-    return new_measurements, new_prior_evals, affected_conditions, active_changed, prior_changed
+            rewritten.append(row)
+    return rewritten, affected_conditions, changed

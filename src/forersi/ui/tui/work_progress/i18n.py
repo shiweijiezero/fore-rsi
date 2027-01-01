@@ -286,16 +286,6 @@ def measurement_parent_gains(
     allowed = ("valid", "reference") if allow_reference else ("valid",)
     gains, seen_roots = [], set()
     for dpid in dict.fromkeys(item.parent_exploration_ids):
-        if (
-            ctrl := next((c for c in measurement.parents if c.exploration_id == dpid), None)
-        ) is not None:
-            if (
-                d := _rep.relative_improvement_percent(
-                    measurement, ctrl.value, allow_reference=allow_reference
-                )
-            ) is not None:
-                gains.append(d)
-            continue
         q, vis = [dpid], set()
         while q:
             pid = q.pop(0)

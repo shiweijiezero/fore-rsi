@@ -9,7 +9,7 @@ This guide defines how ForeRSI coordinates autonomous roles through on-disk trut
 
 ## 1. Principle-Based Guidance Over Off-Site Code Prescriptions
 
-Across every layer (`Coordinator`, `Watchdog`, `rsi-default` `Supervisor`, and `forersi-maintain` `Coordinator`), oversight roles and executing roles (`Explorer`, `Experimenter`, `Maintainer`, `Knowledge`) keep a strict causal division of labor:
+Across every layer (`Coordinator`, `Watchdog`, and `rsi-default` `Supervisor`), oversight roles and executing roles (`Explorer`, `Experimenter`, `Maintainer`, `Knowledge`) keep a strict causal division of labor:
 
 - Communicate goal horizon, causal principles, and objective evidence: clarify what genuine end-user victory looks like, name which underlying principle or physical invariant is violated, and cite concrete on-disk facts, raw `artifacts/` defects, counterexamples, or bottlenecks.
 - Leave firsthand root-cause excavation and concrete solution design to the executing role: the seat working inside the codebase owns reading full modules and call chains, tracing `git log -S/-L`, and designing the cleanest fix or mechanism.

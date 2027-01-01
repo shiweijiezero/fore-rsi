@@ -78,7 +78,7 @@ class WorkflowConfig:
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
-    # Built-in workflow (rsi-default, task-default, task-inference, forersi-maintain, sidecar-watchdog, sidecar-checker, sidecar-knowledge-live, sidecar-knowledge-distill, sidecar-knowledge-survey), workflow directory, .py file, plugin, or module:ClassName target.
+    # Built-in workflow (rsi-default, task-default, task-inference, sidecar-watchdog, sidecar-checker, sidecar-knowledge-live, sidecar-knowledge-distill, sidecar-knowledge-survey), workflow directory, .py file, plugin, or module:ClassName target.
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = DEFAULT_WORKFLOW_NAME
     # Markdown task file or built-in starter task (house-prices-cpu, house-prices-cpu_zh). Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None

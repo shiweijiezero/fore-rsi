@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from contextlib import suppress
@@ -29,20 +30,11 @@ __all__ = [
 
 PillarGateStatus = Literal["READY", "RISK", "BLOCKED"]
 
-_TABLE_PILLAR_LABEL_RE = re.compile(
-    r"(?:Pillar\s*([123])|第\s*([一二三123])\s*支柱)",
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
+_FALLBACK_TABLE_ROW_RE = re.compile(
+    r"^\|\s*Pillar\s*([123])(?:\s*\(([^)]{1,80})\))?\s*\|\s*(READY|RISK|BLOCKED)\s*\|\s*(.*?)\s*\|?$",
     re.IGNORECASE,
 )
-_TABLE_STATUS_CELL_RE = re.compile(r"^(READY|RISK|BLOCKED)$", re.IGNORECASE)
-_BULLET_PILLAR_LINE_RE = re.compile(
-    r"^\s*(?:[-*+]|\d+\.)?\s*\*{0,2}"
-    r"Pillar\s+([123])(?:\s*\(([^)\n]{1,80})\))?"
-    r"\*{0,2}\s*:\s*\*{0,2}(READY|RISK|BLOCKED)\*{0,2}"
-    r"(?:\s*(?:—|--|-|:)\s*(.+))?\s*$",
-    re.IGNORECASE | re.MULTILINE,
-)
-_ZH_NUMERALS: dict[str, int] = {"一": 1, "二": 2, "三": 3, "1": 1, "2": 2, "3": 3}
-_STATUS_SEVERITY: dict[PillarGateStatus, int] = {"READY": 0, "RISK": 1, "BLOCKED": 2}
 _REPORT_SLUG_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
@@ -146,67 +138,48 @@ def _normalize_gate_status(raw_status: str) -> PillarGateStatus:
 
 
 def parse_pillar_verdicts(markdown_text: str) -> tuple[PillarVerdict, ...]:
-    """Extract `Pillar 1..3: READY | RISK | BLOCKED`, preferring Markdown gate table rows.
-
-    Parses strict Markdown table rows first so inline discussion sentences in later prose
-    cannot overwrite the gate table; falls back to line-start anchored bullet lines only for
-    pillars absent from the table.
-    """
+    """Parse structured `Pillar 1..3` verdicts from the trailing fenced JSON block (with table fallback)."""
     if not markdown_text:
         return ()
 
-    table_verdicts: dict[int, PillarVerdict] = {}
-    for raw_line in markdown_text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped.startswith("|"):
-            continue
-        cells = [cell.strip().strip("*`_").strip() for cell in stripped.strip("|").split("|")]
-        if len(cells) < 2:
-            continue
-        label_match = _TABLE_PILLAR_LABEL_RE.search(cells[0])
-        if label_match is None:
-            continue
-        pillar_number = (
-            int(label_match.group(1))
-            if label_match.group(1)
-            else _ZH_NUMERALS[label_match.group(2)]
-        )
-        paren_match = re.search(r"\(([^)]{1,80})\)", cells[0])
-        label = paren_match.group(1).strip() if paren_match else f"Pillar {pillar_number}"
-        for column_index, cell in enumerate(cells[1:], start=1):
-            status_match = _TABLE_STATUS_CELL_RE.match(cell)
-            if status_match is None:
+    for match in reversed(list(_JSON_FENCE_RE.finditer(markdown_text))):
+        with suppress(json.JSONDecodeError, TypeError, ValueError):
+            payload = json.loads(match.group(1))
+            raw_pillars = payload.get("pillars") if isinstance(payload, Mapping) else None
+            if not isinstance(raw_pillars, list):
                 continue
-            status = _normalize_gate_status(status_match.group(1))
-            summary = cells[column_index + 1] if column_index + 1 < len(cells) else ""
-            existing = table_verdicts.get(pillar_number)
-            if existing is None or _STATUS_SEVERITY[status] > _STATUS_SEVERITY[existing.status]:
-                table_verdicts[pillar_number] = PillarVerdict(
-                    number=pillar_number,
-                    label=label,
-                    status=status,
-                    summary=summary,
-                )
-            break
+            by_number: dict[int, PillarVerdict] = {}
+            for entry in raw_pillars:
+                if not isinstance(entry, Mapping):
+                    continue
+                raw_num = entry.get("number")
+                raw_status = str(entry.get("status") or "").strip().upper()
+                if (
+                    isinstance(raw_num, int)
+                    and not isinstance(raw_num, bool)
+                    and raw_num in (1, 2, 3)
+                    and raw_status in ("READY", "RISK", "BLOCKED")
+                ):
+                    by_number[raw_num] = PillarVerdict(
+                        number=raw_num,
+                        label=str(entry.get("label") or "").strip() or f"Pillar {raw_num}",
+                        status=_normalize_gate_status(raw_status),
+                        summary=str(entry.get("summary") or "").strip(),
+                    )
+            if by_number:
+                return tuple(by_number[number] for number in sorted(by_number))
 
-    by_number = dict(table_verdicts)
-    for match in _BULLET_PILLAR_LINE_RE.finditer(markdown_text):
-        pillar_number = int(match.group(1))
-        if pillar_number in table_verdicts:
-            continue
-        label = (match.group(2) or "").strip() or f"Pillar {pillar_number}"
-        status = _normalize_gate_status(match.group(3))
-        summary = (match.group(4) or "").strip().strip("*`_ ")
-        existing = by_number.get(pillar_number)
-        if existing is None or _STATUS_SEVERITY[status] > _STATUS_SEVERITY[existing.status]:
-            by_number[pillar_number] = PillarVerdict(
-                number=pillar_number,
-                label=label,
-                status=status,
-                summary=summary,
+    fallback: dict[int, PillarVerdict] = {}
+    for raw_line in markdown_text.splitlines():
+        if row_match := _FALLBACK_TABLE_ROW_RE.match(raw_line.strip()):
+            num = int(row_match.group(1))
+            fallback[num] = PillarVerdict(
+                number=num,
+                label=(row_match.group(2) or "").strip() or f"Pillar {num}",
+                status=_normalize_gate_status(row_match.group(3)),
+                summary=(row_match.group(4) or "").strip(),
             )
-
-    return tuple(by_number[number] for number in sorted(by_number))
+    return tuple(fallback[number] for number in sorted(fallback))
 
 
 def format_walkthrough_terminal_report(result: WorkflowCognitiveCheckResult) -> str:

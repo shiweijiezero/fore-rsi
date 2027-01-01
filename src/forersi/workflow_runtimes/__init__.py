@@ -35,7 +35,6 @@ if TYPE_CHECKING:
     )
     from forersi.workflow_runtimes.coordinator_agent import BaseCoordinatorAgent
     from forersi.workflow_runtimes.evaluation.report import (
-        ExecutionMode,
         ExperimentMetricResult,
         ExperimentResultRecord,
         MetricTarget,
@@ -147,7 +146,6 @@ LAZY_EXPORTS = {
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
     "BriefingKind": "forersi.workflow_runtimes.handoffs.briefing:BriefingKind",
     "CompanionAsset": "forersi.workflow_runtimes.knowledge.store:CompanionAsset",
-    "ExecutionMode": "forersi.workflow_runtimes.evaluation.report:ExecutionMode",
     "ExpectedToolCalls": "forersi.workflow_runtimes.state_graph:ExpectedToolCalls",
     "ExperimentMetricResult": "forersi.workflow_runtimes.evaluation.report:ExperimentMetricResult",
     "ExperimentResultRecord": "forersi.workflow_runtimes.evaluation.report:ExperimentResultRecord",
@@ -245,7 +243,6 @@ __all__ = [
     "BaseWorkflow",
     "BriefingKind",
     "CompanionAsset",
-    "ExecutionMode",
     "ExpectedToolCalls",
     "ExperimentMetricResult",
     "ExperimentResultRecord",

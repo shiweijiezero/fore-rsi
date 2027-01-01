@@ -22,7 +22,6 @@ ForeRSI 的工作流就是普通的 Python 类。你可以直接在命令行运�
 | 工作流层 | `rsi-default` | 默认入口工作流，托管并诊断真实任务运行记录，在线演进与热切换工作流 | [rsi/default/README.md](../src/forersi/workflows/rsi/default/README.md) |
 | 任务层 | `task-default` | 单层直接运行的多分支探索、实验评测与独立审查晋级 | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
 | 任务层 | `task-inference` | 单层直接运行的显卡瓶颈分析与大模型推理服务优化 | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
-| 基础设施层 | `forersi-maintain` | 在独立 Git 工作树中演进 ForeRSI 运行时、终端与文档 | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
 | 通用子工作流 | `sidecar-checker` | 在全新会话中审查基线、历史导入与候选晋级 | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
 | 通用子工作流 | `sidecar-watchdog` | 执行轻量增量熔断巡检与周期战略反思，纠偏或秒级重置偏航槽位 | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
 | 通用子工作流 | `sidecar-knowledge-live` | 在任务运行期间按结算批次整理实证卡片并异步主动拓荒盲区，写入 `<session>/knowledge/` | [sidecar/knowledge/live/README.md](../src/forersi/workflows/sidecar/knowledge/live/README.md) |
@@ -203,7 +202,7 @@ super().__init__(
 - `self.workflow_runtime_directory`：工作流内部断点文件，位于 `<session>/runtime/workflow/`（同级会话隔离的 `self.research_directory` 位于 `<session>/runtime/research/{literature,repos}`，存放本场下载的外部论文原文与克隆代码仓，随会话删除自动清理）。
 - `self.shared_cache`：跨会话复用的重型宿主机基建缓存（`SharedCache.envs_dir` 虚拟环境、模型权重、数据集、`SharedCache.workflow_dir(name)` 编译/JIT 缓存，以及断网模式可选预置目录）。运行 `forersi delete` 只删除会话与隔离工作目录，保留 `self.shared_cache`。
 
-默认情况下，各角色终端在 ForeRSI 状态目录下的独立 `self.agent_working_directory` 启动，避免外层仓库的 `AGENTS.md` 或 `CLAUDE.md` 混入任务上下文，而 `self.working_directory` 保留宿主启动目录。只有工作流本身用于维护启动仓库并继承其规则时（如 `forersi-maintain`），才设置 `binds_launch_repository_cwd = True`。
+默认情况下，各角色终端在 ForeRSI 状态目录下的独立 `self.agent_working_directory` 启动，避免外层仓库的 `AGENTS.md` 或 `CLAUDE.md` 混入任务上下文，而 `self.working_directory` 保留宿主启动目录。只有自定义工作流本身用于维护启动仓库并继承其规则时，才设置 `binds_launch_repository_cwd = True`。
 
 跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮传路径，不要粘贴整段聊天记录。回环 MCP 工具、`delegate_subagent` 与 Pi 原生钩子会自动折叠超过 16 KB 的输出，并将完整原始日志保存到 `<session>/runtime/tool_outputs/`（保留最多 128 个文件或 64 MB）；Codex、Claude Code 与 Antigravity 配合各自原生 CLI 的终端限长。
 

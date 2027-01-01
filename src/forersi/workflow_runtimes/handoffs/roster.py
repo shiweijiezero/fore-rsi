@@ -874,7 +874,6 @@ def _derive_companion_caps_from_parent(
         or parent_wf
         in (
             "rsi-default",
-            "forersi-maintain",
             "sidecar-checker",
         )
     )

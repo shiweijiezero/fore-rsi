@@ -20,9 +20,9 @@ from forersi.utils.paths import exclusive_file_lock, write_private_text
 
 __all__ = [
     "MESSAGES_DIR_NAME",
+    "MESSAGE_HEADER_RE",
     "NETWORK_REACHABILITY_ENV_VAR",
     "OPERATOR_INTENT_FILENAME",
-    "PER_ITEM_WRAPPER_RE",
     "REFERENCE_LANDMARKS_FILENAME",
     "TARGET_PROFILE_FILENAME",
     "UPSTREAM_GRADUATION_FILENAME",
@@ -34,7 +34,6 @@ __all__ = [
     "SharedVisibilityScope",
     "count_cached_corpus_entries",
     "extract_operator_intent_headings",
-    "extract_target_profile_top_bottleneck",
     "normalize_team_message_newlines",
     "probe_network_reachability",
     "resolve_session_brief_path",
@@ -54,6 +53,22 @@ REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
 UPSTREAM_ISSUES_FILENAME = "upstream_issues.md"
 UPSTREAM_GRADUATION_FILENAME = UPSTREAM_ISSUES_FILENAME
 
+MESSAGES_DIR_NAME = "messages"
+WORKGROUPS_SHARED_DIR_NAME = "workgroups"
+MAX_SHARED_PREVIEW_BYTES = 512 * 1024
+
+_OPERATOR_INTENT_HEADING_RE = re.compile(r"^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\] \S.*$")
+_OPERATOR_INTENT_ENTRY_SPLIT_RE = re.compile(
+    r"(?m)(?=^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\] \S)"
+)
+_SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
+MESSAGE_HEADER_RE = re.compile(
+    r"^###\s+\[([0-9]{4}-([0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2})(?::[0-9]{2})?)\]\s+`?([^`\n]+?)`?\s*->\s*`?([^`\n]+?)`?\s*$",
+    flags=re.MULTILINE,
+)
+_INLINE_MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
+_INLINE_MARKDOWN_EMPH_RE = re.compile(r"(\*\*|__)(.+?)\1")
+
 
 def resolve_session_brief_path(
     session_directory: Path,
@@ -64,73 +79,6 @@ def resolve_session_brief_path(
     """Resolve a session-root living brief (`operator_intent.md`, `target_profile.md`, etc.)."""
     _ = for_write
     return session_directory.expanduser().resolve() / filename
-
-
-_OPERATOR_INTENT_HEADING_RE = re.compile(r"^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\] \S.*$")
-_OPERATOR_INTENT_ENTRY_SPLIT_RE = re.compile(
-    r"(?m)(?=^## \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z\] \S)"
-)
-MESSAGES_DIR_NAME = "messages"
-WORKGROUPS_SHARED_DIR_NAME = "workgroups"
-MAX_SHARED_PREVIEW_BYTES = 512 * 1024
-CODE_EXTENSIONS = frozenset(
-    {
-        ".py",
-        ".mjs",
-        ".cjs",
-        ".js",
-        ".ts",
-        ".c",
-        ".cc",
-        ".cpp",
-        ".cxx",
-        ".cu",
-        ".cuh",
-        ".h",
-        ".hpp",
-        ".rs",
-        ".sh",
-        ".bash",
-        ".zsh",
-        ".sql",
-        ".lua",
-    }
-)
-TEXT_EXTENSIONS = CODE_EXTENSIONS | frozenset(
-    {".md", ".markdown", ".json", ".toml", ".yaml", ".yml", ".txt", ".csv"}
-)
-SHELL_WRAPPER_EXTENSIONS = frozenset({".sh", ".bash", ".zsh", ".ps1", ".cmd", ".bat"})
-PER_ITEM_WRAPPER_RE = re.compile(r"(?:^|[_.-])item[_-]?\d+(?:[_.-]|$)", re.IGNORECASE)
-SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
-
-
-MESSAGE_HEADER_RE = re.compile(
-    r"^###\s+\[([0-9]{4}-([0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2})(?::[0-9]{2})?)\]\s+`?([^`\n]+?)`?\s*->\s*`?([^`\n]+?)`?\s*$",
-    flags=re.MULTILINE,
-)
-INLINE_MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
-INLINE_MARKDOWN_EMPH_RE = re.compile(r"(\*\*|__)(.+?)\1")
-ARCHIVED_DOC_TITLE_RE = re.compile(r"^\[?\s*(?:已归档|archived|legacy)\b", flags=re.IGNORECASE)
-DOC_AUDIENCE_BOILERPLATE_RE = re.compile(
-    r"^(?:本文档(?:面向|是|汇总)|本手册(?:面向|是|汇总)|注意：本文件继承自|This (?:document|runbook|guide|profile) (?:is|summarizes|covers|targets))\b",
-    flags=re.IGNORECASE,
-)
-CODE_BOILERPLATE_PREFIXES = (
-    "from __future__ import",
-    "import ",
-    "from ",
-    "# -*-",
-    "# coding:",
-    "# vim:",
-    "set -e",
-    "set -u",
-    "set -o",
-    "#pragma once",
-    "#include ",
-    "#ifndef ",
-    "#define ",
-    "use std::",
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,16 +138,16 @@ class SharedDocs:
             heading = "# Global Team Messages\n"
             target_label = "global"
         elif scope == "workgroup":
-            wg_token = sanitize_scope_token(audience)
+            wg_token = _sanitize_scope_token(audience)
             channel_path = messages_root / WORKGROUPS_SHARED_DIR_NAME / f"{wg_token}.md"
             heading = f"# Workgroup Messages ({audience})\n"
             target_label = f"workgroup:{audience}"
         else:
             if "/" in audience:
                 wg_part, agent_part = audience.split("/", 1)
-                file_stem = f"{sanitize_scope_token(wg_part)}--{sanitize_scope_token(agent_part)}"
+                file_stem = f"{_sanitize_scope_token(wg_part)}--{_sanitize_scope_token(agent_part)}"
             else:
-                file_stem = sanitize_scope_token(audience)
+                file_stem = _sanitize_scope_token(audience)
             channel_path = messages_root / "direct" / f"{file_stem}.md"
             heading = f"# Direct Messages ({audience})\n"
             target_label = f"member:{audience}"
@@ -232,9 +180,8 @@ class SharedDocs:
         oversight_view = viewer_workgroup is None and viewer_member is None
         entries: list[SharedDocEntry] = []
         seen_rel_keys: set[str] = set()
-        walk_root = self.messages_directory
-        rel_base = self.session_directory / "runtime"
-        key_prefix = "runtime"
+        walk_root = self.messages_directory.resolve()
+        rel_base = (self.session_directory / "runtime").resolve()
         for root_str, dirnames, filenames in os.walk(walk_root):
             dirnames[:] = sorted(
                 d for d in dirnames if not d.startswith(".") and d != "__pycache__"
@@ -244,37 +191,25 @@ class SharedDocs:
                 if fname.startswith("."):
                     continue
                 path = root_path / fname
-                suffix = path.suffix.lower()
-                if suffix not in TEXT_EXTENSIONS or (
-                    suffix in SHELL_WRAPPER_EXTENSIONS and PER_ITEM_WRAPPER_RE.search(path.stem)
-                ):
+                if path.suffix.lower() not in (".md", ".markdown"):
                     continue
                 try:
                     resolved = path.resolve()
-                    if not resolved.is_relative_to(walk_root.resolve()):
+                    if not resolved.is_relative_to(walk_root):
                         continue
                     st = resolved.stat()
                 except OSError:
                     continue
                 if st.st_size == 0:
                     continue
-                rel = resolved.relative_to(rel_base.resolve())
+                rel = resolved.relative_to(rel_base)
                 rel_posix = rel.as_posix()
                 if rel_posix in seen_rel_keys:
                     continue
-                scope, audience, is_msg, group = classify_shared_path(rel)
-                is_md = suffix in (".md", ".markdown")
-                if (
-                    not is_msg
-                    and not is_md
-                    and suffix not in CODE_EXTENSIONS
-                    and st.st_size > MAX_SHARED_PREVIEW_BYTES
-                ) or (
-                    not oversight_view
-                    and (
-                        (scope == "workgroup" and audience != viewer_workgroup)
-                        or (scope == "member" and audience != viewer_member)
-                    )
+                scope, audience, is_msg, group = _classify_shared_path(rel)
+                if not oversight_view and (
+                    (scope == "workgroup" and audience != viewer_workgroup)
+                    or (scope == "member" and audience != viewer_member)
                 ):
                     continue
                 seen_rel_keys.add(rel_posix)
@@ -282,12 +217,12 @@ class SharedDocs:
                 cache_key = (resolved, st.st_mtime_ns, st.st_size, scope_tag, group)
                 cached_entry = self._entry_cache.get(cache_key)
                 if cached_entry is None:
-                    cached_entry = build_shared_entry(
-                        key=f"{key_prefix}/{rel_posix}",
+                    cached_entry = _build_shared_entry(
+                        key=f"runtime/{rel_posix}",
                         group=group,
-                        badge=f"{scope_tag}  {key_prefix}/{rel_posix}  {format_byte_size(st.st_size)}",
+                        badge=f"{scope_tag}  runtime/{rel_posix}  {_format_byte_size(st.st_size)}",
                         path=resolved,
-                        root=rel_base.resolve(),
+                        root=rel_base,
                         scope=scope,
                         audience=audience,
                         is_message_channel=is_msg,
@@ -301,203 +236,10 @@ class SharedDocs:
                 if e.group == ""
                 else (1 if e.is_message_channel else (2 if e.scope == "workgroup" else 3)),
                 e.group,
-                0
-                if e.is_message_channel
-                else (2 if ARCHIVED_DOC_TITLE_RE.search(e.title) else (0 if e.is_markdown else 1)),
-                bool(PER_ITEM_WRAPPER_RE.search(e.path.stem)),
                 e.key,
             )
         )
         return entries
-
-
-def classify_shared_path(
-    rel: Path,
-) -> tuple[SharedVisibilityScope, str, bool, str]:
-    """Resolve `(scope, audience, is_message_channel, ui_group)` from a `runtime/`-relative path."""
-    parts = rel.parts
-    if len(parts) >= 2 and parts[0] == WORKGROUPS_SHARED_DIR_NAME:
-        wg = parts[1]
-        return ("workgroup", wg, False, f"workgroup:{wg}")
-    if len(parts) >= 2 and parts[0] == MESSAGES_DIR_NAME:
-        if len(parts) == 2 and parts[1] == "global.md":
-            return ("global", "global", True, "messages (global)")
-        if len(parts) >= 3 and parts[1] == WORKGROUPS_SHARED_DIR_NAME:
-            wg = Path(parts[2]).stem
-            return ("workgroup", wg, True, f"workgroup:{wg}")
-        if len(parts) >= 3 and parts[1] == "direct":
-            stem = Path(parts[2]).stem
-            audience = stem.replace("--", "/", 1) if "--" in stem else stem
-            return ("member", audience, True, "messages (direct)")
-        return ("global", "global", True, "messages (global)")
-    group = parts[0] if len(parts) > 1 else ""
-    return ("global", "global", False, group)
-
-
-def sanitize_scope_token(raw: str) -> str:
-    """Normalize a workgroup or agent name into a safe single-segment filename token."""
-    cleaned = SAFE_TOKEN_RE.sub("-", raw.strip()).strip("._-")
-    if not cleaned:
-        raise ValueError(f"Scope identifier must contain alphanumeric characters: {raw!r}")
-    return cleaned
-
-
-def build_shared_entry(
-    *,
-    key: str,
-    group: str,
-    badge: str,
-    path: Path,
-    root: Path,
-    scope: SharedVisibilityScope = "global",
-    audience: str = "global",
-    is_message_channel: bool = False,
-) -> SharedDocEntry:
-    """Extract human-friendly title and lead/latest summary from a Markdown or text file."""
-    suffix = path.suffix.lower()
-    is_markdown = suffix in (".md", ".markdown")
-    title = path.name
-    summary = ""
-    head = ""
-    tail = ""
-    raw_text = ""
-    try:
-        file_size = path.stat().st_size
-        if file_size <= MAX_SHARED_PREVIEW_BYTES:
-            raw_text = path.read_text(encoding="utf-8", errors="replace")
-            head = raw_text[:4096]
-            tail = raw_text[-16384:] if len(raw_text) > 16384 else raw_text
-        else:
-            with path.open("rb") as handle:
-                head = handle.read(4096).decode("utf-8", errors="replace")
-                if is_message_channel:
-                    handle.seek(max(0, file_size - 32768))
-                    tail = handle.read(32768).decode("utf-8", errors="replace")
-    except OSError:
-        head = ""
-        tail = ""
-        raw_text = ""
-
-    message_count = 0
-    latest_timestamp = ""
-    if is_markdown and head:
-        lines = [line.strip() for line in head.splitlines()]
-        for line in lines:
-            if line.startswith("#"):
-                heading = re.sub(r"^#+\s*", "", line).strip()
-                if heading:
-                    title = heading
-                    break
-        if is_message_channel and (raw_text or tail):
-            scan_text = raw_text or tail
-            header_matches = list(MESSAGE_HEADER_RE.finditer(scan_text))
-            message_count = len(header_matches)
-            latest_sender = ""
-            if header_matches:
-                latest_timestamp = header_matches[-1].group(2)
-                raw_sender = header_matches[-1].group(3).strip()
-                latest_sender = raw_sender.rsplit("/", 1)[-1]
-                last_body = scan_text[header_matches[-1].end() :].strip()
-            else:
-                last_body = scan_text[-4096:]
-            body_candidates = [
-                clean_shared_preview_line(ln)
-                for ln in last_body.splitlines()
-                if ln.strip() and not ln.lstrip().startswith(("#", "---", "<!--", "```"))
-            ]
-            body_candidates = [ln for ln in body_candidates if ln]
-            if body_candidates:
-                lead = " ".join(body_candidates[:2])
-                summary = (f"{latest_sender}: {lead}" if latest_sender else lead)[:180]
-        else:
-            body_lines: list[str] = []
-            fallback_lines: list[str] = []
-            h2_titles: list[str] = []
-            for line in lines:
-                if line.startswith("## "):
-                    sec = re.sub(r"^#+\s*", "", line).strip()
-                    if sec and len(h2_titles) < 4:
-                        h2_titles.append(clean_shared_preview_line(sec))
-                    continue
-                if not line or line.startswith(("#", "|", "```", "---", "<!--")):
-                    if body_lines:
-                        break
-                    continue
-                cleaned = clean_shared_preview_line(line)
-                if not cleaned:
-                    continue
-                if not body_lines and DOC_AUDIENCE_BOILERPLATE_RE.search(cleaned):
-                    if len(fallback_lines) < 2:
-                        fallback_lines.append(cleaned)
-                    continue
-                body_lines.append(cleaned)
-                if sum(len(part) for part in body_lines) >= 160:
-                    break
-            if body_lines:
-                summary = " ".join(body_lines)
-            elif h2_titles:
-                summary = ", ".join(h2_titles)
-            else:
-                summary = " ".join(fallback_lines)
-    elif head:
-        in_block_comment = False
-        for line in head.splitlines():
-            stripped = line.strip()
-            if (
-                not stripped
-                or stripped.startswith("#!")
-                or stripped in ("{", "}", "[", "]", "{}", "[]")
-                or stripped.startswith(CODE_BOILERPLATE_PREFIXES)
-            ):
-                continue
-            if stripped.startswith("/*"):
-                in_block_comment = "*/" not in stripped[2:]
-                cleaned = stripped[2:].split("*/", 1)[0].lstrip("*! ").strip()
-                if cleaned and "SPDX-" not in cleaned:
-                    summary = cleaned[:140]
-                    break
-                continue
-            if in_block_comment:
-                if "*/" in stripped:
-                    in_block_comment = False
-                    cleaned = stripped.split("*/", 1)[0].lstrip("* ").strip()
-                else:
-                    cleaned = stripped.lstrip("* ").strip()
-                if cleaned and "SPDX-" not in cleaned:
-                    summary = cleaned[:140]
-                    break
-                continue
-            if stripped.startswith(("#", "//", '"""', "'''")):
-                cleaned = stripped.lstrip("#/\"'! ").rstrip("\"' ")
-                if cleaned and "SPDX-" not in cleaned:
-                    summary = cleaned[:140]
-                    break
-            else:
-                break
-
-    return SharedDocEntry(
-        key=key,
-        title=title,
-        summary=summary,
-        group=group,
-        badge=badge,
-        path=path,
-        root=root,
-        is_markdown=is_markdown,
-        scope=scope,
-        audience=audience,
-        is_message_channel=is_message_channel,
-        message_count=message_count,
-        latest_timestamp=latest_timestamp,
-    )
-
-
-def clean_shared_preview_line(line: str) -> str:
-    """Strip Markdown list/quote prefixes, bold markers, links, and backticks from a preview line."""
-    cleaned = re.sub(r"^\s*(?:>+|\#{1,6}|[-*+•]|\d+\.)\s+", "", line.strip())
-    cleaned = INLINE_MARKDOWN_LINK_RE.sub(r"\1", cleaned)
-    cleaned = INLINE_MARKDOWN_EMPH_RE.sub(r"\2", cleaned)
-    return " ".join(cleaned.replace("`", "").split())
 
 
 def normalize_team_message_newlines(text: str) -> str:
@@ -511,102 +253,12 @@ def normalize_team_message_newlines(text: str) -> str:
     )
 
 
-def format_byte_size(num_bytes: int) -> str:
-    """Format byte size compactly (`840 B`, `18.2 KB`)."""
-    if num_bytes < 1024:
-        return f"{num_bytes} B"
-    return f"{num_bytes / 1024:.1f} KB"
-
-
-_BOTTLENECK_SIGNAL_RE = re.compile(
-    r"(?:\b\d+(?:\.\d+)?\s*%|\bbottleneck\b|\bdominant\b|\bsink\b|\bshare\b|\bheadroom\b|瓶颈|占比|耗时)",
-    flags=re.IGNORECASE,
-)
-
-
-def extract_target_profile_top_bottleneck(
-    session_directory: Path,
-    *,
-    max_chars: int = 280,
-) -> str:
-    """Extract the highest-signal unclosed bottleneck share summary from `target_profile.md`."""
-    session_root = session_directory.expanduser().resolve()
-    profile_path = resolve_session_brief_path(session_root, TARGET_PROFILE_FILENAME)
-    if not profile_path.is_file():
-        return ""
-    raw_text = ""
-    with suppress(OSError, UnicodeDecodeError):
-        raw_text = profile_path.read_text(encoding="utf-8", errors="replace")
-    if not raw_text.strip():
-        return ""
-
-    scored_lines: list[tuple[int, int, str]] = []
-    in_fence = False
-    raw_lines = raw_text.splitlines()
-    for idx, raw_line in enumerate(raw_lines):
-        stripped = raw_line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            continue
-        if (
-            in_fence
-            or not stripped
-            or stripped.startswith(("#", "---", "<!--", "| ---", "|---"))
-            or DOC_AUDIENCE_BOILERPLATE_RE.search(stripped)
-        ):
-            continue
-        if stripped.startswith("|") and "|" in stripped[1:]:
-            next_stripped = raw_lines[idx + 1].strip() if idx + 1 < len(raw_lines) else ""
-            if next_stripped.startswith("|") and set(next_stripped.replace(" ", "")) <= {
-                "|",
-                "-",
-                ":",
-            }:
-                continue
-            cells = [clean_shared_preview_line(c) for c in stripped.strip("|").split("|")]
-            cells = [c for c in cells if c and not set(c) <= {"-", ":", " "}]
-            if len(cells) < 2:
-                continue
-            cleaned = f"{cells[0]}: {', '.join(cells[1:])}"
-        else:
-            cleaned = clean_shared_preview_line(stripped)
-        if len(cleaned) < 12:
-            continue
-        score = 0
-        if re.search(r"\b\d+(?:\.\d+)?\s*%", cleaned):
-            score += 4
-        if _BOTTLENECK_SIGNAL_RE.search(cleaned):
-            score += 3
-        if stripped.startswith(("-", "*", "1.")):
-            score += 1
-        if score > 0:
-            scored_lines.append((-score, idx, cleaned))
-
-    if scored_lines:
-        scored_lines.sort()
-        chosen = [entry[2] for entry in scored_lines[:2]]
-        joined = "; ".join(chosen)
-        return (joined[: max_chars - 3].rstrip() + "...") if len(joined) > max_chars else joined
-
-    for raw_line in raw_text.splitlines():
-        cleaned = clean_shared_preview_line(raw_line)
-        if len(cleaned) >= 16 and not raw_line.lstrip().startswith("#"):
-            return (
-                (cleaned[: max_chars - 3].rstrip() + "...") if len(cleaned) > max_chars else cleaned
-            )
-    return ""
-
-
 def probe_network_reachability(
     timeout_seconds: float = 0.8,
     *,
     force_refresh: bool = False,
 ) -> NetworkReachability:
-    """Detect current external network reachability (`open`, `search_only`, or `offline`).
-
-    Respects `FORERSI_NETWORK_REACHABILITY` when set by the environment or sandbox tests and never
-    attempts to bypass proxy, firewall, or sandbox controls.
-    """
+    """Detect current external network reachability (`open`, `search_only`, or `offline`)."""
     global _CACHED_REACHABILITY
     env_override = os.environ.get(NETWORK_REACHABILITY_ENV_VAR, "").strip().lower()
     if env_override in ("open", "search_only", "offline"):
@@ -641,159 +293,17 @@ def probe_network_reachability(
     return status
 
 
-_NON_HTML_LITERATURE_SUFFIXES = frozenset(
-    {
-        ".pdf",
-        ".tex",
-        ".ltx",
-        ".bib",
-        ".md",
-        ".markdown",
-        ".txt",
-        ".rst",
-        ".org",
-        ".json",
-        ".jsonl",
-        ".toml",
-        ".yaml",
-        ".yml",
-        ".csv",
-        ".tsv",
-        ".xml",
-        ".svg",
-        ".py",
-        ".pyi",
-        ".rs",
-        ".c",
-        ".cc",
-        ".cpp",
-        ".cxx",
-        ".cu",
-        ".cuh",
-        ".h",
-        ".hpp",
-        ".js",
-        ".mjs",
-        ".cjs",
-        ".ts",
-        ".tsx",
-        ".sh",
-        ".bash",
-        ".zsh",
-        ".sql",
-        ".lua",
-        ".png",
-        ".jpg",
-        ".jpeg",
-        ".webp",
-        ".gif",
-        ".bmp",
-        ".tiff",
-        ".ico",
-        ".gz",
-        ".tgz",
-        ".bz2",
-        ".xz",
-        ".zip",
-        ".tar",
-        ".7z",
-        ".whl",
-        ".parquet",
-    }
-)
-_HTML_STUB_HEAD_SNIFF_BYTES = 65_536
-_HTML_STUB_BODY_SNIFF_BYTES = 524_288
-_FULLTEXT_HTML_MARKERS = (
-    "ltx_document",
-    "ltx_section",
-    "ltx_page_main",
-)
-_ARXIV_ABS_LANDING_MARKERS = (
-    "arxiv.org/abs/",
-    "/static/browse/",
-    'name="citation_arxiv_id"',
-    "name='citation_arxiv_id'",
-)
-_ARXIV_ABS_BODY_MARKERS = (
-    'class="abstract',
-    "class='abstract",
-    'id="abs"',
-    "id='abs'",
-    'class="dateline"',
-)
-_SCHOLARLY_META_RE = re.compile(
-    r"""name=["']citation_(?:pdf_url|title)["']""",
-    flags=re.IGNORECASE,
-)
-_HTML_TAG_STRIP_RE = re.compile(
-    r"(?is)<(script|style|head)\b[^<>]*+>(?:[^<]++|<(?!/?\1\b))*+</\1\s*+>|<[^<>]++>"
-)
-
-
-def is_abstract_or_landing_stub_file(path: Path) -> bool:
-    """Return `True` when `path` is an HTML abstract or paper-landing stub rather than a full text.
-
-    Called by `list_cached_corpus_entries` and `external_refs` validation so arXiv `/abs/` or
-    scholarly abstract landing HTML pages in `cache/literature/`
-    (including extensionless/numeric `curl -LO` saves such as `2502.00001`) are never counted or
-    cited as read full-text papers while preserving full-text PDFs, LaTeX/text sources, large
-    scholarly full-text HTML articles (`arxiv.org/html`, `ar5iv`, PMC, Nature, ACM), official API
-    docs (even `torch_abs.html` or `python_abstract.html`), and engineering blogs.
-    """
-    if not path.is_file():
-        return False
-    suffix = path.suffix.lower()
-    if suffix in _NON_HTML_LITERATURE_SUFFIXES:
-        return False
-    try:
-        with path.open("rb") as handle:
-            head_raw = handle.read(_HTML_STUB_HEAD_SNIFF_BYTES)
-    except OSError:
-        return False
-    if not head_raw or b"\x00" in head_raw[:2048] or head_raw.lstrip().startswith(b"%PDF-"):
-        return False
-    head_text = head_raw.decode("utf-8", errors="ignore")
-    head_low = head_text.lower()
-    if suffix not in (".html", ".htm"):
-        prefix_low = head_low[:4096].lstrip()
-        if not (prefix_low.startswith(("<!doctype html", "<html")) or "<html" in prefix_low[:1024]):
-            return False
-    if any(marker in head_low for marker in _FULLTEXT_HTML_MARKERS):
-        return False
-    if any(marker in head_low for marker in _ARXIV_ABS_LANDING_MARKERS) and any(
-        marker in head_low for marker in _ARXIV_ABS_BODY_MARKERS
-    ):
-        return True
-    if _SCHOLARLY_META_RE.search(head_text):
-        body_text = head_text
-        if len(head_raw) == _HTML_STUB_HEAD_SNIFF_BYTES:
-            with suppress(OSError), path.open("rb") as handle:
-                body_text = handle.read(_HTML_STUB_BODY_SNIFF_BYTES).decode(
-                    "utf-8", errors="ignore"
-                )
-        if any(marker in body_text.lower() for marker in _FULLTEXT_HTML_MARKERS):
-            return False
-        visible_text = " ".join(_HTML_TAG_STRIP_RE.sub(" ", body_text).split())
-        if len(visible_text) < 10_000:
-            return True
-    return False
-
-
 def list_cached_corpus_entries(
     *,
     literature_dir: Path | None,
     repos_dir: Path | None,
 ) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
-    """Return `(cached_fulltext_entries, cached_git_repo_dirs)` validated on disk in O(entries)."""
+    """Return `(cached_literature_entries, cached_git_repo_dirs)` on disk in O(entries)."""
     papers: list[Path] = []
     if literature_dir is not None and literature_dir.is_dir():
         with suppress(OSError):
             for entry in sorted(literature_dir.iterdir(), key=lambda p: p.name):
-                if (
-                    not entry.name.startswith(".")
-                    and (entry.is_dir() or entry.is_file())
-                    and not is_abstract_or_landing_stub_file(entry)
-                ):
+                if not entry.name.startswith(".") and (entry.is_dir() or entry.is_file()):
                     papers.append(entry)
     repos: list[Path] = []
     if repos_dir is not None and repos_dir.is_dir():
@@ -808,9 +318,14 @@ def list_cached_corpus_entries(
     return tuple(papers), tuple(repos)
 
 
-def is_operator_intent_entry_heading(line: str) -> bool:
-    """Return whether `line` is a UTC-timestamped `operator_intent.md` top-level entry heading."""
-    return bool(_OPERATOR_INTENT_HEADING_RE.match(line.strip()))
+def count_cached_corpus_entries(
+    *,
+    literature_dir: Path | None,
+    repos_dir: Path | None,
+) -> tuple[int, int]:
+    """Return `(cached_literature_entries, cached_git_repos)` on disk in O(entries)."""
+    papers, repos = list_cached_corpus_entries(literature_dir=literature_dir, repos_dir=repos_dir)
+    return len(papers), len(repos)
 
 
 def extract_operator_intent_headings(raw_text: str) -> list[str]:
@@ -818,7 +333,7 @@ def extract_operator_intent_headings(raw_text: str) -> list[str]:
     return [
         " ".join(line.strip()[3:].split())
         for line in raw_text.splitlines()
-        if is_operator_intent_entry_heading(line)
+        if _is_operator_intent_entry_heading(line)
     ]
 
 
@@ -832,7 +347,7 @@ def split_operator_intent_document(raw_text: str) -> tuple[str, list[tuple[str, 
         if not cleaned:
             continue
         first_line, _, body = cleaned.partition("\n")
-        if is_operator_intent_entry_heading(first_line):
+        if _is_operator_intent_entry_heading(first_line):
             _, _, raw_source = first_line.partition("] ")
             blocks.append((cleaned, raw_source.strip(), body.strip()))
         elif not preamble:
@@ -845,11 +360,140 @@ def split_operator_intent_document(raw_text: str) -> tuple[str, list[tuple[str, 
     return preamble, blocks
 
 
-def count_cached_corpus_entries(
+# ------------------------------------------------------------------
+# Internal message channel classification and Markdown preview helpers
+# ------------------------------------------------------------------
+
+
+def _is_operator_intent_entry_heading(line: str) -> bool:
+    return bool(_OPERATOR_INTENT_HEADING_RE.match(line.strip()))
+
+
+def _classify_shared_path(rel: Path) -> tuple[SharedVisibilityScope, str, bool, str]:
+    parts = rel.parts
+    if len(parts) >= 2 and parts[0] == WORKGROUPS_SHARED_DIR_NAME:
+        wg = parts[1]
+        return ("workgroup", wg, False, f"workgroup:{wg}")
+    if len(parts) >= 2 and parts[0] == MESSAGES_DIR_NAME:
+        if len(parts) == 2 and parts[1] == "global.md":
+            return ("global", "global", True, "messages (global)")
+        if len(parts) >= 3 and parts[1] == WORKGROUPS_SHARED_DIR_NAME:
+            wg = Path(parts[2]).stem
+            return ("workgroup", wg, True, f"workgroup:{wg}")
+        if len(parts) >= 3 and parts[1] == "direct":
+            stem = Path(parts[2]).stem
+            audience = stem.replace("--", "/", 1) if "--" in stem else stem
+            return ("member", audience, True, "messages (direct)")
+        return ("global", "global", True, "messages (global)")
+    group = parts[0] if len(parts) > 1 else ""
+    return ("global", "global", False, group)
+
+
+def _sanitize_scope_token(raw: str) -> str:
+    cleaned = _SAFE_TOKEN_RE.sub("-", raw.strip()).strip("._-")
+    if not cleaned:
+        raise ValueError(f"Scope identifier must contain alphanumeric characters: {raw!r}")
+    return cleaned
+
+
+def _build_shared_entry(
     *,
-    literature_dir: Path | None,
-    repos_dir: Path | None,
-) -> tuple[int, int]:
-    """Return `(cached_fulltext_papers, cached_git_repos)` on disk in O(entries)."""
-    papers, repos = list_cached_corpus_entries(literature_dir=literature_dir, repos_dir=repos_dir)
-    return len(papers), len(repos)
+    key: str,
+    group: str,
+    badge: str,
+    path: Path,
+    root: Path,
+    scope: SharedVisibilityScope = "global",
+    audience: str = "global",
+    is_message_channel: bool = False,
+) -> SharedDocEntry:
+    title = path.name
+    summary = ""
+    head = ""
+    tail = ""
+    raw_text = ""
+    try:
+        file_size = path.stat().st_size
+        if file_size <= MAX_SHARED_PREVIEW_BYTES:
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+            head = raw_text[:4096]
+            tail = raw_text[-16384:] if len(raw_text) > 16384 else raw_text
+        else:
+            with path.open("rb") as handle:
+                head = handle.read(4096).decode("utf-8", errors="replace")
+                if is_message_channel:
+                    handle.seek(max(0, file_size - 32768))
+                    tail = handle.read(32768).decode("utf-8", errors="replace")
+    except OSError:
+        head = tail = raw_text = ""
+
+    message_count = 0
+    latest_timestamp = ""
+    if head:
+        lines = [line.strip() for line in head.splitlines()]
+        for line in lines:
+            if line.startswith("#") and (heading := re.sub(r"^#+\s*", "", line).strip()):
+                title = heading
+                break
+        if is_message_channel and (raw_text or tail):
+            scan_text = raw_text or tail
+            header_matches = list(MESSAGE_HEADER_RE.finditer(scan_text))
+            message_count = len(header_matches)
+            latest_sender = ""
+            if header_matches:
+                latest_timestamp = header_matches[-1].group(2)
+                latest_sender = header_matches[-1].group(3).strip().rsplit("/", 1)[-1]
+                last_body = scan_text[header_matches[-1].end() :].strip()
+            else:
+                last_body = scan_text[-4096:]
+            body_candidates = [
+                cleaned
+                for ln in last_body.splitlines()
+                if ln.strip()
+                and not ln.lstrip().startswith(("#", "---", "<!--", "```"))
+                and (cleaned := _clean_shared_preview_line(ln))
+            ]
+            if body_candidates:
+                lead = " ".join(body_candidates[:2])
+                summary = (f"{latest_sender}: {lead}" if latest_sender else lead)[:180]
+        else:
+            body_lines: list[str] = []
+            for line in lines:
+                if not line or line.startswith(("#", "|", "```", "---", "<!--")):
+                    if body_lines:
+                        break
+                    continue
+                if cleaned := _clean_shared_preview_line(line):
+                    body_lines.append(cleaned)
+                    if sum(len(part) for part in body_lines) >= 160:
+                        break
+            summary = " ".join(body_lines)
+
+    return SharedDocEntry(
+        key=key,
+        title=title,
+        summary=summary,
+        group=group,
+        badge=badge,
+        path=path,
+        root=root,
+        is_markdown=True,
+        scope=scope,
+        audience=audience,
+        is_message_channel=is_message_channel,
+        message_count=message_count,
+        latest_timestamp=latest_timestamp,
+    )
+
+
+def _clean_shared_preview_line(line: str) -> str:
+    cleaned = re.sub(r"^\s*(?:>+|\#{1,6}|[-*+•]|\d+\.)\s+", "", line.strip())
+    cleaned = _INLINE_MARKDOWN_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _INLINE_MARKDOWN_EMPH_RE.sub(r"\2", cleaned)
+    return " ".join(cleaned.replace("`", "").split())
+
+
+def _format_byte_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    return f"{num_bytes / 1024:.1f} KB"

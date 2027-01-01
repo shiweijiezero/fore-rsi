@@ -36,15 +36,11 @@ from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 __all__ = [
     "PRIVATE_EVAL_CONTAINER_NAME",
     "PRIVILEGED_RESULT_ROLES",
-    "ExecutionMode",
     "ExperimentMetricResult",
     "ExperimentResultKind",
     "ExperimentResultRecord",
     "MetricTarget",
-    "ParentMetricValue",
     "ResultVisibilityRole",
-    "RetryEvaluationRecord",
-    "StageEvaluationRecord",
     "format_explorer_result_block",
     "private_eval_directory_for_session",
     "resolve_existing_private_eval_directory",
@@ -354,22 +350,10 @@ class MetricTarget(BaseModel):
         return self.condition, self.metric, self.unit, self.direction
 
 
-class ParentMetricValue(BaseModel):
-    """Measured reference value for an ancestor exploration under the same condition and metric."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
-    exploration_id: RequiredText
-    value: FiniteFloat
-    evidence: RequiredText = Field(
-        description="Source file or log reference for this parent value."
-    )
-
-
 class ExperimentMetricResult(BaseModel):
     """Single quantitative metric observation (or failed attempt) under one named condition."""
 
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    model_config = ConfigDict(extra="ignore", strict=True, frozen=True)
 
     condition: SingleLineText
     metric: SingleLineText
@@ -378,7 +362,6 @@ class ExperimentMetricResult(BaseModel):
     status: Literal["valid", "reference", "failed"]
     value: FiniteFloat | None = None
     evidence: RequiredText
-    parents: list[ParentMetricValue] = Field(default_factory=list)
     scope: SingleLineText | None = None
 
     @model_validator(mode="after")
@@ -388,44 +371,6 @@ class ExperimentMetricResult(BaseModel):
         if self.status == "failed" and self.value is not None:
             raise ValueError("A failed measurement cannot have a value.")
         return self
-
-
-class StageEvaluationRecord(BaseModel):
-    """Archived measurements and timing from an earlier evaluation stage."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
-    stage: PositiveInt
-    duration_seconds: int = Field(default=0, ge=0)
-    unit_seconds: int | None = Field(default=None, ge=0)
-    expected_duration_seconds: PositiveInt | None = None
-    estimated_seconds: PositiveInt | None = None
-    measured_at_seconds: FiniteFloat | None = Field(default=None, ge=0)
-    evaluation_step: PositiveInt | None = None
-    execution_mode: ExecutionMode | None = None
-    topology_key: SingleLineText = "default"
-    startup_load_seconds: NonNegativeSeconds | None = None
-    active_eval_seconds: NonNegativeSeconds | None = None
-    profile_paths: list[RequiredText] = Field(default_factory=list)
-    measurements: list[ExperimentMetricResult] = Field(default_factory=list)
-
-    def effective_duration_seconds(self) -> int:
-        """Return wall-clock seconds, falling back to `startup_load_seconds + active_eval_seconds`."""
-        if self.duration_seconds > 0:
-            return int(self.duration_seconds)
-        span = float(self.startup_load_seconds or 0.0) + float(self.active_eval_seconds or 0.0)
-        return max(1, round(span)) if span > 0.0 else 0
-
-
-class RetryEvaluationRecord(BaseModel):
-    """Archived completion timing from an earlier evaluation retry attempt."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
-    attempt: PositiveInt
-    duration_seconds: int = Field(default=0, ge=0)
-    unit_seconds: int | None = Field(default=None, ge=0)
-    measured_at_seconds: FiniteFloat | None = Field(default=None, ge=0)
 
 
 # ------------------------------------------------------------------

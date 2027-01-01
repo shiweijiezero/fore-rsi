@@ -459,7 +459,6 @@ class ProgressChartsView(Static):
                     i.status,
                     i.measured_at_seconds,
                     i.completed_at_seconds,
-                    len(i.prior_stage_evaluations),
                     tuple((m.condition, m.metric, m.status, m.value) for m in i.measurements),
                 )
                 for i in items

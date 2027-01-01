@@ -235,9 +235,7 @@ def summarize_frontier_metrics(items: list[ExplorationItem]) -> FrontierMetricSu
             )
             ann: list[str] = []
             if obs.exploration_id != BASELINE_ID and (item := items_by_id.get(obs.exploration_id)):
-                sp = resolve_parent_metric_anchors(
-                    item, key, items_by_id, same_run_controls=obs.measurement.parents
-                ).strongest_parent
+                sp = resolve_parent_metric_anchors(item, key, items_by_id).strongest_parent
                 if (
                     sp is not None
                     and (pg := relative_improvement_percent(obs.measurement, sp.value)) is not None

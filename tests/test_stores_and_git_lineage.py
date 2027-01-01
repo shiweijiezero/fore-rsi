@@ -31,7 +31,6 @@ from forersi.workflow_runtimes.workspaces.provisioning import (
     provision_workspace_checkout,
 )
 from forersi.workflow_runtimes.workspaces.reclamation import (
-    WorkspaceReplacement,
     reclaim_retired_workspaces,
 )
 
@@ -249,13 +248,3 @@ def test_session_stores_and_git_lineage_lifecycle(
     assert materialize_snapshot_ref_readonly(snap_ref, restored)
     assert (restored / "new_probe.py").read_text(encoding="utf-8") == "PROBE = True\n"
     assert compute_workspace_fingerprint(restored) == fp_before
-
-    ws_active = session_dir / "workspaces" / "3-active"
-    provision_workspace_checkout(ws0, ws_active)
-    write_private_text(ws_active / "local_wip.txt", "keep-on-rollback\n")
-    replacement = WorkspaceReplacement.prepare(pool, id1, ws_active)
-    assert replacement is not None
-    assert (ws_active / "new_probe.py").is_file()
-    replacement.restore()
-    assert (ws_active / "local_wip.txt").read_text(encoding="utf-8") == "keep-on-rollback\n"
-    assert not (ws_active / "new_probe.py").exists()

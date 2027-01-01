@@ -572,11 +572,6 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                     if m.value is None
                     else f"{m.value:g}{f' {m.unit}' if m.unit else ''}"
                 )
-                p_clause = (
-                    f", parent #{m.parents[0].exploration_id}: {m.parents[0].value:g}"
-                    if m.parents
-                    else ""
-                )
                 ev_clause = (
                     f", evidence: {_format_inline_code(_clip_prose_bytes(m.evidence, max_bytes=max(48, round(80 * scale)), strip_bold=False))}"
                     if m.evidence
@@ -584,7 +579,7 @@ def _render_record_markdown_at_scale(item: ExplorationItem, *, scale: float) -> 
                 )
                 raw_meas = (
                     f"- Measured {_format_inline_code(f'{m.condition} / {m.metric}')}: "
-                    f"{val_txt} (`{m.status}`{p_clause}{ev_clause})"
+                    f"{val_txt} (`{m.status}`{ev_clause})"
                 )
                 m_lines.append(_clip_prose_bytes(raw_meas, max_bytes=meas_line_budget))
             if len(item.measurements) > meas_cap:

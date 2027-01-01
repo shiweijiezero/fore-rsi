@@ -22,7 +22,6 @@ Each built-in workflow documents its roles, directory conventions, and extension
 | Workflow | `rsi-default` | Default entry workflow that supervises inner task runs and evolves a workflow directory live | [rsi/default/README.md](../src/forersi/workflows/rsi/default/README.md) |
 | Task | `task-default` | Direct single-layer workflow for parallel exploration, benchmark runs, and blind verification | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
 | Task | `task-inference` | Direct single-layer workflow that profiles GPU limits and optimizes LLM serving engines | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
-| Infrastructure | `forersi-maintain` | Updates ForeRSI runtimes, terminal, workflows, and docs in Git worktrees | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
 | Sidecar | `sidecar-checker` | Reviews baselines, imports, and candidate promotions in a fresh session | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
 | Sidecar | `sidecar-watchdog` | Runs incremental circuit-breaker checks and periodic strategic reflections to steer or reset drifted workers | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
 | Sidecar | `sidecar-knowledge-live` | Curates settled empirical trajectories and scouts uncovered primary blind spots into `<session>/knowledge/` | [sidecar/knowledge/live/README.md](../src/forersi/workflows/sidecar/knowledge/live/README.md) |
@@ -205,7 +204,7 @@ Keyword-only parameters bound in `register_agent_tool` (`author=self`) stay in P
 
 Agent panes start in an isolated `self.agent_working_directory` inside the ForeRSI state directory so parent repositories' `AGENTS.md` or `CLAUDE.md` rules do not leak into task runs, while `self.working_directory` stays at the host launch directory.
 
-Set `binds_launch_repository_cwd = True` on a subclass only when agents work directly inside the launch repo and inherit its instructions, as `forersi-maintain` does.
+Set `binds_launch_repository_cwd = True` on a subclass only when custom agents work directly inside the launch repository and inherit its instructions.
 
 Write large artifacts or evaluation logs to disk and pass their path between workgroups instead of pasting transcripts into chat. Loopback MCP tools, `delegate_subagent`, and Pi's native hook fold outputs over 16 KB inline and save full logs under `<session>/runtime/tool_outputs/` (retaining up to 128 files or 64 MB). Codex, Claude Code, and Antigravity pair loopback MCP folding with their native CLI shell caps.
 

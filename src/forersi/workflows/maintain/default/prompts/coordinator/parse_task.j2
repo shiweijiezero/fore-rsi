@@ -1,7 +1,0 @@
-{#
-SPDX-License-Identifier: Apache-2.0
-SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
-#}
-
-{% include "coordinator/_startup_intake_header.j2" %}
-- Preserve every user requirement verbatim across `goal` and `task_comments`, keeping `allow_remote_pr_actions=false` unless `{{ startup_task_file }}` explicitly authorizes `git push` or `gh pr` (indirect wording like "draft a PR summary" is not remote push authorization).

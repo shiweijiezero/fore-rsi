@@ -740,9 +740,6 @@ async def _apply_watchdog_decision(
                     prior_causal_notes=item.causal_notes,
                     prior_experiment_summary=item.experiment_summary,
                     prior_reusable_contributions=list(item.reusable_contributions),
-                    prior_prior_stage_evaluations=[
-                        stage.model_dump(mode="json") for stage in item.prior_stage_evaluations
-                    ],
                     prior_checker_conclusion=item.checker_conclusion,
                     prior_verified_workspace_fingerprint=item.verified_workspace_fingerprint,
                     prior_branch_stop_reason=item.branch_stop_reason,
@@ -1435,7 +1432,6 @@ def _restore_node_in_pool(pool: object, backup: InvalidatedNodeBackup) -> bool:
                 causal_notes=backup.prior_causal_notes,
                 experiment_summary=backup.prior_experiment_summary,
                 reusable_contributions=backup.prior_reusable_contributions,
-                prior_stage_evaluations=backup.prior_prior_stage_evaluations,
                 checker_conclusion=backup.prior_checker_conclusion,
                 verified_workspace_fingerprint=backup.prior_verified_workspace_fingerprint,
                 branch_stop_reason=backup.prior_branch_stop_reason,

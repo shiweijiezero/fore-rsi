@@ -1234,16 +1234,7 @@ def _historical_queued_secs(
     if not c_exp or item.reused_from:
         return 0.0
     all_meas = sorted((*c_meas, *c_lead_meas))
-    evals = [
-        (float(s.measured_at_seconds), float(s.effective_duration_seconds()))
-        for s in item.prior_stage_evaluations
-        if s.measured_at_seconds is not None
-    ]
-    evals.extend(
-        (float(r.measured_at_seconds), float(max(0, r.duration_seconds)))
-        for r in item.prior_retry_evaluations
-        if r.measured_at_seconds is not None
-    )
+    evals: list[tuple[float, float]] = []
     if (item.status != "experimenting" or standby) and item.measured_at_seconds is not None:
         evals.append((float(item.measured_at_seconds), float(item.current_experiment_seconds())))
     tot_q, used = 0.0, set()

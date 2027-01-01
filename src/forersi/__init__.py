@@ -88,7 +88,6 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
     from forersi.workflow_runtimes.types import WorkflowState
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
-    from forersi.workflows.maintain.default.workflow import ForersiMaintainWorkflow
     from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
     from forersi.workflows.sidecar.checker.workflow import SidecarCheckerWorkflow
     from forersi.workflows.sidecar.knowledge.distill.workflow import (
@@ -119,7 +118,6 @@ LAZY_EXPORTS = {
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
     "CompanionAsset": "forersi.workflow_runtimes.knowledge.store:CompanionAsset",
     "ExpectedToolCalls": "forersi.workflow_runtimes.state_graph:ExpectedToolCalls",
-    "ForersiMaintainWorkflow": "forersi.workflows.maintain.default.workflow:ForersiMaintainWorkflow",
     "HandoffSection": "forersi.workflow_runtimes.handoffs.briefing:HandoffSection",
     "InboxMessage": "forersi.workflow_runtimes.state_graph:InboxMessage",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge.store:KnowledgeEntry",
@@ -188,7 +186,6 @@ __all__ = [
     "BaseWorkflow",
     "CompanionAsset",
     "ExpectedToolCalls",
-    "ForersiMaintainWorkflow",
     "HandoffSection",
     "InboxMessage",
     "KnowledgeEntry",

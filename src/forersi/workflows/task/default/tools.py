@@ -646,7 +646,6 @@ class ExplorerAgent(BaseAgent):
         parent_exploration_ids: list[str] | None = None,
         expected_outcome: str = "",
         code_workspace_path: str | None = None,
-        required_units: int = 1,
         expected_duration_seconds: int | None = None,
         target_metrics: list[MetricTarget] | None = None,
         primary_parent_id: str | None = None,
@@ -668,7 +667,6 @@ class ExplorerAgent(BaseAgent):
                 parent_exploration_ids=parent_exploration_ids,
                 expected_outcome=expected_outcome,
                 code_workspace_path=code_workspace_path,
-                required_units=required_units,
                 expected_duration_seconds=expected_duration_seconds,
                 target_metrics=target_metrics,
                 primary_parent_id=primary_parent_id,
@@ -686,7 +684,6 @@ class ExplorerAgent(BaseAgent):
         parent_exploration_ids: list[str] | None,
         expected_outcome: str,
         code_workspace_path: str | None,
-        required_units: int,
         expected_duration_seconds: int | None,
         target_metrics: list[MetricTarget] | None,
         primary_parent_id: str | None,
@@ -952,7 +949,6 @@ class ExplorerAgent(BaseAgent):
         *,
         evaluation_mode: EvaluationMode = "full",
         experiment_spec: str | None = None,
-        required_units: int = 1,
         expected_duration_seconds: int | None = None,
         target_metrics: list[MetricTarget] | None = None,
         probe_command: str | None = None,
@@ -970,7 +966,6 @@ class ExplorerAgent(BaseAgent):
                 exploration_id=exploration_id,
                 evaluation_mode=evaluation_mode,
                 experiment_spec=experiment_spec,
-                required_units=required_units,
                 expected_duration_seconds=expected_duration_seconds,
                 target_metrics=target_metrics,
                 probe_command=probe_command,
@@ -989,7 +984,6 @@ class ExplorerAgent(BaseAgent):
         exploration_id: str | None,
         evaluation_mode: EvaluationMode,
         experiment_spec: str | None,
-        required_units: int,
         expected_duration_seconds: int | None,
         target_metrics: list[MetricTarget] | None,
         probe_command: str | None,
@@ -1030,7 +1024,6 @@ class ExplorerAgent(BaseAgent):
         updates = await self._build_work_updates(
             eid,
             item,
-            required_units=required_units,
             expected_duration_seconds=expected_duration_seconds,
             experiment_spec=spec_md,
             target_metrics=target_metrics,
@@ -1155,12 +1148,7 @@ class ExplorerAgent(BaseAgent):
         has_unarchived = bool(
             item.status == "exploring"
             and not item.cleanup_pending
-            and (
-                item.experiment_result is not None
-                or item.measurements
-                or item.experiment_results
-                or item.prior_stage_evaluations
-            )
+            and (item.experiment_result is not None or item.measurements or item.experiment_results)
         )
         has_verified_screen = bool(
             has_unarchived
@@ -1331,7 +1319,6 @@ class ExplorerAgent(BaseAgent):
         eid: str,
         item: ExplorationItem,
         *,
-        required_units: int,
         expected_duration_seconds: int | None,
         experiment_spec: str | None,
         target_metrics: list[MetricTarget] | None,
@@ -1344,7 +1331,7 @@ class ExplorerAgent(BaseAgent):
         knowledge_refs: list[str] | None,
         reusable_contributions: list[str] | None,
     ) -> dict[str, Any]:
-        updates: dict[str, Any] = {"required_units": max(1, int(required_units))}
+        updates: dict[str, Any] = {}
         if expected_duration_seconds is not None and int(expected_duration_seconds) > 0:
             updates["expected_duration_seconds"] = int(expected_duration_seconds)
         if experiment_spec is not None:

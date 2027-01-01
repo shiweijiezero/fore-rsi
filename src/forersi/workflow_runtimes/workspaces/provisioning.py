@@ -15,11 +15,10 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections import Counter
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from loguru import logger
@@ -28,8 +27,6 @@ from forersi.utils.paths import (
     copy_tree_without_escaping_symlinks,
     exclusive_file_lock,
     remove_directory_tree,
-    replace_path,
-    write_private_bytes,
     write_private_text,
 )
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
@@ -54,9 +51,7 @@ __all__ = [
     "is_ignored_fingerprint_rel_path",
     "is_imported_code_snapshot",
     "is_populated_checkout_directory",
-    "is_screen_verified_lookahead",
     "list_non_ignored_workspace_files",
-    "move_git_worktree",
     "preserve_gitignored_symlinks",
     "provision_workspace_checkout",
     "provision_workspace_checkout_readonly",
@@ -84,7 +79,6 @@ IGNORED_OVERLAY_PARTS = frozenset(
 )
 MAX_FINGERPRINT_FILE_BYTES = 16 * 1024 * 1024
 LARGE_FILE_SAMPLE_BYTES = 64 * 1024
-MAX_FINGERPRINT_FILES = 10_000
 FINGERPRINT_IGNORED_SUFFIXES = (
     ".pyc",
     ".pyo",
@@ -123,14 +117,6 @@ FINGERPRINT_SKIPPED_DIRS = frozenset(
 )
 
 _GIT_WORKTREE_LOCK_TIMEOUT_SECONDS = 120.0
-
-
-class BytesHasher(Protocol):
-    """Minimal incremental digest interface satisfied by `hashlib.sha256()` objects."""
-
-    def update(self, data: bytes, /) -> None:
-        """Feed `data` bytes into the running digest."""
-        ...
 
 
 # ------------------------------------------------------------------
@@ -204,94 +190,6 @@ def prune_git_common_dir(common_dir: Path) -> None:
     """Execute `git worktree prune` while holding the per-repository lock for `common_dir`."""
     with suppress(OSError, subprocess.SubprocessError), acquire_git_worktree_lock(common_dir):
         run_git(common_dir, ["worktree", "prune"], timeout=15)
-
-
-def move_git_worktree(common_dir: Path, source: Path, destination: Path) -> bool:
-    """Move a linked Git worktree aside or restore it without vacating its `<common_dir>/worktrees/<name>` slot.
-
-    Move flow:
-        `git worktree move` --> success
-            +-- locked or contains submodules --> hold temporary `locked` marker
-                --> `replace_path(source, destination)`
-                --> rewrite `gitdir` backlink (and relative `.git` pointer if parent changed),
-                    undoing rename on error
-    """
-    with acquire_git_worktree_lock(common_dir):
-        if destination.exists():
-            return False
-        try:
-            result = run_git(
-                common_dir,
-                ["worktree", "move", str(source), str(destination)],
-                timeout=30,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return False
-        if result.returncode == 0:
-            return True
-
-        admin_dir = read_git_worktree_admin_dir(source, common_dir)
-        if admin_dir is None:
-            return False
-        backlink = admin_dir / "gitdir"
-        lock = admin_dir / "locked"
-        source_git = source / ".git"
-        try:
-            previous = Path(backlink.read_text(encoding="utf-8").rstrip("\r\n"))
-            if (admin_dir / previous).resolve() != source_git.resolve():
-                return False
-            source_git_bytes = source_git.read_bytes()
-            forward_raw = source_git_bytes.decode("utf-8", errors="replace").strip()
-            forward_target = (
-                forward_raw.split(":", 1)[1].strip()
-                if forward_raw.lower().startswith("gitdir:")
-                else ""
-            )
-            resolved_source = source.resolve()
-            resolved_dest_parent = destination.parent.resolve()
-            resolved_dest = resolved_dest_parent / destination.name
-            updated_forward: str | None = None
-            if (
-                forward_target
-                and not Path(forward_target).is_absolute()
-                and resolved_dest_parent != resolved_source.parent
-            ):
-                rel_admin = admin_dir.relative_to(resolved_dest, walk_up=True)
-                updated_forward = f"gitdir: {rel_admin.as_posix()}\n"
-            target = (resolved_dest if previous.is_absolute() else destination) / ".git"
-            if not previous.is_absolute():
-                target = (resolved_dest / ".git").relative_to(admin_dir, walk_up=True)
-            temporary_lock = not lock.exists()
-            if temporary_lock:
-                lock.touch(exist_ok=False)
-        except (OSError, ValueError):
-            return False
-        try:
-            replace_path(source, destination)
-        except OSError:
-            return False
-        else:
-            dest_git = destination / ".git"
-            forward_updated = False
-            try:
-                if updated_forward is not None:
-                    write_private_text(dest_git, updated_forward, newline="\n")
-                    forward_updated = True
-                write_private_text(backlink, f"{target.as_posix()}\n", newline="\n")
-            except OSError:
-                if forward_updated:
-                    with suppress(OSError):
-                        write_private_bytes(dest_git, source_git_bytes)
-                with suppress(OSError):
-                    replace_path(destination, source)
-                return False
-            return True
-        finally:
-            if temporary_lock:
-                try:
-                    lock.unlink(missing_ok=True)
-                except OSError as error:
-                    logger.warning("Could not remove temporary worktree lock {}: {}", lock, error)
 
 
 def remove_git_worktree(common_dir: Path, backup: Path) -> None:
@@ -902,45 +800,6 @@ def settled_trunk_exploration_ids(
     }
 
 
-def is_screen_verified_lookahead(
-    item_id: str,
-    items_by_id: Mapping[str, ExplorationItem],
-    settled_trunk_ids: frozenset[str] | set[str],
-    *,
-    visiting: frozenset[str] = frozenset(),
-) -> bool:
-    """Return True when `item_id` is an active screen-measured branch rooted on `settled_trunk_ids`."""
-    if item_id in settled_trunk_ids:
-        return True
-    if item_id in visiting:
-        return False
-    candidate = items_by_id.get(item_id)
-    if (
-        candidate is None
-        or candidate.status not in ("exploring", "queued_for_experiment", "experimenting")
-        or not is_populated_checkout_directory(candidate.code_workspace_path)
-        or not candidate.prior_stage_evaluations
-        or not candidate.parent_exploration_ids
-    ):
-        return False
-    latest_stage = candidate.prior_stage_evaluations[-1]
-    if not any(
-        measurement.status != "failed" and measurement.value is not None
-        for measurement in latest_stage.measurements
-    ):
-        return False
-    next_visiting = visiting | {item_id}
-    return all(
-        is_screen_verified_lookahead(
-            parent_id,
-            items_by_id,
-            settled_trunk_ids,
-            visiting=next_visiting,
-        )
-        for parent_id in candidate.parent_exploration_ids
-    )
-
-
 def is_populated_checkout_directory(raw_path: str | Path | None) -> bool:
     """Return True if `raw_path` is a non-symlink directory containing at least one non-`.git` entry."""
     if not raw_path:
@@ -1349,7 +1208,7 @@ def has_nested_git_marker(root: Path) -> bool:
 
 
 def compute_git_workspace_fingerprint(resolved: Path, head_rev: str) -> str | None:
-    """Hash Git `head_rev` plus non-ignored dirty, deleted, and untracked entries under `resolved`."""
+    """Combine native Git `HEAD` OID with a digest of non-ignored dirty/untracked paths (zero `.git/objects` bloat)."""
     try:
         status_proc = run_git(
             resolved,
@@ -1382,109 +1241,62 @@ def compute_git_workspace_fingerprint(resolved: Path, head_rev: str) -> str | No
 
     if not dirty_paths:
         return f"git:{head_rev[:12]}"
-    if len(dirty_paths) > MAX_FINGERPRINT_FILES:
-        log_fingerprint_file_overflow(resolved, dirty_paths, is_git_workspace=True)
-        return None
-
-    hasher = hashlib.sha256()
-    hasher.update(head_rev.encode("ascii"))
-    hasher.update(b"\x00")
-    for rel_posix in sorted(dirty_paths):
-        hash_workspace_entry(hasher, resolved, rel_posix)
-    return f"git:{head_rev[:12]}+{hasher.hexdigest()[:16]}"
+    digest = _digest_workspace_paths(resolved, sorted(dirty_paths), seed=head_rev.encode("ascii"))
+    return f"git:{head_rev[:12]}+{digest[:16]}"
 
 
 def compute_tree_workspace_fingerprint(resolved: Path) -> str | None:
-    """Hash non-ignored regular files under a non-Git workspace directory `resolved`."""
+    """Digest non-ignored regular files under a non-Git workspace directory `resolved`."""
     rel_paths = list_non_ignored_workspace_files(
         resolved,
         skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
         ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
-        max_files=MAX_FINGERPRINT_FILES + 1,
         use_git_ls_files=False,
         skip_egg_info=True,
     )
-    if len(rel_paths) > MAX_FINGERPRINT_FILES:
-        log_fingerprint_file_overflow(resolved, rel_paths, is_git_workspace=False)
-        return None
-    hasher = hashlib.sha256()
-    for rel_posix in rel_paths:
-        hash_workspace_entry(hasher, resolved, rel_posix)
-    return f"tree:{hasher.hexdigest()[:16]}"
+    return f"tree:{_digest_workspace_paths(resolved, rel_paths)[:16]}"
 
 
-def log_fingerprint_file_overflow(
-    checkout: Path,
-    candidate_paths: Collection[str],
+def _digest_workspace_paths(
+    root: Path,
+    rel_paths: Sequence[str],
     *,
-    is_git_workspace: bool,
-) -> None:
-    """Emit an actionable warning naming the directories that overflowed `MAX_FINGERPRINT_FILES`."""
-    dir_counts: Counter[str] = Counter()
-    for rel_posix in candidate_paths:
-        parts = [part for part in rel_posix.split("/") if part]
-        if len(parts) <= 1:
-            bucket = "(root)"
-        elif len(parts) == 2:
-            bucket = f"{parts[0]}/"
-        else:
-            bucket = f"{parts[0]}/{parts[1]}/"
-        dir_counts[bucket] += 1
-    top_dirs = ", ".join(f"`{folder}` ({count})" for folder, count in dir_counts.most_common(5))
-    guidance = (
-        "Add generated outputs or cache directories to `.gitignore` so drift detection stays active."
-        if is_git_workspace
-        else "Move or clean large generated output directories outside the workspace so drift "
-        "detection stays active."
-    )
-    logger.warning(
-        "Workspace fingerprint overflow for {}: {} candidate files exceed MAX_FINGERPRINT_FILES ({}); "
-        "top directories: {}. {}",
-        checkout,
-        len(candidate_paths),
-        MAX_FINGERPRINT_FILES,
-        top_dirs or "(none)",
-        guidance,
-    )
-
-
-def hash_workspace_entry(hasher: BytesHasher, root: Path, rel_posix: str) -> None:
-    """Feed one normalized `(path, kind, mode, content-or-stat)` record into `hasher`."""
-    hasher.update(rel_posix.encode("utf-8", errors="surrogateescape"))
-    hasher.update(b"\x00")
-    entry = safe_checkout_entry(root, rel_posix)
-    if entry is None or (not entry.exists() and not entry.is_symlink()):
-        hasher.update(b"D\x00")
-        return
-    if entry.is_symlink():
-        hasher.update(b"L\x00")
-        with suppress(OSError):
-            hasher.update(os.readlink(entry).encode("utf-8", errors="surrogateescape"))
+    seed: bytes = b"",
+) -> str:
+    """Compute a deterministic SHA-256 digest over `rel_paths` using C-accelerated `hashlib.file_digest`."""
+    hasher = hashlib.sha256(seed)
+    if seed:
         hasher.update(b"\x00")
-        return
-    if not entry.is_file():
-        hasher.update(b"O\x00")
-        return
-    try:
-        st = entry.stat()
-        executable = b"1" if (os.name != "nt" and bool(st.st_mode & 0o111)) else b"0"
-        if st.st_size > MAX_FINGERPRINT_FILE_BYTES:
-            hasher.update(b"B")
-            hasher.update(executable)
-            hasher.update(f":{st.st_size}\x00".encode("ascii"))
-            with entry.open("rb") as stream:
-                hasher.update(stream.read(LARGE_FILE_SAMPLE_BYTES))
-                hasher.update(b"\x00")
-                stream.seek(-LARGE_FILE_SAMPLE_BYTES, os.SEEK_END)
-                hasher.update(stream.read(LARGE_FILE_SAMPLE_BYTES))
+    for rel_posix in rel_paths:
+        hasher.update(rel_posix.encode("utf-8", errors="surrogateescape"))
+        hasher.update(b"\x00")
+        entry = safe_checkout_entry(root, rel_posix)
+        if entry is None or (not entry.exists() and not entry.is_symlink()):
+            hasher.update(b"D\x00")
+            continue
+        if entry.is_symlink():
+            hasher.update(b"L\x00")
+            with suppress(OSError):
+                hasher.update(os.readlink(entry).encode("utf-8", errors="surrogateescape"))
             hasher.update(b"\x00")
-            return
-        hasher.update(b"F")
-        hasher.update(executable)
-        hasher.update(b"\x00")
-        with entry.open("rb") as stream:
-            while chunk := stream.read(65536):
-                hasher.update(chunk)
-        hasher.update(b"\x00")
-    except OSError:
-        hasher.update(b"E\x00")
+            continue
+        if not entry.is_file():
+            hasher.update(b"O\x00")
+            continue
+        try:
+            st = entry.stat()
+            executable = b"1" if (os.name != "nt" and bool(st.st_mode & 0o111)) else b"0"
+            with entry.open("rb") as stream:
+                if st.st_size > MAX_FINGERPRINT_FILE_BYTES:
+                    hasher.update(b"B" + executable + f":{st.st_size}\x00".encode("ascii"))
+                    hasher.update(stream.read(LARGE_FILE_SAMPLE_BYTES))
+                    hasher.update(b"\x00")
+                    stream.seek(-LARGE_FILE_SAMPLE_BYTES, os.SEEK_END)
+                    hasher.update(stream.read(LARGE_FILE_SAMPLE_BYTES))
+                else:
+                    hasher.update(b"F" + executable + b"\x00")
+                    hasher.update(hashlib.file_digest(stream, "sha256").digest())
+            hasher.update(b"\x00")
+        except OSError:
+            hasher.update(b"E\x00")
+    return hasher.hexdigest()

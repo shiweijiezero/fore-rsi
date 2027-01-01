@@ -830,11 +830,6 @@ def _format_default_role_skeleton_summary(workflow: TaskPoolWorkflow) -> str | N
         if "Watchdog" in available_roles:
             quotas.append(("Watchdog", 1))
         role_quotas: tuple[tuple[str, int], ...] = tuple(quotas)
-    elif workflow.workflow_name == "forersi-maintain":
-        quotas = [("Maintainer", 1), ("Checker", 1)]
-        if "Watchdog" in available_roles:
-            quotas.append(("Watchdog", 1))
-        role_quotas = tuple(quotas)
     elif "Explorer" in available_roles and "Checker" in available_roles:
         quotas = [("Explorer", 1)]
         if "Experimenter" in available_roles:

@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in ForeRSI workflows across the Task, Workflow, and Infrastructure layers plus reusable sidecars."""
+"""Built-in ForeRSI workflows across the Task and Workflow layers plus reusable sidecars."""
 
 from pkgutil import resolve_name
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from forersi.workflows.maintain.default.workflow import ForersiMaintainWorkflow
     from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
     from forersi.workflows.sidecar.checker.workflow import SidecarCheckerWorkflow
     from forersi.workflows.sidecar.knowledge.distill.workflow import (
@@ -20,7 +19,6 @@ if TYPE_CHECKING:
     from forersi.workflows.task.inference.workflow import TaskInferenceWorkflow
 
 LAZY_EXPORTS = {
-    "ForersiMaintainWorkflow": "forersi.workflows.maintain.default.workflow:ForersiMaintainWorkflow",
     "RsiDefaultWorkflow": "forersi.workflows.rsi.default.workflow:RsiDefaultWorkflow",
     "SidecarCheckerWorkflow": "forersi.workflows.sidecar.checker.workflow:SidecarCheckerWorkflow",
     "SidecarKnowledgeDistillWorkflow": (
@@ -38,7 +36,6 @@ LAZY_EXPORTS = {
 }
 
 __all__ = [
-    "ForersiMaintainWorkflow",
     "RsiDefaultWorkflow",
     "SidecarCheckerWorkflow",
     "SidecarKnowledgeDistillWorkflow",

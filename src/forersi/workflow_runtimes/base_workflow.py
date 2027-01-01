@@ -276,9 +276,10 @@ class BaseWorkflow(ABC):
     supports_progress_charts: ClassVar[bool] = False
     uses_resident_coordinator: ClassVar[bool] = False
     owns_exploration_pool: ClassVar[bool] = True
-    # Only workflows that operate directly on the launch repository checkout (such as
-    # `ForersiMaintainWorkflow`) bind `agent_working_directory` to that checkout root; all other
-    # workflows isolate CLI agents under `<user_state_dir>/session-cwds/<session_uuid>/`.
+    requires_reference: ClassVar[bool] = False
+    # Only custom workflows that operate directly on the launch repository checkout bind
+    # `agent_working_directory` to that checkout root; all other workflows isolate CLI agents
+    # under `<user_state_dir>/session-cwds/<session_uuid>/`.
     binds_launch_repository_cwd: ClassVar[bool] = False
     PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS: ClassVar[float] = 180.0
     COORDINATOR_ROTATE_REQUEST_NAME: ClassVar[str] = "coordinator_rotate.request"

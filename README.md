@@ -204,7 +204,6 @@ Every built-in workflow shares the same scheduler, pane manager, and exploration
 | `rsi-default` | Workflow layer | Default entry workflow that launches and supervises an inner task session while evolving workflow code and prompts live |
 | `task-default` | Task layer | Direct single-layer workflow for software engineering, tabular ML, competitions, and research tasks |
 | `task-inference` | Task layer | Direct single-layer workflow for LLM serving optimization across kernels, scheduling, KV cache, and multi-GPU concurrency |
-| `forersi-maintain` | Infrastructure layer | Repository maintenance workflow for evolving ForeRSI runtimes, terminal, built-in workflows, and docs in Git worktrees |
 | `sidecar-checker` | Reusable sidecar | Fresh-context blind verification, preferring a different model family when available (attached automatically or run standalone with `--reference`) |
 | `sidecar-watchdog` | Reusable sidecar | Anomaly-triggered oversight and pool repair for live or saved sessions (attached or standalone with `--reference`) |
 | `sidecar-knowledge-live` | Reusable sidecar | Curates settled empirical trajectories and scouts uncovered primary blind spots into `<session>/knowledge/` during live runs |

@@ -38,7 +38,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationPool,
-    format_item_execution_efficiency,
     format_minute_duration,
     format_seconds,
     summarize_execution_efficiency,
@@ -873,12 +872,8 @@ def _build_efficiency_context(
     combined_usage: SessionUsageSummary | None,
     effective_elapsed_seconds: float | None = None,
 ) -> dict[str, object] | None:
-    exec_eff = summarize_execution_efficiency(items) if items else None
-    if (
-        usage.is_empty
-        and (combined_usage is None or combined_usage.is_empty)
-        and (exec_eff is None or exec_eff.total_runs == 0)
-    ):
+    _ = items
+    if usage.is_empty and (combined_usage is None or combined_usage.is_empty):
         return None
     b = budgets or TaskBudgets()
     bullets: list[str] = []
@@ -913,12 +908,6 @@ def _build_efficiency_context(
             )
         else:
             bullets.append(f"实验评测耗时：{wall}" if is_zh else f"Experiment compute: {wall}")
-    if exec_eff and exec_eff.total_runs > 0:
-        bullets.append(
-            f"评测复用与耗时：{exec_eff.format_summary(is_zh=True)}"
-            if is_zh
-            else f"Evaluation reuse and timing: {exec_eff.format_summary(is_zh=False)}"
-        )
 
     tot = usage.total
     if tot.total_tokens > 0:
@@ -1079,12 +1068,10 @@ def _fmt_node_duration(item: ExplorationItem, dur: int | None, is_zh: bool) -> s
 
 
 def _experiment_outcome(item: ExplorationItem, is_zh: bool, paused: bool) -> str:
-    eff = format_item_execution_efficiency(item, is_zh=is_zh)
-    suf = f" [{eff}]" if eff else ""
     if item.experiment_summary:
-        return f"{item.experiment_summary}{suf}"
+        return item.experiment_summary
     if item.measurements:
-        return ("见下方测量表" if is_zh else "See measurements") + suf
+        return "见下方测量表" if is_zh else "See measurements"
     if item.experiment_results:
         parts: list[str] = []
         for rec in item.experiment_results[-3:]:
@@ -1127,9 +1114,9 @@ def _experiment_outcome(item: ExplorationItem, is_zh: bool, paused: bool) -> str
                     )
                 )
             parts.append(f"[{tag}] {'; '.join(detail_bits)}")
-        return ("; ".join(parts)) + suf
+        return "; ".join(parts)
     if item.experiment_result:
-        return ("见探索记录" if is_zh else "See exploration record") + suf
+        return "见探索记录" if is_zh else "See exploration record"
     prev = ""
     if item.exploration_id != BASELINE_ID and item.target_metrics:
         ep = [
@@ -1162,10 +1149,6 @@ def _experiment_outcome(item: ExplorationItem, is_zh: bool, paused: bool) -> str
             if paused
             else ("排队中" if is_zh else "Queued")
         ) + prev
-    if any(s.measurements for s in item.prior_stage_evaluations):
-        return "见下方测量表" if is_zh else "See measurements"
-    if item.prior_stage_evaluations:
-        return "见探索记录" if is_zh else "See exploration record"
     if item.status in {"rejected", "retired", "reference", "mature"}:
         return "未测量" if is_zh else "Not measured"
     return ("待测量" if is_zh else "Pending measurement") + prev

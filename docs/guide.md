@@ -23,7 +23,7 @@ Pick between the three primary task and evolution workflows based on what you ar
 | `task-inference` | Direct single-layer run for LLM or deep-learning serving on a fixed model, accelerator chip, and workload | Stage and Roofline profiling first (`target_profile.md` and per-seat `runtime/eval/workers/<seat>/`), persistent compiler cache under `<cache-dir>/workflows/task-inference/`, and auto-mounted `skills/inference/` tools |
 | `rsi-default` (default when omitted) | Standard or long unattended run where workflow rules may become a bottleneck, or evolving a reusable `--workflow` folder from `--reference` runs | Launches a pre-seeded inner `task-default` or `task-inference` session with zero outer cold-start LLM overhead, keeps outer supervision sleeping at 0 tokens while progress is healthy, and evolves workflow prompts and hooks live when recurring process bottlenecks appear |
 
-ForeRSI also ships `forersi-maintain` for repository maintenance alongside `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge-live`, `sidecar-knowledge-distill`, and `sidecar-knowledge-survey` for blind verification, pool repair, live trajectory synthesis, cross-session distillation, and primary-source domain surveys.
+ForeRSI also ships `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge-live`, `sidecar-knowledge-distill`, and `sidecar-knowledge-survey` for blind verification, pool repair, live trajectory synthesis, cross-session distillation, and primary-source domain surveys (while Layer-3 repository maintenance lives as the interactive `.agents/skills/forersi-maintain/SKILL.md` skill).
 
 Launch `task-inference` directly in a single layer when you want every token focused on your serving cluster:
 
@@ -202,7 +202,7 @@ Pass `--knowledge` on the command line to snapshot read-only packages or `<pkg>/
 
 The Coordinator also discovers unmounted packages under `local/knowledge/` and `knowledge/`, and `--reference` runs inherit snapshots automatically.
 
-Built-in workflows pre-mount matching packages via `BaseWorkflow.knowledge`: `task-default` mounts `general`, `task-inference` mounts `general` and `inference`, `rsi-default` and `forersi-maintain` mount `workflows`, and `sidecar-knowledge-*` mounts `general/research-and-learning` plus parent snapshots.
+Built-in workflows pre-mount matching packages via `BaseWorkflow.knowledge`: `task-default` mounts `general`, `task-inference` mounts `general` and `inference`, `rsi-default` mounts `workflows`, and `sidecar-knowledge-*` mounts `general/research-and-learning` plus parent snapshots.
 
 Roles read full nine-section `<category>/<slug>.md` articles and `<category>/<slug>/` companion scripts beyond `index.md`.
 

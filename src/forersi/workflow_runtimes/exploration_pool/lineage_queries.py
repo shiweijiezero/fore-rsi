@@ -171,7 +171,7 @@ def validate_and_select_parent_anchors(
 
     Allows branching from any settled (`mature` or `retired`) parent node (`#0`, any historical
     node, or multi-parent synthesis) while rejecting nonexistent, `rejected`, unsettled active,
-    or `cleanup_pending` nodes. Pass `require_mature_anchor=True` (used by `forersi-maintain`)
+    or `cleanup_pending` nodes. Pass `require_mature_anchor=True` to require a `#0`/`mature`/`reference` anchor.
     to require at least one `'0'` or `mature` parent anchor. When `primary_parent_id` is omitted,
     physical workspace provisioning defaults to the first `mature` parent in `parents` (falling
     back to `parents[0]`).
@@ -500,7 +500,6 @@ def _is_zero_hardware_local_retirement(item: ExplorationItem) -> bool:
     return (
         item.experiment_result is None
         and not item.measurements
-        and not item.prior_stage_evaluations
         and not item.experiment_commands
         and item.total_experiment_seconds() == 0
     )

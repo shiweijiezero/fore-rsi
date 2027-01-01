@@ -665,8 +665,6 @@ class WorkflowRunner:
                     or "target_knowledge_dir" in checkpoint
                 ) and "knowledge_name" in checkpoint:
                     return "sidecar-knowledge-distill"
-                if "active_candidate_id" in checkpoint:
-                    return "forersi-maintain"
                 if "verification_number" in checkpoint:
                     return "sidecar-checker"
                 if "target_session" in checkpoint:

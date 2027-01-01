@@ -20,10 +20,7 @@ from typing import TYPE_CHECKING, Literal
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 if TYPE_CHECKING:
-    from forersi.workflow_runtimes.evaluation.report import (
-        ExperimentMetricResult,
-        ParentMetricValue,
-    )
+    from forersi.workflow_runtimes.evaluation.report import ExperimentMetricResult
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
     from forersi.workflow_runtimes.exploration_pool.task_state import ReferenceLandmark
 
@@ -270,46 +267,9 @@ def group_measurements(
             baseline_index = index
         ancestors = ancestors_by_id[exploration_id]
         node_duration = item.node_duration_seconds(current_elapsed_seconds)
-        unit_scale = max(1, item.required_units)
-
-        if include_stage_history:
-            for stage_record in item.prior_stage_evaluations:
-                stage_duration = (
-                    stage_record.duration_seconds if stage_record.duration_seconds > 0 else None
-                )
-                raw_stage_units = (
-                    stage_record.unit_seconds
-                    if stage_record.unit_seconds is not None
-                    else stage_record.duration_seconds * unit_scale
-                )
-                stage_unit_seconds = raw_stage_units if raw_stage_units > 0 else None
-                for result in stage_record.measurements:
-                    groups[comparison_key(result)].append(
-                        Observation(
-                            exploration_id,
-                            index,
-                            result,
-                            False,
-                            item.parent_exploration_ids,
-                            ancestors,
-                            item.name,
-                            measured_at_seconds=stage_record.measured_at_seconds,
-                            evaluation_step=stage_record.evaluation_step,
-                            node_duration_seconds=stage_duration,
-                            experiment_unit_seconds=stage_unit_seconds,
-                            reused_from=item.reused_from,
-                            stage=stage_record.stage,
-                        )
-                    )
-            latest_units = (
-                item.experiment_unit_seconds
-                if item.experiment_unit_seconds is not None
-                else (item.experiment_duration_seconds or 0) * unit_scale
-            )
-            final_unit_seconds = latest_units if latest_units > 0 else None
-        else:
-            total_units = item.total_experiment_unit_seconds()
-            final_unit_seconds = total_units if total_units > 0 else None
+        _ = include_stage_history
+        total_units = item.total_experiment_unit_seconds()
+        final_unit_seconds = total_units if total_units > 0 else None
 
         for result in item.measurements:
             groups[comparison_key(result)].append(
@@ -348,9 +308,7 @@ def comparable_groups(
         for key, observations in groups.items()
         if key in target_keys
         or any(
-            obs.measurement.status == "valid"
-            or obs.exploration_id == BASELINE_ID
-            or any(ctrl.exploration_id == BASELINE_ID for ctrl in obs.measurement.parents)
+            obs.measurement.status == "valid" or obs.exploration_id == BASELINE_ID
             for obs in observations
         )
         or len(
@@ -372,27 +330,14 @@ def comparison_baseline(
     if baseline_index is None:
         return None
     for status in ("valid", "reference"):
-        for current_only in (True, False):
-            candidates = observations if current_only else reversed(observations)
-            for row in candidates:
-                if (
-                    row.index == baseline_index
-                    and (row.stage is None if current_only else row.stage is not None)
-                    and row.measurement.status == status
-                    and row.measurement.value is not None
-                    and math.isfinite(row.measurement.value)
-                ):
-                    return MeasuredBaseline(row.measurement.value, row)
-        for current_only in (True, False):
-            for row in observations:
-                if (
-                    (row.stage is None if current_only else row.stage is not None)
-                    and row.measurement.status == status
-                    and BASELINE_ID in row.ancestor_ids
-                ):
-                    for control in row.measurement.parents:
-                        if control.exploration_id == BASELINE_ID and math.isfinite(control.value):
-                            return MeasuredBaseline(control.value, row)
+        for row in observations:
+            if (
+                row.index == baseline_index
+                and row.measurement.status == status
+                and row.measurement.value is not None
+                and math.isfinite(row.measurement.value)
+            ):
+                return MeasuredBaseline(row.measurement.value, row)
     return None
 
 
@@ -730,11 +675,6 @@ def _select_item_key_measurement(
 
     if (hit := _pick(candidate.measurements)) is not None:
         return hit
-    if any(comparison_key(m) == key and m.status == "failed" for m in candidate.measurements):
-        return None
-    for stage_rec in reversed(candidate.prior_stage_evaluations):
-        if (stage_hit := _pick(stage_rec.measurements)) is not None:
-            return stage_hit
     return None
 
 
@@ -743,19 +683,15 @@ def resolve_parent_metric_anchors(
     key: ComparisonKey,
     items_by_id: Mapping[str, ExplorationItem],
     *,
-    same_run_controls: Sequence[ParentMetricValue] = (),
     allow_reference: bool = False,
     candidate_is_reference: bool = False,
 ) -> ParentComparisonSummary:
     """Resolve non-`#0` parent benchmarks (with nearest non-`#0` ancestor fallback) and strongest parent."""
+    _ = candidate_is_reference
     if item.exploration_id == BASELINE_ID:
         return ParentComparisonSummary(key=key, by_direct_parent={})
 
     higher_is_better = key[3] == "higher"
-    control_by_id = {c.exploration_id: (float(c.value), c.evidence) for c in same_run_controls}
-    control_status: Literal["valid", "reference"] = (
-        "reference" if (candidate_is_reference and allow_reference) else "valid"
-    )
 
     def _rank_pair(val: float, st: Literal["valid", "reference"]) -> tuple[int, float]:
         return (1 if st == "valid" else 0, val if higher_is_better else -val)
@@ -763,16 +699,6 @@ def resolve_parent_metric_anchors(
     by_direct: dict[str, ParentMetricAnchor] = {}
     for direct_pid in dict.fromkeys(item.parent_exploration_ids):
         if not direct_pid or direct_pid == BASELINE_ID:
-            continue
-        if direct_pid in control_by_id:
-            ctrl_val, ctrl_ev = control_by_id[direct_pid]
-            by_direct[direct_pid] = ParentMetricAnchor(
-                direct_parent_id=direct_pid,
-                resolved_id=direct_pid,
-                value=ctrl_val,
-                status=control_status,
-                evidence=ctrl_ev,
-            )
             continue
         direct_item = items_by_id.get(direct_pid)
         if direct_item is None:
@@ -807,10 +733,6 @@ def resolve_parent_metric_anchors(
                 if anc_id in visited or anc_id == BASELINE_ID:
                     continue
                 visited.add(anc_id)
-                if anc_id in control_by_id:
-                    ctrl_val, ctrl_ev = control_by_id[anc_id]
-                    hop_hits.append((anc_id, ctrl_val, control_status, ctrl_ev))
-                    continue
                 anc_item = items_by_id.get(anc_id)
                 if anc_item is None:
                     continue

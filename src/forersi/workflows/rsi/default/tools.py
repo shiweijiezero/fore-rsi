@@ -77,6 +77,7 @@ from forersi.workflow_runtimes.loader import (
     discover_builtin_workflows,
     load_workflow_class_from_directory,
     resolve_local_workflow_directory,
+    validate_candidate_workflow_subprocess,
 )
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     ensure_inner_session_attachable,
@@ -89,7 +90,6 @@ from forersi.workflow_runtimes.monitoring.session_snapshot import (
 from forersi.workflow_runtimes.standards import PRINCIPLES_DIR, resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText, WorkflowState
 from forersi.workflow_runtimes.workflow_check.hygiene import check_workflow_hygiene
-from forersi.workflow_runtimes.workflow_check.static_contracts import verify_workflow_templates
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
 
@@ -127,24 +127,22 @@ __all__ = [
 ]
 
 _ACTIVE_WORKFLOW_FILE = "active_workflow.json"
-_DISALLOWED_INNER_WORKFLOW_NAMES: frozenset[str] = frozenset({"rsi-default", "forersi-maintain"})
+_DISALLOWED_INNER_WORKFLOW_NAMES: frozenset[str] = frozenset({"rsi-default"})
 
 
 def is_disallowed_inner_workflow_name(name: str) -> bool:
-    """Return `True` when `name` targets Layer-2 `rsi-default`, Layer-3 `forersi-maintain`, or a sidecar."""
+    """Return `True` when `name` targets Layer-2 `rsi-default` or a sidecar."""
     cleaned = name.strip().lower()
     return cleaned in _DISALLOWED_INNER_WORKFLOW_NAMES or cleaned.startswith("sidecar-")
 
 
 def is_disallowed_inner_workflow_class(workflow_cls: type[object]) -> bool:
     """Return `True` when `workflow_cls` is not a valid Layer-1 Task workflow target."""
-    from forersi.workflows.maintain.default.workflow import ForersiMaintainWorkflow
-
     from .workflow import RsiDefaultWorkflow
 
     wf_name = str(getattr(workflow_cls, "workflow_name", "") or "").strip()
     return is_disallowed_inner_workflow_name(wf_name) or issubclass(
-        workflow_cls, (RsiDefaultWorkflow, ForersiMaintainWorkflow)
+        workflow_cls, RsiDefaultWorkflow
     )
 
 
@@ -1112,28 +1110,13 @@ async def reload_inner_session_with_workflow(
 
 
 def validate_candidate_workflow_directory(cand_dir: Path, *, label: str) -> None:
-    """Verify mechanical hygiene, Python syntax/import load, non-recursive role type, and `.j2` templates."""
+    """Verify mechanical hygiene, Python syntax/import load, non-recursive role type, and `.j2` templates in an isolated subprocess."""
     if (hygiene := check_workflow_hygiene(cand_dir, knowledge_source="builtin")).violations:
         raise ToolError(f"{label} failed mechanical hygiene: {list(hygiene.violations)}")
     try:
-        loaded_cls = load_workflow_class_from_directory(cand_dir)
-    except Exception as error:
-        raise ToolError(f"{label} failed syntax/import load: {error}") from error
-    wf_name = str(getattr(loaded_cls, "workflow_name", "") or "").strip()
-    if is_disallowed_inner_workflow_class(loaded_cls):
-        raise ToolError(f"{label} must be a Task-layer workflow, not `{wf_name}`.")
-    if (prompts_root := cand_dir / "prompts").is_dir():
-        candidate_prompt_dirs = tuple(
-            dict.fromkeys(
-                [
-                    prompts_root.resolve(),
-                    *(Path(p).resolve() for p in getattr(loaded_cls, "prompts_dirs", ())),
-                ]
-            )
-        )
-        _, template_violations = verify_workflow_templates(wf_name, candidate_prompt_dirs)
-        if template_violations:
-            raise ToolError(f"{label} failed template checks: {template_violations}")
+        validate_candidate_workflow_subprocess(cand_dir, label=label, require_task_layer=True)
+    except ValueError as error:
+        raise ToolError(str(error)) from error
 
 
 def _zero_inner_watchdog_roles(
@@ -1401,11 +1384,6 @@ async def validate_non_recursive_inner_session(
     if inferred.startswith("sidecar-") or raw_spec.startswith("sidecar-"):
         raise ToolError(
             f"Inner session `{resolved.name}` uses sidecar workflow `{inferred or raw_spec}`; "
-            "attach a Task-layer session instead."
-        )
-    if inferred == "forersi-maintain" or raw_spec == "forersi-maintain":
-        raise ToolError(
-            f"Inner session `{resolved.name}` uses Layer-3 workflow `forersi-maintain`; "
             "attach a Task-layer session instead."
         )
     if inferred == workflow.workflow_name or raw_spec == workflow.workflow_name:

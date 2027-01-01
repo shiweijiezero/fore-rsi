@@ -23,7 +23,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | `task-inference` | 针对固定模型、加速卡芯片与负载的大模型或深度学习推理优化单层直跑 | 先建立分阶段热点与 Roofline 画像（`target_profile.md` 与各席位 `runtime/eval/workers/<seat>/`），持久化编译缓存至 `<cache-dir>/workflows/task-inference/`，并自动挂载内置 `skills/inference/` 五项加速技能 |
 | `rsi-default`（省略时默认） | 常规及数小时以上的无人值守任务，或基于 `--reference` 历史会话演进独立 `--workflow` 目录 | 无需额外的外层冷启动推理开销即可直接拉起预置好的内层 `task-default` 或 `task-inference` 会话（共享同一总预算），内层健康推进期外层保持 0 Token 静默休眠，仅在浮现流程摩擦或整波结算时唤醒演进工作流 |
 
-仓库自维护使用 `forersi-maintain`，独立审查、会话体检修复、运行期轨迹入库、跨会话经验提炼与多源领域调研可分别调用 `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge-live`、`sidecar-knowledge-distill` 与 `sidecar-knowledge-survey`。
+此外，独立审查、会话体检修复、运行期轨迹入库、跨会话经验提炼与多源领域调研可分别调用 `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge-live`、`sidecar-knowledge-distill` 与 `sidecar-knowledge-survey`（基础设施层自维护由交互式 `.agents/skills/forersi-maintain/SKILL.md` 技能承担）。
 
 希望把全部 Token 预算直接用于推理集群攻坚时，单层启动 `task-inference`：
 
@@ -198,7 +198,7 @@ forersi resume --session serving-opt --skill ./new-trace-skill --detach
 
 Coordinator 也会自动发现 `local/knowledge/` 与 `knowledge/` 下的可选知识包，`--reference` 接力会话则自动继承快照。
 
-内置工作流通过 `BaseWorkflow.knowledge` 预挂载对应包：`task-default` 挂 `general`，`task-inference` 挂 `general` 与 `inference`，`rsi-default` 与 `forersi-maintain` 挂 `workflows`，`sidecar-knowledge-*` 挂 `general/research-and-learning` 并继承宿主快照。
+内置工作流通过 `BaseWorkflow.knowledge` 预挂载对应包：`task-default` 挂 `general`，`task-inference` 挂 `general` 与 `inference`，`rsi-default` 挂 `workflows`，`sidecar-knowledge-*` 挂 `general/research-and-learning` 并继承宿主快照。
 
 各角色会从 `index.md` 深入打开九小节 `<category>/<slug>.md` 正文与同名 `<category>/<slug>/` 配套脚本。所有知识文章、探针、技能、论文、第三方库与前序记录都被视为可证伪假设：借鉴前先核对环境前提并在当前源码上用 15 秒内本地探针验证，前提变化时重新探验历史死路，推翻旧判断时记录反证交由 `knowledge-1` 原地修订或删除。
 

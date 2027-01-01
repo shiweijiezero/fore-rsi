@@ -80,7 +80,6 @@ class InvalidatedNodeBackup(BaseModel):
     prior_causal_notes: str = ""
     prior_experiment_summary: str | None = None
     prior_reusable_contributions: list[str] = Field(default_factory=list)
-    prior_prior_stage_evaluations: list[dict[str, Any]] = Field(default_factory=list)
     prior_checker_conclusion: str | None = None
     prior_verified_workspace_fingerprint: str | None = None
     prior_branch_stop_reason: str | None = None

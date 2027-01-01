@@ -1640,7 +1640,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                     m.unit,
                     m.direction,
                     m.status,
-                    tuple((p.exploration_id, p.value) for p in m.parents),
                 )
                 for m in item.measurements
             ),
@@ -1692,7 +1691,6 @@ class ExplorationGraph(VirtualizedCardCanvas[RenderedCard]):
                 item,
                 key,
                 by_id,
-                same_run_controls=m.parents,
                 allow_reference=is_ref,
                 candidate_is_reference=is_ref,
             ).strongest_parent
