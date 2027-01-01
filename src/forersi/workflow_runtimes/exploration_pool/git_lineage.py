@@ -5,9 +5,9 @@
 
 Single-owner module for immutable session-scoped Git snapshot refs
 (`refs/forersi/sessions/<namespace>/node-<id>`), portable bundles under
-`<session>/runtime/git_lineage/`, incremental fingerprint-cached snapshotting,
-read-only snapshot materialization (preserving `verified_workspace_fingerprint`
-parity via `Forersi-Base-Head`), namespace rotation for isolated relocated copies,
+`<session>/runtime/git_lineage/`, incremental tree-OID-cached snapshotting,
+read-only snapshot materialization (preserving native Git tree-OID parity
+directly via `git write-tree`), namespace rotation for isolated relocated copies,
 and external ref cleanup on session deletion.
 """
 
@@ -83,12 +83,10 @@ __all__ = [
     "node_snapshot_ref_name",
     "provision_workspace_from_git_ref",
     "read_session_snapshot_namespace",
-    "read_snapshot_base_head",
     "repair_settled_workspaces_git_metadata",
     "resolve_git_ref_commit",
     "resolve_node_snapshot_ref",
     "resolve_parent_snapshot_for_item",
-    "restore_snapshot_base_head",
     "rotate_isolated_session_lineage_namespace",
     "save_snapshot_cache",
     "snapshot_git_lineage_nodes",
@@ -104,7 +102,6 @@ SNAPSHOT_CACHE_FILENAME = "snapshot-cache.json"
 LINEAGE_LOCK_FILENAME = "lineage.lock"
 
 SESSION_SNAPSHOT_REF_PREFIX = "refs/forersi/sessions/"
-SNAPSHOT_BASE_HEAD_TRAILER = "Forersi-Base-Head"
 SAFE_NODE_REF_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 MAX_SNAPSHOT_UNTRACKED_FILE_BYTES = 256 * 1024 * 1024
@@ -149,9 +146,7 @@ def commit_workspace_snapshot_ref(
     """Snapshot `workspace`'s working tree onto `ref_name` without mutating `HEAD` or `.git/index`.
 
     Refuses checkouts containing nested `.git` directories / submodules, absolute or escaping
-    symlinks, `AD` / force-staged `.gitignore`-matched entries, or untracked/staged files
-    exceeding the configured byte caps. Embeds `Forersi-Base-Head: <head_rev>` in the commit
-    message so materialized checkouts restore exact `verified_workspace_fingerprint` parity.
+    symlinks, `AD` entries, or untracked/staged files exceeding the configured byte caps.
     """
     cleaned_ref = ref_name.strip()
     if (
@@ -240,7 +235,6 @@ def commit_workspace_snapshot_ref(
                 existing_sha,
                 tree_sha=tree_sha,
                 expected_parents=commit_parents,
-                expected_base_head=head_rev,
                 base_env=base_env,
             ):
                 return existing_sha
@@ -265,7 +259,7 @@ def commit_workspace_snapshot_ref(
                 commit_proc = run_git(
                     common_dir,
                     commit_args,
-                    input_text=format_snapshot_commit_message(message, base_head=head_rev),
+                    input_text=f"{message.strip() or 'ForeRSI workspace snapshot'}\n",
                     env=commit_env,
                     timeout=30,
                     check=True,
@@ -323,7 +317,6 @@ def provision_workspace_from_git_ref(
                 timeout=60,
                 check=True,
             )
-        restore_snapshot_base_head(dest, commit_sha)
         return True
     except (OSError, subprocess.SubprocessError):
         remove_directory_tree(dest, ignore_errors=True)
@@ -368,14 +361,7 @@ def materialize_snapshot_ref_readonly(
         fallback_fetch_head=True,
         overwrite_non_empty=overwrite_non_empty,
     )
-    if resolved_sha is None:
-        return False
-    try:
-        restore_snapshot_base_head(dest, resolved_sha)
-        return True
-    except (OSError, subprocess.SubprocessError):
-        remove_directory_tree(dest, ignore_errors=True)
-        return False
+    return resolved_sha is not None
 
 
 def clone_git_workspace_from_bundle(
@@ -399,14 +385,7 @@ def clone_git_workspace_from_bundle(
         target_ref=commit_or_ref,
         overwrite_non_empty=overwrite_non_empty,
     )
-    if resolved_sha is None:
-        return False
-    try:
-        restore_snapshot_base_head(dest, resolved_sha)
-        return True
-    except (OSError, subprocess.SubprocessError):
-        remove_directory_tree(dest, ignore_errors=True)
-        return False
+    return resolved_sha is not None
 
 
 def resolve_node_snapshot_ref(
@@ -1704,40 +1683,6 @@ def compute_refs_digest(refs_map: Mapping[str, str]) -> str:
     return hasher.hexdigest()
 
 
-def format_snapshot_commit_message(message: str, *, base_head: str | None) -> str:
-    """Append the `Forersi-Base-Head` trailer when `base_head` is present."""
-    clean_message = message.strip() or "ForeRSI workspace snapshot"
-    if not base_head:
-        return f"{clean_message}\n"
-    return f"{clean_message}\n\n{SNAPSHOT_BASE_HEAD_TRAILER}: {base_head}\n"
-
-
-def read_snapshot_base_head(repo_or_common_dir: Path, commit_sha: str) -> str | None:
-    """Read `Forersi-Base-Head: <sha>` from `commit_sha`'s commit message, or return `None`."""
-    with suppress(OSError, subprocess.SubprocessError):
-        proc = run_git(repo_or_common_dir, ["show", "-s", "--format=%B", commit_sha], timeout=10)
-        if proc.returncode != 0:
-            return None
-        prefix = f"{SNAPSHOT_BASE_HEAD_TRAILER}:"
-        for line in reversed(proc.stdout.splitlines()):
-            stripped = line.strip()
-            if stripped.startswith(prefix) and (candidate := stripped.removeprefix(prefix).strip()):
-                return candidate
-    return None
-
-
-def restore_snapshot_base_head(dest: Path, snapshot_sha: str) -> None:
-    """Reset `dest`'s `HEAD` and index to `Forersi-Base-Head` without altering working-tree files."""
-    base_head = read_snapshot_base_head(dest, snapshot_sha)
-    if (
-        base_head is None
-        or base_head == snapshot_sha
-        or resolve_git_ref_commit(dest, base_head) is None
-    ):
-        return
-    run_git(dest, ["reset", "--mixed", "-q", base_head], timeout=30, check=True)
-
-
 def write_temp_index_tree(
     resolved: Path,
     *,
@@ -2026,10 +1971,9 @@ def git_commit_matches_snapshot(
     *,
     tree_sha: str,
     expected_parents: Sequence[str],
-    expected_base_head: str | None,
     base_env: Mapping[str, str],
 ) -> bool:
-    """Return True if `commit_sha` already matches `tree_sha`, `expected_parents`, and base head."""
+    """Return True if `commit_sha` already matches `tree_sha` and `expected_parents`."""
     if git_commit_tree_sha(common_dir, commit_sha, base_env=base_env) != tree_sha:
         return False
     parents_proc = run_git(
@@ -2039,6 +1983,4 @@ def git_commit_matches_snapshot(
         return False
     tokens = parents_proc.stdout.strip().split()
     existing_parents = tokens[1:] if len(tokens) > 1 else []
-    if existing_parents != list(expected_parents):
-        return False
-    return read_snapshot_base_head(common_dir, commit_sha) == expected_base_head
+    return existing_parents == list(expected_parents)

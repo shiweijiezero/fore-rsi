@@ -16,7 +16,8 @@ Task charter: `{{ operator_intent_path }}`{% if local_operator_intent_path and l
 
 - Node workspace (read-only in place; do not modify files here): `{{ checkout_path }}`
 - Raw `artifacts/`: `{{ artifacts_dir }}` ({{ artifacts_inventory_text }})
-- Full exploration map: `{{ exploration_map_path }}`
+{% if hidden_detail_paths %}- Private holdout detail files (Checker/Watchdog ONLY, never disclose items or answers in `message`/`reason`): {{ hidden_detail_paths | join(", ") }}
+{% endif %}- Full exploration map: `{{ exploration_map_path }}`
 {% if transcript_views %}- Node historical transcript views (read across the FULL timeline via `read_file`, e.g. opening, middle, and recent turns — never inspect only the tail; jump into `full=` by `[Lstart-Lend]` line numbers when checking specific tool calls or errors):
 {% for view in transcript_views %}  - `{{ view.seat }}`: {% if view.text_path %}text=`{{ view.text_path }}` | {% endif %}full=`{{ view.full_path }}`
 {% endfor %}{% endif %}{% if prior_spot_checks_path %}- Prior spot-checks on `#{{ exploration_id }}`: `{{ prior_spot_checks_path }}`

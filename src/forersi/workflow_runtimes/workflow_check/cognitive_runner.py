@@ -15,6 +15,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.authentication import (
+    HARNESS_SUPPORTED_EFFORTS,
     default_effort_for_harness_model,
     default_harness_model,
     detect_default_harness,
@@ -82,7 +83,15 @@ async def run_workflow_cognitive_check(
         if (effective_config.timeout and effective_config.timeout > 0)
         else DEFAULT_COGNITIVE_CHECK_TIMEOUT_SECONDS
     )
-    harness = await resolve_check_harness(effective_config)
+    harness = await resolve_check_harness(effective_config, task_text=task_text)
+    if effective_config.workflow.entry_effort is not None:
+        supported_efforts = HARNESS_SUPPORTED_EFFORTS[harness]
+        if effective_config.workflow.entry_effort not in supported_efforts:
+            supported_list = ", ".join(sorted(supported_efforts))
+            raise ValueError(
+                f"Harness {harness!r} does not support --effort "
+                f"{effective_config.workflow.entry_effort!r} (supported: {supported_list})."
+            )
     model = (effective_config.workflow.entry_model or "").strip() or default_harness_model(harness)
 
     runtime_cls = get_agent_runtime_class(harness)
@@ -243,11 +252,20 @@ def build_source_walkthrough_prompt(
     runtime_root = Path(__file__).resolve().parents[1]
     python_files = list(
         dict.fromkeys(
-            file_path.resolve()
-            for source_dir in bundle.source_dirs
-            if source_dir.name not in ("prompts", "standards")
-            for file_path in sorted(source_dir.rglob("*.py"))
-            if "__pycache__" not in file_path.parts
+            (
+                *(
+                    file_path.resolve()
+                    for file_path in bundle.source_files
+                    if file_path.is_file()
+                ),
+                *(
+                    file_path.resolve()
+                    for source_dir in bundle.source_dirs
+                    if source_dir.name not in ("prompts", "standards")
+                    for file_path in sorted(source_dir.rglob("*.py"))
+                    if "__pycache__" not in file_path.parts
+                ),
+            )
         )
     )
     template_files = list(

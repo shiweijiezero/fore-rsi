@@ -139,6 +139,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "knowledge/**/*.py" = ["E402"]
+"skills/**/*.py" = ["E402"]
 
 [tool.ty.src]
 include = [

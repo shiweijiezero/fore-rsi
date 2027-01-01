@@ -10,7 +10,6 @@ workspace file enumeration, and deterministic content fingerprinting.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import shutil
 import subprocess
@@ -66,7 +65,6 @@ __all__ = [
     "safe_checkout_entry",
     "safe_regular_checkout_file",
     "same_directory",
-    "settled_trunk_exploration_ids",
 ]
 
 IGNORED_OVERLAY_PARTS = frozenset(
@@ -78,9 +76,6 @@ IGNORED_OVERLAY_PARTS = frozenset(
         ".ruff_cache",
     }
 )
-MAX_FINGERPRINT_FILE_BYTES = 16 * 1024 * 1024
-LARGE_FILE_SAMPLE_BYTES = 64 * 1024
-MAX_FINGERPRINT_FILES = 10_000
 FINGERPRINT_IGNORED_SUFFIXES = (
     ".pyc",
     ".pyo",
@@ -797,24 +792,6 @@ def is_imported_code_snapshot(pool: ExplorationPool, item: ExplorationItem) -> b
     return resolve_node_snapshot_ref(pool, item.exploration_id) is not None
 
 
-def settled_trunk_exploration_ids(
-    pool: ExplorationPool,
-    items_by_id: Mapping[str, ExplorationItem],
-) -> set[str]:
-    """Return baseline `#0`, `mature` and `reference` nodes, and imported `--reference` code snapshots."""
-    return {
-        exploration_id
-        for exploration_id, existing_item in items_by_id.items()
-        if exploration_id == BASELINE_ID
-        or existing_item.status in ("mature", "reference")
-        or (
-            existing_item.status == "retired"
-            and not existing_item.cleanup_pending
-            and is_imported_code_snapshot(pool, existing_item)
-        )
-    }
-
-
 def is_populated_checkout_directory(raw_path: str | Path | None) -> bool:
     """Return True if `raw_path` is a non-symlink directory containing at least one non-`.git` entry."""
     if not raw_path:
@@ -999,20 +976,51 @@ def list_non_ignored_workspace_files(
 
 
 def compute_workspace_fingerprint(checkout: Path) -> str | None:
-    """Return a deterministic content fingerprint for `checkout` (`git:<head>[+<sha>]` or `tree:<sha>`).
+    """Return the native Git tree OID (`git-tree:<oid>`) over tracked and staged files in `checkout`.
 
-    Called via `asyncio.to_thread` from Explorer, Experimenter, and Checker boundaries to
-    verify that a delivered checkout matches its submitted or measured code state while ignoring
-    compiled/cache artifacts and `.gitignore`d outputs.
+    Computes `git write-tree` in a private temporary `GIT_INDEX_FILE` copied from the checkout's
+    index (falling back to `HEAD` or an empty tree) after `git add -u`. Untracked runtime outputs,
+    logs, and caches are ignored by construction, and materialized snapshot checkouts preserve
+    exact tree-OID parity without needing `HEAD` commit alignment.
     """
     if checkout.is_symlink() or not checkout.is_dir():
         return None
     resolved = checkout.resolve()
-    if (resolved / ".git").exists():
-        head_rev = resolve_git_head(resolved)
-        if head_rev is not None:
-            return compute_git_workspace_fingerprint(resolved, head_rev)
-    return compute_tree_workspace_fingerprint(resolved)
+    if not (resolved / ".git").exists():
+        return None
+    base_env = clean_git_subprocess_env()
+    try:
+        index_proc = run_git(resolved, ["rev-parse", "--git-path", "index"], env=base_env, timeout=15)
+        raw_index = index_proc.stdout.strip() if index_proc.returncode == 0 else ""
+        source_index = (
+            (Path(raw_index) if Path(raw_index).is_absolute() else (resolved / raw_index)).resolve()
+            if raw_index
+            else None
+        )
+        with tempfile.TemporaryDirectory(prefix="forersi-git-tree-") as temp_dir:
+            temp_index = Path(temp_dir) / "index"
+            index_env = {**base_env, "GIT_INDEX_FILE": str(temp_index)}
+            if source_index is not None and source_index.is_file():
+                shutil.copy2(source_index, temp_index)
+            else:
+                head_rev = resolve_git_head(resolved)
+                if head_rev is not None:
+                    run_git(resolved, ["read-tree", head_rev], env=index_env, timeout=30, check=True)
+                else:
+                    run_git(resolved, ["read-tree", "--empty"], env=index_env, timeout=15, check=True)
+            run_git(
+                resolved,
+                ["add", "-u"],
+                git_flags=("-c", "core.autocrlf=false"),
+                env=index_env,
+                timeout=60,
+                check=True,
+            )
+            tree_proc = run_git(resolved, ["write-tree"], env=index_env, timeout=30, check=True)
+            tree_oid = tree_proc.stdout.strip()
+            return f"git-tree:{tree_oid}" if tree_oid else None
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def is_ignored_fingerprint_rel_path(rel_str: str, *, untracked: bool = True) -> bool:
@@ -1305,115 +1313,3 @@ def has_nested_git_marker(root: Path) -> bool:
                 return True
             dirnames[:] = [d for d in dirnames if d not in skip_dirs]
     return False
-
-
-def compute_git_workspace_fingerprint(resolved: Path, head_rev: str) -> str | None:
-    """Combine native Git `HEAD` OID with a digest of non-ignored dirty/untracked paths (zero `.git/objects` bloat)."""
-    try:
-        status_proc = run_git(
-            resolved,
-            ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-            timeout=30,
-            check=True,
-            binary=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-    dirty_paths: set[str] = set()
-    tokens = status_proc.stdout.split(b"\x00")
-    idx = 0
-    while idx < len(tokens):
-        entry = tokens[idx]
-        idx += 1
-        if len(entry) < 4:
-            continue
-        xy = entry[:2].decode("ascii", errors="replace")
-        is_untracked = xy == "??"
-        rel_posix = Path(entry[3:].decode("utf-8", errors="surrogateescape")).as_posix()
-        if not is_ignored_fingerprint_rel_path(rel_posix, untracked=is_untracked):
-            dirty_paths.add(rel_posix)
-        if ("R" in xy or "C" in xy) and idx < len(tokens):
-            orig_posix = Path(tokens[idx].decode("utf-8", errors="surrogateescape")).as_posix()
-            idx += 1
-            if not is_ignored_fingerprint_rel_path(orig_posix, untracked=False):
-                dirty_paths.add(orig_posix)
-
-    if not dirty_paths:
-        return f"git:{head_rev[:12]}"
-    if len(dirty_paths) > MAX_FINGERPRINT_FILES:
-        logger.warning(
-            "Workspace fingerprint skipped for {}: {} dirty/untracked files exceed MAX_FINGERPRINT_FILES ({}); "
-            "add generated outputs or caches to `.gitignore`.",
-            resolved,
-            len(dirty_paths),
-            MAX_FINGERPRINT_FILES,
-        )
-        return None
-    digest = _digest_workspace_paths(resolved, sorted(dirty_paths), seed=head_rev.encode("ascii"))
-    return f"git:{head_rev[:12]}+{digest[:16]}"
-
-
-def compute_tree_workspace_fingerprint(resolved: Path) -> str | None:
-    """Digest non-ignored regular files under a non-Git workspace directory `resolved`."""
-    rel_paths = list_non_ignored_workspace_files(
-        resolved,
-        skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
-        ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
-        max_files=MAX_FINGERPRINT_FILES + 1,
-        use_git_ls_files=False,
-        skip_egg_info=True,
-    )
-    if len(rel_paths) > MAX_FINGERPRINT_FILES:
-        logger.warning(
-            "Workspace fingerprint skipped for {}: more than MAX_FINGERPRINT_FILES ({}) files found.",
-            resolved,
-            MAX_FINGERPRINT_FILES,
-        )
-        return None
-    return f"tree:{_digest_workspace_paths(resolved, rel_paths)[:16]}"
-
-
-def _digest_workspace_paths(
-    root: Path,
-    rel_paths: Sequence[str],
-    *,
-    seed: bytes = b"",
-) -> str:
-    """Compute a deterministic SHA-256 digest over `rel_paths` using C-accelerated `hashlib.file_digest`."""
-    hasher = hashlib.sha256(seed)
-    if seed:
-        hasher.update(b"\x00")
-    for rel_posix in rel_paths:
-        hasher.update(rel_posix.encode("utf-8", errors="surrogateescape"))
-        hasher.update(b"\x00")
-        entry = safe_checkout_entry(root, rel_posix)
-        if entry is None or (not entry.exists() and not entry.is_symlink()):
-            hasher.update(b"D\x00")
-            continue
-        if entry.is_symlink():
-            hasher.update(b"L\x00")
-            with suppress(OSError):
-                hasher.update(os.readlink(entry).encode("utf-8", errors="surrogateescape"))
-            hasher.update(b"\x00")
-            continue
-        if not entry.is_file():
-            hasher.update(b"O\x00")
-            continue
-        try:
-            st = entry.stat()
-            executable = b"1" if (os.name != "nt" and bool(st.st_mode & 0o111)) else b"0"
-            with entry.open("rb") as stream:
-                if st.st_size > MAX_FINGERPRINT_FILE_BYTES:
-                    hasher.update(b"B" + executable + f":{st.st_size}\x00".encode("ascii"))
-                    hasher.update(stream.read(LARGE_FILE_SAMPLE_BYTES))
-                    hasher.update(b"\x00")
-                    stream.seek(-LARGE_FILE_SAMPLE_BYTES, os.SEEK_END)
-                    hasher.update(stream.read(LARGE_FILE_SAMPLE_BYTES))
-                else:
-                    hasher.update(b"F" + executable + b"\x00")
-                    hashlib.file_digest(stream, lambda: hasher)
-            hasher.update(b"\x00")
-        except OSError:
-            hasher.update(b"E\x00")
-    return hasher.hexdigest()

@@ -1097,7 +1097,7 @@ class ExplorerPoolDriver:
                 active_item=active,
                 active_workspace_path=str(ws) if ws else None,
                 artifacts_directory=(active_item_dir / "artifacts") if active_item_dir else None,
-                experiment_results=active.results_for_viewer("explorer") if active else [],
+                experiment_results=active.experiment_results if active else [],
             )
         elif slot.state == ExplorerStep.REFLECT:
             ctx.update(
@@ -1105,6 +1105,10 @@ class ExplorerPoolDriver:
                 active_item=active,
                 active_workspace_path=str(ws) if ws else None,
                 artifacts_directory=(active_item_dir / "artifacts") if active_item_dir else None,
+<<<<<<< HEAD
+=======
+                experiment_results=active.experiment_results if active else [],
+>>>>>>> 6a16c11c6 ([Fix] [Runtime, Workflows, Check] Fix hidden_detail_paths lookup, native Git tree integrity, metric dedup, single-file check, and skills hygiene)
             )
         elif slot.state == ExplorerStep.WORK and active and slot.active_item_id:
             assert active_item_dir is not None
@@ -1122,7 +1126,7 @@ class ExplorerPoolDriver:
                 artifacts_directory=active_item_dir / "artifacts",
                 parent_workspaces=p_ws,
                 provisioned_from_parent_id=active.provisioned_from_parent_id,
-                experiment_results=active.results_for_viewer("explorer"),
+                experiment_results=active.experiment_results,
             )
         body = wf.render_role_prompt(template, ctx, exploration_id=slot.active_item_id)
         return merge_prompts([user_hdr, body])

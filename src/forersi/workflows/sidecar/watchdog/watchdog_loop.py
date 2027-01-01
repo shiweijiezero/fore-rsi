@@ -711,7 +711,7 @@ async def _apply_watchdog_decision(
                 )
                 continue
             try:
-                source_pool.get(nid, viewer="watchdog")
+                source_pool.get(nid)
             except (OSError, sqlite3.Error, ValueError) as lookup_err:
                 logger.warning(
                     "Aborting Watchdog invalidation of {}:{} because node lookup failed: {}",

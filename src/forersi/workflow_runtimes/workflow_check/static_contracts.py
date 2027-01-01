@@ -413,10 +413,6 @@ def _resolve_coupled_inner_package_dir(
         return builtins[inner_spec].package_dir.resolve()
     if local_dir := loader.resolve_local_workflow_directory(inner_spec):
         return local_dir.resolve()
-    with suppress(Exception):
-        inner_cls = loader.load_workflow_class(loader.canonicalize_workflow_spec(inner_spec))
-        if source_file := inspect.getsourcefile(inner_cls):
-            return Path(source_file).resolve().parent
     return None
 
 
@@ -453,7 +449,7 @@ def _verify_loaded_workflow(
         effective_task.write_text("# Check Task\n", encoding="utf-8")
 
     builtins = loader.discover_builtin_workflows()
-    package_dir = (
+    local_package_dir = (
         package_dir_override.resolve()
         if package_dir_override is not None
         else (
@@ -462,14 +458,25 @@ def _verify_loaded_workflow(
             else loader.resolve_local_workflow_directory(workflow_spec)
         )
     )
+    package_dir = local_package_dir.resolve() if local_package_dir is not None else None
+    single_source_file: Path | None = None
     if package_dir is None:
         with suppress(OSError, TypeError):
-            if source_file := inspect.getsourcefile(workflow_cls):
-                package_dir = Path(source_file).resolve().parent
+            if raw_source_file := inspect.getsourcefile(workflow_cls):
+                candidate_file = Path(raw_source_file).resolve()
+                if candidate_file.is_file():
+                    single_source_file = candidate_file
 
     violations: list[str] = []
     if include_hygiene and package_dir is not None and package_dir.is_dir():
         hygiene = check_workflow_hygiene(package_dir, knowledge_source="builtin")
+        violations.extend(f"[{workflow_name}::hygiene] {item}" for item in hygiene.violations)
+    elif single_source_file is not None:
+        hygiene = check_workflow_hygiene(
+            single_source_file.parent,
+            target_paths=(single_source_file,),
+            knowledge_source="builtin",
+        )
         violations.extend(f"[{workflow_name}::hygiene] {item}" for item in hygiene.violations)
 
     reference_names: tuple[str, ...] = ()
@@ -640,6 +647,7 @@ def _verify_loaded_workflow(
         workflow_name=workflow_name,
         package_dir=package_dir,
         source_dirs=_collapse_nested_directories(source_dirs),
+        source_files=(single_source_file,) if single_source_file is not None else (),
         templates_checked=templates_checked,
         mcp_schemas=role_schemas,
         state_graphs=tuple(state_graphs),

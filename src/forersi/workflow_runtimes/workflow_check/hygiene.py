@@ -109,16 +109,19 @@ def check_workflow_hygiene(
             relative = candidate.relative_to(root).as_posix()
             violations.append(f"`{relative}` was listed for deletion but still exists.")
 
-    src_package_dir = root / "src" / "forersi"
-    ghost_bases = (
-        tuple(
-            candidate
-            for candidate in (src_package_dir, root / "scripts", root / "tests")
-            if candidate.is_dir()
+    if target_paths is None:
+        src_package_dir = root / "src" / "forersi"
+        ghost_bases: Sequence[Path] = (
+            tuple(
+                candidate
+                for candidate in (src_package_dir, root / "scripts", root / "tests")
+                if candidate.is_dir()
+            )
+            if src_package_dir.is_dir()
+            else (root,)
         )
-        if src_package_dir.is_dir()
-        else (root,)
-    )
+    else:
+        ghost_bases = tuple(entry for entry in entries if entry.is_dir())
     for ghost_base in ghost_bases:
         for current_root, dirnames, _filenames in os.walk(ghost_base, followlinks=False):
             dirnames.sort()

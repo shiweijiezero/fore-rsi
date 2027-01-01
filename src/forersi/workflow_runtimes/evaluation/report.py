@@ -1,19 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Objective experiment result records, visibility redaction, and structured metric models.
+"""Objective experiment result records, private holdout path lookup, and structured metric models.
 
 Owns `ExperimentResultRecord`, the universal, verdict-free record an `Experimenter` submits for
 a candidate under any free-form `label` (such as `"fast"`, `"dev_150"`, `"blind_90"`, `"cuda_fp8"`,
-or `"ablation_1"`), together with role-scoped visibility redaction for `hidden_detail_paths`
-(`.private_eval/<session>/`) and structured metric models read by saved sessions and viewers.
+or `"ablation_1"`), together with privileged per-candidate lookup of `hidden_detail_paths`
+(`.private_eval/<session>/results.jsonl`) and structured metric models read by saved sessions.
 """
 
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
@@ -34,26 +36,19 @@ from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 
 __all__ = [
     "PRIVATE_EVAL_CONTAINER_NAME",
-    "PRIVILEGED_RESULT_ROLES",
     "ExperimentMetricResult",
     "ExperimentResultKind",
     "ExperimentResultRecord",
     "MetricTarget",
-    "ResultVisibilityRole",
     "format_explorer_result_block",
     "private_eval_directory_for_session",
+    "read_private_eval_hidden_detail_paths",
     "resolve_existing_private_eval_directory",
     "strip_evidence_locator",
 ]
 
-type ExecutionMode = Literal["hot_reload", "warm_reuse", "cold_start"]
 type ExperimentResultKind = Literal["canonical", "diagnostic", "early_stopped"]
-type ResultVisibilityRole = Literal["explorer", "experimenter", "checker", "watchdog"]
 type NonNegativeSeconds = Annotated[FiniteFloat, Field(ge=0)]
-
-PRIVILEGED_RESULT_ROLES: frozenset[ResultVisibilityRole] = frozenset(
-    {"experimenter", "checker", "watchdog"}
-)
 
 PRIVATE_EVAL_CONTAINER_NAME = ".private_eval"
 
@@ -104,10 +99,10 @@ class ExperimentResultRecord(BaseModel):
     `"ablation_1"`) or repeated re-runs.
 
     Visibility invariant:
-        `hidden_detail_paths` (for example per-item holdout logs under `.private_eval/<session>/`)
-        are visible only to `Experimenter`, `Checker`, and `Watchdog`. Calling
-        `for_viewer("explorer")` (the fail-closed default) strips `hidden_detail_paths` to `[]`
-        while preserving `metrics`, `checks`, `artifacts`, `summary`, and `elapsed_seconds`.
+        `lineage.sqlite3` strips `hidden_detail_paths` on write so the pool stays Explorer-safe by
+        construction; `Experimenter` persists full records (including `hidden_detail_paths`) to
+        `.private_eval/<session>/results.jsonl`, which `Checker` and `Watchdog` read via
+        `read_private_eval_hidden_detail_paths(session_directory, candidate_id)`.
     """
 
     model_config = ConfigDict(
@@ -307,20 +302,6 @@ class ExperimentResultRecord(BaseModel):
             )
         return value
 
-    def for_viewer(self, viewer: ResultVisibilityRole = "explorer") -> Self:
-        """Return a visibility-scoped record stripping `hidden_detail_paths` for `explorer`."""
-        if viewer in PRIVILEGED_RESULT_ROLES:
-            return self
-        filtered_artifacts = [path for path in self.artifacts if not _is_private_eval_path(path)]
-        if not self.hidden_detail_paths and len(filtered_artifacts) == len(self.artifacts):
-            return self
-        return self.model_copy(
-            update={
-                "artifacts": filtered_artifacts,
-                "hidden_detail_paths": [],
-            }
-        )
-
 
 class MetricTarget(BaseModel):
     """Canonical `(condition, metric, unit, direction)` key and optional expected target value."""
@@ -394,31 +375,88 @@ def resolve_existing_private_eval_directory(session_directory: Path) -> Path | N
     return legacy if legacy.is_dir() else None
 
 
+def read_private_eval_hidden_detail_paths(
+    session_directory: Path,
+    candidate_id: str,
+) -> tuple[str, ...]:
+    """Read `candidate_id`'s `hidden_detail_paths` from `.private_eval/<session>/results.jsonl`.
+
+    Privileged helper exclusively for `Checker` and `Watchdog`: `lineage.sqlite3` strips
+    `hidden_detail_paths` on write so the exploration pool stays Explorer-safe by construction.
+    """
+    target_cid = candidate_id.strip().lstrip("#")
+    if not target_cid:
+        return ()
+    private_dir = resolve_existing_private_eval_directory(session_directory)
+    if private_dir is None:
+        return ()
+    results_path = private_dir / "results.jsonl"
+    if not results_path.is_file():
+        return ()
+    resolved_private = private_dir.resolve()
+    collected: list[str] = []
+    seen: set[str] = set()
+    try:
+        raw_lines = results_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ()
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        payload: object = None
+        with suppress(json.JSONDecodeError):
+            payload = json.loads(stripped)
+        if not isinstance(payload, Mapping):
+            continue
+        row_cid = str(payload.get("candidate_id") or "").strip().lstrip("#")
+        if row_cid != target_cid:
+            continue
+        raw_paths = payload.get("hidden_detail_paths")
+        if not isinstance(raw_paths, list):
+            continue
+        for entry in raw_paths:
+            if not isinstance(entry, str) or not (cleaned := entry.strip()):
+                continue
+            cand = Path(cleaned).expanduser()
+            resolved = cand.resolve() if cand.is_absolute() else (resolved_private / cand).resolve()
+            if not resolved.is_relative_to(resolved_private):
+                continue
+            resolved_str = str(resolved)
+            if resolved_str not in seen:
+                seen.add(resolved_str)
+                collected.append(resolved_str)
+    return tuple(collected)
+
+
 def format_explorer_result_block(record: ExperimentResultRecord) -> str:
     """Format one `ExperimentResultRecord` as Explorer-safe prose without exposing `hidden_detail_paths`."""
-    safe = record.for_viewer("explorer")
-    all_checks_ok = all(safe.checks.values()) if safe.checks else True
+    all_checks_ok = all(record.checks.values()) if record.checks else True
     fallback_msg = "Evaluation completed." if all_checks_ok else "Evaluation checks failed."
-    tag = f"[{safe.label}]" if safe.kind == "canonical" else f"[{safe.label} | {safe.kind}]"
-    lines = [f"{tag} {safe.summary.strip() or fallback_msg}"]
-    if safe.metrics:
-        lines.append("- Metrics: " + ", ".join(f"{k}={v:g}" for k, v in safe.metrics.items()))
-    if safe.checks:
+    tag = f"[{record.label}]" if record.kind == "canonical" else f"[{record.label} | {record.kind}]"
+    lines = [f"{tag} {record.summary.strip() or fallback_msg}"]
+    if record.metrics:
+        lines.append("- Metrics: " + ", ".join(f"{k}={v:g}" for k, v in record.metrics.items()))
+    if record.checks:
         lines.append(
             "- Checks: "
-            + ", ".join(f"{k}={'pass' if ok else 'fail'}" for k, ok in safe.checks.items())
+            + ", ".join(f"{k}={'pass' if ok else 'fail'}" for k, ok in record.checks.items())
         )
-    if safe.elapsed_seconds is not None:
-        lines.append(f"- Elapsed: {safe.elapsed_seconds:.1f}s")
-    public_artifacts = [p.strip() for p in safe.artifacts if p.strip()]
+    if record.elapsed_seconds is not None:
+        lines.append(f"- Elapsed: {record.elapsed_seconds:.1f}s")
+    public_artifacts = [
+        p.strip()
+        for p in record.artifacts
+        if p.strip() and not _is_private_eval_path(p)
+    ]
     if public_artifacts:
         lines.append("- Artifacts: " + ", ".join(f"`{p}`" for p in public_artifacts))
     if record.hidden_detail_paths:
         lines.append(
             "- Hidden holdout logs stored in the restricted private holdout directory (Checker/Watchdog only)."
         )
-    if safe.submitted_by:
-        lines.append(f"- Submitted by: {safe.submitted_by}")
+    if record.submitted_by:
+        lines.append(f"- Submitted by: {record.submitted_by}")
     return "\n".join(lines)
 
 

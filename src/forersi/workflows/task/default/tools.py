@@ -1225,12 +1225,11 @@ class ExplorerAgent(BaseAgent):
         if clean_reusable is not None:
             updates["reusable_contributions"] = list(clean_reusable)
         if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-            if not (item.verified_workspace_fingerprint or "").startswith("tree:"):
-                await asyncio.to_thread(
-                    ensure_pool_item_workspace_git_metadata,
-                    self.workflow.exploration_pool,
-                    item,
-                )
+            await asyncio.to_thread(
+                ensure_pool_item_workspace_git_metadata,
+                self.workflow.exploration_pool,
+                item,
+            )
             updates["submitted_workspace_fingerprint"] = await asyncio.to_thread(
                 compute_workspace_fingerprint,
                 Path(item.code_workspace_path),

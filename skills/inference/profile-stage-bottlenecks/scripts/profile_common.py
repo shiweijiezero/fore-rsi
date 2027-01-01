@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
 import os
@@ -15,10 +16,10 @@ import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib import request
 
 STAGE_ORDER = {"extend": 0, "prefill": 0, "decode": 1, "all": 2}
@@ -137,7 +138,7 @@ def contains_any_keyword(text: str, keywords: Iterable[str]) -> bool:
     return any(keyword in text for keyword in keywords)
 
 
-def coerce_optional_int(value: object) -> Optional[int]:
+def coerce_optional_int(value: object) -> int | None:
     if value in (None, "", "None"):
         return None
     if isinstance(value, int):
@@ -192,7 +193,7 @@ def looks_like_python_scope_name(name: object) -> bool:
     return ".py(" in lowered_name or lowered_name.startswith(PYTHON_SCOPE_NAME_PREFIXES)
 
 
-def has_stream_marker(args: Optional[dict]) -> bool:
+def has_stream_marker(args: dict | None) -> bool:
     trace_args = args or {}
     return "stream" in trace_args or "cuda_stream" in trace_args
 
@@ -201,13 +202,13 @@ def load_trace_json(path: Path) -> dict:
     if path.suffix == ".gz":
         with gzip.open(path, "rt", encoding="utf-8") as handle:
             return json.load(handle)
-    with open(path, "r", encoding="utf-8") as handle:
+    with open(path, encoding="utf-8") as handle:
         return json.load(handle)
 
 
-def load_server_args(path: Path) -> Optional[dict]:
+def load_server_args(path: Path) -> dict | None:
     resolved = path.resolve()
-    candidate_dirs: List[Path] = []
+    candidate_dirs: list[Path] = []
     if resolved.is_file():
         candidate_dirs.extend([resolved.parent, resolved.parent.parent])
     else:
@@ -220,12 +221,12 @@ def load_server_args(path: Path) -> Optional[dict]:
         seen.add(candidate_dir)
         candidate = candidate_dir / "server_args.json"
         if candidate.exists():
-            with open(candidate, "r", encoding="utf-8") as handle:
+            with open(candidate, encoding="utf-8") as handle:
                 return json.load(handle)
     return None
 
 
-def try_get_json(url: str, timeout: float = 60.0) -> Optional[object]:
+def try_get_json(url: str, timeout: float = 60.0) -> object | None:
     try:
         with request.urlopen(url, timeout=timeout) as response:
             raw = response.read()
@@ -239,19 +240,19 @@ def try_get_json(url: str, timeout: float = 60.0) -> Optional[object]:
         return None
 
 
-def _flatten_chat_text_parts(value: object) -> List[str]:
+def _flatten_chat_text_parts(value: object) -> list[str]:
     if value is None:
         return []
     if isinstance(value, str):
         text = value.strip()
         return [text] if text else []
     if isinstance(value, list):
-        parts: List[str] = []
+        parts: list[str] = []
         for item in value:
             parts.extend(_flatten_chat_text_parts(item))
         return parts
     if isinstance(value, dict):
-        parts: List[str] = []
+        parts: list[str] = []
         text_keys = (
             "text",
             "content",
@@ -279,7 +280,7 @@ def flatten_chat_text(value: object) -> str:
     return "\n".join(_flatten_chat_text_parts(value)).strip()
 
 
-def extract_openai_chat_text(body: object) -> Tuple[str, str]:
+def extract_openai_chat_text(body: object) -> tuple[str, str]:
     if not isinstance(body, dict):
         return "", "invalid_body"
 
@@ -319,7 +320,7 @@ def extract_openai_chat_text(body: object) -> Tuple[str, str]:
     return "", "empty"
 
 
-def detect_framework_from_text(text: object) -> Optional[str]:
+def detect_framework_from_text(text: object) -> str | None:
     lowered = normalize_text(text).lower()
     if not lowered:
         return None
@@ -342,7 +343,7 @@ def detect_framework_from_text(text: object) -> Optional[str]:
     return None
 
 
-def detect_framework_from_server_args(server_args: Optional[dict]) -> Optional[str]:
+def detect_framework_from_server_args(server_args: dict | None) -> str | None:
     if not isinstance(server_args, dict) or not server_args:
         return None
     lowered_keys = {normalize_text(key).lower() for key in server_args}
@@ -374,8 +375,8 @@ def detect_framework_from_server_args(server_args: Optional[dict]) -> Optional[s
     return None
 
 
-def detect_framework_from_trace(trace: object) -> Optional[str]:
-    text_samples: List[str] = []
+def detect_framework_from_trace(trace: object) -> str | None:
+    text_samples: list[str] = []
     for event in extract_trace_events(trace)[:256]:
         text_samples.extend(
             [
@@ -393,7 +394,7 @@ def detect_framework_from_trace(trace: object) -> Optional[str]:
     return detect_framework_from_text(" ".join(text_samples))
 
 
-def detect_framework_from_path(path: Path) -> Optional[str]:
+def detect_framework_from_path(path: Path) -> str | None:
     hint = detect_framework_from_text(str(path))
     if hint:
         return hint
@@ -418,8 +419,8 @@ def detect_framework_from_path(path: Path) -> Optional[str]:
 
 
 def detect_framework_from_url(
-    url: str, output_dir: Optional[str] = None
-) -> Optional[str]:
+    url: str, output_dir: str | None = None
+) -> str | None:
     hint = detect_framework_from_text(output_dir or "")
     if hint:
         return hint
@@ -443,9 +444,9 @@ def detect_framework_from_url(
 def resolve_framework(
     requested: object,
     *,
-    input_path: Optional[Path] = None,
-    url: Optional[str] = None,
-    server_args: Optional[dict] = None,
+    input_path: Path | None = None,
+    url: str | None = None,
+    server_args: dict | None = None,
 ) -> str:
     explicit = canonicalize_framework(requested)
     if explicit != "auto":
@@ -479,7 +480,7 @@ def parse_stage(path: Path) -> str:
     return "all"
 
 
-def parse_tp_rank(path: Path) -> Optional[int]:
+def parse_tp_rank(path: Path) -> int | None:
     for pattern in (
         r"(?:^|[_-])tp(\d+)(?:[_.-]|$)",
         r"TP-(\d+)",
@@ -519,12 +520,12 @@ def discover_trace_files(
     path: Path,
     *,
     recursive: bool,
-    limit: Optional[int] = None,
-) -> List[Path]:
+    limit: int | None = None,
+) -> list[Path]:
     if path.is_file():
         return [path] if file_looks_like_trace(path) else []
 
-    candidates: List[Path] = []
+    candidates: list[Path] = []
     seen: set[Path] = set()
     for pattern in TRACE_FILE_PATTERNS:
         iterator = path.rglob(pattern) if recursive else path.glob(pattern)
@@ -565,7 +566,7 @@ def newest_trace_dir(path: Path) -> Path:
 
 def discover_trace_targets(
     path: Path, all_traces: bool
-) -> Tuple[List[Path], Optional[dict]]:
+) -> tuple[list[Path], dict | None]:
     if path.is_file():
         return [path], load_server_args(path)
 
@@ -598,7 +599,7 @@ def discover_trace_targets(
         if ranks:
             rank = 0 if 0 in ranks else ranks[0]
             selected = [trace for trace in selected if parse_tp_rank(trace) == rank]
-        grouped: Dict[str, List[Path]] = defaultdict(list)
+        grouped: dict[str, list[Path]] = defaultdict(list)
         for trace in selected:
             grouped[parse_stage(trace)].append(trace)
         selected = [
@@ -610,7 +611,7 @@ def discover_trace_targets(
     return selected, load_server_args(trace_dir)
 
 
-def sglang_admin_headers() -> Dict[str, str]:
+def sglang_admin_headers() -> dict[str, str]:
     """SGLang's profiler endpoints require the server's admin key."""
     admin_api_key = os.environ.get("SGLANG_ADMIN_API_KEY")
     return {"Authorization": f"Bearer {admin_api_key}"} if admin_api_key else {}
@@ -618,10 +619,10 @@ def sglang_admin_headers() -> Dict[str, str]:
 
 def post_json(
     url: str,
-    payload: Optional[dict] = None,
+    payload: dict | None = None,
     timeout: float = 60.0,
-    headers: Optional[Dict[str, str]] = None,
-) -> Optional[dict]:
+    headers: dict[str, str] | None = None,
+) -> dict | None:
     req = request.Request(
         url=url,
         data=(None if payload is None else json.dumps(payload).encode("utf-8")),
@@ -639,7 +640,7 @@ def send_probe_request(
     max_new_tokens: int,
     sampling_seed: int,
     framework: str,
-    model: Optional[str] = None,
+    model: str | None = None,
 ) -> None:
     framework = canonicalize_framework(framework)
     if framework == "sglang":
@@ -695,7 +696,7 @@ def send_probe_requests(
     max_new_tokens: int,
     request_count: int,
     framework: str,
-    model: Optional[str] = None,
+    model: str | None = None,
     sampling_seed_offset: int = 0,
 ) -> None:
     request_count = max(0, int(request_count))
@@ -724,7 +725,7 @@ def workload_probe(
     prefill_output_len: int,
     decode_input_len: int,
     decode_output_len: int,
-) -> Tuple[str, int]:
+) -> tuple[str, int]:
     if stage == "prefill":
         return synthetic_prompt(prefill_input_len), max(1, int(prefill_output_len))
     if stage == "decode":
@@ -771,7 +772,7 @@ def build_probe_plan(
     )
 
 
-def expand_profile_workload(profile_workload: str) -> List[str]:
+def expand_profile_workload(profile_workload: str) -> list[str]:
     workload = normalize_text(profile_workload).lower()
     if workload not in PROFILE_WORKLOAD_CHOICES:
         raise ValueError(
@@ -798,7 +799,7 @@ def discover_openai_model(url: str) -> str:
 
 
 def ensure_remote_profiler_output_path(
-    output_dir: Optional[str], framework: str
+    output_dir: str | None, framework: str
 ) -> Path:
     if not output_dir:
         raise ValueError(
@@ -836,7 +837,7 @@ def wait_for_profiler_artifact(path: Path, timeout_s: float = 60.0) -> Path:
 
 
 def start_remote_profiler(
-    url: str, framework: str, payload: Optional[dict] = None
+    url: str, framework: str, payload: dict | None = None
 ) -> None:
     try:
         post_json(url.rstrip("/") + "/start_profile", payload=payload, timeout=60.0)
@@ -866,9 +867,9 @@ def start_remote_profiler(
 def build_remote_profiler_start_payload(
     framework: str,
     output_path: Path,
-    profile_prefix: Optional[str],
-    stage: Optional[str],
-) -> Optional[dict]:
+    profile_prefix: str | None,
+    stage: str | None,
+) -> dict | None:
     if framework != "tokenspeed":
         return None
 
@@ -901,12 +902,12 @@ def stop_remote_profiler(url: str, framework: str) -> None:
 
 def run_remote_profiler(
     url: str,
-    output_dir: Optional[str],
+    output_dir: str | None,
     framework: str,
     probe_plan: ProbePlan,
     probe_delay: float,
-    profile_prefix: Optional[str] = None,
-    stage: Optional[str] = None,
+    profile_prefix: str | None = None,
+    stage: str | None = None,
 ) -> Path:
     framework = canonicalize_framework(framework)
     output_path = ensure_remote_profiler_output_path(output_dir, framework)
@@ -942,7 +943,7 @@ def run_remote_profiler(
         stage=stage,
     )
     start_remote_profiler(url, framework, payload=start_payload)
-    stop_error: Optional[BaseException] = None
+    stop_error: BaseException | None = None
     try:
         if probe_plan.capture_requests > 0:
             # Server-side profilers may do setup work after POST /start_profile.
@@ -984,14 +985,14 @@ def run_remote_profiler(
 
 def run_sglang_profiler(
     url: str,
-    output_dir: Optional[str],
+    output_dir: str | None,
     num_steps: int,
     profile_by_stage: bool,
     merge_profiles: bool,
-    profile_prefix: Optional[str],
+    profile_prefix: str | None,
     probe_plan: ProbePlan,
     probe_delay: float,
-    start_step: Optional[int] = None,
+    start_step: int | None = None,
 ) -> Path:
     if output_dir is None:
         output_dir = tempfile.mkdtemp(prefix="sglang-torch-profile-")
@@ -1043,29 +1044,27 @@ def run_sglang_profiler(
             framework="sglang",
             sampling_seed_offset=probe_plan.warmup_requests,
         )
-        try:
+        with contextlib.suppress(RuntimeError):
             stop_remote_profiler(url, "sglang")
-        except RuntimeError:
-            pass
 
     return wait_for_profiler_artifact(output_path, timeout_s=180.0)
 
 
 def run_profiler(
     url: str,
-    output_dir: Optional[str],
+    output_dir: str | None,
     num_steps: int,
     profile_by_stage: bool,
     merge_profiles: bool,
-    profile_prefix: Optional[str],
+    profile_prefix: str | None,
     probe_requests: int,
     probe_prompt: str,
-    probe_max_new_tokens: Optional[int],
+    probe_max_new_tokens: int | None,
     probe_delay: float,
     warmup_steps: int = DEFAULT_WARMUP_STEPS,
-    start_step: Optional[int] = None,
+    start_step: int | None = None,
     framework: str = "auto",
-    framework_hint_path: Optional[str] = None,
+    framework_hint_path: str | None = None,
     profile_workload: str = "both",
     prefill_input_len: int = DEFAULT_PREFILL_INPUT_LEN,
     prefill_output_len: int = DEFAULT_PREFILL_OUTPUT_LEN,
@@ -1212,9 +1211,9 @@ def run_profiler(
 def select_heaviest_pid(
     events: Sequence[dict],
     event_filter: Callable[[dict], bool],
-    pid_substring: Optional[str] = None,
+    pid_substring: str | None = None,
     preferred_substrings: Iterable[str] = (),
-) -> Optional[str]:
+) -> str | None:
     durations: Counter = Counter()
     for event in events:
         if not event_filter(event):

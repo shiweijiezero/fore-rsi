@@ -368,13 +368,11 @@ def validate_config(config: Config) -> None:
         except ValueError as error:
             raise CliUsageError(str(error)) from error
 
-    if config.workflow.entry_effort is not None and (
-        config.session_action in (None, "run", "check") or config.workflow.harness is not None
-    ):
+    if config.workflow.entry_effort is not None and config.workflow.harness is not None:
         from forersi.agent_runtimes import canonical_harness_name
         from forersi.agent_runtimes.authentication import HARNESS_SUPPORTED_EFFORTS
 
-        resolved_harness = canonical_harness_name(config.workflow.harness_or_default)
+        resolved_harness = canonical_harness_name(config.workflow.harness)
         supported = HARNESS_SUPPORTED_EFFORTS[resolved_harness]
         if config.workflow.entry_effort not in supported:
             supported_list = ", ".join(sorted(supported))

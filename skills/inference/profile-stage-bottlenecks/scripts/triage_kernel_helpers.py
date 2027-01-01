@@ -10,10 +10,10 @@ import json
 import re
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import DefaultDict, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from profile_common import (
     coerce_optional_int,
@@ -30,7 +30,7 @@ from profile_common import (
     select_heaviest_pid,
 )
 
-CATEGORY_PATTERNS: List[Tuple[str, Tuple[str, ...]]] = [
+CATEGORY_PATTERNS: list[tuple[str, tuple[str, ...]]] = [
     (
         "hybrid_linear",
         (
@@ -234,8 +234,8 @@ class KernelEvent:
     tid: str
     ts: float
     dur: float
-    external_id: Optional[int]
-    correlation: Optional[int] = None
+    external_id: int | None
+    correlation: int | None = None
 
 
 @dataclass
@@ -266,16 +266,16 @@ class PythonFrame:
     tid: str
     ts: float
     dur: float
-    python_id: Optional[int]
-    parent_id: Optional[int]
+    python_id: int | None
+    parent_id: int | None
     end_ts: float
     priority: int
 
 
 @dataclass
 class TimedEventIndex:
-    events: List[object]
-    start_ts: List[float]
+    events: list[object]
+    start_ts: list[float]
 
 
 @dataclass
@@ -289,7 +289,7 @@ class StageAnnotation:
     stage: str
     ts: float
     end_ts: float
-    external_id: Optional[int]
+    external_id: int | None
     is_gpu: bool
 
 
@@ -326,7 +326,7 @@ class KernelRow:
     aggregate: Aggregate
     location: str
     cpu_op: str
-    entry: Optional[dict]
+    entry: dict | None
 
     @property
     def total_us(self) -> float:
@@ -343,34 +343,34 @@ class FusionOpportunity:
     current_locations: str
     candidate_path: str
     rationale: str
-    covered_row_keys: Tuple[Tuple[str, str, str], ...] = field(
+    covered_row_keys: tuple[tuple[str, str, str], ...] = field(
         default_factory=tuple, repr=False
     )
     pattern_span: int = field(default=1, repr=False)
     has_active_match: bool = field(default=False, repr=False)
     priority: int = field(default=0, repr=False)
-    subsumes: Tuple[str, ...] = field(default_factory=tuple, repr=False)
+    subsumes: tuple[str, ...] = field(default_factory=tuple, repr=False)
 
 
 @dataclass(frozen=True)
 class FusionPatternSpec:
     pattern: str
     candidate_path: str
-    active_keywords: Tuple[str, ...] = ()
-    split_groups: Tuple[Tuple[str, ...], ...] = ()
+    active_keywords: tuple[str, ...] = ()
+    split_groups: tuple[tuple[str, ...], ...] = ()
     rationale_hint: str = ""
     origin: str = "mainline"
-    model_include: Tuple[str, ...] = ()
-    model_exclude: Tuple[str, ...] = ()
+    model_include: tuple[str, ...] = ()
+    model_exclude: tuple[str, ...] = ()
     min_tp_size: int = 1
     require_tp: bool = False
     min_share: float = 0.25
     likely_share: float = 3.0
     priority: int = 0
-    subsumes: Tuple[str, ...] = ()
+    subsumes: tuple[str, ...] = ()
 
 
-FUSION_PATTERN_REGISTRY: Tuple[FusionPatternSpec, ...] = (
+FUSION_PATTERN_REGISTRY: tuple[FusionPatternSpec, ...] = (
     FusionPatternSpec(
         pattern="Fused residual add + RMSNorm",
         candidate_path=(
@@ -1356,7 +1356,7 @@ def canonicalize_name(name: str) -> str:
     text = re.sub(r"0x[0-9a-fA-F]+", "0xADDR", text)
     if text.startswith("void ") and text.endswith(")"):
         depth = 0
-        split_idx: Optional[int] = None
+        split_idx: int | None = None
         for idx in range(len(text) - 1, -1, -1):
             char = text[idx]
             if char == ")":
@@ -1415,7 +1415,7 @@ def source_location_priority(location: str) -> int:
         return 290 - penalty
     if text.startswith("vllm/"):
         return 285 - penalty
-    if text.startswith("python/tokenspeed/") or text.startswith("tokenspeed/"):
+    if text.startswith(("python/tokenspeed/", "tokenspeed/")):
         return 283 - penalty
     if text.startswith("tensorrt_llm/"):
         return 280 - penalty
@@ -1433,21 +1433,15 @@ def source_location_priority(location: str) -> int:
 def is_preferred_source_location(location: str) -> bool:
     text = str(location).strip()
     return (
-        text.startswith("python/sglang/")
-        or text.startswith("sglang/")
-        or text.startswith("vllm/")
-        or text.startswith("python/tokenspeed/")
-        or text.startswith("tokenspeed/")
-        or text.startswith("tensorrt_llm/")
-        or text.startswith("sgl_kernel/")
+        text.startswith(("python/sglang/", "sglang/", "vllm/", "python/tokenspeed/", "tokenspeed/", "tensorrt_llm/", "sgl_kernel/"))
     )
 
 
-def extract_preferred_stack_location(stack: Optional[str]) -> Optional[str]:
+def extract_preferred_stack_location(stack: str | None) -> str | None:
     if not stack:
         return None
     parts = [str(part).strip() for part in str(stack).split("->")]
-    ranked: List[Tuple[int, int, str]] = []
+    ranked: list[tuple[int, int, str]] = []
     for index, part in enumerate(parts):
         normalized = normalize_source_location(part)
         priority = source_location_priority(normalized)
@@ -1472,7 +1466,7 @@ def site_display_location(site: dict) -> str:
     return location
 
 
-def choose_best_location(locations: Dict[str, MappingSiteAggregate]) -> str:
+def choose_best_location(locations: dict[str, MappingSiteAggregate]) -> str:
     if not locations:
         return "unresolved"
     ranked = sorted(
@@ -1500,9 +1494,7 @@ def frame_priority(frame_name: str) -> int:
         return 290 - penalty
     if normalized_text.startswith("vllm/"):
         return 285 - penalty
-    if normalized_text.startswith("python/tokenspeed/") or normalized_text.startswith(
-        "tokenspeed/"
-    ):
+    if normalized_text.startswith(("python/tokenspeed/", "tokenspeed/")):
         return 283 - penalty
     if normalized_text.startswith("tensorrt_llm/"):
         return 280 - penalty
@@ -1512,7 +1504,7 @@ def frame_priority(frame_name: str) -> int:
         return 220 - penalty
     if normalized_text.startswith(LOW_LEVEL_FRAME_PREFIXES):
         return 0
-    if raw_text.startswith("/data/") or raw_text.startswith("/Users/"):
+    if raw_text.startswith(("/data/", "/Users/")):
         if "/sglang/" in raw_text:
             return 120
         if "/vllm/" in raw_text:
@@ -1561,7 +1553,7 @@ def stage_label(stage: str) -> str:
     return stage
 
 
-def stage_aliases(stage: str) -> List[str]:
+def stage_aliases(stage: str) -> list[str]:
     if stage == "extend":
         return ["extend", "prefill", "all"]
     if stage == "prefill":
@@ -1617,7 +1609,7 @@ def is_gpu_kernel_event(event: dict) -> bool:
     return has_stream_marker(args)
 
 
-def infer_stage_from_annotation_name(name: str) -> Optional[str]:
+def infer_stage_from_annotation_name(name: str) -> str | None:
     lowered = normalize_text(name).lower()
     if not lowered:
         return None
@@ -1630,14 +1622,14 @@ def infer_stage_from_annotation_name(name: str) -> Optional[str]:
 
 def build_stage_annotations(
     raw_events: Sequence[dict],
-) -> Tuple[
-    Dict[int, StageAnnotation],
-    List[StageWindow],
-    List[StageWindow],
+) -> tuple[
+    dict[int, StageAnnotation],
+    list[StageWindow],
+    list[StageWindow],
 ]:
-    by_external_id: Dict[int, StageAnnotation] = {}
-    gpu_annotations: List[StageAnnotation] = []
-    cpu_annotations: List[StageAnnotation] = []
+    by_external_id: dict[int, StageAnnotation] = {}
+    gpu_annotations: list[StageAnnotation] = []
+    cpu_annotations: list[StageAnnotation] = []
 
     def should_replace(current: StageAnnotation, candidate: StageAnnotation) -> bool:
         if candidate.is_gpu != current.is_gpu:
@@ -1680,8 +1672,8 @@ def build_stage_annotations(
     )
 
 
-def merge_stage_windows(annotations: Sequence[StageAnnotation]) -> List[StageWindow]:
-    merged: List[StageWindow] = []
+def merge_stage_windows(annotations: Sequence[StageAnnotation]) -> list[StageWindow]:
+    merged: list[StageWindow] = []
     for annotation in annotations:
         if (
             merged
@@ -1707,9 +1699,9 @@ def merge_stage_windows(annotations: Sequence[StageAnnotation]) -> List[StageWin
 def resolve_stage_from_windows(
     probe_ts: float,
     windows: Sequence[StageWindow],
-) -> Tuple[Optional[str], Optional[float]]:
-    nearest_stage: Optional[str] = None
-    nearest_gap: Optional[float] = None
+) -> tuple[str | None, float | None]:
+    nearest_stage: str | None = None
+    nearest_gap: float | None = None
     for window in windows:
         if window.ts <= probe_ts <= window.end_ts + 1e-3:
             return window.stage, 0.0
@@ -1723,8 +1715,8 @@ def resolve_stage_from_windows(
 def resolve_kernel_stage(
     *,
     kernel_ts: float,
-    external_id: Optional[int],
-    annotations_by_external_id: Dict[int, StageAnnotation],
+    external_id: int | None,
+    annotations_by_external_id: dict[int, StageAnnotation],
     gpu_annotations: Sequence[StageWindow],
     cpu_annotations: Sequence[StageWindow],
 ) -> str:
@@ -1733,8 +1725,8 @@ def resolve_kernel_stage(
         if annotation is not None:
             return annotation.stage
     probe_ts = kernel_ts + 1e-3
-    nearest_stage: Optional[str] = None
-    nearest_gap: Optional[float] = None
+    nearest_stage: str | None = None
+    nearest_gap: float | None = None
     for windows in (gpu_annotations, cpu_annotations):
         stage, gap = resolve_stage_from_windows(probe_ts, windows)
         if gap == 0.0 and stage is not None:
@@ -1755,12 +1747,12 @@ def resolve_kernel_stage(
 
 def extract_trace_data(
     trace: dict,
-) -> Tuple[
-    List[KernelEvent],
-    List[CpuOpEvent],
-    Dict[Tuple[str, str], List[PythonFrame]],
-    List[LaunchEvent],
-    Optional[str],
+) -> tuple[
+    list[KernelEvent],
+    list[CpuOpEvent],
+    dict[tuple[str, str], list[PythonFrame]],
+    list[LaunchEvent],
+    str | None,
     float,
 ]:
     # Build the basic trace views in one pass so later stages can stay simple:
@@ -1779,10 +1771,10 @@ def extract_trace_data(
         preferred_substrings=("TP00", "TP-0"),
     )
 
-    kernels: List[KernelEvent] = []
-    cpu_ops: List[CpuOpEvent] = []
-    launches: List[LaunchEvent] = []
-    python_frames: DefaultDict[Tuple[str, str], List[PythonFrame]] = defaultdict(list)
+    kernels: list[KernelEvent] = []
+    cpu_ops: list[CpuOpEvent] = []
+    launches: list[LaunchEvent] = []
+    python_frames: defaultdict[tuple[str, str], list[PythonFrame]] = defaultdict(list)
     min_ts = None
     max_end = None
 
@@ -1874,8 +1866,8 @@ def extract_trace_data(
     return kernels, cpu_ops, dict(python_frames), launches, chosen_pid, window_us
 
 
-def build_correlation_external_lookup(raw_events: Sequence[dict]) -> Dict[int, int]:
-    lookup: Dict[int, int] = {}
+def build_correlation_external_lookup(raw_events: Sequence[dict]) -> dict[int, int]:
+    lookup: dict[int, int] = {}
     for event in raw_events:
         args = event.get("args", {}) or {}
         correlation = coerce_optional_int(args.get("correlation"))
@@ -1894,8 +1886,8 @@ def build_timed_event_index(events: Sequence[object]) -> TimedEventIndex:
     )
 
 
-def build_cpu_op_index(cpu_ops: Sequence[CpuOpEvent]) -> Dict[int, TimedEventIndex]:
-    output: DefaultDict[int, List[CpuOpEvent]] = defaultdict(list)
+def build_cpu_op_index(cpu_ops: Sequence[CpuOpEvent]) -> dict[int, TimedEventIndex]:
+    output: defaultdict[int, list[CpuOpEvent]] = defaultdict(list)
     for cpu_op in cpu_ops:
         output[cpu_op.external_id].append(cpu_op)
     return {
@@ -1905,8 +1897,8 @@ def build_cpu_op_index(cpu_ops: Sequence[CpuOpEvent]) -> Dict[int, TimedEventInd
 
 
 def match_cpu_op(
-    kernel: KernelEvent, cpu_ops_by_external_id: Dict[int, TimedEventIndex]
-) -> Optional[CpuOpEvent]:
+    kernel: KernelEvent, cpu_ops_by_external_id: dict[int, TimedEventIndex]
+) -> CpuOpEvent | None:
     if kernel.external_id is None:
         return None
     return match_timed_event(
@@ -1916,8 +1908,8 @@ def match_cpu_op(
 
 def build_launch_index(
     launch_events: Sequence[LaunchEvent],
-) -> Dict[int, TimedEventIndex]:
-    output: DefaultDict[int, List[LaunchEvent]] = defaultdict(list)
+) -> dict[int, TimedEventIndex]:
+    output: defaultdict[int, list[LaunchEvent]] = defaultdict(list)
     for launch in launch_events:
         output[launch.correlation].append(launch)
     return {
@@ -1927,8 +1919,8 @@ def build_launch_index(
 
 
 def match_launch_event(
-    kernel: KernelEvent, launches_by_correlation: Dict[int, TimedEventIndex]
-) -> Optional[LaunchEvent]:
+    kernel: KernelEvent, launches_by_correlation: dict[int, TimedEventIndex]
+) -> LaunchEvent | None:
     if kernel.correlation is None:
         return None
     return match_timed_event(
@@ -1944,7 +1936,7 @@ def match_timed_event(index: object, probe_ts: float):
         if not events:
             return None
         right = bisect_right(index.start_ts, probe_ts + 1e-3)
-        candidates: List[object] = []
+        candidates: list[object] = []
         if right > 0:
             candidates.extend(events[max(0, right - 4) : right])
         if right < len(events):
@@ -1966,7 +1958,7 @@ def match_timed_event(index: object, probe_ts: float):
 
 def resolve_active_frames_linear(
     frames: Sequence[PythonFrame], probe_ts: float
-) -> List[PythonFrame]:
+) -> list[PythonFrame]:
     active = [item for item in frames if item.ts <= probe_ts <= item.end_ts]
     active.sort(key=lambda item: (item.ts, item.end_ts))
     return active
@@ -1974,7 +1966,7 @@ def resolve_active_frames_linear(
 
 def thread_has_crossing_frames(frames: Sequence[PythonFrame]) -> bool:
     ordered_frames = sorted(frames, key=lambda item: (item.ts, -item.end_ts))
-    stack: List[PythonFrame] = []
+    stack: list[PythonFrame] = []
     for frame in ordered_frames:
         while stack and stack[-1].end_ts < frame.ts:
             stack.pop()
@@ -1986,7 +1978,7 @@ def thread_has_crossing_frames(frames: Sequence[PythonFrame]) -> bool:
 
 def render_frame_resolution(
     active_frames: Sequence[PythonFrame],
-) -> Optional[FrameResolution]:
+) -> FrameResolution | None:
     if not active_frames:
         return None
     chosen_frame = choose_mapping_frame(active_frames)
@@ -2000,13 +1992,13 @@ def render_frame_resolution(
 
 def resolve_thread_query_times(
     frames: Sequence[PythonFrame], query_times: Sequence[float]
-) -> Dict[float, Optional[FrameResolution]]:
+) -> dict[float, FrameResolution | None]:
     if not frames or not query_times:
         return {}
     ordered_frames = sorted(frames, key=lambda item: (item.ts, -item.end_ts))
     ordered_queries = sorted(set(float(ts) for ts in query_times))
-    results: Dict[float, Optional[FrameResolution]] = {}
-    active_frames: List[PythonFrame] = []
+    results: dict[float, FrameResolution | None] = {}
+    active_frames: list[PythonFrame] = []
     frame_idx = 0
     total_frames = len(ordered_frames)
 
@@ -2023,10 +2015,10 @@ def resolve_thread_query_times(
 
 
 def build_frame_resolution_index(
-    python_frames: Dict[Tuple[str, str], List[PythonFrame]],
-    query_times_by_thread: Dict[Tuple[str, str], Sequence[float]],
-) -> Dict[Tuple[str, str], Dict[float, Optional[FrameResolution]]]:
-    output: Dict[Tuple[str, str], Dict[float, Optional[FrameResolution]]] = {}
+    python_frames: dict[tuple[str, str], list[PythonFrame]],
+    query_times_by_thread: dict[tuple[str, str], Sequence[float]],
+) -> dict[tuple[str, str], dict[float, FrameResolution | None]]:
+    output: dict[tuple[str, str], dict[float, FrameResolution | None]] = {}
     for thread_key, query_times in query_times_by_thread.items():
         frames = python_frames.get(thread_key, [])
         output[thread_key] = resolve_thread_query_times(frames, query_times)
@@ -2035,8 +2027,8 @@ def build_frame_resolution_index(
 
 def find_active_python_frames(
     cpu_op: CpuOpEvent,
-    python_frames: Dict[Tuple[str, str], List[PythonFrame]],
-) -> List[PythonFrame]:
+    python_frames: dict[tuple[str, str], list[PythonFrame]],
+) -> list[PythonFrame]:
     frames = python_frames.get((cpu_op.pid, cpu_op.tid), [])
     if not frames:
         return []
@@ -2049,8 +2041,8 @@ def find_active_python_frames_at_ts(
     pid: str,
     tid: str,
     ts: float,
-    python_frames: Dict[Tuple[str, str], List[PythonFrame]],
-) -> List[PythonFrame]:
+    python_frames: dict[tuple[str, str], list[PythonFrame]],
+) -> list[PythonFrame]:
     frames = python_frames.get((pid, tid), [])
     if not frames:
         return []
@@ -2059,7 +2051,7 @@ def find_active_python_frames_at_ts(
 
 def render_kernel_site(
     active_frames: Sequence[PythonFrame], cpu_op_name: str
-) -> Tuple[str, str, str]:
+) -> tuple[str, str, str]:
     chosen_frame = choose_mapping_frame(active_frames)
     if chosen_frame is None:
         return "unresolved", "", cpu_op_name
@@ -2068,13 +2060,11 @@ def render_kernel_site(
 
 def resolve_kernel_site_context(
     kernel: KernelEvent,
-    cpu_ops_by_external_id: Dict[int, TimedEventIndex],
-    python_frames: Dict[Tuple[str, str], List[PythonFrame]],
-    launches_by_correlation: Dict[int, TimedEventIndex],
-    frame_resolution_index: Optional[
-        Dict[Tuple[str, str], Dict[float, Optional[FrameResolution]]]
-    ] = None,
-) -> Tuple[str, str, str]:
+    cpu_ops_by_external_id: dict[int, TimedEventIndex],
+    python_frames: dict[tuple[str, str], list[PythonFrame]],
+    launches_by_correlation: dict[int, TimedEventIndex],
+    frame_resolution_index: dict[tuple[str, str], dict[float, FrameResolution | None]] | None = None,
+) -> tuple[str, str, str]:
     # Prefer the normal External-id path first. If the kernel dropped that link,
     # fall back to the correlated CUDA launch and reuse the Python frames that
     # were active when the launch happened.
@@ -2115,7 +2105,7 @@ def resolve_kernel_site_context(
     return "unresolved", "", cpu_op_name
 
 
-def choose_mapping_frame(active_frames: Sequence[PythonFrame]) -> Optional[PythonFrame]:
+def choose_mapping_frame(active_frames: Sequence[PythonFrame]) -> PythonFrame | None:
     if not active_frames:
         return None
     best = active_frames[0]
@@ -2137,8 +2127,8 @@ def build_stack_display(active_frames: Sequence[PythonFrame]) -> str:
     return " -> ".join(filtered[-4:])
 
 
-def aggregate(events: Iterable[KernelEvent], key_fn) -> Dict[str, Aggregate]:
-    output: Dict[str, Aggregate] = defaultdict(Aggregate)
+def aggregate(events: Iterable[KernelEvent], key_fn) -> dict[str, Aggregate]:
+    output: dict[str, Aggregate] = defaultdict(Aggregate)
     for event in events:
         key = key_fn(event)
         item = output[key]
@@ -2150,8 +2140,8 @@ def aggregate(events: Iterable[KernelEvent], key_fn) -> Dict[str, Aggregate]:
 
 def group_kernels_by_stage(
     kernels: Sequence[KernelEvent], default_stage: str
-) -> Dict[str, List[KernelEvent]]:
-    grouped: DefaultDict[str, List[KernelEvent]] = defaultdict(list)
+) -> dict[str, list[KernelEvent]]:
+    grouped: defaultdict[str, list[KernelEvent]] = defaultdict(list)
     for kernel in kernels:
         stage = default_stage if default_stage != "all" else (kernel.stage or "all")
         grouped[stage].append(kernel)
@@ -2160,20 +2150,18 @@ def group_kernels_by_stage(
 
 def aggregate_kernel_sites(
     kernels: Sequence[KernelEvent],
-    cpu_ops_by_external_id: Dict[int, TimedEventIndex],
-    python_frames: Dict[Tuple[str, str], List[PythonFrame]],
-    launches_by_correlation: Optional[Dict[int, TimedEventIndex]] = None,
-    site_context_cache: Optional[
-        Dict[Tuple[str, str, float, Optional[int], Optional[int]], Tuple[str, str, str]]
-    ] = None,
-) -> Dict[str, Dict[str, MappingSiteAggregate]]:
+    cpu_ops_by_external_id: dict[int, TimedEventIndex],
+    python_frames: dict[tuple[str, str], list[PythonFrame]],
+    launches_by_correlation: dict[int, TimedEventIndex] | None = None,
+    site_context_cache: dict[tuple[str, str, float, int | None, int | None], tuple[str, str, str]] | None = None,
+) -> dict[str, dict[str, MappingSiteAggregate]]:
     # Each kernel is mapped independently so the fallback behavior stays easy to
     # reason about and easy to regression-test.
-    output: DefaultDict[str, DefaultDict[str, MappingSiteAggregate]] = defaultdict(
+    output: defaultdict[str, defaultdict[str, MappingSiteAggregate]] = defaultdict(
         lambda: defaultdict(MappingSiteAggregate)
     )
     launch_index = launches_by_correlation or {}
-    query_times_by_thread: DefaultDict[Tuple[str, str], List[float]] = defaultdict(list)
+    query_times_by_thread: defaultdict[tuple[str, str], list[float]] = defaultdict(list)
     for kernel in kernels:
         cpu_op = match_cpu_op(kernel, cpu_ops_by_external_id)
         if cpu_op is not None:
@@ -2220,8 +2208,8 @@ def aggregate_kernel_sites(
 
 
 def merge_site_stats(
-    destination: DefaultDict[str, DefaultDict[str, MappingSiteAggregate]],
-    source: Dict[str, Dict[str, MappingSiteAggregate]],
+    destination: defaultdict[str, defaultdict[str, MappingSiteAggregate]],
+    source: dict[str, dict[str, MappingSiteAggregate]],
 ) -> None:
     for kernel_name, locations in source.items():
         for location, aggregate_item in locations.items():
@@ -2233,10 +2221,10 @@ def merge_site_stats(
 
 
 def build_stage_payload(
-    site_stats: Dict[str, Dict[str, MappingSiteAggregate]],
-    kernel_categories: Dict[str, str],
-) -> Dict[str, dict]:
-    kernels_payload: Dict[str, dict] = {}
+    site_stats: dict[str, dict[str, MappingSiteAggregate]],
+    kernel_categories: dict[str, str],
+) -> dict[str, dict]:
+    kernels_payload: dict[str, dict] = {}
     for kernel_name, locations in sorted(site_stats.items()):
         total_us = sum(item.total_us for item in locations.values())
         sites = []
@@ -2292,13 +2280,13 @@ def build_stage_payload(
 
 
 def load_kernel_map(path: Path) -> dict:
-    with open(path, "r", encoding="utf-8") as handle:
+    with open(path, encoding="utf-8") as handle:
         return json.load(handle)
 
 
 def relaxed_kernel_entry_lookup(
-    kernels: Dict[str, dict], kernel_name: str
-) -> Optional[dict]:
+    kernels: dict[str, dict], kernel_name: str
+) -> dict | None:
     if kernel_name in kernels:
         return kernels[kernel_name]
     lowered = kernel_name.lower()
@@ -2330,7 +2318,7 @@ def relaxed_kernel_entry_lookup(
 
     def common_prefix_len(left: str, right: str) -> int:
         count = 0
-        for left_ch, right_ch in zip(left, right):
+        for left_ch, right_ch in zip(left, right, strict=False):
             if left_ch != right_ch:
                 break
             count += 1
@@ -2361,7 +2349,7 @@ def relaxed_kernel_entry_lookup(
 
 def lookup_kernel_map_entry(
     kernel_map: dict, stage: str, kernel_name: str
-) -> Optional[dict]:
+) -> dict | None:
     stage_map = kernel_map.get("stages", {})
     for candidate_stage in stage_aliases(stage):
         entry = relaxed_kernel_entry_lookup(
@@ -2375,7 +2363,7 @@ def lookup_kernel_map_entry(
     )
 
 
-def best_site_summary(kernel_entry: Optional[dict]) -> Tuple[str, str]:
+def best_site_summary(kernel_entry: dict | None) -> tuple[str, str]:
     if not kernel_entry:
         return "unresolved", "-"
     sites = kernel_entry.get("sites") or []
@@ -2408,8 +2396,8 @@ def resolve_kernel_entry(
     stage: str,
     kernel_name: str,
     local_stage_payload: dict,
-    external_kernel_map: Optional[dict],
-) -> Optional[dict]:
+    external_kernel_map: dict | None,
+) -> dict | None:
     if external_kernel_map:
         kernel_entry = lookup_kernel_map_entry(external_kernel_map, stage, kernel_name)
         if kernel_entry:
@@ -2421,12 +2409,12 @@ def resolve_kernel_entry(
 
 def build_kernel_rows(
     stage: str,
-    kernel_stats: Dict[str, Aggregate],
-    kernel_categories: Dict[str, str],
+    kernel_stats: dict[str, Aggregate],
+    kernel_categories: dict[str, str],
     local_stage_payload: dict,
-    external_kernel_map: Optional[dict],
-) -> List[KernelRow]:
-    rows: List[KernelRow] = []
+    external_kernel_map: dict | None,
+) -> list[KernelRow]:
+    rows: list[KernelRow] = []
     for kernel_name, aggregate_item in sorted(
         kernel_stats.items(),
         key=lambda pair: pair[1].total_us,
@@ -2449,21 +2437,21 @@ def build_kernel_rows(
     return rows
 
 
-def limit_kernel_rows(rows: Sequence[KernelRow], table_limit: int) -> List[KernelRow]:
+def limit_kernel_rows(rows: Sequence[KernelRow], table_limit: int) -> list[KernelRow]:
     if table_limit <= 0:
         return list(rows)
     return list(rows[:table_limit])
 
 
-def entry_sites(kernel_entry: Optional[dict]) -> List[dict]:
+def entry_sites(kernel_entry: dict | None) -> list[dict]:
     if not kernel_entry:
         return []
     sites = kernel_entry.get("sites") or []
     return [site for site in sites if site.get("location")]
 
 
-def ordered_unique(values: Iterable[str], limit: int = 4) -> List[str]:
-    output: List[str] = []
+def ordered_unique(values: Iterable[str], limit: int = 4) -> list[str]:
+    output: list[str] = []
     seen = set()
     for value in values:
         item = str(value).strip()
@@ -2476,7 +2464,7 @@ def ordered_unique(values: Iterable[str], limit: int = 4) -> List[str]:
     return output
 
 
-def kernel_row_locations(row: KernelRow, limit: int = 4) -> List[str]:
+def kernel_row_locations(row: KernelRow, limit: int = 4) -> list[str]:
     values = [site_display_location(site) for site in entry_sites(row.entry)]
     if not values and row.location and row.location != "unresolved":
         values = [fragment.strip() for fragment in row.location.split("<br>")]
@@ -2495,13 +2483,13 @@ def normalize_match_text(text: object) -> str:
     return re.sub(r"[^0-9A-Za-z]+", "", normalize_text(text)).lower()
 
 
-def kernel_entry_total_us(entry: Optional[dict]) -> float:
+def kernel_entry_total_us(entry: dict | None) -> float:
     if not entry:
         return 0.0
     return sum(float(site.get("total_us", 0.0)) for site in entry.get("sites", []))
 
 
-def kernel_entry_lookup_text(kernel_name: str, entry: Optional[dict]) -> str:
+def kernel_entry_lookup_text(kernel_name: str, entry: dict | None) -> str:
     parts = [kernel_name]
     if entry:
         parts.append(str(entry.get("best_location") or ""))
@@ -2513,9 +2501,9 @@ def kernel_entry_lookup_text(kernel_name: str, entry: Optional[dict]) -> str:
     return normalize_match_text(" ".join(parts))
 
 
-def kernel_alias_token_groups(kernel_name: str) -> List[Tuple[str, ...]]:
+def kernel_alias_token_groups(kernel_name: str) -> list[tuple[str, ...]]:
     lowered = normalize_match_text(kernel_name)
-    groups: List[Tuple[str, ...]] = []
+    groups: list[tuple[str, ...]] = []
     if "flashattnfwdcombine" in lowered:
         groups.append(
             (
@@ -2547,8 +2535,8 @@ def kernel_alias_token_groups(kernel_name: str) -> List[Tuple[str, ...]]:
 
 
 def alias_kernel_entry_lookup(
-    kernels: Dict[str, dict], kernel_name: str
-) -> Optional[dict]:
+    kernels: dict[str, dict], kernel_name: str
+) -> dict | None:
     alias_groups = kernel_alias_token_groups(kernel_name)
     if not alias_groups:
         return None
@@ -2621,7 +2609,7 @@ def summarize_evidence(
     return "<br>".join(items) if items else "-"
 
 
-def model_path_from_server_args(server_args: Optional[dict]) -> str:
+def model_path_from_server_args(server_args: dict | None) -> str:
     if not isinstance(server_args, dict):
         return ""
     return str(server_args.get("model_path") or server_args.get("model") or "")
@@ -2642,7 +2630,7 @@ def fusion_framework_hints(spec: FusionPatternSpec) -> set[str]:
 
 
 def pattern_supports_framework(
-    spec: FusionPatternSpec, framework: Optional[str]
+    spec: FusionPatternSpec, framework: str | None
 ) -> bool:
     normalized = normalize_text(framework).lower()
     if not normalized or normalized == "auto":
@@ -2656,18 +2644,18 @@ def pattern_supports_framework(
 def matching_rows_for_keywords(
     kernel_rows: Sequence[KernelRow],
     keywords: Sequence[str],
-) -> List[KernelRow]:
+) -> list[KernelRow]:
     if not keywords:
         return []
     return [row for row in kernel_rows if row_matches(row, *keywords)]
 
 
-def row_identity(row: KernelRow) -> Tuple[str, str, str]:
+def row_identity(row: KernelRow) -> tuple[str, str, str]:
     return (row.name, row.location, row.cpu_op)
 
 
-def merge_kernel_rows(*groups: Sequence[KernelRow]) -> List[KernelRow]:
-    output: List[KernelRow] = []
+def merge_kernel_rows(*groups: Sequence[KernelRow]) -> list[KernelRow]:
+    output: list[KernelRow] = []
     seen = set()
     for group in groups:
         for row in group:
@@ -2684,9 +2672,7 @@ def pattern_model_matches(spec: FusionPatternSpec, model_path: str) -> bool:
         token in model_path for token in spec.model_include
     ):
         return False
-    if spec.model_exclude and any(token in model_path for token in spec.model_exclude):
-        return False
-    return True
+    return not (spec.model_exclude and any(token in model_path for token in spec.model_exclude))
 
 
 def pattern_status(spec: FusionPatternSpec, has_active_match: bool) -> str:
@@ -2729,7 +2715,7 @@ def pattern_span(spec: FusionPatternSpec) -> int:
     return max(len(spec.split_groups), 1 if spec.active_keywords else 0)
 
 
-def fusion_priority_key(item: FusionOpportunity) -> Tuple[int, int, int, float]:
+def fusion_priority_key(item: FusionOpportunity) -> tuple[int, int, int, float]:
     return (
         item.priority,
         item.pattern_span,
@@ -2744,8 +2730,8 @@ def detect_pattern_match(
     total_us: float,
     model_path: str,
     tp_size: int,
-    framework: Optional[str],
-) -> Optional[FusionOpportunity]:
+    framework: str | None,
+) -> FusionOpportunity | None:
     if total_us <= 0:
         return None
     if not pattern_supports_framework(spec, framework):
@@ -2803,10 +2789,10 @@ def detect_pattern_match(
 def detect_fusion_opportunities(
     kernel_rows: Sequence[KernelRow],
     total_us: float,
-    server_args: Optional[dict],
-    framework: Optional[str] = None,
-) -> List[FusionOpportunity]:
-    opportunities: List[FusionOpportunity] = []
+    server_args: dict | None,
+    framework: str | None = None,
+) -> list[FusionOpportunity]:
+    opportunities: list[FusionOpportunity] = []
     if total_us <= 0:
         return opportunities
 
@@ -2815,7 +2801,7 @@ def detect_fusion_opportunities(
     if isinstance(server_args, dict):
         tp_size = int(server_args.get("tp_size") or 1)
 
-    raw_matches: List[FusionOpportunity] = []
+    raw_matches: list[FusionOpportunity] = []
     for spec in FUSION_PATTERN_REGISTRY:
         opportunity = detect_pattern_match(
             spec=spec,

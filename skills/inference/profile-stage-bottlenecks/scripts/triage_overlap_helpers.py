@@ -9,9 +9,9 @@ from __future__ import annotations
 import re
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import triage_kernel_helpers as kernel_helpers
 from profile_common import (
@@ -189,8 +189,8 @@ class KernelEvent:
     dur: float
     end: float
     stage: str = "all"
-    external_id: Optional[int] = None
-    correlation: Optional[int] = None
+    external_id: int | None = None
+    correlation: int | None = None
     hidden_us: float = 0.0
     exclusive_us: float = 0.0
     hidden_by_compute_us: float = 0.0
@@ -207,7 +207,7 @@ class AggregateStats:
     exclusive_us: float = 0.0
     hidden_by_compute_us: float = 0.0
     overlap_with: Counter = field(default_factory=Counter)
-    representative_idx: Optional[int] = None
+    representative_idx: int | None = None
     representative_score: float = -1.0
 
     @property
@@ -241,7 +241,7 @@ class CPUOpContext:
     ts: float
     dur: float
     end: float
-    scope_chain: Tuple[str, ...]
+    scope_chain: tuple[str, ...]
 
 
 @dataclass
@@ -259,15 +259,15 @@ class KernelSourceStats:
         return self.mapped_count / self.total_count if self.total_count else 0.0
 
     @property
-    def best_scope(self) -> Optional[str]:
+    def best_scope(self) -> str | None:
         return self.scope_counter.most_common(1)[0][0] if self.scope_counter else None
 
     @property
-    def best_chain(self) -> Optional[str]:
+    def best_chain(self) -> str | None:
         return self.chain_counter.most_common(1)[0][0] if self.chain_counter else None
 
     @property
-    def best_launch_op(self) -> Optional[str]:
+    def best_launch_op(self) -> str | None:
         return (
             self.launch_op_counter.most_common(1)[0][0]
             if self.launch_op_counter
@@ -279,11 +279,11 @@ class KernelSourceStats:
 class TraceBundle:
     label: str
     trace_path: Path
-    server_args: Optional[dict]
+    server_args: dict | None
     raw_events: Sequence[dict]
-    events: List[KernelEvent]
-    pid: Optional[str]
-    overlap_stats: Optional[Dict[str, float]] = None
+    events: list[KernelEvent]
+    pid: str | None
+    overlap_stats: dict[str, float] | None = None
 
 
 @dataclass
@@ -304,7 +304,7 @@ class ActionRow:
     next_neighbor: str
     recommendation: str
     suggestion: str
-    representative_idx: Optional[int]
+    representative_idx: int | None
 
 
 def short_name(name: str, max_len: int = 80) -> str:
@@ -319,7 +319,7 @@ def canonicalize_name(name: str) -> str:
     name = re.sub(r"0x[0-9a-fA-F]+", "0xADDR", name)
     if name.startswith("void ") and name.endswith(")"):
         depth = 0
-        split_idx: Optional[int] = None
+        split_idx: int | None = None
         for idx in range(len(name) - 1, -1, -1):
             char = name[idx]
             if char == ")":
@@ -393,15 +393,7 @@ def is_kernel_event(event: dict) -> bool:
     lowered = name.lower()
     if looks_like_python_scope_name(name):
         return False
-    if has_stream_marker(args) and (
-        lowered.startswith("void ")
-        or lowered.startswith("ampere_")
-        or lowered.startswith("sm80_")
-        or lowered.startswith("sm90_")
-        or contains_any_keyword(lowered, KERNEL_NAME_HINTS)
-    ):
-        return True
-    return False
+    return bool(has_stream_marker(args) and (lowered.startswith(("void ", "ampere_", "sm80_", "sm90_")) or contains_any_keyword(lowered, KERNEL_NAME_HINTS)))
 
 
 def is_meaningful_python_scope(name: str) -> bool:
@@ -420,9 +412,7 @@ def is_meaningful_python_scope(name: str) -> bool:
         return True
     if normalized.startswith("vllm/"):
         return True
-    if normalized.startswith("python/tokenspeed/") or normalized.startswith(
-        "tokenspeed/"
-    ):
+    if normalized.startswith(("python/tokenspeed/", "tokenspeed/")):
         return True
     if normalized.startswith("tensorrt_llm/"):
         return True
@@ -434,9 +424,7 @@ def is_meaningful_python_scope(name: str) -> bool:
 def is_fallback_python_scope(name: str) -> bool:
     normalized = canonicalize_python_scope_name(name)
     if (
-        not normalized
-        or normalized.startswith("<built-in method")
-        or normalized.startswith("nn.Module:")
+        not normalized or normalized.startswith(("<built-in method", "nn.Module:"))
     ):
         return False
     if normalized.startswith("threading.py("):
@@ -444,8 +432,8 @@ def is_fallback_python_scope(name: str) -> bool:
     return ".py(" in normalized or normalized.startswith("python/")
 
 
-def extract_thread_names(events: Sequence[dict]) -> Dict[Tuple[str, str], str]:
-    mapping: Dict[Tuple[str, str], str] = {}
+def extract_thread_names(events: Sequence[dict]) -> dict[tuple[str, str], str]:
+    mapping: dict[tuple[str, str], str] = {}
     for event in events:
         if event.get("ph") != "M" or event.get("name") != "thread_name":
             continue
@@ -457,8 +445,8 @@ def extract_thread_names(events: Sequence[dict]) -> Dict[Tuple[str, str], str]:
     return mapping
 
 
-def build_correlation_external_lookup(raw_events: Sequence[dict]) -> Dict[int, int]:
-    lookup: Dict[int, int] = {}
+def build_correlation_external_lookup(raw_events: Sequence[dict]) -> dict[int, int]:
+    lookup: dict[int, int] = {}
     for event in raw_events:
         args = event.get("args", {}) or {}
         correlation = coerce_optional_int(args.get("correlation"))
@@ -469,8 +457,8 @@ def build_correlation_external_lookup(raw_events: Sequence[dict]) -> Dict[int, i
 
 
 def extract_kernel_events(
-    trace: dict, pid_substring: Optional[str]
-) -> Tuple[List[KernelEvent], Optional[str]]:
+    trace: dict, pid_substring: str | None
+) -> tuple[list[KernelEvent], str | None]:
     # We first build a clean kernel list from the chosen TP rank, then later
     # overlap analysis can stay focused on stream timing instead of trace noise.
     raw_events = extract_trace_events(trace)
@@ -487,7 +475,7 @@ def extract_kernel_events(
         pid_substring=pid_substring,
         preferred_substrings=(() if pid_substring else ("TP00",)),
     )
-    kernel_events: List[KernelEvent] = []
+    kernel_events: list[KernelEvent] = []
     if chosen_pid is None:
         return kernel_events, None
 
@@ -542,8 +530,8 @@ def extract_kernel_events(
 
 def group_events_by_stage(
     events: Sequence[KernelEvent], default_stage: str
-) -> Dict[str, List[KernelEvent]]:
-    grouped: Dict[str, List[KernelEvent]] = defaultdict(list)
+) -> dict[str, list[KernelEvent]]:
+    grouped: dict[str, list[KernelEvent]] = defaultdict(list)
     for event in events:
         stage = default_stage if default_stage != "all" else (event.stage or "all")
         grouped[stage].append(event)
@@ -552,7 +540,7 @@ def group_events_by_stage(
 
 def dominant_overlap_name(
     event: KernelEvent, active_events: Iterable[KernelEvent]
-) -> Optional[str]:
+) -> str | None:
     candidates = [
         other
         for other in active_events
@@ -567,11 +555,11 @@ def dominant_overlap_name(
     return candidates[0].canonical_name
 
 
-def analyze_overlap(events: Sequence[KernelEvent]) -> Dict[str, float]:
+def analyze_overlap(events: Sequence[KernelEvent]) -> dict[str, float]:
     # Sweep line over kernel start/end points. For each active time slice we
     # decide whether a kernel was exposed on the critical path or hidden by work
     # on other streams.
-    points: List[Tuple[float, int, int]] = []
+    points: list[tuple[float, int, int]] = []
     event_map = {event.idx: event for event in events}
     for event in events:
         points.append((event.ts, 1, event.idx))
@@ -581,8 +569,8 @@ def analyze_overlap(events: Sequence[KernelEvent]) -> Dict[str, float]:
     total_busy = 0.0
     total_overlap = 0.0
     max_concurrent = 0
-    active: Dict[int, KernelEvent] = {}
-    prev_time: Optional[float] = None
+    active: dict[int, KernelEvent] = {}
+    prev_time: float | None = None
 
     for time_point, is_start, event_idx in points:
         if prev_time is not None and time_point > prev_time and active:
@@ -624,8 +612,8 @@ def analyze_overlap(events: Sequence[KernelEvent]) -> Dict[str, float]:
 
 def aggregate_events(
     events: Sequence[KernelEvent],
-) -> Dict[Tuple[str, str], AggregateStats]:
-    aggregates: Dict[Tuple[str, str], AggregateStats] = {}
+) -> dict[tuple[str, str], AggregateStats]:
+    aggregates: dict[tuple[str, str], AggregateStats] = {}
     for event in events:
         key = (event.canonical_name, event.category)
         if key not in aggregates:
@@ -647,8 +635,8 @@ def aggregate_events(
 
 
 def top_hidden_low_roi(
-    aggregates: Dict[Tuple[str, str], AggregateStats],
-) -> List[AggregateStats]:
+    aggregates: dict[tuple[str, str], AggregateStats],
+) -> list[AggregateStats]:
     candidates = [
         stats
         for stats in aggregates.values()
@@ -668,8 +656,8 @@ def top_hidden_low_roi(
 
 
 def top_overlap_opportunities(
-    aggregates: Dict[Tuple[str, str], AggregateStats],
-) -> List[AggregateStats]:
+    aggregates: dict[tuple[str, str], AggregateStats],
+) -> list[AggregateStats]:
     category_weight = {
         "communication": 1.3,
         "memory": 1.15,
@@ -695,8 +683,8 @@ def top_overlap_opportunities(
     return (primary + fallback)[:5]
 
 
-def choose_best_scope(scope_chain: Sequence[str]) -> Optional[str]:
-    ranked: List[Tuple[float, str]] = []
+def choose_best_scope(scope_chain: Sequence[str]) -> str | None:
+    ranked: list[tuple[float, str]] = []
     for index, scope in enumerate(scope_chain):
         score = float(index)
         if scope.startswith("python/sglang/"):
@@ -705,7 +693,7 @@ def choose_best_scope(scope_chain: Sequence[str]) -> Optional[str]:
             score += 48.0
         elif scope.startswith("vllm/"):
             score += 46.0
-        elif scope.startswith("python/tokenspeed/") or scope.startswith("tokenspeed/"):
+        elif scope.startswith(("python/tokenspeed/", "tokenspeed/")):
             score += 45.0
         elif scope.startswith("tensorrt_llm/"):
             score += 44.0
@@ -732,7 +720,7 @@ def is_low_signal_scope(scope: str) -> bool:
     )
 
 
-def scope_chain_key(scope_chain: Sequence[str]) -> Optional[str]:
+def scope_chain_key(scope_chain: Sequence[str]) -> str | None:
     if not scope_chain:
         return None
     trimmed = list(scope_chain[-4:])
@@ -743,7 +731,7 @@ def normalize_match_text(text: object) -> str:
     return re.sub(r"[^0-9A-Za-z]+", "", normalize_text(text)).lower()
 
 
-def source_scope_priority(scope: Optional[str]) -> int:
+def source_scope_priority(scope: str | None) -> int:
     normalized = canonicalize_python_scope_name(scope or "")
     if not normalized or normalized == "unmapped":
         return 0
@@ -754,9 +742,7 @@ def source_scope_priority(scope: Optional[str]) -> int:
         return 290 - penalty
     if normalized.startswith("vllm/"):
         return 285 - penalty
-    if normalized.startswith("python/tokenspeed/") or normalized.startswith(
-        "tokenspeed/"
-    ):
+    if normalized.startswith(("python/tokenspeed/", "tokenspeed/")):
         return 283 - penalty
     if normalized.startswith("tensorrt_llm/"):
         return 280 - penalty
@@ -767,9 +753,9 @@ def source_scope_priority(scope: Optional[str]) -> int:
     return 0
 
 
-def kernel_alias_token_groups(kernel_name: str) -> List[Tuple[str, ...]]:
+def kernel_alias_token_groups(kernel_name: str) -> list[tuple[str, ...]]:
     lowered = normalize_match_text(kernel_name)
-    groups: List[Tuple[str, ...]] = []
+    groups: list[tuple[str, ...]] = []
     if "flashattnfwdcombine" in lowered:
         groups.append(
             (
@@ -801,7 +787,7 @@ def kernel_alias_token_groups(kernel_name: str) -> List[Tuple[str, ...]]:
 
 
 def source_stats_lookup_text(
-    kernel_name: str, stats: Optional[KernelSourceStats]
+    kernel_name: str, stats: KernelSourceStats | None
 ) -> str:
     parts = [kernel_name]
     if stats:
@@ -812,8 +798,8 @@ def source_stats_lookup_text(
 
 
 def relaxed_source_stats_lookup(
-    source_map: Dict[str, KernelSourceStats], kernel_name: str
-) -> Optional[KernelSourceStats]:
+    source_map: dict[str, KernelSourceStats], kernel_name: str
+) -> KernelSourceStats | None:
     if kernel_name in source_map:
         return source_map[kernel_name]
 
@@ -841,7 +827,7 @@ def relaxed_source_stats_lookup(
 
         def common_prefix_len(left: str, right: str) -> int:
             count = 0
-            for left_ch, right_ch in zip(left, right):
+            for left_ch, right_ch in zip(left, right, strict=False):
                 if left_ch != right_ch:
                     break
                 count += 1
@@ -895,13 +881,13 @@ def relaxed_source_stats_lookup(
 
 def extract_cpu_launch_contexts(
     raw_events: Sequence[dict],
-    target_external_ids: Optional[set[int]] = None,
-) -> Dict[int, List[CPUOpContext]]:
+    target_external_ids: set[int] | None = None,
+) -> dict[int, list[CPUOpContext]]:
     # Rebuild `External id -> CPU op -> active Python scopes` only for the
     # small set of launch ids that the source-map step will actually consume.
     # vLLM eager traces can have millions of Python frames on one thread, so
     # avoid global timeline reconstruction across unrelated threads and ids.
-    cpu_ops_by_thread: Dict[Tuple[str, str], List[CPUOpContext]] = defaultdict(list)
+    cpu_ops_by_thread: dict[tuple[str, str], list[CPUOpContext]] = defaultdict(list)
 
     for event in raw_events:
         if not is_complete_duration_event(event):
@@ -934,7 +920,7 @@ def extract_cpu_launch_contexts(
     if not cpu_ops_by_thread:
         return {}
 
-    scopes_by_thread: Dict[Tuple[str, str], List[PythonScope]] = defaultdict(list)
+    scopes_by_thread: dict[tuple[str, str], list[PythonScope]] = defaultdict(list)
     relevant_threads = set(cpu_ops_by_thread)
     for event in raw_events:
         if not is_complete_duration_event(event):
@@ -967,7 +953,7 @@ def extract_cpu_launch_contexts(
             )
         )
 
-    contexts_by_external_id: Dict[int, List[CPUOpContext]] = defaultdict(list)
+    contexts_by_external_id: dict[int, list[CPUOpContext]] = defaultdict(list)
     for thread_key in relevant_threads:
         scopes = scopes_by_thread.get(thread_key, [])
         cpu_ops = cpu_ops_by_thread.get(thread_key, [])
@@ -979,7 +965,7 @@ def extract_cpu_launch_contexts(
             timeline.append((cpu_op.ts, 1, cpu_op_idx))
         timeline.sort(key=lambda item: (item[0], item[1]))
 
-        active_scopes: Dict[int, PythonScope] = {}
+        active_scopes: dict[int, PythonScope] = {}
         for _, kind, payload in timeline:
             if kind == 0:
                 active_scopes[payload] = scopes[payload]
@@ -1046,8 +1032,8 @@ class LaunchContext:
 
 def build_launch_contexts(
     raw_events: Sequence[dict],
-) -> Dict[int, List[LaunchContext]]:
-    output: Dict[int, List[LaunchContext]] = defaultdict(list)
+) -> dict[int, list[LaunchContext]]:
+    output: dict[int, list[LaunchContext]] = defaultdict(list)
     for event in raw_events:
         if not is_complete_duration_event(event):
             continue
@@ -1077,7 +1063,7 @@ def build_launch_contexts(
 
 def choose_launch_context(
     contexts: Sequence[LaunchContext], kernel_ts: float
-) -> Optional[LaunchContext]:
+) -> LaunchContext | None:
     if not contexts:
         return None
     return min(contexts, key=lambda context: (abs(context.ts - kernel_ts), context.dur))
@@ -1085,14 +1071,14 @@ def choose_launch_context(
 
 def choose_cpu_context(
     contexts: Sequence[CPUOpContext], kernel_ts: float
-) -> Optional[CPUOpContext]:
+) -> CPUOpContext | None:
     if not contexts:
         return None
     return min(contexts, key=lambda context: (abs(context.ts - kernel_ts), context.dur))
 
 
-def extract_meaningful_python_scopes(raw_events: Sequence[dict]) -> List[PythonScope]:
-    scopes: List[PythonScope] = []
+def extract_meaningful_python_scopes(raw_events: Sequence[dict]) -> list[PythonScope]:
+    scopes: list[PythonScope] = []
     for event in raw_events:
         if not is_complete_duration_event(event):
             continue
@@ -1119,7 +1105,7 @@ def extract_meaningful_python_scopes(raw_events: Sequence[dict]) -> List[PythonS
 
 def choose_temporal_scope_chain(
     scopes: Sequence[PythonScope], kernel_ts: float
-) -> Tuple[str, ...]:
+) -> tuple[str, ...]:
     matches = [scope for scope in scopes if scope.ts <= kernel_ts <= scope.end]
     if not matches:
         return ()
@@ -1136,12 +1122,12 @@ def choose_temporal_scope_chain(
 
 def build_temporal_scope_lookup(
     scopes: Sequence[PythonScope],
-    query_points: Sequence[Tuple[int, float]],
-) -> Dict[int, Tuple[str, ...]]:
+    query_points: Sequence[tuple[int, float]],
+) -> dict[int, tuple[str, ...]]:
     if not scopes or not query_points:
         return {}
 
-    timeline: List[Tuple[float, int, object]] = []
+    timeline: list[tuple[float, int, object]] = []
     for scope in scopes:
         timeline.append((scope.ts, 0, scope))
         timeline.append((scope.end, 2, scope))
@@ -1149,8 +1135,8 @@ def build_temporal_scope_lookup(
         timeline.append((probe_ts, 1, event_idx))
     timeline.sort(key=lambda item: (item[0], item[1]))
 
-    active_scopes: List[PythonScope] = []
-    resolved: Dict[int, Tuple[str, ...]] = {}
+    active_scopes: list[PythonScope] = []
+    resolved: dict[int, tuple[str, ...]] = {}
     for _, kind, payload in timeline:
         if kind == 0:
             active_scopes.append(payload)
@@ -1160,7 +1146,7 @@ def build_temporal_scope_lookup(
                 active_scopes.remove(payload)
             continue
 
-        chain: List[str] = []
+        chain: list[str] = []
         seen: set[str] = set()
         for scope in sorted(
             active_scopes,
@@ -1177,8 +1163,8 @@ def build_temporal_scope_lookup(
 
 def build_temporal_scope_lookup_from_raw_events(
     raw_events: Sequence[dict],
-    query_points: Sequence[Tuple[int, float]],
-) -> Dict[int, Tuple[str, ...]]:
+    query_points: Sequence[tuple[int, float]],
+) -> dict[int, tuple[str, ...]]:
     if not query_points:
         return {}
 
@@ -1191,7 +1177,7 @@ def build_temporal_scope_lookup_from_raw_events(
     first_query_ts = query_times[0]
     last_query_ts = query_times[-1]
 
-    matches_by_query: Dict[int, List[PythonScope]] = defaultdict(list)
+    matches_by_query: dict[int, list[PythonScope]] = defaultdict(list)
     for event in raw_events:
         if not is_complete_duration_event(event):
             continue
@@ -1226,9 +1212,9 @@ def build_temporal_scope_lookup_from_raw_events(
         for pos in range(left, right):
             matches_by_query[query_ids[pos]].append(scope)
 
-    resolved: Dict[int, Tuple[str, ...]] = {}
+    resolved: dict[int, tuple[str, ...]] = {}
     for query_id, scopes in matches_by_query.items():
-        chain: List[str] = []
+        chain: list[str] = []
         seen: set[str] = set()
         for scope in sorted(
             scopes,
@@ -1247,7 +1233,7 @@ def build_kernel_source_map(
     mapping_bundle: TraceBundle,
     kernel_map_entry_lookup=None,
     stage: str = "all",
-) -> Dict[str, KernelSourceStats]:
+) -> dict[str, KernelSourceStats]:
     sampled_events = sample_source_map_events(mapping_bundle.events)
     target_external_ids = {
         event.external_id for event in sampled_events if event.external_id is not None
@@ -1268,7 +1254,7 @@ def build_kernel_source_map(
         mapping_bundle.raw_events,
         fallback_queries,
     )
-    source_map: Dict[str, KernelSourceStats] = {}
+    source_map: dict[str, KernelSourceStats] = {}
     for event in sampled_events:
         stats = source_map.setdefault(
             event.canonical_name, KernelSourceStats(name=event.canonical_name)
@@ -1289,7 +1275,7 @@ def build_kernel_source_map(
             )
 
         launch_op = None
-        scope_chain: Tuple[str, ...] = ()
+        scope_chain: tuple[str, ...] = ()
         if cpu_context is not None:
             launch_op = canonicalize_cpu_op_name(cpu_context.cpu_op_name)
             scope_chain = cpu_context.scope_chain
@@ -1351,9 +1337,9 @@ def build_kernel_source_map(
 
 
 def merge_source_map_from_kernel_payload(
-    source_map: Dict[str, KernelSourceStats],
-    stage_payload: Optional[dict],
-) -> Dict[str, KernelSourceStats]:
+    source_map: dict[str, KernelSourceStats],
+    stage_payload: dict | None,
+) -> dict[str, KernelSourceStats]:
     if not stage_payload:
         return source_map
 
@@ -1391,15 +1377,15 @@ def merge_source_map_from_kernel_payload(
 def sample_source_map_events(
     events: Sequence[KernelEvent],
     per_name_limit: int = SOURCE_MAP_SAMPLE_LIMIT_PER_NAME,
-) -> List[KernelEvent]:
+) -> list[KernelEvent]:
     if per_name_limit <= 0:
         return list(events)
 
-    grouped: Dict[str, List[KernelEvent]] = defaultdict(list)
+    grouped: dict[str, list[KernelEvent]] = defaultdict(list)
     for event in events:
         grouped[event.canonical_name].append(event)
 
-    sampled: List[KernelEvent] = []
+    sampled: list[KernelEvent] = []
     for kernel_name in sorted(grouped):
         items = grouped[kernel_name]
         if len(items) <= per_name_limit:
@@ -1446,7 +1432,7 @@ def build_other_suggestion(stats: AggregateStats) -> str:
     return "Mixed exposure and overlap. Inspect it after the higher-share rows above."
 
 
-def parse_scope_signature(scope: str) -> Tuple[str, str]:
+def parse_scope_signature(scope: str) -> tuple[str, str]:
     if not scope or scope in {"unmapped", "n/a"}:
         return "", ""
     match = re.match(r"(.+?)\(\d+\):\s*(.+)$", scope)
@@ -1466,7 +1452,7 @@ def same_scope_family(left: str, right: str) -> bool:
 
 
 def is_neighbor_dependency_like(
-    current: KernelEvent, neighbor: Optional[KernelEvent]
+    current: KernelEvent, neighbor: KernelEvent | None
 ) -> bool:
     if neighbor is None:
         return False
@@ -1484,12 +1470,12 @@ def is_neighbor_dependency_like(
 
 def build_stream_neighbor_index(
     events: Sequence[KernelEvent],
-) -> Dict[int, Tuple[Optional[KernelEvent], Optional[KernelEvent]]]:
-    by_stream: Dict[str, List[KernelEvent]] = defaultdict(list)
+) -> dict[int, tuple[KernelEvent | None, KernelEvent | None]]:
+    by_stream: dict[str, list[KernelEvent]] = defaultdict(list)
     for event in events:
         by_stream[event.stream].append(event)
 
-    index: Dict[int, Tuple[Optional[KernelEvent], Optional[KernelEvent]]] = {}
+    index: dict[int, tuple[KernelEvent | None, KernelEvent | None]] = {}
     for stream_events in by_stream.values():
         stream_events.sort(key=lambda event: (event.ts, event.end, event.idx))
         for pos, event in enumerate(stream_events):
@@ -1502,9 +1488,9 @@ def build_stream_neighbor_index(
 
 
 def describe_neighbor(
-    neighbor: Optional[KernelEvent],
-    gap_us: Optional[float],
-    source_map: Dict[str, KernelSourceStats],
+    neighbor: KernelEvent | None,
+    gap_us: float | None,
+    source_map: dict[str, KernelSourceStats],
 ) -> str:
     if neighbor is None:
         return "none"
@@ -1524,11 +1510,11 @@ def describe_neighbor(
 
 def classify_dependency_signal(
     current: KernelEvent,
-    source: Optional[KernelSourceStats],
-    prev_event: Optional[KernelEvent],
-    next_event: Optional[KernelEvent],
-    source_map: Dict[str, KernelSourceStats],
-) -> Tuple[str, str, str]:
+    source: KernelSourceStats | None,
+    prev_event: KernelEvent | None,
+    next_event: KernelEvent | None,
+    source_map: dict[str, KernelSourceStats],
+) -> tuple[str, str, str]:
     current_scope = source.best_scope if source and source.best_scope else "unmapped"
     current_launch = (
         source.best_launch_op if source and source.best_launch_op else "n/a"
@@ -1627,7 +1613,7 @@ def build_priority_and_recommendation(
     dependency_signal: str,
     stats: AggregateStats,
     share_pct: float,
-) -> Tuple[str, str]:
+) -> tuple[str, str]:
     dep_label = dependency_risk_label(dependency_signal)
     if share_pct < 1.0:
         return "P5", "skip"
@@ -1657,9 +1643,9 @@ def make_action_row(
     stats: AggregateStats,
     verdict: str,
     suggestion: str,
-    source_map: Dict[str, KernelSourceStats],
+    source_map: dict[str, KernelSourceStats],
     formal_events: Sequence[KernelEvent],
-    neighbor_index: Dict[int, Tuple[Optional[KernelEvent], Optional[KernelEvent]]],
+    neighbor_index: dict[int, tuple[KernelEvent | None, KernelEvent | None]],
     total_busy_us: float,
 ) -> ActionRow:
     source = relaxed_source_stats_lookup(source_map, stats.name)
@@ -1715,13 +1701,13 @@ def make_action_row(
 
 
 def build_action_rows(
-    aggregates: Dict[Tuple[str, str], AggregateStats],
-    source_map: Dict[str, KernelSourceStats],
+    aggregates: dict[tuple[str, str], AggregateStats],
+    source_map: dict[str, KernelSourceStats],
     formal_events: Sequence[KernelEvent],
     total_busy_us: float,
     table_limit: int,
-) -> List[ActionRow]:
-    rows: List[ActionRow] = []
+) -> list[ActionRow]:
+    rows: list[ActionRow] = []
     seen: set[str] = set()
     neighbor_index = build_stream_neighbor_index(formal_events)
 

@@ -29,6 +29,7 @@ from forersi.workflow_runtimes.knowledge.shared_docs import SharedDocs
 from forersi.workflow_runtimes.workspaces.provisioning import (
     compute_workspace_fingerprint,
     provision_workspace_checkout,
+    run_git,
 )
 from forersi.workflow_runtimes.workspaces.reclamation import (
     reclaim_retired_workspaces,
@@ -146,7 +147,12 @@ def test_session_stores_and_git_lineage_lifecycle(
     provision_workspace_checkout(ws0, ws1)
     write_private_text(ws1 / "engine.py", "THROUGHPUT = 180\n")
     write_private_text(ws1 / "new_probe.py", "PROBE = True\n")
+    run_git(ws1, ["add", "new_probe.py"], check=True)
     fp_before = compute_workspace_fingerprint(ws1)
+    assert fp_before is not None and fp_before.startswith("git-tree:")
+    write_private_text(ws1 / "runtime_eval_output.log", "untracked eval output\n")
+    assert compute_workspace_fingerprint(ws1) == fp_before
+    (ws1 / "runtime_eval_output.log").unlink()
 
     id0 = pool.add(
         ExplorationItem(

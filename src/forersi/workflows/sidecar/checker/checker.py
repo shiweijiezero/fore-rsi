@@ -38,7 +38,10 @@ from forersi.workflow_runtimes.coordinator_agent import (
     TaskSubmissionInput,
     operator_intent_file_path,
 )
-from forersi.workflow_runtimes.evaluation.report import resolve_existing_private_eval_directory
+from forersi.workflow_runtimes.evaluation.report import (
+    read_private_eval_hidden_detail_paths,
+    resolve_existing_private_eval_directory,
+)
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
@@ -57,6 +60,7 @@ from forersi.workflow_runtimes.standards import resolve_principle_paths
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspaces.change_summary import (
+    has_non_ignored_untracked_files,
     is_git_workspace_zero_diff,
     resolve_clean_parent_git_commit,
     summarize_artifacts_inventory,
@@ -520,7 +524,7 @@ class CheckerAgent(BaseAgent):
 
         candidate_entries: list[dict[str, object]] = []
         for spec in specs:
-            item = pool.get(spec.exploration_id, viewer="checker")
+            item = pool.get(spec.exploration_id)
             item_dir = pool.item_directory(spec.exploration_id)
             checkout = (
                 spec.verification_workspace
@@ -551,23 +555,15 @@ class CheckerAgent(BaseAgent):
                 is_baseline=spec.is_baseline,
             )
             artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
-            experiment_result_paths: list[str] = []
-            for pattern in ("experiment_results.json", "experiment_results.attempt-*.json"):
-                for match_p in sorted(item_dir.glob(pattern)):
-                    if match_p.is_file():
-                        experiment_result_paths.append(f"`{match_p.resolve()}`")
-            hidden_detail_paths: list[str] = []
-            for rec in item.results_for_viewer("checker"):
-                for hp in rec.hidden_detail_paths:
-                    formatted_hp = f"`{hp}`"
-                    if formatted_hp not in hidden_detail_paths:
-                        hidden_detail_paths.append(formatted_hp)
-            if private_eval_dir is not None:
-                priv_results = private_eval_dir / "results.jsonl"
-                if priv_results.is_file():
-                    formatted_pr = f"`{priv_results.resolve()}`"
-                    if formatted_pr not in hidden_detail_paths:
-                        hidden_detail_paths.append(formatted_pr)
+            experiment_result_paths: list[str] = [
+                f"`{match_p.resolve()}`"
+                for match_p in sorted(item_dir.glob("experiment_results.attempt-*.json"))
+                if match_p.is_file()
+            ]
+            hidden_detail_paths = [
+                f"`{hp}`"
+                for hp in read_private_eval_hidden_detail_paths(target_dir, spec.exploration_id)
+            ]
 
             candidate_entries.append(
                 {
@@ -644,10 +640,14 @@ class CheckerAgent(BaseAgent):
         """Assemble clean firsthand paths + `text=`/`full=` transcript views for a 30m spot-check."""
         target_dir = self.workflow.resolve_target_session_dir()
         pool = self.workflow.effective_target_pool() or ExplorationPool(target_dir, read_only=True)
-        item = pool.get(exploration_id, viewer="checker")
+        item = pool.get(exploration_id)
         item_dir = pool.item_directory(exploration_id)
         artifacts_dir = item_dir / "artifacts"
         artifacts_inventory = summarize_artifacts_inventory(artifacts_dir)
+        hidden_detail_paths = [
+            f"`{hp}`"
+            for hp in read_private_eval_hidden_detail_paths(target_dir, exploration_id)
+        ]
         text_views_dir = session_transcript_text_views_directory(self.workflow.session_directory)
 
         transcript_views: list[dict[str, str]] = []
@@ -696,6 +696,7 @@ class CheckerAgent(BaseAgent):
                 "artifacts_inventory_text": (
                     ", ".join(artifacts_inventory) if artifacts_inventory else "empty"
                 ),
+                "hidden_detail_paths": hidden_detail_paths,
                 "exploration_map_path": (
                     target_dir / "explorations" / "exploration_map.md"
                 ).resolve(),
@@ -864,7 +865,7 @@ class CheckerAgent(BaseAgent):
             for spec in specs:
                 node_name = ""
                 with suppress(FileNotFoundError, OSError):
-                    node_name = pool_for_names.get(spec.exploration_id, viewer="checker").name
+                    node_name = pool_for_names.get(spec.exploration_id).name
                 inflight_entries.append(
                     (
                         spec.exploration_id,
@@ -1093,6 +1094,9 @@ def is_verified_zero_code_diff_candidate(
         skip_egg_info=True,
     ):
         return True
+
+    if has_non_ignored_untracked_files(ws_path) is True:
+        return False
 
     cand_fp = compute_workspace_fingerprint(ws_path)
     if not anchor_ids:
@@ -1452,7 +1456,7 @@ def _write_candidate_author_claim_file(
                 achieved_by_key[m.condition.strip().lower(), m.metric.strip().lower()] = float(
                     m.value
                 )
-        for rec in item.results_for_viewer("checker"):
+        for rec in item.experiment_results:
             lbl_low = rec.label.strip().lower()
             for k, v in rec.metrics.items():
                 achieved_by_key[lbl_low, k.strip().lower()] = float(v)

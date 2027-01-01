@@ -15,8 +15,7 @@ Usage:
     uv run --no-sync python scripts/verify_local.py --skip-wheel-e2e     # pre-commit only (fast check)
     uv run --no-sync python scripts/verify_local.py --hygiene-only       # pre-commit repo hygiene hook
     uv run --no-sync python scripts/verify_local.py --knowledge-probes-only  # run all pure-CPU knowledge/**/verify_probe.py probes
-    uv run --no-sync python scripts/verify_local.py --pulse              # <2s host watermark, live register, base->current footprint & standards
-    uv run --no-sync python scripts/verify_local.py --pulse --export-handoff tmp/handoff.md
+    uv run --no-sync python scripts/verify_local.py --pulse              # <2s base->current diff stat, touched line counts, and working register
 """
 
 from __future__ import annotations
@@ -186,7 +185,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--pulse",
         action="store_true",
-        help="Run a <2s zero-token pulse dump: host context watermark, live working register, base->current file line counts, orphan new files, and matched topic standard paths.",
+        help="Run a <2s zero-token pulse dump: base->current git diff stat, touched file line counts, and active working register.",
     )
     parser.add_argument(
         "--register-file",
@@ -194,16 +193,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Explicit working register Markdown path for --pulse (defaults to <git-dir>/forersi_register.md or runtime/working_register.md).",
     )
-    parser.add_argument(
-        "--export-handoff",
-        type=Path,
-        default=None,
-        help="Export a deterministic zero-LLM Turn-1 slice handoff Markdown bundle to this path.",
-    )
     parsed = parser.parse_args(raw_arguments)
     resolved_root = parsed.root.expanduser().resolve()
 
-    if parsed.pulse or parsed.export_handoff is not None:
+    if parsed.pulse:
         bootstrap_code = ensure_worktree_dependencies_installed(
             resolved_root,
             raw_arguments=raw_arguments,
@@ -213,8 +206,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_fast_pulse_check(
             resolved_root,
             register_file=parsed.register_file,
-            export_handoff_path=parsed.export_handoff,
-            emit_pulse_stdout=parsed.pulse or parsed.export_handoff is None,
         )
 
     if parsed.hygiene_only:
@@ -404,8 +395,6 @@ def run_fast_pulse_check(
     resolved_root: Path,
     *,
     register_file: Path | None = None,
-    export_handoff_path: Path | None = None,
-    emit_pulse_stdout: bool = True,
 ) -> int:
     """Print `<2s` zero-token host context watermark, register, `base -> current` footprint, and standards."""
     _ensure_forersi_importable(resolved_root)
@@ -458,14 +447,21 @@ def run_fast_pulse_check(
         lines.append(diff_stat)
     for rel, base_n, cur_n, tag in deltas[:24]:
         lines.append(f"  {rel}: {base_n} -> {cur_n} ({cur_n - base_n:+d}, {tag})")
-    if register_file is not None and register_file.is_file():
-        lines.extend(["", register_file.read_text(encoding="utf-8", errors="replace").strip()])
+    active_register = (
+        register_file.expanduser().resolve()
+        if register_file is not None
+        else _discover_default_register_file(resolved_root)
+    )
+    if active_register is not None and active_register.is_file():
+        lines.extend(
+            [
+                "",
+                f"Register: {active_register}",
+                active_register.read_text(encoding="utf-8", errors="replace").strip(),
+            ]
+        )
     summary_text = "\n".join(lines).rstrip() + "\n"
-    if export_handoff_path is not None:
-        export_handoff_path.parent.mkdir(parents=True, exist_ok=True)
-        export_handoff_path.write_text(summary_text, encoding="utf-8")
-    if emit_pulse_stdout:
-        print(summary_text, end="")
+    print(summary_text, end="")
     return 0
 
 
@@ -482,6 +478,7 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
         for rel in (
             "src/forersi",
             "scripts",
+            "skills",
             "tests",
             "knowledge",
             "setup.py",
@@ -607,6 +604,7 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
     scan_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("src/forersi", (".py",)),
         ("scripts", (".py",)),
+        ("skills", (".py",)),
         ("tests", (".py",)),
         ("docs", (".md",)),
         ("knowledge", (".md", ".py")),
