@@ -48,7 +48,6 @@ pub(crate) const APP_EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const APP_EVENT_DRAIN_LIMIT: usize = 64;
 #[cfg(test)]
 const GIT_REMOTE_STATUS_REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
-const AUTO_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const PENDING_AGENT_RESUME_THEME_WAIT: Duration = Duration::from_millis(750);
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_secs(5);
 
@@ -120,8 +119,6 @@ pub struct App {
     #[cfg(test)]
     pub(crate) git_status_cache: HashMap<std::path::PathBuf, crate::workspace::GitStatusCacheEntry>,
     pub(crate) pending_expected_runtime_exits: HashMap<crate::layout::PaneId, usize>,
-    pub(crate) next_agent_manifest_update_check: Option<Instant>,
-    pub(crate) update_manifest_check_enabled: bool,
     pub(crate) loaded_host_cursor: crate::config::HostCursorModeConfig,
     pub(crate) agent_metadata_deadline: Option<Instant>,
     pub(crate) pending_agent_resume_deadline: Option<Instant>,
@@ -315,14 +312,7 @@ impl App {
             theme_runtime,
             host_terminal_appearance: None,
             host_terminal_appearance_explicit: false,
-            integration_recommendations: if crate::build_info::FORERSI_VERSION.is_some() {
-                Vec::new()
-            } else {
-                crate::integration::integration_recommendations()
-            },
             agent_manifest_summaries,
-            #[cfg(test)]
-            agent_manifest_update_status: crate::detect::manifest_update::load_status(),
             popup_pane: None,
             host_terminal_theme: crate::host_term::theme::TerminalTheme::default(),
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),
@@ -331,19 +321,6 @@ impl App {
         };
 
         state.terminals = restored_terminals;
-
-        let manifest_check_enabled = background_update_check_enabled(
-            policy.background_updates,
-            config.update.manifest_check,
-        );
-        if manifest_check_enabled {
-            let manifest_update_tx = event_tx.clone();
-            if let Err(err) = crate::thread_spawn::spawn_named("herdr-manifest-check", move || {
-                crate::detect::manifest_update::auto_update(manifest_update_tx)
-            }) {
-                tracing::warn!(err = %err, "failed to spawn agent manifest check thread");
-            }
-        }
 
         let last_focus = state.active.and_then(|idx| {
             state
@@ -379,9 +356,6 @@ impl App {
             #[cfg(test)]
             git_status_cache: HashMap::new(),
             pending_expected_runtime_exits: HashMap::new(),
-            next_agent_manifest_update_check: manifest_check_enabled
-                .then_some(Instant::now() + AUTO_UPDATE_CHECK_INTERVAL),
-            update_manifest_check_enabled: config.update.manifest_check,
             loaded_host_cursor: config.ui.host_cursor,
             agent_metadata_deadline: None,
             pending_agent_resume_deadline: None,
@@ -451,15 +425,4 @@ impl App {
             }
         }
     }
-}
-
-fn auto_updates_enabled(background_updates: bool) -> bool {
-    background_updates && !cfg!(debug_assertions) && crate::build_info::FORERSI_VERSION.is_none()
-}
-
-pub(super) fn background_update_check_enabled(
-    background_updates: bool,
-    check_enabled: bool,
-) -> bool {
-    auto_updates_enabled(background_updates) && check_enabled
 }

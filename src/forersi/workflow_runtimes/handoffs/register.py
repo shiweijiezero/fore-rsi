@@ -387,7 +387,7 @@ def archive_and_clear_seat_scratchpad(
     *,
     reason: str = "",
 ) -> Path | None:
-    """Archive non-empty seat scratchpad notes on `kick_and_respawn` and reset the scratchpad block."""
+    """Archive non-empty seat scratchpad notes on causal reset and reset the scratchpad block."""
     reg_file = working_register_path(session_directory, active_member)
     if not reg_file.is_file():
         return None
@@ -593,12 +593,7 @@ def append_working_register_reminder(
         existing_tail = prompt[heading_pos:]
         if not needs_full or _FULL_WORKING_REGISTER_SECTION_MARKER in existing_tail:
             return prompt
-        from forersi.agent_runtimes.usage.transcript_heritage import FORERSI_INJECTED_START
-
-        prefix = prompt[:heading_pos].rstrip()
-        if prefix.endswith(FORERSI_INJECTED_START):
-            prefix = prefix[: -len(FORERSI_INJECTED_START)].rstrip()
-        base_prompt = prefix
+        base_prompt = prompt[:heading_pos].rstrip()
         if not effective_dynamic:
             effective_dynamic = _extract_persisted_dynamic_sections(reg_file)
 
@@ -695,7 +690,7 @@ def append_working_register_reminder(
     )
     if not reminder:
         return base_prompt
-    from forersi.agent_runtimes.usage.transcript_heritage import wrap_injected_prompt_block
-
-    wrapped = wrap_injected_prompt_block(reminder)
-    return f"{base_prompt.rstrip()}\n\n{wrapped}" if base_prompt.strip() else wrapped
+    cleaned_reminder = reminder.strip()
+    return (
+        f"{base_prompt.rstrip()}\n\n{cleaned_reminder}" if base_prompt.strip() else cleaned_reminder
+    )

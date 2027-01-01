@@ -43,7 +43,6 @@ from .state_machine import (
     ExplorerSlot,
     ExplorerStep,
     PendingCheckSubmission,
-    choose_exploration_lens,
     collect_peer_slot_activities,
     compute_desired_active_explorers,
     summarize_lineage_concentration,
@@ -410,12 +409,6 @@ class ExplorerPoolDriver:
                 await self.handle_explorer_quota_failover(slot, agent, post_err)
             elif nxt != ExplorerStep.BLIND_CHECK:
                 await self._rotate_slot_agent_if_needed(slot, agent)
-        except _te.AgentKickedTurnError as kick:
-            fault_guard.reset()
-            self.apply_kick_transition(
-                slot, preserve=slot.kick_preserve_node, reason=kick.directive.reason
-            )
-            wf.save_checkpoint()
         except _te.AgentTransientTurnError as err:
             if fault_guard.should_backoff_transient(max_attempts=wf.config.max_attempts):
                 await asyncio.sleep(1.0)
@@ -488,13 +481,7 @@ class ExplorerPoolDriver:
                     )
                 slot.active_item_id = None
                 slot.pending_check = None
-                slot.clear_active_node_tracking()
-                origins = EXPLORER_STATE_GRAPH.reset_origins
-                nxt = (
-                    slot.kick_reset_target
-                    if slot.kick_reset_target in origins
-                    else ExplorerStep.SELECT_DIRECTION
-                )
+                nxt = ExplorerStep.SELECT_DIRECTION
             else:
                 assert item is not None
                 returned_reason = wf.experiments.pop_returned_reason(wid)
@@ -515,12 +502,7 @@ class ExplorerPoolDriver:
                 else:
                     nxt = ExplorerStep.WORK
             slot.experiment_return_step = None
-            slot.kick_preserve_node, slot.kick_reset_target = False, None
-            EXPLORER_STATE_GRAPH.validate_transition(
-                slot.state,
-                nxt,
-                is_kick_reset=(settled_externally and nxt in EXPLORER_STATE_GRAPH.reset_origins),
-            )
+            EXPLORER_STATE_GRAPH.validate_transition(slot.state, nxt)
             slot.state = nxt
             wf.save_checkpoint()
             if settled_externally:
@@ -572,7 +554,6 @@ class ExplorerPoolDriver:
                 slot.active_item_id = None
                 slot.pending_check = None
                 slot.experiment_return_step = None
-                slot.clear_active_node_tracking()
                 slot.feedback = f"Node #{eid} became `{live_status}` during blind check."
                 EXPLORER_STATE_GRAPH.validate_transition(
                     ExplorerStep.BLIND_CHECK, ExplorerStep.SELECT_DIRECTION
@@ -728,7 +709,6 @@ class ExplorerPoolDriver:
                     )
             wf.notify_knowledge_curation_progress()
             slot.active_item_id, slot.pending_check, slot.experiment_return_step = None, None, None
-            slot.clear_active_node_tracking()
             slot.feedback = (
                 f"Node #{eid} ({raw_out}) Checker feedback: {feedback}" if feedback else None
             )
@@ -1035,7 +1015,6 @@ class ExplorerPoolDriver:
         return compute_desired_active_explorers(
             authorized_max_slots=max_s,
             baseline_ready=bool(cp.baseline_settled),
-            suggested_orthogonal_tracks=cp.suggested_orthogonal_tracks,
             requested_directions_count=self._pending_directions_count(),
             in_flight_bound_slots=sum(1 for s in self.slots if s.active_item_id is not None),
             greenfield_baseline_pending=(wf.is_greenfield_task() and not cp.baseline_settled),
@@ -1151,18 +1130,6 @@ class ExplorerPoolDriver:
             if (active is not None and slot.active_item_id)
             else None
         )
-        lens_label: str | None = None
-        lens_guidance: str | None = None
-        if (
-            slot.state in (ExplorerStep.STUDY, ExplorerStep.SELECT_DIRECTION)
-            and not is_opening_baseline
-            and not slot.suggested_direction
-            and (active is None or not active.direction_committed)
-        ):
-            _, lens_label, lens_guidance = choose_exploration_lens(
-                active_slot=slot,
-                item_id=slot.active_item_id,
-            )
         if slot.state == ExplorerStep.STUDY:
             ctx.update(
                 study_rounds=wf.checkpoint.study_rounds,
@@ -1170,8 +1137,6 @@ class ExplorerPoolDriver:
                 active_workspace_path=str(ws) if ws else None,
                 artifacts_directory=(active_item_dir / "artifacts") if active_item_dir else None,
                 experiment_results=active.results_for_viewer("explorer") if active else [],
-                exploration_lens_label=lens_label,
-                exploration_lens_guidance=lens_guidance,
             )
         elif slot.state == ExplorerStep.REFLECT:
             ctx.update(
@@ -1186,8 +1151,6 @@ class ExplorerPoolDriver:
                 active_workspace_path=str(ws) if ws else None,
                 artifacts_directory=(active_item_dir / "artifacts") if active_item_dir else None,
                 experiment_results=active.results_for_viewer("explorer") if active else [],
-                exploration_lens_label=lens_label,
-                exploration_lens_guidance=lens_guidance,
             )
         elif slot.state == ExplorerStep.WORK and active and slot.active_item_id:
             assert active_item_dir is not None
@@ -1221,63 +1184,11 @@ class ExplorerPoolDriver:
             items=tuple(items),
         )
 
-    # Kick resets, seat lifecycle, compaction rotation, and quota failover
+    # Seat lifecycle, compaction rotation, and quota failover
 
     def default_reset_origin(self) -> ExplorerStep:
         ready = self.workflow.checkpoint.baseline_settled or self.workflow.has_baseline_item()
         return ExplorerStep.SELECT_DIRECTION if ready else ExplorerStep.STUDY
-
-    def apply_kick_transition(self, slot: ExplorerSlot, *, preserve: bool, reason: str) -> None:
-        """Apply in-flight or resting Watchdog kick reset cleanly onto the 6-step graph."""
-        wf, pool = self.workflow, self.workflow.exploration_pool
-        prior, eid, in_place = slot.state, slot.active_item_id, False
-        if (preserve or eid == BASELINE_ID) and eid:
-            committed = True
-            with suppress(FileNotFoundError):
-                cur_item = pool.get(eid)
-                committed = bool(cur_item.direction_committed)
-                if cur_item.status == "pending_confirmation":
-                    pool.update(eid, status="exploring" if committed else "selecting")
-            if prior == ExplorerStep.STUDY:
-                target = ExplorerStep.STUDY
-            elif not committed:
-                target = ExplorerStep.SELECT_DIRECTION
-            else:
-                target = ExplorerStep.WORK
-            in_place = target == prior
-        else:
-            if eid and eid != BASELINE_ID:
-                with suppress(FileNotFoundError):
-                    if pool.get(eid).status in ACTIVE_EXPLORATION_STATUSES:
-                        pool.update(
-                            eid,
-                            status="retired",
-                            branch_stop_reason=f"Watchdog circuit-breaker respawn: {reason}",
-                        )
-                        wf.notify_knowledge_curation_progress()
-            slot.active_item_id = slot.pending_check = slot.feedback = None
-            slot.experiment_return_step = None
-            slot.clear_active_node_tracking()
-            if self._return_direction(slot):
-                self.wake_all()
-            origins = EXPLORER_STATE_GRAPH.reset_origins
-            target = (
-                slot.kick_reset_target
-                if slot.kick_reset_target in origins
-                else self.default_reset_origin()
-            )
-        slot.kick_reset_target = None
-        slot.kick_preserve_node = False
-        use_kick = target in EXPLORER_STATE_GRAPH.reset_origins or in_place
-        if use_kick or target != prior:
-            EXPLORER_STATE_GRAPH.validate_transition(
-                prior,
-                target,
-                trigger="kick_and_respawn",
-                is_kick_reset=use_kick,
-                preserve_in_place=in_place,
-            )
-        slot.state = target
 
     async def ensure_slot_agent(
         self, slot: ExplorerSlot, workspace_id: str, *, park_idle: bool = False

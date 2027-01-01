@@ -530,7 +530,7 @@ def _handle_control_command(
                     [
                         py,
                         "-m",
-                        "forersi.workflow_runtimes.handoffs.quota_recovery",
+                        "forersi.sessions.controls",
                         "--finalize-paused-stop",
                         str(target_dir),
                     ],
@@ -634,7 +634,7 @@ def _handle_control_command(
             with suppress(OSError):
                 stop_file.unlink(missing_ok=True)
     elif kind == "update_workflow_preferences" and rec_file.is_file():
-        _apply_workflow_preferences(target_name, target_dir, rec_file, msg)
+        _apply_workflow_preferences(target_dir, rec_file, msg)
     elif kind == "set_operator_pause":
         op_path = _operator_pause_state_path(target_dir)
         raw_b64 = msg.get("content_b64")
@@ -683,9 +683,8 @@ def _handle_control_command(
 
 
 def _apply_workflow_preferences(
-    session_name: str, session_dir: Path, rec_file: Path, msg: Mapping[str, object]
+    session_dir: Path, rec_file: Path, msg: Mapping[str, object]
 ) -> None:
-    auto_res = msg.get("auto_resume_on_quota_reset")
     raw_harness, has_model, raw_model = (
         msg.get("harness"),
         "entry_model" in msg,
@@ -696,15 +695,8 @@ def _apply_workflow_preferences(
         prior_stat = rec_file.stat()
     parsed = _read_json(rec_file)
     _, eff_state, _ = _reconcile_record(parsed, session_directory=session_dir)
-    auto_changed = changed = False
+    changed = False
     if parsed:
-        if isinstance(auto_res, bool) and (
-            parsed.get("auto_resume_on_quota_reset") != auto_res
-            or not parsed.get("auto_resume_configured")
-        ):
-            parsed["auto_resume_on_quota_reset"] = auto_res
-            parsed["auto_resume_configured"] = True
-            auto_changed = changed = True
         if isinstance(raw_harness, str) and raw_harness and parsed.get("harness") != raw_harness:
             parsed["harness"] = raw_harness
             changed = True
@@ -722,48 +714,6 @@ def _apply_workflow_preferences(
             if prior_stat is not None and eff_state != "running":
                 with suppress(OSError):
                     os.utime(rec_file, ns=(prior_stat.st_atime_ns, prior_stat.st_mtime_ns))
-
-    if (
-        isinstance(auto_res, bool)
-        and session_dir.parent.name != "subworkflows"
-        and (
-            auto_changed
-            or (auto_res and eff_state != "running")
-            or (
-                not auto_res
-                and any(
-                    (session_dir / "runtime" / f).is_file()
-                    for f in (".host-guardian.json", ".quota-auto-resume.json")
-                )
-            )
-        )
-    ):
-        py = resolve_workflow_record_python(parsed, session_directory=session_dir)
-        res = subprocess.run(
-            [
-                py,
-                "-m",
-                "forersi.workflow_runtimes.handoffs.quota_recovery",
-                "--set-auto-resume",
-                session_name,
-                str(session_dir),
-                "1" if auto_res else "0",
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15.0,
-            check=False,
-            creationflags=_SUBPROCESS_FLAGS,
-        )
-        if res.returncode != 0:
-            detail = (res.stderr or res.stdout or "").strip()
-            raise RuntimeError(
-                detail
-                or f"Remote update_workflow_preferences failed (exit status {res.returncode})."
-            )
 
 
 # ------------------------------------------------------------------

@@ -2156,36 +2156,6 @@ fn active_tab_suppression_preserves_unknown_focus_behavior() {
 }
 
 #[test]
-fn agent_detection_manifest_update_event_updates_status_and_toast() {
-    let mut state = AppState::test_new();
-    state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
-    let status = crate::detect::manifest_update::ManifestUpdateStatus {
-        last_result: Some("checked".to_string()),
-        ..Default::default()
-    };
-
-    let updates = state.handle_app_event(AppEvent::AgentDetectionManifestsUpdated {
-        updated: vec![crate::detect::manifest_update::ManifestUpdateCommit {
-            agent: Agent::Codex,
-            version: crate::detect::manifest_update::ManifestVersion::parse("2026.06.10.1")
-                .unwrap(),
-        }],
-        activated: Vec::new(),
-        status,
-    });
-
-    assert!(updates.is_empty());
-    assert_eq!(
-        state.agent_manifest_update_status.last_result.as_deref(),
-        Some("checked")
-    );
-    let toast = state.toast.as_ref().expect("manifest update toast");
-    assert_eq!(toast.kind, ToastKind::Info);
-    assert_eq!(toast.title, "Agent detection rules updated");
-    assert_eq!(toast.context, "codex 2026.06.10.1");
-}
-
-#[test]
 fn toggle_zoom_works() {
     let mut state = app_with_workspaces(&["test"]);
     state.workspaces[0].test_split(Direction::Horizontal);

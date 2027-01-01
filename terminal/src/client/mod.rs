@@ -203,7 +203,6 @@ fn run_client_with_mode(
     let shell_config = client_rendered_shell.then(|| {
         let mut config = shell::ClientShellConfig::from_config(&loaded_config.config)
             .with_startup_config_diagnostic(startup_config_diagnostic)
-            .with_startup_onboarding(loaded_config.config.should_show_onboarding())
             .with_keybinding_source(keybinding_source)
             .with_process_endpoint_preferences(&socket_path);
         config.fore_rsi = fore_rsi_mode.is_some();

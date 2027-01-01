@@ -80,12 +80,15 @@ from forersi.utils.terminal import (
     run_terminal,
 )
 from forersi.workflow_runtimes.exploration_pool.task import TaskRevision
-from forersi.workflow_runtimes.exploration_pool.task_state import normalize_budget_harness_key
-from forersi.workflow_runtimes.handoffs.quota_recovery import (
-    infer_paused_session_harnesses,
-    inspect_paused_session_quota_state,
+from forersi.workflow_runtimes.exploration_pool.task_state import (
+    normalize_budget_harness_key,
+    read_latest_task_revision,
 )
-from forersi.workflow_runtimes.monitoring.budget_pacing import read_parent_outer_session_dir
+from forersi.workflow_runtimes.monitoring.budget_pacing import (
+    parse_quota_stop_actor_and_model,
+    read_parent_outer_session_dir,
+    read_saved_paused_at_epoch,
+)
 from forersi.workflow_runtimes.subworkflows import resolve_root_owning_session_dir
 
 __all__ = [
@@ -109,6 +112,8 @@ __all__ = [
     "execute_saved_profile_switch",
     "execute_seat_account_assignment",
     "format_session_api_keys_placeholder",
+    "infer_paused_session_harnesses",
+    "inspect_paused_session_quota_state",
     "logout_action_label",
     "oauth_mode_action_label",
     "open_harness_login_pane",
@@ -1579,6 +1584,357 @@ async def _pane_action(term_session: str, action: Literal["focus", "close"], pan
     with suppress(OSError, subprocess.CalledProcessError):
         if await call_terminal_rpc(term_session, f"pane.{action}", {"pane_id": pane_id}) is None:
             await run_terminal(["pane", action, pane_id], term_session, capture_output=True)
+
+
+def infer_paused_session_harnesses(
+    session_directory: Path | None = None,
+    *,
+    stop_reason: str = "",
+    model_hint: str | None = None,
+    default_harness: str | None = None,
+    revision_payload: Mapping[str, object] | None = None,
+    skip_if_zeroed: bool = False,
+) -> tuple[str, ...]:
+    """Resolve normalized backend harnesses implicated by a quota-paused session."""
+    from forersi.agent_runtimes.account_profiles import (
+        infer_harnesses_from_quota_text,
+        models_match_quota_key,
+    )
+    from forersi.config import AgentConfig
+    from forersi.sessions.location import read_session_workflow_record
+
+    raw_record = (
+        (read_session_workflow_record(session_directory) or {})
+        if (session_directory is not None and default_harness is None)
+        else {}
+    )
+    raw_entry = str(default_harness or raw_record.get("harness") or AgentConfig.harness).strip()
+    fallback_harness = normalize_budget_harness_key(raw_entry)
+    parsed_member, parsed_model = parse_quota_stop_actor_and_model(stop_reason)
+    effective_model = (model_hint if model_hint is not None else parsed_model).strip()
+    revision = (
+        revision_payload
+        if revision_payload is not None
+        else (
+            read_latest_task_revision(session_directory) if session_directory is not None else None
+        )
+    )
+
+    allocation_matches: list[str] = []
+    unhinted_active: list[str] = []
+    saw_zeroed = False
+    if isinstance(revision, Mapping):
+        submission = revision.get("task_submission", revision)
+        roles = (
+            submission.get("agent_team", {}).get("roles", {})
+            if isinstance(submission, Mapping) and isinstance(submission.get("agent_team"), Mapping)
+            else {}
+        )
+        if isinstance(roles, Mapping):
+            target_role = next(
+                (
+                    str(role_name)
+                    for role_name in roles
+                    if parsed_member and str(role_name).lower() == parsed_member.lower()
+                ),
+                None,
+            )
+            scoped_roles = (
+                {target_role: roles[target_role]}
+                if target_role is not None and not effective_model
+                else roles
+            )
+            for raw_allocations in scoped_roles.values():
+                for allocation in raw_allocations if isinstance(raw_allocations, list) else ():
+                    if not isinstance(allocation, Mapping):
+                        continue
+                    normalized_harness = normalize_budget_harness_key(
+                        str(allocation.get("harness") or fallback_harness)
+                    )
+                    allocation_model = str(allocation.get("model") or "").strip()
+                    zeroed = allocation.get("quota") in (0, False)
+                    if (
+                        effective_model
+                        and allocation_model
+                        and models_match_quota_key(allocation_model, effective_model)
+                    ):
+                        if zeroed:
+                            saw_zeroed = True
+                        elif normalized_harness not in allocation_matches:
+                            allocation_matches.append(normalized_harness)
+                    elif (
+                        not effective_model
+                        and not zeroed
+                        and normalized_harness not in unhinted_active
+                    ):
+                        unhinted_active.append(normalized_harness)
+    if skip_if_zeroed and saw_zeroed and not allocation_matches:
+        return ()
+    return infer_harnesses_from_quota_text(
+        f"{stop_reason} {effective_model}",
+        fallback_harness=fallback_harness,
+        matched_harnesses=allocation_matches,
+        unhinted_active_harnesses=unhinted_active,
+    )
+
+
+def _infer_paused_session_candidate_models(
+    session_directory: Path | None = None,
+    harness: str = "",
+    *,
+    stop_reason: str = "",
+    default_harness: str | None = None,
+    revision_payload: Mapping[str, object] | None = None,
+) -> tuple[str | None, ...]:
+    """Return active candidate models configured on `harness` for the quota-paused role."""
+    from forersi.agent_runtimes.account_profiles import harness_model_matches_quota_key
+    from forersi.agent_runtimes.usage.store import infer_role_name
+    from forersi.config import AgentConfig
+    from forersi.sessions.location import read_session_workflow_record
+
+    member, raw_model = parse_quota_stop_actor_and_model(stop_reason)
+    model_hint: str | None = raw_model or None
+    if session_directory is None and revision_payload is None:
+        return (model_hint,)
+    raw_record = (
+        (read_session_workflow_record(session_directory) or {})
+        if (session_directory is not None and default_harness is None)
+        else {}
+    )
+    fallback_harness = normalize_budget_harness_key(
+        str(default_harness or raw_record.get("harness") or AgentConfig.harness).strip()
+    )
+    target_harness = normalize_budget_harness_key(harness or fallback_harness)
+    revision = (
+        revision_payload
+        if revision_payload is not None
+        else (
+            read_latest_task_revision(session_directory) if session_directory is not None else None
+        )
+    )
+    candidates: list[str | None] = []
+    matched_roles: list[str] = []
+    if isinstance(revision, Mapping):
+        submission = revision.get("task_submission", revision)
+        roles = (
+            submission.get("agent_team", {}).get("roles", {})
+            if isinstance(submission, Mapping) and isinstance(submission.get("agent_team"), Mapping)
+            else {}
+        )
+        if isinstance(roles, Mapping) and roles:
+            role_lookup = {str(role_name).lower(): str(role_name) for role_name in roles}
+            if member:
+                agent_part = member.rsplit("/", 1)[-1].strip()
+                inferred = infer_role_name(agent_part, role_lookup) if agent_part else ""
+                for candidate_role in (inferred.lower(), member.lower()):
+                    if (
+                        resolved := role_lookup.get(candidate_role)
+                    ) and resolved not in matched_roles:
+                        matched_roles.append(resolved)
+            if not matched_roles and model_hint is not None:
+                for role_name, raw_allocations in roles.items():
+                    for allocation in raw_allocations if isinstance(raw_allocations, list) else ():
+                        if not isinstance(allocation, Mapping) or allocation.get("quota") in (
+                            0,
+                            False,
+                        ):
+                            continue
+                        allocation_harness = normalize_budget_harness_key(
+                            str(allocation.get("harness") or fallback_harness)
+                        )
+                        allocation_model = str(allocation.get("model") or "").strip() or None
+                        if allocation_harness == target_harness and harness_model_matches_quota_key(
+                            target_harness,
+                            allocation_model,
+                            model_hint,
+                        ):
+                            matched_roles.append(str(role_name))
+                            break
+            for role_name in matched_roles:
+                raw_allocations = roles.get(role_name)
+                for allocation in raw_allocations if isinstance(raw_allocations, list) else ():
+                    if not isinstance(allocation, Mapping) or allocation.get("quota") in (0, False):
+                        continue
+                    allocation_harness = normalize_budget_harness_key(
+                        str(allocation.get("harness") or fallback_harness)
+                    )
+                    if allocation_harness == target_harness:
+                        allocation_model = str(allocation.get("model") or "").strip() or None
+                        if allocation_model not in candidates:
+                            candidates.append(allocation_model)
+    if matched_roles and not candidates:
+        return ()
+    if candidates:
+        if model_hint is not None and not any(
+            harness_model_matches_quota_key(target_harness, candidate, model_hint)
+            for candidate in candidates
+        ):
+            candidates.append(model_hint)
+        return tuple(candidates)
+    return (model_hint,)
+
+
+def _is_active_profile_healthy_after_pause(
+    harness: str,
+    candidate_models: Sequence[str | None],
+    *,
+    session_directory: Path | None = None,
+    paused_at: float | None = None,
+    now: float | None = None,
+) -> bool:
+    """Return whether `harness` gained or switched onto a healthy enabled profile after `paused_at`."""
+    from forersi.agent_runtimes.account_profiles import (
+        ISOLATED_PROFILE_HARNESSES,
+        SIGNED_OUT_PROFILE_ID,
+        active_account_profile_stamp,
+        describe_session_oauth_pool,
+        harness_model_matches_quota_key,
+        inspect_local_harness_account,
+        profile_exhausted_models,
+    )
+    from forersi.agent_runtimes.quota_monitor import is_profile_quota_healthy
+
+    if not candidate_models or paused_at is None or paused_at <= 0.0:
+        return False
+    if harness not in ISOLATED_PROFILE_HARNESSES:
+        _, _, stamp_nanoseconds = active_account_profile_stamp(harness)
+        if (stamp_nanoseconds / 1_000_000_000.0) <= paused_at:
+            return False
+        if not inspect_local_harness_account(harness).signed_in:
+            return False
+        exhausted = profile_exhausted_models(harness, "default", now=now)
+        return any(
+            not any(harness_model_matches_quota_key(harness, target, key) for key, _ in exhausted)
+            for target in candidate_models
+        )
+
+    pool = describe_session_oauth_pool(harness, session_directory, now=now)
+    if not pool.enabled_profiles:
+        return False
+    active_id, _, stamp_nanoseconds = active_account_profile_stamp(harness)
+    active_switched = (
+        active_id != SIGNED_OUT_PROFILE_ID and (stamp_nanoseconds / 1_000_000_000.0) > paused_at
+    )
+    pool_updated = pool.pool_configured_at > paused_at
+    for profile in pool.enabled_profiles:
+        profile_added_after_pause = profile.saved_at > paused_at
+        if not (
+            profile_added_after_pause
+            or pool_updated
+            or (active_switched and profile.profile_id == active_id)
+        ):
+            continue
+        if any(
+            is_profile_quota_healthy(harness, profile, model=target, now=now)
+            for target in candidate_models
+        ):
+            return True
+    return False
+
+
+def inspect_paused_session_quota_state(
+    session_directory: Path | None = None,
+    *,
+    stop_reason: str = "",
+    paused_at: float | None = None,
+    now_epoch: float | None = None,
+    default_harness: str | None = None,
+    revision_payload: Mapping[str, object] | None = None,
+    skip_if_zeroed: bool = False,
+) -> tuple[tuple[str, ...], float | None, bool]:
+    """Return `(still_blocked_harnesses, earliest_reset_epoch, account_switched_ready)`."""
+    import time
+
+    from forersi.agent_runtimes.account_profiles import (
+        ISOLATED_PROFILE_HARNESSES,
+        SIGNED_OUT_PROFILE_ID,
+        active_account_profile_id,
+        earliest_profile_quota_reset,
+        extract_quota_reset_timestamp,
+        list_session_enabled_profiles,
+    )
+    from forersi.sessions.location import is_remote_ssh_mirror_directory
+
+    now = time.time() if now_epoch is None else now_epoch
+    remote_mirror = session_directory is not None and is_remote_ssh_mirror_directory(
+        session_directory
+    )
+    effective_paused_at = (
+        paused_at
+        if paused_at is not None
+        else (
+            read_saved_paused_at_epoch(session_directory) if session_directory is not None else None
+        )
+    )
+    implicated = infer_paused_session_harnesses(
+        session_directory,
+        stop_reason=stop_reason,
+        default_harness=default_harness,
+        revision_payload=revision_payload,
+        skip_if_zeroed=skip_if_zeroed,
+    )
+    blocked: list[str] = []
+    earliest_reset: float | None = None
+    saw_healthy_switch = False
+    saw_signed_out = False
+    for harness in implicated:
+        candidate_models = _infer_paused_session_candidate_models(
+            session_directory,
+            harness,
+            stop_reason=stop_reason,
+            default_harness=default_harness,
+            revision_payload=revision_payload,
+        )
+        if not candidate_models:
+            continue
+        if not remote_mirror and harness in ISOLATED_PROFILE_HARNESSES:
+            enabled_profiles = list_session_enabled_profiles(
+                harness,
+                session_directory,
+                now=now,
+            )
+            if not enabled_profiles and active_account_profile_id(harness) == SIGNED_OUT_PROFILE_ID:
+                saw_signed_out = True
+                blocked.append(harness)
+                continue
+        else:
+            enabled_profiles = ()
+        if not remote_mirror and _is_active_profile_healthy_after_pause(
+            harness,
+            candidate_models,
+            session_directory=session_directory,
+            paused_at=effective_paused_at,
+            now=now,
+        ):
+            saw_healthy_switch = True
+            continue
+        blocked.append(harness)
+        if not remote_mirror and effective_paused_at is not None and effective_paused_at > 0.0:
+            allowed_ids = (
+                [p.profile_id for p in enabled_profiles]
+                if harness in ISOLATED_PROFILE_HARNESSES and enabled_profiles
+                else None
+            )
+            found = earliest_profile_quota_reset(
+                harness,
+                candidate_models=candidate_models,
+                max_exhausted_at=effective_paused_at,
+                profile_ids=allowed_ids,
+            )
+            if found is not None and (earliest_reset is None or found[1] < earliest_reset):
+                earliest_reset = found[1]
+    if saw_healthy_switch:
+        return ((), None, True)
+    if saw_signed_out and earliest_reset is None:
+        return (tuple(blocked), None, False)
+    if (
+        earliest_reset is None
+        and blocked
+        and effective_paused_at is not None
+        and effective_paused_at > 0.0
+    ):
+        earliest_reset = extract_quota_reset_timestamp(stop_reason, now=effective_paused_at)
+    return (tuple(blocked), earliest_reset, False)
 
 
 def _owning_dir(session_directory: Path | None) -> Path | None:

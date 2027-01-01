@@ -252,23 +252,17 @@ def resolve_live_pacing_params(
         explorer_slots=max(1, int(explorer_slots)),
         configured_watchdog_default=int(max(60.0, base_interval_seconds)),
     )
-    kb_dilation = max(1.0, float(pacing.knowledge_overhead_dilation))
     if effective_budget is None:
-        eff_interval = max(60.0, float(base_interval_seconds)) * kb_dilation
-        eff_retired_cooldown = max(
-            eff_interval, DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS * kb_dilation
-        )
+        eff_interval = max(60.0, float(base_interval_seconds))
+        eff_retired_cooldown = max(eff_interval, DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS)
     else:
-        eff_interval = (
-            max(
-                120.0,
-                min(float(base_interval_seconds), float(pacing.watchdog_fallback_seconds)),
-            )
-            * kb_dilation
+        eff_interval = max(
+            120.0,
+            min(float(base_interval_seconds), float(pacing.watchdog_fallback_seconds)),
         )
         eff_retired_cooldown = max(
             eff_interval,
-            min(DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS * kb_dilation, eff_interval * 2.0),
+            min(DEFAULT_RETIRED_ONLY_COOLDOWN_SECONDS, eff_interval * 2.0),
         )
     proactive_allowed = bool(allow_proactive_scouting and pacing.proactive_knowledge_scout_allowed)
     return eff_interval, eff_retired_cooldown, proactive_allowed

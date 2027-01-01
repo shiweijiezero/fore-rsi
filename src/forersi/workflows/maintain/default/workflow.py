@@ -14,7 +14,6 @@ from typing import ClassVar, Literal
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes._run_settlement import drain_tasks_uncancelled, run_teardown_sequence
 from forersi.workflow_runtimes.base_agent import BaseAgent
-from forersi.workflow_runtimes.handoffs.briefing import KickDirective, Turn1Briefing
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
@@ -27,7 +26,6 @@ from .checkpoint import (
 )
 from .maintenance_loop import run_maintenance_subflow
 from .tools import CheckerAgent, CoordinatorAgent, MaintainerAgent
-from .worktree import archive_and_retire_candidate
 
 __all__ = [
     "CHECKERS_WORKGROUP_NAME",
@@ -111,55 +109,6 @@ class ForersiMaintainWorkflow(
     def extra_retire_cleanup(self) -> None:
         self.checkpoint.active_candidate_id = self.checkpoint.blind_check_candidate_id = None
         self._sync_maintainer_active_candidate_ids()
-
-    async def execute_watchdog_kick(
-        self,
-        target_member: str,
-        *,
-        briefing: Turn1Briefing,
-        reason: str,
-        requires_restudy: bool,
-        preserve_node: bool = False,
-        sender: str,
-    ) -> bool:
-        """Reset `Maintainer` cleanly when `Watchdog` flags drift or bloat."""
-        _ = requires_restudy
-        group, member, saved_short = self._resolve_lead_watchdog_kick_target(target_member)
-        if member is None and saved_short is None:
-            return False
-        kicked = True
-        if member is None:
-            assert saved_short is not None
-            await self._retire_unspawned_lead_watchdog_kick(
-                group, saved_short, briefing=briefing, reason=reason
-            )
-        else:
-            kicked = await member.kick_and_respawn(
-                KickDirective(reason=reason, sender=sender, briefing=briefing)
-            )
-        if kicked and not preserve_node:
-            cid = (
-                member.active_candidate_id if member else None
-            ) or self.checkpoint.active_candidate_id
-            in_blind_check = bool(
-                cid
-                and (
-                    self.checkpoint.blind_check_candidate_id == cid
-                    or (
-                        member is not None
-                        and member.awaiting_blind_check
-                        and member.blind_check_candidate_id == cid
-                    )
-                )
-            )
-            if cid and not in_blind_check:
-                await archive_and_retire_candidate(
-                    self, cid, reason=f"Watchdog `{sender}` reset: {reason}", maintainer=member
-                )
-        if kicked and member is not None:
-            self.save_checkpoint()
-            self.operator_interrupt.set()
-        return kicked
 
     async def execute_watchdog_pool_repair(
         self,

@@ -73,7 +73,6 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_seconds,
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import TaskBudgets, TaskStop
-from forersi.workflow_runtimes.handoffs.quota_recovery import effective_quota_auto_resume_enabled
 from forersi.workflow_runtimes.monitoring.budget_pacing import (
     resolve_effective_session_budget_and_usage,
 )
@@ -191,17 +190,6 @@ def find_rotatable_coordinator_member(
         ):
             return m
     return None
-
-
-def _effective_auto_resume(
-    root_dir: Path, inner_sessions: Sequence[InnerSessionSummary], target_dir: Path
-) -> bool:
-    rt = target_dir.resolve()
-    root_auto = effective_quota_auto_resume_enabled(root_dir)
-    if rt == root_dir.resolve():
-        return root_auto
-    managed = any(e.managed and e.directory.resolve() == rt for e in inner_sessions)
-    return effective_quota_auto_resume_enabled(rt, fallback_enabled=(root_auto and managed))
 
 
 async def _progress_pane_id(herdr_session: str) -> str:
@@ -449,7 +437,6 @@ async def build_budget_settings_modal(
     viewed_pause_diag: PauseDiagnostic | None,
     viewed_live_progress: bool,
     team_snapshot: AgentTeamSnapshot,
-    root_auto_resume: bool = False,
 ) -> BudgetHarnessModal:
     target = await asyncio.to_thread(resolve_root_owning_session_dir, active_target)
     if target == viewed_session_directory.resolve():
@@ -462,16 +449,9 @@ async def build_budget_settings_modal(
         state, diag = viewed_workflow_state, viewed_pause_diag
         notices = team_snapshot.quota_notices if viewed_live_progress else ()
     else:
-        t_auto = await asyncio.to_thread(
-            _effective_auto_resume, root_session_directory, root_inner_sessions, target
-        )
-        ov = await asyncio.to_thread(
-            load_off_view_budget_context, target, language=language, auto_resume_enabled=t_auto
-        )
+        ov = await asyncio.to_thread(load_off_view_budget_context, target, language=language)
         usage, state, diag, notices = ov.usage_summary, ov.workflow_state, ov.pause_diag, ()
-    managed = any(e.managed and e.directory.resolve() == target for e in root_inner_sessions)
     child_dirs = [s.directory for s in root_inner_sessions if s.actionable]
-    fb_auto = managed and root_auto_resume
     snap = await asyncio.to_thread(
         load_budget_modal_snapshot,
         session_directory=target,
@@ -480,13 +460,11 @@ async def build_budget_settings_modal(
         language=language,
         pause_diag=diag,
         quota_notices=notices,
-        fallback_auto_resume=fb_auto,
     )
     return BudgetHarnessModal(
         session_directory=target,
         root_session_directory=root_session_directory,
         child_session_directories=child_dirs,
-        fallback_auto_resume=fb_auto,
         output_dir=root_session_directory.parent,
         language=language,
         usage_summary=usage,
@@ -546,7 +524,6 @@ def render_pause_action_bar(
     for sel, raw in (
         ("#pause-btn-details", spec.details_label),
         ("#pause-btn-primary", spec.primary_label),
-        ("#pause-btn-autoresume", spec.autoresume_label),
         ("#pause-btn-settings", spec.settings_label),
     ):
         btn = pause_bar.query_one(sel, Button)
@@ -559,9 +536,6 @@ def render_pause_action_bar(
             btn_w += display_cell_len(brk) + 3
         else:
             btn.display = False
-    if 0 < avail < btn_w and spec.autoresume_label and spec.settings_label:
-        pause_bar.query_one("#pause-btn-autoresume", Button).display = False
-        btn_w -= display_cell_len(f"[{spec.autoresume_label}]") + 3
     pause_bar.set_class(avail > 0 and (avail - btn_w) < 28, "-stacked")
     pause_bar.display = True
     pause_bar.refresh(layout=True)

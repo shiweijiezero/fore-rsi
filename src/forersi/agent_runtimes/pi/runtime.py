@@ -624,8 +624,8 @@ class PiAgentRuntime(AgentRuntime):
                 restart_gate.set()
             return True
 
-    async def kick_and_archive_conversation(self) -> bool:
-        """Kill any active Pi process tree out-of-band and archive `session.jsonl`."""
+    async def abort_and_archive_turn(self) -> bool:
+        """Kill any hung Pi process tree out-of-band on turn timeout and archive `session.jsonl`."""
         async with self.preempt_lock:
             self.kicked_in_flight = self.turn_in_progress or self.pending_settled_seq is not None
             self.pending_settled_seq = None
@@ -847,7 +847,7 @@ class PiAgentRuntime(AgentRuntime):
         if self.pending_settled_seq is None:
             if self.kicked_in_flight:
                 self.kicked_in_flight = False
-                raise RuntimeError("Pi workflow turn terminated by kick_and_respawn.")
+                raise RuntimeError("Pi workflow turn terminated by wall-clock turn timeout abort.")
             raise RuntimeError("Submit a Pi message before waiting for settle.")
         while (after := self.pending_settled_seq) is not None:
             restart_gate = self.preempt_restart_event
@@ -875,14 +875,16 @@ class PiAgentRuntime(AgentRuntime):
                 if self.kicked_in_flight:
                     self.kicked_in_flight = False
                     raise RuntimeError(
-                        "Pi workflow turn terminated by kick_and_respawn."
+                        "Pi workflow turn terminated by wall-clock turn timeout abort."
                     ) from error
                 raise
             async with self.message_lock:
                 if self.kicked_in_flight:
                     self.kicked_in_flight = False
                     self.pending_settled_seq = None
-                    raise RuntimeError("Pi workflow turn terminated by kick_and_respawn.")
+                    raise RuntimeError(
+                        "Pi workflow turn terminated by wall-clock turn timeout abort."
+                    )
                 if self.pending_settled_seq == after:
                     self.pending_settled_seq = None
                     self.remote_compacting = False

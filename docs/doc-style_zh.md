@@ -79,15 +79,13 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 ```text
 反例：
 如果同一角色配置了多款模型（或配置了 quota: 0 的后备模型），某款模型额度用尽
-（402 或订阅限额）时会自动把槽位递补给其余可用模型，全部耗尽则进入 stopped 状态，
-或开启 --auto-resume-on-quota-reset（亦可在 账号与预算 弹窗或
-constraints.auto_resume_on_quota_reset 中随时开关，并对宿主机意外进程强杀
-SIGKILL / OOM 执行自动拉起）在额度重置后自动恢复。
+（402 或订阅限额）时会自动把槽位递补给其余可用模型，全部耗尽则进入 stopped 状态
+并保留各成员原名称、对话历史与在途租约，等待在账号与预算弹窗换号或恢复。
 
 正例：
 某款模型额度用尽时，系统会自动换同角色的其他可用模型顶上。如果必选角色的所有模型
-都已耗尽，会话会暂停计时并保存断点。需要等额度重置后自动接着跑时，在账号与预算
-面板打开自动恢复，或启动时加上 `--auto-resume-on-quota-reset`。
+都已耗尽，会话会保留在途租约、暂停计时并保存断点。在 `Work progress` 按 `b`
+切换账号或模型后即可从断点恢复运行。
 ```
 
 写用户真正关心的操作与结果，省去不改变操作的内部跳过条件：

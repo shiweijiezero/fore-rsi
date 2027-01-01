@@ -398,7 +398,6 @@ While attached to a workspace, the left sidebar footer provides session lifecycl
 | `[detach]` | Close the terminal viewer while keeping the workflow running in the background |
 | `[+2h & Resume]`, `[+$80 & Resume]`, `[+500M & Resume]` | Extend a reached runtime, USD, or token budget cap and resume in one click |
 | `[Sign in / Switch]` | Re-authenticate or switch to another saved account when sign-in expires or hits a cap |
-| `[○ Auto-resume]` | Wait for a provider-reported quota reset timestamp and resume automatically (matches `--auto-resume-on-quota-reset`) |
 | `[Details]` (or click alert text) | Open the full untruncated pause or fault diagnostic modal with log context, member jump, and clipboard copy |
 
 Pausing via `[|| Pause]` (or on a budget or quota limit) halts new LLM turns without running `runtime/eval/workers/<seat>/cleanup.sh` against healthy background benchmarks; on resume, `Experimenter` inspects live PIDs and `artifacts/` directly. Running `forersi stop`, `forersi delete`, double `Ctrl+C`, or `[■ Terminate]` stops local and remote experiment processes immediately so accelerators never leak.
@@ -406,8 +405,6 @@ Pausing via `[|| Pause]` (or on a budget or quota limit) halts new LLM turns wit
 When a session pauses on its active runtime, USD (default `$80`), or token cap, reopen `forersi --session nightly-run` and click a `+Resume` button in the top bar (or press `b` to edit limits). You can also pass `--budget`, `--timeout`, or operator-only `--pause-after-cost` to `forersi resume`, or ask the Coordinator in chat.
 
 When a backend hits a quota cap or expired OAuth grant, ForeRSI shifts only the affected seat onto the next healthy profile in the pool before trying fallback models. If no healthy profile or fallback remains, the session pauses in place while keeping member names, conversation history, and active leases intact so resuming continues in the same slots.
-
-Auto-resume defaults to off. When enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI resumes after a jittered post-reset grace window and recovers active members after unexpected host process kills, while respecting manual pauses and `forersi stop`.
 
 When launched interactively on a desktop terminal without inline Kitty PNG support, ForeRSI hands off automatically to Ghostty, Kitty, or WezTerm if installed (WezTerm on Windows) for smooth mouse support and inline charts. Export `FORERSI_HOST_TERMINAL=current` to stay in your current terminal.
 
@@ -441,15 +438,14 @@ If runbooks inside the copied folder still point to paths from the previous host
 You do not need to wait for a round to finish before changing course. Message the Coordinator in plain language anytime:
 
 - Shift exploration priorities: Ask the Coordinator to retire low-yield branches, queue new technical leads (available Explorers pick them up in order as slots free up), or toggle elastic concurrency slots.
-- Update budgets and roles live: Press `b` in `Work progress` to change time, token, USD, or per-backend limits, role concurrency, assigned models, or quota auto-resume without restarting active agents (or ask the Coordinator in chat).
+- Update budgets and roles live: Press `b` in `Work progress` to change time, token, USD, or per-backend limits, role concurrency, or assigned models without restarting active agents (or ask the Coordinator in chat).
 
 ### Built-in oversight and knowledge sidecars
 
 Enabled companion sidecars (`sidecar-checker`, `sidecar-watchdog`, and `sidecar-knowledge-live`) mount under `<session>/subworkflows/<sidecar>/` at zero tokens as soon as the task is published. Each keeps its own runtime state, transcripts, and workspaces inside that folder, while `sidecar-knowledge-live` publishes curated nine-section articles to `<session>/knowledge/`:
 
-- Watchdog circuit breaker: Sleeps at zero idle tokens during healthy runs. Routine wakeups inspect diffs, exit codes, queue backlogs, idle-hardware spinning, and expected versus measured trajectories, keeping healthy turns quiet (`normal`) while steering or resetting drifted turns with clean Turn-1 briefings.
+- Watchdog circuit breaker: Sleeps at zero idle tokens during healthy runs. Routine wakeups inspect diffs, exit codes, queue backlogs, idle-hardware spinning, and expected versus measured trajectories, keeping healthy turns quiet (`normal`) while steering drifted turns with objective facts and repairing invalid pool records.
 - Watchdog periodic reflection: Runs every `watchdog_reflection_interval` cycles (default 5, 0 to disable; adjustable live and synced across `rsi-default` inner runs) to evaluate primary bottlenecks, gain magnitude, iteration speed, token/USD efficiency, tree diversity, and supervision spend share.
-- Adaptive `WORK` self-check: Delivers at most one neutral, non-preemptive check-in per continuous Explorer `WORK` stretch once elapsed work reaches `work_checkin_interval_seconds` (default `1800` seconds initial prior, smoothly adapting to the session's empirical trimmed mean `WORK` duration as nodes settle; set to `0` to disable), protecting steady training or deep builds while prompting stop-loss on spinning local search.
 - Live knowledge curation: `sidecar-knowledge-live` runs an opening pass after `#0` settles and then wakes on new progress or direct messages. `knowledge-1` edits an isolated private draft (`runtime/workflow/draft/`), checks path and relative-link safety, rebuilds recursive `index.md` files, and publishes atomically to `<session>/knowledge/`, while `Watchdog` spot-checks published cards asynchronously against primary evidence.
 - Non-blocking blind-spot scouting: Runs one bounded scout once `#0`, `target_profile.md`, and `reference_landmarks.json` settle (staying dormant on self-contained or ultra-short tasks), and scouts again on stagnation, disproof streaks, or Coordinator and Watchdog requests (routing outer `rsi-default` requests into `<inner_session>/knowledge/` and flagging unbenchmarked priors in Sections 5 and 6).
 - Standalone sidecar runs: Run `sidecar-watchdog --reference` externally to inspect any session, distill completed sessions with `sidecar-knowledge-distill`, or survey upstream repositories and papers with `sidecar-knowledge-survey`.

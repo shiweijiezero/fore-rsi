@@ -97,7 +97,6 @@ class WorkflowRunner:
         shared_tool_mcp_host: "ToolMcpHost | None" = None,
         parent_node_id: str | None = None,
         override_references: bool = False,
-        auto_resume_configured: bool = False,
         elastic_slots_configured: bool = False,
         cli_cost_budget: float | None = None,
         cli_time_budget: float | None = None,
@@ -111,9 +110,6 @@ class WorkflowRunner:
         self.resume = resume
         self.prior_state: WorkflowState | None = None
         self.workflow_spec = workflow_spec or workflow_config.workflow_name
-        self.auto_resume_configured = auto_resume_configured or bool(
-            workflow_config.auto_resume_on_quota_reset
-        )
         self.initial_record_written = False
         self._startup_snapshot_task: asyncio.Task[None] | None = None
         self.owns_mcp_host = shared_tool_mcp_host is None
@@ -150,14 +146,6 @@ class WorkflowRunner:
                 cache_dir=cache_dir,
             )
             record = json.loads(self.record_path.read_text(encoding="utf-8"))
-            if bool(record.get("auto_resume_configured")):
-                self.auto_resume_configured = True
-            if not auto_resume_configured and isinstance(
-                record.get("auto_resume_on_quota_reset"), bool
-            ):
-                workflow_config.auto_resume_on_quota_reset = bool(
-                    record["auto_resume_on_quota_reset"]
-                )
             if not elastic_slots_configured and isinstance(record.get("elastic_slots"), bool):
                 workflow_config.elastic_slots = bool(record["elastic_slots"])
             if override_references and workflow_config.references:
@@ -240,15 +228,6 @@ class WorkflowRunner:
 
             task_store = getattr(self.workflow, "task", None)
             if isinstance(task_store, Task) and task_store.current_task is not None:
-                sync_auto = (
-                    workflow_config.auto_resume_on_quota_reset
-                    if (
-                        auto_resume_configured
-                        or record.get("auto_resume_on_quota_reset")
-                        != workflow_config.auto_resume_on_quota_reset
-                    )
-                    else None
-                )
                 sync_elastic = (
                     workflow_config.elastic_slots
                     if (
@@ -257,11 +236,8 @@ class WorkflowRunner:
                     )
                     else None
                 )
-                if sync_auto is not None or sync_elastic is not None:
-                    task_store.update_runtime_preferences(
-                        auto_resume_on_quota_reset=sync_auto,
-                        elastic_slots=sync_elastic,
-                    )
+                if sync_elastic is not None:
+                    task_store.update_runtime_preferences(elastic_slots=sync_elastic)
         self.workflow.prior_state = self.prior_state
         if standby and isinstance(saved_reason, str) and saved_reason:
             self.workflow.stop_reason = saved_reason
@@ -1342,19 +1318,6 @@ class WorkflowRunner:
                     )
                 )
             ),
-            auto_resume_on_quota_reset=(
-                overrides.auto_resume_on_quota_reset
-                if (
-                    "--auto-resume-on-quota-reset" in supplied_options
-                    or "--no-auto-resume-on-quota-reset" in supplied_options
-                )
-                else bool(
-                    record.get(
-                        "auto_resume_on_quota_reset",
-                        overrides.auto_resume_on_quota_reset,
-                    )
-                )
-            ),
         )
         return state, workflow_spec, merged, resolved_cache
 
@@ -1443,10 +1406,6 @@ class WorkflowRunner:
                     if record_mutated:
                         write_private_text(record_path, json.dumps(locked_record, indent=2) + "\n")
             return settled_state
-
-        from forersi.workflow_runtimes.handoffs.quota_recovery import stop_detached_recovery_helpers
-
-        stop_detached_recovery_helpers(session_dir)
 
         standby_pid = record.get("standby_pid")
         standby_created_at = record.get("standby_created_at")
@@ -1537,8 +1496,6 @@ class WorkflowRunner:
                     poll_interval = min(
                         WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, poll_interval * 1.8
                     )
-
-            stop_detached_recovery_helpers(session_dir)
 
             if best_effort:
                 try:
@@ -1980,22 +1937,12 @@ class WorkflowRunner:
 
         workflow_config = self.workflow.config
         task_store = getattr(self.workflow, "task", None)
-        has_revision_auto_resume = False
         if isinstance(task_store, Task):
             task_store.reload_external_revisions()
             if (current_revision := task_store.current_task) is not None:
-                revision_auto_resume = (
-                    current_revision.task_submission.constraints.auto_resume_on_quota_reset
-                )
-                if revision_auto_resume is not None:
-                    workflow_config.auto_resume_on_quota_reset = bool(revision_auto_resume)
-                    has_revision_auto_resume = True
                 revision_elastic = current_revision.task_submission.agent_team.elastic_slots
                 if revision_elastic is not None:
                     workflow_config.elastic_slots = bool(revision_elastic)
-
-        if has_revision_auto_resume or workflow_config.auto_resume_on_quota_reset:
-            self.auto_resume_configured = True
 
         record_lock_path = (
             self.session_dir / WorkflowConfig.RUNTIME_DIR_NAME / ".workflow.json.lock"
@@ -2007,34 +1954,21 @@ class WorkflowRunner:
                 with suppress(OSError, UnicodeError, json.JSONDecodeError):
                     prior_stat = self.record_path.stat()
                     prior_raw = json.loads(self.record_path.read_text(encoding="utf-8"))
-                    if isinstance(prior_raw, dict):
-                        prior_configured = bool(prior_raw.get("auto_resume_configured"))
-                        if prior_configured:
-                            self.auto_resume_configured = True
-                        if not has_revision_auto_resume and (
-                            standby
-                            or process is None
-                            or self.workflow.standby
-                            or (self.initial_record_written and prior_configured)
-                            or (state != WorkflowState.RUNNING and prior_configured)
-                        ):
-                            saved_auto_resume = prior_raw.get("auto_resume_on_quota_reset")
-                            if isinstance(saved_auto_resume, bool):
-                                workflow_config.auto_resume_on_quota_reset = saved_auto_resume
+                    if (
+                        isinstance(prior_raw, dict)
+                        and state != WorkflowState.RUNNING
+                        and str(prior_raw.get("state") or "") != WorkflowState.RUNNING.value
+                    ):
+                        saved_paused_at = prior_raw.get("paused_at")
                         if (
-                            state != WorkflowState.RUNNING
-                            and str(prior_raw.get("state") or "") != WorkflowState.RUNNING.value
+                            isinstance(saved_paused_at, int | float)
+                            and not isinstance(saved_paused_at, bool)
+                            and math.isfinite(float(saved_paused_at))
+                            and float(saved_paused_at) > 0.0
                         ):
-                            saved_paused_at = prior_raw.get("paused_at")
-                            if (
-                                isinstance(saved_paused_at, int | float)
-                                and not isinstance(saved_paused_at, bool)
-                                and math.isfinite(float(saved_paused_at))
-                                and float(saved_paused_at) > 0.0
-                            ):
-                                prior_paused_at = float(saved_paused_at)
-                            else:
-                                prior_paused_at = prior_stat.st_mtime_ns / 1_000_000_000.0
+                            prior_paused_at = float(saved_paused_at)
+                        else:
+                            prior_paused_at = prior_stat.st_mtime_ns / 1_000_000_000.0
 
             record: dict[str, object] = {
                 "session_name": self.session_name,
@@ -2045,7 +1979,6 @@ class WorkflowRunner:
                 "entry_effort": workflow_config.entry_effort,
                 "max_attempts": workflow_config.max_attempts,
                 "elastic_slots": workflow_config.elastic_slots,
-                "auto_resume_on_quota_reset": workflow_config.auto_resume_on_quota_reset,
                 "supports_progress_charts": self.workflow.has_progress_charts(),
                 "task": str(workflow_config.task) if workflow_config.task is not None else None,
                 "session_uuid": self.workflow.session_uuid,
@@ -2057,8 +1990,6 @@ class WorkflowRunner:
                 "python_executable": sys.executable,
                 "state": state,
             }
-            if self.auto_resume_configured:
-                record["auto_resume_configured"] = True
             if self.parent_node_id is not None:
                 record["parent_node_id"] = self.parent_node_id
             if self.reference_sessions:
@@ -2100,17 +2031,6 @@ class WorkflowRunner:
                 task_path=workflow_config.task,
                 workflow_spec=self.workflow_spec,
             )
-        if state == WorkflowState.RUNNING and not standby and process is not None:
-            # Break import cycle with quota_recovery -> workflow_runtimes.
-            from forersi.workflow_runtimes.handoffs.quota_recovery import (
-                spawn_detached_host_guardian,
-                stop_detached_recovery_helpers,
-            )
-
-            if workflow_config.auto_resume_on_quota_reset:
-                spawn_detached_host_guardian(self.session_name, self.session_dir)
-            else:
-                stop_detached_recovery_helpers(self.session_dir)
 
 
 def parse_saved_reference_sessions(

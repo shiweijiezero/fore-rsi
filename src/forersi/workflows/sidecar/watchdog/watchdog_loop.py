@@ -32,14 +32,12 @@ from forersi.workflow_runtimes.exploration_pool.task_state import (
     read_latest_task_revision,
     resolve_effective_time_budget,
 )
-from forersi.workflow_runtimes.handoffs.briefing import DeadEndAutopsy, Turn1Briefing, VerifiedFact
 from forersi.workflow_runtimes.handoffs.history import session_transcript_text_views_directory
 from forersi.workflow_runtimes.handoffs.register import (
     append_working_register_reminder,
     archive_and_clear_seat_scratchpad,
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import (
-    AgentKickedTurnError,
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
     AgentTurnError,
@@ -554,15 +552,6 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
                         agent=watchdog,
                         step=watchdog.audit_tools.step,
                     )
-            except AgentKickedTurnError:
-                rapid_retry_streak += 1
-                if rapid_retry_streak >= 2:
-                    await _sleep_until_signal(
-                        workflow,
-                        timeout=min(5.0, 2.0 * (rapid_retry_streak - 1)),
-                        include_wake_signals=False,
-                    )
-                continue
             except AgentQuotaExhaustedError as quota_error:
                 if await workflow.failover_exhausted_agent(
                     quota_error,
@@ -999,110 +988,7 @@ async def _apply_watchdog_decision(
                         f"- Restored node `#{backup.node_id}` to prior status `{backup.prior_status}`."
                     )
 
-    # 4. Restart stuck or wedged seats cleanly.
-    if decision.restart_seats and parent is not None:
-        kick_hook = getattr(parent, "execute_watchdog_kick", None)
-        for restart in decision.restart_seats:
-            briefing = Turn1Briefing(
-                kind="kick",
-                attribution_categories=("stochastic_worker_drift",),
-                clarified_stage_goal=restart.reason,
-                applicable_principles=(
-                    "Verify firsthand code and raw outputs directly before acting.",
-                ),
-                observed_defect_phenomena=(restart.reason,),
-                verified_code_and_env_facts=tuple(
-                    VerifiedFact(source=p, fact="Inspected on disk by Watchdog.")
-                    for p in decision.inspected_paths[:4]
-                ),
-                falsified_dead_ends=(
-                    DeadEndAutopsy(
-                        attempted_route=f"Prior stuck turn on {restart.target}",
-                        physical_falsification=restart.reason,
-                    ),
-                ),
-                invariants_and_acceptance=(
-                    "Resume cleanly from verified on-disk state without repeating the stuck loop.",
-                ),
-            )
-            restarted_ok = False
-            is_inner_restart = resolved_inner_dir is not None and (
-                restart.layer == "inner"
-                or (
-                    restart.layer is None
-                    and _target_belongs_to_inner_session(resolved_inner_dir, restart.target)
-                    and restart.target not in outer_members
-                )
-            )
-            if is_inner_restart and resolved_inner_dir is not None:
-                await asyncio.to_thread(
-                    _enqueue_cross_process_watchdog_action,
-                    resolved_inner_dir,
-                    {
-                        "action": "kick",
-                        "sender": watchdog.get_full_name(),
-                        "target": restart.target,
-                        "reason": restart.reason,
-                        "preserve_node": restart.preserve_node,
-                        "requires_restudy": restart.requires_restudy,
-                        "briefing": briefing.model_dump(mode="json"),
-                    },
-                )
-                restarted_ok = True
-            elif callable(kick_hook):
-                restarted_ok = await kick_hook(
-                    restart.target,
-                    briefing=briefing,
-                    reason=restart.reason,
-                    requires_restudy=restart.requires_restudy,
-                    preserve_node=restart.preserve_node,
-                    sender=watchdog.get_full_name(),
-                )
-                if (
-                    not restarted_ok
-                    and resolved_inner_dir is not None
-                    and restart.layer != "outer"
-                    and _target_belongs_to_inner_session(resolved_inner_dir, restart.target)
-                ):
-                    await asyncio.to_thread(
-                        _enqueue_cross_process_watchdog_action,
-                        resolved_inner_dir,
-                        {
-                            "action": "kick",
-                            "sender": watchdog.get_full_name(),
-                            "target": restart.target,
-                            "reason": restart.reason,
-                            "preserve_node": restart.preserve_node,
-                            "requires_restudy": restart.requires_restudy,
-                            "briefing": briefing.model_dump(mode="json"),
-                        },
-                    )
-                    restarted_ok = True
-                    is_inner_restart = True
-            restart_layer = "inner" if is_inner_restart else "outer"
-            m_snap = (
-                inner_members.get(restart.target)
-                if restart_layer == "inner"
-                else (outer_members.get(restart.target) or inner_members.get(restart.target))
-            )
-            interventions.append(
-                WatchdogInterventionRecord(
-                    review_number=review_number,
-                    kind="restart",
-                    target=restart.target,
-                    summary=restart.reason[:140],
-                    layer="inner" if is_inner_restart else "outer",
-                    baseline_step=m_snap.step if m_snap is not None else "",
-                    baseline_tool_calls=m_snap.tool_calls if m_snap is not None else 0,
-                    baseline_turn_started_at=m_snap.turn_started_at_seconds if m_snap else None,
-                )
-            )
-            report_lines.append(
-                f"- Restarted `{restart.target}` (applied={restarted_ok}, "
-                f"preserve_node={restart.preserve_node}): {restart.reason}"
-            )
-
-    # 5. Adjust role quotas / halt low-ROI sidecars.
+    # 4. Adjust role quotas / halt low-ROI sidecars.
     if decision.role_quotas and parent is not None:
         outer_quotas: dict[str, int | str] = {}
         inner_quotas: dict[str, int | str] = {}
@@ -1473,39 +1359,6 @@ async def _execute_cross_process_watchdog_action(
     """Execute one parsed cross-process Watchdog inbox row and return whether it took effect."""
     action = str(payload.get("action") or "message").strip().lower()
     sender = str(payload.get("sender") or "watchdogs/watchdog-1").strip()
-
-    if action == "kick":
-        target = str(payload.get("target") or "").strip()
-        reason = str(payload.get("reason") or "Watchdog requested clean restart").strip()
-        raw_briefing = payload.get("briefing")
-        kick_hook = getattr(parent, "execute_watchdog_kick", None)
-        if not target or not callable(kick_hook):
-            return False
-        try:
-            briefing = (
-                Turn1Briefing.model_validate(raw_briefing)
-                if isinstance(raw_briefing, dict)
-                else Turn1Briefing(
-                    kind="kick",
-                    attribution_categories=("stochastic_worker_drift",),
-                    clarified_stage_goal=reason,
-                )
-            )
-            return bool(
-                await kick_hook(
-                    target,
-                    briefing=briefing,
-                    reason=reason,
-                    requires_restudy=bool(payload.get("requires_restudy", False)),
-                    preserve_node=bool(payload.get("preserve_node", True)),
-                    sender=sender,
-                )
-            )
-        except (ValidationError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
-            logger.opt(exception=True).warning(
-                "Cross-process Watchdog kick for `{}` failed: {}", target, exc
-            )
-            return False
 
     if action == "invalidate_nodes":
         raw_ids = payload.get("node_ids")

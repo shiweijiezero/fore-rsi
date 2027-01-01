@@ -49,7 +49,6 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.handoffs.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
-    AgentKickedTurnError,
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
 )
@@ -433,7 +432,6 @@ async def _safe_write_coordinator_register(
             write_coordinator_register,
             workflow,
             active_state=active_state,
-            open_watchpoints=tuple(workflow.coordinator_open_watchpoints),
         )
     except (OSError, sqlite3.Error, ValueError) as exc:
         logger.warning(
@@ -447,7 +445,6 @@ def write_coordinator_register(
     workflow: TaskPoolWorkflow,
     *,
     active_state: CoordinatorStep,
-    open_watchpoints: Sequence[str] = (),
 ) -> Path:
     """Write a compact `<session>/runtime/workflow/coordinator_register.md` pointing to live stores."""
     session_dir = workflow.session_directory
@@ -527,11 +524,6 @@ def write_coordinator_register(
         f"- Exploration map (read firsthand for live DAG and slice attribution): `{exploration_map_file}` ({'present' if exploration_map_file.is_file() else 'pending'})",
         f"- Lineage store: `{lineage_db_file}` ({'present' if lineage_db_file.is_file() else 'pending'})",
     ]
-
-    if open_watchpoints:
-        lines.extend(["", "## Open Watchpoints & Acceptance Checks"])
-        for wp in open_watchpoints:
-            lines.append(f"- {wp}")
 
     write_private_text(register_file, "\n".join(lines).rstrip() + "\n")
     return register_file
@@ -812,12 +804,6 @@ async def run_resident_coordinator_loop(
                     with suppress(OSError):
                         ack_coordinator_events(workflow.session_directory, settled_in_batch)
                 raise
-            except AgentKickedTurnError:
-                if await _ack_settled_batch_ids(batch_ids):
-                    if target_state == CoordinatorStep.VERIFY_CLOSEOUT:
-                        closeout_failures = 0
-                    else:
-                        non_closeout_failures = 0
             except AgentQuotaExhaustedError as quota_err:
                 if await _ack_settled_batch_ids(batch_ids):
                     logger.warning(
@@ -995,8 +981,6 @@ async def _dispatch_coordinator_event_turn(
             workflow.session_directory, OPERATOR_INTENT_FILENAME
         ),
         "coordinator_register_path": _coordinator_register_path(workflow.session_directory),
-        "open_watchpoints": tuple(workflow.coordinator_open_watchpoints),
-        "recent_decisions": tuple(workflow.coordinator_decision_log[-6:]),
         "situation_snapshot": build_session_overview(workflow),
         "events": [ev.model_dump() for ev in events],
         "primary_summary": primary_summary,

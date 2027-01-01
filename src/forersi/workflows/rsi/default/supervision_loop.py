@@ -41,7 +41,6 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
 from forersi.workflow_runtimes.handoffs.turn_errors import (
-    AgentKickedTurnError,
     AgentQuotaExhaustedError,
     is_closed_runtime_turn_race,
 )
@@ -336,14 +335,6 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 validate=lambda item, sup=supervisor: commit_supervision_turn(sup, item),
                 retry_prompt=f"Call `{SupervisionTurnDecision.tool_name}` directly now.",
             )
-        except AgentKickedTurnError:
-            wake_reasons = _drain_wake_reasons(workflow, ("supervisor_kicked_respawn",))
-            feedback, workflow.checkpoint.pending_feedback = (
-                workflow.checkpoint.pending_feedback,
-                None,
-            )
-            workflow.save_checkpoint()
-            continue
         except AgentQuotaExhaustedError as quota_err:
             if await workflow.failover_exhausted_agent(
                 quota_err, required_roles=(SupervisorAgent,)
@@ -1032,16 +1023,8 @@ def _inner_launch_tokens(workflow: RsiDefaultWorkflow) -> list[str]:
         if rev is not None and rev.task_submission.agent_team.elastic_slots is not None
         else workflow.config.elastic_slots
     )
-    effective_auto_resume = (
-        rev.task_submission.constraints.auto_resume_on_quota_reset
-        if rev is not None
-        and rev.task_submission.constraints.auto_resume_on_quota_reset is not None
-        else workflow.config.auto_resume_on_quota_reset
-    )
     if effective_elastic:
         tokens.append("--elastic-slots")
-    if effective_auto_resume:
-        tokens.append("--auto-resume-on-quota-reset")
     return tokens
 
 

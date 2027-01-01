@@ -675,8 +675,8 @@ class CodexAgentRuntime(AgentRuntime):
             await server.preempt_and_steer_turn(message)
             return True
 
-    async def kick_and_archive_conversation(self) -> bool:
-        """Kill `codex app-server` and its child tool/subagent tree out-of-band and archive thread."""
+    async def abort_and_archive_turn(self) -> bool:
+        """Kill `codex app-server` and its child tool/subagent tree out-of-band on turn timeout and archive thread."""
         async with self.preempt_lock:
             try:
                 with suppress(OSError):

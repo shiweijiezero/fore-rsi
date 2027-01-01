@@ -60,9 +60,6 @@ _TRANSIENT_RELOCATED_RUNTIME_NAMES = frozenset(
         ".resume-request",
         ".stop-request",
         ".workflow-switch",
-        ".quota-auto-resume.json",
-        ".host-guardian.json",
-        ".host-crash-recovery.json",
         ".workflow-boot.log",
     }
 )

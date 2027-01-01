@@ -99,7 +99,7 @@ Inside an attached workspace, click the detach button in the sidebar footer or p
 
 ## Workflow and agent options
 
-The Scope column below shows whether each option applies on initial launch, `resume`, or `check`. Boolean CLI flags enable their feature for that run; once a session is live, toggle quota auto-resume inside `Work progress` (Accounts & Budgets) or message the Coordinator to change elastic concurrency slots.
+The Scope column below shows whether each option applies on initial launch, `resume`, or `check`. Boolean CLI flags enable their feature for that run; once a session is live, message the Coordinator to change elastic concurrency slots.
 
 | Option | Default | Scope | Description |
 | --- | --- | --- | --- |
@@ -115,7 +115,6 @@ The Scope column below shows whether each option applies on initial launch, `res
 | `--effort LEVEL` | Backend default | Run / Resume / Check | Reasoning effort level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) for the entry role or read-only walkthrough reviewer (`agy` defaults to `high`, others to `medium`) |
 | `--max-attempts INT` | `3` | Run / Resume | Maximum retry rounds per required tool call, proposal, review, or completion check (at least `1`) |
 | `--elastic-slots` | `False` | Run / Resume | Allow roles to open up to 2x concurrent slots while earlier members await downstream evaluations |
-| `--auto-resume-on-quota-reset` | `False` | Run / Resume | Resume automatically from checkpoint after rolling quota resets and unexpected host process kills |
 
 Each `--account-profile` entry writes `<session>/runtime/harnesses/<harness>/account_profiles.json` (`0600`) without modifying global `active.json`. Pass a profile list (`codex:default,acct-99a1b2c3`), `<seat>=<profile>` to pin a seat across `-2` and `-3` rotations while leaving remaining profiles enabled for other seats, `<seat>=all` to clear a seat pin, or `agy:all` on `resume` to re-enable all saved accounts and clear prior pins:
 

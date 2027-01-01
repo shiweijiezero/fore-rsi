@@ -17,7 +17,7 @@ from typing import ClassVar, Literal, cast
 from forersi.agent_runtimes.usage.summary import SessionUsageSummary, TokenUsage
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.sessions.host import HOST_STARTUP_TIMEOUT_SECONDS
+from forersi.sessions.host import HOST_STARTUP_TIMEOUT_SECONDS, spawn_detached_session_resume
 from forersi.sessions.location import read_session_workflow_record
 from forersi.sessions.manager import stop_session
 from forersi.utils.paths import (
@@ -35,11 +35,6 @@ from forersi.workflow_runtimes.coordinator_agent import (
 from forersi.workflow_runtimes.coordinator_loop import enqueue_coordinator_event
 from forersi.workflow_runtimes.exploration_pool.task import Task
 from forersi.workflow_runtimes.exploration_pool.task_state import read_task_stop
-from forersi.workflow_runtimes.handoffs.briefing import KickDirective, Turn1Briefing
-from forersi.workflow_runtimes.handoffs.quota_recovery import (
-    spawn_detached_session_resume,
-    stop_detached_recovery_helpers,
-)
 from forersi.workflow_runtimes.knowledge.shared_docs import (
     UPSTREAM_ISSUES_FILENAME,
     resolve_session_brief_path,
@@ -278,7 +273,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             session_directory, reason=reason, retire=retire
         )
         for inner_dir in cls._managed_inner_dirs(session_directory):
-            stop_detached_recovery_helpers(inner_dir)
             rec = WorkflowRunner.read_workflow_session(inner_dir)
             state = str(rec.get("state") or "").strip().lower() if rec else ""
             if not rec or state == WorkflowState.COMPLETED.value:
@@ -296,7 +290,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         await super().finalize_paused_session_stop(session_directory, reason)
         for inner_dir in cls._managed_inner_dirs(session_directory):
             with suppress(OSError, ValueError, RuntimeError):
-                stop_detached_recovery_helpers(inner_dir)
                 rec = WorkflowRunner.read_workflow_session(inner_dir)
                 state = str(rec.get("state") or "").strip().lower() if rec else ""
                 if not rec or state == WorkflowState.COMPLETED.value:
@@ -711,7 +704,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                         clear_request_on_timeout=False,
                     )
                 else:
-                    stop_detached_recovery_helpers(inner_dir)
                     if state == WorkflowState.RUNNING.value or bool(rec.get("standby_live")):
                         await stop_session(inner_dir.name, inner_dir.parent, honor_binding=False)
                     if state not in (WorkflowState.RUNNING.value, WorkflowState.COMPLETED.value):
@@ -719,38 +711,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                             inner_dir,
                             reason=f"Outer RSI session {self.session_directory.name!r} concluded",
                         )
-
-    async def execute_watchdog_kick(
-        self,
-        target_member: str,
-        *,
-        briefing: Turn1Briefing,
-        reason: str,
-        requires_restudy: bool,
-        preserve_node: bool = False,
-        sender: str,
-    ) -> bool:
-        """Reset outer `Supervisor` cleanly when unified `Watchdog` flags drift or over-meddling."""
-        _ = requires_restudy, preserve_node
-        group, member, saved_short = self._resolve_lead_watchdog_kick_target(target_member)
-        if member is None:
-            if saved_short is None:
-                return False
-            self.checkpoint.pending_feedback = f"Watchdog requested a clean reset: {reason}"
-            self.checkpoint.pending_wake_reasons.append("watchdog_kick_respawn")
-            await self._retire_unspawned_lead_watchdog_kick(
-                group, saved_short, briefing=briefing, reason=reason
-            )
-            return True
-        if await member.kick_and_respawn(
-            KickDirective(reason=reason, sender=sender, briefing=briefing)
-        ):
-            self.checkpoint.pending_feedback = f"Watchdog requested a clean reset: {reason}"
-            self.checkpoint.pending_wake_reasons.append("watchdog_kick_respawn")
-            self.save_checkpoint()
-            self.operator_interrupt.set()
-            return True
-        return False
 
     async def execute_watchdog_pool_repair(
         self,

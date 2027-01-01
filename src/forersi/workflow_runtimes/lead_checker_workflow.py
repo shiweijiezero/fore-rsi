@@ -101,7 +101,7 @@ from forersi.workflow_runtimes.monitoring.session_snapshot import write_workflow
 from forersi.workflow_runtimes.monitoring.sidebar_panes import sync_workflow_sidebar_panes
 from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 from forersi.workflow_runtimes.types import BASELINE_ID, WorkflowState
-from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint, Workgroup
+from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 from forersi.workflow_runtimes.workspaces.reclamation import reclaim_retired_workspaces
 
 CHECKERS_WORKGROUP_NAME = "checkers"
@@ -144,8 +144,6 @@ class LeadCheckerCheckpoint(BaseModel):
     pending_closeout_evidence: str | None = None
     pending_closeout_due: bool = False
     coordinator_settled_event_ids: list[str] = Field(default_factory=list)
-    coordinator_decision_log: list[str] = Field(default_factory=list)
-    coordinator_open_watchpoints: list[str] = Field(default_factory=list)
     prenode_settled_at_elapsed: float = 0.0
 
 
@@ -263,8 +261,6 @@ class LeadCheckerPoolWorkflow[
         """Run optional workflow-specific state sync after `restore_saved_checkpoint` completes."""
         self.coordinator_settled_event_ids = []
         self.record_settled_coordinator_events(self.checkpoint.coordinator_settled_event_ids)
-        self.coordinator_decision_log = list(self.checkpoint.coordinator_decision_log)
-        self.coordinator_open_watchpoints = list(self.checkpoint.coordinator_open_watchpoints)
 
     def mark_prenode_cycle_settled(self) -> None:
         """Advance the deterministic watermark marking completion of an unbound pre-node cycle."""
@@ -336,8 +332,6 @@ class LeadCheckerPoolWorkflow[
             self.checkpoint.pending_closeout_evidence = None
         self._record_active_coordinator_event_ids()
         self.checkpoint.coordinator_settled_event_ids = list(self.coordinator_settled_event_ids)
-        self.checkpoint.coordinator_decision_log = list(self.coordinator_decision_log)
-        self.checkpoint.coordinator_open_watchpoints = list(self.coordinator_open_watchpoints)
 
         if approved:
             if self.task.recorded_stop is None:
@@ -2493,61 +2487,6 @@ class LeadCheckerPoolWorkflow[
                 return render_prompt_from_dirs(template, self.prompts_dirs, merged)
         return super().render_role_prompt(template, context, exploration_id=exploration_id)
 
-    def _resolve_lead_watchdog_kick_target(
-        self,
-        target_member: str,
-    ) -> tuple[Workgroup, LeadT | None, str | None]:
-        """Resolve `(lead_workgroup, live_lead_or_none, unspawned_saved_short_or_none)` for Watchdog kicks."""
-        target = target_member.strip().strip("\"'`").strip()
-        group = self.workgroups.ensure(self.lead_workgroup_name)
-        live_members = tuple(
-            m
-            for m in group.members_of_role(cast(type[LeadT], self.lead_role_cls))
-            if not m.agent_runtime.closed
-            and m.state not in (AgentState.RETIRED, AgentState.FAILED)
-            and m.role_name in self.watchdog_preemptable_role_names
-        )
-        members_by_full = {m.get_full_name(): m for m in live_members}
-        matched_full = resolve_canonical_member_target(target, tuple(members_by_full))
-        if matched_full is not None and (member := members_by_full.get(matched_full)) is not None:
-            return (group, member, None)
-        saved_by_full = {
-            f"{self.lead_workgroup_name}/{short_name}": short_name
-            for short_name in self.saved_workgroup_member_names(self.lead_workgroup_name)
-        }
-        resolved_saved = resolve_canonical_member_target(target, tuple(saved_by_full))
-        return (group, None, saved_by_full[resolved_saved] if resolved_saved is not None else None)
-
-    async def _retire_unspawned_lead_watchdog_kick(
-        self,
-        group: Workgroup,
-        saved_short: str,
-        *,
-        briefing: Turn1Briefing,
-        reason: str,
-    ) -> None:
-        """Retire an unspawned `Lead` seat onto its `-2/-3` successor and publish updated team state."""
-        from forersi.workflow_runtimes.handoffs.briefing import (
-            retire_unspawned_member_onto_successor_seat,
-        )
-
-        next_short = await asyncio.to_thread(
-            retire_unspawned_member_onto_successor_seat,
-            self,
-            group,
-            saved_short,
-            role_name=self.lead_role_cls.role_name,
-            reason=reason,
-            briefing=briefing,
-            kind=briefing.kind,
-        )
-        self.set_saved_lead_agent_name(next_short)
-        self.mark_prenode_cycle_settled()
-        self.save_checkpoint()
-        self.publish_agent_states()
-        await sync_workflow_sidebar_panes(self)
-        self.operator_interrupt.set()
-
     async def _execute_lead_watchdog_pool_repair(
         self,
         *,
@@ -2857,8 +2796,6 @@ class LeadCheckerPoolWorkflow[
             "pending_agent_inboxes": self.workgroups.snapshot_pending_inboxes(),
             "retired_records": retired_records,
             "coordinator_settled_event_ids": list(self.coordinator_settled_event_ids),
-            "coordinator_decision_log": list(self.coordinator_decision_log),
-            "coordinator_open_watchpoints": list(self.coordinator_open_watchpoints),
         }
         if self.has_distinct_checker_role:
             checkpoint_updates["checker_name"] = next_checker_name

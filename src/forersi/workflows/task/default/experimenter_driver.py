@@ -69,7 +69,6 @@ from forersi.workflow_runtimes.handoffs.briefing import (
 )
 from forersi.workflow_runtimes.handoffs.register import append_working_register_reminder
 from forersi.workflow_runtimes.handoffs.turn_errors import (
-    AgentKickedTurnError,
     AgentQuotaExhaustedError,
     AgentStepSubmissionError,
     AgentTurnError,
@@ -2477,7 +2476,7 @@ class ExperimenterDriver:
                 new_queue_debounce_rem: float | None = None
                 idle_recheck_rem: float | None = None
                 idle_recheck_due = False
-                has_pending_kick = agent is not None and has_pending_turn1_briefing(agent)
+                has_pending_briefing = agent is not None and has_pending_turn1_briefing(agent)
                 if timer is None:
                     if not unclaimed_ids:
                         new_queue = False
@@ -2515,7 +2514,7 @@ class ExperimenterDriver:
                             new_queue = True
                     else:
                         new_queue = raw_new_queue
-                if timer_due or has_inbox or new_queue or has_pending_kick:
+                if timer_due or has_inbox or new_queue or has_pending_briefing:
                     pending_checkin_note = ""
                     fired_checkin = None
                     if timer_due and timer is not None:
@@ -2926,15 +2925,6 @@ class ExperimenterDriver:
                 await self._handle_quota_failover(worker_index, agent, post_err)
                 return True, None
             return True, agent
-        except AgentKickedTurnError:
-            fault_guard.reset()
-            slot = self._slot(worker_index)
-            if not agent.agent_runtime.closed and not agent.state.is_terminal:
-                slot.agent = agent
-                return False, agent
-            if slot.agent is agent:
-                slot.agent = None
-            return False, None
         except AgentQuotaExhaustedError as quota_err:
             await self._handle_quota_failover(worker_index, agent, quota_err)
             return False, None

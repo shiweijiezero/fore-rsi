@@ -824,8 +824,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                 await terminate_ephemeral_tree(preempt_proc, preempt_job)
             return True
 
-    async def kick_and_archive_conversation(self) -> bool:
-        """Kill any active `agy` process tree out-of-band, archive `.id`, and reset pane/permits atomically."""
+    async def abort_and_archive_turn(self) -> bool:
+        """Kill any hung `agy` process tree out-of-band on turn timeout, archive `.id`, and reset pane/permits atomically."""
         async with self.preempt_lock:
             had_in_flight_turn = (
                 self.turn_in_progress
@@ -861,7 +861,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 async with self.changed:
                     self.kick_in_progress = False
                     self.failure = (
-                        "Antigravity workflow turn terminated by kick_and_respawn."
+                        "Antigravity workflow turn terminated by wall-clock turn timeout abort."
                         if had_in_flight_turn
                         else None
                     )

@@ -332,10 +332,6 @@ impl ClientShellState {
                 }
                 RawInputEvent::Text(text) => {
                     let text = text.into_string();
-                    if matches!(self.overlay, Some(ClientShellOverlay::Onboarding)) {
-                        self.reconcile_input_source();
-                        continue;
-                    }
                     if self.prepare_committed_text(&text, &mut outcome) {
                         self.reconcile_input_source();
                         continue;
@@ -358,10 +354,6 @@ impl ClientShellState {
                     }
                 }
                 RawInputEvent::Paste(text) => {
-                    if matches!(self.overlay, Some(ClientShellOverlay::Onboarding)) {
-                        self.reconcile_input_source();
-                        continue;
-                    }
                     if self.prepare_committed_text(&text, &mut outcome) {
                         self.reconcile_input_source();
                         continue;
@@ -676,12 +668,6 @@ impl ClientShellState {
     ) -> Option<ClientInputTarget> {
         if self.handle_modal_paste_shortcut_with(key, outcome, crate::platform::read_clipboard_text)
         {
-            return None;
-        }
-        if matches!(self.overlay, Some(ClientShellOverlay::Onboarding)) {
-            if key.kind == KeyEventKind::Press {
-                self.route_overlay_key(key, outcome);
-            }
             return None;
         }
         if let Some(target) = self.popup_input_target() {
@@ -1149,11 +1135,10 @@ impl ClientShellState {
     pub(crate) fn clipboard_image_target(
         &self,
     ) -> Option<crate::protocol::ClientClipboardImageTarget> {
-        if matches!(self.overlay, Some(ClientShellOverlay::Onboarding))
-            || self
-                .copy_mode
-                .as_ref()
-                .is_some_and(|copy_mode| copy_mode.search_prompt.is_some())
+        if self
+            .copy_mode
+            .as_ref()
+            .is_some_and(|copy_mode| copy_mode.search_prompt.is_some())
         {
             return None;
         }

@@ -15,7 +15,6 @@ Select our next exploration direction (`SELECT_DIRECTION`).{% if active_item is 
 {% if lineage_concentration is defined and lineage_concentration %}- Lineage concentration: {{ lineage_concentration }}.
 {% endif %}{% if peer_slot_activities is defined and peer_slot_activities %}- Active peer directions (orthogonal means a distinct paradigm, formulation, or root, not another sub-patch on a crowded root; coordinate via `send_team_message(scope="member", target="explorers/<member>")`): {{ peer_slot_activities | join("; ") }}.
 {% endif %}{% if comparison_catalog is defined and comparison_catalog %}- Current scores vs `#0` and landmarks: {{ comparison_catalog | human_catalog }}.
-{% endif %}{% if exploration_lens_guidance is defined and exploration_lens_guidance %}- Exploration lens (`{{ exploration_lens_label }}`): {{ exploration_lens_guidance }}
 {% endif %}
 {% include "principles/periodic_principles_refresh.j2" %}
 {% block direction_strategy %}Choose your next direction from first principles, verifying motivation and comparing candidate routes before committing:
